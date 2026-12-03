@@ -46,8 +46,9 @@ capabilities, outputs and keyboard layout through the controller.
 
 ## Architecture
 
-- `waldo-protocol` owns the shared wire schema and action/result types. An
-  incompatible request change needs a new schema major; additive result
+- `waldo-protocol` owns the shared wire schema and action/result types. The
+  doc comment on its `SCHEMA_MAJOR_VERSION` rules which changes take a new
+  schema major and what moves with the number; additive result
   fields stay ignorable.
 - `waldo-controller` owns sessions and the driving lease. `waldo-service`
   connects that state machine to the live desktop, batches, verification and
