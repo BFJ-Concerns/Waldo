@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use waldo_endpoints::DesktopEndpoints;
 use waldo_protocol::{ErrorCode, ProtocolError};
 use waldo_virtual_keyboard::{ActiveLayout, KeymapOrigin, VirtualKeyboardExecutor};
 
@@ -21,12 +22,15 @@ fn the_compositor_keymap_is_the_one_typed_with() {
     if !live_session() {
         return;
     }
-    let executor = VirtualKeyboardExecutor::initialise(Arc::new(|| {
-        Ok(ActiveLayout {
-            index: 0,
-            name: None,
-        })
-    }))
+    let executor = VirtualKeyboardExecutor::initialise(
+        DesktopEndpoints::from_process_environment(),
+        Arc::new(|| {
+            Ok(ActiveLayout {
+                index: 0,
+                name: None,
+            })
+        }),
+    )
     .expect("the live seat exposes a keyboard whose keymap compiles");
     assert_eq!(executor.keymap_origin(), &KeymapOrigin::Compositor);
     assert!(
@@ -40,12 +44,15 @@ fn an_active_layout_outside_the_keymap_is_a_distinct_mismatch_report() {
     if !live_session() {
         return;
     }
-    let unavailable = match VirtualKeyboardExecutor::initialise(Arc::new(|| {
-        Ok(ActiveLayout {
-            index: 99,
-            name: Some("Imaginary".into()),
-        })
-    })) {
+    let unavailable = match VirtualKeyboardExecutor::initialise(
+        DesktopEndpoints::from_process_environment(),
+        Arc::new(|| {
+            Ok(ActiveLayout {
+                index: 99,
+                name: Some("Imaginary".into()),
+            })
+        }),
+    ) {
         Ok(_) => panic!("a group the keymap lacks is reported, not clamped"),
         Err(unavailable) => unavailable,
     };
@@ -65,12 +72,15 @@ fn live_modifier_cleanup_reports_no_limitation_on_a_healthy_connection() {
     }
     use waldo_action::ActionExecutor;
     use waldo_protocol::{Action, InputState};
-    let executor = VirtualKeyboardExecutor::initialise(Arc::new(|| {
-        Ok(ActiveLayout {
-            index: 0,
-            name: None,
-        })
-    }))
+    let executor = VirtualKeyboardExecutor::initialise(
+        DesktopEndpoints::from_process_environment(),
+        Arc::new(|| {
+            Ok(ActiveLayout {
+                index: 0,
+                name: None,
+            })
+        }),
+    )
     .unwrap();
     let mut controller = waldo_controller::Controller::new(std::time::Duration::from_secs(30));
     let connection = controller.connect();

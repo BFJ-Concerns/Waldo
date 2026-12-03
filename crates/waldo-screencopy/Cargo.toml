@@ -9,6 +9,7 @@ publish.workspace = true
 description = "wlr-screencopy output capture to in-memory PNG for Waldo."
 
 [dependencies]
+waldo-endpoints = { path = "../waldo-endpoints" }
 image.workspace = true
 memmap2.workspace = true
 nix.workspace = true

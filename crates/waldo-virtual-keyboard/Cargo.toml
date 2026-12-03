@@ -9,6 +9,7 @@ publish.workspace = true
 description = "Wayland virtual-keyboard input that types with the compositor's keymap."
 
 [dependencies]
+waldo-endpoints = { path = "../waldo-endpoints" }
 nix.workspace = true
 waldo-action = { path = "../waldo-action" }
 waldo-controller = { path = "../waldo-controller" }

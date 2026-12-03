@@ -17,7 +17,8 @@ Waldo lets you see and operate graphical applications through `query`,
   working: your input there moves their pointer and focus, and the clipboard
   is theirs. Choose it only when the task needs something the operator
   already has open there — a window, a signed-in application, a document in
-  progress — which a private desktop cannot reach.
+  progress — which a private desktop cannot reach, or when the operator has
+  asked for the work to be done there.
 
 Waldo is for a machine the operator controls: do not represent it as fit for
 a shared workstation or a machine the operator does not control.
@@ -50,18 +51,24 @@ on. Every Query result and observation carries the `desktop_id` it describes.
 Output, workspace, window and accessibility element identifiers belong to the
 desktop that reported them and mean nothing on another.
 
-Not every installation can run a private desktop. Where this one cannot, a
-request naming `private` is refused with the reason, and
-`capabilities.private_desktop` in a Query of the live desktop reports the
-same; that Query only reads, and disturbs nothing of the operator's. The task
-does not then move to the live desktop on your own decision: acting there
-takes over the operator's screen, pointer, keyboard focus and clipboard,
-perhaps while they are using them, so whether the task is worth that is
-theirs to say. Tell the operator what Waldo reported and that the task can be
-done on their live desktop if they want it there, and work there once they
-say so. They have already said so when their request, or a standing
-instruction of theirs, put the work on their own desktop or allowed the live
-desktop where no private one can be had.
+### When your private desktop does not start
+
+A request naming `private` can fail, and its error says why. Not every
+installation can run a private desktop: where this one cannot, the request
+is refused with what is missing, and `capabilities.private_desktop` in a
+Query of the live desktop reports the same; that Query only reads, and
+disturbs nothing of the operator's. And on an installation that can run
+one, a desktop can still fail while it is starting, which the capability
+does not show.
+
+In either case the task does not move to the live desktop on your own
+decision: acting there takes over the operator's screen, pointer, keyboard
+focus and clipboard, perhaps while they are using them, so whether the task
+is worth that is theirs to say. Tell the operator what Waldo reported and
+that the task can be done on their live desktop if they want it there, and
+work there once they say so. They have already said so when their request,
+or a standing instruction of theirs, put the work on their own desktop or
+allowed the live desktop where no private one can be had.
 
 ## Control loop
 
@@ -70,11 +77,12 @@ desktop where no private one can be had.
    returns the `desktop_id`, the output identifiers, and the window
    identifiers and per-window `capture` availability the later steps rely on;
    for the live desktop it is
-   `{"include_windows":true,"desktop":{"type":"live"}}`. Every tool takes its
-   request as this bare JSON object; there is no wrapper. Capability results
-   disclose which capture and action routes are available and, for each
-   unavailable one, the limitation. A Query `request_id` is transport
-   correlation only and never grounds an Act.
+   `{"include_windows":true,"desktop":{"type":"live"}}`. When the private
+   Query fails, *When your private desktop does not start* says what
+   follows. Every tool takes its request as this bare JSON object; there is
+   no wrapper. Capability results disclose which capture and action routes
+   are available and, for each unavailable one, the limitation. A Query
+   `request_id` is transport correlation only and never grounds an Act.
 2. On a private desktop, launch the applications the task needs (below): it
    starts empty.
 3. Observe the relevant output, visible foreground window or region:
