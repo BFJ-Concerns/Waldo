@@ -206,7 +206,8 @@ async fn stop(
 ) -> ServerMessage {
     // Stop ends the caller's driving on every desktop it drives. A caller
     // that drives none still has the live desktop's held input released, as
-    // a Stop outside a driving session always has.
+    // a Stop outside a driving session always has, but only while nobody
+    // drives it: another connection's held input is that driver's.
     let (mut driven, released) =
         {
             let mut controller = state.controller.lock().await;
@@ -214,6 +215,16 @@ async fn stop(
                 return lease_error(request_id, LeaseError::UnknownConnection(connection_id));
             }
             let driven = controller.desktops_driven_by(connection_id);
+            if driven.is_empty()
+                && let Some(session) = controller.driving_session(state.desktops.live().id)
+            {
+                return lease_error(
+                    request_id,
+                    LeaseError::NotOwner {
+                        owner: session.owner(),
+                    },
+                );
+            }
             let mut released = Vec::new();
             for desktop in &driven {
                 released.extend(controller.driving_session(*desktop).map(|session| {

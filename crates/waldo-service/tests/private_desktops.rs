@@ -83,11 +83,12 @@ impl ScreenCapturer for BlankCapturer {
     }
 }
 
-/// Counts the actions it was given, so a test can see which desktop's
-/// executor a batch reached.
+/// Counts the actions it was given and the times its held input was
+/// released, so a test can see which desktop's executor a request reached.
 #[derive(Default)]
 struct CountingExecutor {
     executed: AtomicU64,
+    released: AtomicU64,
 }
 
 impl ActionExecutor for CountingExecutor {
@@ -98,6 +99,11 @@ impl ActionExecutor for CountingExecutor {
     ) -> Result<ActionExecution, ActionExecutionFailure> {
         self.executed.fetch_add(1, Ordering::SeqCst);
         Ok(ActionRoute::NiriIpc.into())
+    }
+
+    fn release_all(&self) -> Option<String> {
+        self.released.fetch_add(1, Ordering::SeqCst);
+        None
     }
 }
 
@@ -574,5 +580,73 @@ async fn stop_reports_every_session_it_released() {
     assert!(result.released_sessions.is_empty());
 
     drop(client);
+    served.stop().await;
+}
+
+#[tokio::test]
+async fn a_stop_from_a_connection_driving_nothing_leaves_the_live_drivers_input() {
+    let served = Served::start();
+    let mut driver = served.connect().await;
+    let mut bystander = served.connect().await;
+    let seen = observe(&mut driver, "LIVE-1", Some(DesktopSelector::Live))
+        .await
+        .unwrap();
+    assert!(matches!(
+        act(&mut driver, &seen).await,
+        ServerMessage::Acted { .. }
+    ));
+    let released_before = served.live_executor.released.load(Ordering::SeqCst);
+
+    let ServerMessage::Error { error, .. } = bystander
+        .request(&ClientMessage::Stop {
+            request_id: RequestId::new(18),
+            request: StopRequest::default(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("a Stop from a connection driving nothing was accepted");
+    };
+    assert_eq!(error.code, ErrorCode::NotLeaseOwner);
+    assert_eq!(
+        served.live_executor.released.load(Ordering::SeqCst),
+        released_before
+    );
+    let listed = query(&mut bystander, Some(DesktopSelector::Live)).await;
+    assert_eq!(
+        listed.driving_connection,
+        listed.desktops[0].driving_connection
+    );
+    assert!(listed.driving_session.is_some());
+
+    // With the live desktop undriven, such a Stop releases its input.
+    let ServerMessage::Stopped { .. } = driver
+        .request(&ClientMessage::Stop {
+            request_id: RequestId::new(19),
+            request: StopRequest::default(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("the driver's Stop was refused");
+    };
+    let released_before = served.live_executor.released.load(Ordering::SeqCst);
+    let ServerMessage::Stopped { result, .. } = bystander
+        .request(&ClientMessage::Stop {
+            request_id: RequestId::new(20),
+            request: StopRequest::default(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("a Stop with nobody driving was refused");
+    };
+    assert!(result.released_sessions.is_empty());
+    assert_eq!(
+        served.live_executor.released.load(Ordering::SeqCst),
+        released_before + 1
+    );
+
+    drop((driver, bystander));
     served.stop().await;
 }
