@@ -2509,6 +2509,107 @@ async fn stop_reports_cleanup_that_left_state_unrestored() {
 }
 
 #[tokio::test]
+async fn stop_from_a_connection_that_drives_nothing_leaves_another_drivers_desktop_alone() {
+    let path = test_socket();
+    let releases = Arc::new(AtomicUsize::new(0));
+    let service = ControllerService::bind_with_all_backends(
+        &path,
+        Duration::from_secs(30),
+        Arc::new(FixedInspector),
+        Arc::new(FixedCapturer),
+        Arc::new(ReleaseTrackingExecutor {
+            releases: Arc::clone(&releases),
+        }),
+    )
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(service.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
+    let mut driver = ControllerClient::connect(&path, ClientId::new("driver").unwrap())
+        .await
+        .unwrap();
+    let observed = driver
+        .request(&ClientMessage::Observe {
+            request_id: RequestId::new(2),
+            request: ObserveRequest {
+                source: SourceSelector::Output {
+                    output_id: OutputId("DP-1".into()),
+                },
+                continue_from: None,
+                include_accessibility: false,
+                desktop: None,
+            },
+        })
+        .await
+        .unwrap();
+    let ServerMessage::Observed { observation, .. } = observed else {
+        panic!("test observation failed")
+    };
+    let acted = driver
+        .request(&ClientMessage::Act {
+            request_id: RequestId::new(3),
+            request: waldo_protocol::ActRequest {
+                observation_id: observation.id,
+                actions: Vec::new(),
+                verification: Vec::new(),
+            },
+        })
+        .await
+        .unwrap();
+    let ServerMessage::Acted { result, .. } = acted else {
+        panic!("the driver did not take the live desktop's lease")
+    };
+
+    let mut bystander = ControllerClient::connect(&path, ClientId::new("bystander").unwrap())
+        .await
+        .unwrap();
+    let refused = bystander
+        .request(&ClientMessage::Stop {
+            request_id: RequestId::new(2),
+            request: StopRequest::default(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            refused,
+            ServerMessage::Error {
+                error: ProtocolError {
+                    code: ErrorCode::NotLeaseOwner,
+                    ..
+                },
+                ..
+            }
+        ),
+        "a Stop from a connection that drives nothing must be refused while another drives the live desktop, got {refused:?}"
+    );
+    assert_eq!(
+        releases.load(Ordering::SeqCst),
+        0,
+        "the refused Stop must not release the driver's held input or restore its clipboard"
+    );
+
+    let queried = bystander
+        .request(&ClientMessage::Query {
+            request_id: RequestId::new(3),
+            request: QueryRequest::default(),
+        })
+        .await
+        .unwrap();
+    let ServerMessage::Queried { result: state, .. } = queried else {
+        panic!("controller did not return lease state")
+    };
+    assert_eq!(state.driving_session, Some(result.driving_session));
+
+    drop(bystander);
+    drop(driver);
+    shutdown_tx.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[tokio::test]
 async fn act_returns_mechanical_post_action_verification_results() {
     let path = test_socket();
     let service = ControllerService::bind_with_all_backends(
