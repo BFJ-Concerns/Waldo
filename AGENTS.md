@@ -1,8 +1,8 @@
 # Waldo
 
-Waldo lets a Claude Code session observe and operate applications on a live
-Niri Wayland desktop: a local controller (`waldod`) serves a private socket,
-and two bindings speak its versioned protocol — the `waldo` CLI for
+Waldo lets an agent observe and operate applications on a private desktop
+or the operator's live Niri desktop. A local controller (`waldod`) serves a
+private socket, and two bindings speak its versioned protocol — the `waldo` CLI for
 full-fidelity reproduction and diagnostics, and `waldo-mcp`, the plugin's MCP
 server, for the agent's normal loop. `README.md` and the guides under
 `docs/` are the user documentation, kept truthful in the same change as any
@@ -41,8 +41,8 @@ plugin, proves plugin loading and image delivery, and records the environment
 that proof exercised — outputs, scale, transforms, keyboard layout,
 capabilities — as the installation's profile. It needs the active Niri
 session. `plugins/waldo/` is the plugin source; never patch the installed
-copy. With the service running, `waldo query` shows the current profile,
-capabilities, outputs and keyboard layout through the controller.
+copy. With the service running, `waldo --desktop live query` shows the
+live desktop's profile, capabilities, outputs and keyboard layout.
 
 ## Architecture
 
@@ -71,11 +71,9 @@ capabilities, outputs and keyboard layout through the controller.
   clipboard, virtual-pointer and virtual-keyboard crates provide the desktop
   backends.
 - `waldo-endpoints` names the sockets one desktop is reached through. A
-  backend is built for the endpoints of the desktop it serves and never
-  finds a desktop through the process environment, which names the live
-  desktop alone; a test in that crate lists the sources that still do, and
-  the service refuses to connect backends to any other desktop while that
-  list is not empty.
+  backend is built for the endpoints of the desktop it serves. The
+  controller gets the live desktop's endpoints from its environment and
+  obtains each private desktop's endpoints from its runtime.
 - `waldo-private-desktop` stands a private desktop up and ends it: its own
   compositor, display, session bus and runtime directory, and the
   environment that places a launched program on it.
