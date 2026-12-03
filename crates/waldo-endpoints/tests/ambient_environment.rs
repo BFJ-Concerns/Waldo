@@ -30,7 +30,6 @@ const AMBIENT_REACHES: &[&str] = &[
 /// change that gives it the endpoints of the desktop it serves; while any
 /// remain, the service refuses to connect backends to a private desktop.
 const STILL_AMBIENT: &[&str] = &[
-    "waldo-accessibility/src/lib.rs",
     "waldo-niri/src/action.rs",
     "waldo-screencopy/src/capture.rs",
     "waldo-virtual-keyboard/src/wayland.rs",

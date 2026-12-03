@@ -44,7 +44,6 @@ const BACKENDS_SERVING_ONLY_THE_LIVE_DESKTOP: &[&str] = &[
     "screen capture",
     "the virtual pointer",
     "the virtual keyboard",
-    "accessibility",
     "Niri window and workspace actions",
 ];
 
@@ -72,16 +71,17 @@ impl DesktopBackends {
         }
         let inspector: Arc<dyn SessionInspector> = Arc::new(NiriInspector::new(endpoints.clone()));
         let capturer: Arc<dyn ScreenCapturer> = Arc::new(Screencopy);
-        let (accessibility, accessibility_failure) = match AccessibilityBackend::initialise() {
-            Ok(backend) => (Some(Arc::new(backend)), None),
-            Err(error) => (
-                None,
-                Some(format!(
-                    "AT-SPI backend initialisation failed: {}",
-                    error.message
-                )),
-            ),
-        };
+        let (accessibility, accessibility_failure) =
+            match AccessibilityBackend::initialise(endpoints) {
+                Ok(backend) => (Some(Arc::new(backend)), None),
+                Err(error) => (
+                    None,
+                    Some(format!(
+                        "AT-SPI backend initialisation failed: {}",
+                        error.message
+                    )),
+                ),
+            };
         let layout_endpoints = endpoints.clone();
         let active_layout: ActiveLayoutSource = Arc::new(move || {
             waldo_niri::active_keyboard_layout(&layout_endpoints)

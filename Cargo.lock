@@ -1162,6 +1162,7 @@ dependencies = [
  "atspi-common",
  "waldo-action",
  "waldo-controller",
+ "waldo-endpoints",
  "waldo-protocol",
  "zbus",
 ]
