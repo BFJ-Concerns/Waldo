@@ -2509,7 +2509,7 @@ async fn stop_reports_cleanup_that_left_state_unrestored() {
 }
 
 #[tokio::test]
-async fn stop_from_a_connection_that_drives_nothing_leaves_another_drivers_desktop_alone() {
+async fn stop_from_a_connection_that_drives_nothing_reaches_no_backend() {
     let path = test_socket();
     let releases = Arc::new(AtomicUsize::new(0));
     let service = ControllerService::bind_with_all_backends(
@@ -2526,7 +2526,11 @@ async fn stop_from_a_connection_that_drives_nothing_leaves_another_drivers_deskt
     let task = tokio::spawn(service.run_until(async {
         let _ = shutdown_rx.await;
     }));
-    let mut driver = ControllerClient::connect(&path, ClientId::new("driver").unwrap())
+    let live = Some(waldo_protocol::DesktopSelector::Live);
+    let mut driver = ControllerClient::connect(&path, ClientId::new("stop-driver").unwrap())
+        .await
+        .unwrap();
+    let mut reader = ControllerClient::connect(&path, ClientId::new("stop-reader").unwrap())
         .await
         .unwrap();
     let observed = driver
@@ -2538,7 +2542,7 @@ async fn stop_from_a_connection_that_drives_nothing_leaves_another_drivers_deskt
                 },
                 continue_from: None,
                 include_accessibility: false,
-                desktop: None,
+                desktop: live,
             },
         })
         .await
@@ -2557,55 +2561,58 @@ async fn stop_from_a_connection_that_drives_nothing_leaves_another_drivers_deskt
         })
         .await
         .unwrap();
-    let ServerMessage::Acted { result, .. } = acted else {
-        panic!("the driver did not take the live desktop's lease")
-    };
+    assert!(matches!(acted, ServerMessage::Acted { .. }));
 
-    let mut bystander = ControllerClient::connect(&path, ClientId::new("bystander").unwrap())
-        .await
-        .unwrap();
-    let refused = bystander
+    // The reader holds no lease, so its Stop has no cleanup authority: it
+    // succeeds having released nothing, and the driver's held input and
+    // lease are as they were.
+    let stopped = reader
         .request(&ClientMessage::Stop {
             request_id: RequestId::new(2),
             request: StopRequest::default(),
         })
         .await
         .unwrap();
-    assert!(
-        matches!(
-            refused,
-            ServerMessage::Error {
-                error: ProtocolError {
-                    code: ErrorCode::NotLeaseOwner,
-                    ..
-                },
-                ..
-            }
-        ),
-        "a Stop from a connection that drives nothing must be refused while another drives the live desktop, got {refused:?}"
-    );
-    assert_eq!(
-        releases.load(Ordering::SeqCst),
-        0,
-        "the refused Stop must not release the driver's held input or restore its clipboard"
-    );
-
-    let queried = bystander
+    let ServerMessage::Stopped { result, .. } = stopped else {
+        panic!("a Stop outside a driving session did not answer: {stopped:?}")
+    };
+    assert_eq!(result.cleanup_limitation, None);
+    assert_eq!(releases.load(Ordering::SeqCst), 0);
+    let queried = reader
         .request(&ClientMessage::Query {
             request_id: RequestId::new(3),
-            request: QueryRequest::default(),
+            request: QueryRequest {
+                include_windows: false,
+                desktop: live,
+            },
         })
         .await
         .unwrap();
-    let ServerMessage::Queried { result: state, .. } = queried else {
+    let ServerMessage::Queried { result, .. } = queried else {
         panic!("controller did not return lease state")
     };
-    assert_eq!(state.driving_session, Some(result.driving_session));
+    assert_eq!(result.driving_connection, Some(driver.connection_id()));
 
-    drop(bystander);
+    // The driver's own Stop is granted the cleanup and releases once.
+    let stopped = driver
+        .request(&ClientMessage::Stop {
+            request_id: RequestId::new(4),
+            request: StopRequest::default(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(stopped, ServerMessage::Stopped { .. }));
+    assert_eq!(releases.load(Ordering::SeqCst), 1);
+
     drop(driver);
+    drop(reader);
     shutdown_tx.send(()).unwrap();
     task.await.unwrap().unwrap();
+    assert_eq!(
+        releases.load(Ordering::SeqCst),
+        1,
+        "shutdown with no lease left restores no backend"
+    );
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }
 
