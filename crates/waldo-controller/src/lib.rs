@@ -151,6 +151,41 @@ impl DesktopSlot {
     }
 }
 
+/// The controller's word that one desktop's backends may be restored: held
+/// input released, virtual devices torn down, preserved state put back.
+///
+/// Restoring a desktop interrupts whoever is driving it, so it is done only
+/// at the end of a lease and only under one of these, which the controller
+/// hands out for a lease it has checked and is retaining as an exclusion:
+/// until the lease is ended no batch starts on the desktop and nobody else
+/// acquires it. A caller holding no lease gets no grant and so has nothing
+/// it may restore. The grant names its lease and is neither copied nor
+/// built outside the controller.
+#[derive(Debug)]
+#[must_use = "a retained lease excludes every driver until it is ended or the cleanup abandoned"]
+pub struct SessionCleanup {
+    desktop: DesktopId,
+    session: DrivingSession,
+}
+
+impl SessionCleanup {
+    /// The desktop whose backends this grant covers, and no other.
+    pub const fn desktop(&self) -> DesktopId {
+        self.desktop
+    }
+
+    /// The connection whose lease is ending. Its batch has to have stopped
+    /// touching the backends before they are restored.
+    pub const fn owner(&self) -> ConnectionId {
+        self.session.owner
+    }
+
+    /// The driving session that is ending.
+    pub const fn session(&self) -> DrivingSessionId {
+        self.session.id
+    }
+}
+
 /// The controller-owned state for one period of driving authority over one
 /// desktop.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -525,23 +560,53 @@ impl Controller {
     }
 
     /// Cancels the owner's active batch on a desktop while retaining its
-    /// lease for cleanup.
+    /// lease for cleanup, and grants that cleanup. Refused for a connection
+    /// that does not hold the desktop's lease.
     pub fn begin_session_cleanup(
         &mut self,
         desktop: DesktopId,
         connection: ConnectionId,
-    ) -> Result<(), LeaseError> {
+    ) -> Result<SessionCleanup, LeaseError> {
         self.require_connection(connection)?;
-        let slot = self.slot_mut(desktop)?;
-        let session = slot.driving_session.ok_or(LeaseError::NoActiveLease)?;
+        let session = self
+            .slot(desktop)?
+            .driving_session
+            .ok_or(LeaseError::NoActiveLease)?;
         if session.owner != connection {
             return Err(LeaseError::NotOwner {
                 owner: session.owner,
             });
         }
+        self.begin_lease_cleanup(desktop)
+            .ok_or(LeaseError::NoActiveLease)
+    }
+
+    /// Starts the cleanup that Stop performs: one grant for each desktop the
+    /// connection drives, with every batch of its own cancelled. A
+    /// connection that drives nothing is granted nothing, so its Stop
+    /// reaches no backend, whoever else is driving.
+    pub fn begin_stop(
+        &mut self,
+        connection: ConnectionId,
+    ) -> Result<Vec<SessionCleanup>, LeaseError> {
+        self.require_connection(connection)?;
+        Ok(self
+            .desktops_driven_by(connection)
+            .into_iter()
+            .filter_map(|desktop| self.begin_lease_cleanup(desktop))
+            .collect())
+    }
+
+    /// Starts cleanup of whichever lease a desktop has, for an end the
+    /// controller itself decides: the desktop is being closed, or the
+    /// controller is shutting down. `None` means the desktop has no driver,
+    /// and so nothing held to release.
+    pub fn begin_lease_cleanup(&mut self, desktop: DesktopId) -> Option<SessionCleanup> {
+        let slot = self.desktops.get_mut(&desktop)?;
+        let session = slot.driving_session?;
         slot.cancel_active_execution();
-        slot.cleanup_in_progress = Some(connection);
-        Ok(())
+        slot.cleanup_in_progress = Some(session.owner);
+        Some(SessionCleanup { desktop, session })
     }
 
     /// Ends a session cleanup that will not be followed by a handover or stop,
@@ -587,18 +652,15 @@ impl Controller {
     }
 
     /// Starts idle cleanup of one expired lease, retaining it as an
-    /// exclusion, and names the desktop and its owner. Each call takes one
-    /// expired lease; `None` means none is left.
-    pub fn begin_idle_cleanup(&mut self, now: Duration) -> Option<(DesktopId, ConnectionId)> {
+    /// exclusion, and grants that cleanup. Each call takes one expired
+    /// lease; `None` means none is left.
+    pub fn begin_idle_cleanup(&mut self, now: Duration) -> Option<SessionCleanup> {
         let desktop = self
             .desktops
             .keys()
             .copied()
             .find(|desktop| self.idle_lease_expired(*desktop, now))?;
-        let slot = self.desktops.get_mut(&desktop)?;
-        let owner = slot.driving_session?.owner;
-        slot.cleanup_in_progress = Some(owner);
-        Some((desktop, owner))
+        self.begin_lease_cleanup(desktop)
     }
 
     /// Stops a desktop's driving session when requested by its owner.
@@ -821,11 +883,15 @@ mod tests {
             .acquire_driving_lease(live, mcp, Duration::from_secs(5))
             .unwrap();
 
-        assert_eq!(controller.begin_idle_cleanup(Duration::from_secs(34)), None);
-        assert_eq!(
-            controller.begin_idle_cleanup(Duration::from_secs(35)),
-            Some((live, mcp))
+        assert!(
+            controller
+                .begin_idle_cleanup(Duration::from_secs(34))
+                .is_none()
         );
+        let cleanup = controller
+            .begin_idle_cleanup(Duration::from_secs(35))
+            .unwrap();
+        assert_eq!((cleanup.desktop(), cleanup.owner()), (live, mcp));
         assert!(controller.stop(live, mcp).is_ok());
         assert_eq!(controller.driving_session(live), None);
     }
@@ -882,11 +948,15 @@ mod tests {
             .unwrap();
 
         assert_eq!(refreshed.id(), original.id());
-        assert_eq!(controller.begin_idle_cleanup(Duration::from_secs(49)), None);
-        assert_eq!(
-            controller.begin_idle_cleanup(Duration::from_secs(50)),
-            Some((live, mcp))
+        assert!(
+            controller
+                .begin_idle_cleanup(Duration::from_secs(49))
+                .is_none()
         );
+        let cleanup = controller
+            .begin_idle_cleanup(Duration::from_secs(50))
+            .unwrap();
+        assert_eq!((cleanup.desktop(), cleanup.owner()), (live, mcp));
     }
 
     #[test]
@@ -915,7 +985,7 @@ mod tests {
             .begin_execution(live, owner, Duration::ZERO)
             .unwrap();
 
-        controller.begin_session_cleanup(live, owner).unwrap();
+        let _cleanup = controller.begin_session_cleanup(live, owner).unwrap();
 
         assert!(authority.cancellation().is_cancelled());
         assert!(matches!(
@@ -940,6 +1010,68 @@ mod tests {
     }
 
     #[test]
+    fn stop_is_granted_cleanup_of_the_callers_own_leases_and_no_other() {
+        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let live = controller.live_desktop();
+        let driver = controller.connect();
+        let reader = controller.connect();
+        let private = controller.open_private_desktop(driver).unwrap();
+        let session = controller
+            .acquire_driving_lease(live, driver, Duration::ZERO)
+            .unwrap();
+        let batch = controller
+            .begin_execution(private, driver, Duration::ZERO)
+            .unwrap();
+
+        // A connection that drives nothing has nothing it may restore, and
+        // its Stop disturbs neither the lease nor the batch of another.
+        assert!(controller.begin_stop(reader).unwrap().is_empty());
+        assert!(!batch.cancellation().is_cancelled());
+        assert!(
+            controller
+                .acquire_driving_lease(live, driver, Duration::ZERO)
+                .is_ok()
+        );
+
+        let granted = controller.begin_stop(driver).unwrap();
+        assert_eq!(
+            granted
+                .iter()
+                .map(|cleanup| (cleanup.desktop(), cleanup.owner()))
+                .collect::<Vec<_>>(),
+            [(live, driver), (private, driver)]
+        );
+        assert_eq!(granted[0].session(), session.id());
+        assert!(batch.cancellation().is_cancelled());
+        assert_eq!(
+            controller.acquire_driving_lease(live, reader, Duration::ZERO),
+            Err(LeaseError::CleanupInProgress)
+        );
+        assert_eq!(
+            controller.begin_stop(ConnectionId::new(99)).unwrap_err(),
+            LeaseError::UnknownConnection(ConnectionId::new(99))
+        );
+    }
+
+    #[test]
+    fn an_undriven_desktop_grants_no_cleanup() {
+        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let live = controller.live_desktop();
+        let reader = controller.connect();
+
+        assert!(controller.begin_lease_cleanup(live).is_none());
+        assert_eq!(
+            controller.begin_session_cleanup(live, reader).unwrap_err(),
+            LeaseError::NoActiveLease
+        );
+        assert!(
+            controller
+                .acquire_driving_lease(live, reader, Duration::ZERO)
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn idle_expiry_can_be_detected_without_releasing_cleanup_exclusion() {
         let mut controller = Controller::new(IDLE_TIMEOUT);
         let live = controller.live_desktop();
@@ -949,10 +1081,8 @@ mod tests {
             .acquire_driving_lease(live, owner, Duration::ZERO)
             .unwrap();
 
-        assert_eq!(
-            controller.begin_idle_cleanup(IDLE_TIMEOUT),
-            Some((live, owner))
-        );
+        let cleanup = controller.begin_idle_cleanup(IDLE_TIMEOUT).unwrap();
+        assert_eq!((cleanup.desktop(), cleanup.owner()), (live, owner));
         assert!(matches!(
             controller.begin_execution(live, competitor, IDLE_TIMEOUT),
             Err(LeaseError::CleanupInProgress)
@@ -979,7 +1109,7 @@ mod tests {
             .acquire_driving_lease(live, owner, Duration::ZERO)
             .unwrap();
         controller.validate_handover(live, owner, target).unwrap();
-        controller.begin_session_cleanup(live, owner).unwrap();
+        let _cleanup = controller.begin_session_cleanup(live, owner).unwrap();
 
         assert!(matches!(
             controller.begin_execution(live, owner, Duration::from_secs(1)),
@@ -1009,7 +1139,7 @@ mod tests {
         controller
             .acquire_driving_lease(live, owner, Duration::ZERO)
             .unwrap();
-        controller.begin_session_cleanup(live, owner).unwrap();
+        let _cleanup = controller.begin_session_cleanup(live, owner).unwrap();
         assert!(!controller.idle_lease_expired(live, IDLE_TIMEOUT));
 
         controller.abandon_session_cleanup(live, other);

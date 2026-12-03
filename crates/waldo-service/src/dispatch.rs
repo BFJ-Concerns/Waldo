@@ -114,28 +114,26 @@ pub(crate) async fn dispatch(
                 Ok(desktop) => desktop,
                 Err(error) => return error_response(request_id, error),
             };
-            let previous = {
+            let cleanup = {
                 let mut controller = state.controller.lock().await;
                 if let Err(error) =
                     controller.validate_handover(desktop.id, connection_id, request.target)
                 {
                     return lease_error(request_id, error);
                 }
-                if let Err(error) = controller.begin_session_cleanup(desktop.id, connection_id) {
-                    return lease_error(request_id, error);
+                match controller.begin_session_cleanup(desktop.id, connection_id) {
+                    Ok(cleanup) => cleanup,
+                    Err(error) => return lease_error(request_id, error),
                 }
-                controller
-                    .driving_session(desktop.id)
-                    .map(|session| session.id())
             };
-            state.wait_for_execution(connection_id).await;
-            let cleanup_limitation = desktop.executor.release_all();
+            state.wait_for_execution(cleanup.owner()).await;
+            let cleanup_limitation = desktop.release_held_input(&cleanup);
             let mut controller = state.controller.lock().await;
             match controller.handover(desktop.id, connection_id, request.target, state.elapsed()) {
                 Ok(session) => ServerMessage::HandedOver {
                     request_id,
                     result: HandoverResult {
-                        previous_session: previous.expect("handover requires an active lease"),
+                        previous_session: cleanup.session(),
                         driving_session: session.id(),
                         owner: session.owner(),
                         cleanup_limitation,
@@ -166,7 +164,7 @@ pub(crate) async fn dispatch(
             }
         }
         ClientMessage::PrepareLaunch { request, .. } => {
-            match state.prepare_launch(request.desktop_id, peer_process) {
+            match state.prepare_launch(request.desktop_id, peer_process).await {
                 Ok(result) => ServerMessage::LaunchPrepared { request_id, result },
                 Err(error) => error_response(request_id, error),
             }
@@ -204,51 +202,27 @@ async fn stop(
     state: &ServiceState,
     connection_id: ConnectionId,
 ) -> ServerMessage {
-    // Stop ends the caller's driving on every desktop it drives. A caller
-    // that drives none still has the live desktop's held input released, as
-    // a Stop outside a driving session always has, but only while nobody
-    // drives it: another connection's held input is that driver's.
-    let (mut driven, released) =
-        {
-            let mut controller = state.controller.lock().await;
-            if !controller.is_connected(connection_id) {
-                return lease_error(request_id, LeaseError::UnknownConnection(connection_id));
-            }
-            let driven = controller.desktops_driven_by(connection_id);
-            if driven.is_empty()
-                && let Some(session) = controller.driving_session(state.desktops.live().id)
-            {
-                return lease_error(
-                    request_id,
-                    LeaseError::NotOwner {
-                        owner: session.owner(),
-                    },
-                );
-            }
-            let mut released = Vec::new();
-            for desktop in &driven {
-                released.extend(controller.driving_session(*desktop).map(|session| {
-                    ReleasedSession {
-                        desktop_id: *desktop,
-                        driving_session: session.id(),
-                    }
-                }));
-                if let Err(error) = controller.begin_session_cleanup(*desktop, connection_id) {
-                    return lease_error(request_id, error);
-                }
-            }
-            (driven, released)
-        };
+    // Stop ends the caller's driving on every desktop it drives and reaches
+    // no other: the controller grants cleanup for the caller's own leases,
+    // and a caller that holds none is granted none, so its Stop succeeds
+    // having released nothing and touched no backend.
+    let cleanups = match state.controller.lock().await.begin_stop(connection_id) {
+        Ok(cleanups) => cleanups,
+        Err(error) => return lease_error(request_id, error),
+    };
     state.wait_for_execution(connection_id).await;
-    if driven.is_empty() {
-        driven.push(state.desktops.live().id);
-    }
     let mut limitations = Vec::new();
-    for desktop in driven {
-        if let Some(served) = state.desktops.get(desktop) {
-            limitations.extend(served.executor.release_all());
+    for cleanup in &cleanups {
+        // A desktop ended while its driver was stopping is no longer
+        // served, and its own end released what it held.
+        if let Some(desktop) = state.desktops.use_desktop(cleanup.desktop()) {
+            limitations.extend(desktop.release_held_input(cleanup));
         }
-        let stopped = state.controller.lock().await.stop(desktop, connection_id);
+        let stopped = state
+            .controller
+            .lock()
+            .await
+            .stop(cleanup.desktop(), connection_id);
         if let Err(error) = stopped
             && !matches!(
                 error,
@@ -261,7 +235,13 @@ async fn stop(
     ServerMessage::Stopped {
         request_id,
         result: StopResult {
-            released_sessions: released,
+            released_sessions: cleanups
+                .iter()
+                .map(|cleanup| ReleasedSession {
+                    desktop_id: cleanup.desktop(),
+                    driving_session: cleanup.session(),
+                })
+                .collect(),
             cleanup_limitation: (!limitations.is_empty()).then(|| limitations.join("; ")),
         },
     }

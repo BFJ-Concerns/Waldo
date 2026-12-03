@@ -62,8 +62,9 @@ impl RunningPrivateDesktop for RecordingDesktop {
         }
     }
 
-    fn adopt_launched(&self, process: u32) {
+    fn adopt_launched(&self, process: u32) -> std::io::Result<()> {
         self.0.lock().unwrap().push(process);
+        Ok(())
     }
 
     fn end(self: Box<Self>) -> Option<String> {

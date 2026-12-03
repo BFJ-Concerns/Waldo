@@ -11,7 +11,7 @@ client and the results they return. The
 | `query` | `include_windows`, optional `desktop` | One desktop's outputs, workspaces, focus, keyboard layout and lease state, with capabilities and the list of every desktop the controller serves |
 | `observe` | `source`, `include_accessibility`, optional `continue_from` and `desktop` | An observation identifier, coordinates, a PNG and any available accessibility state; `accessibility_limitation` says why requested accessibility state is missing |
 | `act` | `observation_id`, ordered `actions`, `verification` predicates | Per-action receipts, the application outcome and, when available, a resulting observation. Verification is judged on that resulting observation, so a predicate it cannot measure — an element predicate without accessibility, a frame comparison against another source — is refused before any action |
-| `stop` | Empty object | Cancels the client's batch and releases its driving lease and any held input on every desktop it drives; `released_sessions` lists each driving session it ended with its `desktop_id`, and `cleanup_limitation` says what cleanup could not restore, such as a preserved clipboard |
+| `stop` | Empty object | Cancels the client's batch and releases its driving lease and any held input on every desktop it drives, and touches no desktop the client does not drive; `released_sessions` lists each driving session it ended with its `desktop_id`, and `cleanup_limitation` says what cleanup could not restore, such as a preserved clipboard |
 
 A tool result is an error (`isError`) when the controller refused the
 request, when an `act` batch did not complete — its receipts are still in the
@@ -145,15 +145,19 @@ through `NIRI_SOCKET` and `WAYLAND_DISPLAY`, and the controller socket under
 `XDG_RUNTIME_DIR`. Query reports which backends are available and, for each
 unavailable one, its `limitation`.
 
-- A private desktop is a nested compositor Waldo runs beside the session for
-  one client. Query's `private_desktop` capability says whether this
-  controller can run one and, when it cannot, why. A second controller can
-  serve another session only by starting
-  `waldod` under that session's environment and pointing clients at its socket
-  with `--socket` or `WALDO_SOCKET_PATH`.
-  `scripts/verify-transformed-output.py` sets up a disposable nested Niri this
-  way for one regression test; it is a test harness, not a supported session
-  lifecycle.
+- A private desktop runs Niri on an off-screen Xvfb display, with its own
+  Wayland output, input seat, D-Bus session bus and accessibility bus. It
+  requires Niri, Xvfb, D-Bus with the AT-SPI bus service installed, and a
+  running systemd user manager to contain the desktop's processes. Query's
+  `private_desktop` capability reports missing executables or a user manager
+  Waldo cannot reach. Startup checks that the accessibility bus answers.
+  Applications launched through Waldo use a disposable home directory for
+  their profiles, which is removed when the desktop ends.
+- A private desktop stays open for two hours after its last use, including
+  after Stop releases its driving lease. Requests and batches keep it open
+  while they run. Ending the desktop closes its applications and their
+  child processes. If the controller exits abruptly, a separate supervisor
+  closes the desktop and removes its runtime directory.
 - On each desktop, operation is foreground-only and single-driver. One
   connection holds a desktop's driving lease, and pointer, keyboard and
   clipboard input land on that desktop's foreground; only window and

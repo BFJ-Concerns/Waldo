@@ -12,12 +12,18 @@
 
 use std::{
     collections::BTreeMap,
+    fs, io,
+    ops::Deref,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
+use nix::unistd::Uid;
 use waldo_accessibility::AccessibilityBackend;
 use waldo_action::{ActionExecutor, UnavailableActionExecutor};
-use waldo_controller::LeaseError;
+use waldo_controller::{LeaseError, SessionCleanup};
 use waldo_endpoints::DesktopEndpoints;
 use waldo_niri::{NiriInspector, SessionInspector};
 use waldo_private_desktop::{DesktopSpec, PrivateDesktop};
@@ -160,7 +166,7 @@ pub trait RunningPrivateDesktop: Send + Sync {
 
     /// Records a process launched into this desktop, so that ending the
     /// desktop ends it too.
-    fn adopt_launched(&self, process: u32);
+    fn adopt_launched(&self, process: u32) -> io::Result<()>;
 
     /// Ends the desktop with every application launched in it. Returns a
     /// payload-free reason when something of it could not be ended.
@@ -172,8 +178,8 @@ impl RunningPrivateDesktop for PrivateDesktop {
         PrivateDesktop::launch_environment(self)
     }
 
-    fn adopt_launched(&self, process: u32) {
-        PrivateDesktop::adopt_launched(self, process);
+    fn adopt_launched(&self, process: u32) -> io::Result<()> {
+        PrivateDesktop::adopt_launched(self, process)
     }
 
     fn end(self: Box<Self>) -> Option<String> {
@@ -186,12 +192,12 @@ impl RunningPrivateDesktop for PrivateDesktop {
 pub(crate) struct NestedDesktops {
     settings: waldo_settings::Settings,
     /// The directory private desktops are created beneath.
-    root: std::path::PathBuf,
+    root: PathBuf,
     next: Mutex<u64>,
 }
 
 impl NestedDesktops {
-    pub(crate) fn new(settings: waldo_settings::Settings, root: std::path::PathBuf) -> Self {
+    pub(crate) fn new(settings: waldo_settings::Settings, root: PathBuf) -> Self {
         Self {
             settings,
             root,
@@ -221,12 +227,14 @@ impl PrivateDesktopHost for NestedDesktops {
     }
 
     fn stand_up(&self) -> Result<StoodUpDesktop, ProtocolError> {
+        prepare_desktop_root(&self.root)
+            .map_err(|error| ProtocolError::backend_failure(error.to_string(), false))?;
         let directory = {
             let mut next = self
                 .next
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let directory = self.root.join(next.to_string());
+            let directory = self.root.join(format!("{}-{next}", std::process::id()));
             *next += 1;
             directory
         };
@@ -248,6 +256,27 @@ impl PrivateDesktopHost for NestedDesktops {
                 ))
             }
         }
+    }
+}
+
+fn prepare_desktop_root(root: &Path) -> io::Result<()> {
+    match fs::DirBuilder::new().mode(0o700).create(root) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let metadata = fs::symlink_metadata(root)?;
+            if metadata.is_dir()
+                && metadata.uid() == Uid::effective().as_raw()
+                && metadata.mode() & 0o077 == 0
+            {
+                Ok(())
+            } else {
+                Err(io::Error::other(format!(
+                    "{} is not an owner-only directory",
+                    root.display()
+                )))
+            }
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -290,6 +319,7 @@ pub(crate) struct Desktop {
     /// The processes of a private desktop until it is ended; always absent
     /// for the live desktop, which Waldo neither starts nor ends.
     running: Mutex<Option<Box<dyn RunningPrivateDesktop>>>,
+    last_used: Mutex<Instant>,
 }
 
 impl Desktop {
@@ -336,7 +366,36 @@ impl Desktop {
             accessibility,
             executor,
             running: Mutex::new(running),
+            last_used: Mutex::new(Instant::now()),
         }
+    }
+
+    fn last_used(&self) -> std::sync::MutexGuard<'_, Instant> {
+        self.last_used
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Releases this desktop's held input, tears down its virtual devices
+    /// and restores its preserved state, returning a payload-free reason
+    /// when something was left unrestored.
+    ///
+    /// This is the one place the service restores a desktop's backends, and
+    /// it takes the cleanup the controller granted for this desktop's
+    /// lease. Every end of a lease follows the same order: the controller
+    /// grants the cleanup, the owner's batch stops touching the backends
+    /// ([`ServiceState::wait_for_execution`]), the backends are restored
+    /// here, and only then does the controller end the lease. A path with
+    /// no grant has no lease behind it and restores nothing.
+    pub(crate) fn release_held_input(&self, cleanup: &SessionCleanup) -> Option<String> {
+        if cleanup.desktop() != self.id {
+            return Some(format!(
+                "held input on desktop {} was not released: the cleanup was granted for desktop {}",
+                self.id.get(),
+                cleanup.desktop().get()
+            ));
+        }
+        self.executor.release_all()
     }
 
     fn running(&self) -> std::sync::MutexGuard<'_, Option<Box<dyn RunningPrivateDesktop>>> {
@@ -345,6 +404,27 @@ impl Desktop {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
+
+/// Keeps a desktop in use through asynchronous inspection or an action batch.
+pub(crate) struct DesktopUse(Arc<Desktop>);
+
+impl Deref for DesktopUse {
+    type Target = Desktop;
+
+    fn deref(&self) -> &Desktop {
+        &self.0
+    }
+}
+
+impl Drop for DesktopUse {
+    fn drop(&mut self) {
+        *self.0.last_used() = Instant::now();
+    }
+}
+
+// A desktop survives a long break in an agent's work, but an abandoned one
+// does not keep its processes for the rest of the working day.
+const PRIVATE_DESKTOP_IDLE_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// The live desktop and every private desktop currently served.
 pub(crate) struct Desktops {
@@ -376,6 +456,27 @@ impl Desktops {
             return Some(self.live());
         }
         self.private_desktops().get(&desktop).map(Arc::clone)
+    }
+
+    pub(crate) fn use_desktop(&self, desktop: DesktopId) -> Option<DesktopUse> {
+        self.get(desktop).map(DesktopUse)
+    }
+
+    fn take_idle(&self, now: Instant, timeout: Duration) -> Vec<Arc<Desktop>> {
+        let mut private = self.private_desktops();
+        let mut ended = Vec::new();
+        private.retain(|_, desktop| {
+            // Resolution and removal take the same registry lock. Any
+            // request that resolved the desktop holds a reference until
+            // it has updated last_used and finished using the backends.
+            let idle = Arc::strong_count(desktop) == 1
+                && now.saturating_duration_since(*desktop.last_used()) >= timeout;
+            if idle {
+                ended.push(Arc::clone(desktop));
+            }
+            !idle
+        });
+        ended
     }
 
     /// Every desktop served, the live one first.
@@ -411,21 +512,21 @@ impl ServiceState {
         &self,
         selector: Option<DesktopSelector>,
         connection: ConnectionId,
-    ) -> Result<Arc<Desktop>, ProtocolError> {
+    ) -> Result<DesktopUse, ProtocolError> {
         match selector {
             // A session works on a private desktop of its own unless it asks
             // for the live one, so a request naming no desktop is the
             // caller's private desktop.
             None | Some(DesktopSelector::Private) => self.own_private_desktop(connection).await,
-            Some(DesktopSelector::Live) => Ok(self.desktops.live()),
+            Some(DesktopSelector::Live) => Ok(DesktopUse(self.desktops.live())),
             Some(DesktopSelector::Existing { desktop_id }) => self.served_desktop(desktop_id),
         }
     }
 
     /// The desktop served under an identifier a client supplied.
-    pub(crate) fn served_desktop(&self, desktop: DesktopId) -> Result<Arc<Desktop>, ProtocolError> {
+    pub(crate) fn served_desktop(&self, desktop: DesktopId) -> Result<DesktopUse, ProtocolError> {
         self.desktops
-            .get(desktop)
+            .use_desktop(desktop)
             .ok_or_else(|| unknown_desktop(desktop))
     }
 
@@ -435,13 +536,13 @@ impl ServiceState {
     async fn own_private_desktop(
         &self,
         connection: ConnectionId,
-    ) -> Result<Arc<Desktop>, ProtocolError> {
+    ) -> Result<DesktopUse, ProtocolError> {
         let existing = self
             .controller
             .lock()
             .await
             .private_desktop_of(connection)
-            .and_then(|desktop| self.desktops.get(desktop));
+            .and_then(|desktop| self.desktops.use_desktop(desktop));
         if let Some(desktop) = existing {
             return Ok(desktop);
         }
@@ -481,16 +582,16 @@ impl ServiceState {
         self.desktops
             .private_desktops()
             .insert(id, Arc::clone(&desktop));
-        Ok(desktop)
+        Ok(DesktopUse(desktop))
     }
 
     /// Ends a private desktop with every application launched in it.
     ///
-    /// The order is the one every end of a lease follows, then the
-    /// desktop's own: no new request resolves the desktop, its batch is
-    /// cancelled and has stopped touching the backends, held input is
-    /// released, the controller forgets the desktop and its observations,
-    /// and only then are its processes ended. Returns a payload-free reason
+    /// No new request resolves the desktop from here on. A desktop that is
+    /// being driven then has its lease ended as any lease is — see
+    /// [`Desktop::release_held_input`] — and one that is not has nothing
+    /// held. The controller forgets the desktop and its observations, and
+    /// only then are its processes ended. Returns a payload-free reason
     /// when something was left behind.
     pub(crate) async fn end_private_desktop(
         &self,
@@ -506,20 +607,28 @@ impl ServiceState {
             .private_desktops()
             .remove(&desktop)
             .ok_or_else(|| unknown_desktop(desktop))?;
-        let driver = {
-            let mut controller = self.controller.lock().await;
-            let driver = controller
-                .driving_session(desktop)
-                .map(|session| session.owner());
-            if let Some(driver) = driver {
-                let _ = controller.begin_session_cleanup(desktop, driver);
+        Ok(self.finish_desktop(ended).await)
+    }
+
+    pub(crate) async fn cleanup_idle_desktops(&self) {
+        for desktop in self
+            .desktops
+            .take_idle(Instant::now(), PRIVATE_DESKTOP_IDLE_TIMEOUT)
+        {
+            if let Some(limitation) = self.finish_desktop(desktop).await {
+                eprintln!("Waldo controller could not end an idle private desktop: {limitation}");
             }
-            driver
-        };
-        if let Some(driver) = driver {
-            self.wait_for_execution(driver).await;
         }
-        let mut limitations: Vec<String> = ended.executor.release_all().into_iter().collect();
+    }
+
+    async fn finish_desktop(&self, ended: Arc<Desktop>) -> Option<String> {
+        let desktop = ended.id;
+        let cleanup = self.controller.lock().await.begin_lease_cleanup(desktop);
+        let mut limitations = Vec::new();
+        if let Some(cleanup) = cleanup {
+            self.wait_for_execution(cleanup.owner()).await;
+            limitations.extend(ended.release_held_input(&cleanup));
+        }
         let _ = self.controller.lock().await.close_private_desktop(desktop);
         let running = ended.running().take();
         if let Some(running) = running {
@@ -528,25 +637,98 @@ impl ServiceState {
                 Err(error) => limitations.push(format!("ending the desktop failed: {error}")),
             }
         }
-        Ok((!limitations.is_empty()).then(|| limitations.join("; ")))
+        (!limitations.is_empty()).then(|| limitations.join("; "))
     }
 
     /// The environment that launches a program into a private desktop,
     /// recording `launcher` — the process asking, which becomes that
     /// program — as launched there.
-    pub(crate) fn prepare_launch(
+    pub(crate) async fn prepare_launch(
         &self,
         desktop: DesktopId,
         launcher: u32,
     ) -> Result<LaunchEnvironment, ProtocolError> {
         let desktop = self.served_desktop(desktop)?;
-        let running = desktop.running();
-        let Some(running) = running.as_ref() else {
-            return Err(ProtocolError::invalid_request(
-                "the live desktop takes a program launched from your own shell; only a private desktop needs its launch environment",
-            ));
+        tokio::task::spawn_blocking(move || {
+            let running = desktop.running();
+            let Some(running) = running.as_ref() else {
+                return Err(ProtocolError::invalid_request(
+                    "the live desktop takes a program launched from your own shell; only a private desktop needs its launch environment",
+                ));
+            };
+            running.adopt_launched(launcher).map_err(|error| {
+                ProtocolError::backend_failure(
+                    format!("place the launcher in the private desktop's process scope: {error}"),
+                    false,
+                )
+            })?;
+            Ok(running.launch_environment())
+        })
+        .await
+        .map_err(|error| ProtocolError::internal(error.to_string()))?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    use waldo_niri::UnavailableInspector;
+    use waldo_protocol::DesktopId;
+
+    use super::{
+        Desktop, DesktopBackends, Desktops, NoPrivateDesktops, PRIVATE_DESKTOP_IDLE_TIMEOUT,
+    };
+
+    #[test]
+    fn a_desktop_survives_use_and_expires_after_the_last_request_finishes() {
+        let backends = || {
+            DesktopBackends::inspection_only(Arc::new(UnavailableInspector::new("test desktop")))
         };
-        running.adopt_launched(launcher);
-        Ok(running.launch_environment())
+        let live = DesktopId::new(1);
+        let private = DesktopId::new(2);
+        let desktops = Desktops::new(
+            live,
+            backends(),
+            Arc::new(NoPrivateDesktops::new("test host")),
+        );
+        let desktop = Desktop::new(private, backends(), None);
+        let first_use = *desktop.last_used();
+        desktops
+            .private_desktops()
+            .insert(private, Arc::new(desktop));
+
+        // A request can be active at the time the previous deadline passes.
+        let in_use = desktops.use_desktop(private).unwrap();
+        assert!(
+            desktops
+                .take_idle(
+                    first_use + PRIVATE_DESKTOP_IDLE_TIMEOUT,
+                    PRIVATE_DESKTOP_IDLE_TIMEOUT
+                )
+                .is_empty()
+        );
+        let completed = Instant::now();
+        drop(in_use);
+        assert!(
+            desktops
+                .take_idle(
+                    completed + PRIVATE_DESKTOP_IDLE_TIMEOUT - Duration::from_secs(1),
+                    PRIVATE_DESKTOP_IDLE_TIMEOUT
+                )
+                .is_empty()
+        );
+
+        let idle = desktops.take_idle(
+            Instant::now() + PRIVATE_DESKTOP_IDLE_TIMEOUT,
+            PRIVATE_DESKTOP_IDLE_TIMEOUT,
+        );
+        assert_eq!(idle.len(), 1);
+        assert_eq!(idle[0].id, private);
+        assert!(desktops.get(private).is_none());
+        assert!(desktops.get(live).is_some());
     }
 }

@@ -2534,6 +2534,114 @@ async fn stop_reports_cleanup_that_left_state_unrestored() {
 }
 
 #[tokio::test]
+async fn stop_from_a_connection_that_drives_nothing_reaches_no_backend() {
+    let path = test_socket();
+    let releases = Arc::new(AtomicUsize::new(0));
+    let service = ControllerService::bind_with_all_backends(
+        &path,
+        Duration::from_secs(30),
+        Arc::new(FixedInspector),
+        Arc::new(FixedCapturer),
+        Arc::new(ReleaseTrackingExecutor {
+            releases: Arc::clone(&releases),
+        }),
+    )
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(service.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
+    let live = Some(waldo_protocol::DesktopSelector::Live);
+    let mut driver = ControllerClient::connect(&path, ClientId::new("stop-driver").unwrap())
+        .await
+        .unwrap();
+    let mut reader = ControllerClient::connect(&path, ClientId::new("stop-reader").unwrap())
+        .await
+        .unwrap();
+    let observed = driver
+        .request(&ClientMessage::Observe {
+            request_id: RequestId::new(2),
+            request: ObserveRequest {
+                source: SourceSelector::Output {
+                    output_id: OutputId("DP-1".into()),
+                },
+                continue_from: None,
+                include_accessibility: false,
+                desktop: live,
+            },
+        })
+        .await
+        .unwrap();
+    let ServerMessage::Observed { observation, .. } = observed else {
+        panic!("test observation failed")
+    };
+    let acted = driver
+        .request(&ClientMessage::Act {
+            request_id: RequestId::new(3),
+            request: waldo_protocol::ActRequest {
+                observation_id: observation.id,
+                actions: Vec::new(),
+                verification: Vec::new(),
+            },
+        })
+        .await
+        .unwrap();
+    assert!(matches!(acted, ServerMessage::Acted { .. }));
+
+    // The reader holds no lease, so its Stop has no cleanup authority: it
+    // succeeds having released nothing, and the driver's held input and
+    // lease are as they were.
+    let stopped = reader
+        .request(&ClientMessage::Stop {
+            request_id: RequestId::new(2),
+            request: StopRequest::default(),
+        })
+        .await
+        .unwrap();
+    let ServerMessage::Stopped { result, .. } = stopped else {
+        panic!("a Stop outside a driving session did not answer: {stopped:?}")
+    };
+    assert_eq!(result.cleanup_limitation, None);
+    assert_eq!(releases.load(Ordering::SeqCst), 0);
+    let queried = reader
+        .request(&ClientMessage::Query {
+            request_id: RequestId::new(3),
+            request: QueryRequest {
+                include_windows: false,
+                desktop: live,
+            },
+        })
+        .await
+        .unwrap();
+    let ServerMessage::Queried { result, .. } = queried else {
+        panic!("controller did not return lease state")
+    };
+    assert_eq!(result.driving_connection, Some(driver.connection_id()));
+
+    // The driver's own Stop is granted the cleanup and releases once.
+    let stopped = driver
+        .request(&ClientMessage::Stop {
+            request_id: RequestId::new(4),
+            request: StopRequest::default(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(stopped, ServerMessage::Stopped { .. }));
+    assert_eq!(releases.load(Ordering::SeqCst), 1);
+
+    drop(driver);
+    drop(reader);
+    shutdown_tx.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(
+        releases.load(Ordering::SeqCst),
+        1,
+        "shutdown with no lease left restores no backend"
+    );
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[tokio::test]
 async fn act_returns_mechanical_post_action_verification_results() {
     let path = test_socket();
     let service = ControllerService::bind_with_all_backends(

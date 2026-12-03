@@ -54,7 +54,12 @@ capabilities, outputs and keyboard layout through the controller.
   serves — the live one and every private one, each with a set of backends
   of its own — and to batches, verification and the private controller
   socket. A request path takes the desktop its request resolved to and uses
-  that desktop's backends only.
+  that desktop's backends only. Only the end of a lease restores a desktop's
+  backends — held input released, virtual devices torn down, preserved state
+  put back — and only through `Desktop::release_held_input`, which takes the
+  `SessionCleanup` the controller granted for that lease; a connection that
+  holds no lease is granted none. A test in `waldo-service` holds the
+  sources to that one call.
 - `waldo-cli` and `waldo-mcp` are bindings over the same controller protocol;
   `waldo-socket` supplies their transport.
 - `waldo-settings` declares every runtime setting once — each value that

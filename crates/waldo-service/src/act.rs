@@ -53,7 +53,7 @@ pub(crate) async fn act(
         let controller = state.controller.lock().await;
         let cited = controller
             .observation_desktop(connection_id, observation_id)
-            .and_then(|desktop| state.desktops.get(desktop))
+            .and_then(|desktop| state.desktops.use_desktop(desktop))
             .zip(
                 controller
                     .observation(connection_id, observation_id)
