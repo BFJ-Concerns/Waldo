@@ -68,7 +68,23 @@ support, as *Applications you launch* explains.
 In each of these cases the task does not move to the live desktop on your own
 decision: acting there takes over the operator's screen, pointer, keyboard
 focus and clipboard, perhaps while they are using them, so whether the task
-is worth that is theirs to say. Tell the operator what Waldo reported and
+is worth that is theirs to say.
+
+Nor is the live desktop offered for work that nothing has shown it can do.
+It has capabilities of its own, and what your private desktop lacks it may
+lack as well: X11 on either desktop rests on the same programs on the
+machine. So where the task needs a program with no Wayland support, Query
+the live desktop, `{"include_windows":false,"desktop":{"type":"live"}}`,
+and read `capabilities.x11` in the result before you offer the live
+desktop, and before you move there on authority the operator gave in
+advance. That Query only reads, so it needs no authority from them. With
+`available` false, or where the Query fails, nothing shows the program
+would run there: tell the operator what Waldo reported of each desktop, and
+leave the live desktop unoffered and unused, because moving there would
+cost them their desktop for a program that exits at start.
+
+Where the live desktop's `capabilities.x11` is available, or the task does
+not depend on X11, tell the operator what Waldo reported and
 that the task can be done on their live desktop if they want it there, and
 work there once they say so. They have already said so when their request,
 or a standing instruction of theirs, put the work on their own desktop or
@@ -275,10 +291,10 @@ identity.
 Every private desktop runs Wayland applications. It runs X11 applications as
 well where the machine has what Niri needs to serve them, and
 `capabilities.x11` in a Query of that private desktop says which. The
-capability belongs to the desktop queried, so the live desktop's Query does
-not answer for a private one. Read it before launching a program you know
-to be X11-only, and when a launched program exits at once because it cannot
-open a display:
+capability belongs to the desktop queried: the live desktop's Query does
+not answer for a private one, nor a private one's for the live desktop.
+Read it before launching a program you know to be X11-only, and when a
+launched program exits at once because it cannot open a display:
 
 - With `available` true, `waldo launch` gives the program the private
   desktop's own X display. An X11 program is launched like any other;

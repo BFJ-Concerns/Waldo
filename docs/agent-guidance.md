@@ -54,9 +54,20 @@ skill's JSON examples to the schema.
   `limitation` says what the machine lacks and the launch offers no X
   display: a program that can run on Wayland still runs there, and a
   program with no Wayland support exits at start without opening on the
-  live desktop. A task that needs such a program is treated as one for
-  which no private desktop started: the agent tells the operator what Query
-  reported and acts on the live desktop only on their word.
+  live desktop. A task that needs such a program is one the private desktop
+  cannot serve, and the live desktop is not offered for it unchecked: X11
+  on both desktops rests on the same programs on the machine, so the live
+  desktop may lack it too, and one desktop's capability does not answer
+  for the other. The agent first reads `capabilities.x11` in a Query of
+  the live desktop, which changes nothing there and so needs no word
+  from the operator. Where it is available, the agent tells the operator
+  what Waldo reported of the private desktop and that the task can be done
+  on the live one, and acts there only on their word, as where no private
+  desktop starts. Where it is not, or that Query fails, the agent reports
+  what Waldo said of each desktop and neither offers the live desktop nor
+  moves there on a word given in advance, because the program would exit
+  at start there as well. The same check comes before the live desktop
+  where no private desktop started and the task needs such a program.
 - **The control loop.** Query, then Observe, then one coherent Act batch that
   cites the observation it was planned from, then inspect every receipt and
   the returned image, then ground the next batch on fresh evidence — the
