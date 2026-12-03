@@ -2,21 +2,21 @@
 //! for the daemon's ambient desktop.
 
 use std::{
-    fs,
+    env, fs,
     io::Write,
-    os::unix::fs::DirBuilderExt,
-    path::PathBuf,
+    os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
+    path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     time::{Duration, Instant},
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::Rgb;
-use waldo_private_desktop::{DesktopSpec, PrivateDesktop};
+use waldo_private_desktop::{DesktopSpec, PREREQUISITES, PrivateDesktop};
 use waldo_protocol::{
-    ActRequest, ActResult, Action, ActionOutput, ClientId, ClientMessage, DesktopSelector,
-    EndDesktopRequest, ErrorCode, InputState, LogicalPoint, Observation, ObserveRequest,
-    PointerButton, Predicate, QueryRequest, QueryResult, ReceiptStatus, RequestId,
+    ActRequest, ActResult, Action, ActionOutput, ClientId, ClientMessage, DesktopId,
+    DesktopSelector, EndDesktopRequest, ErrorCode, InputState, LogicalPoint, Observation,
+    ObserveRequest, PointerButton, Predicate, QueryRequest, QueryResult, ReceiptStatus, RequestId,
     SCHEMA_MAJOR_VERSION, ServerMessage, SourceSelector, WorkspaceOperation,
 };
 use waldo_socket::{ControllerClient, read_message, write_message};
@@ -28,6 +28,14 @@ const PROBE: &str = concat!(
 const CLIPBOARD_MIME: &str = "text/plain;charset=utf-8";
 
 struct TestDirectory(PathBuf);
+
+impl TestDirectory {
+    fn new(prefix: &str) -> Self {
+        let path = env::temp_dir().join(format!("{prefix}-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        Self(path)
+    }
+}
 
 impl Drop for TestDirectory {
     fn drop(&mut self) {
@@ -87,6 +95,22 @@ async fn query(client: &mut ControllerClient, desktop: Option<DesktopSelector>) 
         panic!("Query failed: {reply:?}");
     };
     *result
+}
+
+async fn end_desktop(client: &mut ControllerClient, desktop_id: DesktopId) {
+    let reply = request(
+        client,
+        ClientMessage::EndDesktop {
+            request_id: RequestId::new(5),
+            request: EndDesktopRequest { desktop_id },
+        },
+    )
+    .await;
+    let ServerMessage::DesktopEnded { result, .. } = reply else {
+        panic!("EndDesktop failed: {reply:?}");
+    };
+    assert_eq!(result.desktop_id, desktop_id);
+    assert_eq!(result.cleanup_limitation, None);
 }
 
 async fn observe(client: &mut ControllerClient, desktop: &QueryResult) -> Observation {
@@ -165,6 +189,22 @@ impl Probe {
             .env("GTK_A11Y", "atspi")
             .args([PROBE, mode]);
         command
+    }
+
+    fn launch(
+        &self,
+        ambient: &PrivateDesktop,
+        socket: &Path,
+        desktop: &QueryResult,
+        backend: &str,
+    ) -> Process {
+        let mut command = self.program(ambient, "launch");
+        command
+            .env("GDK_BACKEND", backend)
+            .arg(socket)
+            .arg(SCHEMA_MAJOR_VERSION.to_string())
+            .arg(desktop.desktop_id.get().to_string());
+        self.spawn(command)
     }
 
     fn spawn(&self, mut command: Command) -> Process {
@@ -346,11 +386,83 @@ fn process_gone(pid: u32) -> bool {
     }
 }
 
+fn daemon_command(socket: &Path, ambient: &PrivateDesktop) -> Command {
+    let endpoints = ambient.endpoints();
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_waldod"));
+    daemon
+        .arg("--socket")
+        .arg(socket)
+        .args(["--idle-timeout-seconds", "60"])
+        .env("WAYLAND_DISPLAY", endpoints.wayland_socket().unwrap())
+        .env("NIRI_SOCKET", endpoints.niri_socket().unwrap())
+        .env("DBUS_SESSION_BUS_ADDRESS", endpoints.session_bus().unwrap())
+        .env("XDG_CONFIG_HOME", socket.parent().unwrap())
+        .env_remove("WAYLAND_SOCKET")
+        .env_remove("DISPLAY")
+        .env_remove("AT_SPI_BUS_ADDRESS")
+        .stdin(Stdio::null());
+    daemon
+}
+
+async fn connect_daemon(socket: &Path, name: &str) -> ControllerClient {
+    eventually("waldod's socket", || socket.exists().then_some(())).await;
+    ControllerClient::connect(socket, ClientId::new(name).unwrap())
+        .await
+        .unwrap()
+}
+
+fn test_probe(root: &TestDirectory, name: &'static str) -> Probe {
+    Probe {
+        name,
+        colour: [22, 44, 66],
+        key: "a",
+        position: LogicalPoint { x: 0.0, y: 0.0 },
+        log: root.0.join("window"),
+    }
+}
+
+async fn wait_for_window(
+    client: &mut ControllerClient,
+    desktop: &QueryResult,
+    probe: &Probe,
+    app: &mut Process,
+) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let current = query(
+                client,
+                Some(DesktopSelector::Existing {
+                    desktop_id: desktop.desktop_id,
+                }),
+            )
+            .await;
+            if has_window(&current, probe.name) {
+                break;
+            }
+            assert_eq!(app.0.try_wait().unwrap(), None, "{} exited", probe.name);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "{} did not open on {}",
+            probe.name,
+            desktop.desktop_id.get()
+        )
+    });
+}
+
+fn has_window(desktop: &QueryResult, title: &str) -> bool {
+    desktop
+        .windows
+        .iter()
+        .any(|window| window.title.as_deref() == Some(title))
+}
+
 #[tokio::test]
 async fn missing_programs_are_explained_and_prevent_private_startup() {
-    let root = std::env::temp_dir().join(format!("wdm-{}", std::process::id()));
-    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
-    let root = TestDirectory(root);
+    let root = TestDirectory::new("wdm");
     let socket = root.0.join("controller.sock");
     // The daemon has no ambient desktop or prerequisite programs in this
     // environment, even on a machine with every prerequisite installed.
@@ -420,9 +532,7 @@ async fn missing_programs_are_explained_and_prevent_private_startup() {
 #[tokio::test]
 #[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
 async fn real_backends_address_three_nested_desktops_independently() {
-    let root = std::env::temp_dir().join(format!("wds-{}", std::process::id()));
-    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
-    let root = TestDirectory(root);
+    let root = TestDirectory::new("wds");
     let mut spec = DesktopSpec::in_directory(root.0.join("ambient"));
     spec.output_width = 800;
     spec.output_height = 600;
@@ -453,26 +563,7 @@ async fn real_backends_address_three_nested_desktops_independently() {
         .unwrap();
 
     let socket = root.0.join("controller.sock");
-    let endpoints = ambient.endpoints();
-    let mut daemon = Process(
-        Command::new(env!("CARGO_BIN_EXE_waldod"))
-            .args([
-                "--socket",
-                socket.to_str().unwrap(),
-                "--idle-timeout-seconds",
-                "60",
-            ])
-            .env("WAYLAND_DISPLAY", endpoints.wayland_socket().unwrap())
-            .env("NIRI_SOCKET", endpoints.niri_socket().unwrap())
-            .env("DBUS_SESSION_BUS_ADDRESS", endpoints.session_bus().unwrap())
-            .env("XDG_CONFIG_HOME", &root.0)
-            .env_remove("WAYLAND_SOCKET")
-            .env_remove("DISPLAY")
-            .env_remove("AT_SPI_BUS_ADDRESS")
-            .stdin(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
+    let mut daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
     eventually("waldod's socket", || socket.exists().then_some(())).await;
     let connect = |name| {
         let socket = &socket;
@@ -500,16 +591,11 @@ async fn real_backends_address_three_nested_desktops_independently() {
         assert_eq!(desktop.outputs[0].logical_bounds.width, 1920.0);
     }
 
-    let launch = |probe: &Probe, desktop: &QueryResult| {
-        let mut command = probe.program(&ambient, "launch");
-        command
-            .arg(&socket)
-            .arg(SCHEMA_MAJOR_VERSION.to_string())
-            .arg(desktop.desktop_id.get().to_string());
-        probe.spawn(command)
-    };
-    let (mut app_a, mut app_b, mut app_c) =
-        (launch(&a, &one), launch(&b, &two), launch(&c, &three));
+    let (mut app_a, mut app_b, mut app_c) = (
+        a.launch(&ambient, &socket, &one, "wayland"),
+        b.launch(&ambient, &socket, &two, "wayland"),
+        c.launch(&ambient, &socket, &three, "wayland"),
+    );
     let (frame_a, frame_b, frame_c, frame_outside) = tokio::join!(
         ready_frame(&mut first, &one, &a),
         ready_frame(&mut second, &two, &b),
@@ -662,21 +748,7 @@ async fn real_backends_address_three_nested_desktops_independently() {
             .into_iter()
             .all(|pid| !process_gone(pid))
     );
-    let reply = request(
-        &mut live,
-        ClientMessage::EndDesktop {
-            request_id: RequestId::new(5),
-            request: EndDesktopRequest {
-                desktop_id: two.desktop_id,
-            },
-        },
-    )
-    .await;
-    let ServerMessage::DesktopEnded { result, .. } = reply else {
-        panic!("EndDesktop failed: {reply:?}");
-    };
-    assert_eq!(result.desktop_id, two.desktop_id);
-    assert_eq!(result.cleanup_limitation, None);
+    end_desktop(&mut live, two.desktop_id).await;
     assert!(!app_b.wait().await.success());
     eventually(
         "only the named desktop's detached application to exit",
@@ -709,4 +781,138 @@ async fn real_backends_address_three_nested_desktops_independently() {
     assert!(ambient.endpoints().connect_wayland().is_ok());
     assert_eq!(ambient.end(), None);
     assert!(!ambient_app.wait().await.success());
+}
+
+#[tokio::test]
+#[ignore = "requires the private desktop runtime, GTK 4 PyGObject and Niri X11 support"]
+async fn x11_launch_opens_a_window_only_on_its_private_desktop() {
+    let root = TestDirectory::new("wdx");
+    let ambient =
+        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+    let socket = root.0.join("controller.sock");
+    let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
+    let mut owner = connect_daemon(&socket, "x11-owner").await;
+    let mut sibling = connect_daemon(&socket, "x11-sibling").await;
+
+    let live = query(&mut owner, Some(DesktopSelector::Live)).await;
+    assert!(
+        live.capabilities.x11.available,
+        "{:?}",
+        live.capabilities.x11
+    );
+    let target = query(&mut owner, Some(DesktopSelector::Private)).await;
+    let other = query(&mut sibling, Some(DesktopSelector::Private)).await;
+    for desktop in [&target, &other] {
+        assert!(
+            desktop.capabilities.x11.available,
+            "{:?}",
+            desktop.capabilities.x11
+        );
+    }
+    assert_ne!(target.desktop_id, other.desktop_id);
+
+    // The fixture starts with the ambient DISPLAY. Only a successful
+    // PrepareLaunch into the target can map its X11 window there.
+    let probe = test_probe(&root, "Waldo private X11 probe");
+    let mut app = probe.launch(&ambient, &socket, &target, "x11");
+    wait_for_window(&mut owner, &target, &probe, &mut app).await;
+    let other_now = query(&mut sibling, Some(DesktopSelector::Private)).await;
+    let live_now = query(&mut owner, Some(DesktopSelector::Live)).await;
+    assert_eq!(other_now.desktop_id, other.desktop_id);
+    assert!(!has_window(&other_now, probe.name));
+    assert!(!has_window(&live_now, probe.name));
+
+    end_desktop(&mut owner, target.desktop_id).await;
+    end_desktop(&mut sibling, other.desktop_id).await;
+    assert!(!app.wait().await.success());
+}
+
+#[tokio::test]
+#[ignore = "requires the private desktop runtime and GTK 4 PyGObject"]
+async fn missing_x11_programs_leave_a_usable_wayland_desktop() {
+    let root = TestDirectory::new("wdw");
+    let ambient =
+        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+    let socket = root.0.join("controller.sock");
+    let programs = root.0.join("bin");
+    fs::create_dir(&programs).unwrap();
+    let search = env::var_os("PATH").unwrap();
+    // Restrict the daemon and its descendants, even on a host that serves X11.
+    for program in PREREQUISITES
+        .iter()
+        .map(|item| item.program)
+        .chain(["sh", "mkdir", "rm", "sleep"])
+    {
+        let executable = env::split_paths(&search)
+            .map(|directory| directory.join(program))
+            .find(|path| {
+                path.metadata().is_ok_and(|metadata| {
+                    metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+                })
+            })
+            .unwrap_or_else(|| panic!("test prerequisite {program} is missing"));
+        symlink(executable.canonicalize().unwrap(), programs.join(program)).unwrap();
+    }
+    let _daemon = Process(
+        daemon_command(&socket, &ambient)
+            .env("PATH", &programs)
+            .spawn()
+            .unwrap(),
+    );
+    let mut owner = connect_daemon(&socket, "wayland-owner").await;
+
+    let desktop = query(&mut owner, Some(DesktopSelector::Private)).await;
+    let x11 = &desktop.capabilities.x11;
+    assert!(!x11.available, "{x11:?}");
+    assert!(
+        x11.limitation
+            .as_deref()
+            .is_some_and(|reason| reason.contains("xwayland-satellite") && reason.contains("PATH")),
+        "{x11:?}"
+    );
+    let probe = test_probe(&root, "Waldo Wayland without X11");
+    let mut app = probe.launch(&ambient, &socket, &desktop, "wayland");
+    wait_for_window(&mut owner, &desktop, &probe, &mut app).await;
+
+    end_desktop(&mut owner, desktop.desktop_id).await;
+    assert!(!app.wait().await.success());
+}
+
+#[tokio::test]
+#[ignore = "requires the private desktop runtime and GTK 4 PyGObject"]
+async fn daemon_idle_override_closes_the_desktop_and_its_application() {
+    let root = TestDirectory::new("wdi-cli");
+    let ambient =
+        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+    let socket = root.0.join("controller.sock");
+    let mut daemon = Process(
+        daemon_command(&socket, &ambient)
+            .args(["--private-desktop-idle-timeout-seconds", "5"])
+            .spawn()
+            .unwrap(),
+    );
+    let mut owner = connect_daemon(&socket, "idle-owner").await;
+    let desktop = query(&mut owner, Some(DesktopSelector::Private)).await;
+    let probe = test_probe(&root, "Waldo idle desktop probe");
+    let mut app = probe.launch(&ambient, &socket, &desktop, "wayland");
+    wait_for_window(&mut owner, &desktop, &probe, &mut app).await;
+
+    // Keep the owner connected without using its desktop. The application
+    // must go while the daemon is still running.
+    assert!(!app.wait().await.success());
+    assert!(daemon.0.try_wait().unwrap().is_none());
+    eventually("the expired desktop's directory to go", || {
+        fs::read_dir(root.0.join("desktops"))
+            .ok()?
+            .next()
+            .is_none()
+            .then_some(())
+    })
+    .await;
+    let live = query(&mut owner, Some(DesktopSelector::Live)).await;
+    assert!(
+        live.desktops
+            .iter()
+            .all(|entry| entry.id != desktop.desktop_id)
+    );
 }

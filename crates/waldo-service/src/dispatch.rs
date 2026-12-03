@@ -51,8 +51,13 @@ pub(crate) async fn dispatch(
                 Err(error) => return error_response(request_id, error),
             };
             let inspector = std::sync::Arc::clone(&desktop.inspector);
+            let live = desktop.id == state.desktops.live().id;
             let mut snapshot = match tokio::task::spawn_blocking(move || {
-                inspector.inspect(request.include_windows)
+                if live {
+                    inspector.inspect_for_query(request.include_windows)
+                } else {
+                    inspector.inspect(request.include_windows)
+                }
             })
             .await
             {
@@ -69,7 +74,7 @@ pub(crate) async fn dispatch(
                 &mut snapshot.capabilities,
                 &state.connected_capabilities(&desktop),
             );
-            if desktop.id != state.desktops.live().id {
+            if !live {
                 snapshot.capabilities.x11 = desktop.capabilities.x11.clone();
             }
             let controller = state.controller.lock().await;

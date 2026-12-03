@@ -70,6 +70,11 @@ pub fn active_keyboard_layout(
 /// Read-only desktop discovery seam used by the controller service.
 pub trait SessionInspector: Send + Sync {
     fn inspect(&self, include_windows: bool) -> Result<NiriSnapshot, InspectionError>;
+
+    /// Inspects the live desktop for Query, including its current X11 support.
+    fn inspect_for_query(&self, include_windows: bool) -> Result<NiriSnapshot, InspectionError> {
+        self.inspect(include_windows)
+    }
 }
 
 /// Direct inspector for one desktop's Niri IPC socket and Wayland registry.
@@ -109,22 +114,8 @@ impl NiriInspector {
             .get(usize::from(keyboard.current_idx))
             .cloned();
 
-        let mut capabilities = discovered_capabilities(&version, &protocols);
-        capabilities.x11 = match self.endpoints.niri_x11_display() {
-            Ok(Some(_)) => BackendCapability {
-                available: true,
-                version: None,
-                limitation: None,
-            },
-            Ok(None) => BackendCapability::unavailable(
-                "Niri has no X11 listener for this desktop; it needs xwayland-satellite with on-demand activation support",
-            ),
-            Err(error) => BackendCapability::unavailable(format!(
-                "could not discover Niri's X11 display: {error}"
-            )),
-        };
         Ok(NiriSnapshot {
-            capabilities,
+            capabilities: discovered_capabilities(&version, &protocols),
             profile: CompatibilityProfile {
                 waldo_version: env!("CARGO_PKG_VERSION").to_owned(),
                 niri_version: Some(version),
@@ -149,6 +140,24 @@ impl NiriInspector {
 impl SessionInspector for NiriInspector {
     fn inspect(&self, include_windows: bool) -> Result<NiriSnapshot, InspectionError> {
         Self::inspect(self, include_windows)
+    }
+
+    fn inspect_for_query(&self, include_windows: bool) -> Result<NiriSnapshot, InspectionError> {
+        let mut snapshot = self.inspect(include_windows)?;
+        snapshot.capabilities.x11 = match self.endpoints.niri_x11_display() {
+            Ok(Some(_)) => BackendCapability {
+                available: true,
+                version: None,
+                limitation: None,
+            },
+            Ok(None) => BackendCapability::unavailable(
+                "Niri has no X11 listener for this desktop; it needs xwayland-satellite with on-demand activation support",
+            ),
+            Err(error) => BackendCapability::unavailable(format!(
+                "could not discover Niri's X11 display: {error}"
+            )),
+        };
+        Ok(snapshot)
     }
 }
 
