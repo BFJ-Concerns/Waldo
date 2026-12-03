@@ -164,7 +164,7 @@ pub(crate) async fn dispatch(
             }
         }
         ClientMessage::PrepareLaunch { request, .. } => {
-            match state.prepare_launch(request.desktop_id, peer_process) {
+            match state.prepare_launch(request.desktop_id, peer_process).await {
                 Ok(result) => ServerMessage::LaunchPrepared { request_id, result },
                 Err(error) => error_response(request_id, error),
             }
@@ -215,7 +215,7 @@ async fn stop(
     for cleanup in &cleanups {
         // A desktop ended while its driver was stopping is no longer
         // served, and its own end released what it held.
-        if let Some(desktop) = state.desktops.get(cleanup.desktop()) {
+        if let Some(desktop) = state.desktops.use_desktop(cleanup.desktop()) {
             limitations.extend(desktop.release_held_input(cleanup));
         }
         let stopped = state

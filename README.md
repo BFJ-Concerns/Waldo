@@ -157,9 +157,9 @@ installer's.
 - Niri is the only supported compositor so far (see [Roadmap](#roadmap)),
   and Claude Code the only fully supported agent; Codex support is
   best-effort.
-- Waldo drives your live session in the foreground, with one driver at a
-  time. It cannot create a nested, headless or private desktop, or send
-  input to an application in the background.
+- Waldo drives applications in the foreground, with one driver per desktop.
+  Query reports whether the controller can serve a private desktop and why
+  when it cannot.
 - It is a supervised development tool for your own machine, not for
   unattended operation or a shared workstation, and there are no packaged
   releases yet.

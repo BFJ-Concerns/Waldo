@@ -116,6 +116,28 @@ supports; an inconclusive result can accompany a dispatched action. Batches
 stop at a failed or unverifiable execution boundary and do not roll back
 earlier actions. An indeterminate receipt means an action may have executed.
 
+## Schema majors
+
+The controller and every client name the protocol's schema major when they
+connect, and `waldo schema` prints it as `schema_major`. The controller
+serves only a client that names its own major; any other gets an
+`incompatible_schema` error that gives both numbers. `./install-local`
+installs both ends together, so that error means one of them is still
+running from an earlier build: start a new agent session, so that it
+launches the installed MCP server, or restart the controller with
+`systemctl --user restart waldod`.
+
+A request document you kept under an earlier major may need changing before
+the CLI replays it as it first ran. Each major says here what it changed and
+what to do:
+
+- **Major 3** names desktops on the wire. Observe and Query results say
+  which desktop they describe, Query lists every desktop the controller
+  serves, and Observe, Query and Handover requests can name one. EndDesktop
+  and PrepareLaunch also name a desktop. A request document kept under
+  major 2 needs no change. Observe and Query without a desktop still select
+  the live desktop under major 3.
+
 ## Scope and limits
 
 Waldo drives the Niri session its environment names: the compositor reached
@@ -123,15 +145,19 @@ through `NIRI_SOCKET` and `WAYLAND_DISPLAY`, and the controller socket under
 `XDG_RUNTIME_DIR`. Query reports which backends are available and, for each
 unavailable one, its `limitation`.
 
-- A private desktop is a nested compositor Waldo runs beside the session for
-  one client. Query's `private_desktop` capability says whether this
-  controller can run one and, when it cannot, why. A second controller can
-  serve another session only by starting
-  `waldod` under that session's environment and pointing clients at its socket
-  with `--socket` or `WALDO_SOCKET_PATH`.
-  `scripts/verify-transformed-output.py` sets up a disposable nested Niri this
-  way for one regression test; it is a test harness, not a supported session
-  lifecycle.
+- A private desktop runs Niri on an off-screen Xvfb display, with its own
+  Wayland output, input seat, D-Bus session bus and accessibility bus. It
+  requires Niri, Xvfb, D-Bus with the AT-SPI bus service installed, and a
+  running systemd user manager to contain the desktop's processes. Query's
+  `private_desktop` capability reports missing executables or a user manager
+  Waldo cannot reach. Startup checks that the accessibility bus answers.
+  Applications launched through Waldo use a disposable home directory for
+  their profiles, which is removed when the desktop ends.
+- A private desktop stays open for two hours after its last use, including
+  after Stop releases its driving lease. Requests and batches keep it open
+  while they run. Ending the desktop closes its applications and their
+  child processes. If the controller exits abruptly, a separate supervisor
+  closes the desktop and removes its runtime directory.
 - On each desktop, operation is foreground-only and single-driver. One
   connection holds a desktop's driving lease, and pointer, keyboard and
   clipboard input land on that desktop's foreground; only window and

@@ -305,7 +305,32 @@ wait_for_controller() {
 # model's words: an image content block delivered inside an Observe tool
 # result, with the observation's delivered_as_content flag, is the proof;
 # the completion marker only shows the turn ran to its end.
-proof_prompt='Query Waldo to choose one available output, call Waldo Observe exactly once on that output, then reply with MCP_IMAGE_PROOF_OK. Do not call Act or any mutating tool.'
+#
+# Both calls name the live desktop, the one whose Query result the installer
+# records as the environment, so the desktop the turn proves is the desktop
+# recorded: a call naming no desktop reaches a private one instead. The prompt
+# gives each request whole because the turn must not depend on the agent
+# having read the skill, and it tells the agent what the judges count so that
+# it neither repeats a failed Observe nor ends with Stop.
+#
+# read takes the text with no external command; it returns non-zero on
+# reaching the end of the here-document, which is the only way it finishes.
+read -r -d '' proof_prompt <<'PROMPT' || true
+You are running one step of Waldo's installer: a check that this agent can load the Waldo plugin, reach the controller, and receive a screenshot inside a tool result. The installer judges the check from the record of your tool calls, not from your reply.
+
+The check is about the operator's live desktop, the Niri session the installer is running in. The installer records that desktop's outputs, keyboard layout and capabilities as the environment this turn proved, so both calls below name the live desktop. A private desktop is the usual place to work, but here it would start a desktop nobody needs and prove nothing about the one being recorded.
+
+Make two Waldo tool calls:
+
+1. Query the live desktop for its outputs:
+   {"include_windows":false,"desktop":{"type":"live"}}
+2. Observe one of the outputs that Query listed. Any one will do. Send this request with the id Query gave for that output as output_id:
+   {"source":{"type":"output","output_id":"<output id>"},"include_accessibility":false,"desktop":{"type":"live"}}
+
+The check passes only when the turn holds exactly one Observe call and no Act or Stop call. So call Observe only once, and end without calling Stop: two read-only calls leave no held input and no lease to release.
+
+When Observe has returned its screenshot, reply with MCP_IMAGE_PROOF_OK and nothing else. The installer reads that marker only as a sign that the turn ran to its end. If either call is refused or fails, do not repeat it: reply with one sentence naming the call and the error it returned, and leave the marker out.
+PROMPT
 
 # Claude Code's stream-json transcript: the init event lists loaded plugins
 # and connected MCP servers, tool calls are assistant tool_use blocks named

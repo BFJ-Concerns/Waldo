@@ -23,11 +23,15 @@
 use std::{
     env,
     error::Error,
-    fmt, fs, io,
+    fmt, io,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    sync::Mutex,
 };
 
+mod display;
+mod runtime;
+
+use runtime::Runtime;
 use waldo_endpoints::DesktopEndpoints;
 use waldo_protocol::LaunchEnvironment;
 
@@ -56,6 +60,18 @@ pub const PREREQUISITES: &[Prerequisite] = &[
         program: "dbus-daemon",
         purpose: "the private desktop's own session bus",
     },
+    Prerequisite {
+        program: "systemd-run",
+        purpose: "starting the desktop in a scope of its own",
+    },
+    Prerequisite {
+        program: "systemctl",
+        purpose: "ending the desktop's scope",
+    },
+    Prerequisite {
+        program: "busctl",
+        purpose: "placing launched applications in the desktop's scope",
+    },
 ];
 
 /// The prerequisites not found on `PATH`.
@@ -64,7 +80,14 @@ pub fn missing_prerequisites() -> Vec<&'static Prerequisite> {
     PREREQUISITES
         .iter()
         .filter(|prerequisite| {
-            !env::split_paths(&path).any(|directory| directory.join(prerequisite.program).is_file())
+            !env::split_paths(&path).any(|directory| {
+                directory
+                    .join(prerequisite.program)
+                    .metadata()
+                    .is_ok_and(|metadata| {
+                        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+                    })
+            })
         })
         .collect()
 }
@@ -73,7 +96,7 @@ pub fn missing_prerequisites() -> Vec<&'static Prerequisite> {
 pub fn limitation() -> Option<String> {
     let missing = missing_prerequisites();
     if missing.is_empty() {
-        return None;
+        return runtime::manager_limitation();
     }
     let named: Vec<_> = missing
         .iter()
@@ -88,8 +111,8 @@ pub fn limitation() -> Option<String> {
 /// What one private desktop is started with.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DesktopSpec {
-    /// A directory for this desktop alone, created by the caller with
-    /// owner-only permissions. Its sockets, generated compositor
+    /// A fresh directory for this desktop alone, under an existing
+    /// owner-only parent. It is created with owner-only permissions. Its sockets, generated compositor
     /// configuration and logs live here, and it is the desktop's
     /// `XDG_RUNTIME_DIR`.
     pub directory: PathBuf,
@@ -157,20 +180,33 @@ const FOREIGN_DESKTOP_VARIABLES: &[&str] = &[
     "DISPLAY",
     "XAUTHORITY",
     "AT_SPI_BUS_ADDRESS",
+    "DBUS_STARTER_ADDRESS",
+    "DBUS_STARTER_BUS_TYPE",
+    "SESSION_MANAGER",
+    "DESKTOP_STARTUP_ID",
+    "XDG_ACTIVATION_TOKEN",
+];
+
+/// The nested session uses a disposable home. Unset overrides that would
+/// otherwise put applications back in the operator's existing profiles.
+const USER_DIRECTORY_OVERRIDES: &[&str] = &[
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
 ];
 
 /// One running private desktop and every process that belongs to it.
 #[derive(Debug)]
 pub struct PrivateDesktop {
-    directory: PathBuf,
+    runtime: Runtime,
     endpoints: DesktopEndpoints,
-    launched: Mutex<Vec<u32>>,
 }
 
 impl PrivateDesktop {
     /// Starts the desktop's processes and returns once its compositor
-    /// answers on its Wayland and IPC sockets with its output in place and
-    /// its session bus accepts connections.
+    /// exposes its Wayland socket and configured output through IPC, and
+    /// its accessibility bus answers through the private session bus.
     ///
     /// A new window opens at the full width of the output, and the output
     /// has the size the spec names at scale 1.
@@ -179,18 +215,13 @@ impl PrivateDesktop {
         if !missing.is_empty() {
             return Err(StartError::MissingPrerequisites(missing));
         }
-        Err(StartError::Process {
-            program: "niri",
-            detail: format!(
-                "this build does not yet start a compositor in {}",
-                spec.directory.display()
-            ),
-        })
+        let (runtime, endpoints) = Runtime::start(spec)?;
+        Ok(Self { runtime, endpoints })
     }
 
     /// The directory the desktop was started in.
     pub fn directory(&self) -> &Path {
-        &self.directory
+        self.runtime.directory()
     }
 
     /// Where the desktop's compositor, Niri IPC and session bus are reached.
@@ -205,81 +236,80 @@ impl PrivateDesktop {
     /// use under this environment fails to start; it never opens on the
     /// live desktop.
     pub fn launch_environment(&self) -> LaunchEnvironment {
-        let mut environment = LaunchEnvironment {
-            unset: FOREIGN_DESKTOP_VARIABLES
-                .iter()
-                .map(|name| (*name).to_owned())
-                .collect(),
-            ..LaunchEnvironment::default()
-        };
-        let mut set = |name: &str, value: String| {
-            environment.set.insert(name.to_owned(), value);
-        };
-        set(
-            "XDG_RUNTIME_DIR",
-            self.directory.to_string_lossy().into_owned(),
-        );
-        // Absent endpoints are named in `unset`, so the launching shell's
-        // own value never stands in for one this desktop lacks.
-        match self.endpoints.wayland_socket() {
-            Ok(socket) => set("WAYLAND_DISPLAY", socket.to_string_lossy().into_owned()),
-            Err(_) => environment.unset.push("WAYLAND_DISPLAY".to_owned()),
-        }
-        match self.endpoints.niri_socket() {
-            Ok(socket) => set("NIRI_SOCKET", socket.to_string_lossy().into_owned()),
-            Err(_) => environment.unset.push("NIRI_SOCKET".to_owned()),
-        }
-        match self.endpoints.session_bus() {
-            Ok(address) => set("DBUS_SESSION_BUS_ADDRESS", address.to_owned()),
-            Err(_) => environment
-                .unset
-                .push("DBUS_SESSION_BUS_ADDRESS".to_owned()),
-        }
-        environment
+        launch_environment(self.directory(), &self.endpoints)
     }
 
     /// Records a process launched into this desktop, so that ending the
     /// desktop ends it too. `process` is the identifier the kernel reported
     /// for the launcher's own connection, which the launched program keeps.
-    pub fn adopt_launched(&self, process: u32) {
-        self.launched
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(process);
+    pub fn adopt_launched(&self, process: u32) -> io::Result<()> {
+        self.runtime.attach(process)
     }
 
-    /// Ends every application launched in the desktop, then its compositor,
-    /// buses and display, and removes its directory. Returns a payload-free
+    /// Stops the desktop's applications, compositor, buses and display as
+    /// one scope, then removes its directory. Returns a payload-free
     /// reason when something of the desktop could not be ended.
     pub fn end(self) -> Option<String> {
-        fs::remove_dir_all(&self.directory)
-            .err()
-            .filter(|error| error.kind() != io::ErrorKind::NotFound)
-            .map(|error| format!("the private desktop's directory was not removed: {error}"))
+        self.runtime.end()
     }
+}
+
+fn launch_environment(directory: &Path, endpoints: &DesktopEndpoints) -> LaunchEnvironment {
+    let mut environment = LaunchEnvironment {
+        unset: FOREIGN_DESKTOP_VARIABLES
+            .iter()
+            .chain(USER_DIRECTORY_OVERRIDES)
+            .map(|name| (*name).to_owned())
+            .collect(),
+        ..LaunchEnvironment::default()
+    };
+    let mut set = |name: &str, value: String| {
+        environment.set.insert(name.to_owned(), value);
+    };
+    set("XDG_RUNTIME_DIR", directory.to_string_lossy().into_owned());
+    set(
+        "HOME",
+        directory.join("home").to_string_lossy().into_owned(),
+    );
+    // Absent endpoints are named in `unset`, so the launching shell's
+    // own value never stands in for one this desktop lacks.
+    match endpoints.wayland_socket() {
+        Ok(socket) => set("WAYLAND_DISPLAY", socket.to_string_lossy().into_owned()),
+        Err(_) => environment.unset.push("WAYLAND_DISPLAY".to_owned()),
+    }
+    match endpoints.niri_socket() {
+        Ok(socket) => set("NIRI_SOCKET", socket.to_string_lossy().into_owned()),
+        Err(_) => environment.unset.push("NIRI_SOCKET".to_owned()),
+    }
+    match endpoints.session_bus() {
+        Ok(address) => set("DBUS_SESSION_BUS_ADDRESS", address.to_owned()),
+        Err(_) => environment
+            .unset
+            .push("DBUS_SESSION_BUS_ADDRESS".to_owned()),
+    }
+    environment
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::path::Path;
 
     use waldo_endpoints::DesktopEndpoints;
 
-    use super::{DesktopSpec, PREREQUISITES, PrivateDesktop, StartError, limitation};
+    use super::{
+        DesktopSpec, PREREQUISITES, PrivateDesktop, StartError, launch_environment,
+        missing_prerequisites,
+    };
 
     #[test]
     fn a_launched_program_is_given_this_desktop_and_no_route_to_another() {
-        let desktop = PrivateDesktop {
-            directory: "/run/user/1000/waldo/desktops/2".into(),
-            endpoints: DesktopEndpoints::new(
-                "/run/user/1000/waldo/desktops/2/wayland-1".into(),
-                "/run/user/1000/waldo/desktops/2/niri.sock".into(),
-                "unix:path=/run/user/1000/waldo/desktops/2/bus".into(),
-            ),
-            launched: Mutex::new(Vec::new()),
-        };
-
-        let environment = desktop.launch_environment();
+        let directory = Path::new("/run/user/1000/waldo/desktops/2");
+        let endpoints = DesktopEndpoints::new(
+            directory.join("wayland-1"),
+            directory.join("niri.sock"),
+            "unix:path=/run/user/1000/waldo/desktops/2/bus".into(),
+        );
+        let environment = launch_environment(directory, &endpoints);
 
         assert_eq!(
             environment.set["WAYLAND_DISPLAY"],
@@ -293,7 +323,19 @@ mod tests {
             environment.set["DBUS_SESSION_BUS_ADDRESS"],
             "unix:path=/run/user/1000/waldo/desktops/2/bus"
         );
-        for foreign in ["WAYLAND_SOCKET", "DISPLAY", "AT_SPI_BUS_ADDRESS"] {
+        assert_eq!(
+            environment.set["HOME"],
+            "/run/user/1000/waldo/desktops/2/home"
+        );
+        for foreign in [
+            "WAYLAND_SOCKET",
+            "DISPLAY",
+            "AT_SPI_BUS_ADDRESS",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_STATE_HOME",
+        ] {
             assert!(environment.unset.iter().any(|name| name == foreign));
             assert!(!environment.set.contains_key(foreign));
         }
@@ -301,10 +343,11 @@ mod tests {
 
     #[test]
     fn a_missing_program_is_named_with_what_it_is_for() {
-        let Some(reason) = limitation() else {
+        if missing_prerequisites().is_empty() {
             // Every prerequisite is installed here; nothing is missing to name.
             return;
-        };
+        }
+        let reason = super::limitation().unwrap();
         assert!(
             PREREQUISITES
                 .iter()
@@ -316,7 +359,7 @@ mod tests {
 
     #[test]
     fn a_machine_without_the_prerequisites_refuses_to_start_and_names_them() {
-        if limitation().is_none() {
+        if missing_prerequisites().is_empty() {
             return;
         }
         let error = PrivateDesktop::start(&DesktopSpec::in_directory("/nonexistent")).unwrap_err();
