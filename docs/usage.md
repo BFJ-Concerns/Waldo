@@ -185,11 +185,11 @@ unavailable one, its `limitation`.
   service shows in Query within about a minute.
   Applications launched through Waldo use a disposable home directory for
   their profiles, which is removed when the desktop ends.
-- A private desktop stays open for two hours after its last use, including
-  after Stop releases its driving lease. Requests and batches keep it open
-  while they run. The controller checks for stopped compositors about
-  every half minute and begins closing their desktops. Until closing
-  begins, the owner's requests for `private` can return retryable
+- A private desktop's two-hour idle timeout starts after its last request
+  or batch finishes. Stop releases the driving lease and leaves the desktop
+  open. The controller checks for stopped compositors about every half
+  minute and begins closing their desktops, cancelling any active batch.
+  Until closing begins, the owner's requests for `private` can return retryable
   `unknown_desktop`. Once closing begins, the owner's next request for
   `private` starts a replacement, even while the old desktop's
   applications and their child processes are still shutting down. If the

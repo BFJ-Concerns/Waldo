@@ -493,12 +493,13 @@ impl Desktops {
         let mut ending = self.ending_desktops();
         let mut ended = Vec::new();
         private.retain(|_, desktop| {
-            // Resolution and removal take the same registry lock. Any
-            // request that resolved the desktop holds a reference until
-            // it has updated last_used and finished using the backends.
-            let ready_to_end = Arc::strong_count(desktop) == 1
-                && (!desktop.is_running()
-                    || now.saturating_duration_since(*desktop.last_used()) >= timeout);
+            // A request holds a reference until it finishes and updates
+            // last_used. This protects against idle expiry. A stopped
+            // desktop begins ending even with an active batch, which the
+            // ordered end cancels before cleaning up.
+            let ready_to_end = !desktop.is_running()
+                || (Arc::strong_count(desktop) == 1
+                    && now.saturating_duration_since(*desktop.last_used()) >= timeout);
             if ready_to_end {
                 ended.push(Arc::clone(desktop));
                 ending.insert(desktop.id, Arc::clone(desktop));
@@ -807,15 +808,9 @@ mod tests {
         let in_use = desktops.use_desktop(private).unwrap();
         running.store(false, Ordering::Relaxed);
         assert!(desktops.use_desktop(private).is_none());
-        assert!(
-            desktops
-                .take_unused(Instant::now(), PRIVATE_DESKTOP_IDLE_TIMEOUT)
-                .is_empty()
-        );
-        drop(in_use);
-
         let ended = desktops.take_unused(Instant::now(), PRIVATE_DESKTOP_IDLE_TIMEOUT);
         assert_eq!(ended.len(), 1);
+        drop(in_use);
         assert_eq!(ended[0].id, private);
         assert_eq!(*ended[0].last_used(), first_use);
         assert!(desktops.use_desktop(private).is_none());

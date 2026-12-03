@@ -830,7 +830,7 @@ mod tests {
             pin::{Pin, pin},
             sync::{
                 Arc,
-                atomic::{AtomicUsize, Ordering},
+                atomic::{AtomicBool, AtomicUsize, Ordering},
             },
             task::Poll,
             time::Duration,
@@ -875,7 +875,10 @@ mod tests {
             backends
         }
 
-        struct TestHost(Arc<ReleaseCount>);
+        struct TestHost {
+            releases: Arc<ReleaseCount>,
+            running: Arc<AtomicBool>,
+        }
 
         impl PrivateDesktopHost for TestHost {
             fn capability(&self) -> BackendCapability {
@@ -888,15 +891,19 @@ mod tests {
 
             fn stand_up(&self) -> Result<StoodUpDesktop, ProtocolError> {
                 Ok(StoodUpDesktop {
-                    backends: backends(&self.0),
-                    running: Box::new(TestDesktop),
+                    backends: backends(&self.releases),
+                    running: Box::new(TestDesktop(self.running.clone())),
                 })
             }
         }
 
-        struct TestDesktop;
+        struct TestDesktop(Arc<AtomicBool>);
 
         impl RunningPrivateDesktop for TestDesktop {
+            fn is_running(&mut self) -> bool {
+                self.0.load(Ordering::Relaxed)
+            }
+
             fn launch_environment(&self) -> LaunchEnvironment {
                 unreachable!("this test launches no applications")
             }
@@ -917,11 +924,11 @@ mod tests {
             }
         }
 
-        async fn assert_pending(mut response: Pin<&mut impl Future>) {
+        async fn assert_pending(mut operation: Pin<&mut impl Future>) {
             poll_fn(|cx| {
                 assert!(
-                    response.as_mut().poll(cx).is_pending(),
-                    "controller replied before the lease could finish"
+                    operation.as_mut().poll(cx).is_pending(),
+                    "operation completed while execution was still held"
                 );
                 Poll::Ready(())
             })
@@ -947,7 +954,10 @@ mod tests {
             let state = ServiceState::new(
                 Duration::from_secs(30),
                 backends(&Arc::new(ReleaseCount::default())),
-                Arc::new(TestHost(releases.clone())),
+                Arc::new(TestHost {
+                    releases: releases.clone(),
+                    running: Arc::new(AtomicBool::new(true)),
+                }),
             );
             let owner = state.controller.lock().await.connect();
             let operator = state.controller.lock().await.connect();
@@ -1028,6 +1038,46 @@ mod tests {
                 },
             )
             .await;
+            assert_eq!(releases.0.load(Ordering::Relaxed), 1);
+        }
+
+        #[tokio::test]
+        async fn the_sweep_cancels_active_execution_on_a_stopped_desktop() {
+            let releases = Arc::new(ReleaseCount::default());
+            let running = Arc::new(AtomicBool::new(true));
+            let state = ServiceState::new(
+                Duration::from_secs(30),
+                backends(&Arc::new(ReleaseCount::default())),
+                Arc::new(TestHost {
+                    releases: releases.clone(),
+                    running: running.clone(),
+                }),
+            );
+            let owner = state.controller.lock().await.connect();
+            // Act holds this reference until it finishes using the backends.
+            let desktop = state
+                .select_desktop(Some(DesktopSelector::Private), owner)
+                .await
+                .unwrap();
+            let act = state
+                .controller
+                .lock()
+                .await
+                .begin_execution(desktop.id, owner, state.elapsed())
+                .unwrap();
+
+            running.store(false, Ordering::Relaxed);
+            let mut sweep = pin!(state.reap_unused_desktops());
+            assert_pending(sweep.as_mut()).await;
+            assert!(act.cancellation().is_cancelled());
+            assert!(!state.controller.lock().await.serves_desktop(desktop.id));
+            assert_eq!(releases.0.load(Ordering::Relaxed), 0);
+
+            state.finish_execution(owner).await;
+            drop(desktop);
+            tokio::time::timeout(Duration::from_secs(5), sweep)
+                .await
+                .expect("the desktop sweep did not finish");
             assert_eq!(releases.0.load(Ordering::Relaxed), 1);
         }
 
