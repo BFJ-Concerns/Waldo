@@ -155,37 +155,56 @@ fn additive_result_fields_are_ignored_by_older_readers() {
     );
 }
 
+/// The `type` of each message a published message schema allows, in order.
+fn message_types(messages: &serde_json::Value) -> Vec<&str> {
+    messages["oneOf"]
+        .as_array()
+        .expect("a message schema is a oneOf of its messages")
+        .iter()
+        .map(|message| {
+            message["properties"]["type"]["const"]
+                .as_str()
+                .expect("every message names its type")
+        })
+        .collect()
+}
+
 #[test]
 fn published_schema_names_every_top_level_operation() {
     let schema = published_schema();
     let encoded = serde_json::to_string(&schema).unwrap();
 
     assert_eq!(schema.schema_major, waldo_protocol::SCHEMA_MAJOR_VERSION);
-    for operation in [
-        "hello",
-        "observe",
-        "act",
-        "query",
-        "stop",
-        "handover",
-        "end_desktop",
-        "prepare_launch",
-    ] {
-        assert!(encoded.contains(operation), "schema omitted {operation}");
-    }
-    for result in [
-        "connected",
-        "observed",
-        "acted",
-        "queried",
-        "stopped",
-        "handed_over",
-        "desktop_ended",
-        "launch_prepared",
-        "error",
-    ] {
-        assert!(encoded.contains(result), "schema omitted {result}");
-    }
+    let value = serde_json::to_value(&schema).unwrap();
+    assert_eq!(
+        message_types(&value["client_messages"]),
+        [
+            "hello",
+            "observe",
+            "act",
+            "query",
+            "stop",
+            "handover",
+            "list_desktops",
+            "end_desktop",
+            "prepare_launch",
+        ]
+    );
+    assert_eq!(
+        message_types(&value["server_messages"]),
+        [
+            "connected",
+            "observed",
+            "acted",
+            "queried",
+            "stopped",
+            "handed_over",
+            "desktops",
+            "desktop_ended",
+            "launch_prepared",
+            "error",
+        ]
+    );
     for evidence in [
         "application_outcome",
         "completion_evidence",
