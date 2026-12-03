@@ -9,12 +9,11 @@ use crate::tools::ToolResult;
 use waldo_socket::TransportError;
 
 /// Renders a controller response as an MCP tool result. `isError` is set for
-/// a protocol error, a batch that did not complete, a Stop whose clean-up
-/// left desktop state unrestored, and an observation image that could not
+/// a protocol error, a batch that did not complete, unfinished desktop or
+/// lease cleanup, and an observation image that could not
 /// be presented; an inconclusive application outcome on a completed batch
 /// is not an error. The structured content is the controller's whole
-/// response either way, so a Stop's released session and clean-up
-/// limitation stay readable beside the error flag.
+/// response either way, including any cleanup limitation.
 pub(crate) fn tool_response(mut response: ServerMessage, max_edge: NonZeroU32) -> Value {
     if let ServerMessage::Error { error, .. } = &response {
         return tool_failure(error.clone());
@@ -24,10 +23,12 @@ pub(crate) fn tool_response(mut response: ServerMessage, max_edge: NonZeroU32) -
         &response,
         ServerMessage::Acted { result, .. } if result.stop_reason != StopReason::Completed
     );
-    let cleanup_failed = matches!(
-        &response,
-        ServerMessage::Stopped { result, .. } if result.cleanup_limitation.is_some()
-    );
+    let cleanup_failed = match &response {
+        ServerMessage::Stopped { result, .. } => result.cleanup_limitation.is_some(),
+        ServerMessage::HandedOver { result, .. } => result.cleanup_limitation.is_some(),
+        ServerMessage::DesktopEnded { result, .. } => result.cleanup_limitation.is_some(),
+        _ => false,
+    };
     let presentation = present_response_images(&mut response, max_edge);
     let mut response = serde_json::to_value(response).expect("controller responses serialise");
     if let Err(error) = &presentation {
@@ -311,6 +312,26 @@ mod tests {
             unrestored["structuredContent"]["result"]["cleanup_limitation"],
             "clipboard mutation is blocked until exact restoration succeeds"
         );
+    }
+
+    #[test]
+    fn an_end_or_handover_with_unfinished_cleanup_is_a_tool_error() {
+        let edge = std::num::NonZeroU32::new(64).unwrap();
+        for mut response in [
+            json!({"type": "desktop_ended", "request_id": 9, "result": {"desktop_id": 2}}),
+            json!({"type": "handed_over", "request_id": 9, "result": {
+                "previous_session": 3, "driving_session": 4, "owner": 5
+            }}),
+        ] {
+            let clean =
+                super::tool_response(serde_json::from_value(response.clone()).unwrap(), edge);
+            assert!(clean.get("isError").is_none());
+            response["result"]["cleanup_limitation"] = json!("cleanup incomplete");
+            let unfinished =
+                super::tool_response(serde_json::from_value(response.clone()).unwrap(), edge);
+            assert_eq!(unfinished["isError"], true);
+            assert_eq!(unfinished["structuredContent"], response);
+        }
     }
 
     #[test]
