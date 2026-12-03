@@ -50,10 +50,18 @@ on. Every Query result and observation carries the `desktop_id` it describes.
 Output, workspace, window and accessibility element identifiers belong to the
 desktop that reported them and mean nothing on another.
 
-When Waldo cannot start a private desktop, the request is refused with what
-the machine lacks, and `capabilities.private_desktop` in any Query reports the
-same. Tell the operator rather than moving the task to the live desktop on
-your own.
+Not every installation can run a private desktop. Where this one cannot, a
+request naming `private` is refused with the reason, and
+`capabilities.private_desktop` in a Query of the live desktop reports the
+same; that Query only reads, and disturbs nothing of the operator's. The task
+does not then move to the live desktop on your own decision: acting there
+takes over the operator's screen, pointer, keyboard focus and clipboard,
+perhaps while they are using them, so whether the task is worth that is
+theirs to say. Tell the operator what Waldo reported and that the task can be
+done on their live desktop if they want it there, and work there once they
+say so. They have already said so when their request, or a standing
+instruction of theirs, put the work on their own desktop or allowed the live
+desktop where no private one can be had.
 
 ## Control loop
 
