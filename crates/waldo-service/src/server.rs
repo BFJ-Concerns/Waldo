@@ -15,7 +15,7 @@ use tokio::{
     task::JoinSet,
 };
 use waldo_action::ActionExecutor;
-use waldo_controller::Controller;
+use waldo_controller::{Controller, DrivingSession, LeaseEnding, LeaseError, SessionCleanup};
 use waldo_niri::SessionInspector;
 use waldo_protocol::{
     Capabilities, ClientMessage, ProtocolError, RequestId, SCHEMA_MAJOR_VERSION, ServerMessage,
@@ -36,6 +36,9 @@ pub(crate) struct ServiceState {
     pub controller: Mutex<Controller>,
     pub desktops: Desktops,
     execution_quiesced: Notify,
+    /// Woken whenever a lease ending is consumed, for callers waiting on an
+    /// ending another caller holds.
+    lease_ending_finished: Notify,
     shutdown: watch::Sender<bool>,
     started_at: Instant,
 }
@@ -53,6 +56,7 @@ impl ServiceState {
             controller: Mutex::new(controller),
             desktops,
             execution_quiesced: Notify::new(),
+            lease_ending_finished: Notify::new(),
             shutdown,
             started_at: Instant::now(),
         }
@@ -87,23 +91,77 @@ impl ServiceState {
         self.execution_quiesced.notify_waiters();
     }
 
-    pub async fn wait_for_execution(&self, connection: waldo_protocol::ConnectionId) {
+    /// Waits until no batch runs on the desktop.
+    pub async fn wait_for_execution(&self, desktop: waldo_protocol::DesktopId) {
         loop {
             let notified = self.execution_quiesced.notified();
-            if !self
-                .controller
-                .lock()
-                .await
-                .execution_in_progress(connection)
-            {
+            if !self.controller.lock().await.execution_on(desktop) {
                 return;
             }
             notified.await;
         }
     }
 
-    /// Restores backend state before each expired driving lease releases
-    /// its desktop's authority.
+    /// Carries a lease's ending to its end, and returns a payload-free
+    /// reason when the desktop's state was left unrestored.
+    ///
+    /// Every end of a lease — Stop, a disconnect, idle expiry, the end of
+    /// its desktop, the controller's shutdown — comes here, in one order:
+    /// the controller grants the ending, the lease's batch stops touching
+    /// the backends, the backends are restored under the grant (see
+    /// [`crate::desktop::Desktop::release_held_input`]), and the grant is
+    /// consumed to end the lease. A caller that finds the ending already
+    /// under way waits for it instead, and takes it over if it is abandoned
+    /// with the lease kept.
+    pub async fn end_lease(&self, mut ending: LeaseEnding) -> Option<String> {
+        loop {
+            let (desktop, session) = match ending {
+                LeaseEnding::Granted(cleanup) => {
+                    self.wait_for_execution(cleanup.desktop()).await;
+                    let limitation = self
+                        .desktops
+                        .get(cleanup.desktop())
+                        .and_then(|desktop| desktop.release_held_input(&cleanup));
+                    self.controller.lock().await.end_lease(cleanup);
+                    self.lease_ending_finished.notify_waiters();
+                    return limitation;
+                }
+                LeaseEnding::Underway { desktop, session } => (desktop, session),
+            };
+            let finished = self.lease_ending_finished.notified();
+            let next = self
+                .controller
+                .lock()
+                .await
+                .continue_lease_ending(desktop, session);
+            ending = match next {
+                None => return None,
+                Some(LeaseEnding::Underway { .. }) => {
+                    finished.await;
+                    LeaseEnding::Underway { desktop, session }
+                }
+                Some(granted) => granted,
+            };
+        }
+    }
+
+    /// Transfers a lease whose old session's cleanup ran under `cleanup`.
+    pub async fn hand_over(
+        &self,
+        cleanup: SessionCleanup,
+        target: waldo_protocol::ConnectionId,
+    ) -> Result<DrivingSession, LeaseError> {
+        let handed = self
+            .controller
+            .lock()
+            .await
+            .handover(cleanup, target, self.elapsed());
+        self.lease_ending_finished.notify_waiters();
+        handed
+    }
+
+    /// Ends each expired driving lease, restoring its desktop's backends
+    /// before the lease releases the desktop's authority.
     pub async fn cleanup_expired_lease(&self) {
         loop {
             let expired = self
@@ -114,17 +172,10 @@ impl ServiceState {
             let Some(cleanup) = expired else {
                 return;
             };
-            if let Some(desktop) = self.desktops.get(cleanup.desktop()) {
-                report_unfinished_cleanup(
-                    "expired driving lease",
-                    desktop.release_held_input(&cleanup),
-                );
-            }
-            let _ = self
-                .controller
-                .lock()
-                .await
-                .stop(cleanup.desktop(), cleanup.owner());
+            report_unfinished_cleanup(
+                "expired driving lease",
+                self.end_lease(LeaseEnding::Granted(cleanup)).await,
+            );
         }
     }
 }
@@ -280,15 +331,10 @@ impl ControllerService {
             }
         };
 
-        // Every batch is cancelled and every lease retained before the
+        // Every batch is cancelled and no new driving starts before the
         // connections are told to go: each driver's connection then ends its
-        // own lease as it quiesces.
-        {
-            let mut controller = self.state.controller.lock().await;
-            for desktop in self.state.desktops.all() {
-                let _ = controller.begin_lease_cleanup(desktop.id);
-            }
-        }
+        // own leases as it quiesces.
+        self.state.controller.lock().await.begin_shutdown();
         self.state.shutdown.send_replace(true);
         while connections.join_next().await.is_some() {}
         let live = self.state.desktops.live();
@@ -300,8 +346,8 @@ impl ControllerService {
             .lock()
             .await
             .begin_lease_cleanup(live.id);
-        if let Some(cleanup) = unquiesced {
-            report_unfinished_cleanup("controller shutdown", live.release_held_input(&cleanup));
+        if let Some(ending) = unquiesced {
+            report_unfinished_cleanup("controller shutdown", self.state.end_lease(ending).await);
         }
         for desktop in self.state.desktops.all() {
             if desktop.id == live.id {
@@ -660,29 +706,21 @@ async fn quiesce_connection(
     connection_id: waldo_protocol::ConnectionId,
     active_act: &mut Option<tokio::task::JoinHandle<Result<(), TransportError>>>,
 ) {
-    let cleanups = {
+    // The connection's leases begin ending and it is forgotten in one step,
+    // so a batch still in preflight cannot take a lease that nothing ends.
+    let endings = {
         let mut controller = state.controller.lock().await;
-        let cleanups = controller.begin_stop(connection_id).unwrap_or_default();
-        if cleanups.is_empty() {
-            let _ = controller.disconnect(connection_id);
-        }
-        cleanups
+        let endings = controller.begin_stop(connection_id).unwrap_or_default();
+        let _ = controller.disconnect(connection_id);
+        endings
     };
     if let Some(active) = active_act.take() {
         let _ = active.await;
     }
     // An unexpected request-task panic must not leave the exclusion marker set.
     state.finish_execution(connection_id).await;
-    if !cleanups.is_empty() {
-        for cleanup in &cleanups {
-            if let Some(desktop) = state.desktops.get(cleanup.desktop()) {
-                report_unfinished_cleanup(
-                    "disconnected driver",
-                    desktop.release_held_input(cleanup),
-                );
-            }
-        }
-        let _ = state.controller.lock().await.disconnect(connection_id);
+    for ending in endings {
+        report_unfinished_cleanup("disconnected driver", state.end_lease(ending).await);
     }
 }
 
