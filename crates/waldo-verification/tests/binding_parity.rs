@@ -429,6 +429,16 @@ fn normalise(value: &mut Value) {
                     *value = Value::Bool(!value.is_null());
                 }
             }
+            // A desktop's identifier is drawn from the controller's clock, so
+            // two controllers give the same desktop different ones.
+            if let Some(value) = object.get_mut("desktop_id") {
+                *value = Value::Bool(true);
+            }
+            if object.contains_key("kind")
+                && let Some(value) = object.get_mut("id")
+            {
+                *value = Value::Bool(true);
+            }
             if object.contains_key("image") && object.contains_key("coordinates") {
                 object.remove("id");
                 object.remove("image");

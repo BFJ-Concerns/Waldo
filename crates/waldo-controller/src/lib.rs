@@ -757,7 +757,9 @@ impl Controller {
     fn open_desktop(&mut self, kind: DesktopKind, owner: Option<ConnectionId>) -> DesktopId {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX));
+            .map_or(0, |since| {
+                u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+            });
         self.last_desktop = now.max(
             self.last_desktop
                 .checked_add(1)
@@ -844,7 +846,12 @@ mod tests {
 
         assert!(later.live_desktop() > *issued.last().unwrap());
         for desktop in issued {
-            assert!(!later.desktop_states().iter().any(|state| state.id == desktop));
+            assert!(
+                !later
+                    .desktop_states()
+                    .iter()
+                    .any(|state| state.id == desktop)
+            );
         }
         assert!(private > later.live_desktop());
     }
