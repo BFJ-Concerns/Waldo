@@ -134,7 +134,8 @@ unavailable one, its `limitation`.
 - A private desktop stays open for two hours after its last use, including
   after Stop releases its driving lease. Requests and batches keep it open
   while they run. Ending the desktop closes its applications and their
-  child processes.
+  child processes. If the controller exits abruptly, a separate supervisor
+  closes the desktop and removes its runtime directory.
 - On each desktop, operation is foreground-only and single-driver. One
   connection holds a desktop's driving lease, and pointer, keyboard and
   clipboard input land on that desktop's foreground; only window and

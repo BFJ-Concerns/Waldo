@@ -126,6 +126,89 @@ fn failed_start_removes_its_runtime_directory() {
     assert!(!directory.exists());
 }
 
+#[test]
+fn sigkill_of_the_controller_stops_the_desktop_and_its_detached_application() {
+    if let Some(reason) = limitation() {
+        eprintln!("private desktops unavailable: {reason}");
+        return;
+    }
+    let root = std::env::temp_dir().join(format!(
+        "wpd-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let root = TestDirectory(root);
+    let directory = root.0.join("crash");
+    let ready = root.0.join("ready");
+    let mut controller = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "serve_desktop_until_killed"])
+        .env("WALDO_TEST_CRASH_ROOT", &root.0)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let keep_open = controller.stdin.take().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let (application, descendant) = loop {
+        if let Ok(text) = fs::read_to_string(&ready)
+            && let Some((application, descendant)) = text
+                .strip_suffix('\n')
+                .and_then(|text| text.split_once(' '))
+        {
+            break (
+                application.parse::<u32>().unwrap(),
+                descendant.parse::<u32>().unwrap(),
+            );
+        }
+        if Instant::now() >= deadline || controller.try_wait().unwrap().is_some() {
+            drop(keep_open);
+            let status = controller.wait().unwrap();
+            panic!("desktop subprocess failed to start: {status}");
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+    assert!(!process_has_ended(application));
+    assert!(!process_has_ended(descendant));
+    let cgroup = fs::read_to_string(format!("/proc/{application}/cgroup")).unwrap();
+    let scope = cgroup.trim().rsplit('/').next().unwrap();
+    assert!(scope.starts_with(&format!("waldo-desktop-{}-", controller.id())));
+    controller.kill().unwrap();
+    controller.wait().unwrap();
+    drop(keep_open);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while directory.exists() || !process_has_ended(application) || !process_has_ended(descendant) {
+        if Instant::now() >= deadline {
+            let _ = Command::new("systemctl")
+                .env_remove("DBUS_SESSION_BUS_ADDRESS")
+                .args(["--user", "stop", scope])
+                .status();
+            panic!("controller death left its private desktop or application running");
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn serve_desktop_until_killed() {
+    let Some(root) = std::env::var_os("WALDO_TEST_CRASH_ROOT") else {
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    let desktop = PrivateDesktop::start(&DesktopSpec::in_directory(root.join("crash"))).unwrap();
+    let (mut application, descendant) = launch_application(&desktop);
+    fs::write(
+        root.join("ready"),
+        format!("{} {descendant}\n", application.id()),
+    )
+    .unwrap();
+    // The parent normally kills this process. A closed test pipe also lets
+    // it exit cleanly if the parent fails or times out before killing it.
+    std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).unwrap();
+    assert_eq!(desktop.end(), None);
+    application.wait().unwrap();
+}
+
 struct TestDirectory(std::path::PathBuf);
 
 impl Drop for TestDirectory {

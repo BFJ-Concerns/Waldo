@@ -1,12 +1,9 @@
 use std::{
-    fs::{self, DirBuilder, File},
+    fs::{self, File},
     io::{self, BufRead, BufReader, Write},
-    os::unix::{
-        fs::{DirBuilderExt, FileTypeExt},
-        net::UnixStream,
-    },
+    os::unix::{fs::FileTypeExt, net::UnixStream},
     path::{Path, PathBuf},
-    process::{Child, Command, Output, Stdio},
+    process::{Child, ChildStdin, Command, Output, Stdio},
     sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -27,15 +24,11 @@ pub(super) struct Runtime {
     directory: PathBuf,
     scope: String,
     children: Vec<Child>,
-    closed: bool,
+    supervisor: Option<(Child, ChildStdin)>,
 }
 
 impl Runtime {
     pub(super) fn start(spec: &DesktopSpec) -> Result<(Self, DesktopEndpoints), StartError> {
-        DirBuilder::new()
-            .mode(0o700)
-            .create(&spec.directory)
-            .map_err(|error| process_error("runtime directory", error))?;
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -48,55 +41,79 @@ impl Runtime {
                 NEXT_SCOPE.fetch_add(1, Ordering::Relaxed)
             ),
             children: Vec::new(),
-            closed: false,
+            supervisor: None,
         };
         let endpoints = runtime.start_processes(spec)?;
         Ok((runtime, endpoints))
     }
 
     fn start_processes(&mut self, spec: &DesktopSpec) -> Result<DesktopEndpoints, StartError> {
-        fs::create_dir(self.directory.join("home"))
-            .map_err(|error| process_error("runtime directory", error))?;
         let authority = self.directory.join("Xauthority");
-        let cookie =
-            display::write_authority(&authority).map_err(|error| process_error("Xvfb", error))?;
         let display_file = self.directory.join("display");
-        let mut xvfb = manager_command("systemd-run");
-        xvfb.args([
-            "--user",
-            "--scope",
-            "--quiet",
-            "--property=Delegate=yes",
-            "--property=TimeoutStopSec=5s",
-            "--unit",
-            &self.scope,
-            "Xvfb",
-            "-displayfd",
-            "1",
-            "-screen",
-            "0",
-            &format!("{}x{}x24", spec.output_width, spec.output_height),
-            "-nolisten",
-            "tcp",
-            "-auth",
-        ])
-        .arg(&authority);
-        // systemd-run needs the real user's runtime directory to reach its
+        let mut supervisor = manager_command("systemd-run");
+        supervisor
+            .args([
+                "--user",
+                "--scope",
+                "--quiet",
+                "--unit",
+                &self.scope.replace(".scope", "-supervisor.scope"),
+                "sh",
+                "-c",
+                include_str!("supervise.sh"),
+                "waldo-desktop-supervisor",
+            ])
+            .arg(&self.directory)
+            .arg(&self.scope)
+            .args([
+                "Xvfb",
+                "-displayfd",
+                "1",
+                "-screen",
+                "0",
+                &format!("{}x{}x24", spec.output_width, spec.output_height),
+                "-nolisten",
+                "tcp",
+                "-auth",
+            ])
+            .arg(&authority);
+        // systemd-run needs the user's runtime directory to reach its
         // manager. Xvfb uses no session bus or Wayland connection.
         for name in ["WAYLAND_DISPLAY", "NIRI_SOCKET"]
             .into_iter()
             .chain(FOREIGN_DESKTOP_VARIABLES.iter().copied())
         {
-            xvfb.env_remove(name);
+            supervisor.env_remove(name);
         }
-        let log = self.log_file("Xvfb")?;
-        let child = xvfb
-            .stdin(Stdio::null())
-            .stdout(File::create(&display_file).map_err(|error| process_error("Xvfb", error))?)
-            .stderr(log)
+        let mut child = supervisor
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .spawn()
-            .map_err(|error| process_error("Xvfb", error))?;
-        self.children.push(child);
+            .map_err(|error| process_error("desktop supervisor", error))?;
+        let keep_open = child.stdin.take().expect("spawned with piped stdin");
+        let mut ready = BufReader::new(child.stdout.take().expect("spawned with piped stdout"));
+        self.supervisor = Some((child, keep_open));
+        let mut line = String::new();
+        ready
+            .read_line(&mut line)
+            .map_err(|error| process_error("desktop supervisor", error))?;
+        if line != "ready\n" {
+            return Err(process_error(
+                "desktop supervisor",
+                "could not create the runtime directory",
+            ));
+        }
+        fs::create_dir(self.directory.join("home"))
+            .map_err(|error| process_error("runtime directory", error))?;
+        let cookie =
+            display::write_authority(&authority).map_err(|error| process_error("Xvfb", error))?;
+        self.supervisor
+            .as_mut()
+            .unwrap()
+            .1
+            .write_all(b"start\n")
+            .map_err(|error| process_error("desktop supervisor", error))?;
+
         let display = self.wait_for("Xvfb", |_| {
             fs::read_to_string(&display_file)
                 .ok()?
@@ -254,6 +271,16 @@ impl Runtime {
     ) -> Result<T, StartError> {
         let deadline = Instant::now() + START_TIMEOUT;
         loop {
+            if let Some((supervisor, _)) = &mut self.supervisor
+                && let Some(status) = supervisor
+                    .try_wait()
+                    .map_err(|error| process_error(program, error))?
+            {
+                return Err(process_error(
+                    program,
+                    format!("desktop supervisor exited with {status}"),
+                ));
+            }
             for child in &mut self.children {
                 if let Some(status) = child
                     .try_wait()
@@ -267,6 +294,13 @@ impl Runtime {
             }
             if let Some(value) = probe(self) {
                 return Ok(value);
+            }
+            if self.directory.join("Xvfb-exit").exists() {
+                let log = fs::read_to_string(self.directory.join("Xvfb.log")).unwrap_or_default();
+                return Err(process_error(
+                    "Xvfb",
+                    format!("display process exited: {}", log.trim()),
+                ));
             }
             if Instant::now() >= deadline {
                 let log = fs::read_to_string(self.directory.join(format!("{program}.log")))
@@ -285,42 +319,25 @@ impl Runtime {
     }
 
     fn close(&mut self) -> Option<String> {
-        if self.closed {
-            return None;
-        }
-        self.closed = true;
-        if !self.children.is_empty() {
-            let stopped = manager_command("systemctl")
-                .args(["--user", "stop", &self.scope])
-                .output();
-            // A scope with no surviving processes can already have been
-            // unloaded, including when Xvfb fails during startup.
-            let missing = stopped
-                .as_ref()
-                .is_ok_and(|output| output.status.code() == Some(5));
-            if missing {
-                for child in &mut self.children {
-                    let _ = child.kill();
-                }
-            } else if let Err(error) = checked(stopped) {
-                // Reap the children we can still reach directly if the
-                // manager stopped responding.
-                for child in &mut self.children {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-                return Some(format!(
-                    "the private desktop's scope could not be stopped: {error}"
-                ));
+        let (mut supervisor, keep_open) = self.supervisor.take()?;
+        drop(keep_open);
+        let stopped = supervisor.wait();
+        let limitation = match stopped {
+            Ok(status) if status.success() => None,
+            Ok(status) => Some(format!(
+                "the private desktop's supervisor exited with {status}"
+            )),
+            Err(error) => Some(format!(
+                "could not wait for the private desktop's supervisor: {error}"
+            )),
+        };
+        for child in &mut self.children {
+            if limitation.is_some() {
+                let _ = child.kill();
             }
-            for child in &mut self.children {
-                let _ = child.wait();
-            }
+            let _ = child.wait();
         }
-        fs::remove_dir_all(&self.directory)
-            .err()
-            .filter(|error| error.kind() != io::ErrorKind::NotFound)
-            .map(|error| format!("the private desktop's directory was not removed: {error}"))
+        limitation
     }
 }
 
