@@ -11,7 +11,7 @@ client and the results they return. The
 | `query` | `include_windows`, optional `desktop` | One desktop's outputs, workspaces, focus, keyboard layout and lease state, with capabilities and the list of every desktop the controller serves |
 | `observe` | `source`, `include_accessibility`, optional `continue_from` and `desktop` | An observation identifier, coordinates, a PNG and any available accessibility state; `accessibility_limitation` says why requested accessibility state is missing |
 | `act` | `observation_id`, ordered `actions`, `verification` predicates | Per-action receipts, the application outcome and, when available, a resulting observation. Verification is judged on that resulting observation, so a predicate it cannot measure — an element predicate without accessibility, a frame comparison against another source — is refused before any action |
-| `stop` | Empty object | Cancels the client's batch and releases its driving lease and any held input on every desktop it drives; `cleanup_limitation` says what cleanup could not restore, such as a preserved clipboard |
+| `stop` | Empty object | Cancels the client's batch and releases its driving lease and any held input on every desktop it drives, and touches no desktop the client does not drive; `cleanup_limitation` says what cleanup could not restore, such as a preserved clipboard |
 
 A tool result is an error (`isError`) when the controller refused the
 request, when an `act` batch did not complete — its receipts are still in the

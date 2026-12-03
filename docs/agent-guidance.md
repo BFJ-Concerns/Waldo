@@ -8,9 +8,14 @@ skill's JSON examples to the schema.
 - **Which desktop.** Query and Observe name their desktop in a `desktop`
   field: `{"type":"private"}` for the session's own private desktop, which
   the first request that names it starts; `{"type":"live"}` for the
-  operator's live desktop, chosen only when the task needs something the
-  operator already has open there; `{"type":"existing","desktop_id":N}` for
-  one Query listed. Act names none and runs on the desktop its observation
+  operator's live desktop, chosen when the task needs something the
+  operator already has open there or when the installation cannot run a
+  private desktop; `{"type":"existing","desktop_id":N}` for one Query
+  listed. Where a private desktop cannot be run, the request for one is
+  refused with what is missing and Query's `private_desktop` capability
+  reports the same; the agent then works on the live desktop, telling the
+  operator first that the work is on their own screen and why, unless the
+  operator's request ruled that out. Act names none and runs on the desktop its observation
   was taken on. Identifiers belong to the desktop that reported them. A
   private desktop starts empty: the agent launches each application into it
   from the shell with `waldo launch DESKTOP_ID -- COMMAND`, which becomes the
