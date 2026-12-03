@@ -273,12 +273,12 @@ fn unavailable_matrix_cells_require_reasons_and_evidence() {
 }
 
 #[test]
-fn final_campaign_requires_v2_consumers_and_reasons_for_every_non_pass() {
+fn final_campaign_requires_the_current_corpus_and_reasons_for_every_non_pass() {
     let mut record = FinalCampaignRecord {
         schema_version: CONFORMANCE_SCHEMA_VERSION,
         evidence_maturity: EvidenceMaturity::Final,
         binding_shapes_settled: true,
-        corpus_schema_major: 2,
+        corpus_schema_major: waldo_protocol::SCHEMA_MAJOR_VERSION,
         generated_at: "2026-07-17T12:00:00+01:00".to_owned(),
         cells: vec![CampaignCell {
             id: "gtk-pointer".to_owned(),
@@ -292,7 +292,7 @@ fn final_campaign_requires_v2_consumers_and_reasons_for_every_non_pass() {
     assert!(record.validate().is_err());
     record.cells[0].reason = Some("GTK is not installed".to_owned());
     record.validate().unwrap();
-    record.corpus_schema_major = 3;
+    record.corpus_schema_major = waldo_protocol::SCHEMA_MAJOR_VERSION - 1;
     assert!(record.validate().is_err());
 }
 
