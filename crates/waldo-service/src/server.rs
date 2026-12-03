@@ -823,4 +823,109 @@ mod tests {
             Some("Clipboard initialisation failed: compositor went away")
         );
     }
+
+    #[tokio::test]
+    #[ignore = "requires Niri, Xvfb, AT-SPI and a systemd user manager"]
+    async fn idle_reaper_ends_the_desktop_and_its_application() {
+        use std::{
+            fs,
+            io::Write,
+            os::unix::fs::DirBuilderExt,
+            path::PathBuf,
+            process::{Command, Stdio},
+            sync::Arc,
+            time::{Duration, Instant},
+        };
+
+        use waldo_niri::UnavailableInspector;
+        use waldo_protocol::DesktopSelector;
+
+        use super::{ControllerService, DesktopBackends, NestedDesktops};
+
+        struct TestDirectory(PathBuf);
+        impl Drop for TestDirectory {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("wdi-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let root = TestDirectory(root);
+        let settings = waldo_settings::Settings::from_sources(None, [], None).unwrap();
+        let service = ControllerService::bind_with_desktops(
+            root.0.join("controller.sock"),
+            Duration::from_secs(30),
+            DesktopBackends::inspection_only(Arc::new(UnavailableInspector::new(
+                "test live desktop",
+            ))),
+            Arc::new(NestedDesktops::new(settings, root.0.join("desktops"))),
+        )
+        .unwrap();
+        let state = Arc::clone(&service.state);
+        let owner = state.controller.lock().await.connect();
+        let id = state
+            .select_desktop(Some(DesktopSelector::Private), owner)
+            .await
+            .unwrap()
+            .id;
+
+        // Block the application until PrepareLaunch has adopted it, as the
+        // launcher does before exec. Observe it alive before expiring it.
+        let mut app = Command::new("sh")
+            .args(["-c", "read -r start && exec sleep 60"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let environment = state.prepare_launch(id, app.id()).await.unwrap();
+        app.stdin.take().unwrap().write_all(b"start\n").unwrap();
+        let wayland = PathBuf::from(&environment.set["WAYLAND_DISPLAY"]);
+        let executable = format!("/proc/{}/comm", app.id());
+        let start_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if fs::read_to_string(&executable).is_ok_and(|name| name.trim() == "sleep") {
+                break;
+            }
+            assert!(app.try_wait().unwrap().is_none(), "test application exited");
+            assert!(
+                Instant::now() < start_deadline,
+                "test application did not exec"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(std::os::unix::net::UnixStream::connect(&wayland).is_ok());
+
+        // The reaper ticks when the service starts. Advance the last-use
+        // timestamp to its deadline before the tick, without waiting hours.
+        state.desktops.get(id).unwrap().age_to_idle_deadline();
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(service.run_until(async {
+            let _ = stopped.await;
+        }));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = app.try_wait().unwrap() {
+                assert!(!status.success(), "the test application exited on its own");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "idle cleanup left the application running"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Check before shutting down the controller, which would itself
+        // close every desktop regardless of how recently it was used.
+        assert!(state.desktops.get(id).is_none());
+        while wayland.parent().unwrap().exists() {
+            assert!(
+                Instant::now() < deadline,
+                "idle cleanup left its runtime directory"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(std::os::unix::net::UnixStream::connect(&wayland).is_err());
+        shutdown.send(()).unwrap();
+        server.await.unwrap().unwrap();
+    }
 }
