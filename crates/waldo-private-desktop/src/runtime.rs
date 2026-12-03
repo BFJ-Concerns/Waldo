@@ -16,6 +16,19 @@ use niri_ipc::{Reply, Response};
 use waldo_endpoints::DesktopEndpoints;
 use zbus::blocking::{Proxy, connection::Builder as BusBuilder};
 
+/// The nested compositor's configuration: no hotkey overlay over the first
+/// frame, and each new window takes the whole output, with no gaps.
+const NIRI_CONFIG: &str = "\
+hotkey-overlay {
+    skip-at-startup
+}
+layout {
+    gaps 0
+    default-column-width {
+        proportion 1.0
+    }
+}
+";
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 static NEXT_SCOPE: AtomicU64 = AtomicU64::new(1);
 
@@ -123,12 +136,7 @@ impl Runtime {
         })?;
 
         let config = self.directory.join("niri.kdl");
-        fs::write(
-            &config,
-            "hotkey-overlay { skip-at-startup; }\n\
-             layout { gaps 0; default-column-width { proportion 1.0; } }\n",
-        )
-        .map_err(|error| process_error("niri", error))?;
+        fs::write(&config, NIRI_CONFIG).map_err(|error| process_error("niri", error))?;
         let mut niri = self.scoped_command("niri");
         niri.arg("--config")
             .arg(config)
@@ -423,4 +431,38 @@ fn check_accessibility(session_address: &str) -> zbus::Result<()> {
         "org.freedesktop.DBus.Peer",
     )?;
     registry.call("Ping", &())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use super::NIRI_CONFIG;
+
+    #[test]
+    fn the_nested_compositor_accepts_its_configuration() {
+        let directory =
+            std::env::temp_dir().join(format!("waldo-niri-config-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let config = directory.join("niri.kdl");
+        std::fs::write(&config, NIRI_CONFIG).unwrap();
+        let validated = Command::new("niri")
+            .arg("validate")
+            .arg("--config")
+            .arg(&config)
+            .output();
+        std::fs::remove_dir_all(&directory).unwrap();
+        // Niri falls back to its defaults when its configuration does not
+        // parse, so a broken configuration shows only as gaps and
+        // half-width windows. Checked wherever Niri is installed.
+        let Ok(validated) = validated else {
+            eprintln!("Niri is not installed; the configuration was not checked");
+            return;
+        };
+        assert!(
+            validated.status.success(),
+            "niri rejected the nested desktop's configuration: {}",
+            String::from_utf8_lossy(&validated.stderr)
+        );
+    }
 }
