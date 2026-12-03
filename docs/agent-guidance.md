@@ -8,20 +8,24 @@ skill's JSON examples to the schema.
 - **Which desktop.** Query and Observe name their desktop in a `desktop`
   field: `{"type":"private"}` for the session's own private desktop, which
   the first request that names it starts; `{"type":"live"}` for the
-  operator's live desktop, chosen when the task needs something the
-  operator already has open there or when the installation cannot run a
-  private desktop; `{"type":"existing","desktop_id":N}` for one Query
-  listed. Where a private desktop cannot be run, the request for one is
-  refused with what is missing and Query's `private_desktop` capability
-  reports the same; the agent then works on the live desktop, telling the
-  operator first that the work is on their own screen and why, unless the
-  operator's request ruled that out. Act names none and runs on the desktop its observation
+  operator's live desktop, chosen only when the task needs something the
+  operator already has open there; `{"type":"existing","desktop_id":N}` for
+  one Query listed. Act names none and runs on the desktop its observation
   was taken on. Identifiers belong to the desktop that reported them. A
   private desktop starts empty: the agent launches each application into it
   from the shell with `waldo launch DESKTOP_ID -- COMMAND`, which becomes the
   program, and a program started any other way opens on the live desktop.
   Niri opens a new window at a preset column width, so a window too narrow
   for its task is widened with `set_size` before work begins in it.
+- **Where no private desktop starts.** A request for one fails with the
+  reason. Either the installation cannot run a private desktop, which
+  Query's `private_desktop` capability, read from the live desktop, also
+  reports, or the installation can run one and this desktop failed while
+  starting, which the capability does not show. In both cases the agent
+  tells the operator what Waldo reported, and acts on the live desktop only
+  on the operator's word, given in the request, in a standing instruction
+  or in answer, because input there takes over the operator's own pointer,
+  keyboard focus and clipboard.
 - **The control loop.** Query, then Observe, then one coherent Act batch that
   cites the observation it was planned from, then inspect every receipt and
   the returned image, then ground the next batch on fresh evidence — the
