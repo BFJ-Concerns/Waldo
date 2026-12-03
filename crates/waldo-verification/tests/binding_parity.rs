@@ -28,6 +28,7 @@ use waldo_protocol::{
 };
 use waldo_screencopy::{Capture, CaptureError, ScreenCapturer};
 use waldo_service::ControllerService;
+use waldo_verification::saved_corpus_directory_name;
 
 static NEXT_PATH: AtomicU64 = AtomicU64::new(1);
 
@@ -311,8 +312,10 @@ impl McpClient {
 }
 
 #[tokio::test]
-async fn saved_v2_corpus_has_stable_cli_mcp_semantics_and_final_consumers() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("corpus/v2");
+async fn saved_corpus_has_stable_cli_mcp_semantics_and_final_consumers() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("corpus")
+        .join(saved_corpus_directory_name());
     let corpus: Corpus =
         serde_json::from_slice(&fs::read(root.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(corpus.schema_major, SCHEMA_MAJOR_VERSION);

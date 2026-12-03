@@ -1,5 +1,5 @@
 {
-  "schema_major": 2,
+  "schema_major": 3,
   "documents": [
     {"name": "pointer", "file": "pointer.json", "families": ["pointer"]},
     {"name": "keyboard-text", "file": "keyboard-text.json", "families": ["keyboard", "text"]},

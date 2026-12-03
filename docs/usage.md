@@ -116,6 +116,26 @@ supports; an inconclusive result can accompany a dispatched action. Batches
 stop at a failed or unverifiable execution boundary and do not roll back
 earlier actions. An indeterminate receipt means an action may have executed.
 
+## Schema majors
+
+The controller and every client name the protocol's schema major when they
+connect, and `waldo schema` prints it as `schema_major`. The controller
+serves only a client that names its own major; any other gets an
+`incompatible_schema` error that gives both numbers. `./install-local`
+installs both ends together, so that error means one of them is still
+running from an earlier build: start a new agent session, so that it
+launches the installed MCP server, or restart the controller with
+`systemctl --user restart waldod`.
+
+A request document you kept under an earlier major may need changing before
+the CLI replays it as it first ran. Each major says here what it changed and
+what to do:
+
+- **Major 3** names desktops on the wire. Observe and Query results say
+  which desktop they describe, Query lists every desktop the controller
+  serves, and Observe, Query and Handover requests can name one. A document
+  kept under major 2 needs no change.
+
 ## Scope and limits
 
 Waldo drives the Niri session its environment names: the compositor reached
