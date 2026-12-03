@@ -14,6 +14,7 @@ use std::{
 
 use nix::poll::{PollFd, PollFlags, poll};
 use waldo_controller::ExecutionToken;
+use waldo_endpoints::{DesktopEndpoints, WaylandConnectError};
 use waldo_protocol::ProtocolError;
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, event_created_child,
@@ -39,6 +40,14 @@ use wayland_protocols_wlr::data_control::v1::client::{
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_ROUNDTRIP_EVENTS: usize = 65_536;
 
+/// A named seat on one desktop's compositor: where every clipboard
+/// operation of a [`crate::ClipboardExecutor`] is directed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Seat {
+    pub(crate) endpoints: DesktopEndpoints,
+    pub(crate) name: String,
+}
+
 /// A Wayland connection whose globals and named seats have been read.
 struct Discovered {
     connection: Connection,
@@ -50,13 +59,17 @@ struct Discovered {
 /// Connects, then reads the globals and every seat's name within the
 /// deadline: the setup every clipboard operation starts from.
 fn discover(
+    endpoints: &DesktopEndpoints,
     state: OfferState,
     deadline: Instant,
     purpose: &str,
     cancellation: Option<&ExecutionToken>,
 ) -> Result<Discovered, ProtocolError> {
-    let connection = Connection::connect_to_env().map_err(|error| {
-        ProtocolError::backend_failure(format!("connect to Wayland: {error}"), true)
+    let connection = endpoints.connect_wayland().map_err(|error| match error {
+        WaylandConnectError::Missing(missing) => {
+            ProtocolError::unsupported_capability(format!("connect to Wayland: {missing}"))
+        }
+        error => ProtocolError::backend_failure(format!("connect to Wayland: {error}"), true),
     })?;
     let queue = connection.new_event_queue::<OfferState>();
     let qh = queue.handle();
@@ -160,15 +173,23 @@ impl Discovered {
     }
 }
 
-pub(crate) fn probe() -> Result<String, ProtocolError> {
+/// Finds the seat the regular clipboard is read and owned on, and proves
+/// that Waldo's data-control device can be opened on it.
+pub(crate) fn probe(endpoints: &DesktopEndpoints) -> Result<Seat, ProtocolError> {
     let deadline = Instant::now() + SNAPSHOT_TIMEOUT;
-    let discovered = discover(OfferState::default(), deadline, "for the clipboard", None)?;
+    let discovered = discover(
+        endpoints,
+        OfferState::default(),
+        deadline,
+        "for the clipboard",
+        None,
+    )?;
     if !discovered.has_data_control() {
         return Err(ProtocolError::unsupported_capability(
             "stable clipboard preservation requires a Wayland seat and ext-data-control or wlr-data-control",
         ));
     }
-    discovered
+    let name = discovered
         .state
         .seats
         .iter()
@@ -177,64 +198,104 @@ pub(crate) fn probe() -> Result<String, ProtocolError> {
             ProtocolError::unsupported_capability(
                 "clipboard preservation requires a named Wayland seat",
             )
-        })
+        })?;
+    let seat = Seat {
+        endpoints: endpoints.clone(),
+        name,
+    };
+    open_device(&seat, deadline, "open clipboard data control", None)?;
+    Ok(seat)
 }
 
-pub(crate) fn snapshot(
-    seat_name: &str,
-    max_bytes: usize,
-) -> Result<Vec<(String, Vec<u8>)>, ProtocolError> {
-    read_offer(seat_name, max_bytes, None, None)
-}
-
-pub(crate) fn read(
-    seat_name: &str,
-    mime_type: &str,
-    max_bytes: usize,
-    cancellation: &ExecutionToken,
-) -> Result<Vec<u8>, ProtocolError> {
-    read_offer(seat_name, max_bytes, Some(mime_type), Some(cancellation))?
-        .pop()
-        .map(|(_, data)| data)
-        .ok_or_else(|| ProtocolError::backend_failure("the Wayland clipboard is empty", true))
-}
-
-fn read_offer(
-    seat_name: &str,
-    max_bytes: usize,
-    requested_mime: Option<&str>,
+/// Connects and opens Waldo's data-control device on `seat`, returning
+/// once the compositor has sent the device's current selection.
+fn open_device(
+    seat: &Seat,
+    deadline: Instant,
+    operation: &str,
     cancellation: Option<&ExecutionToken>,
-) -> Result<Vec<(String, Vec<u8>)>, ProtocolError> {
-    let deadline = Instant::now() + SNAPSHOT_TIMEOUT;
+) -> Result<(Discovered, DataControlDevice), ProtocolError> {
     let mut discovered = discover(
+        &seat.endpoints,
         OfferState::default(),
         deadline,
         "for the clipboard",
         cancellation,
     )?;
-    let seat = discovered.seat(seat_name).ok_or_else(|| {
+    let seat_name = &seat.name;
+    let wl_seat = discovered.seat(seat_name).ok_or_else(|| {
         ProtocolError::unsupported_capability(format!(
             "configured clipboard seat {seat_name:?} is no longer available"
         ))
     })?;
     let qh = discovered.queue.handle();
-    match discovered.data_control_manager() {
+    let device = match discovered.data_control_manager() {
         Some(DataControlManager::Ext(manager)) => {
-            manager.get_data_device(&seat, &qh, ());
+            DataControlDevice::Ext(manager.get_data_device(&wl_seat, &qh, ()))
         }
         Some(DataControlManager::Wlr(manager)) => {
-            manager.get_data_device(&seat, &qh, ());
+            DataControlDevice::Wlr(manager.get_data_device(&wl_seat, &qh, ()))
         }
         None => {
             return Err(ProtocolError::unsupported_capability(
                 "stable clipboard preservation requires ext-data-control or wlr-data-control",
             ));
         }
-    }
-    discovered.roundtrip(deadline, "read current clipboard offer", cancellation)?;
+    };
+    discovered.roundtrip(deadline, operation, cancellation)?;
     // A device the compositor ended reports no selection, which would
     // otherwise read as an empty clipboard.
-    discovered.require_live_device("read current clipboard offer")?;
+    discovered.require_live_device(operation)?;
+    Ok((discovered, device))
+}
+
+/// Waldo's data-control device on one seat, under whichever protocol the
+/// compositor offers.
+enum DataControlDevice {
+    Ext(ExtDataControlDeviceV1),
+    Wlr(ZwlrDataControlDeviceV1),
+}
+
+/// Empties the clipboard on `seat`, so that it offers nothing.
+pub(crate) fn clear(seat: &Seat) -> Result<(), ProtocolError> {
+    let deadline = Instant::now() + SNAPSHOT_TIMEOUT;
+    let (mut discovered, device) = open_device(seat, deadline, "open clipboard to clear it", None)?;
+    match device {
+        DataControlDevice::Ext(device) => device.set_selection(None),
+        DataControlDevice::Wlr(device) => device.set_selection(None),
+    }
+    discovered.roundtrip(deadline, "clear the clipboard", None)?;
+    discovered.require_live_device("clear the clipboard")
+}
+
+pub(crate) fn snapshot(
+    seat: &Seat,
+    max_bytes: usize,
+) -> Result<Vec<(String, Vec<u8>)>, ProtocolError> {
+    read_offer(seat, max_bytes, None, None)
+}
+
+pub(crate) fn read(
+    seat: &Seat,
+    mime_type: &str,
+    max_bytes: usize,
+    cancellation: &ExecutionToken,
+) -> Result<Vec<u8>, ProtocolError> {
+    read_offer(seat, max_bytes, Some(mime_type), Some(cancellation))?
+        .pop()
+        .map(|(_, data)| data)
+        .ok_or_else(|| ProtocolError::backend_failure("the Wayland clipboard is empty", true))
+}
+
+fn read_offer(
+    seat: &Seat,
+    max_bytes: usize,
+    requested_mime: Option<&str>,
+    cancellation: Option<&ExecutionToken>,
+) -> Result<Vec<(String, Vec<u8>)>, ProtocolError> {
+    let deadline = Instant::now() + SNAPSHOT_TIMEOUT;
+    let (discovered, _device) =
+        open_device(seat, deadline, "read current clipboard offer", cancellation)?;
     let Discovered {
         connection,
         mut queue,
@@ -325,27 +386,27 @@ fn read_offer(
 /// Owns the clipboard with these representations, served until another
 /// owner replaces them.
 pub(crate) fn publish(
-    seat_name: &str,
+    seat: &Seat,
     representations: Vec<(String, Vec<u8>)>,
 ) -> Result<Publication, ProtocolError> {
-    publish_with(seat_name, representations, None)
+    publish_with(seat, representations, None)
 }
 
 /// Owns the clipboard for exactly one completed transfer, then withdraws
 /// the offer; [`Publication::delivered`] reports that transfer.
 pub(crate) fn publish_once(
-    seat_name: &str,
+    seat: &Seat,
     representations: Vec<(String, Vec<u8>)>,
 ) -> Result<Publication, ProtocolError> {
-    publish_with(seat_name, representations, Some(1))
+    publish_with(seat, representations, Some(1))
 }
 
 fn publish_with(
-    seat_name: &str,
+    seat: &Seat,
     representations: Vec<(String, Vec<u8>)>,
     transfers: Option<u32>,
 ) -> Result<Publication, ProtocolError> {
-    let seat_name = seat_name.to_owned();
+    let seat = seat.clone();
     let publication = Publication {
         failure: Arc::new(Mutex::new(None)),
         delivered: Arc::new(AtomicBool::new(false)),
@@ -356,7 +417,7 @@ fn publish_with(
         SNAPSHOT_TIMEOUT,
         move |deadline| {
             prepare_publication(
-                &seat_name,
+                &seat,
                 OfferState {
                     publication: representations,
                     transfers_remaining: transfers,
@@ -558,11 +619,18 @@ fn wait_for_publication_readable(
 }
 
 fn prepare_publication(
-    seat_name: &str,
+    seat: &Seat,
     state: OfferState,
     deadline: Instant,
 ) -> Result<(EventQueue<OfferState>, OfferState), ProtocolError> {
-    let mut discovered = discover(state, deadline, "for clipboard publication", None)?;
+    let mut discovered = discover(
+        &seat.endpoints,
+        state,
+        deadline,
+        "for clipboard publication",
+        None,
+    )?;
+    let seat_name = &seat.name;
     let seat = discovered.seat(seat_name).ok_or_else(|| {
         ProtocolError::unsupported_capability(format!(
             "clipboard seat {seat_name:?} is unavailable"

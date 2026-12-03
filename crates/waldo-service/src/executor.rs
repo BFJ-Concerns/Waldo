@@ -8,6 +8,7 @@ use waldo_accessibility::AccessibilityBackend;
 use waldo_action::{ActionExecution, ActionExecutionFailure, ActionExecutor};
 use waldo_clipboard::ClipboardExecutor;
 use waldo_controller::ExecutionToken;
+use waldo_endpoints::DesktopEndpoints;
 use waldo_niri::NiriActionExecutor;
 use waldo_protocol::{Action, ActionRoute, ProtocolError, TextRoutePreference};
 use waldo_virtual_keyboard::{ActiveLayoutSource, KeyboardUnavailable, VirtualKeyboardExecutor};
@@ -70,6 +71,7 @@ pub(crate) struct DesktopActionExecutor<C = ClipboardExecutor, K = VirtualKeyboa
 
 impl DesktopActionExecutor {
     pub(crate) fn initialise(
+        endpoints: &DesktopEndpoints,
         accessibility: Option<Arc<AccessibilityBackend>>,
         active_layout: ActiveLayoutSource,
         settings: &waldo_settings::Settings,
@@ -80,7 +82,7 @@ impl DesktopActionExecutor {
             settings,
             VirtualPointerExecutor::initialise(),
             VirtualKeyboardExecutor::initialise(active_layout),
-            ClipboardExecutor::initialise(),
+            ClipboardExecutor::initialise(endpoints),
         )
     }
 }

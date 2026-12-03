@@ -31,8 +31,6 @@ const AMBIENT_REACHES: &[&str] = &[
 /// remain, the service refuses to connect backends to a private desktop.
 const STILL_AMBIENT: &[&str] = &[
     "waldo-accessibility/src/lib.rs",
-    "waldo-clipboard/src/lib.rs",
-    "waldo-clipboard/src/stable_offer.rs",
     "waldo-niri/src/action.rs",
     "waldo-screencopy/src/capture.rs",
     "waldo-virtual-keyboard/src/wayland.rs",

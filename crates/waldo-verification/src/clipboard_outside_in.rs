@@ -15,6 +15,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use waldo_clipboard::{ClipboardExecutor, ClipboardSnapshot};
+use waldo_endpoints::DesktopEndpoints;
 use waldo_verification::{PrivacyScan, scan_private_root};
 
 use crate::outside_in::{
@@ -192,7 +193,7 @@ struct ClipboardRecovery {
 
 impl ClipboardRecovery {
     fn capture() -> Result<Self, Box<dyn std::error::Error>> {
-        let executor = ClipboardExecutor::initialise()
+        let executor = ClipboardExecutor::initialise(&DesktopEndpoints::from_process_environment())
             .map_err(|error| format!("initialise clipboard recovery: {}", error.message))?;
         let snapshot = executor
             .snapshot()
@@ -285,8 +286,9 @@ fn run_recoverable(
         return Err("fixture secret handoff did not match its published digest".into());
     }
     let output_id = focused_output()?;
-    let seat = waldo_clipboard::regular_clipboard_seat()
-        .map_err(|error| format!("discover regular clipboard seat: {}", error.message))?;
+    let seat =
+        waldo_clipboard::regular_clipboard_seat(&DesktopEndpoints::from_process_environment())
+            .map_err(|error| format!("discover regular clipboard seat: {}", error.message))?;
     let before = clipboard_inventory(&seat)?;
     let initial_observation = observe_without_accessibility(
         &mut harness.mcp,

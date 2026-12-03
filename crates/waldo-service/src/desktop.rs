@@ -44,7 +44,6 @@ const BACKENDS_SERVING_ONLY_THE_LIVE_DESKTOP: &[&str] = &[
     "screen capture",
     "the virtual pointer",
     "the virtual keyboard",
-    "the clipboard",
     "accessibility",
     "Niri window and workspace actions",
 ];
@@ -98,6 +97,7 @@ impl DesktopBackends {
                 })
         });
         let executor: Arc<dyn ActionExecutor> = Arc::new(DesktopActionExecutor::initialise(
+            endpoints,
             accessibility.as_ref().map(Arc::clone),
             active_layout,
             settings,
