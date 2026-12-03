@@ -290,7 +290,7 @@ run_claude() {
 wait_for_controller() {
     local query_destination="$1"
     for _ in {1..50}; do
-        if "$waldo_bin" query >"$query_destination" 2>/dev/null \
+        if "$waldo_bin" --desktop live query >"$query_destination" 2>/dev/null \
             && jq -e '.type == "queried"' "$query_destination" >/dev/null; then
             return 0
         fi
