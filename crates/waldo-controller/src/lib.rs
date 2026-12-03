@@ -18,6 +18,24 @@ use waldo_protocol::{
 
 const MAX_RETAINED_OBSERVATIONS: usize = 256;
 
+/// The largest desktop identifier, the largest integer a JSON client
+/// reading numbers as doubles holds exactly.
+const MAX_DESKTOP_IDENTIFIER: u64 = (1 << 53) - 1;
+
+/// How many desktops one run of the controller may open.
+const DESKTOPS_PER_RUN: u64 = 1 << 32;
+
+/// Where this run's desktop identifiers start: drawn from the operating
+/// system's random source, so that an identifier kept across a restart names
+/// no desktop rather than whichever one took its number. Nothing is kept
+/// between runs and the clock plays no part; two runs share an identifier
+/// only if their starts fall within the number of desktops opened, a chance
+/// of about one in 2^53 for each desktop.
+fn first_desktop_identifier() -> u64 {
+    let drawn = getrandom::u64().expect("the operating system's random source is unavailable");
+    drawn % (MAX_DESKTOP_IDENTIFIER - DESKTOPS_PER_RUN) + 1
+}
+
 /// Desktop facts whose stability determines whether a planned action is safe.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ObservationGrounding {
@@ -298,7 +316,7 @@ impl Controller {
             next_connection: 1,
             next_driving_session: 1,
             next_observation: 1,
-            next_desktop: 1,
+            next_desktop: first_desktop_identifier(),
             connections: BTreeSet::new(),
             live_desktop: DesktopId::new(0),
             desktops: BTreeMap::new(),
@@ -752,6 +770,7 @@ impl Controller {
         self.next_desktop = self
             .next_desktop
             .checked_add(1)
+            .filter(|next| *next <= MAX_DESKTOP_IDENTIFIER)
             .expect("desktop identifier space exhausted");
         self.desktops.insert(desktop, DesktopSlot::new(kind, owner));
         desktop
@@ -809,6 +828,35 @@ mod tests {
             cursor_position: None,
             frame_fingerprint: 0,
             application_frame_fingerprint: 0,
+        }
+    }
+
+    #[test]
+    fn desktop_identifiers_from_an_earlier_run_name_no_desktop() {
+        // Runs started back to back, as a clock set back or held still
+        // would leave them, still draw unrelated identifiers.
+        let mut earlier = Controller::new(IDLE_TIMEOUT);
+        let owner = earlier.connect();
+        let mut issued = vec![earlier.live_desktop()];
+        for _ in 0..3 {
+            issued.push(earlier.open_private_desktop(owner).unwrap());
+        }
+        assert!(issued.windows(2).all(|pair| pair[0] < pair[1]));
+
+        let mut later = Controller::new(IDLE_TIMEOUT);
+        let owner = later.connect();
+        later.open_private_desktop(owner).unwrap();
+
+        for desktop in &issued {
+            assert!(
+                !later
+                    .desktop_states()
+                    .iter()
+                    .any(|state| state.id == *desktop)
+            );
+        }
+        for state in later.desktop_states() {
+            assert!(state.id.get() <= super::MAX_DESKTOP_IDENTIFIER);
         }
     }
 

@@ -83,11 +83,12 @@ impl ScreenCapturer for BlankCapturer {
     }
 }
 
-/// Counts the actions it was given, so a test can see which desktop's
-/// executor a batch reached.
+/// Counts the actions it was given and the times its held input was
+/// released, so a test can see which desktop's executor a request reached.
 #[derive(Default)]
 struct CountingExecutor {
     executed: AtomicU64,
+    released: AtomicU64,
 }
 
 impl ActionExecutor for CountingExecutor {
@@ -98,6 +99,11 @@ impl ActionExecutor for CountingExecutor {
     ) -> Result<ActionExecution, ActionExecutionFailure> {
         self.executed.fetch_add(1, Ordering::SeqCst);
         Ok(ActionRoute::NiriIpc.into())
+    }
+
+    fn release_all(&self) -> Option<String> {
+        self.released.fetch_add(1, Ordering::SeqCst);
+        None
     }
 }
 
@@ -468,6 +474,111 @@ async fn a_request_naming_the_live_desktop_never_stands_a_private_one_up() {
     assert_eq!(listed.desktops.len(), 1);
     assert_eq!(listed.desktops[0].kind, DesktopKind::Live);
     assert_eq!(listed.desktops[0].owner, None);
+
+    drop(client);
+    served.stop().await;
+}
+
+#[tokio::test]
+async fn a_request_naming_no_desktop_is_about_the_callers_private_desktop() {
+    let served = Served::start();
+    let mut client = served.connect().await;
+
+    let listed = query(&mut client, None).await;
+    let private = listed
+        .desktops
+        .iter()
+        .find(|desktop| desktop.id == listed.desktop_id)
+        .unwrap();
+    assert_eq!(private.kind, DesktopKind::Private);
+    assert_eq!(listed.outputs[0].id, OutputId("PRIVATE-1".into()));
+
+    // Observe naming none finds the same desktop, and naming `private`
+    // finds it again: one private desktop for the session, never a second.
+    let seen = observe(&mut client, "PRIVATE-1", None).await.unwrap();
+    assert_eq!(seen.desktop_id, listed.desktop_id);
+    let named = observe(&mut client, "PRIVATE-1", Some(DesktopSelector::Private))
+        .await
+        .unwrap();
+    assert_eq!(named.desktop_id, listed.desktop_id);
+    assert_eq!(served.record.executors.lock().unwrap().len(), 1);
+
+    // A batch grounded on it runs there, and the live desktop is untouched.
+    assert!(matches!(
+        act(&mut client, &seen).await,
+        ServerMessage::Acted { .. }
+    ));
+    assert_eq!(
+        served.record.executors.lock().unwrap()[0]
+            .executed
+            .load(Ordering::SeqCst),
+        1
+    );
+    assert_eq!(served.live_executor.executed.load(Ordering::SeqCst), 0);
+
+    drop(client);
+    served.stop().await;
+}
+
+#[tokio::test]
+async fn stop_reports_every_session_it_released() {
+    let served = Served::start();
+    let mut client = served.connect().await;
+    let private = observe(&mut client, "PRIVATE-1", None).await.unwrap();
+    let live = observe(&mut client, "LIVE-1", Some(DesktopSelector::Live))
+        .await
+        .unwrap();
+    for observation in [&private, &live] {
+        assert!(matches!(
+            act(&mut client, observation).await,
+            ServerMessage::Acted { .. }
+        ));
+    }
+    let driven: Vec<_> = query(&mut client, None)
+        .await
+        .desktops
+        .into_iter()
+        .filter_map(|desktop| Some((desktop.id, desktop.driving_session?)))
+        .collect();
+    assert_eq!(driven.len(), 2);
+
+    let ServerMessage::Stopped { result, .. } = client
+        .request(&ClientMessage::Stop {
+            request_id: RequestId::new(16),
+            request: StopRequest::default(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("Stop did not answer");
+    };
+    let mut released: Vec<_> = result
+        .released_sessions
+        .iter()
+        .map(|session| (session.desktop_id, session.driving_session))
+        .collect();
+    released.sort();
+    assert_eq!(released, driven);
+    assert!(
+        query(&mut client, None)
+            .await
+            .desktops
+            .iter()
+            .all(|desktop| desktop.driving_session.is_none())
+    );
+
+    // A caller driving nothing is told it released nothing.
+    let ServerMessage::Stopped { result, .. } = client
+        .request(&ClientMessage::Stop {
+            request_id: RequestId::new(17),
+            request: StopRequest::default(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("Stop did not answer");
+    };
+    assert!(result.released_sessions.is_empty());
 
     drop(client);
     served.stop().await;

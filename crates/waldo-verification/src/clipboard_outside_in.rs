@@ -15,6 +15,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use waldo_clipboard::{ClipboardExecutor, ClipboardSnapshot};
+use waldo_endpoints::DesktopEndpoints;
 use waldo_verification::{PrivacyScan, scan_private_root};
 
 use crate::outside_in::{
@@ -192,7 +193,7 @@ struct ClipboardRecovery {
 
 impl ClipboardRecovery {
     fn capture() -> Result<Self, Box<dyn std::error::Error>> {
-        let executor = ClipboardExecutor::initialise()
+        let executor = ClipboardExecutor::initialise(&DesktopEndpoints::from_process_environment())
             .map_err(|error| format!("initialise clipboard recovery: {}", error.message))?;
         let snapshot = executor
             .snapshot()
@@ -285,8 +286,9 @@ fn run_recoverable(
         return Err("fixture secret handoff did not match its published digest".into());
     }
     let output_id = focused_output()?;
-    let seat = waldo_clipboard::regular_clipboard_seat()
-        .map_err(|error| format!("discover regular clipboard seat: {}", error.message))?;
+    let seat =
+        waldo_clipboard::regular_clipboard_seat(&DesktopEndpoints::from_process_environment())
+            .map_err(|error| format!("discover regular clipboard seat: {}", error.message))?;
     let before = clipboard_inventory(&seat)?;
     let initial_observation = observe_without_accessibility(
         &mut harness.mcp,
@@ -881,8 +883,9 @@ fn run_recoverable(
             receipt_status: first_status(&cancelled).into(),
             application_outcome: cancellation_outcome,
             stop_released_session:
-                stop_response["result"]["structuredContent"]["result"]["released_session"]
-                    .is_number(),
+                stop_response["result"]["structuredContent"]["result"]["released_sessions"]
+                    .as_array()
+                    .is_some_and(|released| !released.is_empty()),
             destination_digest_matched: cancellation_state.digest_matches,
             exact_after_cleanup: cancellation_before == cancellation_after,
         },

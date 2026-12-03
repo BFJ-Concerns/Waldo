@@ -11,8 +11,6 @@ pub enum ServiceError {
     ControllerAlreadyServing(PathBuf),
     PeerCredential(String),
     ConnectionTask(String),
-    /// Backends that reach only the live desktop were asked to serve another.
-    BackendsNotAddressable(String),
 }
 
 impl fmt::Display for ServiceError {
@@ -38,10 +36,6 @@ impl fmt::Display for ServiceError {
             Self::ConnectionTask(reason) => {
                 write!(formatter, "controller request task failed: {reason}")
             }
-            Self::BackendsNotAddressable(backends) => write!(
-                formatter,
-                "these backends reach only the live desktop and cannot serve a private one: {backends}"
-            ),
         }
     }
 }

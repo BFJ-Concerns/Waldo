@@ -39,7 +39,7 @@ the command-line client, which lives in Cargo's bin directory (`~/.cargo/bin`
 unless you configured another; add it to your `PATH` or use the full path):
 
 ```sh
-waldo query --include-windows
+waldo --desktop live query --include-windows
 ```
 
 Run `./install-local` again to upgrade after pulling new changes. An existing

@@ -1,7 +1,7 @@
 use waldo_controller::LeaseError;
 use waldo_protocol::{
     ClientMessage, ConnectionId, EndDesktopResult, ErrorCode, HandoverResult, ProtocolError,
-    QueryResult, RequestId, ServerMessage, StopResult,
+    QueryResult, ReleasedSession, RequestId, ServerMessage, StopResult,
 };
 
 use crate::{
@@ -235,9 +235,13 @@ async fn stop(
     ServerMessage::Stopped {
         request_id,
         result: StopResult {
-            // The wire names one released session; a caller that drove
-            // several desktops is told the first.
-            released_session: cleanups.first().map(|cleanup| cleanup.session()),
+            released_sessions: cleanups
+                .iter()
+                .map(|cleanup| ReleasedSession {
+                    desktop_id: cleanup.desktop(),
+                    driving_session: cleanup.session(),
+                })
+                .collect(),
             cleanup_limitation: (!limitations.is_empty()).then(|| limitations.join("; ")),
         },
     }

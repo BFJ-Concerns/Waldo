@@ -11,7 +11,7 @@ client and the results they return. The
 | `query` | `include_windows`, optional `desktop` | One desktop's outputs, workspaces, focus, keyboard layout and lease state, with capabilities and the list of every desktop the controller serves |
 | `observe` | `source`, `include_accessibility`, optional `continue_from` and `desktop` | An observation identifier, coordinates, a PNG and any available accessibility state; `accessibility_limitation` says why requested accessibility state is missing |
 | `act` | `observation_id`, ordered `actions`, `verification` predicates | Per-action receipts, the application outcome and, when available, a resulting observation. Verification is judged on that resulting observation, so a predicate it cannot measure — an element predicate without accessibility, a frame comparison against another source — is refused before any action |
-| `stop` | Empty object | Cancels the client's batch and releases its driving lease and any held input on every desktop it drives, and touches no desktop the client does not drive; `cleanup_limitation` says what cleanup could not restore, such as a preserved clipboard |
+| `stop` | Empty object | Cancels the client's batch and releases its driving lease and any held input on every desktop it drives, and touches no desktop the client does not drive; `released_sessions` lists each driving session it ended with its `desktop_id`, and `cleanup_limitation` says what cleanup could not restore, such as a preserved clipboard |
 
 A tool result is an error (`isError`) when the controller refused the
 request, when an `act` batch did not complete — its receipts are still in the
@@ -23,8 +23,10 @@ with an inconclusive application outcome is not an error.
 `{"type":"live"}` for the live desktop, `{"type":"private"}` for the caller's
 own private desktop, which the first request that names it starts, or
 `{"type":"existing","desktop_id":N}` for one that Query listed. A request
-that names none is served from the live desktop. An `act` names no desktop:
-it runs on the desktop its observation was taken on.
+that names none is about the caller's own private desktop, as
+`{"type":"private"}` is, so a session works on a private desktop of its own
+unless it asks for the live one. An `act` names no desktop: it runs on the
+desktop its observation was taken on.
 
 An observation source is a whole output, a window, or a region of an output.
 Actions are tagged by `type`, for example:
@@ -40,8 +42,9 @@ the authority on every action and predicate variant.
 ## Command-line client
 
 `waldo` speaks the same protocol as the MCP server, with subcommands `schema`,
-`query`, `observe`, `act`, `send` and `launch`; run `waldo <command> --help`
-for a command's options. Each but `launch` prints the controller's JSON response and exits with
+`query`, `observe`, `act`, `send`, `desktops`, `end-desktop`, `screenshot`
+and `launch`; run `waldo <command> --help` for a command's options. Each but
+`launch` prints the controller's JSON response and exits with
 status 1 when that response is an error, a batch that did not complete, or a
 composed result with a failed part; a batch cut short by `--stop-after-ms`
 counts as succeeding only when it carries no `completion_error`; with one,
@@ -49,6 +52,16 @@ the CLI exits 1. `waldod` serves
 `$XDG_RUNTIME_DIR/waldo/controller.sock` unless the `WALDO_SOCKET_PATH`
 setting names another socket, and both `waldod` and `waldo` accept
 `--socket PATH`.
+
+Each `waldo` invocation is a controller connection of its own, so a Query,
+Observe or Act grounding names its desktop in its document or with
+`--desktop`: `live`, `private`, or a desktop identifier. There is no
+default: a request naming neither is refused and nothing is sent, because
+the controller would take it as that invocation's own private desktop and
+leave one behind unasked. `--desktop private` stands up a private desktop
+for the invocation, which stays after it exits and is listed by
+`waldo desktops`; pass its identifier as `--desktop N` to keep later
+invocations on it.
 
 An observation and its identifier belong to the controller connection that
 requested it, so separate `waldo` invocations do not share one. `waldo act`
@@ -60,11 +73,11 @@ identifier before dispatch. With `observe.json` containing:
 {"source":{"type":"output","output_id":"OUTPUT_NAME"},"include_accessibility":false}
 ```
 
-where `OUTPUT_NAME` is an output identifier from `waldo query`, and `act.json`
+where `OUTPUT_NAME` is an output identifier from `waldo --desktop live query`, and `act.json`
 holding `observation_id`, `actions` and `verification`, run:
 
 ```sh
-waldo act act.json --observe observe.json
+waldo --desktop live act act.json --observe observe.json
 ```
 
 The driving lease belongs to the connection that acquired it, so stopping
@@ -82,6 +95,15 @@ status and output are the program's own, and the controller records the
 process as launched there. When the controller refuses, nothing is run: the
 refusal is printed and the exit status is 1. A program for the live desktop
 is started from the shell as usual.
+
+`waldo desktops` lists the private desktops, each with the connection it was
+stood up for (`owner`, which may since have disconnected) and the session and
+connection driving it, if any. `waldo end-desktop DESKTOP_ID` ends one, with
+every application launched in it, whoever drives it.
+`waldo screenshot DESKTOP_ID PATH` captures the desktop's focused output, or
+`--output OUTPUT_ID`, and writes it to `PATH` as a PNG readable by its owner
+alone; it prints the desktop, output and path, or the controller's refusal,
+in which case nothing is written.
 
 ## Image coordinates and results
 
@@ -134,9 +156,11 @@ what to do:
 - **Major 3** names desktops on the wire. Observe and Query results say
   which desktop they describe, Query lists every desktop the controller
   serves, and Observe, Query and Handover requests can name one. EndDesktop
-  and PrepareLaunch also name a desktop. A request document kept under
-  major 2 needs no change. Observe and Query without a desktop still select
-  the live desktop under major 3.
+  and PrepareLaunch also name a desktop. Observe and Query that name no
+  desktop select the caller's own private desktop, and the CLI refuses to
+  send one without `--desktop`. A request document kept under major 2 was
+  about the live desktop: add `"desktop":{"type":"live"}` to an Observe or
+  Query document, or give `--desktop live`, to replay it there.
 
 ## Scope and limits
 

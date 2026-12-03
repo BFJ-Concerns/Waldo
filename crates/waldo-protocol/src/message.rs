@@ -14,7 +14,8 @@ pub struct ObserveRequest {
     pub source: SourceSelector,
     pub continue_from: Option<ObservationId>,
     pub include_accessibility: bool,
-    /// The desktop to observe, when the request names one.
+    /// The desktop to observe. A request naming none observes the caller's
+    /// own private desktop, standing it up as `private` would.
     pub desktop: Option<DesktopSelector>,
 }
 
@@ -35,8 +36,10 @@ pub struct ActRequest {
 #[serde(deny_unknown_fields)]
 pub struct QueryRequest {
     pub include_windows: bool,
-    /// The desktop whose outputs, windows, focus and lease to report, when
-    /// the request names one. The list of desktops is reported either way.
+    /// The desktop whose outputs, windows, focus and lease to report. A
+    /// request naming none reports the caller's own private desktop,
+    /// standing it up as `private` would. The list of desktops is reported
+    /// either way.
     pub desktop: Option<DesktopSelector>,
 }
 
@@ -51,7 +54,8 @@ pub struct StopRequest {}
 #[serde(deny_unknown_fields)]
 pub struct HandoverRequest {
     pub target: ConnectionId,
-    /// The desktop whose lease to transfer, when the request names one.
+    /// The desktop whose lease to transfer. A request naming none transfers
+    /// the one lease the caller holds, and is refused when it holds several.
     pub desktop: Option<DesktopSelector>,
 }
 
@@ -274,10 +278,19 @@ pub struct QueryResult {
     pub driving_connection: Option<ConnectionId>,
 }
 
-/// Result of stopping the caller's driving session.
+/// One driving session a Stop ended, and the desktop it drove.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+pub struct ReleasedSession {
+    pub desktop_id: DesktopId,
+    pub driving_session: DrivingSessionId,
+}
+
+/// Result of stopping the caller's driving sessions.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 pub struct StopResult {
-    pub released_session: Option<DrivingSessionId>,
+    /// Every driving session the Stop ended, one for each desktop the
+    /// caller drove; empty when it drove none.
+    pub released_sessions: Vec<ReleasedSession>,
     /// Payload-free reason session cleanup left desktop state unrestored,
     /// such as the operator's clipboard; absent when cleanup completed.
     #[serde(default, skip_serializing_if = "Option::is_none")]

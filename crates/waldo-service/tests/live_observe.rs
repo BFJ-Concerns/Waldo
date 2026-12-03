@@ -8,8 +8,8 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use tokio::sync::oneshot;
 use waldo_protocol::{
-    ActRequest, Action, ClientId, ClientMessage, ObserveRequest, OutputId, ReceiptStatus,
-    RequestId, ServerMessage, SourceSelector, StopReason, WindowId, WindowOperation,
+    ActRequest, Action, ClientId, ClientMessage, DesktopSelector, ObserveRequest, OutputId,
+    ReceiptStatus, RequestId, ServerMessage, SourceSelector, StopReason, WindowId, WindowOperation,
 };
 use waldo_service::ControllerService;
 use waldo_socket::ControllerClient;
@@ -63,7 +63,7 @@ async fn observation_grounding_reaches_capture_and_fail_closed_target_checks() {
                 },
                 continue_from: None,
                 include_accessibility: false,
-                desktop: None,
+                desktop: Some(DesktopSelector::Live),
             },
         })
         .await

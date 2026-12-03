@@ -1,21 +1,21 @@
 {
   "name": "waldo",
   "version": "0.1.0",
-  "description": "Observe and control your live Niri desktop from Codex.",
+  "description": "Observe and control graphical applications on a private desktop beside your Niri session, or on your live desktop, from Codex.",
   "author": {
     "name": "BFJ Concerns"
   },
   "license": "AGPL-3.0-or-later",
   "interface": {
     "displayName": "Waldo",
-    "shortDescription": "Control the live Niri desktop from Codex.",
-    "longDescription": "Waldo gives Codex observation-grounded control of applications on your live Niri Wayland desktop.",
+    "shortDescription": "Control desktop applications on Niri from Codex.",
+    "longDescription": "Waldo gives Codex observation-grounded control of graphical applications: on a private desktop it runs for the session beside your Niri Wayland session, or on your live desktop when the task needs something you have open there.",
     "developerName": "BFJ Concerns",
     "category": "Productivity",
     "capabilities": ["Read", "Write", "Interactive"],
     "defaultPrompt": [
       "Use Waldo to complete this task in a desktop application.",
-      "Observe my Niri desktop and help me with the visible application."
+      "Observe the application I have open on my live desktop and help me with it."
     ]
   },
   "mcpServers": "./.mcp.json"

@@ -88,7 +88,7 @@ def verify(root, binaries, processes):
     observe_path = root / "observe.json"
 
     def observe(selector):
-        observe_path.write_text(json.dumps({"source": selector, "include_accessibility": False}))
+        observe_path.write_text(json.dumps({"source": selector, "include_accessibility": False, "desktop": {"type": "live"}}))
         result = json.loads(subprocess.check_output(
             [str(binaries / "waldo"), "observe", str(observe_path)], env=env))
         return result["observation"]

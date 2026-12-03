@@ -330,6 +330,7 @@ async fn saved_corpus_has_stable_cli_mcp_semantics_and_final_consumers() {
     for document in corpus.documents {
         let cli_harness = Harness::start().await;
         let cli_result = execute(Arguments {
+            desktop: None,
             socket: Some(cli_harness.path.clone()),
             command: Command::Act {
                 document: root.join(&document.file),
@@ -423,7 +424,6 @@ fn normalise(value: &mut Value) {
             object.remove("captured_at_unix_ms");
             for field in [
                 "driving_session",
-                "released_session",
                 "previous_session",
                 "driving_connection",
                 "owner",
@@ -431,6 +431,16 @@ fn normalise(value: &mut Value) {
                 if let Some(value) = object.get_mut(field) {
                     *value = Value::Bool(!value.is_null());
                 }
+            }
+            // A desktop's identifier is drawn from the controller's clock, so
+            // two controllers give the same desktop different ones.
+            if let Some(value) = object.get_mut("desktop_id") {
+                *value = Value::Bool(true);
+            }
+            if object.contains_key("kind")
+                && let Some(value) = object.get_mut("id")
+            {
+                *value = Value::Bool(true);
             }
             if object.contains_key("image") && object.contains_key("coordinates") {
                 object.remove("id");

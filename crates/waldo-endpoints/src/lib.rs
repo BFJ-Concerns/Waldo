@@ -134,11 +134,6 @@ impl DesktopEndpoints {
         }
     }
 
-    /// Whether these are the endpoints the process environment names.
-    pub fn is_process_environment(&self) -> bool {
-        *self == Self::from_process_environment()
-    }
-
     /// The compositor's Wayland socket.
     pub fn wayland_socket(&self) -> Result<&Path, MissingEndpoint> {
         self.wayland_socket
@@ -234,17 +229,5 @@ mod tests {
         assert_eq!(headless.niri_socket(), Err(MissingEndpoint::NiriSocket));
         assert_eq!(headless.session_bus(), Err(MissingEndpoint::SessionBus));
         assert!(headless.connect_wayland().is_err());
-    }
-
-    #[test]
-    fn endpoints_a_caller_names_are_not_the_process_environment() {
-        let private = DesktopEndpoints::new(
-            "/run/user/1000/waldo/desktops/2/wayland-1".into(),
-            "/run/user/1000/waldo/desktops/2/niri.sock".into(),
-            "unix:path=/run/user/1000/waldo/desktops/2/bus".into(),
-        );
-
-        assert!(!private.is_process_environment());
-        assert!(DesktopEndpoints::from_process_environment().is_process_environment());
     }
 }

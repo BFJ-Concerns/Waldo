@@ -263,7 +263,7 @@ async fn invalid_tool_arguments_are_structured_and_do_not_touch_controller_state
         (
             2,
             "query",
-            json!({"include_windows": false, "future_field": true}),
+            json!({"include_windows": false, "desktop": {"type": "live"}, "future_field": true}),
         ),
         (
             3,
@@ -305,7 +305,7 @@ async fn invalid_tool_arguments_are_structured_and_do_not_touch_controller_state
             "jsonrpc": "2.0",
             "id": 5,
             "method": "tools/call",
-            "params": {"name": "query", "arguments": {"include_windows": false}}
+            "params": {"name": "query", "arguments": {"include_windows": false, "desktop": {"type": "live"}}}
         }),
     )
     .await;
@@ -374,7 +374,8 @@ async fn stop_overtakes_and_quiesces_an_active_mcp_act() {
                 "arguments": {
                     "source": { "type": "output", "output_id": "DP-1" },
                     "continue_from": null,
-                    "include_accessibility": false
+                    "include_accessibility": false,
+                    "desktop": { "type": "live" }
                 }
             }
         }),
@@ -518,7 +519,8 @@ async fn resized_model_grid_maps_to_the_exact_final_pointer_consumer() {
                 "arguments": {
                     "source": { "type": "output", "output_id": "GRID-1" },
                     "continue_from": null,
-                    "include_accessibility": false
+                    "include_accessibility": false,
+                    "desktop": { "type": "live" }
                 }
             }
         }),
@@ -657,7 +659,7 @@ async fn binary_resolves_image_edge_settings_and_reports_delivered_dimensions() 
                 .len(),
             4
         );
-        send(&mut writer, json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"observe","arguments":{"source":{"type":"output","output_id":"GRID-1"},"continue_from":null,"include_accessibility":false}}})).await;
+        send(&mut writer, json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"observe","arguments":{"source":{"type":"output","output_id":"GRID-1"},"continue_from":null,"include_accessibility":false,"desktop":{"type":"live"}}}})).await;
         let response = receive(&mut reader).await;
         let png = BASE64
             .decode(response["result"]["content"][1]["data"].as_str().unwrap())
@@ -844,7 +846,7 @@ async fn stdio_stop_with_failed_cleanup_retains_release_and_reports_error() {
     }));
     let (mut writer, mut reader, task) = start_test_mcp(path.clone()).await;
     send(&mut writer, json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{
-        "name":"observe","arguments":{"source":{"type":"output","output_id":"DP-1"},"include_accessibility":false}
+        "name":"observe","arguments":{"source":{"type":"output","output_id":"DP-1"},"include_accessibility":false,"desktop":{"type":"live"}}
     }})).await;
     let observed = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
         .await
@@ -868,7 +870,7 @@ async fn stdio_stop_with_failed_cleanup_retains_release_and_reports_error() {
     service_task.await.unwrap().unwrap();
     fs::remove_dir_all(path.parent().unwrap()).unwrap();
     assert_eq!(
-        stopped["result"]["structuredContent"]["result"]["released_session"],
+        stopped["result"]["structuredContent"]["result"]["released_sessions"][0]["driving_session"],
         session
     );
     assert_eq!(
@@ -895,4 +897,106 @@ async fn stdio_decode_errors_do_not_repeat_client_values() {
     }
     drop(writer);
     task.await.unwrap().unwrap();
+}
+
+/// Hands out private desktops that run nothing, each with the fixed
+/// output and frame.
+struct FakeDesktops;
+
+impl waldo_service::PrivateDesktopHost for FakeDesktops {
+    fn capability(&self) -> waldo_protocol::BackendCapability {
+        waldo_protocol::BackendCapability {
+            available: true,
+            version: None,
+            limitation: None,
+        }
+    }
+
+    fn stand_up(&self) -> Result<waldo_service::StoodUpDesktop, ProtocolError> {
+        Ok(waldo_service::StoodUpDesktop {
+            backends: fixed_backends(),
+            running: Box::new(NothingRunning),
+        })
+    }
+}
+
+struct NothingRunning;
+
+impl waldo_service::RunningPrivateDesktop for NothingRunning {
+    fn launch_environment(&self) -> waldo_protocol::LaunchEnvironment {
+        waldo_protocol::LaunchEnvironment::default()
+    }
+
+    fn adopt_launched(&self, _process: u32) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn end(self: Box<Self>) -> Option<String> {
+        None
+    }
+}
+
+fn fixed_backends() -> waldo_service::DesktopBackends {
+    waldo_service::DesktopBackends {
+        inspector: Arc::new(FixedInspector),
+        capturer: Arc::new(FixedCapturer),
+        accessibility: None,
+        accessibility_failure: None,
+        executor: Arc::new(waldo_action::UnavailableActionExecutor),
+    }
+}
+
+#[tokio::test]
+async fn an_mcp_session_naming_no_desktop_works_on_one_private_desktop_of_its_own() {
+    let path = test_socket();
+    let service = ControllerService::bind_with_desktops(
+        &path,
+        Duration::from_secs(30),
+        fixed_backends(),
+        Arc::new(FakeDesktops),
+    )
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let service_task = tokio::spawn(service.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
+    let (mut writer, mut reader, task) = start_test_mcp(path.clone()).await;
+
+    send(
+        &mut writer,
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
+            "name":"query","arguments":{"include_windows":false}
+        }}),
+    )
+    .await;
+    let queried = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+        .await
+        .unwrap();
+    let result = &queried["result"]["structuredContent"]["result"];
+    let desktop_id = result["desktop_id"].clone();
+    let own = result["desktops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|desktop| desktop["id"] == desktop_id)
+        .unwrap();
+    assert_eq!(own["kind"], "private", "{queried}");
+
+    send(&mut writer, json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{
+        "name":"observe","arguments":{"source":{"type":"output","output_id":"DP-1"},"include_accessibility":false}
+    }}))
+    .await;
+    let observed = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+        .await
+        .unwrap();
+    assert_eq!(
+        observed["result"]["structuredContent"]["observation"]["desktop_id"], desktop_id,
+        "{observed}"
+    );
+
+    drop(writer);
+    task.await.unwrap().unwrap();
+    shutdown_tx.send(()).unwrap();
+    service_task.await.unwrap().unwrap();
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }

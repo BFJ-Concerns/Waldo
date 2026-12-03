@@ -136,7 +136,7 @@ fn additive_result_fields_are_ignored_by_older_readers() {
         {
           "type": "stopped",
           "request_id": 8,
-          "result": {"released_session": null, "future_field": true},
+          "result": {"released_sessions": [], "future_field": true},
           "future_envelope_field": "also ignored"
         }
     "#;
@@ -148,7 +148,7 @@ fn additive_result_fields_are_ignored_by_older_readers() {
         ServerMessage::Stopped {
             request_id: RequestId::new(8),
             result: StopResult {
-                released_session: None,
+                released_sessions: Vec::new(),
                 cleanup_limitation: None,
             },
         }

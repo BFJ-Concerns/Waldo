@@ -9,6 +9,7 @@ publish.workspace = true
 description = "Waldo's controller sessions and exclusive driving lease."
 
 [dependencies]
+getrandom = "0.4"
 waldo-protocol = { path = "../waldo-protocol" }
 
 [lib]

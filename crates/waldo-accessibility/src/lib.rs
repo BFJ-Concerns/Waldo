@@ -10,6 +10,7 @@ use atspi_common::{
 };
 use waldo_action::{ActionExecution, ActionExecutionFailure, ActionExecutor};
 use waldo_controller::ExecutionToken;
+use waldo_endpoints::DesktopEndpoints;
 use waldo_protocol::{
     AccessibilityNode, AccessibilityOperation, Action, ActionRoute, ElementHandle, ErrorCode,
     LogicalPoint, LogicalRect, ProtocolError, WindowId,
@@ -81,11 +82,19 @@ struct RawNode {
 }
 
 impl AccessibilityBackend {
-    /// Connects to the accessibility bus and proves its registry is queryable.
-    pub fn initialise() -> Result<Self, ProtocolError> {
-        let session = Connection::session().map_err(|error| {
-            ProtocolError::backend_failure(format!("connect to session D-Bus: {error}"), true)
+    /// Connects to the accessibility bus of the desktop reached at
+    /// `endpoints` — found through that desktop's session bus, never the
+    /// one the process environment names — and proves its registry is
+    /// queryable.
+    pub fn initialise(endpoints: &DesktopEndpoints) -> Result<Self, ProtocolError> {
+        let session_bus = endpoints.session_bus().map_err(|missing| {
+            ProtocolError::unsupported_capability(format!("connect to session D-Bus: {missing}"))
         })?;
+        let session = ConnectionBuilder::address(session_bus)
+            .and_then(|builder| builder.build())
+            .map_err(|error| {
+                ProtocolError::backend_failure(format!("connect to session D-Bus: {error}"), true)
+            })?;
         let bus = Proxy::new(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus").map_err(
             |error| {
                 ProtocolError::backend_failure(format!("open AT-SPI bus proxy: {error}"), false)

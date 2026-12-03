@@ -9,22 +9,38 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use base64::Engine;
 use clap::{Parser, Subcommand};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use waldo_protocol::{
-    ActRequest, ClientId, ClientMessage, ConnectionId, DesktopId, ErrorCode, HandoverRequest,
-    LaunchEnvironment, ObserveRequest, PrepareLaunchRequest, ProtocolError, QueryRequest,
-    RequestId, ServerMessage, StopRequest, decode_error_detail, published_schema,
+    ActRequest, ClientId, ClientMessage, ConnectionId, DesktopId, DesktopKind, DesktopSelector,
+    EndDesktopRequest, ErrorCode, HandoverRequest, LaunchEnvironment, ObserveRequest, OutputId,
+    PrepareLaunchRequest, ProtocolError, QueryRequest, QueryResult, RequestId, ServerMessage,
+    SourceSelector, StopRequest, decode_error_detail, published_schema,
 };
 use waldo_socket::{PipelinedControllerClient, TransportError, default_socket_path};
 
 #[derive(Debug, Parser)]
-#[command(name = "waldo", about = "Observe and control the active Niri desktop")]
+#[command(
+    name = "waldo",
+    about = "Observe and control the Niri desktop and the private desktops beside it"
+)]
 pub struct Arguments {
     /// Override the private controller socket path.
     #[arg(long, global = true)]
     pub socket: Option<PathBuf>,
+
+    /// The desktop a Query, Observe or Act grounding names when its document
+    /// names none: `live`, `private`, or a desktop identifier Query lists.
+    ///
+    /// There is no default: a request naming no desktop here or in its
+    /// document is refused and nothing is sent. Each invocation is a
+    /// connection of its own, and `private` stands up a private desktop for
+    /// that connection which stays after it closes; give that desktop's
+    /// identifier to keep repeated invocations on it.
+    #[arg(long, global = true, value_parser = parse_desktop)]
+    pub desktop: Option<DesktopSelector>,
 
     #[command(subcommand)]
     pub command: Command,
@@ -62,10 +78,34 @@ pub enum Command {
         #[arg(long, conflicts_with = "stop_after_ms")]
         handover_to: Option<u64>,
     },
-    /// Send any non-Hello ClientMessage document without reshaping it.
+    /// Send any non-Hello ClientMessage document as written, save that an
+    /// Observe or Query naming no desktop names the one --desktop gives, and
+    /// is refused when that gives none.
     Send {
         /// JSON document path, or '-' for standard input.
         document: PathBuf,
+    },
+    /// List the private desktops, each with the connection it was stood up
+    /// for and the connection driving it, if any.
+    Desktops,
+    /// End a private desktop with every application launched in it.
+    EndDesktop {
+        /// The private desktop, by the identifier `waldo desktops` lists.
+        desktop_id: u64,
+    },
+    /// Save a screenshot of one output of a desktop as a PNG file.
+    ///
+    /// The file is written readable by its owner alone, since a desktop's
+    /// screen can show anything.
+    Screenshot {
+        /// The desktop, by the identifier `waldo desktops` lists.
+        desktop_id: u64,
+        /// Where to write the PNG.
+        path: PathBuf,
+        /// The output to capture; by default the desktop's focused output,
+        /// or its first where none is focused.
+        #[arg(long)]
+        output: Option<String>,
     },
     /// Run a program on a private desktop.
     ///
@@ -89,6 +129,9 @@ pub enum CliError {
     HelloDocument,
     SharedStdin,
     Launch { program: OsString, error: io::Error },
+    Screenshot { path: PathBuf, error: io::Error },
+    NoOutput(DesktopId),
+    UnreadableImage(base64::DecodeError),
 }
 
 impl fmt::Display for CliError {
@@ -106,6 +149,22 @@ impl fmt::Display for CliError {
             Self::Launch { program, error } => {
                 write!(formatter, "could not run {}: {error}", program.display())
             }
+            Self::Screenshot { path, error } => {
+                write!(formatter, "could not write {}: {error}", path.display())
+            }
+            Self::NoOutput(desktop) => {
+                write!(
+                    formatter,
+                    "desktop {} has no output to capture",
+                    desktop.get()
+                )
+            }
+            Self::UnreadableImage(error) => {
+                write!(
+                    formatter,
+                    "the controller sent an unreadable image: {error}"
+                )
+            }
         }
     }
 }
@@ -116,8 +175,9 @@ impl Error for CliError {
             Self::Io(error) => Some(error),
             Self::Json(error) => Some(error),
             Self::Transport(error) => Some(error),
-            Self::Launch { error, .. } => Some(error),
-            Self::HelloDocument | Self::SharedStdin => None,
+            Self::Launch { error, .. } | Self::Screenshot { error, .. } => Some(error),
+            Self::UnreadableImage(error) => Some(error),
+            Self::HelloDocument | Self::SharedStdin | Self::NoOutput(_) => None,
         }
     }
 }
@@ -170,10 +230,18 @@ pub async fn execute(arguments: Arguments) -> Result<Value, CliError> {
             Ok(request) => request,
             Err(response) => return Ok(response),
         };
-        let observation_request: ObserveRequest = match request_document(&observe, request_id)? {
+        let mut observation_request: ObserveRequest = match request_document(&observe, request_id)?
+        {
             Ok(request) => request,
             Err(response) => return Ok(response),
         };
+        if let Err(refusal) = name_desktop(
+            &mut observation_request.desktop,
+            arguments.desktop,
+            request_id,
+        ) {
+            return Ok(refusal);
+        }
         let observed = client
             .request(ClientMessage::Observe {
                 request_id,
@@ -240,20 +308,51 @@ pub async fn execute(arguments: Arguments) -> Result<Value, CliError> {
     }
     let message = match arguments.command {
         Command::Schema => unreachable!("schema returned before opening the controller socket"),
-        Command::Query { include_windows } => ClientMessage::Query {
-            request_id,
-            request: QueryRequest {
-                include_windows,
-                desktop: None,
-            },
-        },
-        Command::Observe { document } => ClientMessage::Observe {
-            request_id,
-            request: match request_document(&document, request_id)? {
+        Command::Query { include_windows } => {
+            let mut desktop = None;
+            if let Err(refusal) = name_desktop(&mut desktop, arguments.desktop, request_id) {
+                return Ok(refusal);
+            }
+            ClientMessage::Query {
+                request_id,
+                request: QueryRequest {
+                    include_windows,
+                    desktop,
+                },
+            }
+        }
+        Command::Observe { document } => {
+            let mut request: ObserveRequest = match request_document(&document, request_id)? {
                 Ok(request) => request,
                 Err(response) => return Ok(response),
+            };
+            if let Err(refusal) = name_desktop(&mut request.desktop, arguments.desktop, request_id)
+            {
+                return Ok(refusal);
+            }
+            ClientMessage::Observe {
+                request_id,
+                request,
+            }
+        }
+        Command::Desktops => {
+            let queried = client.request(live_query(request_id)).await?;
+            let ServerMessage::Queried { result, .. } = queried else {
+                return Ok(serde_json::to_value(queried)?);
+            };
+            return Ok(private_desktops(&result));
+        }
+        Command::EndDesktop { desktop_id } => ClientMessage::EndDesktop {
+            request_id,
+            request: EndDesktopRequest {
+                desktop_id: DesktopId::new(desktop_id),
             },
         },
+        Command::Screenshot {
+            desktop_id,
+            path,
+            output,
+        } => return save_screenshot(&client, DesktopId::new(desktop_id), &path, output).await,
         Command::Act { .. } => unreachable!("Act returned through its composed CLI path"),
         Command::Launch { .. } => unreachable!("Launch returned through its own CLI path"),
         Command::Send { document } => {
@@ -264,11 +363,185 @@ pub async fn execute(arguments: Arguments) -> Result<Value, CliError> {
             if matches!(message, ClientMessage::Hello { .. }) {
                 return Err(CliError::HelloDocument);
             }
-            message
+            match name_absent_desktop(message, arguments.desktop) {
+                Ok(message) => message,
+                Err(refusal) => return Ok(refusal),
+            }
         }
     };
 
     Ok(serde_json::to_value(client.request(message).await?)?)
+}
+
+/// Reads a `--desktop` value: `live`, `private`, or a desktop identifier.
+fn parse_desktop(value: &str) -> Result<DesktopSelector, String> {
+    match value {
+        "live" => Ok(DesktopSelector::Live),
+        "private" => Ok(DesktopSelector::Private),
+        identifier => identifier
+            .parse()
+            .map(|desktop_id| DesktopSelector::Existing {
+                desktop_id: DesktopId::new(desktop_id),
+            })
+            .map_err(|_| {
+                format!("expected live, private or a desktop identifier, not {identifier:?}")
+            }),
+    }
+}
+
+/// Settles the desktop a request is about: the one its document names,
+/// else the one `--desktop` gives. A request naming neither is refused with
+/// the response to print, because the controller would take it as this
+/// invocation's own private desktop, standing up a desktop that outlives
+/// the invocation unasked; nothing is sent.
+fn name_desktop(
+    named: &mut Option<DesktopSelector>,
+    option: Option<DesktopSelector>,
+    request_id: RequestId,
+) -> Result<(), Value> {
+    if named.is_none() {
+        *named = option;
+    }
+    if named.is_some() {
+        return Ok(());
+    }
+    Err(serde_json::to_value(ServerMessage::Error {
+        request_id: Some(request_id),
+        error: ProtocolError::invalid_request(
+            "the request names no desktop; name one in the document or with --desktop live, --desktop private or --desktop DESKTOP_ID",
+        ),
+    })
+    .expect("a protocol error encodes as JSON"))
+}
+
+/// [`name_desktop`] for an Observe or Query document sent as written.
+fn name_absent_desktop(
+    message: ClientMessage,
+    option: Option<DesktopSelector>,
+) -> Result<ClientMessage, Value> {
+    match message {
+        ClientMessage::Observe {
+            request_id,
+            mut request,
+        } => {
+            name_desktop(&mut request.desktop, option, request_id)?;
+            Ok(ClientMessage::Observe {
+                request_id,
+                request,
+            })
+        }
+        ClientMessage::Query {
+            request_id,
+            mut request,
+        } => {
+            name_desktop(&mut request.desktop, option, request_id)?;
+            Ok(ClientMessage::Query {
+                request_id,
+                request,
+            })
+        }
+        other => Ok(other),
+    }
+}
+
+/// A Query of the live desktop, which lists every desktop and stands none up.
+fn live_query(request_id: RequestId) -> ClientMessage {
+    ClientMessage::Query {
+        request_id,
+        request: QueryRequest {
+            include_windows: false,
+            desktop: Some(DesktopSelector::Live),
+        },
+    }
+}
+
+/// The private desktops a Query listed, with their owners and drivers.
+fn private_desktops(result: &QueryResult) -> Value {
+    let desktops: Vec<_> = result
+        .desktops
+        .iter()
+        .filter(|desktop| desktop.kind == DesktopKind::Private)
+        .collect();
+    serde_json::json!({ "type": "desktops", "desktops": desktops })
+}
+
+/// Captures one output of a desktop and writes the frame to `path`. A
+/// refusal from the controller is returned as the value to print, and
+/// nothing is written.
+async fn save_screenshot(
+    client: &PipelinedControllerClient,
+    desktop_id: DesktopId,
+    path: &Path,
+    output: Option<String>,
+) -> Result<Value, CliError> {
+    let desktop = DesktopSelector::Existing { desktop_id };
+    let output_id = match output {
+        Some(output) => OutputId(output),
+        None => {
+            let queried = client
+                .request(ClientMessage::Query {
+                    request_id: RequestId::new(2),
+                    request: QueryRequest {
+                        include_windows: false,
+                        desktop: Some(desktop),
+                    },
+                })
+                .await?;
+            let ServerMessage::Queried { result, .. } = queried else {
+                return Ok(serde_json::to_value(queried)?);
+            };
+            result
+                .outputs
+                .iter()
+                .find(|output| output.focused)
+                .or_else(|| result.outputs.first())
+                .map(|output| output.id.clone())
+                .ok_or(CliError::NoOutput(desktop_id))?
+        }
+    };
+    let observed = client
+        .request(ClientMessage::Observe {
+            request_id: RequestId::new(3),
+            request: ObserveRequest {
+                source: SourceSelector::Output { output_id },
+                continue_from: None,
+                include_accessibility: false,
+                desktop: Some(desktop),
+            },
+        })
+        .await?;
+    let ServerMessage::Observed { observation, .. } = observed else {
+        return Ok(serde_json::to_value(observed)?);
+    };
+    let image = base64::engine::general_purpose::STANDARD
+        .decode(&observation.image.data_base64)
+        .map_err(CliError::UnreadableImage)?;
+    write_owner_only(path, &image).map_err(|error| CliError::Screenshot {
+        path: path.to_owned(),
+        error,
+    })?;
+    Ok(serde_json::json!({
+        "type": "screenshot_saved",
+        "desktop_id": observation.desktop_id,
+        "output_id": observation.stable_output_id,
+        "mime_type": observation.image.mime_type,
+        "path": path,
+    }))
+}
+
+/// Writes `contents` to `path`, readable and writable by its owner alone
+/// whether the file is new or replaced.
+fn write_owner_only(path: &Path, contents: &[u8]) -> io::Result<()> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt, os::unix::fs::PermissionsExt};
+
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.write_all(contents)
 }
 
 /// Replaces this process with the program, in the environment that places
@@ -462,7 +735,7 @@ mod tests {
 
         let acted =
             |stop_reason: &str| json!({"type": "acted", "result": {"stop_reason": stop_reason}});
-        let stopped = json!({"type": "stopped", "result": {"released_session": 1}});
+        let stopped = json!({"type": "stopped", "result": {"released_sessions": [{"desktop_id": 1, "driving_session": 1}]}});
         let lost = json!({"type": "transport_failure", "message": "connection closed"});
 
         assert!(!super::reports_failure(&json!({"type": "queried"})));
@@ -496,7 +769,7 @@ mod tests {
             assert!(
                 super::reports_failure(&json!({
                     "type":"act_stop", "act":act,
-                    "stop":{"type":"stopped","result":{"released_session":1}}
+                    "stop":{"type":"stopped","result":{"released_sessions":[{"desktop_id":1,"driving_session":1}]}}
                 })),
                 "{code} must survive expected cancellation"
             );
