@@ -219,6 +219,11 @@ impl PrivateDesktop {
         Ok(Self { runtime, endpoints })
     }
 
+    /// Whether the compositor and session bus are still running.
+    pub fn is_running(&mut self) -> bool {
+        self.runtime.is_running()
+    }
+
     /// The directory the desktop was started in.
     pub fn directory(&self) -> &Path {
         self.runtime.directory()

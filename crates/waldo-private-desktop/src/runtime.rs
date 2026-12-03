@@ -209,6 +209,12 @@ impl Runtime {
         Ok(bus)
     }
 
+    pub(super) fn is_running(&mut self) -> bool {
+        self.children
+            .iter_mut()
+            .all(|child| !matches!(child.try_wait(), Ok(Some(_))))
+    }
+
     pub(super) fn directory(&self) -> &Path {
         &self.directory
     }

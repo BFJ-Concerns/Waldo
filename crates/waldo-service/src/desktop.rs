@@ -140,6 +140,11 @@ pub struct StoodUpDesktop {
 
 /// The processes of one private desktop, for as long as it runs.
 pub trait RunningPrivateDesktop: Send + Sync {
+    /// Whether the processes needed to serve this desktop are still running.
+    fn is_running(&mut self) -> bool {
+        true
+    }
+
     /// The environment that places a launched program on this desktop and
     /// gives it no route to any other.
     fn launch_environment(&self) -> LaunchEnvironment;
@@ -154,6 +159,10 @@ pub trait RunningPrivateDesktop: Send + Sync {
 }
 
 impl RunningPrivateDesktop for PrivateDesktop {
+    fn is_running(&mut self) -> bool {
+        PrivateDesktop::is_running(self)
+    }
+
     fn launch_environment(&self) -> LaunchEnvironment {
         PrivateDesktop::launch_environment(self)
     }
@@ -370,6 +379,12 @@ impl Desktop {
         self.executor.release_all()
     }
 
+    fn is_running(&self) -> bool {
+        self.running()
+            .as_mut()
+            .is_none_or(|running| running.is_running())
+    }
+
     fn running(&self) -> std::sync::MutexGuard<'_, Option<Box<dyn RunningPrivateDesktop>>> {
         self.running
             .lock()
@@ -390,7 +405,9 @@ impl Deref for DesktopUse {
 
 impl Drop for DesktopUse {
     fn drop(&mut self) {
-        *self.0.last_used() = Instant::now();
+        if self.is_running() {
+            *self.last_used() = Instant::now();
+        }
     }
 }
 
@@ -430,23 +447,31 @@ impl Desktops {
         self.private_desktops().get(&desktop).map(Arc::clone)
     }
 
-    pub(crate) fn use_desktop(&self, desktop: DesktopId) -> Option<DesktopUse> {
+    pub(crate) fn use_desktop_for_cleanup(&self, desktop: DesktopId) -> Option<DesktopUse> {
         self.get(desktop).map(DesktopUse)
     }
 
-    fn take_idle(&self, now: Instant, timeout: Duration) -> Vec<Arc<Desktop>> {
+    pub(crate) fn use_desktop(&self, desktop: DesktopId) -> Option<DesktopUse> {
+        // Take the reference under the registry lock, so a reaper sees
+        // this request as a user until it has finished with the desktop.
+        let desktop = self.get(desktop)?;
+        desktop.is_running().then(|| DesktopUse(desktop))
+    }
+
+    fn take_unused(&self, now: Instant, timeout: Duration) -> Vec<Arc<Desktop>> {
         let mut private = self.private_desktops();
         let mut ended = Vec::new();
         private.retain(|_, desktop| {
             // Resolution and removal take the same registry lock. Any
             // request that resolved the desktop holds a reference until
             // it has updated last_used and finished using the backends.
-            let idle = Arc::strong_count(desktop) == 1
-                && now.saturating_duration_since(*desktop.last_used()) >= timeout;
-            if idle {
+            let ready_to_end = Arc::strong_count(desktop) == 1
+                && (!desktop.is_running()
+                    || now.saturating_duration_since(*desktop.last_used()) >= timeout);
+            if ready_to_end {
                 ended.push(Arc::clone(desktop));
             }
-            !idle
+            !ready_to_end
         });
         ended
     }
@@ -514,14 +539,13 @@ impl ServiceState {
         &self,
         connection: ConnectionId,
     ) -> Result<DesktopUse, ProtocolError> {
-        let existing = self
-            .controller
-            .lock()
-            .await
-            .private_desktop_of(connection)
-            .and_then(|desktop| self.desktops.use_desktop(desktop));
-        if let Some(desktop) = existing {
-            return Ok(desktop);
+        let existing = self.controller.lock().await.private_desktop_of(connection);
+        if let Some(id) = existing {
+            return self.desktops.use_desktop(id).ok_or_else(|| ProtocolError {
+                code: ErrorCode::UnknownDesktop,
+                message: format!("your private desktop {} has ended", id.get()),
+                retryable: true,
+            });
         }
         let host = Arc::clone(&self.desktops.host);
         let StoodUpDesktop { backends, running } =
@@ -587,13 +611,15 @@ impl ServiceState {
         Ok(self.finish_desktop(ended).await)
     }
 
-    pub(crate) async fn cleanup_idle_desktops(&self) {
+    pub(crate) async fn reap_unused_desktops(&self) {
         for desktop in self
             .desktops
-            .take_idle(Instant::now(), PRIVATE_DESKTOP_IDLE_TIMEOUT)
+            .take_unused(Instant::now(), PRIVATE_DESKTOP_IDLE_TIMEOUT)
         {
             if let Some(limitation) = self.finish_desktop(desktop).await {
-                eprintln!("Waldo controller could not end an idle private desktop: {limitation}");
+                eprintln!(
+                    "Waldo controller could not end an idle or stopped private desktop: {limitation}"
+                );
             }
         }
     }
@@ -649,16 +675,80 @@ impl ServiceState {
 #[cfg(test)]
 mod tests {
     use std::{
-        sync::Arc,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
         time::{Duration, Instant},
     };
 
     use waldo_niri::UnavailableInspector;
-    use waldo_protocol::DesktopId;
+    use waldo_protocol::{DesktopId, LaunchEnvironment};
 
     use super::{
         Desktop, DesktopBackends, Desktops, NoPrivateDesktops, PRIVATE_DESKTOP_IDLE_TIMEOUT,
+        RunningPrivateDesktop,
     };
+
+    struct StoppableDesktop(Arc<AtomicBool>);
+
+    impl RunningPrivateDesktop for StoppableDesktop {
+        fn is_running(&mut self) -> bool {
+            self.0.load(Ordering::Relaxed)
+        }
+
+        fn launch_environment(&self) -> LaunchEnvironment {
+            LaunchEnvironment::default()
+        }
+
+        fn adopt_launched(&self, _process: u32) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn end(self: Box<Self>) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_stopped_desktop_is_not_reused_or_kept_alive_by_a_request() {
+        let backends = || {
+            DesktopBackends::inspection_only(Arc::new(UnavailableInspector::new("test desktop")))
+        };
+        let live = DesktopId::new(1);
+        let private = DesktopId::new(2);
+        let desktops = Desktops::new(
+            live,
+            backends(),
+            Arc::new(NoPrivateDesktops::new("test host")),
+        );
+        let running = Arc::new(AtomicBool::new(true));
+        let desktop = Desktop::new(
+            private,
+            backends(),
+            Some(Box::new(StoppableDesktop(Arc::clone(&running)))),
+        );
+        let first_use = *desktop.last_used();
+        desktops
+            .private_desktops()
+            .insert(private, Arc::new(desktop));
+
+        let in_use = desktops.use_desktop(private).unwrap();
+        running.store(false, Ordering::Relaxed);
+        assert!(desktops.use_desktop(private).is_none());
+        assert!(
+            desktops
+                .take_unused(Instant::now(), PRIVATE_DESKTOP_IDLE_TIMEOUT)
+                .is_empty()
+        );
+        drop(in_use);
+
+        let ended = desktops.take_unused(Instant::now(), PRIVATE_DESKTOP_IDLE_TIMEOUT);
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].id, private);
+        assert_eq!(*ended[0].last_used(), first_use);
+        assert!(desktops.get(private).is_none());
+    }
 
     #[test]
     fn a_desktop_survives_use_and_expires_after_the_last_request_finishes() {
@@ -682,7 +772,7 @@ mod tests {
         let in_use = desktops.use_desktop(private).unwrap();
         assert!(
             desktops
-                .take_idle(
+                .take_unused(
                     first_use + PRIVATE_DESKTOP_IDLE_TIMEOUT,
                     PRIVATE_DESKTOP_IDLE_TIMEOUT
                 )
@@ -692,14 +782,14 @@ mod tests {
         drop(in_use);
         assert!(
             desktops
-                .take_idle(
+                .take_unused(
                     completed + PRIVATE_DESKTOP_IDLE_TIMEOUT - Duration::from_secs(1),
                     PRIVATE_DESKTOP_IDLE_TIMEOUT
                 )
                 .is_empty()
         );
 
-        let idle = desktops.take_idle(
+        let idle = desktops.take_unused(
             Instant::now() + PRIVATE_DESKTOP_IDLE_TIMEOUT,
             PRIVATE_DESKTOP_IDLE_TIMEOUT,
         );

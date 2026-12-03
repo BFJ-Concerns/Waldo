@@ -274,7 +274,7 @@ impl ControllerService {
                 _ = desktop_reaper.tick() => {
                     let state = Arc::clone(&self.state);
                     connections.spawn(async move {
-                        state.cleanup_idle_desktops().await;
+                        state.reap_unused_desktops().await;
                     });
                 }
             }

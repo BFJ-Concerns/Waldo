@@ -231,7 +231,7 @@ async fn stop(
     for cleanup in &cleanups {
         // A desktop ended while its driver was stopping is no longer
         // served, and its own end released what it held.
-        if let Some(desktop) = state.desktops.use_desktop(cleanup.desktop()) {
+        if let Some(desktop) = state.desktops.use_desktop_for_cleanup(cleanup.desktop()) {
             limitations.extend(desktop.release_held_input(cleanup));
         }
         let stopped = state
