@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "waldod, Waldo's controller service for a live Niri desktop."
+description = "waldod, Waldo's controller service for a live Niri desktop and the private desktops beside it."
 
 [dependencies]
 base64.workspace = true

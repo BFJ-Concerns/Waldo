@@ -1,5 +1,5 @@
 [Unit]
-Description=Waldo Niri desktop controller
+Description=Waldo desktop controller for Niri and its private desktops
 PartOf=graphical-session.target
 After=graphical-session.target
 

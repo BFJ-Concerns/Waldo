@@ -2,18 +2,22 @@
 
 [![CI](https://github.com/BFJ-Concerns/Waldo/actions/workflows/ci.yml/badge.svg)](https://github.com/BFJ-Concerns/Waldo/actions/workflows/ci.yml)
 
-Waldo lets a coding agent see and use the applications on your Niri Wayland
-desktop. With Waldo installed, a Claude Code session can take screenshots of
-your outputs and windows, read the focused application's accessibility tree,
-and drive the pointer, keyboard, clipboard, windows and workspaces — then
-check what actually happened before it carries on.
+Waldo lets a coding agent see and use graphical applications on a Niri
+Wayland machine. With Waldo installed, a Claude Code session works on a
+private desktop of its own beside your session, launching the applications
+its task needs there, or, when the task needs something you already have
+open, on your live desktop. On either it can take screenshots of outputs and
+windows, read an application's accessibility tree, and drive the pointer,
+keyboard, clipboard, windows and workspaces — then check what actually
+happened before it carries on.
 
 ![Claude Code asks Waldo to rename a folder in the Files app, then confirms the new name on screen and on disk](docs/images/demo.gif)
 
 > [!WARNING]
 > Waldo is in development and meant for supervised use on a machine you
-> control. Its actions land on your live, foreground desktop, and the
-> screenshots and on-screen text it collects are sent to the agent's model.
+> control. On your live desktop its actions land in the foreground, where
+> you are working, and on any desktop the screenshots and on-screen text it
+> collects are sent to the agent's model.
 > Do not leave it running unattended or use it on a shared workstation.
 
 ## How it works
@@ -32,7 +36,16 @@ control loop: Query, Observe, one Act batch grounded on that observation,
 inspect the receipts and the returned image, ground the next batch on a fresh
 observation, and Stop when done.
 
-Waldo talks to the desktop through Niri's IPC socket, the wlr screencopy,
+A session that names no desktop is put on its own private desktop: a
+second Niri that `waldod` runs on an off-screen display, with its own output,
+input seat, clipboard, session bus and accessibility bus, so nothing the agent
+does there is drawn on your screen or touches your pointer, focus or
+clipboard. The first request that needs it starts it; it ends, with every
+application launched into it, once it has gone unused for two hours, when
+you end it with `waldo end-desktop`, or when the controller stops. A session reaches your live
+desktop only by naming it.
+
+Waldo talks to each desktop through Niri's IPC socket, the wlr screencopy,
 virtual-pointer, virtual-keyboard and data-control Wayland protocols, and the
 AT-SPI accessibility bus. Only one client drives at a time: the first to act
 holds an exclusive driving lease until it stops, disconnects or goes idle.
@@ -66,6 +79,9 @@ holds an exclusive driving lease until it stops, disconnects or goes idle.
 - [Claude Code](https://docs.anthropic.com/en/docs/claude-code) 2.1.259 or
   later, installed as `claude` and logged in.
 - Git, jq, realpath, rsync, sha256sum and systemctl on `PATH`.
+- For private desktops: Xvfb, dbus-daemon with the AT-SPI bus service,
+  `systemd-run` and `busctl`. Without them Waldo still serves your live
+  desktop, and Query's `private_desktop` capability says what is missing.
 
 The OpenAI Codex CLI is optional; see [Codex](docs/installation.md#codex).
 
@@ -157,9 +173,9 @@ installer's.
 - Niri is the only supported compositor so far (see [Roadmap](#roadmap)),
   and Claude Code the only fully supported agent; Codex support is
   best-effort.
-- Waldo drives your live session in the foreground, with one driver at a
-  time. It cannot create a nested, headless or private desktop, or send
-  input to an application in the background.
+- On each desktop Waldo drives the foreground, with one driver at a time.
+  It cannot send input to an application in the background, and on your
+  live desktop that foreground is yours.
 - It is a supervised development tool for your own machine, not for
   unattended operation or a shared workstation, and there are no packaged
   releases yet.
