@@ -548,7 +548,7 @@ fn run_fixture_segment(
             (observed, initial.clone(), true)
         };
     let targets = targets(&observation, seed, spec, &target_state)?;
-    let marker = format!("{}-v2-{:04x}", spec.name, seed & 0xffff);
+    let marker = format!("{}-v3-{:04x}", spec.name, seed & 0xffff);
     let request = json!({
         "observation_id": observation.id,
         "actions": [
@@ -722,11 +722,11 @@ fn run_coherent_act(
     request["actions"][1]["from"] = point(targets.drag_from);
     request["actions"][1]["to"] = point(targets.drag_to);
     request["actions"][2]["position"] = point(targets.entry);
-    request["actions"][3]["text"] = "coherent-v2".into();
+    request["actions"][3]["text"] = "coherent-v3".into();
     request["actions"][4]["predicate"]["pid"] = wait_pid.into();
     request["actions"][4]["timeout_ms"] = 5000.into();
     request["actions"][5]["source"] = observation.source.clone();
-    let saved_document = "saved/v2/coherent-act-exact.json";
+    let saved_document = "saved/v3/coherent-act-exact.json";
     let saved_path = harness.evidence().write_json(saved_document, &request)?;
     let saved_document_sha256 = crate::digest::sha256_bytes(&fs::read(&saved_path)?)?;
 
@@ -748,7 +748,7 @@ fn run_coherent_act(
         .join()
         .map_err(|_| "wait-process reaper thread panicked")??
         .success();
-    let text_digest = crate::digest::sha256_bytes(b"coherent-v2")?;
+    let text_digest = crate::digest::sha256_bytes(b"coherent-v3")?;
     let state = wait_for_fixture_state(&paths.state, |state| {
         state.text_sha256.as_deref() == Some(text_digest.as_str())
             && state.counters.drags >= 1
@@ -1108,8 +1108,10 @@ fn run_cli_binary(
 fn campaign_identity(options: &Options) -> Result<CampaignIdentity, Box<dyn std::error::Error>> {
     let manifest_path = options.corpus_directory.join("manifest.json");
     let manifest: CorpusManifest = serde_json::from_slice(&fs::read(&manifest_path)?)?;
-    if manifest.schema_major != 2 || manifest.deferred != ["mcp-handover"] {
-        return Err("saved corpus is not the settled v2 corpus with MCP handover deferred".into());
+    if manifest.schema_major != waldo_protocol::SCHEMA_MAJOR_VERSION
+        || manifest.deferred != ["mcp-handover"]
+    {
+        return Err("saved corpus is not the settled v3 corpus with MCP handover deferred".into());
     }
     let mut documents = Vec::new();
     for document in manifest.documents {

@@ -5,8 +5,8 @@ use std::{
 
 use tokio::sync::oneshot;
 use waldo_protocol::{
-    ActRequest, Action, ActionOutput, ClientId, ClientMessage, ObserveRequest, QueryRequest,
-    ReceiptStatus, RequestId, ServerMessage, SourceSelector, StopRequest,
+    ActRequest, Action, ActionOutput, ClientId, ClientMessage, DesktopSelector, ObserveRequest,
+    QueryRequest, ReceiptStatus, RequestId, ServerMessage, SourceSelector, StopRequest,
 };
 use waldo_service::ControllerService;
 use waldo_socket::ControllerClient;
@@ -35,7 +35,10 @@ async fn empty_clipboard_preservation_returns_through_the_service() {
     let queried = client
         .request(&ClientMessage::Query {
             request_id: RequestId::new(2),
-            request: QueryRequest::default(),
+            request: QueryRequest {
+                include_windows: false,
+                desktop: Some(DesktopSelector::Live),
+            },
         })
         .await
         .unwrap();
@@ -56,7 +59,7 @@ async fn empty_clipboard_preservation_returns_through_the_service() {
                 source: SourceSelector::Output { output_id: output },
                 continue_from: None,
                 include_accessibility: false,
-                desktop: None,
+                desktop: Some(DesktopSelector::Live),
             },
         })
         .await

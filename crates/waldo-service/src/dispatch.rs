@@ -1,7 +1,7 @@
 use waldo_controller::LeaseError;
 use waldo_protocol::{
     ClientMessage, ConnectionId, EndDesktopResult, ErrorCode, HandoverResult, ProtocolError,
-    QueryResult, RequestId, ServerMessage, StopResult,
+    QueryResult, ReleasedSession, RequestId, ServerMessage, StopResult,
 };
 
 use crate::{
@@ -207,25 +207,27 @@ async fn stop(
     // Stop ends the caller's driving on every desktop it drives. A caller
     // that drives none still has the live desktop's held input released, as
     // a Stop outside a driving session always has.
-    let (mut driven, released) = {
-        let mut controller = state.controller.lock().await;
-        if !controller.is_connected(connection_id) {
-            return lease_error(request_id, LeaseError::UnknownConnection(connection_id));
-        }
-        let driven = controller.desktops_driven_by(connection_id);
-        let mut released = Vec::new();
-        for desktop in &driven {
-            released.extend(
-                controller
-                    .driving_session(*desktop)
-                    .map(|session| session.id()),
-            );
-            if let Err(error) = controller.begin_session_cleanup(*desktop, connection_id) {
-                return lease_error(request_id, error);
+    let (mut driven, released) =
+        {
+            let mut controller = state.controller.lock().await;
+            if !controller.is_connected(connection_id) {
+                return lease_error(request_id, LeaseError::UnknownConnection(connection_id));
             }
-        }
-        (driven, released)
-    };
+            let driven = controller.desktops_driven_by(connection_id);
+            let mut released = Vec::new();
+            for desktop in &driven {
+                released.extend(controller.driving_session(*desktop).map(|session| {
+                    ReleasedSession {
+                        desktop_id: *desktop,
+                        driving_session: session.id(),
+                    }
+                }));
+                if let Err(error) = controller.begin_session_cleanup(*desktop, connection_id) {
+                    return lease_error(request_id, error);
+                }
+            }
+            (driven, released)
+        };
     state.wait_for_execution(connection_id).await;
     if driven.is_empty() {
         driven.push(state.desktops.live().id);
@@ -248,9 +250,7 @@ async fn stop(
     ServerMessage::Stopped {
         request_id,
         result: StopResult {
-            // The wire names one released session; a caller that drove
-            // several desktops is told the first.
-            released_session: released.first().copied(),
+            released_sessions: released,
             cleanup_limitation: (!limitations.is_empty()).then(|| limitations.join("; ")),
         },
     }

@@ -311,8 +311,8 @@ impl McpClient {
 }
 
 #[tokio::test]
-async fn saved_v2_corpus_has_stable_cli_mcp_semantics_and_final_consumers() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("corpus/v2");
+async fn saved_v3_corpus_has_stable_cli_mcp_semantics_and_final_consumers() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("corpus/v3");
     let corpus: Corpus =
         serde_json::from_slice(&fs::read(root.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(corpus.schema_major, SCHEMA_MAJOR_VERSION);
@@ -327,6 +327,7 @@ async fn saved_v2_corpus_has_stable_cli_mcp_semantics_and_final_consumers() {
     for document in corpus.documents {
         let cli_harness = Harness::start().await;
         let cli_result = execute(Arguments {
+            desktop: waldo_protocol::DesktopSelector::Live,
             socket: Some(cli_harness.path.clone()),
             command: Command::Act {
                 document: root.join(&document.file),
@@ -420,7 +421,6 @@ fn normalise(value: &mut Value) {
             object.remove("captured_at_unix_ms");
             for field in [
                 "driving_session",
-                "released_session",
                 "previous_session",
                 "driving_connection",
                 "owner",

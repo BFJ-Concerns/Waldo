@@ -658,7 +658,7 @@ pub fn run(options: Options) -> Result<OutsideInSummary, Box<dyn std::error::Err
     let mut harness = RuntimeHarness::start(&options)?;
     let query = harness.mcp.call(
         "tools/call",
-        json!({"name": "query", "arguments": {"include_windows": false}}),
+        json!({"name": "query", "arguments": {"include_windows": false, "desktop": {"type": "live"}}}),
     )?;
     write_json(
         options.evidence_directory.join("capability-snapshot.json"),
@@ -883,7 +883,8 @@ pub fn run_accessibility(
         "arguments": {
             "source": {"type": "output", "output_id": output_id},
             "continue_from": null,
-            "include_accessibility": true
+            "include_accessibility": true,
+            "desktop": {"type": "live"}
         }
     });
     let ambiguous_response = harness.mcp.call("tools/call", ambiguous_request)?;
@@ -970,7 +971,8 @@ fn run_delayed(
         "arguments": {
             "source": {"type": "output", "output_id": output_id},
             "continue_from": null,
-            "include_accessibility": false
+            "include_accessibility": false,
+            "desktop": {"type": "live"}
         }
     });
     write_json(directory.join("observe-request.json"), &observe_request)?;
@@ -1046,7 +1048,8 @@ fn run_delayed(
         "arguments": {
             "source": observed.source,
             "continue_from": acted.id,
-            "include_accessibility": false
+            "include_accessibility": false,
+            "desktop": {"type": "live"}
         }
     });
     let later_response = mcp.call("tools/call", later_request)?;
@@ -1176,7 +1179,8 @@ fn run_continuous(
         "arguments": {
             "source": {"type": "output", "output_id": output_id},
             "continue_from": null,
-            "include_accessibility": false
+            "include_accessibility": false,
+            "desktop": {"type": "live"}
         }
     });
     let observed_response = mcp.call("tools/call", observe_request)?;
@@ -1318,7 +1322,8 @@ fn run_transparent_interception(
         "arguments": {
             "source": {"type": "output", "output_id": output_id},
             "continue_from": null,
-            "include_accessibility": false
+            "include_accessibility": false,
+            "desktop": {"type": "live"}
         }
     });
     write_json(directory.join("observe-request.json"), &observe_request)?;
@@ -1429,7 +1434,8 @@ fn run_contradictory_state(
         "arguments": {
             "source": {"type": "output", "output_id": output_id},
             "continue_from": null,
-            "include_accessibility": false
+            "include_accessibility": false,
+            "desktop": {"type": "live"}
         }
     });
     write_json(directory.join("observe-request.json"), &observe_request)?;
@@ -1545,7 +1551,7 @@ fn service_health_check(
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let response = mcp.call_with_timeout(
         "tools/call",
-        json!({"name": "query", "arguments": {"include_windows": false}}),
+        json!({"name": "query", "arguments": {"include_windows": false, "desktop": {"type": "live"}}}),
         Duration::from_secs(5),
     )?;
     if let Some(response) = &response {
@@ -1672,7 +1678,8 @@ pub(crate) fn observe_accessibility_transient(
                 "arguments": {
                     "source": {"type": "output", "output_id": output_id},
                     "continue_from": null,
-                    "include_accessibility": true
+                    "include_accessibility": true,
+                    "desktop": {"type": "live"}
                 }
             }),
             Duration::from_secs(30),
@@ -1714,7 +1721,8 @@ fn observe_source(
         "arguments": {
             "source": source,
             "continue_from": null,
-            "include_accessibility": include_accessibility
+            "include_accessibility": include_accessibility,
+            "desktop": {"type": "live"}
         }
     });
     write_json(

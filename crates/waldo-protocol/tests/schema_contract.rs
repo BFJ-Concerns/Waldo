@@ -136,7 +136,7 @@ fn additive_result_fields_are_ignored_by_older_readers() {
         {
           "type": "stopped",
           "request_id": 8,
-          "result": {"released_session": null, "future_field": true},
+          "result": {"released_sessions": [], "future_field": true},
           "future_envelope_field": "also ignored"
         }
     "#;
@@ -148,7 +148,7 @@ fn additive_result_fields_are_ignored_by_older_readers() {
         ServerMessage::Stopped {
             request_id: RequestId::new(8),
             result: StopResult {
-                released_session: None,
+                released_sessions: Vec::new(),
                 cleanup_limitation: None,
             },
         }
@@ -207,5 +207,5 @@ fn published_schema_names_every_top_level_operation() {
         .unwrap();
     assert!(description.contains("bounded sampling"), "{description}");
     assert!(description.contains("completion_evidence"), "{description}");
-    assert_eq!(schema["schema_major"], 2);
+    assert_eq!(schema["schema_major"], 3);
 }

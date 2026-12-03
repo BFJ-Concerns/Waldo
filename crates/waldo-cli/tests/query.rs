@@ -101,6 +101,7 @@ async fn query_uses_the_same_controller_schema_end_to_end() {
     }));
 
     let result = execute(Arguments {
+        desktop: waldo_protocol::DesktopSelector::Live,
         socket: Some(path.clone()),
         command: Command::Query {
             include_windows: true,
@@ -120,6 +121,7 @@ async fn query_uses_the_same_controller_schema_end_to_end() {
 #[tokio::test]
 async fn schema_does_not_require_a_running_controller() {
     let result = execute(Arguments {
+        desktop: waldo_protocol::DesktopSelector::Live,
         socket: Some(PathBuf::from("/definitely/not/a/socket")),
         command: Command::Schema,
     })
@@ -162,6 +164,7 @@ async fn invalid_action_document_returns_structured_error_without_a_lease() {
     }));
 
     let result = execute(Arguments {
+        desktop: waldo_protocol::DesktopSelector::Live,
         socket: Some(path.clone()),
         command: Command::Act {
             document,
@@ -182,7 +185,10 @@ async fn invalid_action_document_returns_structured_error_without_a_lease() {
     let query = observer
         .request(&ClientMessage::Query {
             request_id: RequestId::new(2),
-            request: QueryRequest::default(),
+            request: QueryRequest {
+                include_windows: false,
+                desktop: Some(waldo_protocol::DesktopSelector::Live),
+            },
         })
         .await
         .unwrap();
@@ -239,6 +245,7 @@ async fn cli_act_can_transfer_its_owned_lease_to_a_connected_controller_client()
         .unwrap();
 
     let result = execute(Arguments {
+        desktop: waldo_protocol::DesktopSelector::Live,
         socket: Some(path.clone()),
         command: Command::Act {
             document: act_document,
@@ -260,7 +267,10 @@ async fn cli_act_can_transfer_its_owned_lease_to_a_connected_controller_client()
     let query = target
         .request(&ClientMessage::Query {
             request_id: RequestId::new(2),
-            request: QueryRequest::default(),
+            request: QueryRequest {
+                include_windows: false,
+                desktop: Some(waldo_protocol::DesktopSelector::Live),
+            },
         })
         .await
         .unwrap();

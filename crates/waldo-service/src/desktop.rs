@@ -3,7 +3,8 @@
 //!
 //! The live desktop is served for as long as the controller runs. A private
 //! desktop is stood up for one connection by a [`PrivateDesktopHost`] and
-//! served until it is ended. Every request path takes the [`Desktop`] its
+//! served until it is ended. A request naming no desktop is about the
+//! caller's private desktop. Every request path takes the [`Desktop`] its
 //! request resolved to — [`ServiceState::select_desktop`] for Observe, Query
 //! and Handover, the cited observation's desktop for Act — and uses that
 //! desktop's backends only, so nothing a request does can reach a desktop it
@@ -412,13 +413,11 @@ impl ServiceState {
         connection: ConnectionId,
     ) -> Result<Arc<Desktop>, ProtocolError> {
         match selector {
-            // A request naming no desktop is served from the live one. It
-            // comes to mean the caller's own private desktop in the change
-            // that also takes the schema to its next major version and
-            // re-records the saved request documents, because from then on
-            // a document that names no desktop is about a different one.
-            None | Some(DesktopSelector::Live) => Ok(self.desktops.live()),
-            Some(DesktopSelector::Private) => self.own_private_desktop(connection).await,
+            // A session works on a private desktop of its own unless it asks
+            // for the live one, so a request naming no desktop is the
+            // caller's private desktop.
+            None | Some(DesktopSelector::Private) => self.own_private_desktop(connection).await,
+            Some(DesktopSelector::Live) => Ok(self.desktops.live()),
             Some(DesktopSelector::Existing { desktop_id }) => self.served_desktop(desktop_id),
         }
     }

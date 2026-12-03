@@ -1,0 +1,277 @@
+//! The CLI's work with private desktops, run as the `waldo` binary against a
+//! controller whose private desktops are fakes. Each invocation is a
+//! connection of its own, as it is for the operator.
+
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use serde_json::Value;
+use tokio::sync::oneshot;
+use waldo_action::UnavailableActionExecutor;
+use waldo_niri::{NiriSnapshot, SessionInspector};
+use waldo_protocol::{
+    BackendCapability, LaunchEnvironment, LogicalPoint, LogicalRect, OutputId, OutputState,
+    OutputTransform, ProtocolError,
+};
+use waldo_screencopy::{Capture, CaptureError, ScreenCapturer};
+use waldo_service::{
+    ControllerService, DesktopBackends, PrivateDesktopHost, RunningPrivateDesktop, StoodUpDesktop,
+};
+
+/// A desktop with one focused output under the given name.
+struct OneOutput(&'static str);
+
+impl SessionInspector for OneOutput {
+    fn inspect(&self, _include_windows: bool) -> Result<NiriSnapshot, waldo_niri::InspectionError> {
+        let mut snapshot = NiriSnapshot::unavailable("fake desktop");
+        snapshot.outputs = vec![OutputState {
+            id: OutputId(self.0.into()),
+            name: self.0.into(),
+            logical_bounds: LogicalRect {
+                origin: LogicalPoint { x: 0.0, y: 0.0 },
+                width: 1920.0,
+                height: 1080.0,
+            },
+            pixel_size: None,
+            scale: 1.0,
+            transform: OutputTransform::Normal,
+            focused: true,
+        }];
+        Ok(snapshot)
+    }
+}
+
+/// Captures a fixed frame whose bytes name the output.
+struct NamedFrames;
+
+impl ScreenCapturer for NamedFrames {
+    fn available(&self) -> bool {
+        true
+    }
+
+    fn capture_output(&self, output_name: &str) -> Result<Capture, CaptureError> {
+        Ok(Capture {
+            png: format!("frame of {output_name}").into_bytes(),
+            width: 1920,
+            height: 1080,
+            captured_at_unix_ms: 1,
+        })
+    }
+
+    fn capture_region(
+        &self,
+        output_name: &str,
+        _x: i32,
+        _y: i32,
+        _width: i32,
+        _height: i32,
+    ) -> Result<Capture, CaptureError> {
+        self.capture_output(output_name)
+    }
+}
+
+fn backends(output: &'static str) -> DesktopBackends {
+    DesktopBackends {
+        inspector: Arc::new(OneOutput(output)),
+        capturer: Arc::new(NamedFrames),
+        accessibility: None,
+        accessibility_failure: None,
+        executor: Arc::new(UnavailableActionExecutor),
+    }
+}
+
+struct CountingHost(Arc<AtomicU64>);
+
+impl PrivateDesktopHost for CountingHost {
+    fn capability(&self) -> BackendCapability {
+        BackendCapability {
+            available: true,
+            version: None,
+            limitation: None,
+        }
+    }
+
+    fn stand_up(&self) -> Result<StoodUpDesktop, ProtocolError> {
+        Ok(StoodUpDesktop {
+            backends: backends("PRIVATE-1"),
+            running: Box::new(CountedDesktop(Arc::clone(&self.0))),
+        })
+    }
+}
+
+/// Counts how many desktops were ended.
+struct CountedDesktop(Arc<AtomicU64>);
+
+impl RunningPrivateDesktop for CountedDesktop {
+    fn launch_environment(&self) -> LaunchEnvironment {
+        LaunchEnvironment::default()
+    }
+
+    fn adopt_launched(&self, _process: u32) {}
+
+    fn end(self: Box<Self>) -> Option<String> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        None
+    }
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let directory =
+        std::env::temp_dir().join(format!("waldo-cli-desktops-{}-{name}", std::process::id()));
+    fs::create_dir_all(&directory).unwrap();
+    directory
+}
+
+/// Runs `waldo` with the given arguments, and returns its exit success and
+/// printed JSON.
+async fn waldo(socket: &Path, arguments: &[&str]) -> (bool, Value) {
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_waldo"))
+        .arg("--socket")
+        .arg(socket)
+        .args(arguments)
+        .output()
+        .await
+        .unwrap();
+    let printed = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("{error}: {output:?}"));
+    (output.status.success(), printed)
+}
+
+fn private_ids(listed: &Value) -> Vec<u64> {
+    listed["desktops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|desktop| desktop["id"].as_u64().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn the_operator_lists_works_on_screenshots_and_ends_private_desktops() {
+    let directory = scratch("journey");
+    // The controller makes its own private directory for the socket.
+    let socket = directory.join("controller").join("controller.sock");
+    let ended = Arc::new(AtomicU64::new(0));
+    let service = ControllerService::bind_with_desktops(
+        &socket,
+        Duration::from_secs(30),
+        backends("LIVE-1"),
+        Arc::new(CountingHost(Arc::clone(&ended))),
+    )
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(service.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
+    let observe = directory.join("observe.json");
+    fs::write(
+        &observe,
+        r#"{"source":{"type":"output","output_id":"PRIVATE-1"},"include_accessibility":false}"#,
+    )
+    .unwrap();
+
+    // Invocations naming no desktop are served from the live one and leave
+    // no private desktop behind.
+    let (ok, queried) = waldo(&socket, &["query"]).await;
+    assert!(ok, "{queried}");
+    assert_eq!(queried["result"]["outputs"][0]["id"], "LIVE-1");
+    let (ok, listed) = waldo(&socket, &["desktops"]).await;
+    assert!(ok, "{listed}");
+    assert_eq!(listed["type"], "desktops");
+    assert!(private_ids(&listed).is_empty());
+
+    // Asking for a private desktop stands one up, and it outlives the
+    // invocation that asked.
+    let (ok, queried) = waldo(&socket, &["--desktop", "private", "query"]).await;
+    assert!(ok, "{queried}");
+    let desktop_id = queried["result"]["desktop_id"].as_u64().unwrap();
+    assert_eq!(queried["result"]["outputs"][0]["id"], "PRIVATE-1");
+    let (_, listed) = waldo(&socket, &["desktops"]).await;
+    assert_eq!(private_ids(&listed), [desktop_id]);
+    let owner = &listed["desktops"][0]["owner"];
+    assert!(owner.is_u64(), "{listed}");
+
+    // Repeated invocations naming it keep working on it.
+    let named = desktop_id.to_string();
+    for _ in 0..2 {
+        let (ok, observed) = waldo(
+            &socket,
+            &["--desktop", &named, "observe", observe.to_str().unwrap()],
+        )
+        .await;
+        assert!(ok, "{observed}");
+        assert_eq!(observed["observation"]["desktop_id"], desktop_id);
+    }
+    let (_, listed) = waldo(&socket, &["desktops"]).await;
+    assert_eq!(private_ids(&listed), [desktop_id]);
+
+    // A screenshot of it is written for its owner alone.
+    let screenshot = directory.join("private.png");
+    let (ok, saved) = waldo(
+        &socket,
+        &["screenshot", &named, screenshot.to_str().unwrap()],
+    )
+    .await;
+    assert!(ok, "{saved}");
+    assert_eq!(saved["type"], "screenshot_saved");
+    assert_eq!(saved["output_id"], "PRIVATE-1");
+    assert_eq!(fs::read(&screenshot).unwrap(), b"frame of PRIVATE-1");
+    assert_eq!(
+        fs::metadata(&screenshot).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // Ending it ends its processes, and it is no longer listed or served.
+    let (ok, ended_result) = waldo(&socket, &["end-desktop", &named]).await;
+    assert!(ok, "{ended_result}");
+    assert_eq!(ended_result["type"], "desktop_ended");
+    assert_eq!(ended.load(Ordering::SeqCst), 1);
+    let (_, listed) = waldo(&socket, &["desktops"]).await;
+    assert!(private_ids(&listed).is_empty());
+    let (ok, refused) = waldo(
+        &socket,
+        &[
+            "screenshot",
+            &named,
+            directory.join("gone.png").to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert!(!ok);
+    assert_eq!(refused["error"]["code"], "unknown_desktop");
+    assert!(!directory.join("gone.png").exists());
+
+    shutdown_tx.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn a_desktop_option_that_names_no_desktop_is_refused_before_connecting() {
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_waldo"))
+        .args([
+            "--socket",
+            "/nonexistent/controller.sock",
+            "--desktop",
+            "mine",
+            "query",
+        ])
+        .output()
+        .await
+        .unwrap();
+
+    assert!(!output.status.success());
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        message.contains("expected live, private or a desktop identifier"),
+        "{message}"
+    );
+}

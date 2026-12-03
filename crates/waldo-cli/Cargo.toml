@@ -9,6 +9,7 @@ publish.workspace = true
 description = "Waldo's command-line client for the controller protocol."
 
 [dependencies]
+base64.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

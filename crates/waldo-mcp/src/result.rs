@@ -285,7 +285,10 @@ mod tests {
         let stopped = |cleanup_limitation: Option<&str>| waldo_protocol::ServerMessage::Stopped {
             request_id: waldo_protocol::RequestId::new(9),
             result: waldo_protocol::StopResult {
-                released_session: Some(waldo_protocol::DrivingSessionId::new(3)),
+                released_sessions: vec![waldo_protocol::ReleasedSession {
+                    desktop_id: waldo_protocol::DesktopId::new(1),
+                    driving_session: waldo_protocol::DrivingSessionId::new(3),
+                }],
                 cleanup_limitation: cleanup_limitation.map(str::to_owned),
             },
         };
@@ -301,7 +304,7 @@ mod tests {
         assert!(clean.get("isError").is_none());
         assert_eq!(unrestored["isError"], true);
         assert_eq!(
-            unrestored["structuredContent"]["result"]["released_session"],
+            unrestored["structuredContent"]["result"]["released_sessions"][0]["driving_session"],
             3
         );
         assert_eq!(

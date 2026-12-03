@@ -881,8 +881,9 @@ fn run_recoverable(
             receipt_status: first_status(&cancelled).into(),
             application_outcome: cancellation_outcome,
             stop_released_session:
-                stop_response["result"]["structuredContent"]["result"]["released_session"]
-                    .is_number(),
+                stop_response["result"]["structuredContent"]["result"]["released_sessions"]
+                    .as_array()
+                    .is_some_and(|released| !released.is_empty()),
             destination_digest_matched: cancellation_state.digest_matches,
             exact_after_cleanup: cancellation_before == cancellation_after,
         },
