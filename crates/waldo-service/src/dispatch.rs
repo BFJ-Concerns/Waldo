@@ -205,33 +205,42 @@ async fn stop(
     connection_id: ConnectionId,
 ) -> ServerMessage {
     // Stop ends the caller's driving on every desktop it drives. A caller
-    // that drives none still has the live desktop's held input released, as
-    // a Stop outside a driving session always has.
-    let (mut driven, released) = {
+    // that drives none has the live desktop's held input released instead,
+    // as a Stop outside a driving session always has, unless another
+    // connection drives the live desktop: the held input and clipboard there
+    // are that connection's batch, and the caller is refused.
+    //
+    // Whether the caller may clean a desktop up is settled for every target
+    // here, under one lock, so no executor is touched on a desktop the
+    // caller has no claim to.
+    let (targets, released) = {
         let mut controller = state.controller.lock().await;
         if !controller.is_connected(connection_id) {
             return lease_error(request_id, LeaseError::UnknownConnection(connection_id));
         }
-        let driven = controller.desktops_driven_by(connection_id);
+        let mut targets = controller.desktops_driven_by(connection_id);
+        if targets.is_empty() {
+            targets.push(controller.live_desktop());
+        }
         let mut released = Vec::new();
-        for desktop in &driven {
-            released.extend(
-                controller
-                    .driving_session(*desktop)
-                    .map(|session| session.id()),
-            );
-            if let Err(error) = controller.begin_session_cleanup(*desktop, connection_id) {
-                return lease_error(request_id, error);
+        for desktop in &targets {
+            match controller.begin_session_cleanup(*desktop, connection_id) {
+                Ok(()) => released.extend(
+                    controller
+                        .driving_session(*desktop)
+                        .map(|session| session.id()),
+                ),
+                // Nobody drives the live desktop: there is no session to
+                // end, and its held input is free to release.
+                Err(LeaseError::NoActiveLease) => {}
+                Err(error) => return lease_error(request_id, error),
             }
         }
-        (driven, released)
+        (targets, released)
     };
     state.wait_for_execution(connection_id).await;
-    if driven.is_empty() {
-        driven.push(state.desktops.live().id);
-    }
     let mut limitations = Vec::new();
-    for desktop in driven {
+    for desktop in targets {
         if let Some(served) = state.desktops.get(desktop) {
             limitations.extend(served.executor.release_all());
         }
