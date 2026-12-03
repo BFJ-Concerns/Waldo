@@ -37,7 +37,8 @@ Query and Observe say which desktop they mean in a `desktop` field. Name it in
 every one, so that which desktop a request reaches never rests on a default:
 
 - `{"type":"private"}` is your private desktop. The first request that names
-  it starts the desktop; later ones find it as you left it.
+  it starts the desktop; later ones find it as you left it, unless it has
+  ended (*When your private desktop ends*).
 - `{"type":"live"}` is the operator's live desktop.
 - `{"type":"existing","desktop_id":7}` is a desktop by the `desktop_id` a
   Query reported. It never starts one, and `unknown_desktop` means that
@@ -70,24 +71,58 @@ work there once they say so. They have already said so when their request,
 or a standing instruction of theirs, put the work on their own desktop or
 allowed the live desktop where no private one can be had.
 
-### When your private desktop ends mid-task
+### When your private desktop ends
 
-If your private desktop's compositor stops, requests for it are refused
-with `unknown_desktop`, retryable, saying "your private desktop N has
-ended"; one sent in the moment before may instead fail with a retryable
-`backend_failure`. Within half a minute Waldo closes the desktop with
-everything launched in it. Until then, naming `private` returns the same
-refusal; wait a few seconds and try again.
+A private desktop can end while the task still needs it: its compositor can
+stop, the operator can end it, or Waldo ends it after a long time unused.
+Everything launched in it ends with it. You find out in one of two ways.
 
-Once it has closed, the next request naming `private` starts a new, empty
-desktop with a new `desktop_id`. Nothing of the old one carries over: its
-applications, windows and unsaved input are gone, and its observation,
-window and element identifiers mean nothing. Launch the applications again
-into the new desktop with its `desktop_id`, then redo the work that was
-lost. If a step's outcome cannot be known — a form you submitted just as the
-desktop ended — tell the operator before repeating it. This does not move
-the task to the live desktop: the new private desktop serves it as the old
-one did.
+- **A refusal.** From the moment its compositor stops until Waldo has
+  closed the desktop, a request naming `private` fails with
+  `unknown_desktop`, marked retryable, saying "your private desktop N has
+  ended"; one sent just as the compositor stops may fail with a retryable
+  `backend_failure` instead. Waldo looks for stopped desktops
+  about every half minute and then closes the one it finds, and the closing
+  takes further time with no fixed bound, so the refusal can outlast that
+  half minute. Repeat the request every several seconds until it succeeds.
+  If it is still refused after a few minutes, tell the operator what Waldo
+  reported: they can end the desktop from their shell with
+  `waldo end-desktop <desktop_id>`.
+- **A different `desktop_id`, and no refusal.** A desktop closed between two
+  of your requests is not announced. The next request naming `private`
+  starts a new, empty desktop and succeeds, and an Act citing an observation
+  of the old desktop fails with `stale_observation`, as ordinary staleness
+  does. The `desktop_id` is the only sign, so keep the one you are working
+  on and compare it with the `desktop_id` of every Query result and
+  observation of `private`. When it differs, look for the old one in Query's
+  `desktops`. Listed, it is still there and it was your connection that was
+  replaced: *Naming the desktop* says how to return to it. Absent, it has
+  ended.
+
+Once the old desktop has ended, the desktop that answers `private` is a new,
+empty one, and nothing carries over. The applications, windows and unsaved
+input of the old desktop are gone, and its observations and identifiers
+mean nothing on the new one. Waldo ends every process launched in a desktop
+it closes, so drop those processes from your launch record and do not signal
+them at clean-up: a process identifier you recorded may by then belong to
+another program. The files and directories you recorded are still yours to
+delete. Query the new desktop, launch the applications again with its
+`desktop_id`, and redo the work that existed only in the old one.
+
+One kind of step is not simply redone: an act that would happen a second
+time if repeated — a form submitted, a message sent, an order placed — and
+that was in flight when the desktop ended, so that nothing reached you
+showing whether it took effect. Look first for evidence the desktop's end
+did not destroy: a file, the application's own record once it is open
+again, a confirmation the service sent. Where that settles it, go on from
+what it shows. Where it does not, leave the act unrepeated, tell the
+operator what you sent and that you cannot tell whether it took effect, ask
+whether to send it again, and wait for their answer; telling them and going
+straight on is not asking. The exception is a request of theirs that
+already says what to do when an outcome cannot be known.
+
+A desktop ending does not move the task to the live desktop: the new private
+desktop serves it as the old one did.
 
 ## Control loop
 

@@ -26,15 +26,33 @@ skill's JSON examples to the schema.
   on the operator's word, given in the request, in a standing instruction
   or in answer, because input there takes over the operator's own pointer,
   keyboard focus and clipboard.
-- **Where a private desktop ends mid-task.** Once its compositor has
-  stopped, requests for it are refused with `unknown_desktop`, retryable,
-  "your private desktop N has ended" (a request in the moment before may
-  get a retryable `backend_failure`), until the controller closes it with
-  its applications, within half a minute. The next request for `private`
-  then starts a new, empty desktop with a new identifier: the agent
-  launches its applications again and redoes the lost work there, asks the
-  operator before repeating a step whose outcome it cannot know, and stays
-  off the live desktop.
+- **Where a private desktop ends.** A private desktop can end while a task
+  still needs it: its compositor stops, the operator ends it, or it goes
+  unused past its idle timeout. Everything launched in it ends with it, and
+  the agent learns of it in one of two ways. While a desktop whose
+  compositor has stopped is not yet closed, its owner's requests for
+  `private` are refused with `unknown_desktop`, retryable, "your private
+  desktop N has ended" (a request in the moment before may get a retryable
+  `backend_failure`). The controller looks for stopped desktops about every
+  half minute and then closes the one it finds, and the closing takes
+  further time with no fixed bound, so the agent repeats the request at
+  intervals and, where the refusal lasts minutes, tells the operator, who
+  can end the desktop with `waldo end-desktop`. A desktop closed between
+  two of the agent's requests is replaced with no refusal at all: the next
+  request for `private` starts a new, empty desktop, an Act citing an
+  observation of the old one fails with `stale_observation`, and the
+  changed `desktop_id` is the only sign, so the agent compares it on every
+  result. Query's `desktops` tells an ended desktop, which is absent, from
+  one that a replaced connection lost, which is listed and reached again
+  as `existing`. On the new desktop the agent launches its applications
+  again and redoes the work that existed only in the old one, drops the old
+  desktop's processes from its launch record, since the controller ends
+  them and their identifiers may be reused, and stays off the live desktop.
+  An act that would happen twice if repeated, such as a form submitted as
+  the desktop ended, is not repeated on a guess: the agent looks for
+  evidence that outlived the desktop, and where none settles whether the
+  act took effect it asks the operator and waits for the answer, unless the
+  operator's request already said what to do.
 - **The control loop.** Query, then Observe, then one coherent Act batch that
   cites the observation it was planned from, then inspect every receipt and
   the returned image, then ground the next batch on fresh evidence — the
