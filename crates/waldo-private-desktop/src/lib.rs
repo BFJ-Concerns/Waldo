@@ -15,17 +15,22 @@
 //! stood up and when it has gone unused long enough to end.
 //!
 //! What a private desktop needs of the machine is discovered, never assumed:
-//! [`limitation`] names what is missing, the controller reports it as the
-//! `private_desktop` capability, and a test that needs a real private
-//! desktop returns early on it, as the live-session tests do on a missing
-//! session.
+//! [`limitation`] names what is missing, and a test that needs a real
+//! private desktop returns early on it, as the live-session tests do on a
+//! missing session. The controller asks a [`Readiness`], which keeps the
+//! slow part of that answer, and reports it as the `private_desktop`
+//! capability.
 
 use std::{
     env,
     error::Error,
     fmt, io,
     os::unix::fs::PermissionsExt,
+    panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
+    thread,
+    time::{Duration, Instant},
 };
 
 mod display;
@@ -93,10 +98,20 @@ pub fn missing_prerequisites() -> Vec<&'static Prerequisite> {
 }
 
 /// Why this machine cannot run a private desktop, or `None` when it can.
+///
+/// Every part is checked afresh, the accessibility service included, which
+/// starts a session bus of its own and takes a noticeable fraction of a
+/// second. A long-running process asks a [`Readiness`] instead.
 pub fn limitation() -> Option<String> {
+    program_limitation().or_else(|| runtime::check_accessibility_service(None).limitation)
+}
+
+/// What this machine lacks of the programs on `PATH` and the user's systemd
+/// manager, both of which answer in milliseconds.
+fn program_limitation() -> Option<String> {
     let missing = missing_prerequisites();
     if missing.is_empty() {
-        return runtime::manager_limitation().or_else(runtime::accessibility_limitation);
+        return runtime::manager_limitation();
     }
     let named: Vec<_> = missing
         .iter()
@@ -106,6 +121,167 @@ pub fn limitation() -> Option<String> {
         "a private desktop needs these programs on PATH: {}",
         named.join(", ")
     ))
+}
+
+/// How old a kept answer about the accessibility service may grow before
+/// an ask has it checked again.
+pub const ACCESSIBILITY_RECHECK: Duration = Duration::from_secs(60);
+
+/// Whether this machine can run a private desktop, as a long-running
+/// process asks it: often, and with nothing to spare for the asking.
+///
+/// The programs on `PATH` and the user's systemd manager are checked afresh
+/// at every ask. The accessibility service is checked by starting a session
+/// bus in a scope of its own, which is too slow to repeat at every ask, so
+/// its answer is kept: the first ask waits for the first check, and an ask
+/// once the answer is [`ACCESSIBILITY_RECHECK`] old returns it at once while
+/// it is checked again in the background, so that a machine which gains or
+/// loses the service is noticed within that time. A desktop that starts
+/// shows the service answering, and one whose accessibility bus does not
+/// answer shows it failing; either replaces the kept answer. A check that
+/// could not end what it started is never repeated, so that what it left is
+/// left once and not once more at every recheck.
+pub struct Readiness {
+    shared: Arc<Shared>,
+    check: Arc<dyn Fn() -> runtime::AccessibilityCheck + Send + Sync>,
+    recheck: Duration,
+}
+
+struct Shared {
+    kept: Mutex<Kept>,
+    answered: Condvar,
+}
+
+#[derive(Default)]
+struct Kept {
+    /// The latest answer and when it was found.
+    answer: Option<(Option<String>, Instant)>,
+    checking: bool,
+    left_behind: bool,
+}
+
+impl Default for Readiness {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Readiness {
+    pub fn new() -> Self {
+        Self::with_check(ACCESSIBILITY_RECHECK, || {
+            runtime::check_accessibility_service(None)
+        })
+    }
+
+    fn with_check(
+        recheck: Duration,
+        check: impl Fn() -> runtime::AccessibilityCheck + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                kept: Mutex::new(Kept::default()),
+                answered: Condvar::new(),
+            }),
+            check: Arc::new(check),
+            recheck,
+        }
+    }
+
+    /// Begins the first check of the accessibility service, where the
+    /// machine has what that check needs, so that the first ask finds it
+    /// done or under way.
+    pub fn check_in_background(&self) {
+        if program_limitation().is_some() {
+            return;
+        }
+        let mut kept = self.kept();
+        if kept.answer.is_none() && !kept.checking {
+            self.begin_check(&mut kept);
+        }
+    }
+
+    /// Why this machine cannot run a private desktop, or `None` when it can.
+    pub fn limitation(&self) -> Option<String> {
+        program_limitation().or_else(|| self.accessibility_limitation())
+    }
+
+    fn accessibility_limitation(&self) -> Option<String> {
+        let mut kept = self.kept();
+        if kept.answer.is_none() && !kept.checking {
+            self.begin_check(&mut kept);
+        }
+        let (answer, found) = loop {
+            if let Some(answer) = &kept.answer {
+                break answer.clone();
+            }
+            kept = self
+                .shared
+                .answered
+                .wait(kept)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        };
+        if found.elapsed() >= self.recheck && !kept.checking && !kept.left_behind {
+            self.begin_check(&mut kept);
+        }
+        answer
+    }
+
+    /// Keeps what a desktop's start showed of the accessibility service.
+    pub fn observe_start(&self, started: Result<&PrivateDesktop, &StartError>) {
+        let limitation = match started {
+            Ok(_) => None,
+            Err(error) => match accessibility_failure(error) {
+                Some(limitation) => Some(limitation),
+                None => return,
+            },
+        };
+        self.kept().answer = Some((limitation, Instant::now()));
+        self.shared.answered.notify_all();
+    }
+
+    fn begin_check(&self, kept: &mut Kept) {
+        kept.checking = true;
+        let shared = Arc::clone(&self.shared);
+        let check = Arc::clone(&self.check);
+        thread::spawn(move || {
+            let found = panic::catch_unwind(AssertUnwindSafe(|| check())).unwrap_or_else(|_| {
+                runtime::AccessibilityCheck {
+                    limitation: Some(
+                        "a private desktop needs a working AT-SPI service: its check failed"
+                            .to_owned(),
+                    ),
+                    left_behind: false,
+                }
+            });
+            let mut kept = shared
+                .kept
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            kept.answer = Some((found.limitation, Instant::now()));
+            kept.left_behind |= found.left_behind;
+            kept.checking = false;
+            shared.answered.notify_all();
+        });
+    }
+
+    fn kept(&self) -> MutexGuard<'_, Kept> {
+        self.shared
+            .kept
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// What a failed start shows of the accessibility service: a limitation
+/// when the private session bus gave no answering accessibility bus, and
+/// nothing when the start failed before reaching it.
+fn accessibility_failure(error: &StartError) -> Option<String> {
+    match error {
+        StartError::Process { program, .. } if *program == runtime::ACCESSIBILITY_BUS => Some(
+            format!("a private desktop needs a working AT-SPI service: {error}"),
+        ),
+        _ => None,
+    }
 }
 
 /// What one private desktop is started with.
@@ -297,13 +473,22 @@ fn launch_environment(directory: &Path, endpoints: &DesktopEndpoints) -> LaunchE
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::{
+        path::Path,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            mpsc,
+        },
+        thread,
+        time::{Duration, Instant},
+    };
 
     use waldo_endpoints::DesktopEndpoints;
 
     use super::{
-        DesktopSpec, PREREQUISITES, PrivateDesktop, StartError, launch_environment,
-        missing_prerequisites,
+        DesktopSpec, PREREQUISITES, PrivateDesktop, Readiness, StartError, launch_environment,
+        missing_prerequisites, runtime::AccessibilityCheck,
     };
 
     #[test]
@@ -372,6 +557,132 @@ mod tests {
             matches!(error, StartError::MissingPrerequisites(_)),
             "{error}"
         );
+    }
+
+    fn counted_check(
+        count: &Arc<AtomicUsize>,
+        limitation: Option<&'static str>,
+        left_behind: bool,
+    ) -> impl Fn() -> AccessibilityCheck + Send + Sync + 'static {
+        let count = Arc::clone(count);
+        move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            AccessibilityCheck {
+                limitation: limitation.map(str::to_owned),
+                left_behind,
+            }
+        }
+    }
+
+    fn wait_until(mut condition: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(Instant::now() < deadline, "timed out");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn the_accessibility_answer_is_checked_once_and_then_kept() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let readiness = Readiness::with_check(
+            Duration::from_secs(3600),
+            counted_check(&count, Some("no registry"), false),
+        );
+        for _ in 0..5 {
+            assert_eq!(
+                readiness.accessibility_limitation().as_deref(),
+                Some("no registry")
+            );
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn an_old_answer_is_returned_at_once_and_rechecked_behind_it() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let (release, released) = mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let gained = Arc::new(AtomicBool::new(false));
+        let check = {
+            let count = Arc::clone(&count);
+            let gained = Arc::clone(&gained);
+            move || {
+                // Every check after the first waits to be let through.
+                if count.fetch_add(1, Ordering::SeqCst) > 0 {
+                    released.lock().unwrap().recv().unwrap();
+                }
+                AccessibilityCheck {
+                    limitation: (!gained.load(Ordering::SeqCst)).then(|| "no registry".to_owned()),
+                    left_behind: false,
+                }
+            }
+        };
+        let readiness = Readiness::with_check(Duration::ZERO, check);
+        assert!(readiness.accessibility_limitation().is_some());
+
+        // The machine gains the service. The next ask returns the old
+        // answer without waiting, while the recheck it began is held.
+        gained.store(true, Ordering::SeqCst);
+        assert!(readiness.accessibility_limitation().is_some());
+        wait_until(|| count.load(Ordering::SeqCst) == 2);
+        // Asks while that recheck is under way begin no other.
+        assert!(readiness.accessibility_limitation().is_some());
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+
+        release.send(()).unwrap();
+        wait_until(|| !readiness.kept().checking);
+        drop(release);
+        assert!(readiness.kept().answer.as_ref().unwrap().0.is_none());
+    }
+
+    #[test]
+    fn a_check_that_left_something_behind_is_not_repeated() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let readiness = Readiness::with_check(
+            Duration::ZERO,
+            counted_check(&count, Some("could not end"), true),
+        );
+        for _ in 0..5 {
+            assert_eq!(
+                readiness.accessibility_limitation().as_deref(),
+                Some("could not end")
+            );
+        }
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_start_replaces_the_kept_answer_only_where_it_reached_the_service() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let readiness = Readiness::with_check(
+            Duration::from_secs(3600),
+            counted_check(&count, None, false),
+        );
+        assert_eq!(readiness.accessibility_limitation(), None);
+
+        readiness.observe_start(Err(&StartError::Process {
+            program: "niri",
+            detail: "timed out".to_owned(),
+        }));
+        assert_eq!(readiness.accessibility_limitation(), None);
+
+        readiness.observe_start(Err(&StartError::Process {
+            program: crate::runtime::ACCESSIBILITY_BUS,
+            detail: "org.a11y.Bus was not provided".to_owned(),
+        }));
+        let limitation = readiness.accessibility_limitation().unwrap();
+        assert!(limitation.contains("AT-SPI"), "{limitation}");
+        assert!(limitation.contains("org.a11y.Bus"), "{limitation}");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_check_that_panics_still_answers() {
+        let readiness = Readiness::with_check(Duration::from_secs(3600), || panic!("check"));
+        let limitation = readiness.accessibility_limitation().unwrap();
+        assert!(limitation.contains("AT-SPI"), "{limitation}");
     }
 
     #[test]

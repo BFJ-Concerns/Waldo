@@ -176,7 +176,10 @@ unavailable one, its `limitation`.
   running systemd user manager to contain the desktop's processes. Query's
   `private_desktop` capability reports missing executables, an unreachable
   user manager or an AT-SPI registry that fails to answer on a private bus.
-  Startup checks the new desktop's own accessibility bus.
+  The controller checks the AT-SPI registry when it starts and keeps the
+  answer, checking again in the background once the answer is a minute old
+  and whenever a private desktop starts, so installing or removing the
+  service shows in Query within about a minute.
   Applications launched through Waldo use a disposable home directory for
   their profiles, which is removed when the desktop ends.
 - A private desktop stays open for two hours after its last use, including

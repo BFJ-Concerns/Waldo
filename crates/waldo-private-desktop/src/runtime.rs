@@ -31,6 +31,9 @@ layout {
 }
 ";
 const START_TIMEOUT: Duration = Duration::from_secs(10);
+/// The process a start names when the private session bus gave no
+/// answering accessibility bus.
+pub(super) const ACCESSIBILITY_BUS: &str = "accessibility bus";
 static NEXT_SCOPE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug)]
@@ -175,25 +178,34 @@ impl Runtime {
             (output_geometry(&ipc)? == (spec.output_width, spec.output_height, 1.0)).then_some(())
         })?;
 
-        let bus = self.start_session_bus(Some((&wayland, &ipc)))?;
+        let bus = self.start_session_bus(Some((&wayland, &ipc)), None)?;
         Ok(DesktopEndpoints::new(wayland, ipc, bus))
     }
 
-    fn start_session_bus(&mut self, display: Option<(&Path, &Path)>) -> Result<String, StartError> {
+    /// Starts the desktop's session bus and returns its address once the
+    /// accessibility bus answers through it. `config` replaces the
+    /// standard session configuration, for a check that needs a bus
+    /// offering other services.
+    fn start_session_bus(
+        &mut self,
+        display: Option<(&Path, &Path)>,
+        config: Option<&Path>,
+    ) -> Result<String, StartError> {
         // The bus and its activated services get only this desktop's
-        // endpoints. The capability probe has no display to give them.
+        // endpoints. The accessibility check has no display to give them.
         let address_file = self.directory.join("bus-address");
         let mut bus = self.scoped_command("dbus-daemon");
-        bus.args([
-            "--session",
-            "--nofork",
-            "--address=unix:runtime=yes",
-            "--print-address",
-        ])
-        // dbus-broker would delegate registry activation to the user's
-        // systemd. Keep activation inside this desktop's scope.
-        .env("ATSPI_DBUS_IMPLEMENTATION", "dbus-daemon")
-        .stdout(File::create(&address_file).map_err(|error| process_error("dbus-daemon", error))?);
+        match config {
+            Some(config) => bus.arg("--config-file").arg(config),
+            None => bus.arg("--session"),
+        };
+        bus.args(["--nofork", "--address=unix:runtime=yes", "--print-address"])
+            // dbus-broker would delegate registry activation to the user's
+            // systemd. Keep activation inside this desktop's scope.
+            .env("ATSPI_DBUS_IMPLEMENTATION", "dbus-daemon")
+            .stdout(
+                File::create(&address_file).map_err(|error| process_error("dbus-daemon", error))?,
+            );
         if let Some((wayland, ipc)) = display {
             bus.env("WAYLAND_DISPLAY", wayland).env("NIRI_SOCKET", ipc);
         }
@@ -205,7 +217,7 @@ impl Runtime {
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned)
         })?;
-        check_accessibility(&bus).map_err(|error| process_error("accessibility bus", error))?;
+        check_accessibility(&bus).map_err(|error| process_error(ACCESSIBILITY_BUS, error))?;
         Ok(bus)
     }
 
@@ -400,23 +412,42 @@ fn runtime_identifier() -> String {
     )
 }
 
-pub(super) fn accessibility_limitation() -> Option<String> {
-    fn probe() -> Result<(), StartError> {
-        let directory = std::env::var_os("XDG_RUNTIME_DIR")
-            .map_or_else(std::env::temp_dir, PathBuf::from)
-            .join(format!("waldo-a11y-{}", runtime_identifier()));
-        let mut runtime = Runtime::new(directory);
-        runtime.start_scope("sleep", ["infinity"])?;
-        runtime.start_scope_process()?;
-        runtime.start_session_bus(None)?;
-        runtime.end().map_or(Ok(()), |error| {
-            Err(process_error("accessibility probe", error))
-        })
-    }
+/// What checking the accessibility service found.
+#[derive(Debug, Default)]
+pub(super) struct AccessibilityCheck {
+    /// Why a private desktop could not use the service, or `None` when it
+    /// answered.
+    pub(super) limitation: Option<String>,
+    /// The check could not end what it started, which stays behind.
+    pub(super) left_behind: bool,
+}
 
-    probe()
-        .err()
-        .map(|error| format!("a private desktop needs a working AT-SPI service: {error}"))
+/// Checks the accessibility service as a private desktop would reach it: a
+/// scope of its own holding a session bus, asked for the AT-SPI bus, which
+/// must then answer. Everything the check started is ended before it
+/// returns.
+pub(super) fn check_accessibility_service(bus_config: Option<&Path>) -> AccessibilityCheck {
+    let directory = std::env::var_os("XDG_RUNTIME_DIR")
+        .map_or_else(std::env::temp_dir, PathBuf::from)
+        .join(format!("waldo-a11y-{}", runtime_identifier()));
+    let mut runtime = Runtime::new(directory);
+    let answered = runtime
+        .start_scope("sleep", ["infinity"])
+        .and_then(|()| runtime.start_scope_process())
+        .and_then(|()| runtime.start_session_bus(None, bus_config));
+    let unended = runtime.end();
+    let limitation = match (answered, &unended) {
+        (Err(error), _) => Some(error.to_string()),
+        (Ok(_), Some(unended)) => Some(format!(
+            "the accessibility check could not end what it started: {unended}"
+        )),
+        (Ok(_), None) => None,
+    };
+    AccessibilityCheck {
+        limitation: limitation
+            .map(|reason| format!("a private desktop needs a working AT-SPI service: {reason}")),
+        left_behind: unended.is_some(),
+    }
 }
 
 pub(super) fn manager_limitation() -> Option<String> {
@@ -497,9 +528,91 @@ fn check_accessibility(session_address: &str) -> zbus::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::process::Command;
+    use std::{fs, process::Command};
 
-    use super::NIRI_CONFIG;
+    use super::{AccessibilityCheck, NIRI_CONFIG, check_accessibility_service};
+
+    /// Whether the machine has what the accessibility check itself needs:
+    /// the programs a private desktop runs and the user's systemd manager.
+    fn can_check() -> bool {
+        if let Some(reason) = crate::program_limitation() {
+            eprintln!("the accessibility check cannot run here: {reason}");
+            return false;
+        }
+        true
+    }
+
+    /// The scopes and runtime directories of accessibility checks this
+    /// process ran that are still present.
+    fn checks_left() -> Vec<String> {
+        let prefix = format!("waldo-a11y-{}-", std::process::id());
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+            .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+        let mut left: Vec<String> = fs::read_dir(runtime)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(&prefix))
+            .collect();
+        let units = Command::new("systemctl")
+            .args(["--user", "list-units", "--all", "--plain", "--no-legend"])
+            .arg(format!("waldo-desktop-{}-*", std::process::id()))
+            .output()
+            .unwrap();
+        left.extend(
+            String::from_utf8_lossy(&units.stdout)
+                .lines()
+                .map(str::to_owned),
+        );
+        left
+    }
+
+    // Both checks name their scopes after this process, so they run in
+    // one test to see each leave nothing of its own behind.
+    #[test]
+    fn the_accessibility_check_answers_either_way_and_leaves_nothing_behind() {
+        if !can_check() {
+            return;
+        }
+        // AT-SPI is a documented prerequisite of private desktops: a machine
+        // that has their programs but not the service fails here, naming it.
+        let AccessibilityCheck {
+            limitation,
+            left_behind,
+        } = check_accessibility_service(None);
+        assert_eq!(limitation, None);
+        assert!(!left_behind);
+        assert_eq!(checks_left(), Vec::<String>::new());
+
+        // A session bus offering no services has no AT-SPI bus to give.
+        let directory =
+            std::env::temp_dir().join(format!("waldo-a11y-test-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let config = directory.join("session.conf");
+        fs::write(
+            &config,
+            r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:runtime=yes</listen>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"#,
+        )
+        .unwrap();
+        let unanswered = check_accessibility_service(Some(&config));
+        fs::remove_dir_all(&directory).unwrap();
+        let limitation = unanswered.limitation.unwrap();
+        assert!(limitation.contains("AT-SPI"), "{limitation}");
+        assert!(limitation.contains("org.a11y.Bus"), "{limitation}");
+        assert!(!unanswered.left_behind);
+        assert_eq!(checks_left(), Vec::<String>::new());
+    }
 
     #[test]
     fn the_nested_compositor_accepts_its_configuration() {

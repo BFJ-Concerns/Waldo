@@ -26,7 +26,7 @@ use waldo_action::{ActionExecutor, UnavailableActionExecutor};
 use waldo_controller::{LeaseEnding, LeaseError, SessionCleanup};
 use waldo_endpoints::DesktopEndpoints;
 use waldo_niri::{NiriInspector, SessionInspector};
-use waldo_private_desktop::{DesktopSpec, PrivateDesktop};
+use waldo_private_desktop::{DesktopSpec, PrivateDesktop, Readiness};
 use waldo_protocol::{
     BackendCapability, Capabilities, ConnectionId, DesktopId, DesktopSelector, ErrorCode,
     LaunchEnvironment, ProtocolError,
@@ -183,21 +183,25 @@ pub(crate) struct NestedDesktops {
     /// The directory private desktops are created beneath.
     root: PathBuf,
     next: Mutex<u64>,
+    readiness: Readiness,
 }
 
 impl NestedDesktops {
     pub(crate) fn new(settings: waldo_settings::Settings, root: PathBuf) -> Self {
+        let readiness = Readiness::new();
+        readiness.check_in_background();
         Self {
             settings,
             root,
             next: Mutex::new(1),
+            readiness,
         }
     }
 }
 
 impl PrivateDesktopHost for NestedDesktops {
     fn capability(&self) -> BackendCapability {
-        match waldo_private_desktop::limitation() {
+        match self.readiness.limitation() {
             Some(limitation) => BackendCapability::unavailable(limitation),
             None => BackendCapability {
                 available: true,
@@ -219,8 +223,10 @@ impl PrivateDesktopHost for NestedDesktops {
             *next += 1;
             directory
         };
-        let running = PrivateDesktop::start(&DesktopSpec::in_directory(directory))
-            .map_err(|error| ProtocolError::unsupported_capability(error.to_string()))?;
+        let started = PrivateDesktop::start(&DesktopSpec::in_directory(directory));
+        self.readiness.observe_start(started.as_ref());
+        let running =
+            started.map_err(|error| ProtocolError::unsupported_capability(error.to_string()))?;
         match DesktopBackends::connect(running.endpoints(), &self.settings) {
             Ok(backends) => Ok(StoodUpDesktop {
                 backends,
