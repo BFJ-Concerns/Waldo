@@ -239,6 +239,7 @@ impl ControllerService {
         tokio::pin!(shutdown);
         let mut connections = JoinSet::new();
         let mut lease_reaper = tokio::time::interval(Duration::from_millis(100));
+        let mut desktop_reaper = tokio::time::interval(Duration::from_secs(30));
 
         let result = loop {
             tokio::select! {
@@ -257,11 +258,17 @@ impl ControllerService {
                 }
                 completed = connections.join_next(), if !connections.is_empty() => {
                     if let Some(Err(error)) = completed {
-                        eprintln!("Waldo controller connection task failed: {error}");
+                        eprintln!("Waldo controller task failed: {error}");
                     }
                 }
                 _ = lease_reaper.tick() => {
                     self.state.cleanup_expired_lease().await;
+                }
+                _ = desktop_reaper.tick() => {
+                    let state = Arc::clone(&self.state);
+                    connections.spawn(async move {
+                        state.cleanup_idle_desktops().await;
+                    });
                 }
             }
         };

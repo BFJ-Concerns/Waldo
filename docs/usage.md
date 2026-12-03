@@ -123,15 +123,18 @@ through `NIRI_SOCKET` and `WAYLAND_DISPLAY`, and the controller socket under
 `XDG_RUNTIME_DIR`. Query reports which backends are available and, for each
 unavailable one, its `limitation`.
 
-- A private desktop is a nested compositor Waldo runs beside the session for
-  one client. Query's `private_desktop` capability says whether this
-  controller can run one and, when it cannot, why. A second controller can
-  serve another session only by starting
-  `waldod` under that session's environment and pointing clients at its socket
-  with `--socket` or `WALDO_SOCKET_PATH`.
-  `scripts/verify-transformed-output.py` sets up a disposable nested Niri this
-  way for one regression test; it is a test harness, not a supported session
-  lifecycle.
+- A private desktop runs Niri on an off-screen Xvfb display, with its own
+  Wayland output, input seat, D-Bus session bus and accessibility bus. It
+  requires Niri, Xvfb, D-Bus with the AT-SPI bus service installed, and a
+  running systemd user manager to contain the desktop's processes. Query's
+  `private_desktop` capability reports missing executables or a user manager
+  Waldo cannot reach. Startup checks that the accessibility bus answers.
+  Applications launched through Waldo use a disposable home directory for
+  their profiles, which is removed when the desktop ends.
+- A private desktop stays open for two hours after its last use, including
+  after Stop releases its driving lease. Requests and batches keep it open
+  while they run. Ending the desktop closes its applications and their
+  child processes.
 - On each desktop, operation is foreground-only and single-driver. One
   connection holds a desktop's driving lease, and pointer, keyboard and
   clipboard input land on that desktop's foreground; only window and

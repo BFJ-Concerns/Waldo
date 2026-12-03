@@ -166,7 +166,7 @@ pub(crate) async fn dispatch(
             }
         }
         ClientMessage::PrepareLaunch { request, .. } => {
-            match state.prepare_launch(request.desktop_id, peer_process) {
+            match state.prepare_launch(request.desktop_id, peer_process).await {
                 Ok(result) => ServerMessage::LaunchPrepared { request_id, result },
                 Err(error) => error_response(request_id, error),
             }
@@ -232,7 +232,7 @@ async fn stop(
     }
     let mut limitations = Vec::new();
     for desktop in driven {
-        if let Some(served) = state.desktops.get(desktop) {
+        if let Some(served) = state.desktops.use_desktop(desktop) {
             limitations.extend(served.executor.release_all());
         }
         let stopped = state.controller.lock().await.stop(desktop, connection_id);

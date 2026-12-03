@@ -152,8 +152,9 @@ impl RunningPrivateDesktop for FakeRunning {
         environment
     }
 
-    fn adopt_launched(&self, process: u32) {
+    fn adopt_launched(&self, process: u32) -> std::io::Result<()> {
         self.0.launched.lock().unwrap().push(process);
+        Ok(())
     }
 
     fn end(self: Box<Self>) -> Option<String> {
