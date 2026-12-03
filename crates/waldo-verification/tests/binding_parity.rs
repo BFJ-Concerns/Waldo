@@ -329,6 +329,16 @@ async fn saved_corpus_has_stable_cli_mcp_semantics_and_final_consumers() {
 
     for document in corpus.documents {
         let cli_harness = Harness::start().await;
+        let cli_observed = execute(Arguments {
+            desktop: None,
+            socket: Some(cli_harness.path.clone()),
+            command: Command::Observe {
+                document: root.join("observe.json"),
+            },
+        })
+        .await
+        .unwrap();
+        let cli_desktop = cli_observed["observation"]["desktop_id"].as_u64().unwrap();
         let cli_result = execute(Arguments {
             desktop: None,
             socket: Some(cli_harness.path.clone()),
@@ -354,7 +364,9 @@ async fn saved_corpus_has_stable_cli_mcp_semantics_and_final_consumers() {
                 json!({"name": "observe", "arguments": observe}),
             )
             .await;
-        let observation_id = observed["result"]["structuredContent"]["observation"]["id"].clone();
+        let observation = &observed["result"]["structuredContent"]["observation"];
+        let mcp_desktop = observation["desktop_id"].as_u64().unwrap();
+        let observation_id = observation["id"].clone();
         let mut request: Value =
             serde_json::from_slice(&fs::read(root.join(&document.file)).unwrap()).unwrap();
         request["observation_id"] = observation_id;
@@ -396,16 +408,16 @@ async fn saved_corpus_has_stable_cli_mcp_semantics_and_final_consumers() {
             cli_result.clone()
         };
         let mut mcp_act = mcp_act["result"]["structuredContent"].clone();
-        normalise(&mut cli_act);
-        normalise(&mut mcp_act);
+        normalise(&mut cli_act, cli_desktop);
+        normalise(&mut mcp_act, mcp_desktop);
         assert_eq!(cli_act, mcp_act, "{} result semantics", document.name);
         assert_eq!(cli_actions, mcp_actions, "{} final consumer", document.name);
 
         if let Some(mut mcp_stop) = mcp_stop {
             let mut cli_stop = cli_result["stop"].clone();
             mcp_stop = mcp_stop["result"]["structuredContent"].clone();
-            normalise(&mut cli_stop);
-            normalise(&mut mcp_stop);
+            normalise(&mut cli_stop, cli_desktop);
+            normalise(&mut mcp_stop, mcp_desktop);
             assert_eq!(cli_stop, mcp_stop, "{} Stop semantics", document.name);
             assert!(cli_actions.is_empty(), "stopped tail reached CLI consumer");
         }
@@ -416,9 +428,11 @@ async fn saved_corpus_has_stable_cli_mcp_semantics_and_final_consumers() {
     }
 }
 
-fn normalise(value: &mut Value) {
+fn normalise(value: &mut Value, observed_desktop: u64) {
     match value {
-        Value::Array(values) => values.iter_mut().for_each(normalise),
+        Value::Array(values) => values
+            .iter_mut()
+            .for_each(|value| normalise(value, observed_desktop)),
         Value::Object(object) => {
             object.remove("request_id");
             object.remove("captured_at_unix_ms");
@@ -432,9 +446,14 @@ fn normalise(value: &mut Value) {
                     *value = Value::Bool(!value.is_null());
                 }
             }
-            // A desktop's identifier is drawn from the controller's clock, so
-            // two controllers give the same desktop different ones.
+            // Each controller assigns its own identifiers. Check the desktop
+            // against this run's observation before comparing the bindings.
             if let Some(value) = object.get_mut("desktop_id") {
+                assert_eq!(
+                    value.as_u64(),
+                    Some(observed_desktop),
+                    "wrong desktop in binding result"
+                );
                 *value = Value::Bool(true);
             }
             if object.contains_key("kind")
@@ -446,7 +465,9 @@ fn normalise(value: &mut Value) {
                 object.remove("id");
                 object.remove("image");
             }
-            object.values_mut().for_each(normalise);
+            for value in object.values_mut() {
+                normalise(value, observed_desktop);
+            }
         }
         _ => {}
     }

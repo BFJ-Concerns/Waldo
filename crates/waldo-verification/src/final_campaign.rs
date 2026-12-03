@@ -1073,7 +1073,7 @@ fn run_cli_binary(
     };
     let socket = harness.socket().to_str().ok_or("non-UTF-8 socket path")?;
     let (schema_ok, schema) = run(&["schema"])?;
-    let (query_ok, query) = run(&["--socket", socket, "query"])?;
+    let (query_ok, query) = run(&["--socket", socket, "--desktop", "live", "query"])?;
     harness
         .evidence()
         .write_json("cli/schema-major.json", &schema["schema_major"])?;

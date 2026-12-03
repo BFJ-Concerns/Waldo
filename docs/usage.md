@@ -13,11 +13,12 @@ client and the results they return. The
 | `act` | `observation_id`, ordered `actions`, `verification` predicates | Per-action receipts, the application outcome and, when available, a resulting observation. Verification is judged on that resulting observation, so a predicate it cannot measure — an element predicate without accessibility, a frame comparison against another source — is refused before any action |
 | `stop` | Empty object | Cancels the client's batch and releases its driving lease and any held input on every desktop it drives, and touches no desktop the client does not drive; `released_sessions` lists each driving session it ended with its `desktop_id`, and `cleanup_limitation` says what cleanup could not restore, such as a preserved clipboard |
 
-A tool result is an error (`isError`) when the controller refused the
-request, when an `act` batch did not complete — its receipts are still in the
-result — or when its observation image could not be presented, in which case
-`presentation_error` says why and the image is withheld. A completed batch
-with an inconclusive application outcome is not an error.
+A tool result carries `isError` when the controller refuses the request,
+an `act` batch fails to complete, cleanup leaves desktop state unrestored,
+or an observation image fails to render. The result retains any action
+receipts and `cleanup_limitation`. When presentation fails,
+`presentation_error` gives the reason and the result omits the image.
+A completed batch with an inconclusive application outcome is successful.
 
 `desktop` names the desktop a Query or an Observe is about:
 `{"type":"live"}` for the live desktop, `{"type":"private"}` for the caller's
@@ -45,10 +46,10 @@ the authority on every action and predicate variant.
 `query`, `observe`, `act`, `send`, `desktops`, `end-desktop`, `screenshot`
 and `launch`; run `waldo <command> --help` for a command's options. Each but
 `launch` prints the controller's JSON response and exits with
-status 1 when that response is an error, a batch that did not complete, or a
-composed result with a failed part; a batch cut short by `--stop-after-ms`
-counts as succeeding only when it carries no `completion_error`; with one,
-the CLI exits 1. `waldod` serves
+status 1 when the controller refuses the request, a batch fails to
+complete, a reply carries a `cleanup_limitation`, or any part of a composed
+result fails. The expected cancellation from `--stop-after-ms` succeeds
+when Stop succeeds and there is no `completion_error`. `waldod` serves
 `$XDG_RUNTIME_DIR/waldo/controller.sock` unless the `WALDO_SOCKET_PATH`
 setting names another socket, and both `waldod` and `waldo` accept
 `--socket PATH`.

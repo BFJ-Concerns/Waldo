@@ -13,13 +13,14 @@ This needs Rust 1.88 or later and the libxkbcommon development headers.
 
 ## The gate
 
-`scripts/gate` runs the checks CI runs on every push and pull request:
+`scripts/gate` runs locally and in CI on every push and pull request. Its stages are
 
 - `cargo fmt --check`
 - `cargo check`
 - Clippy with warnings denied
 - `systemd-analyze --user verify` on the service file
 - `cargo test --workspace`
+- private desktop tests with available prerequisites
 - the Python tests under `scripts/tests`
 
 `scripts/gate --check` runs every stage except the tests. CI runs
@@ -50,13 +51,16 @@ GTK 4.
 
 ## Private desktop tests
 
-The gate runs the private desktop tests that use fakes. Seven tests that
-start real desktop processes are ignored by default. To run them, have
-Niri, Xvfb, D-Bus and AT-SPI installed, with a running systemd user
-manager. The application
-fixtures need Python 3 with PyGObject and GTK 4. Use the following commands
-from the repository root. The tests start their own nested compositors
-where needed and can run without a live Niri session.
+The gate runs the private desktop tests that use fakes with the workspace
+suite. It also runs five of the seven tests that Cargo ignores by default. The configuration
+test needs Niri. The other tests in the gate need Xvfb, D-Bus, AT-SPI and a running systemd
+user manager as well. The two GTK fixture tests also need Python 3 with
+PyGObject and GTK 4. The gate names each omitted test and its missing
+prerequisite. If a test runs and fails to start its desktop, the gate fails.
+
+The tests start their own nested compositors where needed and can run
+without a live Niri session. To run them directly from the repository root,
+use these commands.
 
 ```sh
 cargo test -p waldo-private-desktop --lib -- --ignored
