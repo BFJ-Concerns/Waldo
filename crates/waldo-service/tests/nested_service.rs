@@ -15,11 +15,11 @@ use image::Rgb;
 use waldo_private_desktop::{DesktopSpec, PrivateDesktop};
 use waldo_protocol::{
     ActRequest, ActResult, Action, ActionOutput, ClientId, ClientMessage, DesktopSelector,
-    EndDesktopRequest, InputState, LogicalPoint, Observation, ObserveRequest, PointerButton,
-    Predicate, QueryRequest, QueryResult, ReceiptStatus, RequestId, SCHEMA_MAJOR_VERSION,
-    ServerMessage, SourceSelector, WorkspaceOperation,
+    EndDesktopRequest, ErrorCode, InputState, LogicalPoint, Observation, ObserveRequest,
+    PointerButton, Predicate, QueryRequest, QueryResult, ReceiptStatus, RequestId,
+    SCHEMA_MAJOR_VERSION, ServerMessage, SourceSelector, WorkspaceOperation,
 };
-use waldo_socket::ControllerClient;
+use waldo_socket::{ControllerClient, read_message, write_message};
 
 const PROBE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -323,6 +323,77 @@ fn process_gone(pid: u32) -> bool {
             .is_some_and(|(_, fields)| fields.starts_with('Z')),
         Err(error) => error.kind() == std::io::ErrorKind::NotFound,
     }
+}
+
+#[tokio::test]
+async fn missing_programs_are_explained_and_prevent_private_startup() {
+    let root = std::env::temp_dir().join(format!("wdm-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let root = TestDirectory(root);
+    let socket = root.0.join("controller.sock");
+    // The daemon has no ambient desktop or prerequisite programs in this
+    // environment, even on a machine with every prerequisite installed.
+    let _daemon = Process(
+        Command::new(env!("CARGO_BIN_EXE_waldod"))
+            .args([
+                "--socket",
+                socket.to_str().unwrap(),
+                "--idle-timeout-seconds",
+                "60",
+            ])
+            .env_clear()
+            .env("PATH", &root.0)
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    eventually("waldod's socket", || socket.exists().then_some(())).await;
+    let (hello, response) = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut client = tokio::net::UnixStream::connect(&socket).await.unwrap();
+        write_message(
+            &mut client,
+            &ClientMessage::Hello {
+                request_id: RequestId::new(1),
+                schema_major: SCHEMA_MAJOR_VERSION,
+                client_id: ClientId::new("missing-programs").unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+        let hello: ServerMessage = read_message(&mut client).await.unwrap();
+        write_message(
+            &mut client,
+            &ClientMessage::Query {
+                request_id: RequestId::new(2),
+                request: QueryRequest {
+                    include_windows: false,
+                    desktop: Some(DesktopSelector::Private),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        (hello, read_message(&mut client).await.unwrap())
+    })
+    .await
+    .expect("daemon never answered");
+    let ServerMessage::Connected { capabilities, .. } = hello else {
+        panic!("Hello failed: {hello:?}");
+    };
+    let capability = capabilities.private_desktop;
+    assert!(!capability.available);
+    let reason = capability
+        .limitation
+        .expect("missing prerequisites explain the refusal");
+    let ServerMessage::Error { error, .. } = response else {
+        panic!("started a desktop without the required programs: {response:?}");
+    };
+    assert_eq!(error.code, ErrorCode::UnsupportedCapability);
+    assert!(
+        reason.contains("Xvfb") && reason.contains("off-screen display"),
+        "{reason}"
+    );
+    assert!(error.message.contains("Xvfb"), "{error:?}");
 }
 
 #[tokio::test]

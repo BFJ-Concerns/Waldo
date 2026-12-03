@@ -296,10 +296,7 @@ mod tests {
 
     use waldo_endpoints::DesktopEndpoints;
 
-    use super::{
-        DesktopSpec, PREREQUISITES, PrivateDesktop, StartError, launch_environment,
-        missing_prerequisites,
-    };
+    use super::{DesktopSpec, launch_environment};
 
     #[test]
     fn a_launched_program_is_given_this_desktop_and_no_route_to_another() {
@@ -339,34 +336,6 @@ mod tests {
             assert!(environment.unset.iter().any(|name| name == foreign));
             assert!(!environment.set.contains_key(foreign));
         }
-    }
-
-    #[test]
-    fn a_missing_program_is_named_with_what_it_is_for() {
-        if missing_prerequisites().is_empty() {
-            // Every prerequisite is installed here; nothing is missing to name.
-            return;
-        }
-        let reason = super::limitation().unwrap();
-        assert!(
-            PREREQUISITES
-                .iter()
-                .any(|prerequisite| reason.contains(prerequisite.program)
-                    && reason.contains(prerequisite.purpose)),
-            "{reason}"
-        );
-    }
-
-    #[test]
-    fn a_machine_without_the_prerequisites_refuses_to_start_and_names_them() {
-        if missing_prerequisites().is_empty() {
-            return;
-        }
-        let error = PrivateDesktop::start(&DesktopSpec::in_directory("/nonexistent")).unwrap_err();
-        assert!(
-            matches!(error, StartError::MissingPrerequisites(_)),
-            "{error}"
-        );
     }
 
     #[test]
