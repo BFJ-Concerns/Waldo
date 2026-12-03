@@ -115,7 +115,9 @@ impl RunningPrivateDesktop for CountedDesktop {
         LaunchEnvironment::default()
     }
 
-    fn adopt_launched(&self, _process: u32) {}
+    fn adopt_launched(&self, _process: u32) -> std::io::Result<()> {
+        Ok(())
+    }
 
     fn end(self: Box<Self>) -> Option<String> {
         self.0.fetch_add(1, Ordering::SeqCst);

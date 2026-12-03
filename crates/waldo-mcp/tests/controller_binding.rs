@@ -927,7 +927,9 @@ impl waldo_service::RunningPrivateDesktop for NothingRunning {
         waldo_protocol::LaunchEnvironment::default()
     }
 
-    fn adopt_launched(&self, _process: u32) {}
+    fn adopt_launched(&self, _process: u32) -> std::io::Result<()> {
+        Ok(())
+    }
 
     fn end(self: Box<Self>) -> Option<String> {
         None
