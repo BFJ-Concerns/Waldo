@@ -26,6 +26,18 @@ skill's JSON examples to the schema.
   on the operator's word, given in the request, in a standing instruction
   or in answer, because input there takes over the operator's own pointer,
   keyboard focus and clipboard.
+- **X11 on a private desktop.** A private desktop always runs Wayland
+  applications, and runs X11 applications where the machine has what Niri
+  needs to serve them. `capabilities.x11` in a Query of the private desktop
+  says which; it describes the desktop queried, so the live desktop's Query
+  does not answer for a private one. Where it is available, `waldo launch`
+  gives the program that desktop's own X display. Where it is not, its
+  `limitation` says what the machine lacks and the launch offers no X
+  display: a program that can run on Wayland still runs there, and a
+  program with no Wayland support exits at start without opening on the
+  live desktop. A task that needs such a program is treated as one for
+  which no private desktop started: the agent tells the operator what Query
+  reported and acts on the live desktop only on their word.
 - **The control loop.** Query, then Observe, then one coherent Act batch that
   cites the observation it was planned from, then inspect every receipt and
   the returned image, then ground the next batch on fresh evidence — the

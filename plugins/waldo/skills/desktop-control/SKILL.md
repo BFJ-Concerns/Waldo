@@ -51,7 +51,7 @@ on. Every Query result and observation carries the `desktop_id` it describes.
 Output, workspace, window and accessibility element identifiers belong to the
 desktop that reported them and mean nothing on another.
 
-### When your private desktop does not start
+### When your private desktop cannot serve the task
 
 A request naming `private` can fail, and its error says why. Not every
 installation can run a private desktop: where this one cannot, the request
@@ -61,14 +61,18 @@ disturbs nothing of the operator's. And on an installation that can run
 one, a desktop can still fail while it is starting, which the capability
 does not show.
 
-In either case the task does not move to the live desktop on your own
+A private desktop that is running can still lack something the task needs:
+one that does not serve X11 cannot run a program that has no Wayland
+support, as *Applications you launch* explains.
+
+In each of these cases the task does not move to the live desktop on your own
 decision: acting there takes over the operator's screen, pointer, keyboard
 focus and clipboard, perhaps while they are using them, so whether the task
 is worth that is theirs to say. Tell the operator what Waldo reported and
 that the task can be done on their live desktop if they want it there, and
 work there once they say so. They have already said so when their request,
 or a standing instruction of theirs, put the work on their own desktop or
-allowed the live desktop where no private one can be had.
+allowed the live desktop where a private one cannot do the work.
 
 ## Control loop
 
@@ -78,7 +82,7 @@ allowed the live desktop where no private one can be had.
    identifiers and per-window `capture` availability the later steps rely on;
    for the live desktop it is
    `{"include_windows":true,"desktop":{"type":"live"}}`. When the private
-   Query fails, *When your private desktop does not start* says what
+   Query fails, *When your private desktop cannot serve the task* says what
    follows. Every tool takes its request as this bare JSON object; there is
    no wrapper. Capability results disclose which capture and action routes
    are available and, for each unavailable one, the limitation. A Query
@@ -267,6 +271,27 @@ identity.
   program started any other way from your shell opens on the live desktop, in
   front of the operator, because the shell's environment points there.
 - **On the live desktop**, start the program from the shell directly.
+
+Every private desktop runs Wayland applications. It runs X11 applications as
+well where the machine has what Niri needs to serve them, and
+`capabilities.x11` in a Query of that private desktop says which. The
+capability belongs to the desktop queried, so the live desktop's Query does
+not answer for a private one. Read it before launching a program you know
+to be X11-only, and when a launched program exits at once because it cannot
+open a display:
+
+- With `available` true, `waldo launch` gives the program the private
+  desktop's own X display. An X11 program is launched like any other, and
+  its windows are ordinary windows of that desktop.
+- With `available` false, `limitation` says what the machine lacks and the
+  launch offers no X display. A program that can run on Wayland still runs
+  there: most choose Wayland themselves when no X display is offered, and
+  one that defaults to X11 usually has an option for its Wayland backend
+  (`--ozone-platform=wayland` for Electron and Chromium applications). A
+  program with no Wayland support exits at start; it never opens on the
+  live desktop. A task that needs such a program is one your private
+  desktop cannot serve, which
+  *When your private desktop cannot serve the task* covers.
 
 An application that keeps one instance per profile, as browsers do, may hand
 the launch to an instance already running and open nothing of its own: on a
