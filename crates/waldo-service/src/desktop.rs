@@ -16,7 +16,7 @@ use std::{
 
 use waldo_accessibility::AccessibilityBackend;
 use waldo_action::{ActionExecutor, UnavailableActionExecutor};
-use waldo_controller::LeaseError;
+use waldo_controller::{LeaseError, SessionCleanup};
 use waldo_endpoints::DesktopEndpoints;
 use waldo_niri::{NiriInspector, SessionInspector};
 use waldo_private_desktop::{DesktopSpec, PrivateDesktop};
@@ -338,6 +338,28 @@ impl Desktop {
         }
     }
 
+    /// Releases this desktop's held input, tears down its virtual devices
+    /// and restores its preserved state, returning a payload-free reason
+    /// when something was left unrestored.
+    ///
+    /// This is the one place the service restores a desktop's backends, and
+    /// it takes the cleanup the controller granted for this desktop's
+    /// lease. Every end of a lease follows the same order: the controller
+    /// grants the cleanup, the owner's batch stops touching the backends
+    /// ([`ServiceState::wait_for_execution`]), the backends are restored
+    /// here, and only then does the controller end the lease. A path with
+    /// no grant has no lease behind it and restores nothing.
+    pub(crate) fn release_held_input(&self, cleanup: &SessionCleanup) -> Option<String> {
+        if cleanup.desktop() != self.id {
+            return Some(format!(
+                "held input on desktop {} was not released: the cleanup was granted for desktop {}",
+                self.id.get(),
+                cleanup.desktop().get()
+            ));
+        }
+        self.executor.release_all()
+    }
+
     fn running(&self) -> std::sync::MutexGuard<'_, Option<Box<dyn RunningPrivateDesktop>>> {
         self.running
             .lock()
@@ -487,11 +509,11 @@ impl ServiceState {
 
     /// Ends a private desktop with every application launched in it.
     ///
-    /// The order is the one every end of a lease follows, then the
-    /// desktop's own: no new request resolves the desktop, its batch is
-    /// cancelled and has stopped touching the backends, held input is
-    /// released, the controller forgets the desktop and its observations,
-    /// and only then are its processes ended. Returns a payload-free reason
+    /// No new request resolves the desktop from here on. A desktop that is
+    /// being driven then has its lease ended as any lease is — see
+    /// [`Desktop::release_held_input`] — and one that is not has nothing
+    /// held. The controller forgets the desktop and its observations, and
+    /// only then are its processes ended. Returns a payload-free reason
     /// when something was left behind.
     pub(crate) async fn end_private_desktop(
         &self,
@@ -507,20 +529,12 @@ impl ServiceState {
             .private_desktops()
             .remove(&desktop)
             .ok_or_else(|| unknown_desktop(desktop))?;
-        let driver = {
-            let mut controller = self.controller.lock().await;
-            let driver = controller
-                .driving_session(desktop)
-                .map(|session| session.owner());
-            if let Some(driver) = driver {
-                let _ = controller.begin_session_cleanup(desktop, driver);
-            }
-            driver
-        };
-        if let Some(driver) = driver {
-            self.wait_for_execution(driver).await;
+        let cleanup = self.controller.lock().await.begin_lease_cleanup(desktop);
+        let mut limitations = Vec::new();
+        if let Some(cleanup) = cleanup {
+            self.wait_for_execution(cleanup.owner()).await;
+            limitations.extend(ended.release_held_input(&cleanup));
         }
-        let mut limitations: Vec<String> = ended.executor.release_all().into_iter().collect();
         let _ = self.controller.lock().await.close_private_desktop(desktop);
         let running = ended.running().take();
         if let Some(running) = running {
