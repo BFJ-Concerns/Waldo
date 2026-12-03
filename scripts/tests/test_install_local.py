@@ -633,12 +633,16 @@ class InstallerTests(unittest.TestCase):
 
     def test_codex_proof_requires_the_installers_live_desktop(self):
         candidate = self.candidate_plugin()
-        cache_home, _ = self.codex_cache(candidate, "codex-desktop")
-        for desktop_id in (LIVE_DESKTOP_ID + 1, None, str(LIVE_DESKTOP_ID)):
+        for index, desktop_id in enumerate((LIVE_DESKTOP_ID + 1, None, str(LIVE_DESKTOP_ID))):
             with self.subTest(desktop_id=desktop_id):
+                # A cache of its own: the proof links the login into the
+                # cache and refuses to replace one already there.
+                cache_home, _ = self.codex_cache(candidate, f"codex-desktop-{index}")
                 result = self.codex_proof_steps(candidate, cache_home, desktop_id=desktop_id)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout.splitlines()[0], "refused", result.stdout)
+                verdict, _, diagnostic = result.stdout.splitlines()
+                self.assertEqual(verdict, "refused", result.stdout)
+                self.assertIn("one MCP image from the live desktop", diagnostic)
 
     def test_codex_cache_refuses_missing_or_altered_candidate(self):
         for change in ("missing", "altered"):
