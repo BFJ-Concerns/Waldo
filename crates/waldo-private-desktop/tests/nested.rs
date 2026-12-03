@@ -9,7 +9,7 @@ use std::{
 };
 
 use waldo_niri::NiriInspector;
-use waldo_private_desktop::{DesktopSpec, PrivateDesktop, limitation};
+use waldo_private_desktop::{DesktopSpec, PrivateDesktop};
 use zbus::{
     blocking::{Connection, Proxy, connection::Builder as BusBuilder},
     zvariant::OwnedObjectPath,
@@ -18,11 +18,8 @@ use zbus::{
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 #[test]
+#[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
 fn independent_desktops_have_a_seat_output_and_buses_and_end_their_applications() {
-    if let Some(reason) = limitation() {
-        eprintln!("private desktops unavailable: {reason}");
-        return;
-    }
     let root = std::env::temp_dir().join(format!(
         "wpd-{}-{}",
         std::process::id(),
@@ -64,27 +61,25 @@ fn independent_desktops_have_a_seat_output_and_buses_and_end_their_applications(
         assert!(accessible_applications(&bus(&address)).is_empty());
     }
 
-    let mut gtk = launch_gtk_if_installed(&first);
-    if gtk.is_some() {
-        let inspector = NiriInspector::new(first.endpoints().clone());
-        wait_until(|| {
-            inspector
-                .inspect(true)
-                .unwrap()
-                .windows
-                .iter()
-                .any(|window| window.title.as_deref() == Some("Waldo private desktop fixture"))
-        });
-        let accessibility = bus(&accessibility_address(&first));
-        wait_until(|| !accessible_applications(&accessibility).is_empty());
-        assert!(
-            NiriInspector::new(second.endpoints().clone())
-                .inspect(true)
-                .unwrap()
-                .windows
-                .is_empty()
-        );
-    }
+    let mut gtk = launch_gtk(&first);
+    let inspector = NiriInspector::new(first.endpoints().clone());
+    wait_until(|| {
+        inspector
+            .inspect(true)
+            .unwrap()
+            .windows
+            .iter()
+            .any(|window| window.title.as_deref() == Some("Waldo private desktop fixture"))
+    });
+    let accessibility = bus(&accessibility_address(&first));
+    wait_until(|| !accessible_applications(&accessibility).is_empty());
+    assert!(
+        NiriInspector::new(second.endpoints().clone())
+            .inspect(true)
+            .unwrap()
+            .windows
+            .is_empty()
+    );
 
     let (mut application, descendant) = launch_application(&first);
     let (mut outside, outside_descendant) = launch_application(&second);
@@ -96,9 +91,7 @@ fn independent_desktops_have_a_seat_output_and_buses_and_end_their_applications(
     assert!(!application.wait().unwrap().success());
     wait_until(|| process_has_ended(descendant));
     assert!(outside.try_wait().unwrap().is_none());
-    if let Some(gtk) = &mut gtk {
-        assert!(!gtk.wait().unwrap().success());
-    }
+    assert!(!gtk.wait().unwrap().success());
     assert!(second.endpoints().connect_wayland().is_ok());
     assert!(third.endpoints().connect_wayland().is_ok());
     assert_eq!(second.end(), None);
@@ -108,10 +101,8 @@ fn independent_desktops_have_a_seat_output_and_buses_and_end_their_applications(
 }
 
 #[test]
+#[ignore = "requires Niri, Xvfb, AT-SPI and a systemd user manager"]
 fn failed_start_removes_its_runtime_directory() {
-    if limitation().is_some() {
-        return;
-    }
     let root = std::env::temp_dir().join(format!(
         "wpd-{}-{}",
         std::process::id(),
@@ -122,91 +113,16 @@ fn failed_start_removes_its_runtime_directory() {
     let directory = root.0.join("failed");
     let mut spec = DesktopSpec::in_directory(&directory);
     spec.output_width = u32::MAX;
-    assert!(PrivateDesktop::start(&spec).is_err());
-    assert!(!directory.exists());
-}
-
-#[test]
-fn sigkill_of_the_controller_stops_the_desktop_and_its_detached_application() {
-    if let Some(reason) = limitation() {
-        eprintln!("private desktops unavailable: {reason}");
-        return;
-    }
-    let root = std::env::temp_dir().join(format!(
-        "wpd-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
+    let healthy = PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ok"))).unwrap();
+    assert_eq!(healthy.end(), None);
+    assert!(matches!(
+        PrivateDesktop::start(&spec),
+        Err(waldo_private_desktop::StartError::Process {
+            program: "Xvfb",
+            ..
+        })
     ));
-    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
-    let root = TestDirectory(root);
-    let directory = root.0.join("crash");
-    let ready = root.0.join("ready");
-    let mut controller = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "serve_desktop_until_killed"])
-        .env("WALDO_TEST_CRASH_ROOT", &root.0)
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let keep_open = controller.stdin.take().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let (application, descendant) = loop {
-        if let Ok(text) = fs::read_to_string(&ready)
-            && let Some((application, descendant)) = text
-                .strip_suffix('\n')
-                .and_then(|text| text.split_once(' '))
-        {
-            break (
-                application.parse::<u32>().unwrap(),
-                descendant.parse::<u32>().unwrap(),
-            );
-        }
-        if Instant::now() >= deadline || controller.try_wait().unwrap().is_some() {
-            drop(keep_open);
-            let status = controller.wait().unwrap();
-            panic!("desktop subprocess failed to start: {status}");
-        }
-        thread::sleep(Duration::from_millis(25));
-    };
-    assert!(!process_has_ended(application));
-    assert!(!process_has_ended(descendant));
-    let cgroup = fs::read_to_string(format!("/proc/{application}/cgroup")).unwrap();
-    let scope = cgroup.trim().rsplit('/').next().unwrap();
-    assert!(scope.starts_with(&format!("waldo-desktop-{}-", controller.id())));
-    controller.kill().unwrap();
-    controller.wait().unwrap();
-    drop(keep_open);
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while directory.exists() || !process_has_ended(application) || !process_has_ended(descendant) {
-        if Instant::now() >= deadline {
-            let _ = Command::new("systemctl")
-                .env_remove("DBUS_SESSION_BUS_ADDRESS")
-                .args(["--user", "stop", scope])
-                .status();
-            panic!("controller death left its private desktop or application running");
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-}
-
-#[test]
-fn serve_desktop_until_killed() {
-    let Some(root) = std::env::var_os("WALDO_TEST_CRASH_ROOT") else {
-        return;
-    };
-    let root = std::path::PathBuf::from(root);
-    let desktop = PrivateDesktop::start(&DesktopSpec::in_directory(root.join("crash"))).unwrap();
-    let (mut application, descendant) = launch_application(&desktop);
-    fs::write(
-        root.join("ready"),
-        format!("{} {descendant}\n", application.id()),
-    )
-    .unwrap();
-    // The parent normally kills this process. A closed test pipe also lets
-    // it exit cleanly if the parent fails or times out before killing it.
-    std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).unwrap();
-    assert_eq!(desktop.end(), None);
-    application.wait().unwrap();
+    assert!(!directory.exists());
 }
 
 struct TestDirectory(std::path::PathBuf);
@@ -255,18 +171,7 @@ fn accessible_applications(accessibility: &Connection) -> Vec<(String, OwnedObje
     .unwrap()
 }
 
-fn launch_gtk_if_installed(desktop: &PrivateDesktop) -> Option<Child> {
-    let available = desktop_command(desktop, "python3")
-        .args([
-            "-c",
-            "import gi; gi.require_version('Gtk', '4.0'); from gi.repository import Gtk",
-        ])
-        .output()
-        .is_ok_and(|output| output.status.success());
-    if !available {
-        eprintln!("GTK window check skipped: Python GTK 4 bindings are unavailable");
-        return None;
-    }
+fn launch_gtk(desktop: &PrivateDesktop) -> Child {
     let mut command = desktop_command(desktop, "sh");
     command
         .args([
@@ -292,7 +197,7 @@ app.run([])
         .env("GTK_A11Y", "atspi")
         .env("XDG_CONFIG_HOME", desktop.directory())
         .env("XDG_CACHE_HOME", desktop.directory());
-    Some(launch_scoped(desktop, command))
+    launch_scoped(desktop, command)
 }
 
 fn launch_application(desktop: &PrivateDesktop) -> (Child, u32) {

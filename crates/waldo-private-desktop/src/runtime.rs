@@ -440,6 +440,7 @@ mod tests {
     use super::NIRI_CONFIG;
 
     #[test]
+    #[ignore = "requires the Niri binary"]
     fn the_nested_compositor_accepts_its_configuration() {
         let directory =
             std::env::temp_dir().join(format!("waldo-niri-config-{}", std::process::id()));
@@ -454,11 +455,8 @@ mod tests {
         std::fs::remove_dir_all(&directory).unwrap();
         // Niri falls back to its defaults when its configuration does not
         // parse, so a broken configuration shows only as gaps and
-        // half-width windows. Checked wherever Niri is installed.
-        let Ok(validated) = validated else {
-            eprintln!("Niri is not installed; the configuration was not checked");
-            return;
-        };
+        // half-width windows.
+        let validated = validated.expect("run niri validate");
         assert!(
             validated.status.success(),
             "niri rejected the nested desktop's configuration: {}",

@@ -348,6 +348,11 @@ impl Desktop {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    #[cfg(test)]
+    pub(crate) fn age_to_idle_deadline(&self) {
+        *self.last_used() = Instant::now() - PRIVATE_DESKTOP_IDLE_TIMEOUT;
+    }
+
     /// Releases this desktop's held input, tears down its virtual devices
     /// and restores its preserved state, returning a payload-free reason
     /// when something was left unrestored.

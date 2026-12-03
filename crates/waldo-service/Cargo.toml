@@ -32,6 +32,7 @@ waldo-virtual-keyboard = { path = "../waldo-virtual-keyboard" }
 path = "src/lib.rs"
 
 [dev-dependencies]
+image.workspace = true
 niri-ipc.workspace = true
 
 [[bin]]

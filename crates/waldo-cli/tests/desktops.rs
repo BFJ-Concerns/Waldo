@@ -7,7 +7,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -27,14 +27,14 @@ use waldo_service::{
 };
 
 /// A desktop with one focused output under the given name.
-struct OneOutput(&'static str);
+struct OneOutput(String);
 
 impl SessionInspector for OneOutput {
     fn inspect(&self, _include_windows: bool) -> Result<NiriSnapshot, waldo_niri::InspectionError> {
         let mut snapshot = NiriSnapshot::unavailable("fake desktop");
         snapshot.outputs = vec![OutputState {
-            id: OutputId(self.0.into()),
-            name: self.0.into(),
+            id: OutputId(self.0.clone()),
+            name: self.0.clone(),
             logical_bounds: LogicalRect {
                 origin: LogicalPoint { x: 0.0, y: 0.0 },
                 width: 1920.0,
@@ -50,7 +50,7 @@ impl SessionInspector for OneOutput {
 }
 
 /// Captures a fixed frame whose bytes name the output.
-struct NamedFrames;
+struct NamedFrames(String);
 
 impl ScreenCapturer for NamedFrames {
     fn available(&self) -> bool {
@@ -58,6 +58,9 @@ impl ScreenCapturer for NamedFrames {
     }
 
     fn capture_output(&self, output_name: &str) -> Result<Capture, CaptureError> {
+        if output_name != self.0 {
+            return Err(CaptureError::OutputMissing(output_name.into()));
+        }
         Ok(Capture {
             png: format!("frame of {output_name}").into_bytes(),
             width: 1920,
@@ -78,19 +81,22 @@ impl ScreenCapturer for NamedFrames {
     }
 }
 
-fn backends(output: &'static str) -> DesktopBackends {
+fn backends(output: &str) -> DesktopBackends {
     DesktopBackends {
-        inspector: Arc::new(OneOutput(output)),
-        capturer: Arc::new(NamedFrames),
+        inspector: Arc::new(OneOutput(output.into())),
+        capturer: Arc::new(NamedFrames(output.into())),
         accessibility: None,
         accessibility_failure: None,
         executor: Arc::new(UnavailableActionExecutor),
     }
 }
 
-struct CountingHost(Arc<AtomicU64>);
+struct RecordingHost {
+    created: AtomicU64,
+    ended: Arc<Mutex<Vec<String>>>,
+}
 
-impl PrivateDesktopHost for CountingHost {
+impl PrivateDesktopHost for RecordingHost {
     fn capability(&self) -> BackendCapability {
         BackendCapability {
             available: true,
@@ -100,17 +106,24 @@ impl PrivateDesktopHost for CountingHost {
     }
 
     fn stand_up(&self) -> Result<StoodUpDesktop, ProtocolError> {
+        let number = self.created.fetch_add(1, Ordering::SeqCst) + 1;
+        let output = format!("PRIVATE-{number}");
         Ok(StoodUpDesktop {
-            backends: backends("PRIVATE-1"),
-            running: Box::new(CountedDesktop(Arc::clone(&self.0))),
+            backends: backends(&output),
+            running: Box::new(RecordedDesktop {
+                output,
+                ended: Arc::clone(&self.ended),
+            }),
         })
     }
 }
 
-/// Counts how many desktops were ended.
-struct CountedDesktop(Arc<AtomicU64>);
+struct RecordedDesktop {
+    output: String,
+    ended: Arc<Mutex<Vec<String>>>,
+}
 
-impl RunningPrivateDesktop for CountedDesktop {
+impl RunningPrivateDesktop for RecordedDesktop {
     fn launch_environment(&self) -> LaunchEnvironment {
         LaunchEnvironment::default()
     }
@@ -120,14 +133,13 @@ impl RunningPrivateDesktop for CountedDesktop {
     }
 
     fn end(self: Box<Self>) -> Option<String> {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.ended.lock().unwrap().push(self.output.clone());
         None
     }
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let directory =
-        std::env::temp_dir().join(format!("waldo-cli-desktops-{}-{name}", std::process::id()));
+    let directory = std::env::temp_dir().join(format!("wcd-{}-{name}", std::process::id()));
     fs::create_dir_all(&directory).unwrap();
     directory
 }
@@ -161,12 +173,15 @@ async fn the_operator_lists_works_on_screenshots_and_ends_private_desktops() {
     let directory = scratch("journey");
     // The controller makes its own private directory for the socket.
     let socket = directory.join("controller").join("controller.sock");
-    let ended = Arc::new(AtomicU64::new(0));
+    let ended = Arc::new(Mutex::new(Vec::new()));
     let service = ControllerService::bind_with_desktops(
         &socket,
         Duration::from_secs(30),
         backends("LIVE-1"),
-        Arc::new(CountingHost(Arc::clone(&ended))),
+        Arc::new(RecordingHost {
+            created: AtomicU64::new(0),
+            ended: Arc::clone(&ended),
+        }),
     )
     .unwrap();
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -235,17 +250,23 @@ async fn the_operator_lists_works_on_screenshots_and_ends_private_desktops() {
     let (_, listed) = waldo(&socket, &["desktops"]).await;
     assert_eq!(private_ids(&listed), [desktop_id]);
 
-    // A screenshot of it is written for its owner alone.
+    let (ok, queried) = waldo(&socket, &["--desktop", "private", "query"]).await;
+    assert!(ok, "{queried}");
+    let second = queried["result"]["desktop_id"].as_u64().unwrap();
+    assert_ne!(desktop_id, second);
+    let second_named = second.to_string();
+
+    // Select the second desktop for the screenshot while both are served.
     let screenshot = directory.join("private.png");
     let (ok, saved) = waldo(
         &socket,
-        &["screenshot", &named, screenshot.to_str().unwrap()],
+        &["screenshot", &second_named, screenshot.to_str().unwrap()],
     )
     .await;
     assert!(ok, "{saved}");
     assert_eq!(saved["type"], "screenshot_saved");
-    assert_eq!(saved["output_id"], "PRIVATE-1");
-    assert_eq!(fs::read(&screenshot).unwrap(), b"frame of PRIVATE-1");
+    assert_eq!(saved["output_id"], "PRIVATE-2");
+    assert_eq!(fs::read(&screenshot).unwrap(), b"frame of PRIVATE-2");
     assert_eq!(
         fs::metadata(&screenshot).unwrap().permissions().mode() & 0o777,
         0o600
@@ -255,9 +276,9 @@ async fn the_operator_lists_works_on_screenshots_and_ends_private_desktops() {
     let (ok, ended_result) = waldo(&socket, &["end-desktop", &named]).await;
     assert!(ok, "{ended_result}");
     assert_eq!(ended_result["type"], "desktop_ended");
-    assert_eq!(ended.load(Ordering::SeqCst), 1);
+    assert_eq!(*ended.lock().unwrap(), ["PRIVATE-1"]);
     let (_, listed) = waldo(&socket, &["desktops"]).await;
-    assert!(private_ids(&listed).is_empty());
+    assert_eq!(private_ids(&listed), [second]);
     let (ok, refused) = waldo(
         &socket,
         &[
@@ -273,6 +294,7 @@ async fn the_operator_lists_works_on_screenshots_and_ends_private_desktops() {
 
     shutdown_tx.send(()).unwrap();
     task.await.unwrap().unwrap();
+    assert_eq!(*ended.lock().unwrap(), ["PRIVATE-1", "PRIVATE-2"]);
     fs::remove_dir_all(directory).unwrap();
 }
 
