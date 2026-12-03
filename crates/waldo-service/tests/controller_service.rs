@@ -133,6 +133,27 @@ impl SessionInspector for ChangedAfterObservationInspector {
     }
 }
 
+/// Holds the first inspection after it is armed — the grounding check of
+/// the Act that follows — until the test lets it go, then reports the
+/// output moved, so that Act fails validation at a moment the test chooses.
+struct GatedValidationInspector {
+    armed: AtomicBool,
+    entered: Mutex<mpsc::Sender<()>>,
+    proceed: Mutex<mpsc::Receiver<()>>,
+}
+
+impl SessionInspector for GatedValidationInspector {
+    fn inspect(&self, include_windows: bool) -> Result<NiriSnapshot, waldo_niri::InspectionError> {
+        let mut snapshot = FixedInspector.inspect(include_windows)?;
+        if self.armed.swap(false, Ordering::SeqCst) {
+            self.entered.lock().unwrap().send(()).unwrap();
+            self.proceed.lock().unwrap().recv().unwrap();
+            snapshot.outputs[0].logical_bounds.origin.x = 100.0;
+        }
+        Ok(snapshot)
+    }
+}
+
 struct FailingFinalCapturer {
     calls: AtomicUsize,
 }
@@ -3425,6 +3446,130 @@ async fn intercepted_rejected_and_blocked_input_remains_only_dispatched() {
     );
 
     drop(client);
+    shutdown_tx.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[tokio::test]
+async fn a_stop_meeting_an_act_that_fails_validation_leaves_the_desktop_drivable() {
+    let path = test_socket();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (proceed_tx, proceed_rx) = mpsc::channel();
+    let inspector = Arc::new(GatedValidationInspector {
+        armed: AtomicBool::new(false),
+        entered: Mutex::new(entered_tx),
+        proceed: Mutex::new(proceed_rx),
+    });
+    let service = ControllerService::bind_with_all_backends(
+        &path,
+        Duration::from_secs(30),
+        Arc::clone(&inspector) as Arc<dyn SessionInspector>,
+        Arc::new(FixedCapturer),
+        Arc::new(SuccessfulExecutor),
+    )
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(service.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
+    let mut stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+    write_message(
+        &mut stream,
+        &ClientMessage::Hello {
+            request_id: RequestId::new(1),
+            schema_major: SCHEMA_MAJOR_VERSION,
+            client_id: ClientId::new("ending-order-test").unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    let _: ServerMessage = read_message(&mut stream).await.unwrap();
+    let observe = |request_id| ClientMessage::Observe {
+        request_id: RequestId::new(request_id),
+        request: ObserveRequest {
+            source: SourceSelector::Output {
+                output_id: OutputId("DP-1".into()),
+            },
+            continue_from: None,
+            include_accessibility: false,
+            desktop: Some(DesktopSelector::Live),
+        },
+    };
+    let act = |request_id, observation_id| ClientMessage::Act {
+        request_id: RequestId::new(request_id),
+        request: waldo_protocol::ActRequest {
+            observation_id,
+            actions: Vec::new(),
+            verification: Vec::new(),
+        },
+    };
+    write_message(&mut stream, &observe(2)).await.unwrap();
+    let ServerMessage::Observed { observation, .. } = read_message(&mut stream).await.unwrap()
+    else {
+        panic!("test observation failed")
+    };
+
+    // The Act takes the lease and stops in its grounding check; Stop
+    // begins ending that lease before the check fails.
+    inspector.armed.store(true, Ordering::SeqCst);
+    write_message(&mut stream, &act(3, observation.id))
+        .await
+        .unwrap();
+    tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+        .await
+        .unwrap();
+    write_message(
+        &mut stream,
+        &ClientMessage::Stop {
+            request_id: RequestId::new(4),
+            request: StopRequest::default(),
+        },
+    )
+    .await
+    .unwrap();
+    // Stop is answered only after the Act quiesces, so nothing on the wire
+    // marks its start; this gives it time to reach the controller.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    proceed_tx.send(()).unwrap();
+
+    let mut answered = Vec::new();
+    for _ in 0..2 {
+        answered.push(read_message::<_, ServerMessage>(&mut stream).await.unwrap());
+    }
+    assert!(answered.iter().any(|message| matches!(
+        message,
+        ServerMessage::Error {
+            request_id: Some(id),
+            error: ProtocolError {
+                code: ErrorCode::GeometryChanged,
+                ..
+            },
+        } if *id == RequestId::new(3)
+    )));
+    assert!(
+        answered
+            .iter()
+            .any(|message| matches!(message, ServerMessage::Stopped { .. }))
+    );
+
+    // The desktop takes the next batch rather than refusing every Act as
+    // still cleaning up.
+    write_message(&mut stream, &observe(5)).await.unwrap();
+    let ServerMessage::Observed { observation, .. } = read_message(&mut stream).await.unwrap()
+    else {
+        panic!("test observation failed")
+    };
+    write_message(&mut stream, &act(6, observation.id))
+        .await
+        .unwrap();
+    let acted: ServerMessage = read_message(&mut stream).await.unwrap();
+    assert!(
+        matches!(acted, ServerMessage::Acted { .. }),
+        "the desktop refused a batch after the Stop: {acted:?}"
+    );
+
+    drop(stream);
     shutdown_tx.send(()).unwrap();
     task.await.unwrap().unwrap();
     let _ = fs::remove_dir_all(path.parent().unwrap());

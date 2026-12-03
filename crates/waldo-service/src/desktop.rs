@@ -23,7 +23,7 @@ use std::{
 use nix::unistd::Uid;
 use waldo_accessibility::AccessibilityBackend;
 use waldo_action::{ActionExecutor, UnavailableActionExecutor};
-use waldo_controller::{LeaseError, SessionCleanup};
+use waldo_controller::{LeaseEnding, LeaseError, SessionCleanup};
 use waldo_endpoints::DesktopEndpoints;
 use waldo_niri::{NiriInspector, SessionInspector};
 use waldo_private_desktop::{DesktopSpec, PrivateDesktop};
@@ -354,11 +354,11 @@ impl Desktop {
     ///
     /// This is the one place the service restores a desktop's backends, and
     /// it takes the cleanup the controller granted for this desktop's
-    /// lease. Every end of a lease follows the same order: the controller
-    /// grants the cleanup, the owner's batch stops touching the backends
-    /// ([`ServiceState::wait_for_execution`]), the backends are restored
-    /// here, and only then does the controller end the lease. A path with
-    /// no grant has no lease behind it and restores nothing.
+    /// lease. Every end of a lease follows the same order, which
+    /// [`ServiceState::end_lease`] carries: the controller grants the
+    /// cleanup, the lease's batch stops touching the backends, the backends
+    /// are restored here, and only then does the controller end the lease.
+    /// A path with no grant has no lease behind it and restores nothing.
     pub(crate) fn release_held_input(&self, cleanup: &SessionCleanup) -> Option<String> {
         if cleanup.desktop() != self.id {
             return Some(format!(
@@ -402,6 +402,9 @@ const PRIVATE_DESKTOP_IDLE_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 pub(crate) struct Desktops {
     live: Arc<Desktop>,
     private: Mutex<BTreeMap<DesktopId, Arc<Desktop>>>,
+    /// Private desktops whose end has begun: no request resolves them, but
+    /// an ending of their lease still reaches their backends.
+    ending: Mutex<BTreeMap<DesktopId, Arc<Desktop>>>,
     host: Arc<dyn PrivateDesktopHost>,
 }
 
@@ -414,6 +417,7 @@ impl Desktops {
         Self {
             live: Arc::new(Desktop::new(live_id, live, None)),
             private: Mutex::new(BTreeMap::new()),
+            ending: Mutex::new(BTreeMap::new()),
             host,
         }
     }
@@ -422,20 +426,41 @@ impl Desktops {
         Arc::clone(&self.live)
     }
 
-    /// The desktop served under this identifier, if any.
+    /// The desktop under this identifier whose backends a lease ending may
+    /// still restore: one served, or one whose end has begun.
     pub(crate) fn get(&self, desktop: DesktopId) -> Option<Arc<Desktop>> {
+        self.serving(desktop)
+            .or_else(|| self.ending_desktops().get(&desktop).map(Arc::clone))
+    }
+
+    /// The desktop a request resolves under this identifier: one served,
+    /// whose end has not begun.
+    pub(crate) fn use_desktop(&self, desktop: DesktopId) -> Option<DesktopUse> {
+        self.serving(desktop).map(DesktopUse)
+    }
+
+    fn serving(&self, desktop: DesktopId) -> Option<Arc<Desktop>> {
         if desktop == self.live.id {
             return Some(self.live());
         }
         self.private_desktops().get(&desktop).map(Arc::clone)
     }
 
-    pub(crate) fn use_desktop(&self, desktop: DesktopId) -> Option<DesktopUse> {
-        self.get(desktop).map(DesktopUse)
+    /// Moves a private desktop to those ending, so no request resolves it.
+    fn begin_end(&self, desktop: DesktopId) -> Option<Arc<Desktop>> {
+        let ended = self.private_desktops().remove(&desktop)?;
+        self.ending_desktops().insert(desktop, Arc::clone(&ended));
+        Some(ended)
+    }
+
+    /// Forgets a private desktop whose end is complete.
+    fn finish_end(&self, desktop: DesktopId) {
+        self.ending_desktops().remove(&desktop);
     }
 
     fn take_idle(&self, now: Instant, timeout: Duration) -> Vec<Arc<Desktop>> {
         let mut private = self.private_desktops();
+        let mut ending = self.ending_desktops();
         let mut ended = Vec::new();
         private.retain(|_, desktop| {
             // Resolution and removal take the same registry lock. Any
@@ -445,6 +470,7 @@ impl Desktops {
                 && now.saturating_duration_since(*desktop.last_used()) >= timeout;
             if idle {
                 ended.push(Arc::clone(desktop));
+                ending.insert(desktop.id, Arc::clone(desktop));
             }
             !idle
         });
@@ -468,9 +494,15 @@ impl Desktops {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+
+    fn ending_desktops(&self) -> std::sync::MutexGuard<'_, BTreeMap<DesktopId, Arc<Desktop>>> {
+        self.ending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
-fn unknown_desktop(desktop: DesktopId) -> ProtocolError {
+pub(crate) fn unknown_desktop(desktop: DesktopId) -> ProtocolError {
     ProtocolError {
         code: ErrorCode::UnknownDesktop,
         message: LeaseError::UnknownDesktop(desktop).to_string(),
@@ -551,58 +583,88 @@ impl ServiceState {
                 .await
                 .map_err(|error| ProtocolError::internal(error.to_string()))?;
         let desktop = Arc::new(desktop);
-        self.desktops
-            .private_desktops()
-            .insert(id, Arc::clone(&desktop));
-        Ok(DesktopUse(desktop))
+        {
+            // Registered under the controller's lock, so a desktop whose end
+            // began while it was being connected is never served.
+            let controller = self.controller.lock().await;
+            if controller.serves_desktop(id) {
+                self.desktops
+                    .private_desktops()
+                    .insert(id, Arc::clone(&desktop));
+                return Ok(DesktopUse(desktop));
+            }
+        }
+        let running = desktop.running().take();
+        if let Some(running) = running
+            && let Ok(Some(unended)) = tokio::task::spawn_blocking(move || running.end()).await
+        {
+            eprintln!(
+                "Waldo controller could not end a private desktop ended as it started: {unended}"
+            );
+        }
+        Err(unknown_desktop(id))
     }
 
     /// Ends a private desktop with every application launched in it.
     ///
-    /// No new request resolves the desktop from here on. A desktop that is
-    /// being driven then has its lease ended as any lease is — see
-    /// [`Desktop::release_held_input`] — and one that is not has nothing
-    /// held. The controller forgets the desktop and its observations, and
-    /// only then are its processes ended. Returns a payload-free reason
-    /// when something was left behind.
+    /// The end begins in one step under the controller's lock: no new
+    /// request resolves the desktop, no lease, batch or observation is taken
+    /// on it, and its batch is cancelled. Its lease is then ended as any
+    /// lease is ([`ServiceState::end_lease`]), the controller forgets the
+    /// desktop and its observations, and only then are its processes ended.
+    /// A desktop whose end has already begun is unknown here. Returns a
+    /// payload-free reason when something was left behind.
     pub(crate) async fn end_private_desktop(
         &self,
         desktop: DesktopId,
     ) -> Result<Option<String>, ProtocolError> {
-        if desktop == self.desktops.live.id {
-            return Err(ProtocolError::invalid_request(
-                LeaseError::LiveDesktop.to_string(),
-            ));
-        }
-        let ended = self
-            .desktops
-            .private_desktops()
-            .remove(&desktop)
-            .ok_or_else(|| unknown_desktop(desktop))?;
-        Ok(self.finish_desktop(ended).await)
+        let (ended, ending) = {
+            let mut controller = self.controller.lock().await;
+            let ending = controller
+                .begin_desktop_end(desktop)
+                .map_err(|error| match error {
+                    LeaseError::LiveDesktop => ProtocolError::invalid_request(error.to_string()),
+                    _ => unknown_desktop(desktop),
+                })?;
+            (self.desktops.begin_end(desktop), ending)
+        };
+        Ok(self.finish_desktop(desktop, ended, ending).await)
     }
 
     pub(crate) async fn cleanup_idle_desktops(&self) {
-        for desktop in self
-            .desktops
-            .take_idle(Instant::now(), PRIVATE_DESKTOP_IDLE_TIMEOUT)
-        {
-            if let Some(limitation) = self.finish_desktop(desktop).await {
+        let idle = {
+            let mut controller = self.controller.lock().await;
+            self.desktops
+                .take_idle(Instant::now(), PRIVATE_DESKTOP_IDLE_TIMEOUT)
+                .into_iter()
+                .map(|desktop| {
+                    let ending = controller.begin_desktop_end(desktop.id).ok().flatten();
+                    (desktop, ending)
+                })
+                .collect::<Vec<_>>()
+        };
+        for (desktop, ending) in idle {
+            if let Some(limitation) = self.finish_desktop(desktop.id, Some(desktop), ending).await {
                 eprintln!("Waldo controller could not end an idle private desktop: {limitation}");
             }
         }
     }
 
-    async fn finish_desktop(&self, ended: Arc<Desktop>) -> Option<String> {
-        let desktop = ended.id;
-        let cleanup = self.controller.lock().await.begin_lease_cleanup(desktop);
+    /// Completes a desktop's end once it has begun: `ended` is the desktop
+    /// as served, absent when it was ended before it was registered.
+    async fn finish_desktop(
+        &self,
+        desktop: DesktopId,
+        ended: Option<Arc<Desktop>>,
+        ending: Option<LeaseEnding>,
+    ) -> Option<String> {
         let mut limitations = Vec::new();
-        if let Some(cleanup) = cleanup {
-            self.wait_for_execution(cleanup.owner()).await;
-            limitations.extend(ended.release_held_input(&cleanup));
+        if let Some(ending) = ending {
+            limitations.extend(self.end_lease(ending).await);
         }
         let _ = self.controller.lock().await.close_private_desktop(desktop);
-        let running = ended.running().take();
+        self.desktops.finish_end(desktop);
+        let running = ended.and_then(|ended| ended.running().take());
         if let Some(running) = running {
             match tokio::task::spawn_blocking(move || running.end()).await {
                 Ok(unended) => limitations.extend(unended),
@@ -700,6 +762,12 @@ mod tests {
         );
         assert_eq!(idle.len(), 1);
         assert_eq!(idle[0].id, private);
+        // No request resolves an idle desktop once its end has begun, but
+        // the ending of its lease still reaches its backends until the end
+        // is complete.
+        assert!(desktops.use_desktop(private).is_none());
+        assert!(desktops.get(private).is_some());
+        desktops.finish_end(private);
         assert!(desktops.get(private).is_none());
         assert!(desktops.get(live).is_some());
     }
