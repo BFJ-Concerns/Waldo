@@ -28,26 +28,38 @@ skill's JSON examples to the schema.
   keyboard focus and clipboard.
 - **Where a private desktop ends.** A private desktop can end while a task
   still needs it: its compositor stops, the operator ends it, or it goes
-  unused past its idle timeout. Everything launched in it ends with it, and
-  the agent learns of it in one of two ways. While a desktop whose
-  compositor has stopped is not yet closed, its owner's requests for
-  `private` are refused with `unknown_desktop`, retryable, "your private
-  desktop N has ended" (a request in the moment before may get a retryable
-  `backend_failure`). The controller looks for stopped desktops about every
-  half minute and then closes the one it finds, and the closing takes
-  further time with no fixed bound, so the agent repeats the request at
-  intervals and, where the refusal lasts minutes, tells the operator, who
-  can end the desktop with `waldo end-desktop`. A desktop closed between
-  two of the agent's requests is replaced with no refusal at all: the next
-  request for `private` starts a new, empty desktop, an Act citing an
-  observation of the old one fails with `stale_observation`, and the
+  unused past its idle timeout. Everything launched in it ends with it.
+  For its owner's requests the desktop has ended once the controller begins
+  closing it, not once the closing is finished: from then no request
+  reaches it, Query's `desktops` omits it, and the next request for
+  `private` starts a new desktop, which can answer while the old one's
+  lease is still being released and its processes ended. The agent learns
+  of the end in one of two ways. The controller looks for stopped desktops
+  about every half minute and begins closing each one it finds; until that
+  begins, the owner's requests for `private` are refused with
+  `unknown_desktop`, retryable, "your private desktop N has ended" (a
+  request made just as the compositor stops may get a retryable
+  `backend_failure`). The agent repeats the request at intervals. The
+  refusal stops when the closing begins, so it seldom outlasts the half
+  minute, and a slow closing does not prolong it; where it lasts minutes
+  the closing has not begun, and the agent tells the operator, who can
+  begin it with `waldo end-desktop`. That command answers `unknown_desktop`
+  for a desktop whose closing has already begun, which means the desktop
+  has ended and not that ending it failed. A desktop whose closing began
+  between two of the agent's requests is replaced with no refusal at all:
+  the next request for `private` starts a new, empty desktop, an Act citing
+  an observation of the old one fails with `stale_observation`, and the
   changed `desktop_id` is the only sign, so the agent compares it on every
   result. Query's `desktops` tells an ended desktop, which is absent, from
   one that a replaced connection lost, which is listed and reached again
   as `existing`. On the new desktop the agent launches its applications
   again and redoes the work that existed only in the old one, drops the old
-  desktop's processes from its launch record, since the controller ends
-  them and their identifiers may be reused, and stays off the live desktop.
+  desktop's processes from its launch record and never signals them, since
+  the controller ends them and their identifiers may be reused, and stays
+  off the live desktop. An old process may for a short while still hold
+  something outside the desktop, such as a port or a file lock, after the
+  new desktop answers; an application that fails on that when launched
+  again is launched again after a wait.
   An act that would happen twice if repeated, such as a form submitted as
   the desktop ended, is not repeated on a guess: the agent looks for
   evidence that outlived the desktop, and where none settles whether the

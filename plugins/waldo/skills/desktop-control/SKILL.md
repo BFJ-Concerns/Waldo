@@ -75,39 +75,56 @@ allowed the live desktop where no private one can be had.
 
 A private desktop can end while the task still needs it: its compositor can
 stop, the operator can end it, or Waldo ends it after a long time unused.
-Everything launched in it ends with it. You find out in one of two ways.
+Everything launched in it ends with it.
 
-- **A refusal.** From the moment its compositor stops until Waldo has
-  closed the desktop, a request naming `private` fails with
-  `unknown_desktop`, marked retryable, saying "your private desktop N has
-  ended"; one sent just as the compositor stops may fail with a retryable
-  `backend_failure` instead. Waldo looks for stopped desktops
-  about every half minute and then closes the one it finds, and the closing
-  takes further time with no fixed bound, so the refusal can outlast that
-  half minute. Repeat the request every several seconds until it succeeds.
-  If it is still refused after a few minutes, tell the operator what Waldo
-  reported: they can end the desktop from their shell with
-  `waldo end-desktop <desktop_id>`.
-- **A different `desktop_id`, and no refusal.** A desktop closed between two
-  of your requests is not announced. The next request naming `private`
-  starts a new, empty desktop and succeeds, and an Act citing an observation
-  of the old desktop fails with `stale_observation`, as ordinary staleness
-  does. The `desktop_id` is the only sign, so keep the one you are working
-  on and compare it with the `desktop_id` of every Query result and
-  observation of `private`. When it differs, look for the old one in Query's
-  `desktops`. Listed, it is still there and it was your connection that was
-  replaced: *Naming the desktop* says how to return to it. Absent, it has
-  ended.
+For your requests it has ended from the moment Waldo begins closing it, not
+from the moment the closing is finished. From then no request reaches it,
+Query's `desktops` no longer lists it, and the next request naming `private`
+starts a new desktop, which can be answering while Waldo is still releasing
+the old one's lease and ending its processes. You find out in one of two
+ways.
+
+- **A refusal.** A desktop whose compositor has stopped is not closed at
+  once: Waldo looks for stopped desktops about every half minute and begins
+  closing each one it finds. Until that begins, a request naming `private`
+  fails with `unknown_desktop`, marked retryable, saying "your private
+  desktop N has ended"; one sent just as the compositor stops may fail with
+  a retryable `backend_failure` instead. Repeat the request every several
+  seconds. The refusal stops as soon as the closing has begun, so it seldom
+  lasts longer than that half minute, and a closing that is slow to finish
+  does not prolong it. A refusal that has lasted a couple of minutes means
+  the closing has not begun: tell the operator what Waldo reported. They
+  can begin it from their shell with `waldo end-desktop <desktop_id>`. That
+  command answers `unknown_desktop` for a desktop whose closing has already
+  begun, by Waldo's own check or by an earlier command, so that answer
+  means the desktop has ended, not that ending it failed: repeat your
+  request.
+- **A different `desktop_id`, and no refusal.** A desktop whose closing
+  began between two of your requests is not announced. The next request
+  naming `private` starts a new, empty desktop and succeeds, and an Act
+  citing an observation of the old desktop fails with `stale_observation`,
+  as ordinary staleness does. The `desktop_id` is the only sign, so keep
+  the one you are working on and compare it with the `desktop_id` of every
+  Query result and observation of `private`. When it differs, look for the
+  old one in Query's `desktops`. Listed, it is still there and it was your
+  connection that was replaced: *Naming the desktop* says how to return to
+  it. Absent, it has ended.
 
 Once the old desktop has ended, the desktop that answers `private` is a new,
 empty one, and nothing carries over. The applications, windows and unsaved
 input of the old desktop are gone, and its observations and identifiers
 mean nothing on the new one. Waldo ends every process launched in a desktop
 it closes, so drop those processes from your launch record and do not signal
-them at clean-up: a process identifier you recorded may by then belong to
-another program. The files and directories you recorded are still yours to
-delete. Query the new desktop, launch the applications again with its
-`desktop_id`, and redo the work that existed only in the old one.
+them, now or at clean-up: a process identifier you recorded may by then
+belong to another program. The files and directories you recorded are still
+yours to delete. Query the new desktop, launch the applications again with
+its `desktop_id`, and redo the work that existed only in the old one.
+
+Because the new desktop can answer before Waldo has finished ending the old
+one's processes, one of them may for a short while still hold something that
+lies outside the desktop, such as a network port or a lock on a file. Waldo
+is ending it. If an application you launch again fails on something the old
+one held, wait several seconds and launch it again.
 
 One kind of step is not simply redone: an act that would happen a second
 time if repeated — a form submitted, a message sent, an order placed — and
