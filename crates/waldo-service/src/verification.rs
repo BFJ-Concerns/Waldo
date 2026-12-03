@@ -6,7 +6,7 @@ use waldo_protocol::{
     ProtocolError, SourceSelector, WindowId,
 };
 
-use crate::{observe::CapturedObservation, server::ServiceState};
+use crate::{desktop::Desktop, observe::CapturedObservation, server::ServiceState};
 
 /// Predicates validated before mutation with any retained frame evidence attached.
 pub(crate) struct VerificationPlan {
@@ -23,6 +23,7 @@ impl VerificationPlan {
         result_source: &SourceSelector,
         include_accessibility: bool,
         state: &ServiceState,
+        desktop: &Desktop,
         connection_id: ConnectionId,
     ) -> Result<Self, ProtocolError> {
         let controller = state.controller.lock().await;
@@ -30,16 +31,16 @@ impl VerificationPlan {
         for predicate in &predicates {
             match predicate {
                 Predicate::FrameChanged { from } => {
-                    let grounding = controller.observation(connection_id, *from).ok_or_else(
-                        || ProtocolError {
+                    let grounding = controller
+                        .observation_on(connection_id, desktop.id, *from)
+                        .ok_or_else(|| ProtocolError {
                             code: ErrorCode::StaleObservation,
                             message: format!(
-                                "verification observation {} is not retained for this connection",
+                                "verification observation {} is not retained for this connection on the batch's desktop",
                                 from.get()
                             ),
                             retryable: true,
-                        },
-                    )?;
+                        })?;
                     if &grounding.source != result_source {
                         return Err(ProtocolError::invalid_request(
                             "frame-change verification must compare the source the batch's resulting observation captures",
@@ -71,7 +72,7 @@ impl VerificationPlan {
     pub(crate) async fn evaluate(
         &self,
         captured: &CapturedObservation,
-        state: &ServiceState,
+        desktop: &Desktop,
     ) -> Result<Vec<bool>, ProtocolError> {
         if self.predicates.is_empty() {
             return Ok(Vec::new());
@@ -102,7 +103,7 @@ impl VerificationPlan {
             )
         });
         let snapshot = if needs_windows {
-            let inspector = Arc::clone(&state.inspector);
+            let inspector = Arc::clone(&desktop.inspector);
             Some(
                 tokio::task::spawn_blocking(move || inspector.inspect(true))
                     .await
@@ -264,6 +265,7 @@ mod tests {
         };
         CapturedObservation {
             observation: Observation {
+                desktop_id: waldo_protocol::DesktopId::new(1),
                 id: ObservationId::new(1),
                 captured_at_unix_ms: 0,
                 source: SourceSelector::Output {

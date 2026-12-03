@@ -8,16 +8,23 @@ client and the results they return. The
 
 | Tool | Request | Result |
 | --- | --- | --- |
-| `query` | `include_windows` | Outputs, workspaces, focus, keyboard layout, capabilities and lease state |
-| `observe` | `source`, `include_accessibility`, optional `continue_from` | An observation identifier, coordinates, a PNG and any available accessibility state; `accessibility_limitation` says why requested accessibility state is missing |
+| `query` | `include_windows`, optional `desktop` | One desktop's outputs, workspaces, focus, keyboard layout and lease state, with capabilities and the list of every desktop the controller serves |
+| `observe` | `source`, `include_accessibility`, optional `continue_from` and `desktop` | An observation identifier, coordinates, a PNG and any available accessibility state; `accessibility_limitation` says why requested accessibility state is missing |
 | `act` | `observation_id`, ordered `actions`, `verification` predicates | Per-action receipts, the application outcome and, when available, a resulting observation. Verification is judged on that resulting observation, so a predicate it cannot measure — an element predicate without accessibility, a frame comparison against another source — is refused before any action |
-| `stop` | Empty object | Cancels the client's batch and releases its driving lease and any held input; `cleanup_limitation` says what cleanup could not restore, such as a preserved clipboard |
+| `stop` | Empty object | Cancels the client's batch and releases its driving lease and any held input on every desktop it drives, and touches no desktop the client does not drive; `cleanup_limitation` says what cleanup could not restore, such as a preserved clipboard |
 
 A tool result is an error (`isError`) when the controller refused the
 request, when an `act` batch did not complete — its receipts are still in the
 result — or when its observation image could not be presented, in which case
 `presentation_error` says why and the image is withheld. A completed batch
 with an inconclusive application outcome is not an error.
+
+`desktop` names the desktop a Query or an Observe is about:
+`{"type":"live"}` for the live desktop, `{"type":"private"}` for the caller's
+own private desktop, which the first request that names it starts, or
+`{"type":"existing","desktop_id":N}` for one that Query listed. A request
+that names none is served from the live desktop. An `act` names no desktop:
+it runs on the desktop its observation was taken on.
 
 An observation source is a whole output, a window, or a region of an output.
 Actions are tagged by `type`, for example:
@@ -33,8 +40,8 @@ the authority on every action and predicate variant.
 ## Command-line client
 
 `waldo` speaks the same protocol as the MCP server, with subcommands `schema`,
-`query`, `observe`, `act` and `send`; run `waldo <command> --help` for a
-command's options. Each prints the controller's JSON response and exits with
+`query`, `observe`, `act`, `send` and `launch`; run `waldo <command> --help`
+for a command's options. Each but `launch` prints the controller's JSON response and exits with
 status 1 when that response is an error, a batch that did not complete, or a
 composed result with a failed part; a batch cut short by `--stop-after-ms`
 counts as succeeding only when it carries no `completion_error`; with one,
@@ -66,6 +73,15 @@ or handing it over happens within the same invocation: `waldo act
 `--handover-to CONNECTION` transfers the lease once the batch completes.
 Handover is available through the CLI only; MCP clients finish their driving
 session with Stop.
+
+`waldo launch DESKTOP_ID -- COMMAND [ARGUMENT...]` runs a program on a
+private desktop, named by the identifier Query lists it under. The `waldo`
+process becomes the program, in the environment that places it on that
+desktop and gives it no route to another, so the process identifier, exit
+status and output are the program's own, and the controller records the
+process as launched there. When the controller refuses, nothing is run: the
+refusal is printed and the exit status is 1. A program for the live desktop
+is started from the shell as usual.
 
 ## Image coordinates and results
 
@@ -100,6 +116,28 @@ supports; an inconclusive result can accompany a dispatched action. Batches
 stop at a failed or unverifiable execution boundary and do not roll back
 earlier actions. An indeterminate receipt means an action may have executed.
 
+## Schema majors
+
+The controller and every client name the protocol's schema major when they
+connect, and `waldo schema` prints it as `schema_major`. The controller
+serves only a client that names its own major; any other gets an
+`incompatible_schema` error that gives both numbers. `./install-local`
+installs both ends together, so that error means one of them is still
+running from an earlier build: start a new agent session, so that it
+launches the installed MCP server, or restart the controller with
+`systemctl --user restart waldod`.
+
+A request document you kept under an earlier major may need changing before
+the CLI replays it as it first ran. Each major says here what it changed and
+what to do:
+
+- **Major 3** names desktops on the wire. Observe and Query results say
+  which desktop they describe, Query lists every desktop the controller
+  serves, and Observe, Query and Handover requests can name one. EndDesktop
+  and PrepareLaunch also name a desktop. A request document kept under
+  major 2 needs no change. Observe and Query without a desktop still select
+  the live desktop under major 3.
+
 ## Scope and limits
 
 Waldo drives the Niri session its environment names: the compositor reached
@@ -107,19 +145,25 @@ through `NIRI_SOCKET` and `WAYLAND_DISPLAY`, and the controller socket under
 `XDG_RUNTIME_DIR`. Query reports which backends are available and, for each
 unavailable one, its `limitation`.
 
-- There is no nested, headless or private desktop. No command creates,
-  selects or tears down a compositor session, and no MCP tool takes a session
-  argument. A second controller can serve another session only by starting
-  `waldod` under that session's environment and pointing clients at its socket
-  with `--socket` or `WALDO_SOCKET_PATH`.
-  `scripts/verify-transformed-output.py` sets up a disposable nested Niri this
-  way for one regression test; it is a test harness, not a supported session
-  lifecycle.
-- Operation is foreground-only and single-driver. One connection holds the
-  driving lease, and pointer, keyboard and clipboard input land on the
-  foreground desktop; only window and workspace operations can target an
-  unfocused window by its ID. Background application input, private desktops,
-  independent seats and simultaneous user and agent work are not supported.
+- A private desktop runs Niri on an off-screen Xvfb display, with its own
+  Wayland output, input seat, D-Bus session bus and accessibility bus. It
+  requires Niri, Xvfb, D-Bus with the AT-SPI bus service installed, and a
+  running systemd user manager to contain the desktop's processes. Query's
+  `private_desktop` capability reports missing executables or a user manager
+  Waldo cannot reach. Startup checks that the accessibility bus answers.
+  Applications launched through Waldo use a disposable home directory for
+  their profiles, which is removed when the desktop ends.
+- A private desktop stays open for two hours after its last use, including
+  after Stop releases its driving lease. Requests and batches keep it open
+  while they run. Ending the desktop closes its applications and their
+  child processes. If the controller exits abruptly, a separate supervisor
+  closes the desktop and removes its runtime directory.
+- On each desktop, operation is foreground-only and single-driver. One
+  connection holds a desktop's driving lease, and pointer, keyboard and
+  clipboard input land on that desktop's foreground; only window and
+  workspace operations can target an unfocused window by its ID. Background
+  application input and an independent seat on the live desktop are not
+  supported.
 - Niri is the only supported compositor, and Claude Code the only fully
   supported agent.
 - Waldo is a supervised development tool for your own machine. It is not fit

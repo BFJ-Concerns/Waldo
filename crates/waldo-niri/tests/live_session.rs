@@ -1,3 +1,4 @@
+use waldo_endpoints::DesktopEndpoints;
 use waldo_niri::NiriInspector;
 use waldo_protocol::WindowId;
 
@@ -16,7 +17,9 @@ fn active_niri_session_advertises_the_required_protocols() {
         panic!("Niri returned the wrong focused-window response")
     };
     let expected_focus = focused.map(|window| WindowId(window.id.to_string()));
-    let snapshot = NiriInspector.inspect(false).unwrap();
+    let snapshot = NiriInspector::new(DesktopEndpoints::from_process_environment())
+        .inspect(false)
+        .unwrap();
     assert!(!snapshot.outputs.is_empty());
     assert!(snapshot.profile.niri_version.is_some());
     assert_eq!(snapshot.focused_window, expected_focus);

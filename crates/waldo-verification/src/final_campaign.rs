@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use waldo_verification::{
     AdmissionOutcome, CONFORMANCE_SCHEMA_VERSION, CampaignCell, CampaignOutcome, EvidenceMaturity,
     FinalCampaignRecord, FixtureState, FixtureToolkit, PrivacyScan, PrivateRoot,
-    complete_fixture_events, scan_private_root,
+    complete_fixture_events, saved_corpus_directory_name, scan_private_root,
 };
 
 use crate::{
@@ -548,7 +548,7 @@ fn run_fixture_segment(
             (observed, initial.clone(), true)
         };
     let targets = targets(&observation, seed, spec, &target_state)?;
-    let marker = format!("{}-v2-{:04x}", spec.name, seed & 0xffff);
+    let marker = format!("{}-{:04x}", spec.name, seed & 0xffff);
     let request = json!({
         "observation_id": observation.id,
         "actions": [
@@ -722,12 +722,18 @@ fn run_coherent_act(
     request["actions"][1]["from"] = point(targets.drag_from);
     request["actions"][1]["to"] = point(targets.drag_to);
     request["actions"][2]["position"] = point(targets.entry);
-    request["actions"][3]["text"] = "coherent-v2".into();
+    let text = request["actions"][3]["text"]
+        .as_str()
+        .ok_or("the saved coherent-act document's fourth action types no text")?
+        .to_owned();
     request["actions"][4]["predicate"]["pid"] = wait_pid.into();
     request["actions"][4]["timeout_ms"] = 5000.into();
     request["actions"][5]["source"] = observation.source.clone();
-    let saved_document = "saved/v2/coherent-act-exact.json";
-    let saved_path = harness.evidence().write_json(saved_document, &request)?;
+    let saved_document = format!(
+        "saved/{}/coherent-act-exact.json",
+        saved_corpus_directory_name()
+    );
+    let saved_path = harness.evidence().write_json(&saved_document, &request)?;
     let saved_document_sha256 = crate::digest::sha256_bytes(&fs::read(&saved_path)?)?;
 
     let response = harness
@@ -748,7 +754,7 @@ fn run_coherent_act(
         .join()
         .map_err(|_| "wait-process reaper thread panicked")??
         .success();
-    let text_digest = crate::digest::sha256_bytes(b"coherent-v2")?;
+    let text_digest = crate::digest::sha256_bytes(text.as_bytes())?;
     let state = wait_for_fixture_state(&paths.state, |state| {
         state.text_sha256.as_deref() == Some(text_digest.as_str())
             && state.counters.drags >= 1
@@ -774,7 +780,7 @@ fn run_coherent_act(
     let fixture_process_removed = !Path::new("/proc").join(fixture_pid.to_string()).exists();
 
     let evidence = CoherentActEvidence {
-        saved_document: saved_document.to_owned(),
+        saved_document,
         saved_document_sha256,
         pointer_move_distinctive: state.counters.pointer_moves >= 2,
         drag_distinctive: state.counters.drags >= 1,
@@ -1108,8 +1114,14 @@ fn run_cli_binary(
 fn campaign_identity(options: &Options) -> Result<CampaignIdentity, Box<dyn std::error::Error>> {
     let manifest_path = options.corpus_directory.join("manifest.json");
     let manifest: CorpusManifest = serde_json::from_slice(&fs::read(&manifest_path)?)?;
-    if manifest.schema_major != 2 || manifest.deferred != ["mcp-handover"] {
-        return Err("saved corpus is not the settled v2 corpus with MCP handover deferred".into());
+    if manifest.schema_major != waldo_protocol::SCHEMA_MAJOR_VERSION
+        || manifest.deferred != ["mcp-handover"]
+    {
+        return Err(format!(
+            "saved corpus is not the settled {} corpus with MCP handover deferred",
+            saved_corpus_directory_name()
+        )
+        .into());
     }
     let mut documents = Vec::new();
     for document in manifest.documents {

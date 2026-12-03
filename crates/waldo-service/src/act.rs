@@ -6,6 +6,7 @@ use std::{
 
 use tokio::sync::oneshot;
 use waldo_action::{execute_batch, validate_grounding};
+use waldo_controller::ObservationGrounding;
 use waldo_protocol::{
     ActRequest, ActResult, ApplicationFrameState, ApplicationOutcome, CompletionEvidence,
     ConnectionId, ErrorCode, EvidenceAgreement, ProtocolError, RequestId, ServerMessage,
@@ -13,6 +14,7 @@ use waldo_protocol::{
 
 use crate::{
     batch::BatchActionExecutor,
+    desktop::Desktop,
     dispatch::lease_error,
     observe::{CapturedObservation, capture_observation},
     server::ServiceState,
@@ -44,12 +46,20 @@ pub(crate) async fn act(
             error,
         };
     }
-    let (grounding, referenced_frames) = {
+    // A batch runs on the desktop its cited observation was taken on. An
+    // observation of a desktop that has since been ended is no longer
+    // retained, so it fails here as any unknown observation does.
+    let (desktop, grounding, referenced_frames) = {
         let controller = state.controller.lock().await;
-        let Some(grounding) = controller
-            .observation(connection_id, observation_id)
-            .cloned()
-        else {
+        let cited = controller
+            .observation_desktop(connection_id, observation_id)
+            .and_then(|desktop| state.desktops.use_desktop(desktop))
+            .zip(
+                controller
+                    .observation(connection_id, observation_id)
+                    .cloned(),
+            );
+        let Some((desktop, grounding)) = cited else {
             return ServerMessage::Error {
                 request_id: Some(request_id),
                 error: waldo_action::GroundingFailure::UnknownObservation.protocol_error(),
@@ -63,7 +73,10 @@ pub(crate) async fn act(
             } => Some(*from),
             _ => None,
         }) {
-            let Some(frame) = controller.observation(connection_id, from).cloned() else {
+            let Some(frame) = controller
+                .observation_on(connection_id, desktop.id, from)
+                .cloned()
+            else {
                 return ServerMessage::Error {
                     request_id: Some(request_id),
                     error: waldo_action::GroundingFailure::UnknownObservation.protocol_error(),
@@ -71,7 +84,7 @@ pub(crate) async fn act(
             };
             referenced_frames.insert(from, frame);
         }
-        (grounding, referenced_frames)
+        (desktop, grounding, referenced_frames)
     };
     let result_source = actions
         .iter()
@@ -86,6 +99,7 @@ pub(crate) async fn act(
         &result_source,
         grounding.include_accessibility,
         state,
+        &desktop,
         connection_id,
     )
     .await
@@ -101,13 +115,13 @@ pub(crate) async fn act(
     state.cleanup_expired_lease().await;
     let authority = {
         let mut controller = state.controller.lock().await;
-        match controller.begin_execution(connection_id, state.elapsed()) {
+        match controller.begin_execution(desktop.id, connection_id, state.elapsed()) {
             Ok(authority) => authority,
             Err(error) => return lease_error(request_id, error),
         }
     };
     ready.signal();
-    let inspector = Arc::clone(&state.inspector);
+    let inspector = Arc::clone(&desktop.inspector);
     let validation_actions = actions.clone();
     let validation_grounding = grounding.clone();
     let checked = tokio::task::spawn_blocking(move || {
@@ -155,12 +169,12 @@ pub(crate) async fn act(
     let session = authority.session();
     let cancellation = authority.cancellation().clone();
     let expect_visual_change = actions_expect_visual_change(&actions);
-    let executor = Arc::clone(&state.executor);
+    let executor = Arc::clone(&desktop.executor);
     let batch_executor = BatchActionExecutor::new(
         executor,
-        Arc::clone(&state.inspector),
-        Arc::clone(&state.capturer),
-        state.accessibility.as_ref().map(Arc::clone),
+        Arc::clone(&desktop.inspector),
+        Arc::clone(&desktop.capturer),
+        desktop.accessibility.as_ref().map(Arc::clone),
         grounding.clone(),
         referenced_frames,
     );
@@ -178,11 +192,10 @@ pub(crate) async fn act(
     let (observation, frame_state, settle_deadline_reached, mut completion_error, mut stop_reason) =
         match capture_post_action_observation(
             result_source,
-            grounding.include_accessibility,
-            grounding.frame_fingerprint,
-            grounding.application_frame_fingerprint,
+            &grounding,
             expect_visual_change,
             state,
+            &desktop,
             connection_id,
         )
         .await
@@ -207,7 +220,7 @@ pub(crate) async fn act(
             ),
         };
     let verification_results = if let Some(captured) = &observation {
-        match verification.evaluate(captured, state).await {
+        match verification.evaluate(captured, &desktop).await {
             Ok(results) => results,
             Err(error) => {
                 // A batch that already stopped keeps its own stop reason, but
@@ -258,24 +271,34 @@ pub(crate) async fn act(
     }
 }
 
+/// Observes `source` after a batch, sampling until the application's frame
+/// settles when a visual change is expected. `grounding` is the observation
+/// the batch cited: the frames to compare against, and whether to read
+/// accessibility state.
 async fn capture_post_action_observation(
     source: waldo_protocol::SourceSelector,
-    include_accessibility: bool,
-    previous_frame: u64,
-    previous_application_frame: u64,
+    grounding: &ObservationGrounding,
     expect_visual_change: bool,
     state: &ServiceState,
+    desktop: &Desktop,
     connection_id: ConnectionId,
 ) -> Result<PostActionObservation, ProtocolError> {
+    let include_accessibility = grounding.include_accessibility;
+    let previous_frame = grounding.frame_fingerprint;
     let deadline = Instant::now() + POST_ACTION_FRAME_TIMEOUT;
     let mut latest_frame = previous_frame;
-    let mut latest_application_frame = previous_application_frame;
+    let mut latest_application_frame = grounding.application_frame_fingerprint;
     let mut last_change = Instant::now();
     let mut changed = false;
     loop {
-        let captured =
-            capture_observation(source.clone(), include_accessibility, state, connection_id)
-                .await?;
+        let captured = capture_observation(
+            source.clone(),
+            include_accessibility,
+            state,
+            desktop,
+            connection_id,
+        )
+        .await?;
         if !expect_visual_change {
             return Ok(PostActionObservation {
                 captured,

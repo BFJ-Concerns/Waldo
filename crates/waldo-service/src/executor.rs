@@ -541,7 +541,11 @@ mod tests {
         let mut controller = waldo_controller::Controller::new(std::time::Duration::from_secs(30));
         let connection = controller.connect();
         let authority = controller
-            .begin_execution(connection, std::time::Duration::ZERO)
+            .begin_execution(
+                controller.live_desktop(),
+                connection,
+                std::time::Duration::ZERO,
+            )
             .unwrap();
         let refusal = ActionExecutionFailure::not_executed(ProtocolError::unsupported_capability(
             "key Insert is absent from active layout",
@@ -599,7 +603,11 @@ mod tests {
         let mut controller = waldo_controller::Controller::new(std::time::Duration::from_secs(30));
         let connection = controller.connect();
         let authority = controller
-            .begin_execution(connection, std::time::Duration::ZERO)
+            .begin_execution(
+                controller.live_desktop(),
+                connection,
+                std::time::Duration::ZERO,
+            )
             .unwrap();
         let executor = super::DesktopActionExecutor::with_backends(
             None,

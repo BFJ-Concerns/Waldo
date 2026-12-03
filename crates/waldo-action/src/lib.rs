@@ -891,7 +891,11 @@ mod tests {
         let mut controller = waldo_controller::Controller::new(std::time::Duration::from_secs(30));
         let connection = controller.connect();
         controller
-            .begin_execution(connection, std::time::Duration::ZERO)
+            .begin_execution(
+                controller.live_desktop(),
+                connection,
+                std::time::Duration::ZERO,
+            )
             .unwrap()
             .cancellation()
             .clone()

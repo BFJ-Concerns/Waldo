@@ -4,6 +4,7 @@ use std::{collections::BTreeSet, sync::Mutex, thread, time::Duration};
 
 use waldo_action::{ActionExecution, ActionExecutionFailure, ActionExecutor, input_event_time_ms};
 use waldo_controller::ExecutionToken;
+use waldo_endpoints::DesktopEndpoints;
 use waldo_niri::NiriInspector;
 use waldo_protocol::{
     Action, ActionRoute, InputState, LogicalPoint, OutputTransform, PointerButton, ProtocolError,
@@ -650,9 +651,11 @@ struct DesktopGeometry {
 
 impl DesktopGeometry {
     fn inspect() -> Result<Self, ProtocolError> {
-        let snapshot = NiriInspector.inspect(false).map_err(|error| {
-            ProtocolError::backend_failure(format!("inspect desktop geometry: {error}"), true)
-        })?;
+        let snapshot = NiriInspector::new(DesktopEndpoints::from_process_environment())
+            .inspect(false)
+            .map_err(|error| {
+                ProtocolError::backend_failure(format!("inspect desktop geometry: {error}"), true)
+            })?;
         if snapshot.outputs.is_empty() {
             return Err(ProtocolError::backend_failure(
                 "desktop has no active outputs",

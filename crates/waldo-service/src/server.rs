@@ -14,26 +14,27 @@ use tokio::{
     sync::{Mutex, Notify, watch},
     task::JoinSet,
 };
-use waldo_accessibility::AccessibilityBackend;
-use waldo_action::{ActionExecutor, UnavailableActionExecutor};
+use waldo_action::ActionExecutor;
 use waldo_controller::Controller;
-use waldo_niri::{NiriInspector, SessionInspector};
+use waldo_niri::SessionInspector;
 use waldo_protocol::{
     Capabilities, ClientMessage, ProtocolError, RequestId, SCHEMA_MAJOR_VERSION, ServerMessage,
 };
-use waldo_screencopy::{ScreenCapturer, Screencopy, UnavailableCapturer};
+use waldo_screencopy::ScreenCapturer;
 use waldo_socket::{TransportError, read_frame, write_message};
-use waldo_virtual_keyboard::{ActiveLayout, ActiveLayoutSource};
 
-use crate::{ServiceError, dispatch::dispatch, executor::DesktopActionExecutor, socket_path};
+use crate::{
+    ServiceError,
+    desktop::{
+        Desktop, DesktopBackends, Desktops, NestedDesktops, NoPrivateDesktops, PrivateDesktopHost,
+    },
+    dispatch::dispatch,
+    socket_path,
+};
 
 pub(crate) struct ServiceState {
     pub controller: Mutex<Controller>,
-    pub capabilities: Capabilities,
-    pub inspector: Arc<dyn SessionInspector>,
-    pub capturer: Arc<dyn ScreenCapturer>,
-    pub accessibility: Option<Arc<AccessibilityBackend>>,
-    pub executor: Arc<dyn ActionExecutor>,
+    pub desktops: Desktops,
     execution_quiesced: Notify,
     shutdown: watch::Sender<bool>,
     started_at: Instant,
@@ -42,44 +43,27 @@ pub(crate) struct ServiceState {
 impl ServiceState {
     fn new(
         idle_timeout: Duration,
-        inspector: Arc<dyn SessionInspector>,
-        capturer: Arc<dyn ScreenCapturer>,
-        accessibility: Option<Arc<AccessibilityBackend>>,
-        accessibility_failure: Option<String>,
-        executor: Arc<dyn ActionExecutor>,
+        live: DesktopBackends,
+        private: Arc<dyn PrivateDesktopHost>,
     ) -> Self {
-        let mut capabilities = inspector
-            .inspect(false)
-            .map(|snapshot| snapshot.capabilities)
-            .unwrap_or_else(|error| {
-                eprintln!("Waldo controller could not inspect the desktop at start-up: {error}");
-                Capabilities::unavailable_because(format!(
-                    "desktop inspection failed at start-up: {error}"
-                ))
-            });
-        enable_capture_capability(&mut capabilities, capturer.as_ref());
-        enable_action_capabilities(&mut capabilities, executor.as_ref());
-        if accessibility.is_some() {
-            capabilities.accessibility.available = true;
-            capabilities.accessibility.version = Some("2".into());
-            capabilities.accessibility.limitation = None;
-        } else if let Some(failure) = accessibility_failure {
-            capabilities.accessibility.available = false;
-            capabilities.accessibility.version = None;
-            capabilities.accessibility.limitation = Some(failure);
-        }
+        let controller = Controller::new(idle_timeout);
+        let desktops = Desktops::new(controller.live_desktop(), live, private);
         let (shutdown, _) = watch::channel(false);
         Self {
-            controller: Mutex::new(Controller::new(idle_timeout)),
-            capabilities,
-            inspector,
-            capturer,
-            accessibility,
-            executor,
+            controller: Mutex::new(controller),
+            desktops,
             execution_quiesced: Notify::new(),
             shutdown,
             started_at: Instant::now(),
         }
+    }
+
+    /// The capabilities a desktop's backends reported when they were
+    /// connected, with the controller's own facts beside them.
+    pub fn connected_capabilities(&self, desktop: &Desktop) -> Capabilities {
+        let mut capabilities = desktop.capabilities.clone();
+        capabilities.private_desktop = self.desktops.private_capability();
+        capabilities
     }
 
     pub fn elapsed(&self) -> Duration {
@@ -118,18 +102,30 @@ impl ServiceState {
         }
     }
 
-    /// Restores backend state before an expired driving lease releases authority.
+    /// Restores backend state before each expired driving lease releases
+    /// its desktop's authority.
     pub async fn cleanup_expired_lease(&self) {
-        let owner = self
-            .controller
-            .lock()
-            .await
-            .begin_idle_cleanup(self.elapsed());
-        let Some(owner) = owner else {
-            return;
-        };
-        report_unfinished_cleanup("expired driving lease", self.executor.release_all());
-        let _ = self.controller.lock().await.stop(owner);
+        loop {
+            let expired = self
+                .controller
+                .lock()
+                .await
+                .begin_idle_cleanup(self.elapsed());
+            let Some(cleanup) = expired else {
+                return;
+            };
+            if let Some(desktop) = self.desktops.get(cleanup.desktop()) {
+                report_unfinished_cleanup(
+                    "expired driving lease",
+                    desktop.release_held_input(&cleanup),
+                );
+            }
+            let _ = self
+                .controller
+                .lock()
+                .await
+                .stop(cleanup.desktop(), cleanup.owner());
+        }
     }
 }
 
@@ -147,44 +143,23 @@ impl ControllerService {
         idle_timeout: Duration,
         settings: &waldo_settings::Settings,
     ) -> Result<Self, ServiceError> {
-        let inspector: Arc<dyn SessionInspector> = Arc::new(NiriInspector);
-        let capturer: Arc<dyn ScreenCapturer> = Arc::new(Screencopy);
-        let (accessibility, accessibility_failure) = match AccessibilityBackend::initialise() {
-            Ok(backend) => (Some(Arc::new(backend)), None),
-            Err(error) => (
-                None,
-                Some(format!(
-                    "AT-SPI backend initialisation failed: {}",
-                    error.message
-                )),
-            ),
+        let path = path.as_ref();
+        // Private desktops live beside the controller's socket, inside the
+        // same owner-only directory.
+        let private: Arc<dyn PrivateDesktopHost> = match path.parent() {
+            Some(directory) => Arc::new(NestedDesktops::new(
+                settings.clone(),
+                directory.join("desktops"),
+            )),
+            None => Arc::new(NoPrivateDesktops::new(
+                "the controller socket has no directory to keep private desktops in",
+            )),
         };
-        let active_layout: ActiveLayoutSource = Arc::new(|| {
-            waldo_niri::active_keyboard_layout()
-                .map(|layout| ActiveLayout {
-                    index: layout.index,
-                    name: layout.name,
-                })
-                .map_err(|error| {
-                    ProtocolError::backend_failure(
-                        format!("read the active keyboard layout from Niri: {error}"),
-                        true,
-                    )
-                })
-        });
-        let executor: Arc<dyn ActionExecutor> = Arc::new(DesktopActionExecutor::initialise(
-            accessibility.as_ref().map(Arc::clone),
-            active_layout,
-            settings,
-        )?);
-        Self::bind_with_runtime_backends(
+        Self::bind_with_desktops(
             path,
             idle_timeout,
-            inspector,
-            capturer,
-            accessibility,
-            accessibility_failure,
-            executor,
+            DesktopBackends::connect_live(settings)?,
+            private,
         )
     }
 
@@ -194,7 +169,12 @@ impl ControllerService {
         idle_timeout: Duration,
         inspector: Arc<dyn SessionInspector>,
     ) -> Result<Self, ServiceError> {
-        Self::bind_with_backends(path, idle_timeout, inspector, Arc::new(UnavailableCapturer))
+        Self::bind_with_backends(
+            path,
+            idle_timeout,
+            inspector,
+            Arc::new(waldo_screencopy::UnavailableCapturer),
+        )
     }
 
     /// Binds with explicit read-only backends for deterministic integration tests.
@@ -209,7 +189,7 @@ impl ControllerService {
             idle_timeout,
             inspector,
             capturer,
-            Arc::new(UnavailableActionExecutor),
+            Arc::new(waldo_action::UnavailableActionExecutor),
         )
     }
 
@@ -221,25 +201,29 @@ impl ControllerService {
         capturer: Arc<dyn ScreenCapturer>,
         executor: Arc<dyn ActionExecutor>,
     ) -> Result<Self, ServiceError> {
-        Self::bind_with_runtime_backends(
+        Self::bind_with_desktops(
             path,
             idle_timeout,
-            inspector,
-            capturer,
-            None,
-            None,
-            executor,
+            DesktopBackends {
+                inspector,
+                capturer,
+                accessibility: None,
+                accessibility_failure: None,
+                executor,
+            },
+            Arc::new(NoPrivateDesktops::new(
+                "this controller was bound without a private desktop host",
+            )),
         )
     }
 
-    fn bind_with_runtime_backends(
+    /// Binds the live desktop's backends and the host that stands private
+    /// desktops up: the seam for deterministic tests of several desktops.
+    pub fn bind_with_desktops(
         path: impl AsRef<Path>,
         idle_timeout: Duration,
-        inspector: Arc<dyn SessionInspector>,
-        capturer: Arc<dyn ScreenCapturer>,
-        accessibility: Option<Arc<AccessibilityBackend>>,
-        accessibility_failure: Option<String>,
-        executor: Arc<dyn ActionExecutor>,
+        live: DesktopBackends,
+        private: Arc<dyn PrivateDesktopHost>,
     ) -> Result<Self, ServiceError> {
         let path = path.as_ref();
         socket_path::prepare(path)?;
@@ -249,14 +233,7 @@ impl ControllerService {
 
         Ok(Self {
             listener,
-            state: Arc::new(ServiceState::new(
-                idle_timeout,
-                inspector,
-                capturer,
-                accessibility,
-                accessibility_failure,
-                executor,
-            )),
+            state: Arc::new(ServiceState::new(idle_timeout, live, private)),
             _socket_guard: socket_path::SocketGuard::new(path.to_path_buf())?,
         })
     }
@@ -269,6 +246,7 @@ impl ControllerService {
         tokio::pin!(shutdown);
         let mut connections = JoinSet::new();
         let mut lease_reaper = tokio::time::interval(Duration::from_millis(100));
+        let mut desktop_reaper = tokio::time::interval(Duration::from_secs(30));
 
         let result = loop {
             tokio::select! {
@@ -287,24 +265,53 @@ impl ControllerService {
                 }
                 completed = connections.join_next(), if !connections.is_empty() => {
                     if let Some(Err(error)) = completed {
-                        eprintln!("Waldo controller connection task failed: {error}");
+                        eprintln!("Waldo controller task failed: {error}");
                     }
                 }
                 _ = lease_reaper.tick() => {
                     self.state.cleanup_expired_lease().await;
                 }
+                _ = desktop_reaper.tick() => {
+                    let state = Arc::clone(&self.state);
+                    connections.spawn(async move {
+                        state.cleanup_idle_desktops().await;
+                    });
+                }
             }
         };
 
+        // Every batch is cancelled and every lease retained before the
+        // connections are told to go: each driver's connection then ends its
+        // own lease as it quiesces.
         {
             let mut controller = self.state.controller.lock().await;
-            if let Some(owner) = controller.driving_session().map(|session| session.owner()) {
-                let _ = controller.begin_session_cleanup(owner);
+            for desktop in self.state.desktops.all() {
+                let _ = controller.begin_lease_cleanup(desktop.id);
             }
         }
         self.state.shutdown.send_replace(true);
         while connections.join_next().await.is_some() {}
-        report_unfinished_cleanup("controller shutdown", self.state.executor.release_all());
+        let live = self.state.desktops.live();
+        // A lease still held here belongs to a connection whose task ended
+        // without quiescing; it is ended like any other.
+        let unquiesced = self
+            .state
+            .controller
+            .lock()
+            .await
+            .begin_lease_cleanup(live.id);
+        if let Some(cleanup) = unquiesced {
+            report_unfinished_cleanup("controller shutdown", live.release_held_input(&cleanup));
+        }
+        for desktop in self.state.desktops.all() {
+            if desktop.id == live.id {
+                continue;
+            }
+            if let Ok(unended) = self.state.end_private_desktop(desktop.id).await {
+                // No private desktop outlives the controller that serves it.
+                report_unfinished_cleanup("controller shutdown", unended);
+            }
+        }
         self.state.controller.lock().await.terminate();
         result
     }
@@ -370,7 +377,7 @@ async fn handle_connection(
     mut stream: UnixStream,
     state: Arc<ServiceState>,
 ) -> Result<(), ServiceError> {
-    authenticate_peer(&stream)?;
+    let peer_process = authenticate_peer(&stream)?;
 
     let mut shutdown = state.shutdown.subscribe();
     if *shutdown.borrow() {
@@ -429,12 +436,12 @@ async fn handle_connection(
         &ServerMessage::Connected {
             request_id,
             connection_id,
-            capabilities: state.capabilities.clone(),
+            capabilities: state.connected_capabilities(&state.desktops.live()),
         },
     )
     .await?;
 
-    let result = connection_loop(stream, Arc::clone(&state), connection_id).await;
+    let result = connection_loop(stream, Arc::clone(&state), connection_id, peer_process).await;
     let _ = state.controller.lock().await.disconnect(connection_id);
     result
 }
@@ -443,6 +450,7 @@ async fn connection_loop(
     stream: UnixStream,
     state: Arc<ServiceState>,
     connection_id: waldo_protocol::ConnectionId,
+    peer_process: u32,
 ) -> Result<(), ServiceError> {
     let (reader, writer) = stream.into_split();
     let writer = Arc::new(Mutex::new(writer));
@@ -496,15 +504,21 @@ async fn connection_loop(
                 let request_state = Arc::clone(&state);
                 let request_writer = Arc::clone(&writer);
                 active_act = Some(tokio::spawn(async move {
-                    let response =
-                        dispatch(message, &request_state, connection_id, Some(ready_tx)).await;
+                    let response = dispatch(
+                        message,
+                        &request_state,
+                        connection_id,
+                        peer_process,
+                        Some(ready_tx),
+                    )
+                    .await;
                     write_message(&mut *request_writer.lock().await, &response).await
                 }));
                 // Do not accept a later Stop until the earlier Act has either
                 // established its cancellation boundary or failed preflight.
                 let _ = ready_rx.await;
             } else {
-                let response = dispatch(message, &state, connection_id, None).await;
+                let response = dispatch(message, &state, connection_id, peer_process, None).await;
                 if let Err(error) = write_message(&mut *writer.lock().await, &response).await {
                     quiesce_connection(&state, connection_id, &mut active_act).await;
                     return Err(error.into());
@@ -538,7 +552,8 @@ async fn connection_loop(
                     Ok(IncomingMessage::Valid(message @ (ClientMessage::Stop { .. } | ClientMessage::Handover { .. }))) => {
                         // Authority-ending operations may overtake an Act to
                         // cancel it, but cannot respond until it has quiesced.
-                        let response = dispatch(message, &state, connection_id, None).await;
+                        let response =
+                            dispatch(message, &state, connection_id, peer_process, None).await;
                         if let Err(error) = write_message(&mut *writer.lock().await, &response).await {
                             quiesce_connection(&state, connection_id, &mut active_act).await;
                             return Err(error.into());
@@ -645,30 +660,35 @@ async fn quiesce_connection(
     connection_id: waldo_protocol::ConnectionId,
     active_act: &mut Option<tokio::task::JoinHandle<Result<(), TransportError>>>,
 ) {
-    let owned_driving_session = {
+    let cleanups = {
         let mut controller = state.controller.lock().await;
-        let owned = controller
-            .driving_session()
-            .is_some_and(|session| session.owner() == connection_id);
-        if owned {
-            let _ = controller.begin_session_cleanup(connection_id);
-        } else {
+        let cleanups = controller.begin_stop(connection_id).unwrap_or_default();
+        if cleanups.is_empty() {
             let _ = controller.disconnect(connection_id);
         }
-        owned
+        cleanups
     };
     if let Some(active) = active_act.take() {
         let _ = active.await;
     }
     // An unexpected request-task panic must not leave the exclusion marker set.
     state.finish_execution(connection_id).await;
-    if owned_driving_session {
-        report_unfinished_cleanup("disconnected driver", state.executor.release_all());
+    if !cleanups.is_empty() {
+        for cleanup in &cleanups {
+            if let Some(desktop) = state.desktops.get(cleanup.desktop()) {
+                report_unfinished_cleanup(
+                    "disconnected driver",
+                    desktop.release_held_input(cleanup),
+                );
+            }
+        }
         let _ = state.controller.lock().await.disconnect(connection_id);
     }
 }
 
-fn authenticate_peer(stream: &UnixStream) -> Result<(), ServiceError> {
+/// Admits a peer running as the controller's own user and returns its
+/// process identifier.
+fn authenticate_peer(stream: &UnixStream) -> Result<u32, ServiceError> {
     let credentials = socket::getsockopt(stream, socket::sockopt::PeerCredentials)
         .map_err(|error| ServiceError::PeerCredential(error.to_string()))?;
     let expected = Uid::effective().as_raw();
@@ -678,7 +698,8 @@ fn authenticate_peer(stream: &UnixStream) -> Result<(), ServiceError> {
             credentials.uid()
         )));
     }
-    Ok(())
+    u32::try_from(credentials.pid())
+        .map_err(|_| ServiceError::PeerCredential("the peer has no process identifier".into()))
 }
 
 #[cfg(test)]

@@ -563,7 +563,7 @@ mod tests {
         let mut controller = waldo_controller::Controller::new(Duration::from_secs(30));
         let connection = controller.connect();
         controller
-            .begin_execution(connection, Duration::ZERO)
+            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
             .unwrap()
             .cancellation()
             .clone()

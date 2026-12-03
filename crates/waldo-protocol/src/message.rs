@@ -2,9 +2,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Action, Capabilities, ClientId, CompatibilityProfile, ConnectionId, DrivingSessionId,
-    Observation, ObservationId, OutputState, Predicate, ProtocolError, RequestId, SourceSelector,
-    WindowState, WorkspaceState,
+    Action, Capabilities, ClientId, CompatibilityProfile, ConnectionId, DesktopId, DesktopSelector,
+    DesktopState, DrivingSessionId, LaunchEnvironment, Observation, ObservationId, OutputState,
+    Predicate, ProtocolError, RequestId, SourceSelector, WindowState, WorkspaceState,
 };
 
 /// Parameters for a fresh or continued visual observation.
@@ -14,9 +14,14 @@ pub struct ObserveRequest {
     pub source: SourceSelector,
     pub continue_from: Option<ObservationId>,
     pub include_accessibility: bool,
+    /// The desktop to observe, when the request names one.
+    pub desktop: Option<DesktopSelector>,
 }
 
 /// One ordered, observation-grounded action batch.
+///
+/// It runs on the desktop its cited observation was taken on, and names no
+/// desktop of its own.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActRequest {
@@ -30,9 +35,13 @@ pub struct ActRequest {
 #[serde(deny_unknown_fields)]
 pub struct QueryRequest {
     pub include_windows: bool,
+    /// The desktop whose outputs, windows, focus and lease to report, when
+    /// the request names one. The list of desktops is reported either way.
+    pub desktop: Option<DesktopSelector>,
 }
 
-/// Requests cancellation and lease release for the caller's driving session.
+/// Requests cancellation and lease release for the caller's driving session
+/// on every desktop it drives.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StopRequest {}
@@ -42,6 +51,26 @@ pub struct StopRequest {}
 #[serde(deny_unknown_fields)]
 pub struct HandoverRequest {
     pub target: ConnectionId,
+    /// The desktop whose lease to transfer, when the request names one.
+    pub desktop: Option<DesktopSelector>,
+}
+
+/// Ends one private desktop, with every application launched in it.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EndDesktopRequest {
+    pub desktop_id: DesktopId,
+}
+
+/// Asks for the environment that places a program on one private desktop.
+///
+/// The sender is the process about to become that program: it applies the
+/// environment to itself and executes the program in its own place, so the
+/// shell that started it holds the program's process identity.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrepareLaunchRequest {
+    pub desktop_id: DesktopId,
 }
 
 /// Messages accepted by the private controller socket.
@@ -74,6 +103,14 @@ pub enum ClientMessage {
         request_id: RequestId,
         request: HandoverRequest,
     },
+    EndDesktop {
+        request_id: RequestId,
+        request: EndDesktopRequest,
+    },
+    PrepareLaunch {
+        request_id: RequestId,
+        request: PrepareLaunchRequest,
+    },
 }
 
 impl ClientMessage {
@@ -85,7 +122,9 @@ impl ClientMessage {
             | Self::Act { request_id, .. }
             | Self::Query { request_id, .. }
             | Self::Stop { request_id, .. }
-            | Self::Handover { request_id, .. } => *request_id,
+            | Self::Handover { request_id, .. }
+            | Self::EndDesktop { request_id, .. }
+            | Self::PrepareLaunch { request_id, .. } => *request_id,
         }
     }
 }
@@ -218,6 +257,11 @@ pub struct ActResult {
 /// Read-only controller and desktop state.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 pub struct QueryResult {
+    /// The desktop the outputs, workspaces, windows, focus, keyboard layout
+    /// and lease below describe.
+    pub desktop_id: DesktopId,
+    /// Every desktop the controller serves, the live one included.
+    pub desktops: Vec<DesktopState>,
     pub capabilities: Capabilities,
     pub profile: CompatibilityProfile,
     pub outputs: Vec<OutputState>,
@@ -248,6 +292,16 @@ pub struct HandoverResult {
     pub owner: ConnectionId,
     /// Payload-free reason the previous session's cleanup left desktop
     /// state unrestored; absent when cleanup completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_limitation: Option<String>,
+}
+
+/// Result of ending a private desktop.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+pub struct EndDesktopResult {
+    pub desktop_id: DesktopId,
+    /// Payload-free reason the desktop's processes could not all be ended;
+    /// absent when nothing of it is left running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleanup_limitation: Option<String>,
 }
@@ -284,6 +338,14 @@ pub enum ServerMessage {
         request_id: RequestId,
         result: HandoverResult,
     },
+    DesktopEnded {
+        request_id: RequestId,
+        result: EndDesktopResult,
+    },
+    LaunchPrepared {
+        request_id: RequestId,
+        result: LaunchEnvironment,
+    },
     Error {
         request_id: Option<RequestId>,
         error: ProtocolError,
@@ -299,7 +361,9 @@ impl ServerMessage {
             | Self::Acted { request_id, .. }
             | Self::Queried { request_id, .. }
             | Self::Stopped { request_id, .. }
-            | Self::HandedOver { request_id, .. } => Some(*request_id),
+            | Self::HandedOver { request_id, .. }
+            | Self::DesktopEnded { request_id, .. }
+            | Self::LaunchPrepared { request_id, .. } => Some(*request_id),
             Self::Error { request_id, .. } => *request_id,
         }
     }

@@ -2,6 +2,7 @@
 
 mod act;
 mod batch;
+mod desktop;
 mod dispatch;
 mod error;
 mod executor;
@@ -10,5 +11,8 @@ mod server;
 mod socket_path;
 mod verification;
 
+pub use desktop::{
+    DesktopBackends, NoPrivateDesktops, PrivateDesktopHost, RunningPrivateDesktop, StoodUpDesktop,
+};
 pub use error::ServiceError;
 pub use server::ControllerService;

@@ -2,6 +2,8 @@ use std::{error::Error, fmt, io};
 
 #[derive(Debug)]
 pub enum InspectionError {
+    /// The desktop's endpoints name no Niri IPC socket.
+    NiriSocketUnknown,
     NiriIo(io::Error),
     NiriReply(String),
     UnexpectedNiriReply(&'static str),
@@ -12,6 +14,8 @@ pub enum InspectionError {
 impl fmt::Display for InspectionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NiriSocketUnknown => formatter
+                .write_str("Niri IPC is unavailable: no Niri socket is known for this desktop"),
             Self::NiriIo(error) => write!(formatter, "Niri IPC failed: {error}"),
             Self::NiriReply(error) => write!(formatter, "Niri refused the query: {error}"),
             Self::UnexpectedNiriReply(expected) => {

@@ -8,7 +8,7 @@ use waldo_protocol::{
 };
 use waldo_screencopy::{Capture, ScreenCapturer};
 
-use crate::server::ServiceState;
+use crate::{desktop::Desktop, server::ServiceState};
 
 pub(crate) async fn observe(
     request_id: RequestId,
@@ -16,16 +16,22 @@ pub(crate) async fn observe(
     continue_from: Option<ObservationId>,
     include_accessibility: bool,
     state: &ServiceState,
+    desktop: &Desktop,
     connection_id: waldo_protocol::ConnectionId,
 ) -> ServerMessage {
     let previous = if let Some(previous_id) = continue_from {
         let controller = state.controller.lock().await;
-        let Some(previous) = controller.observation(connection_id, previous_id).cloned() else {
+        // The same source selector can name an output on two desktops, so
+        // continuity is with an earlier observation of this desktop only.
+        let Some(previous) = controller
+            .observation_on(connection_id, desktop.id, previous_id)
+            .cloned()
+        else {
             return ServerMessage::Error {
                 request_id: Some(request_id),
                 error: ProtocolError {
                     code: ErrorCode::StaleObservation,
-                    message: "continue_from references an observation which is not retained for this connection".into(),
+                    message: "continue_from references an observation which is not retained for this connection on this desktop".into(),
                     retryable: true,
                 },
             };
@@ -43,7 +49,7 @@ pub(crate) async fn observe(
         None
     };
 
-    match capture_observation(source, include_accessibility, state, connection_id).await {
+    match capture_observation(source, include_accessibility, state, desktop, connection_id).await {
         Ok(CapturedObservation {
             mut observation, ..
         }) => {
@@ -94,11 +100,12 @@ pub(crate) async fn capture_observation(
     source: SourceSelector,
     include_accessibility: bool,
     state: &ServiceState,
+    desktop: &Desktop,
     connection_id: waldo_protocol::ConnectionId,
 ) -> Result<CapturedObservation, ProtocolError> {
     let capture_source = source.clone();
-    let inspector = std::sync::Arc::clone(&state.inspector);
-    let capturer = std::sync::Arc::clone(&state.capturer);
+    let inspector = std::sync::Arc::clone(&desktop.inspector);
+    let capturer = std::sync::Arc::clone(&desktop.capturer);
     let captured = tokio::task::spawn_blocking(move || {
         capture_frame(
             &capture_source,
@@ -124,6 +131,7 @@ pub(crate) async fn capture_observation(
     let frame_fingerprint = frame_fingerprint(&capture.png);
     let observation_id = state.controller.lock().await.record_observation(
         connection_id,
+        desktop.id,
         ObservationGrounding {
             source: source.clone(),
             output_id: output.id.clone(),
@@ -150,7 +158,7 @@ pub(crate) async fn capture_observation(
         accessibility_complete,
         accessibility_limitation,
     ) = if include_accessibility {
-        match (&state.accessibility, focused_window_state) {
+        match (&desktop.accessibility, focused_window_state) {
             (Some(backend), Some(window)) if window.pid.is_some() => {
                 let backend = std::sync::Arc::clone(backend);
                 let pid = window.pid.expect("guarded by is_some");
@@ -190,6 +198,7 @@ pub(crate) async fn capture_observation(
 
     let observation = Observation {
         id: observation_id,
+        desktop_id: desktop.id,
         captured_at_unix_ms: capture.captured_at_unix_ms,
         source,
         stable_output_id: output.id,

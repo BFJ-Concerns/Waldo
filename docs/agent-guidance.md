@@ -5,6 +5,24 @@ what an agent needs to drive Waldo well, and anyone adapting Waldo to
 another agent should carry the same facts. The protocol tests hold the
 skill's JSON examples to the schema.
 
+- **Which desktop.** Query and Observe name their desktop in a `desktop`
+  field: `{"type":"private"}` for the session's own private desktop, which
+  the first request that names it starts; `{"type":"live"}` for the
+  operator's live desktop, chosen only when the task needs something the
+  operator already has open there; `{"type":"existing","desktop_id":N}` for
+  one Query listed. Act names none and runs on the desktop its observation
+  was taken on. Identifiers belong to the desktop that reported them. A
+  private desktop starts empty: the agent launches each application into it
+  from the shell with `waldo launch DESKTOP_ID -- COMMAND`, which becomes the
+  program, and a program started any other way opens on the live desktop.
+  Niri opens a new window at a preset column width, so a window too narrow
+  for its task is widened with `set_size` before work begins in it.
+- **Where no private desktop can be run.** The request for one is refused
+  with the reason, and Query's `private_desktop` capability, read from the
+  live desktop, reports the same. The agent tells the operator, and acts on
+  the live desktop only on the operator's word, given in the request, in a
+  standing instruction or in answer, because input there takes over the
+  operator's own pointer, keyboard focus and clipboard.
 - **The control loop.** Query, then Observe, then one coherent Act batch that
   cites the observation it was planned from, then inspect every receipt and
   the returned image, then ground the next batch on fresh evidence — the

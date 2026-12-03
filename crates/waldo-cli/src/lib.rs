@@ -2,8 +2,10 @@
 
 use std::{
     error::Error,
+    ffi::OsString,
     fmt, fs,
     io::{self, Read},
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
 };
 
@@ -11,9 +13,9 @@ use clap::{Parser, Subcommand};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use waldo_protocol::{
-    ActRequest, ClientId, ClientMessage, ConnectionId, ErrorCode, HandoverRequest, ObserveRequest,
-    ProtocolError, QueryRequest, RequestId, ServerMessage, StopRequest, decode_error_detail,
-    published_schema,
+    ActRequest, ClientId, ClientMessage, ConnectionId, DesktopId, ErrorCode, HandoverRequest,
+    LaunchEnvironment, ObserveRequest, PrepareLaunchRequest, ProtocolError, QueryRequest,
+    RequestId, ServerMessage, StopRequest, decode_error_detail, published_schema,
 };
 use waldo_socket::{PipelinedControllerClient, TransportError, default_socket_path};
 
@@ -65,6 +67,18 @@ pub enum Command {
         /// JSON document path, or '-' for standard input.
         document: PathBuf,
     },
+    /// Run a program on a private desktop.
+    ///
+    /// This process becomes the program, so the process the caller started
+    /// is the program itself: its identifier, exit status and output are
+    /// the program's own. Nothing is printed unless the launch is refused.
+    Launch {
+        /// The private desktop, by the identifier Query lists it under.
+        desktop_id: u64,
+        /// The program and its arguments, after `--`.
+        #[arg(required = true, last = true)]
+        command: Vec<OsString>,
+    },
 }
 
 #[derive(Debug)]
@@ -74,6 +88,7 @@ pub enum CliError {
     Transport(TransportError),
     HelloDocument,
     SharedStdin,
+    Launch { program: OsString, error: io::Error },
 }
 
 impl fmt::Display for CliError {
@@ -88,6 +103,9 @@ impl fmt::Display for CliError {
             Self::SharedStdin => formatter.write_str(
                 "the action and grounding observation documents cannot both use standard input",
             ),
+            Self::Launch { program, error } => {
+                write!(formatter, "could not run {}: {error}", program.display())
+            }
         }
     }
 }
@@ -98,6 +116,7 @@ impl Error for CliError {
             Self::Io(error) => Some(error),
             Self::Json(error) => Some(error),
             Self::Transport(error) => Some(error),
+            Self::Launch { error, .. } => Some(error),
             Self::HelloDocument | Self::SharedStdin => None,
         }
     }
@@ -123,6 +142,8 @@ impl From<TransportError> for CliError {
 
 /// Executes one CLI invocation and returns its JSON value for rendering.
 /// [`reports_failure`] says whether that value records a failed request.
+/// A launch that succeeds never returns: the process has become the
+/// launched program.
 pub async fn execute(arguments: Arguments) -> Result<Value, CliError> {
     if matches!(arguments.command, Command::Schema) {
         return Ok(serde_json::to_value(published_schema())?);
@@ -191,6 +212,7 @@ pub async fn execute(arguments: Arguments) -> Result<Value, CliError> {
                     request_id: RequestId::new(4),
                     request: HandoverRequest {
                         target: ConnectionId::new(connection),
+                        desktop: None,
                     },
                 })
                 .await;
@@ -198,11 +220,32 @@ pub async fn execute(arguments: Arguments) -> Result<Value, CliError> {
         }
         return Ok(serde_json::to_value(acted)?);
     }
+    if let Command::Launch {
+        desktop_id,
+        command,
+    } = arguments.command
+    {
+        let prepared = client
+            .request(ClientMessage::PrepareLaunch {
+                request_id,
+                request: PrepareLaunchRequest {
+                    desktop_id: DesktopId::new(desktop_id),
+                },
+            })
+            .await?;
+        let ServerMessage::LaunchPrepared { result, .. } = prepared else {
+            return Ok(serde_json::to_value(prepared)?);
+        };
+        return Err(become_program(command, &result));
+    }
     let message = match arguments.command {
         Command::Schema => unreachable!("schema returned before opening the controller socket"),
         Command::Query { include_windows } => ClientMessage::Query {
             request_id,
-            request: QueryRequest { include_windows },
+            request: QueryRequest {
+                include_windows,
+                desktop: None,
+            },
         },
         Command::Observe { document } => ClientMessage::Observe {
             request_id,
@@ -212,6 +255,7 @@ pub async fn execute(arguments: Arguments) -> Result<Value, CliError> {
             },
         },
         Command::Act { .. } => unreachable!("Act returned through its composed CLI path"),
+        Command::Launch { .. } => unreachable!("Launch returned through its own CLI path"),
         Command::Send { document } => {
             let message: ClientMessage = match request_document(&document, request_id)? {
                 Ok(request) => request,
@@ -225,6 +269,26 @@ pub async fn execute(arguments: Arguments) -> Result<Value, CliError> {
     };
 
     Ok(serde_json::to_value(client.request(message).await?)?)
+}
+
+/// Replaces this process with the program, in the environment that places
+/// it on its desktop. The controller recorded this process as launched
+/// there when it handed the environment out, and the program keeps the
+/// process identifier. Returns only when the program could not be run.
+fn become_program(command: Vec<OsString>, environment: &LaunchEnvironment) -> CliError {
+    let mut arguments = command.into_iter();
+    let program = arguments
+        .next()
+        .expect("the command line requires a program to launch");
+    let mut launch = std::process::Command::new(&program);
+    launch.args(arguments).envs(&environment.set);
+    for name in &environment.unset {
+        launch.env_remove(name);
+    }
+    CliError::Launch {
+        program,
+        error: launch.exec(),
+    }
 }
 
 /// Whether a value [`execute`] returned records a failed request: a

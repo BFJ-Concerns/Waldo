@@ -46,12 +46,21 @@ capabilities, outputs and keyboard layout through the controller.
 
 ## Architecture
 
-- `waldo-protocol` owns the shared wire schema and action/result types. An
-  incompatible request change needs a new schema major; additive result
+- `waldo-protocol` owns the shared wire schema and action/result types. The
+  doc comment on its `SCHEMA_MAJOR_VERSION` rules which changes take a new
+  schema major and what moves with the number; additive result
   fields stay ignorable.
-- `waldo-controller` owns sessions and the driving lease. `waldo-service`
-  connects that state machine to the live desktop, batches, verification and
-  the private controller socket.
+- `waldo-controller` owns sessions and the driving leases, one for each
+  desktop. `waldo-service` connects that state machine to the desktops it
+  serves — the live one and every private one, each with a set of backends
+  of its own — and to batches, verification and the private controller
+  socket. A request path takes the desktop its request resolved to and uses
+  that desktop's backends only. Only the end of a lease restores a desktop's
+  backends — held input released, virtual devices torn down, preserved state
+  put back — and only through `Desktop::release_held_input`, which takes the
+  `SessionCleanup` the controller granted for that lease; a connection that
+  holds no lease is granted none. A test in `waldo-service` holds the
+  sources to that one call.
 - `waldo-cli` and `waldo-mcp` are bindings over the same controller protocol;
   `waldo-socket` supplies their transport.
 - `waldo-settings` declares every runtime setting once — each value that
@@ -61,6 +70,15 @@ capabilities, outputs and keyboard layout through the controller.
 - `waldo-action` grounds ordered actions. The Niri, screencopy, accessibility,
   clipboard, virtual-pointer and virtual-keyboard crates provide the desktop
   backends.
+- `waldo-endpoints` names the sockets one desktop is reached through. A
+  backend is built for the endpoints of the desktop it serves and never
+  finds a desktop through the process environment, which names the live
+  desktop alone; a test in that crate lists the sources that still do, and
+  the service refuses to connect backends to any other desktop while that
+  list is not empty.
+- `waldo-private-desktop` stands a private desktop up and ends it: its own
+  compositor, display, session bus and runtime directory, and the
+  environment that places a launched program on it.
 - `waldo-verification` holds deterministic fixtures and outside-in evidence
   for the live contract.
 
@@ -78,16 +96,16 @@ stay internal.
 ## The desktop-control skill
 
 `plugins/waldo/skills/desktop-control/SKILL.md` is the driving guidance the
-plugin ships and the MCP server's instructions tell the model to load. A
-change the runtime needs the skill to carry — a new action variant, a
-changed result field, a grounding rule learnt from an agent going wrong —
-updates the skill's literal examples and stated facts here, in the same
-change, and is described in `docs/agent-guidance.md`. Keep such changes to the examples and facts; propose restructuring
-or rewording the skill in an issue rather than a direct edit. The protocol
-tests decode every JSON example in the skill through the protocol
-crate's wire types and require every action and predicate variant to have
-one, so a runtime change that outgrows the skill fails the gate until the
-skill catches up.
+plugin ships and the MCP server's instructions tell the model to load. Its
+literal examples and stated facts change with the runtime, in the same
+change: a new action variant, a changed result field, a new way to name a
+desktop, a grounding rule learnt from an agent going wrong.
+`docs/agent-guidance.md` gives the same facts to anyone adapting Waldo to
+another agent and changes with them. The protocol tests decode every JSON
+example in the skill through the protocol crate's wire types and require
+every action, predicate and desktop selector variant to have one, so a
+runtime change that outgrows the skill fails the gate until the skill
+catches up.
 
 Defects in Waldo are reported on the public issue tracker named in the
 README.

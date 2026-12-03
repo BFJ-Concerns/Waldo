@@ -98,6 +98,13 @@ numeric_identifier!(
     DrivingSessionId
 );
 numeric_identifier!(
+    /// Identity for one desktop the controller serves — the live desktop or
+    /// a private one — assigned by the controller and never reused while it
+    /// runs. Which desktop is the live one is a fact Query reports, never a
+    /// property of the number.
+    DesktopId
+);
+numeric_identifier!(
     /// Session-local identity for one captured desktop observation, assigned
     /// by the controller.
     ObservationId
