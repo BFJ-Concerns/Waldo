@@ -76,20 +76,20 @@ pub const PREREQUISITES: &[Prerequisite] = &[
 
 /// The prerequisites not found on `PATH`.
 pub fn missing_prerequisites() -> Vec<&'static Prerequisite> {
-    let path = env::var_os("PATH").unwrap_or_default();
     PREREQUISITES
         .iter()
-        .filter(|prerequisite| {
-            !env::split_paths(&path).any(|directory| {
-                directory
-                    .join(prerequisite.program)
-                    .metadata()
-                    .is_ok_and(|metadata| {
-                        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-                    })
-            })
-        })
+        .filter(|prerequisite| !program_on_path(prerequisite.program))
         .collect()
+}
+
+fn program_on_path(program: &str) -> bool {
+    let path = env::var_os("PATH").unwrap_or_default();
+    env::split_paths(&path).any(|directory| {
+        directory
+            .join(program)
+            .metadata()
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    })
 }
 
 /// Why this machine cannot run a private desktop, or `None` when it can.
@@ -201,6 +201,7 @@ const USER_DIRECTORY_OVERRIDES: &[&str] = &[
 pub struct PrivateDesktop {
     runtime: Runtime,
     endpoints: DesktopEndpoints,
+    x11_display: Result<String, String>,
 }
 
 impl PrivateDesktop {
@@ -216,7 +217,12 @@ impl PrivateDesktop {
             return Err(StartError::MissingPrerequisites(missing));
         }
         let (runtime, endpoints) = Runtime::start(spec)?;
-        Ok(Self { runtime, endpoints })
+        let x11_display = private_x11_display(&endpoints);
+        Ok(Self {
+            runtime,
+            endpoints,
+            x11_display,
+        })
     }
 
     /// The directory the desktop was started in.
@@ -229,14 +235,20 @@ impl PrivateDesktop {
         &self.endpoints
     }
 
+    /// The display Niri serves for X11 launches, or why it is unavailable.
+    pub fn x11_display(&self) -> Result<&str, &str> {
+        self.x11_display.as_deref().map_err(String::as_str)
+    }
+
     /// The environment that places a launched program on this desktop and
     /// nowhere else: its runtime directory, Wayland display, Niri socket
-    /// and session bus set, and every variable that would lead the program
-    /// to another desktop removed. A program that finds no display it can
+    /// and session bus set, the X11 display when available, and every variable
+    /// that would lead the program to another desktop removed.
+    /// A program that finds no display it can
     /// use under this environment fails to start; it never opens on the
     /// live desktop.
     pub fn launch_environment(&self) -> LaunchEnvironment {
-        launch_environment(self.directory(), &self.endpoints)
+        launch_environment(self.directory(), &self.endpoints, self.x11_display().ok())
     }
 
     /// Records a process launched into this desktop, so that ending the
@@ -254,11 +266,31 @@ impl PrivateDesktop {
     }
 }
 
-fn launch_environment(directory: &Path, endpoints: &DesktopEndpoints) -> LaunchEnvironment {
+fn private_x11_display(endpoints: &DesktopEndpoints) -> Result<String, String> {
+    if !program_on_path("xwayland-satellite") {
+        return Err("private X11 needs xwayland-satellite on PATH".into());
+    }
+    if !program_on_path("Xwayland") {
+        return Err("private X11 needs Xwayland on PATH".into());
+    }
+    endpoints
+        .niri_x11_display()
+        .map_err(|error| format!("could not discover the private Niri X11 display: {error}"))?
+        .ok_or_else(|| {
+            "private Niri did not open an X11 listener; it needs xwayland-satellite with on-demand activation support".into()
+        })
+}
+
+fn launch_environment(
+    directory: &Path,
+    endpoints: &DesktopEndpoints,
+    x11_display: Option<&str>,
+) -> LaunchEnvironment {
     let mut environment = LaunchEnvironment {
         unset: FOREIGN_DESKTOP_VARIABLES
             .iter()
             .chain(USER_DIRECTORY_OVERRIDES)
+            .filter(|&&name| name != "DISPLAY" || x11_display.is_none())
             .map(|name| (*name).to_owned())
             .collect(),
         ..LaunchEnvironment::default()
@@ -271,6 +303,9 @@ fn launch_environment(directory: &Path, endpoints: &DesktopEndpoints) -> LaunchE
         "HOME",
         directory.join("home").to_string_lossy().into_owned(),
     );
+    if let Some(display) = x11_display {
+        set("DISPLAY", display.to_owned());
+    }
     // Absent endpoints are named in `unset`, so the launching shell's
     // own value never stands in for one this desktop lacks.
     match endpoints.wayland_socket() {
@@ -309,7 +344,7 @@ mod tests {
             directory.join("niri.sock"),
             "unix:path=/run/user/1000/waldo/desktops/2/bus".into(),
         );
-        let environment = launch_environment(directory, &endpoints);
+        let environment = launch_environment(directory, &endpoints, None);
 
         assert_eq!(
             environment.set["WAYLAND_DISPLAY"],
@@ -330,6 +365,7 @@ mod tests {
         for foreign in [
             "WAYLAND_SOCKET",
             "DISPLAY",
+            "XAUTHORITY",
             "AT_SPI_BUS_ADDRESS",
             "XDG_CONFIG_HOME",
             "XDG_DATA_HOME",
@@ -339,6 +375,24 @@ mod tests {
             assert!(environment.unset.iter().any(|name| name == foreign));
             assert!(!environment.set.contains_key(foreign));
         }
+    }
+
+    #[test]
+    fn x11_launch_uses_the_private_display_without_inheriting_authority() {
+        let environment = launch_environment(
+            Path::new("/run/user/1000/waldo/desktops/2"),
+            &DesktopEndpoints::new(
+                "/private/wayland-1".into(),
+                "/private/niri.sock".into(),
+                "unix:path=/private/bus".into(),
+            ),
+            Some(":4"),
+        );
+
+        assert_eq!(environment.set["DISPLAY"], ":4");
+        assert!(!environment.unset.iter().any(|name| name == "DISPLAY"));
+        assert!(!environment.set.contains_key("XAUTHORITY"));
+        assert!(environment.unset.iter().any(|name| name == "XAUTHORITY"));
     }
 
     #[test]

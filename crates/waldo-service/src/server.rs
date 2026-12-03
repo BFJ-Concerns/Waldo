@@ -2,6 +2,7 @@ use std::{
     collections::VecDeque,
     fs,
     future::Future,
+    num::NonZeroU64,
     os::unix::fs::PermissionsExt,
     path::Path,
     sync::Arc,
@@ -26,7 +27,8 @@ use waldo_socket::{TransportError, read_frame, write_message};
 use crate::{
     ServiceError,
     desktop::{
-        Desktop, DesktopBackends, Desktops, NestedDesktops, NoPrivateDesktops, PrivateDesktopHost,
+        Desktop, DesktopBackends, Desktops, NestedDesktops, NoPrivateDesktops,
+        PRIVATE_DESKTOP_IDLE_TIMEOUT, PrivateDesktopHost,
     },
     dispatch::dispatch,
     socket_path,
@@ -134,6 +136,7 @@ pub struct ControllerService {
     listener: UnixListener,
     state: Arc<ServiceState>,
     _socket_guard: socket_path::SocketGuard,
+    private_desktop_idle_timeout: Duration,
 }
 
 impl ControllerService {
@@ -235,7 +238,14 @@ impl ControllerService {
             listener,
             state: Arc::new(ServiceState::new(idle_timeout, live, private)),
             _socket_guard: socket_path::SocketGuard::new(path.to_path_buf())?,
+            private_desktop_idle_timeout: PRIVATE_DESKTOP_IDLE_TIMEOUT,
         })
+    }
+
+    /// Overrides private desktop expiry for a product proof.
+    pub fn with_private_desktop_idle_timeout(mut self, seconds: NonZeroU64) -> Self {
+        self.private_desktop_idle_timeout = Duration::from_secs(seconds.get());
+        self
     }
 
     /// Accepts clients until the supplied shutdown future completes.
@@ -246,7 +256,9 @@ impl ControllerService {
         tokio::pin!(shutdown);
         let mut connections = JoinSet::new();
         let mut lease_reaper = tokio::time::interval(Duration::from_millis(100));
-        let mut desktop_reaper = tokio::time::interval(Duration::from_secs(30));
+        let desktop_timeout = self.private_desktop_idle_timeout;
+        let mut desktop_reaper =
+            tokio::time::interval(Duration::from_secs(30).min(desktop_timeout / 4));
 
         let result = loop {
             tokio::select! {
@@ -274,7 +286,7 @@ impl ControllerService {
                 _ = desktop_reaper.tick() => {
                     let state = Arc::clone(&self.state);
                     connections.spawn(async move {
-                        state.cleanup_idle_desktops().await;
+                        state.cleanup_idle_desktops(desktop_timeout).await;
                     });
                 }
             }
