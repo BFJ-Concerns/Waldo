@@ -60,8 +60,14 @@ def image_block(data="iVBORw0KGgo="):
     return {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}}
 
 
-def observation(delivered):
-    return {"type": "observed", "observation": {"id": 1, "image": {"delivered_as_content": delivered}}}
+LIVE_DESKTOP_ID = 4921572089646227
+
+
+def observation(delivered, desktop_id=LIVE_DESKTOP_ID):
+    observed = {"id": 1, "image": {"delivered_as_content": delivered}}
+    if desktop_id is not None:
+        observed["desktop_id"] = desktop_id
+    return {"type": "observed", "observation": observed}
 
 
 def result_event(text):
@@ -120,7 +126,11 @@ class InstallerTests(unittest.TestCase):
         daemon.write_text("#!/usr/bin/env python3\nimport signal\nsignal.signal(signal.SIGTERM, lambda *_: exit(0))\nsignal.pause()\n")
         daemon.chmod(0o755)
         query = root / "query"
-        query.write_text("#!/bin/sh\nprintf '%s\\n' '{\"type\":\"queried\",\"result\":{\"outputs\":[{\"name\":\"fixture\"}]}}'\n")
+        queried = {"type": "queried", "result": {
+            "desktop_id": LIVE_DESKTOP_ID, "outputs": [{"name": "fixture"}],
+            "desktops": [{"id": LIVE_DESKTOP_ID, "kind": "live"}],
+        }}
+        query.write_text("#!/bin/sh\nprintf '%s\\n' " + shlex.quote(json.dumps(queried)) + "\n")
         query.chmod(0o755)
         real_git, real_sha = shutil.which("git"), shutil.which("sha256sum")
         installer = commands / "install"
@@ -281,7 +291,7 @@ class InstallerTests(unittest.TestCase):
         counts as proof."""
         output = self.successful_steps(
             f'summary="$(summarise_claude_turn {shlex.quote(str(transcript))} {shlex.quote(plugin_source)} '
-            f'{shlex.quote(str(candidate or self.root / "candidate"))})"\n'
+            f'{LIVE_DESKTOP_ID} {shlex.quote(str(candidate or self.root / "candidate"))})"\n'
             'printf "%s\\n" "$summary"\n'
             'if claude_turn_proves "$summary"; then echo proves; else echo refuses; fi')
         summary_text, verdict = output.rsplit("\n", 2)[:2]
@@ -537,18 +547,34 @@ class InstallerTests(unittest.TestCase):
                 summary, proves = self.claude_summary(self.write_transcript("refused.jsonl", events))
                 self.assertFalse(proves, summary)
 
-    def codex_proof_steps(self, candidate, cache_home, auth_source=None, probe=""):
+    def test_claude_proof_requires_the_installers_live_desktop(self):
+        candidate = self.candidate_plugin()
+        for desktop_id in (LIVE_DESKTOP_ID + 1, None, str(LIVE_DESKTOP_ID)):
+            with self.subTest(desktop_id=desktop_id):
+                events = [
+                    init_event("waldo@personal", str(candidate)),
+                    tool_use("o1", OBSERVE_TOOL),
+                    tool_result("o1", [image_block()], observation(True, desktop_id)),
+                    result_event("MCP_IMAGE_PROOF_OK"),
+                ]
+                summary, proves = self.claude_summary(self.write_transcript("private.jsonl", events))
+                self.assertFalse(proves, summary)
+                self.assertEqual(summary["image_results"], 0)
+
+    def codex_proof_steps(self, candidate, cache_home, auth_source=None, probe="",
+                          desktop_id=LIVE_DESKTOP_ID):
         proof = self.root / "proof"
         (proof / "cwd").mkdir(parents=True, exist_ok=True)
         transcript = self.write_transcript("codex-events.jsonl", [
             {"type": "item.completed", "item": {"type": "mcp_tool_call", "server": "waldo",
                 "tool": "observe", "result": {"content": [
                     {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="}],
-                    "structuredContent": observation(True)}}},
+                    "structuredContent": observation(True, desktop_id)}}},
             {"type": "item.completed", "item": {"type": "agent_message", "text": "MCP_IMAGE_PROOF_OK"}},
         ])
         script = (
             'resolve_installation\n'
+            f'live_desktop_id={LIVE_DESKTOP_ID}\n'
             'codex() { echo fixture-version; }\n'
             + ('codex() { return 43; }\n' if probe == 'version' else '')
             + ('sha256sum() { return 44; }\n' if probe == 'checksum' else '')
@@ -604,6 +630,15 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines()[0], "proved", result.stdout)
         self.assertEqual(Path(result.stdout.splitlines()[1]), selected / ".codex-plugin/plugin.json")
+
+    def test_codex_proof_requires_the_installers_live_desktop(self):
+        candidate = self.candidate_plugin()
+        cache_home, _ = self.codex_cache(candidate, "codex-desktop")
+        for desktop_id in (LIVE_DESKTOP_ID + 1, None, str(LIVE_DESKTOP_ID)):
+            with self.subTest(desktop_id=desktop_id):
+                result = self.codex_proof_steps(candidate, cache_home, desktop_id=desktop_id)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines()[0], "refused", result.stdout)
 
     def test_codex_cache_refuses_missing_or_altered_candidate(self):
         for change in ("missing", "altered"):
