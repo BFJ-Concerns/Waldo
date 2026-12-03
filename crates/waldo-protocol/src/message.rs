@@ -107,6 +107,9 @@ pub enum ClientMessage {
         request_id: RequestId,
         request: HandoverRequest,
     },
+    ListDesktops {
+        request_id: RequestId,
+    },
     EndDesktop {
         request_id: RequestId,
         request: EndDesktopRequest,
@@ -127,6 +130,7 @@ impl ClientMessage {
             | Self::Query { request_id, .. }
             | Self::Stop { request_id, .. }
             | Self::Handover { request_id, .. }
+            | Self::ListDesktops { request_id }
             | Self::EndDesktop { request_id, .. }
             | Self::PrepareLaunch { request_id, .. } => *request_id,
         }
@@ -351,6 +355,10 @@ pub enum ServerMessage {
         request_id: RequestId,
         result: HandoverResult,
     },
+    Desktops {
+        request_id: RequestId,
+        desktops: Vec<DesktopState>,
+    },
     DesktopEnded {
         request_id: RequestId,
         result: EndDesktopResult,
@@ -375,6 +383,7 @@ impl ServerMessage {
             | Self::Queried { request_id, .. }
             | Self::Stopped { request_id, .. }
             | Self::HandedOver { request_id, .. }
+            | Self::Desktops { request_id, .. }
             | Self::DesktopEnded { request_id, .. }
             | Self::LaunchPrepared { request_id, .. } => Some(*request_id),
             Self::Error { request_id, .. } => *request_id,

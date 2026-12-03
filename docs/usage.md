@@ -98,8 +98,9 @@ is started from the shell as usual.
 
 `waldo desktops` lists the private desktops, each with the connection it was
 stood up for (`owner`, which may since have disconnected) and the session and
-connection driving it, if any. `waldo end-desktop DESKTOP_ID` ends one, with
-every application launched in it, whoever drives it.
+connection driving it, if any. The list is available on a headless machine.
+`waldo end-desktop DESKTOP_ID` ends one, with every application launched in
+it, whoever drives it.
 `waldo screenshot DESKTOP_ID PATH` captures the desktop's focused output, or
 `--output OUTPUT_ID`, and writes it to `PATH` as a PNG readable by its owner
 alone; it prints the desktop, output and path, or the controller's refusal,

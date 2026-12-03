@@ -14,10 +14,10 @@ use clap::{Parser, Subcommand};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use waldo_protocol::{
-    ActRequest, ClientId, ClientMessage, ConnectionId, DesktopId, DesktopKind, DesktopSelector,
+    ActRequest, ClientId, ClientMessage, ConnectionId, DesktopId, DesktopSelector,
     EndDesktopRequest, ErrorCode, HandoverRequest, LaunchEnvironment, ObserveRequest, OutputId,
-    PrepareLaunchRequest, ProtocolError, QueryRequest, QueryResult, RequestId, ServerMessage,
-    SourceSelector, StopRequest, decode_error_detail, published_schema,
+    PrepareLaunchRequest, ProtocolError, QueryRequest, RequestId, ServerMessage, SourceSelector,
+    StopRequest, decode_error_detail, published_schema,
 };
 use waldo_socket::{PipelinedControllerClient, TransportError, default_socket_path};
 
@@ -336,11 +336,13 @@ pub async fn execute(arguments: Arguments) -> Result<Value, CliError> {
             }
         }
         Command::Desktops => {
-            let queried = client.request(live_query(request_id)).await?;
-            let ServerMessage::Queried { result, .. } = queried else {
-                return Ok(serde_json::to_value(queried)?);
-            };
-            return Ok(private_desktops(&result));
+            let response = client
+                .request(ClientMessage::ListDesktops { request_id })
+                .await?;
+            if let ServerMessage::Desktops { desktops, .. } = response {
+                return Ok(serde_json::json!({ "type": "desktops", "desktops": desktops }));
+            }
+            return Ok(serde_json::to_value(response)?);
         }
         Command::EndDesktop { desktop_id } => ClientMessage::EndDesktop {
             request_id,
@@ -442,27 +444,6 @@ fn name_absent_desktop(
         }
         other => Ok(other),
     }
-}
-
-/// A Query of the live desktop, which lists every desktop and stands none up.
-fn live_query(request_id: RequestId) -> ClientMessage {
-    ClientMessage::Query {
-        request_id,
-        request: QueryRequest {
-            include_windows: false,
-            desktop: Some(DesktopSelector::Live),
-        },
-    }
-}
-
-/// The private desktops a Query listed, with their owners and drivers.
-fn private_desktops(result: &QueryResult) -> Value {
-    let desktops: Vec<_> = result
-        .desktops
-        .iter()
-        .filter(|desktop| desktop.kind == DesktopKind::Private)
-        .collect();
-    serde_json::json!({ "type": "desktops", "desktops": desktops })
 }
 
 /// Captures one output of a desktop and writes the frame to `path`. A
