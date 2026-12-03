@@ -129,7 +129,13 @@ struct DesktopSlot {
     owner: Option<ConnectionId>,
     driving_session: Option<DrivingSession>,
     active_execution: Option<(ConnectionId, ExecutionToken)>,
-    cleanup_in_progress: Option<ConnectionId>,
+    /// The lease whose ending is under way. Exactly one [`SessionCleanup`]
+    /// exists for it, and only consuming that grant clears this, so a second
+    /// ending of the same lease waits for the first instead of starting over.
+    ending: Option<DrivingSessionId>,
+    /// The desktop's own end has begun: it takes no new lease, batch or
+    /// observation, and is closed once its lease has ended.
+    closing: bool,
 }
 
 impl DesktopSlot {
@@ -139,8 +145,14 @@ impl DesktopSlot {
             owner,
             driving_session: None,
             active_execution: None,
-            cleanup_in_progress: None,
+            ending: None,
+            closing: false,
         }
+    }
+
+    fn ending_session(&self) -> Option<DrivingSession> {
+        self.driving_session
+            .filter(|session| self.ending == Some(session.id))
     }
 
     fn driven_by(&self, connection: ConnectionId) -> bool {
@@ -165,7 +177,22 @@ impl DesktopSlot {
     fn release(&mut self) {
         self.cancel_active_execution();
         self.driving_session = None;
-        self.cleanup_in_progress = None;
+        self.ending = None;
+    }
+
+    /// Starts the ending of this desktop's lease, or names the ending
+    /// already under way. `None` means the desktop has no lease.
+    fn begin_ending(&mut self, desktop: DesktopId) -> Option<LeaseEnding> {
+        let session = self.driving_session?;
+        if self.ending == Some(session.id) {
+            return Some(LeaseEnding::Underway {
+                desktop,
+                session: session.id,
+            });
+        }
+        self.cancel_active_execution();
+        self.ending = Some(session.id);
+        Some(LeaseEnding::Granted(SessionCleanup { desktop, session }))
     }
 }
 
@@ -175,12 +202,15 @@ impl DesktopSlot {
 /// Restoring a desktop interrupts whoever is driving it, so it is done only
 /// at the end of a lease and only under one of these, which the controller
 /// hands out for a lease it has checked and is retaining as an exclusion:
-/// until the lease is ended no batch starts on the desktop and nobody else
-/// acquires it. A caller holding no lease gets no grant and so has nothing
-/// it may restore. The grant names its lease and is neither copied nor
-/// built outside the controller.
+/// until the grant is consumed — by [`Controller::end_lease`],
+/// [`Controller::handover`] or [`Controller::abandon_session_cleanup`] — no
+/// batch starts on the desktop and nobody else acquires it. A lease has at
+/// most one grant, so no restoration runs after the lease it was granted
+/// for has ended. A caller holding no lease gets no grant and so has nothing
+/// it may restore. The grant names its lease and is neither copied nor built
+/// outside the controller.
 #[derive(Debug)]
-#[must_use = "a retained lease excludes every driver until it is ended or the cleanup abandoned"]
+#[must_use = "a retained lease excludes every driver until the grant is consumed"]
 pub struct SessionCleanup {
     desktop: DesktopId,
     session: DrivingSession,
@@ -201,6 +231,36 @@ impl SessionCleanup {
     /// The driving session that is ending.
     pub const fn session(&self) -> DrivingSessionId {
         self.session.id
+    }
+}
+
+/// One lease's ending, as a caller that asked to end it finds it.
+#[derive(Debug)]
+#[must_use = "an ending is complete only once its grant is consumed or awaited"]
+pub enum LeaseEnding {
+    /// The caller is the one ending the lease, and holds its only grant.
+    Granted(SessionCleanup),
+    /// Another ending of this lease is under way; the caller's own ending
+    /// is complete once that one has ended the lease.
+    Underway {
+        desktop: DesktopId,
+        session: DrivingSessionId,
+    },
+}
+
+impl LeaseEnding {
+    pub const fn desktop(&self) -> DesktopId {
+        match self {
+            Self::Granted(cleanup) => cleanup.desktop,
+            Self::Underway { desktop, .. } => *desktop,
+        }
+    }
+
+    pub const fn session(&self) -> DrivingSessionId {
+        match self {
+            Self::Granted(cleanup) => cleanup.session.id,
+            Self::Underway { session, .. } => *session,
+        }
     }
 }
 
@@ -244,6 +304,8 @@ pub enum LeaseError {
     ExecutionInProgress,
     /// Backend cleanup is retaining the old lease as an exclusion boundary.
     CleanupInProgress,
+    /// The controller is shutting down and starts no new driving.
+    ShuttingDown,
 }
 
 impl fmt::Display for LeaseError {
@@ -280,6 +342,7 @@ impl fmt::Display for LeaseError {
             }
             Self::CleanupInProgress => formatter
                 .write_str("the previous driving session is still completing backend cleanup"),
+            Self::ShuttingDown => formatter.write_str("the controller is shutting down"),
         }
     }
 }
@@ -305,6 +368,7 @@ pub struct Controller {
     live_desktop: DesktopId,
     desktops: BTreeMap<DesktopId, DesktopSlot>,
     observations: BTreeMap<ObservationId, RetainedObservation>,
+    shutting_down: bool,
 }
 
 impl Controller {
@@ -321,6 +385,7 @@ impl Controller {
             live_desktop: DesktopId::new(0),
             desktops: BTreeMap::new(),
             observations: BTreeMap::new(),
+            shutting_down: false,
         };
         controller.live_desktop = controller.open_desktop(DesktopKind::Live, None);
         controller
@@ -337,18 +402,43 @@ impl Controller {
         Ok(self.open_desktop(DesktopKind::Private, Some(owner)))
     }
 
-    /// The private desktop stood up for this connection, while it is open.
+    /// The private desktop stood up for this connection, while it is open
+    /// and not ending.
     pub fn private_desktop_of(&self, owner: ConnectionId) -> Option<DesktopId> {
         self.desktops
             .iter()
-            .find(|(_, slot)| slot.kind == DesktopKind::Private && slot.owner == Some(owner))
+            .find(|(_, slot)| {
+                slot.kind == DesktopKind::Private && slot.owner == Some(owner) && !slot.closing
+            })
             .map(|(desktop, _)| *desktop)
+    }
+
+    /// Begins the end of a private desktop. From here the desktop takes no
+    /// new lease, batch or observation, and its batch is cancelled; the
+    /// ending of its lease, if it has one, is returned for the caller to
+    /// complete before it closes the desktop. A desktop already ending is
+    /// refused as unknown, since its end is another caller's.
+    pub fn begin_desktop_end(
+        &mut self,
+        desktop: DesktopId,
+    ) -> Result<Option<LeaseEnding>, LeaseError> {
+        if desktop == self.live_desktop {
+            return Err(LeaseError::LiveDesktop);
+        }
+        let slot = self
+            .desktops
+            .get_mut(&desktop)
+            .filter(|slot| !slot.closing)
+            .ok_or(LeaseError::UnknownDesktop(desktop))?;
+        slot.closing = true;
+        slot.cancel_active_execution();
+        Ok(slot.begin_ending(desktop))
     }
 
     /// Forgets a private desktop: its lease ends, any batch on it is
     /// cancelled, and no observation of it grounds a later action. The
-    /// caller releases the desktop's held input before calling this, as for
-    /// any other end of a lease.
+    /// caller ends the desktop's lease before calling this, as
+    /// [`Controller::begin_desktop_end`] returns it.
     pub fn close_private_desktop(&mut self, desktop: DesktopId) -> Result<(), LeaseError> {
         if desktop == self.live_desktop {
             return Err(LeaseError::LiveDesktop);
@@ -363,15 +453,19 @@ impl Controller {
         Ok(())
     }
 
-    /// Reports whether the controller serves a desktop under this identifier.
+    /// Reports whether the controller serves a desktop under this
+    /// identifier, one whose end has not begun.
     pub fn serves_desktop(&self, desktop: DesktopId) -> bool {
-        self.desktops.contains_key(&desktop)
+        self.desktops
+            .get(&desktop)
+            .is_some_and(|slot| !slot.closing)
     }
 
     /// Every desktop the controller serves, with its owner and lease.
     pub fn desktop_states(&self) -> Vec<DesktopState> {
         self.desktops
             .iter()
+            .filter(|(_, slot)| !slot.closing)
             .map(|(desktop, slot)| DesktopState {
                 id: *desktop,
                 kind: slot.kind,
@@ -410,9 +504,10 @@ impl Controller {
         }
 
         // A private desktop outlives its owner's connection; only the
-        // leases the connection held end with it.
+        // leases the connection held end with it. A lease whose ending is
+        // under way is left to that ending, which holds its only grant.
         for slot in self.desktops.values_mut() {
-            if slot.driven_by(connection) {
+            if slot.driven_by(connection) && slot.ending_session().is_none() {
                 slot.release();
             }
         }
@@ -427,13 +522,17 @@ impl Controller {
     }
 
     /// Records the safety-relevant facts behind a fresh observation of one
-    /// desktop.
+    /// desktop. An observation finished after its desktop's end began is
+    /// refused, so nothing grounds an action on a desktop that has ended.
     pub fn record_observation(
         &mut self,
         owner: ConnectionId,
         desktop: DesktopId,
         grounding: ObservationGrounding,
-    ) -> ObservationId {
+    ) -> Result<ObservationId, LeaseError> {
+        if !self.serves_desktop(desktop) {
+            return Err(LeaseError::UnknownDesktop(desktop));
+        }
         let sequence = self.next_observation;
         self.next_observation = self
             .next_observation
@@ -456,7 +555,7 @@ impl Controller {
                 .0;
             self.observations.remove(&oldest);
         }
-        id
+        Ok(id)
     }
 
     /// Returns the facts originally attached to a retained observation.
@@ -505,8 +604,11 @@ impl Controller {
         now: Duration,
     ) -> Result<DrivingSession, LeaseError> {
         self.require_connection(connection)?;
+        if self.shutting_down {
+            return Err(LeaseError::ShuttingDown);
+        }
         let slot = self.slot(desktop)?;
-        if slot.cleanup_in_progress.is_some() {
+        if slot.ending.is_some() {
             return Err(LeaseError::CleanupInProgress);
         }
 
@@ -548,7 +650,7 @@ impl Controller {
         if slot.active_execution.is_some() || self.execution_in_progress(connection) {
             return Err(LeaseError::ExecutionInProgress);
         }
-        if slot.cleanup_in_progress.is_some() {
+        if slot.ending.is_some() {
             return Err(LeaseError::CleanupInProgress);
         }
         let acquired_lease = slot.driving_session.is_none();
@@ -577,9 +679,40 @@ impl Controller {
             .any(|slot| slot.executing_for(connection))
     }
 
+    /// Reports whether a batch is in flight on this desktop.
+    pub fn execution_on(&self, desktop: DesktopId) -> bool {
+        self.desktops
+            .get(&desktop)
+            .is_some_and(|slot| slot.active_execution.is_some())
+    }
+
+    /// Reports whether a lease has ended: the desktop is gone, or is driven
+    /// under another session or none.
+    pub fn lease_ended(&self, desktop: DesktopId, session: DrivingSessionId) -> bool {
+        self.desktops.get(&desktop).is_none_or(|slot| {
+            slot.driving_session
+                .is_none_or(|current| current.id != session)
+        })
+    }
+
+    /// Picks up an ending that was found under way: `None` once the lease
+    /// has ended, the ending still under way, or — when the ending was
+    /// abandoned with the lease kept — a grant to end it now.
+    pub fn continue_lease_ending(
+        &mut self,
+        desktop: DesktopId,
+        session: DrivingSessionId,
+    ) -> Option<LeaseEnding> {
+        if self.lease_ended(desktop, session) {
+            return None;
+        }
+        self.begin_lease_cleanup(desktop)
+    }
+
     /// Cancels the owner's active batch on a desktop while retaining its
     /// lease for cleanup, and grants that cleanup. Refused for a connection
-    /// that does not hold the desktop's lease.
+    /// that does not hold the desktop's lease, and while another ending of
+    /// the lease is under way.
     pub fn begin_session_cleanup(
         &mut self,
         desktop: DesktopId,
@@ -595,18 +728,18 @@ impl Controller {
                 owner: session.owner,
             });
         }
-        self.begin_lease_cleanup(desktop)
-            .ok_or(LeaseError::NoActiveLease)
+        match self.begin_lease_cleanup(desktop) {
+            Some(LeaseEnding::Granted(cleanup)) => Ok(cleanup),
+            Some(LeaseEnding::Underway { .. }) => Err(LeaseError::CleanupInProgress),
+            None => Err(LeaseError::NoActiveLease),
+        }
     }
 
-    /// Starts the cleanup that Stop performs: one grant for each desktop the
+    /// Starts the endings that Stop performs: one for each desktop the
     /// connection drives, with every batch of its own cancelled. A
     /// connection that drives nothing is granted nothing, so its Stop
     /// reaches no backend, whoever else is driving.
-    pub fn begin_stop(
-        &mut self,
-        connection: ConnectionId,
-    ) -> Result<Vec<SessionCleanup>, LeaseError> {
+    pub fn begin_stop(&mut self, connection: ConnectionId) -> Result<Vec<LeaseEnding>, LeaseError> {
         self.require_connection(connection)?;
         Ok(self
             .desktops_driven_by(connection)
@@ -615,38 +748,55 @@ impl Controller {
             .collect())
     }
 
-    /// Starts cleanup of whichever lease a desktop has, for an end the
-    /// controller itself decides: the desktop is being closed, or the
-    /// controller is shutting down. `None` means the desktop has no driver,
+    /// Starts the ending of whichever lease a desktop has, or names the
+    /// ending already under way. `None` means the desktop has no driver,
     /// and so nothing held to release.
-    pub fn begin_lease_cleanup(&mut self, desktop: DesktopId) -> Option<SessionCleanup> {
-        let slot = self.desktops.get_mut(&desktop)?;
-        let session = slot.driving_session?;
-        slot.cancel_active_execution();
-        slot.cleanup_in_progress = Some(session.owner);
-        Some(SessionCleanup { desktop, session })
+    pub fn begin_lease_cleanup(&mut self, desktop: DesktopId) -> Option<LeaseEnding> {
+        self.desktops.get_mut(&desktop)?.begin_ending(desktop)
     }
 
-    /// Ends a session cleanup that will not be followed by a handover or stop,
-    /// so the retained lease can execute again and idle expiry resumes.
-    pub fn abandon_session_cleanup(&mut self, desktop: DesktopId, connection: ConnectionId) {
-        if let Some(slot) = self.desktops.get_mut(&desktop)
-            && slot.cleanup_in_progress == Some(connection)
+    /// Ends the lease a grant was given for, consuming the grant. The caller
+    /// has restored the desktop's backends under it.
+    pub fn end_lease(&mut self, cleanup: SessionCleanup) {
+        if let Some(slot) = self.desktops.get_mut(&cleanup.desktop)
+            && slot.ending == Some(cleanup.session.id)
         {
-            slot.cleanup_in_progress = None;
+            slot.release();
+        }
+    }
+
+    /// Ends a session cleanup that will not be followed by the end of the
+    /// lease, so the retained lease can execute again and idle expiry
+    /// resumes.
+    pub fn abandon_session_cleanup(&mut self, cleanup: SessionCleanup) {
+        if let Some(slot) = self.desktops.get_mut(&cleanup.desktop)
+            && slot.ending == Some(cleanup.session.id)
+        {
+            slot.ending = None;
         }
     }
 
     /// Rolls back provisional authority when pre-dispatch validation fails.
+    /// A lease whose ending began meanwhile is that ending's to end.
     pub fn abort_execution(&mut self, connection: ConnectionId, release_lease: bool) {
         for slot in self.desktops.values_mut() {
             if slot.executing_for(connection) {
                 slot.cancel_active_execution();
                 slot.active_execution = None;
-                if release_lease && slot.driven_by(connection) {
+                if release_lease && slot.driven_by(connection) && slot.ending.is_none() {
                     slot.driving_session = None;
                 }
             }
+        }
+    }
+
+    /// Begins the controller's shutdown: every batch is cancelled, and no
+    /// lease or batch starts from here on. Each lease is still ended by its
+    /// own ending.
+    pub fn begin_shutdown(&mut self) {
+        self.shutting_down = true;
+        for slot in self.desktops.values() {
+            slot.cancel_active_execution();
         }
     }
 
@@ -662,7 +812,7 @@ impl Controller {
     pub fn idle_lease_expired(&self, desktop: DesktopId, now: Duration) -> bool {
         self.desktops.get(&desktop).is_some_and(|slot| {
             slot.active_execution.is_none()
-                && slot.cleanup_in_progress.is_none()
+                && slot.ending.is_none()
                 && slot.driving_session.is_some_and(|session| {
                     now.saturating_sub(session.last_activity) >= self.idle_timeout
                 })
@@ -678,47 +828,41 @@ impl Controller {
             .keys()
             .copied()
             .find(|desktop| self.idle_lease_expired(*desktop, now))?;
-        self.begin_lease_cleanup(desktop)
-    }
-
-    /// Stops a desktop's driving session when requested by its owner.
-    pub fn stop(&mut self, desktop: DesktopId, connection: ConnectionId) -> Result<(), LeaseError> {
-        self.require_connection(connection)?;
-        let slot = self.slot_mut(desktop)?;
-        let session = slot.driving_session.ok_or(LeaseError::NoActiveLease)?;
-        if session.owner != connection {
-            return Err(LeaseError::NotOwner {
-                owner: session.owner,
-            });
+        match self.begin_lease_cleanup(desktop)? {
+            LeaseEnding::Granted(cleanup) => Some(cleanup),
+            LeaseEnding::Underway { .. } => {
+                unreachable!("an expired lease has no ending under way")
+            }
         }
-
-        slot.release();
-        Ok(())
     }
 
     /// Explicitly transfers a desktop's driving authority to another
-    /// connected client.
+    /// connected client, consuming the grant its old session's cleanup ran
+    /// under.
     ///
     /// Handover starts a new session. The previous session identity must never
     /// authorise later actions, even when the target connected with the same
-    /// logical client identity.
+    /// logical client identity. A refused handover abandons the cleanup, and
+    /// the old session keeps the lease.
     pub fn handover(
         &mut self,
-        desktop: DesktopId,
-        owner: ConnectionId,
+        cleanup: SessionCleanup,
         target: ConnectionId,
         now: Duration,
     ) -> Result<DrivingSession, LeaseError> {
         // Validated again here because the target can disconnect while the
         // old session's backend cleanup runs.
-        self.validate_handover(desktop, owner, target)?;
+        if let Err(error) = self.validate_handover(cleanup.desktop, cleanup.session.owner, target) {
+            self.abandon_session_cleanup(cleanup);
+            return Err(error);
+        }
 
         let transferred = DrivingSession {
             id: DrivingSessionId::new(self.take_driving_session_sequence()),
             owner: target,
             last_activity: now,
         };
-        let slot = self.slot_mut(desktop)?;
+        let slot = self.slot_mut(cleanup.desktop)?;
         slot.release();
         slot.driving_session = Some(transferred);
         Ok(transferred)
@@ -753,15 +897,18 @@ impl Controller {
         }
     }
 
+    /// A desktop a request may still act on: served, and not ending.
     fn slot(&self, desktop: DesktopId) -> Result<&DesktopSlot, LeaseError> {
         self.desktops
             .get(&desktop)
+            .filter(|slot| !slot.closing)
             .ok_or(LeaseError::UnknownDesktop(desktop))
     }
 
     fn slot_mut(&mut self, desktop: DesktopId) -> Result<&mut DesktopSlot, LeaseError> {
         self.desktops
             .get_mut(&desktop)
+            .filter(|slot| !slot.closing)
             .ok_or(LeaseError::UnknownDesktop(desktop))
     }
 
@@ -801,9 +948,28 @@ mod tests {
 
     use waldo_protocol::ConnectionId;
 
-    use super::{Controller, LeaseError, MAX_RETAINED_OBSERVATIONS, ObservationGrounding};
+    use super::{
+        Controller, LeaseEnding, LeaseError, MAX_RETAINED_OBSERVATIONS, ObservationGrounding,
+        SessionCleanup,
+    };
 
     const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+    fn granted(ending: LeaseEnding) -> SessionCleanup {
+        match ending {
+            LeaseEnding::Granted(cleanup) => cleanup,
+            LeaseEnding::Underway { .. } => panic!("the ending was already under way"),
+        }
+    }
+
+    /// Ends every lease the connection drives, as Stop does once each
+    /// desktop's backends are restored.
+    fn stop(controller: &mut Controller, connection: ConnectionId) -> Result<(), LeaseError> {
+        for ending in controller.begin_stop(connection)? {
+            controller.end_lease(granted(ending));
+        }
+        Ok(())
+    }
 
     fn grounding(output: &str) -> ObservationGrounding {
         ObservationGrounding {
@@ -940,7 +1106,7 @@ mod tests {
             .begin_idle_cleanup(Duration::from_secs(35))
             .unwrap();
         assert_eq!((cleanup.desktop(), cleanup.owner()), (live, mcp));
-        assert!(controller.stop(live, mcp).is_ok());
+        controller.end_lease(cleanup);
         assert_eq!(controller.driving_session(live), None);
     }
 
@@ -954,12 +1120,15 @@ mod tests {
             .acquire_driving_lease(live, mcp, Duration::ZERO)
             .unwrap();
 
+        assert!(controller.begin_stop(observer).unwrap().is_empty());
         assert_eq!(
-            controller.stop(live, observer),
-            Err(LeaseError::NotOwner { owner: mcp })
+            controller
+                .begin_session_cleanup(live, observer)
+                .unwrap_err(),
+            LeaseError::NotOwner { owner: mcp }
         );
         assert_eq!(controller.driving_session(live).unwrap().owner(), mcp);
-        assert!(controller.stop(live, mcp).is_ok());
+        assert!(stop(&mut controller, mcp).is_ok());
         assert_eq!(controller.driving_session(live), None);
     }
 
@@ -973,8 +1142,9 @@ mod tests {
             .acquire_driving_lease(live, mcp, Duration::ZERO)
             .unwrap();
 
+        let cleanup = controller.begin_session_cleanup(live, mcp).unwrap();
         let transferred = controller
-            .handover(live, mcp, cli, Duration::from_secs(1))
+            .handover(cleanup, cli, Duration::from_secs(1))
             .unwrap();
 
         assert_ne!(transferred.id(), original.id());
@@ -1017,7 +1187,7 @@ mod tests {
             .unwrap();
         let token = authority.cancellation().clone();
 
-        controller.stop(live, owner).unwrap();
+        stop(&mut controller, owner).unwrap();
 
         assert!(token.is_cancelled());
         assert_eq!(controller.driving_session(live), None);
@@ -1033,7 +1203,7 @@ mod tests {
             .begin_execution(live, owner, Duration::ZERO)
             .unwrap();
 
-        let _cleanup = controller.begin_session_cleanup(live, owner).unwrap();
+        let cleanup = controller.begin_session_cleanup(live, owner).unwrap();
 
         assert!(authority.cancellation().is_cancelled());
         assert!(matches!(
@@ -1049,7 +1219,7 @@ mod tests {
             controller.begin_execution(live, owner, Duration::from_secs(1)),
             Err(LeaseError::CleanupInProgress)
         ));
-        controller.stop(live, owner).unwrap();
+        controller.end_lease(cleanup);
         assert!(
             controller
                 .begin_execution(live, competitor, Duration::from_secs(1))
@@ -1085,9 +1255,9 @@ mod tests {
         assert_eq!(
             granted
                 .iter()
-                .map(|cleanup| (cleanup.desktop(), cleanup.owner()))
+                .map(|ending| (ending.desktop(), matches!(ending, LeaseEnding::Granted(_))))
                 .collect::<Vec<_>>(),
-            [(live, driver), (private, driver)]
+            [(live, true), (private, true)]
         );
         assert_eq!(granted[0].session(), session.id());
         assert!(batch.cancellation().is_cancelled());
@@ -1139,7 +1309,7 @@ mod tests {
             controller.begin_execution(live, owner, IDLE_TIMEOUT),
             Err(LeaseError::CleanupInProgress)
         ));
-        controller.stop(live, owner).unwrap();
+        controller.end_lease(cleanup);
         assert!(
             controller
                 .acquire_driving_lease(live, competitor, IDLE_TIMEOUT)
@@ -1157,7 +1327,7 @@ mod tests {
             .acquire_driving_lease(live, owner, Duration::ZERO)
             .unwrap();
         controller.validate_handover(live, owner, target).unwrap();
-        let _cleanup = controller.begin_session_cleanup(live, owner).unwrap();
+        let cleanup = controller.begin_session_cleanup(live, owner).unwrap();
 
         assert!(matches!(
             controller.begin_execution(live, owner, Duration::from_secs(1)),
@@ -1169,7 +1339,7 @@ mod tests {
         ));
 
         controller
-            .handover(live, owner, target, Duration::from_secs(1))
+            .handover(cleanup, target, Duration::from_secs(1))
             .unwrap();
         assert!(
             controller
@@ -1187,16 +1357,14 @@ mod tests {
         controller
             .acquire_driving_lease(live, owner, Duration::ZERO)
             .unwrap();
-        let _cleanup = controller.begin_session_cleanup(live, owner).unwrap();
+        let cleanup = controller.begin_session_cleanup(live, owner).unwrap();
         assert!(!controller.idle_lease_expired(live, IDLE_TIMEOUT));
-
-        controller.abandon_session_cleanup(live, other);
         assert!(matches!(
-            controller.begin_execution(live, owner, Duration::ZERO),
+            controller.begin_execution(live, other, Duration::ZERO),
             Err(LeaseError::CleanupInProgress)
         ));
 
-        controller.abandon_session_cleanup(live, owner);
+        controller.abandon_session_cleanup(cleanup);
         assert!(controller.idle_lease_expired(live, IDLE_TIMEOUT));
         assert!(
             controller
@@ -1214,7 +1382,7 @@ mod tests {
         controller
             .begin_execution(live, owner, Duration::ZERO)
             .unwrap();
-        controller.stop(live, owner).unwrap();
+        stop(&mut controller, owner).unwrap();
 
         assert!(matches!(
             controller.begin_execution(live, next, Duration::from_secs(1)),
@@ -1296,8 +1464,8 @@ mod tests {
             Err(LeaseError::UnknownConnection(missing))
         );
         assert_eq!(
-            controller.stop(live, missing),
-            Err(LeaseError::UnknownConnection(missing))
+            controller.begin_stop(missing).unwrap_err(),
+            LeaseError::UnknownConnection(missing)
         );
         assert_eq!(
             controller.disconnect(missing),
@@ -1314,19 +1482,28 @@ mod tests {
         let missing = ConnectionId::new(99);
 
         assert_eq!(
-            controller.handover(live, mcp, cli, Duration::ZERO),
+            controller.validate_handover(live, mcp, cli),
             Err(LeaseError::NoActiveLease)
         );
-        controller
+        let session = controller
             .acquire_driving_lease(live, mcp, Duration::ZERO)
             .unwrap();
         assert_eq!(
-            controller.handover(live, cli, mcp, Duration::ZERO),
+            controller.validate_handover(live, cli, mcp),
             Err(LeaseError::NotOwner { owner: mcp })
         );
+        let cleanup = controller.begin_session_cleanup(live, mcp).unwrap();
         assert_eq!(
-            controller.handover(live, mcp, missing, Duration::ZERO),
+            controller.handover(cleanup, missing, Duration::ZERO),
             Err(LeaseError::UnknownConnection(missing))
+        );
+        // The refused handover abandoned its cleanup: the old session keeps
+        // the lease and can drive again.
+        assert_eq!(controller.driving_session(live), Some(session));
+        assert!(
+            controller
+                .begin_execution(live, mcp, Duration::ZERO)
+                .is_ok()
         );
     }
 
@@ -1351,7 +1528,7 @@ mod tests {
             Err(LeaseError::HeldBy(first))
         );
         assert_eq!(controller.desktops_driven_by(first), [private]);
-        controller.stop(live, second).unwrap();
+        stop(&mut controller, second).unwrap();
         assert_eq!(controller.driving_session(private), Some(on_private));
     }
 
@@ -1384,8 +1561,12 @@ mod tests {
         let live = controller.live_desktop();
         let owner = controller.connect();
         let private = controller.open_private_desktop(owner).unwrap();
-        let observed = controller.record_observation(owner, private, grounding("PRIVATE-1"));
-        let kept = controller.record_observation(owner, live, grounding("DP-1"));
+        let observed = controller
+            .record_observation(owner, private, grounding("PRIVATE-1"))
+            .unwrap();
+        let kept = controller
+            .record_observation(owner, live, grounding("DP-1"))
+            .unwrap();
         let authority = controller
             .begin_execution(private, owner, Duration::ZERO)
             .unwrap();
@@ -1411,13 +1592,215 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_overlapping_a_batch_refused_in_validation_leaves_the_desktop_drivable() {
+        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let live = controller.live_desktop();
+        let driver = controller.connect();
+        let next = controller.connect();
+        let authority = controller
+            .begin_execution(live, driver, Duration::ZERO)
+            .unwrap();
+        assert!(authority.acquired_lease());
+
+        // Stop begins while the batch is still validating its grounding,
+        // and the validation then fails and rolls back what it acquired.
+        let ending = granted(controller.begin_stop(driver).unwrap().remove(0));
+        controller.abort_execution(driver, authority.acquired_lease());
+
+        // The lease is the ending's to end, not the rollback's.
+        assert_eq!(controller.driving_session(live), Some(authority.session()));
+        controller.end_lease(ending);
+        assert_eq!(controller.driving_session(live), None);
+        assert!(
+            controller
+                .begin_execution(live, next, Duration::ZERO)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_lease_has_one_ending_and_any_other_waits_for_it() {
+        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let live = controller.live_desktop();
+        let driver = controller.connect();
+        let later = controller.connect();
+        let session = controller
+            .acquire_driving_lease(live, driver, Duration::ZERO)
+            .unwrap();
+        let idle = controller.begin_idle_cleanup(IDLE_TIMEOUT).unwrap();
+
+        // Stop, a disconnect, a handover and the controller's own endings
+        // meeting the idle ending are given no second grant.
+        let stopping = controller.begin_stop(driver).unwrap();
+        assert!(matches!(
+            stopping.as_slice(),
+            [LeaseEnding::Underway { desktop, session: ending }]
+                if *desktop == live && *ending == session.id()
+        ));
+        assert!(matches!(
+            controller.begin_lease_cleanup(live),
+            Some(LeaseEnding::Underway { .. })
+        ));
+        assert_eq!(
+            controller.begin_session_cleanup(live, driver).unwrap_err(),
+            LeaseError::CleanupInProgress
+        );
+        controller.disconnect(driver).unwrap();
+        assert_eq!(controller.driving_session(live), Some(session));
+        assert!(!controller.lease_ended(live, session.id()));
+
+        controller.end_lease(idle);
+        assert!(controller.lease_ended(live, session.id()));
+
+        // A later driver's lease is no part of the ending that was waited
+        // on: nothing is granted against it on the old lease's account.
+        let replacement = controller
+            .acquire_driving_lease(live, later, Duration::ZERO)
+            .unwrap();
+        assert!(
+            controller
+                .continue_lease_ending(live, session.id())
+                .is_none()
+        );
+        assert_eq!(controller.driving_session(live), Some(replacement));
+    }
+
+    #[test]
+    fn the_end_of_a_desktop_refuses_a_batch_that_resolved_it_earlier() {
+        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let owner = controller.connect();
+        let private = controller.open_private_desktop(owner).unwrap();
+
+        // An Act that resolved the desktop before its end began reaches the
+        // controller only afterwards.
+        assert!(controller.begin_desktop_end(private).unwrap().is_none());
+        assert_eq!(
+            controller
+                .begin_execution(private, owner, Duration::ZERO)
+                .unwrap_err(),
+            LeaseError::UnknownDesktop(private)
+        );
+        assert_eq!(
+            controller.acquire_driving_lease(private, owner, Duration::ZERO),
+            Err(LeaseError::UnknownDesktop(private))
+        );
+        assert_eq!(controller.private_desktop_of(owner), None);
+        assert!(!controller.serves_desktop(private));
+        assert!(
+            !controller
+                .desktop_states()
+                .iter()
+                .any(|state| state.id == private)
+        );
+        assert_eq!(
+            controller.begin_desktop_end(private).unwrap_err(),
+            LeaseError::UnknownDesktop(private)
+        );
+        controller.close_private_desktop(private).unwrap();
+        let live = controller.live_desktop();
+        assert_eq!(
+            controller.begin_desktop_end(live).unwrap_err(),
+            LeaseError::LiveDesktop
+        );
+    }
+
+    #[test]
+    fn the_end_of_a_driven_desktop_ends_its_lease_first() {
+        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let owner = controller.connect();
+        let target = controller.connect();
+        let private = controller.open_private_desktop(owner).unwrap();
+        let authority = controller
+            .begin_execution(private, owner, Duration::ZERO)
+            .unwrap();
+
+        let ending = granted(controller.begin_desktop_end(private).unwrap().unwrap());
+        assert!(authority.cancellation().is_cancelled());
+        assert_eq!(ending.session(), authority.session().id());
+        controller.finish_execution(owner);
+        controller.end_lease(ending);
+        assert!(controller.lease_ended(private, authority.session().id()));
+        controller.close_private_desktop(private).unwrap();
+
+        // A handover whose cleanup was under way when the desktop's end
+        // began is refused, and the end takes the lease over.
+        let other = controller.open_private_desktop(owner).unwrap();
+        let session = controller
+            .acquire_driving_lease(other, owner, Duration::ZERO)
+            .unwrap();
+        let handover = controller.begin_session_cleanup(other, owner).unwrap();
+        let ending = controller.begin_desktop_end(other).unwrap().unwrap();
+        assert!(matches!(ending, LeaseEnding::Underway { .. }));
+        assert_eq!(
+            controller.handover(handover, target, Duration::ZERO),
+            Err(LeaseError::UnknownDesktop(other))
+        );
+        let taken_over = granted(
+            controller
+                .continue_lease_ending(other, session.id())
+                .unwrap(),
+        );
+        controller.end_lease(taken_over);
+        assert!(controller.lease_ended(other, session.id()));
+    }
+
+    #[test]
+    fn an_observation_finished_after_its_desktop_ended_is_not_recorded() {
+        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let owner = controller.connect();
+        let private = controller.open_private_desktop(owner).unwrap();
+
+        assert!(controller.begin_desktop_end(private).unwrap().is_none());
+        assert_eq!(
+            controller.record_observation(owner, private, grounding("PRIVATE-1")),
+            Err(LeaseError::UnknownDesktop(private))
+        );
+        controller.close_private_desktop(private).unwrap();
+        assert_eq!(
+            controller.record_observation(owner, private, grounding("PRIVATE-1")),
+            Err(LeaseError::UnknownDesktop(private))
+        );
+        assert!(controller.observations.is_empty());
+    }
+
+    #[test]
+    fn shutdown_cancels_every_batch_and_starts_no_driving() {
+        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let live = controller.live_desktop();
+        let driver = controller.connect();
+        let latecomer = controller.connect();
+        let private = controller.open_private_desktop(latecomer).unwrap();
+        let authority = controller
+            .begin_execution(live, driver, Duration::ZERO)
+            .unwrap();
+
+        controller.begin_shutdown();
+
+        assert!(authority.cancellation().is_cancelled());
+        assert_eq!(
+            controller.acquire_driving_lease(private, latecomer, Duration::ZERO),
+            Err(LeaseError::ShuttingDown)
+        );
+        // Each lease is still ended by its own ending.
+        assert_eq!(controller.driving_session(live), Some(authority.session()));
+        assert!(matches!(
+            controller.begin_stop(driver).unwrap().as_slice(),
+            [LeaseEnding::Granted(_)]
+        ));
+    }
+
+    #[test]
     fn observation_identifiers_are_unique_within_the_controller_session() {
         let mut controller = Controller::new(IDLE_TIMEOUT);
         let live = controller.live_desktop();
         let owner = controller.connect();
 
-        let first = controller.record_observation(owner, live, grounding("DP-1"));
-        let second = controller.record_observation(owner, live, grounding("DP-2"));
+        let first = controller
+            .record_observation(owner, live, grounding("DP-1"))
+            .unwrap();
+        let second = controller
+            .record_observation(owner, live, grounding("DP-2"))
+            .unwrap();
 
         assert_ne!(first, second);
         assert_eq!(first.get(), 1);
@@ -1438,7 +1821,9 @@ mod tests {
         let live = controller.live_desktop();
         let observer = controller.connect();
         let other = controller.connect();
-        let id = controller.record_observation(observer, live, grounding("DP-1"));
+        let id = controller
+            .record_observation(observer, live, grounding("DP-1"))
+            .unwrap();
 
         assert_eq!(controller.observation(other, id), None);
         assert_eq!(
@@ -1452,9 +1837,13 @@ mod tests {
         let mut controller = Controller::new(IDLE_TIMEOUT);
         let live = controller.live_desktop();
         let owner = controller.connect();
-        let oldest = controller.record_observation(owner, live, grounding("oldest"));
+        let oldest = controller
+            .record_observation(owner, live, grounding("oldest"))
+            .unwrap();
         for sequence in 1..=MAX_RETAINED_OBSERVATIONS {
-            controller.record_observation(owner, live, grounding(&format!("output-{sequence}")));
+            controller
+                .record_observation(owner, live, grounding(&format!("output-{sequence}")))
+                .unwrap();
         }
 
         assert_eq!(controller.observation(owner, oldest), None);

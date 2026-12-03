@@ -146,6 +146,10 @@ pub(crate) async fn capture_observation(
             application_frame_fingerprint,
         },
     );
+    // A desktop whose end began while it was being captured grounds nothing.
+    let Ok(observation_id) = observation_id else {
+        return Err(crate::desktop::unknown_desktop(desktop.id));
+    };
     let pixel_size = waldo_protocol::PixelSize {
         width: capture.width,
         height: capture.height,

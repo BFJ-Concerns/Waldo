@@ -126,21 +126,20 @@ pub(crate) async fn dispatch(
                     Err(error) => return lease_error(request_id, error),
                 }
             };
-            state.wait_for_execution(cleanup.owner()).await;
+            state.wait_for_execution(desktop.id).await;
             let cleanup_limitation = desktop.release_held_input(&cleanup);
-            let mut controller = state.controller.lock().await;
-            match controller.handover(desktop.id, connection_id, request.target, state.elapsed()) {
+            let previous_session = cleanup.session();
+            match state.hand_over(cleanup, request.target).await {
                 Ok(session) => ServerMessage::HandedOver {
                     request_id,
                     result: HandoverResult {
-                        previous_session: cleanup.session(),
+                        previous_session,
                         driving_session: session.id(),
                         owner: session.owner(),
                         cleanup_limitation,
                     },
                 },
                 Err(error) => {
-                    controller.abandon_session_cleanup(desktop.id, connection_id);
                     let mut response = lease_error(request_id, error);
                     if let (ServerMessage::Error { error, .. }, Some(limitation)) =
                         (&mut response, cleanup_limitation)
@@ -205,43 +204,28 @@ async fn stop(
     // Stop ends the caller's driving on every desktop it drives and reaches
     // no other: the controller grants cleanup for the caller's own leases,
     // and a caller that holds none is granted none, so its Stop succeeds
-    // having released nothing and touched no backend.
-    let cleanups = match state.controller.lock().await.begin_stop(connection_id) {
-        Ok(cleanups) => cleanups,
+    // having released nothing and touched no backend. A lease another
+    // ending is already ending is waited for, so Stop answers only once
+    // every lease it names has ended.
+    let endings = match state.controller.lock().await.begin_stop(connection_id) {
+        Ok(endings) => endings,
         Err(error) => return lease_error(request_id, error),
     };
-    state.wait_for_execution(connection_id).await;
+    let released_sessions = endings
+        .iter()
+        .map(|ending| ReleasedSession {
+            desktop_id: ending.desktop(),
+            driving_session: ending.session(),
+        })
+        .collect();
     let mut limitations = Vec::new();
-    for cleanup in &cleanups {
-        // A desktop ended while its driver was stopping is no longer
-        // served, and its own end released what it held.
-        if let Some(desktop) = state.desktops.use_desktop(cleanup.desktop()) {
-            limitations.extend(desktop.release_held_input(cleanup));
-        }
-        let stopped = state
-            .controller
-            .lock()
-            .await
-            .stop(cleanup.desktop(), connection_id);
-        if let Err(error) = stopped
-            && !matches!(
-                error,
-                LeaseError::NoActiveLease | LeaseError::UnknownDesktop(_)
-            )
-        {
-            return lease_error(request_id, error);
-        }
+    for ending in endings {
+        limitations.extend(state.end_lease(ending).await);
     }
     ServerMessage::Stopped {
         request_id,
         result: StopResult {
-            released_sessions: cleanups
-                .iter()
-                .map(|cleanup| ReleasedSession {
-                    desktop_id: cleanup.desktop(),
-                    driving_session: cleanup.session(),
-                })
-                .collect(),
+            released_sessions,
             cleanup_limitation: (!limitations.is_empty()).then(|| limitations.join("; ")),
         },
     }
@@ -255,6 +239,7 @@ pub(crate) fn lease_error(request_id: RequestId, error: LeaseError) -> ServerMes
         LeaseError::HeldBy(_) => ErrorCode::LeaseHeld,
         LeaseError::NoActiveLease | LeaseError::NotOwner { .. } => ErrorCode::NotLeaseOwner,
         LeaseError::ExecutionInProgress | LeaseError::CleanupInProgress => ErrorCode::LeaseHeld,
+        LeaseError::ShuttingDown => ErrorCode::Cancelled,
     };
     ServerMessage::Error {
         request_id: Some(request_id),
