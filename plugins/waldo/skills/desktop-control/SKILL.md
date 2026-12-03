@@ -12,14 +12,12 @@ Waldo lets you see and operate graphical applications through `query`,
   operator's Niri session, with its own screen, pointer, keyboard focus and
   clipboard. Nothing you do on it is drawn on the operator's screen or touches
   their pointer, focus or clipboard, and it holds only the applications
-  launched into it. Work here whenever this installation can run one and
-  the task does not need the live desktop.
+  launched into it. Work here unless the task needs the live desktop.
 - **The live desktop** is the operator's own Niri session, where they may be
   working: your input there moves their pointer and focus, and the clipboard
-  is theirs. Choose it when the task needs something the operator already
-  has open there — a window, a signed-in application, a document in
-  progress — which a private desktop cannot reach, or when this
-  installation cannot run a private desktop (below).
+  is theirs. Choose it only when the task needs something the operator
+  already has open there — a window, a signed-in application, a document in
+  progress — which a private desktop cannot reach.
 
 Waldo is for a machine the operator controls: do not represent it as fit for
 a shared workstation or a machine the operator does not control.
@@ -52,15 +50,10 @@ on. Every Query result and observation carries the `desktop_id` it describes.
 Output, workspace, window and accessibility element identifiers belong to the
 desktop that reported them and mean nothing on another.
 
-Not every installation can run a private desktop. Where this one cannot, a
-request naming `private` is refused with what is missing, and
-`capabilities.private_desktop` in a Query of the live desktop reports the
-same. The live desktop is then the only desktop there is, and the task is
-done there. Before your first Act on it, tell the operator that the work
-will happen on their own screen, with their pointer, focus and clipboard,
-and what Waldo reported missing; then carry on, since the operator asked for
-the task and may not be there to answer. When their request ruled the live
-desktop out, report the refusal and stop instead.
+When Waldo cannot start a private desktop, the request is refused with what
+the machine lacks, and `capabilities.private_desktop` in any Query reports the
+same. Tell the operator rather than moving the task to the live desktop on
+your own.
 
 ## Control loop
 
@@ -69,9 +62,7 @@ desktop out, report the refusal and stop instead.
    returns the `desktop_id`, the output identifiers, and the window
    identifiers and per-window `capture` availability the later steps rely on;
    for the live desktop it is
-   `{"include_windows":true,"desktop":{"type":"live"}}`. A private Query
-   refused because no private desktop can be started here sends the task to
-   the live desktop, as *Naming the desktop* says. Every tool takes its
+   `{"include_windows":true,"desktop":{"type":"live"}}`. Every tool takes its
    request as this bare JSON object; there is no wrapper. Capability results
    disclose which capture and action routes are available and, for each
    unavailable one, the limitation. A Query `request_id` is transport
