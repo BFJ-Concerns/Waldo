@@ -142,7 +142,23 @@ pub struct CompatibilityProfile {
 
 #[cfg(test)]
 mod tests {
-    use super::Capabilities;
+    use super::{BackendCapability, Capabilities};
+
+    #[test]
+    fn capabilities_without_x11_decode_as_unreported() {
+        let expected = Capabilities::unavailable();
+        let mut wire = serde_json::to_value(&expected).unwrap();
+        wire.as_object_mut().unwrap().remove("x11").unwrap();
+        let decoded: Capabilities = serde_json::from_value(wire).unwrap();
+
+        assert_eq!(
+            decoded,
+            Capabilities {
+                x11: BackendCapability::unavailable("X11 support was not reported"),
+                ..expected
+            }
+        );
+    }
 
     #[test]
     fn an_unimplemented_indicator_does_not_claim_an_initialisation_failure() {

@@ -53,6 +53,21 @@ impl SessionInspector for OneOutput {
             transform: OutputTransform::Normal,
             focused: true,
         }];
+        snapshot.capabilities.x11 = BackendCapability::unavailable("ordinary inspection");
+        Ok(snapshot)
+    }
+
+    fn inspect_for_query(
+        &self,
+        include_windows: bool,
+    ) -> Result<NiriSnapshot, waldo_niri::InspectionError> {
+        assert_eq!(self.0, "LIVE-1", "only live Query probes for X11");
+        let mut snapshot = self.inspect(include_windows)?;
+        snapshot.capabilities.x11 = BackendCapability {
+            available: true,
+            version: None,
+            limitation: None,
+        };
         Ok(snapshot)
     }
 }
@@ -329,6 +344,22 @@ async fn observe(
         ServerMessage::Error { error, .. } => Err(error),
         other => panic!("unexpected observe response: {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn query_reports_live_inspection_and_the_private_desktops_recorded_x11() {
+    let service = Served::start();
+    let mut client = service.connect().await;
+
+    let live = query(&mut client, Some(DesktopSelector::Live)).await;
+    assert!(live.capabilities.x11.available);
+    let private = query(&mut client, Some(DesktopSelector::Private)).await;
+    assert_eq!(
+        private.capabilities.x11,
+        BackendCapability::unavailable("this private desktop has no X11 display")
+    );
+
+    service.stop().await;
 }
 
 async fn query(client: &mut ControllerClient, desktop: Option<DesktopSelector>) -> QueryResult {
