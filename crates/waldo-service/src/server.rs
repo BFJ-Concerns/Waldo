@@ -841,7 +841,7 @@ mod tests {
         use waldo_niri::UnavailableInspector;
         use waldo_protocol::{
             Action, BackendCapability, ClientMessage, DesktopSelector, EndDesktopRequest,
-            LaunchEnvironment, ProtocolError, ReleasedSession, RequestId, ServerMessage,
+            ErrorCode, LaunchEnvironment, ProtocolError, ReleasedSession, RequestId, ServerMessage,
             StopRequest,
         };
 
@@ -975,6 +975,38 @@ mod tests {
             ));
             assert_pending(end.as_mut()).await;
             assert!(act.cancellation().is_cancelled());
+
+            // The old desktop is no longer served while its lease still
+            // holds cleanup back. A second EndDesktop cannot take it over.
+            let repeated_end = dispatch(
+                ClientMessage::EndDesktop {
+                    request_id: RequestId::new(3),
+                    request: EndDesktopRequest { desktop_id },
+                },
+                &state,
+                operator,
+                0,
+                None,
+            )
+            .await;
+            assert!(matches!(
+                repeated_end,
+                ServerMessage::Error { error, .. } if error.code == ErrorCode::UnknownDesktop
+            ));
+            let replacement = state
+                .select_desktop(Some(DesktopSelector::Private), owner)
+                .await
+                .unwrap();
+            assert_ne!(replacement.id, desktop_id);
+            assert!(
+                state
+                    .controller
+                    .lock()
+                    .await
+                    .desktop_states()
+                    .iter()
+                    .all(|desktop| desktop.id != desktop_id)
+            );
 
             let mut stop = pin!(dispatch(stop_request(), &state, owner, 0, None));
             assert_pending(stop.as_mut()).await;

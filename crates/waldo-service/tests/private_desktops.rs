@@ -488,6 +488,13 @@ async fn a_private_desktop_stays_until_it_is_ended_and_ends_with_the_controller(
     // So does its owner's connection closing.
     drop(owner);
     let mut operator = served.connect().await;
+    let own = query(&mut operator, Some(DesktopSelector::Private)).await;
+    assert_ne!(own.desktop_id, seen.desktop_id);
+    assert!(
+        own.desktops
+            .iter()
+            .any(|desktop| desktop.id == seen.desktop_id)
+    );
     let still_there = observe(&mut operator, "PRIVATE-1", existing(seen.desktop_id))
         .await
         .unwrap();

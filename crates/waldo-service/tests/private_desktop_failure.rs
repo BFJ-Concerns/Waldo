@@ -105,7 +105,7 @@ async fn query_private(client: &mut ControllerClient) -> Result<Box<QueryResult>
         .request(&ClientMessage::Query {
             request_id: RequestId::new(2),
             request: QueryRequest {
-                include_windows: false,
+                include_windows: true,
                 desktop: Some(DesktopSelector::Private),
             },
         })
@@ -276,8 +276,30 @@ async fn a_desktop_whose_compositor_died_is_closed_and_its_owner_given_a_new_one
     assert_eq!(record.releases.load(Ordering::SeqCst), 1);
     let replacement = query_private(&mut owner).await.unwrap();
     assert!(replacement.driving_session.is_none());
+    assert!(replacement.windows.is_empty());
+    assert!(
+        replacement
+            .desktops
+            .iter()
+            .all(|desktop| desktop.id != first)
+    );
     let second = replacement.desktop_id;
     assert_ne!(second, first);
+    let stale = owner
+        .request(&ClientMessage::Act {
+            request_id: RequestId::new(7),
+            request: ActRequest {
+                observation_id: observation.id,
+                actions: vec![],
+                verification: vec![],
+            },
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        stale,
+        ServerMessage::Error { error, .. } if error.code == ErrorCode::StaleObservation
+    ));
     let listed = private_desktops(&mut owner).await;
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id, second);
