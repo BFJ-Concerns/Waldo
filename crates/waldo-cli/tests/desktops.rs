@@ -178,14 +178,34 @@ async fn the_operator_lists_works_on_screenshots_and_ends_private_desktops() {
     )
     .unwrap();
 
-    // Invocations naming no desktop are served from the live one and leave
-    // no private desktop behind.
-    let (ok, queried) = waldo(&socket, &["query"]).await;
-    assert!(ok, "{queried}");
-    assert_eq!(queried["result"]["outputs"][0]["id"], "LIVE-1");
+    // An invocation naming no desktop is refused rather than sent to one,
+    // whether the request is a Query, an Observe document or a raw
+    // message, and leaves no private desktop behind.
+    let raw = directory.join("raw-observe.json");
+    fs::write(
+        &raw,
+        r#"{"type":"observe","request_id":2,"request":{"source":{"type":"output","output_id":"PRIVATE-1"},"include_accessibility":false}}"#,
+    )
+    .unwrap();
+    for arguments in [
+        vec!["query"],
+        vec!["observe", observe.to_str().unwrap()],
+        vec!["send", raw.to_str().unwrap()],
+    ] {
+        let (ok, refused) = waldo(&socket, &arguments).await;
+        assert!(!ok, "{arguments:?} was sent: {refused}");
+        assert_eq!(refused["error"]["code"], "invalid_request", "{refused}");
+    }
     let (ok, listed) = waldo(&socket, &["desktops"]).await;
     assert!(ok, "{listed}");
     assert_eq!(listed["type"], "desktops");
+    assert!(private_ids(&listed).is_empty());
+
+    // Naming the live desktop reaches it, and stands nothing up either.
+    let (ok, queried) = waldo(&socket, &["--desktop", "live", "query"]).await;
+    assert!(ok, "{queried}");
+    assert_eq!(queried["result"]["outputs"][0]["id"], "LIVE-1");
+    let (_, listed) = waldo(&socket, &["desktops"]).await;
     assert!(private_ids(&listed).is_empty());
 
     // Asking for a private desktop stands one up, and it outlives the

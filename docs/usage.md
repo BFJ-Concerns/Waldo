@@ -54,13 +54,14 @@ setting names another socket, and both `waldod` and `waldo` accept
 `--socket PATH`.
 
 Each `waldo` invocation is a controller connection of its own, so a Query,
-Observe or Act grounding whose document names no desktop names the one
-`--desktop` gives instead of the connection's private desktop: `live`, the
-default, `private`, or a desktop identifier. `--desktop private` stands up a
-private desktop for that invocation, which stays after it exits and is
-listed by `waldo desktops`; pass its identifier as `--desktop N` to keep
-later invocations on it. No invocation stands up a private desktop unless
-`--desktop private` or a document's `{"type":"private"}` asks for one.
+Observe or Act grounding names its desktop in its document or with
+`--desktop`: `live`, `private`, or a desktop identifier. There is no
+default: a request naming neither is refused and nothing is sent, because
+the controller would take it as that invocation's own private desktop and
+leave one behind unasked. `--desktop private` stands up a private desktop
+for the invocation, which stays after it exits and is listed by
+`waldo desktops`; pass its identifier as `--desktop N` to keep later
+invocations on it.
 
 An observation and its identifier belong to the controller connection that
 requested it, so separate `waldo` invocations do not share one. `waldo act`
@@ -72,11 +73,11 @@ identifier before dispatch. With `observe.json` containing:
 {"source":{"type":"output","output_id":"OUTPUT_NAME"},"include_accessibility":false}
 ```
 
-where `OUTPUT_NAME` is an output identifier from `waldo query`, and `act.json`
+where `OUTPUT_NAME` is an output identifier from `waldo --desktop live query`, and `act.json`
 holding `observation_id`, `actions` and `verification`, run:
 
 ```sh
-waldo act act.json --observe observe.json
+waldo --desktop live act act.json --observe observe.json
 ```
 
 The driving lease belongs to the connection that acquired it, so stopping

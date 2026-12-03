@@ -34,12 +34,13 @@ pub struct Arguments {
     /// The desktop a Query, Observe or Act grounding names when its document
     /// names none: `live`, `private`, or a desktop identifier Query lists.
     ///
-    /// Each invocation is a connection of its own, and `private` stands up a
-    /// private desktop for that connection which stays after it closes, so
-    /// a private desktop is stood up only when this asks for one. Give a
-    /// private desktop's identifier to keep repeated invocations on it.
-    #[arg(long, global = true, default_value = "live", value_parser = parse_desktop)]
-    pub desktop: DesktopSelector,
+    /// There is no default: a request naming no desktop here or in its
+    /// document is refused and nothing is sent. Each invocation is a
+    /// connection of its own, and `private` stands up a private desktop for
+    /// that connection which stays after it closes; give that desktop's
+    /// identifier to keep repeated invocations on it.
+    #[arg(long, global = true, value_parser = parse_desktop)]
+    pub desktop: Option<DesktopSelector>,
 
     #[command(subcommand)]
     pub command: Command,
@@ -78,7 +79,8 @@ pub enum Command {
         handover_to: Option<u64>,
     },
     /// Send any non-Hello ClientMessage document as written, save that an
-    /// Observe or Query naming no desktop names the one --desktop gives.
+    /// Observe or Query naming no desktop names the one --desktop gives, and
+    /// is refused when that gives none.
     Send {
         /// JSON document path, or '-' for standard input.
         document: PathBuf,
@@ -233,7 +235,13 @@ pub async fn execute(arguments: Arguments) -> Result<Value, CliError> {
             Ok(request) => request,
             Err(response) => return Ok(response),
         };
-        observation_request.desktop.get_or_insert(arguments.desktop);
+        if let Err(refusal) = name_desktop(
+            &mut observation_request.desktop,
+            arguments.desktop,
+            request_id,
+        ) {
+            return Ok(refusal);
+        }
         let observed = client
             .request(ClientMessage::Observe {
                 request_id,
@@ -300,19 +308,28 @@ pub async fn execute(arguments: Arguments) -> Result<Value, CliError> {
     }
     let message = match arguments.command {
         Command::Schema => unreachable!("schema returned before opening the controller socket"),
-        Command::Query { include_windows } => ClientMessage::Query {
-            request_id,
-            request: QueryRequest {
-                include_windows,
-                desktop: Some(arguments.desktop),
-            },
-        },
+        Command::Query { include_windows } => {
+            let mut desktop = None;
+            if let Err(refusal) = name_desktop(&mut desktop, arguments.desktop, request_id) {
+                return Ok(refusal);
+            }
+            ClientMessage::Query {
+                request_id,
+                request: QueryRequest {
+                    include_windows,
+                    desktop,
+                },
+            }
+        }
         Command::Observe { document } => {
             let mut request: ObserveRequest = match request_document(&document, request_id)? {
                 Ok(request) => request,
                 Err(response) => return Ok(response),
             };
-            request.desktop.get_or_insert(arguments.desktop);
+            if let Err(refusal) = name_desktop(&mut request.desktop, arguments.desktop, request_id)
+            {
+                return Ok(refusal);
+            }
             ClientMessage::Observe {
                 request_id,
                 request,
@@ -346,7 +363,10 @@ pub async fn execute(arguments: Arguments) -> Result<Value, CliError> {
             if matches!(message, ClientMessage::Hello { .. }) {
                 return Err(CliError::HelloDocument);
             }
-            name_absent_desktop(message, arguments.desktop)
+            match name_absent_desktop(message, arguments.desktop) {
+                Ok(message) => message,
+                Err(refusal) => return Ok(refusal),
+            }
         }
     };
 
@@ -369,31 +389,58 @@ fn parse_desktop(value: &str) -> Result<DesktopSelector, String> {
     }
 }
 
-/// Names `desktop` in an Observe or Query that names none, so that no
-/// invocation stands up a private desktop it did not ask for.
-fn name_absent_desktop(message: ClientMessage, desktop: DesktopSelector) -> ClientMessage {
+/// Settles the desktop a request is about: the one its document names,
+/// else the one `--desktop` gives. A request naming neither is refused with
+/// the response to print, because the controller would take it as this
+/// invocation's own private desktop, standing up a desktop that outlives
+/// the invocation unasked; nothing is sent.
+fn name_desktop(
+    named: &mut Option<DesktopSelector>,
+    option: Option<DesktopSelector>,
+    request_id: RequestId,
+) -> Result<(), Value> {
+    if named.is_none() {
+        *named = option;
+    }
+    if named.is_some() {
+        return Ok(());
+    }
+    Err(serde_json::to_value(ServerMessage::Error {
+        request_id: Some(request_id),
+        error: ProtocolError::invalid_request(
+            "the request names no desktop; name one in the document or with --desktop live, --desktop private or --desktop DESKTOP_ID",
+        ),
+    })
+    .expect("a protocol error encodes as JSON"))
+}
+
+/// [`name_desktop`] for an Observe or Query document sent as written.
+fn name_absent_desktop(
+    message: ClientMessage,
+    option: Option<DesktopSelector>,
+) -> Result<ClientMessage, Value> {
     match message {
         ClientMessage::Observe {
             request_id,
             mut request,
         } => {
-            request.desktop.get_or_insert(desktop);
-            ClientMessage::Observe {
+            name_desktop(&mut request.desktop, option, request_id)?;
+            Ok(ClientMessage::Observe {
                 request_id,
                 request,
-            }
+            })
         }
         ClientMessage::Query {
             request_id,
             mut request,
         } => {
-            request.desktop.get_or_insert(desktop);
-            ClientMessage::Query {
+            name_desktop(&mut request.desktop, option, request_id)?;
+            Ok(ClientMessage::Query {
                 request_id,
                 request,
-            }
+            })
         }
-        other => other,
+        other => Ok(other),
     }
 }
 

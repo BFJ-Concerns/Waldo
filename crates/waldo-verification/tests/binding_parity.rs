@@ -327,7 +327,7 @@ async fn saved_v3_corpus_has_stable_cli_mcp_semantics_and_final_consumers() {
     for document in corpus.documents {
         let cli_harness = Harness::start().await;
         let cli_result = execute(Arguments {
-            desktop: waldo_protocol::DesktopSelector::Live,
+            desktop: None,
             socket: Some(cli_harness.path.clone()),
             command: Command::Act {
                 document: root.join(&document.file),

@@ -106,7 +106,7 @@ To check the controller yourself, use the command-line client from Cargo's
 bin directory (`~/.cargo/bin` by default):
 
 ```sh
-waldo query --include-windows
+waldo --desktop live query --include-windows
 ```
 
 [Using Waldo](docs/usage.md) is the reference for the four MCP tools, the
@@ -197,7 +197,7 @@ agent driving Waldo needs to be told.
 Report bugs and other problems on the
 [issue tracker](https://github.com/BFJ-Concerns/Waldo/issues). Include what
 you or the agent attempted, what Waldo returned, and the output of
-`waldo query`. That output includes your workspace names, so review it and
+`waldo --desktop live query`. That output includes your workspace names, so review it and
 redact anything private before posting.
 
 ## Licence
