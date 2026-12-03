@@ -20,17 +20,14 @@ expected to pass it. The guarded live-session tests return early, and count
 as passed, when the session variables they check are missing —
 `NIRI_SOCKET`, `WAYLAND_DISPLAY` or the D-Bus session bus, depending on the
 test — so a run where those are missing, as on CI, does not exercise them;
-run the gate inside the Niri session. Seven clipboard tests need the live
-clipboard and are `#[ignore]`d instead of guarded, so they fail rather than
-pass without the session; run them inside the session, with an empty
-clipboard, using `cargo test --workspace -- --ignored`, since some publish
-to the clipboard and replace its owner, while others read from test owners
-that temporarily take the clipboard. One of them launches a GTK fixture
-that needs Python 3 with PyGObject and GTK 4, and the ordered-publication
-test returns early, and passes, unless the clipboard is empty. Live tests
-never touch an installed service or its lease; those that need a controller
-or a fixture window start their own, on private sockets and on the live
-desktop. For fast iteration between gate runs, `scripts/gate --check` runs
+run the gate inside the Niri session. The opt-in clipboard tests need a
+live Niri session with an empty clipboard. The opt-in private desktop
+tests use disposable nested sessions and need no live desktop. Run
+each group with the commands in [Development](docs/development.md).
+Live-session tests that need a controller start their own on a private
+socket. Those that need a fixture window open it on the live desktop.
+
+For fast iteration between gate runs, `scripts/gate --check` runs
 every stage but the test suite, and `cargo check --workspace` alone is
 faster still.
 

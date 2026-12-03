@@ -19,7 +19,7 @@ use std::{
 
 use tokio::sync::oneshot;
 use waldo_niri::{NiriInspector, UnavailableInspector};
-use waldo_private_desktop::{DesktopSpec, PrivateDesktop, limitation};
+use waldo_private_desktop::{DesktopSpec, PrivateDesktop};
 use waldo_protocol::{
     BackendCapability, ClientId, ClientMessage, DesktopId, DesktopSelector, DesktopState,
     EndDesktopRequest, ErrorCode, ProtocolError, QueryRequest, RequestId, ServerMessage,
@@ -116,11 +116,8 @@ fn kill_compositor(directory: &Path) {
 }
 
 #[tokio::test]
+#[ignore = "requires Niri, Xvfb, AT-SPI and a systemd user manager"]
 async fn a_desktop_whose_compositor_died_is_closed_and_its_owner_given_a_new_one() {
-    if let Some(reason) = limitation() {
-        eprintln!("private desktops unavailable: {reason}");
-        return;
-    }
     let directory = std::env::temp_dir().join(format!(
         "waldo-dead-compositor-{}-{}",
         std::process::id(),

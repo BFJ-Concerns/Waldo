@@ -15,11 +15,10 @@
 //! stood up and when it has gone unused long enough to end.
 //!
 //! What a private desktop needs of the machine is discovered, never assumed:
-//! [`limitation`] names what is missing, and a test that needs a real
-//! private desktop returns early on it, as the live-session tests do on a
-//! missing session. The controller asks a [`Readiness`], which keeps the
-//! slow part of that answer, and reports it as the `private_desktop`
-//! capability.
+//! [`limitation`] names what is missing. The controller asks a
+//! [`Readiness`], which keeps the slow part of that answer, and reports it
+//! as the `private_desktop` capability. Tests that start real private
+//! desktops are opt-in and require those prerequisites.
 
 use std::{
     env,
@@ -487,8 +486,7 @@ mod tests {
     use waldo_endpoints::DesktopEndpoints;
 
     use super::{
-        DesktopSpec, PREREQUISITES, PrivateDesktop, Readiness, StartError, launch_environment,
-        missing_prerequisites, runtime::AccessibilityCheck,
+        DesktopSpec, Readiness, StartError, launch_environment, runtime::AccessibilityCheck,
     };
 
     #[test]
@@ -529,34 +527,6 @@ mod tests {
             assert!(environment.unset.iter().any(|name| name == foreign));
             assert!(!environment.set.contains_key(foreign));
         }
-    }
-
-    #[test]
-    fn a_missing_program_is_named_with_what_it_is_for() {
-        if missing_prerequisites().is_empty() {
-            // Every prerequisite is installed here; nothing is missing to name.
-            return;
-        }
-        let reason = super::limitation().unwrap();
-        assert!(
-            PREREQUISITES
-                .iter()
-                .any(|prerequisite| reason.contains(prerequisite.program)
-                    && reason.contains(prerequisite.purpose)),
-            "{reason}"
-        );
-    }
-
-    #[test]
-    fn a_machine_without_the_prerequisites_refuses_to_start_and_names_them() {
-        if missing_prerequisites().is_empty() {
-            return;
-        }
-        let error = PrivateDesktop::start(&DesktopSpec::in_directory("/nonexistent")).unwrap_err();
-        assert!(
-            matches!(error, StartError::MissingPrerequisites(_)),
-            "{error}"
-        );
     }
 
     fn counted_check(

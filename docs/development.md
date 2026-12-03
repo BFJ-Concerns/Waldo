@@ -34,12 +34,12 @@ early, counting as passed, when those are missing. A run without them, such
 as CI's, has not exercised those tests, so run the gate inside a Niri
 session.
 
-Seven clipboard tests are ignored by default instead, and fail rather than
-pass without a session. Run them inside the session with an empty
-clipboard:
+Seven clipboard tests are ignored by default. Run them inside the Niri
+session with an empty clipboard:
 
 ```sh
-cargo test --workspace -- --ignored
+cargo test -p waldo-clipboard -- --ignored
+cargo test -p waldo-service --test live_clipboard -- --ignored
 ```
 
 These include reads against test owners that temporarily take the clipboard.
@@ -47,6 +47,28 @@ Some publish to the clipboard and replace its owner. The
 ordered-publication test returns early, and passes, unless the clipboard is
 empty, and one launches a GTK fixture that needs Python 3 with PyGObject and
 GTK 4.
+
+## Private desktop tests
+
+The gate runs the private desktop tests that use fakes. Seven tests that
+start real desktop processes are ignored by default. To run them, have
+Niri, Xvfb, D-Bus and AT-SPI installed, with a running systemd user
+manager. The application
+fixtures need Python 3 with PyGObject and GTK 4. Use the following commands
+from the repository root. The tests start their own nested compositors
+where needed and can run without a live Niri session.
+
+```sh
+cargo test -p waldo-private-desktop --lib -- --ignored
+cargo test -p waldo-private-desktop --test nested -- --ignored
+cargo test -p waldo-service --test nested_service -- --ignored
+cargo test -p waldo-service --test private_desktop_failure -- --ignored
+cargo test -p waldo-service --lib idle_reaper_ends -- --ignored
+```
+
+These checks cover Niri configuration, the accessibility check, runtime
+startup and cleanup, routing and overlapping batches through the daemon,
+idle expiry, and the end of a desktop whose compositor died.
 
 ## Outside-in verification
 

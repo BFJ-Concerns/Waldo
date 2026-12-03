@@ -1,0 +1,663 @@
+//! The real daemon and backends, with a disposable nested compositor even
+//! for the daemon's ambient desktop.
+
+use std::{
+    fs,
+    io::Write,
+    os::unix::fs::DirBuilderExt,
+    path::PathBuf,
+    process::{Child, Command, ExitStatus, Stdio},
+    time::{Duration, Instant},
+};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use image::Rgb;
+use waldo_private_desktop::{DesktopSpec, PrivateDesktop};
+use waldo_protocol::{
+    ActRequest, ActResult, Action, ActionOutput, ClientId, ClientMessage, DesktopSelector,
+    EndDesktopRequest, ErrorCode, InputState, LogicalPoint, Observation, ObserveRequest,
+    PointerButton, Predicate, QueryRequest, QueryResult, ReceiptStatus, RequestId,
+    SCHEMA_MAJOR_VERSION, ServerMessage, SourceSelector, WorkspaceOperation,
+};
+use waldo_socket::{ControllerClient, read_message, write_message};
+
+const PROBE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/desktop_probe.py"
+);
+const CLIPBOARD_MIME: &str = "text/plain;charset=utf-8";
+
+struct TestDirectory(PathBuf);
+
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Process(Child);
+
+impl Process {
+    async fn wait(&mut self) -> ExitStatus {
+        eventually("process to exit", || self.0.try_wait().unwrap()).await
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+async fn eventually<T>(description: &str, mut check: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(value) = check() {
+            return value;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {description}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn request(client: &mut ControllerClient, message: ClientMessage) -> ServerMessage {
+    tokio::time::timeout(Duration::from_secs(20), client.request(&message))
+        .await
+        .unwrap_or_else(|_| panic!("timed out: {message:?}"))
+        .unwrap()
+}
+
+async fn query(client: &mut ControllerClient, desktop: Option<DesktopSelector>) -> QueryResult {
+    let reply = request(
+        client,
+        ClientMessage::Query {
+            request_id: RequestId::new(2),
+            request: QueryRequest {
+                include_windows: true,
+                desktop,
+            },
+        },
+    )
+    .await;
+    let ServerMessage::Queried { result, .. } = reply else {
+        panic!("Query failed: {reply:?}");
+    };
+    *result
+}
+
+async fn observe(client: &mut ControllerClient, desktop: &QueryResult) -> Observation {
+    let reply = request(
+        client,
+        ClientMessage::Observe {
+            request_id: RequestId::new(3),
+            request: ObserveRequest {
+                source: SourceSelector::Output {
+                    output_id: desktop.outputs[0].id.clone(),
+                },
+                continue_from: None,
+                include_accessibility: true,
+                desktop: Some(DesktopSelector::Existing {
+                    desktop_id: desktop.desktop_id,
+                }),
+            },
+        },
+    )
+    .await;
+    let ServerMessage::Observed { observation, .. } = reply else {
+        panic!("Observe failed: {reply:?}");
+    };
+    assert_eq!(observation.desktop_id, desktop.desktop_id);
+    observation
+}
+
+async fn act(
+    client: &mut ControllerClient,
+    before: &Observation,
+    actions: Vec<Action>,
+) -> ActResult {
+    let reply = request(
+        client,
+        ClientMessage::Act {
+            request_id: RequestId::new(4),
+            request: ActRequest {
+                observation_id: before.id,
+                actions,
+                verification: vec![],
+            },
+        },
+    )
+    .await;
+    let ServerMessage::Acted { result, .. } = reply else {
+        panic!("Act failed: {reply:?}");
+    };
+    for receipt in &result.receipts {
+        assert_eq!(receipt.status, ReceiptStatus::Executed, "{receipt:?}");
+    }
+    assert_eq!(result.first_not_executed, None);
+    result
+}
+
+struct Probe {
+    name: &'static str,
+    colour: [u8; 3],
+    key: &'static str,
+    log: PathBuf,
+}
+
+impl Probe {
+    fn program(&self, ambient: &PrivateDesktop, mode: &str) -> Command {
+        let mut command = Command::new("python3");
+        let environment = ambient.launch_environment();
+        for name in &environment.unset {
+            command.env_remove(name);
+        }
+        command
+            .envs(environment.set)
+            .env("GDK_BACKEND", "wayland")
+            .env("GTK_A11Y", "atspi")
+            .args([PROBE, mode]);
+        command
+    }
+
+    fn spawn(&self, mut command: Command) -> Process {
+        Process(
+            command
+                .arg(self.name)
+                .args(self.colour.map(|value| value.to_string()))
+                .arg(&self.log)
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    fn input(&self) -> String {
+        fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    async fn descendant(&self) -> u32 {
+        eventually("the probe's child PID", || {
+            fs::read_to_string(self.log.with_extension("pid"))
+                .ok()?
+                .parse()
+                .ok()
+        })
+        .await
+    }
+
+    fn probe_pixel(&self, frame: &Observation) -> Rgb<u8> {
+        let png = STANDARD.decode(&frame.image.data_base64).unwrap();
+        let image = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+            .unwrap()
+            .into_rgb8();
+        *image.get_pixel(image.width() / 3, image.height() / 3)
+    }
+
+    fn colour_matches(&self, actual: Rgb<u8>) -> bool {
+        actual
+            .0
+            .into_iter()
+            .zip(self.colour)
+            .all(|(seen, expected)| seen.abs_diff(expected) <= 3)
+    }
+
+    fn assert_frame(&self, frame: &Observation) {
+        let pixel = self.probe_pixel(frame);
+        assert!(
+            self.colour_matches(pixel),
+            "wrong frame for {}: {pixel:?}",
+            self.name
+        );
+        assert!(
+            frame.accessibility_available,
+            "{:?}",
+            frame.accessibility_limitation
+        );
+        let labels: Vec<_> = frame
+            .accessibility
+            .iter()
+            .filter_map(|node| node.name.as_deref())
+            .filter(|name| name.starts_with("Waldo probe "))
+            .collect();
+        assert!(
+            !labels.is_empty(),
+            "no accessible probe in the frame for {}",
+            self.name
+        );
+        assert!(labels.iter().all(|label| *label == self.name), "{labels:?}");
+    }
+
+    fn actions(&self, gate: u32) -> Vec<Action> {
+        vec![
+            Action::PointerClick {
+                position: LogicalPoint { x: 300.0, y: 300.0 },
+                button: PointerButton::Primary,
+                count: 1,
+            },
+            Action::Key {
+                key: self.key.into(),
+                state: InputState::Pressed,
+            },
+            Action::Key {
+                key: self.key.into(),
+                state: InputState::Released,
+            },
+            Action::ClipboardWrite {
+                mime_type: CLIPBOARD_MIME.into(),
+                data_base64: STANDARD.encode(self.name),
+            },
+            Action::Wait {
+                predicate: Predicate::ProcessExited { pid: gate },
+                timeout_ms: 10_000,
+            },
+        ]
+    }
+}
+
+async fn ready_frame(
+    client: &mut ControllerClient,
+    desktop: &QueryResult,
+    probe: &Probe,
+) -> Observation {
+    let selection = Some(DesktopSelector::Existing {
+        desktop_id: desktop.desktop_id,
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let current = query(client, selection).await;
+        let titles: Vec<_> = current
+            .windows
+            .iter()
+            .filter_map(|window| window.title.as_deref())
+            .collect();
+        let mut evidence = format!("windows {titles:?}");
+        if titles.contains(&probe.name) {
+            assert_eq!(current.windows.len(), 1, "windows on {}", probe.name);
+            let frame = observe(client, desktop).await;
+            let names: Vec<_> = frame
+                .accessibility
+                .iter()
+                .filter_map(|node| node.name.as_deref())
+                .collect();
+            let pixel = probe.probe_pixel(&frame);
+            if names.contains(&probe.name) && probe.colour_matches(pixel) {
+                probe.assert_frame(&frame);
+                return frame;
+            }
+            evidence.push_str(&format!(
+                ", probe pixel {pixel:?}, AT-SPI names {names:?}, limitation {:?}",
+                frame.accessibility_limitation
+            ));
+        }
+        assert!(
+            Instant::now() < deadline,
+            "window, frame or AT-SPI unavailable on {} ({evidence})",
+            probe.name
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+async fn assert_clipboard(client: &mut ControllerClient, desktop: &Observation, probe: &Probe) {
+    let result = act(
+        client,
+        desktop,
+        vec![Action::ClipboardRead {
+            mime_type: CLIPBOARD_MIME.into(),
+        }],
+    )
+    .await;
+    let Some(ActionOutput::Clipboard { data_base64, .. }) = &result.receipts[0].output else {
+        panic!("missing clipboard payload: {:?}", result.receipts);
+    };
+    assert_eq!(STANDARD.decode(data_base64).unwrap(), probe.name.as_bytes());
+}
+
+fn process_gone(pid: u32) -> bool {
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat
+            .rsplit_once(") ")
+            .is_some_and(|(_, fields)| fields.starts_with('Z')),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+#[tokio::test]
+async fn missing_programs_are_explained_and_prevent_private_startup() {
+    let root = std::env::temp_dir().join(format!("wdm-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let root = TestDirectory(root);
+    let socket = root.0.join("controller.sock");
+    // The daemon has no ambient desktop or prerequisite programs in this
+    // environment, even on a machine with every prerequisite installed.
+    let _daemon = Process(
+        Command::new(env!("CARGO_BIN_EXE_waldod"))
+            .args([
+                "--socket",
+                socket.to_str().unwrap(),
+                "--idle-timeout-seconds",
+                "60",
+            ])
+            .env_clear()
+            .env("PATH", &root.0)
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    eventually("waldod's socket", || socket.exists().then_some(())).await;
+    let (hello, response) = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut client = tokio::net::UnixStream::connect(&socket).await.unwrap();
+        write_message(
+            &mut client,
+            &ClientMessage::Hello {
+                request_id: RequestId::new(1),
+                schema_major: SCHEMA_MAJOR_VERSION,
+                client_id: ClientId::new("missing-programs").unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+        let hello: ServerMessage = read_message(&mut client).await.unwrap();
+        write_message(
+            &mut client,
+            &ClientMessage::Query {
+                request_id: RequestId::new(2),
+                request: QueryRequest {
+                    include_windows: false,
+                    desktop: Some(DesktopSelector::Private),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        (hello, read_message(&mut client).await.unwrap())
+    })
+    .await
+    .expect("daemon never answered");
+    let ServerMessage::Connected { capabilities, .. } = hello else {
+        panic!("Hello failed: {hello:?}");
+    };
+    let capability = capabilities.private_desktop;
+    assert!(!capability.available);
+    let reason = capability
+        .limitation
+        .expect("missing prerequisites explain the refusal");
+    let ServerMessage::Error { error, .. } = response else {
+        panic!("started a desktop without the required programs: {response:?}");
+    };
+    assert_eq!(error.code, ErrorCode::UnsupportedCapability);
+    assert!(
+        reason.contains("Xvfb") && reason.contains("off-screen display"),
+        "{reason}"
+    );
+    assert!(error.message.contains("Xvfb"), "{error:?}");
+}
+
+#[tokio::test]
+#[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
+async fn real_backends_address_three_nested_desktops_independently() {
+    let root = std::env::temp_dir().join(format!("wds-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let root = TestDirectory(root);
+    let mut spec = DesktopSpec::in_directory(root.0.join("ambient"));
+    spec.output_width = 800;
+    spec.output_height = 600;
+    let ambient = PrivateDesktop::start(&spec).unwrap();
+    let [a, b, c, outside] = [
+        ("Waldo probe crimson", [220, 0, 0], "a"),
+        ("Waldo probe green", [0, 200, 0], "b"),
+        ("Waldo probe blue", [0, 0, 220], "c"),
+        ("Waldo probe ambient", [180, 90, 0], "d"),
+    ]
+    .map(|(name, colour, key)| Probe {
+        name,
+        colour,
+        key,
+        log: root.0.join(key),
+    });
+    let mut ambient_command = outside.program(&ambient, "ambient");
+    ambient_command.stdin(Stdio::piped());
+    let mut ambient_app = outside.spawn(ambient_command);
+    ambient.adopt_launched(ambient_app.0.id()).unwrap();
+    ambient_app
+        .0
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"start\n")
+        .unwrap();
+
+    let socket = root.0.join("controller.sock");
+    let endpoints = ambient.endpoints();
+    let mut daemon = Process(
+        Command::new(env!("CARGO_BIN_EXE_waldod"))
+            .args([
+                "--socket",
+                socket.to_str().unwrap(),
+                "--idle-timeout-seconds",
+                "60",
+            ])
+            .env("WAYLAND_DISPLAY", endpoints.wayland_socket().unwrap())
+            .env("NIRI_SOCKET", endpoints.niri_socket().unwrap())
+            .env("DBUS_SESSION_BUS_ADDRESS", endpoints.session_bus().unwrap())
+            .env("XDG_CONFIG_HOME", &root.0)
+            .env_remove("WAYLAND_SOCKET")
+            .env_remove("DISPLAY")
+            .env_remove("AT_SPI_BUS_ADDRESS")
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    eventually("waldod's socket", || socket.exists().then_some(())).await;
+    let connect = |name| {
+        let socket = &socket;
+        async move {
+            ControllerClient::connect(socket, ClientId::new(name).unwrap())
+                .await
+                .unwrap()
+        }
+    };
+    let (mut first, mut second, mut third, mut live) = tokio::join!(
+        connect("first"),
+        connect("second"),
+        connect("third"),
+        connect("live")
+    );
+
+    let (one, two, three) = tokio::join!(
+        query(&mut first, None),
+        query(&mut second, None),
+        query(&mut third, None)
+    );
+    let ambient_query = query(&mut live, Some(DesktopSelector::Live)).await;
+    assert_eq!(ambient_query.outputs[0].logical_bounds.width, 800.0);
+    for desktop in [&one, &two, &three] {
+        assert_eq!(desktop.outputs[0].logical_bounds.width, 1920.0);
+    }
+
+    let launch = |probe: &Probe, desktop: &QueryResult| {
+        let mut command = probe.program(&ambient, "launch");
+        command
+            .arg(&socket)
+            .arg(SCHEMA_MAJOR_VERSION.to_string())
+            .arg(desktop.desktop_id.get().to_string());
+        probe.spawn(command)
+    };
+    let (mut app_a, mut app_b, mut app_c) =
+        (launch(&a, &one), launch(&b, &two), launch(&c, &three));
+    let (frame_a, frame_b, frame_c, frame_outside) = tokio::join!(
+        ready_frame(&mut first, &one, &a),
+        ready_frame(&mut second, &two, &b),
+        ready_frame(&mut third, &three, &c),
+        ready_frame(&mut live, &ambient_query, &outside),
+    );
+    let outside_setup = act(
+        &mut live,
+        &frame_outside,
+        vec![Action::ClipboardWrite {
+            mime_type: CLIPBOARD_MIME.into(),
+            data_base64: STANDARD.encode(outside.name),
+        }],
+    )
+    .await;
+    let outside_frame = outside_setup.observation.unwrap();
+    assert!(outside.input().is_empty());
+
+    // Every batch performs real input, then waits on the same process. It
+    // cannot finish before all three applications have seen their own input.
+    let mut gate = Process(
+        Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let pid = gate.0.id();
+    let (a_result, b_result, c_result, ()) = tokio::join!(
+        act(&mut first, &frame_a, a.actions(pid)),
+        act(&mut second, &frame_b, b.actions(pid)),
+        act(&mut third, &frame_c, c.actions(pid)),
+        async {
+            eventually(
+                "input on all three desktops while batches are in flight",
+                || {
+                    [&a, &b, &c]
+                        .iter()
+                        .all(|probe| probe.input() == format!("click\nkey {}\n", probe.key))
+                        .then_some(())
+                },
+            )
+            .await;
+            drop(gate.0.stdin.take());
+            assert!(gate.wait().await.success());
+        }
+    );
+    assert!(
+        outside.input().is_empty(),
+        "input reached the ambient desktop"
+    );
+    let (after_a, after_b, after_c) = (
+        a_result.observation.unwrap(),
+        b_result.observation.unwrap(),
+        c_result.observation.unwrap(),
+    );
+    for (before, after, probe) in [
+        (&frame_a, &after_a, &a),
+        (&frame_b, &after_b, &b),
+        (&frame_c, &after_c, &c),
+    ] {
+        assert_eq!(after.desktop_id, before.desktop_id);
+        probe.assert_frame(after);
+    }
+    tokio::join!(
+        assert_clipboard(&mut first, &after_a, &a),
+        assert_clipboard(&mut second, &after_b, &b),
+        assert_clipboard(&mut third, &after_c, &c),
+        assert_clipboard(&mut live, &outside_frame, &outside),
+    );
+
+    // The compositor IPC action must also stay on the named desktop.
+    // The initial workspace IDs can be identical on independent Niris.
+    let active_workspace = |desktop: &QueryResult| {
+        desktop
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.active)
+            .unwrap()
+            .id
+    };
+    let selected = |desktop: &QueryResult| {
+        Some(DesktopSelector::Existing {
+            desktop_id: desktop.desktop_id,
+        })
+    };
+    let current = query(&mut second, selected(&two)).await;
+    let destination = current
+        .workspaces
+        .iter()
+        .find(|workspace| !workspace.active)
+        .unwrap()
+        .id;
+    act(
+        &mut second,
+        &after_b,
+        vec![Action::Workspace {
+            workspace_id: destination,
+            operation: WorkspaceOperation::Focus,
+        }],
+    )
+    .await;
+    assert_eq!(
+        active_workspace(&query(&mut second, selected(&two)).await),
+        destination
+    );
+    assert_eq!(
+        active_workspace(&query(&mut first, selected(&one)).await),
+        active_workspace(&one)
+    );
+    assert_eq!(
+        active_workspace(&query(&mut third, selected(&three)).await),
+        active_workspace(&three)
+    );
+    assert_eq!(
+        active_workspace(&query(&mut live, selected(&ambient_query)).await),
+        active_workspace(&ambient_query)
+    );
+
+    let (pid_a, pid_b, pid_c) = tokio::join!(a.descendant(), b.descendant(), c.descendant());
+    assert!(
+        [pid_a, pid_b, pid_c]
+            .into_iter()
+            .all(|pid| !process_gone(pid))
+    );
+    let reply = request(
+        &mut live,
+        ClientMessage::EndDesktop {
+            request_id: RequestId::new(5),
+            request: EndDesktopRequest {
+                desktop_id: two.desktop_id,
+            },
+        },
+    )
+    .await;
+    let ServerMessage::DesktopEnded { result, .. } = reply else {
+        panic!("EndDesktop failed: {reply:?}");
+    };
+    assert_eq!(result.desktop_id, two.desktop_id);
+    assert_eq!(result.cleanup_limitation, None);
+    assert!(!app_b.wait().await.success());
+    eventually(
+        "only the named desktop's detached application to exit",
+        || process_gone(pid_b).then_some(()),
+    )
+    .await;
+    assert!(!process_gone(pid_a));
+    assert!(!process_gone(pid_c));
+    assert!(app_a.0.try_wait().unwrap().is_none());
+    assert!(app_c.0.try_wait().unwrap().is_none());
+
+    // A SIGKILL bypasses the daemon's orderly shutdown. The runtime
+    // supervisor still has to close its remaining private desktops.
+    daemon.0.kill().unwrap();
+    assert!(!daemon.wait().await.success());
+    assert!(!app_a.wait().await.success());
+    assert!(!app_c.wait().await.success());
+    eventually(
+        "private runtime directories and detached applications to go",
+        || {
+            let root_is_empty = fs::read_dir(root.0.join("desktops"))
+                .unwrap()
+                .next()
+                .is_none();
+            (root_is_empty && process_gone(pid_a) && process_gone(pid_c)).then_some(())
+        },
+    )
+    .await;
+    assert!(ambient_app.0.try_wait().unwrap().is_none());
+    assert!(ambient.endpoints().connect_wayland().is_ok());
+    assert_eq!(ambient.end(), None);
+    assert!(!ambient_app.wait().await.success());
+}

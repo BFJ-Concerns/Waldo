@@ -5,7 +5,10 @@
 use std::{
     fs,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -33,7 +36,12 @@ fn no_backends() -> DesktopBackends {
 }
 
 /// Hands out desktops that run nothing and remember what was launched.
-struct RecordingHost(Arc<Mutex<Vec<u32>>>);
+type Launches = Arc<Mutex<Vec<(usize, u32)>>>;
+
+struct RecordingHost {
+    count: AtomicUsize,
+    launches: Launches,
+}
 
 impl PrivateDesktopHost for RecordingHost {
     fn capability(&self) -> BackendCapability {
@@ -47,23 +55,33 @@ impl PrivateDesktopHost for RecordingHost {
     fn stand_up(&self) -> Result<StoodUpDesktop, ProtocolError> {
         Ok(StoodUpDesktop {
             backends: no_backends(),
-            running: Box::new(RecordingDesktop(Arc::clone(&self.0))),
+            running: Box::new(RecordingDesktop {
+                number: self.count.fetch_add(1, Ordering::Relaxed) + 1,
+                launches: Arc::clone(&self.launches),
+            }),
         })
     }
 }
 
-struct RecordingDesktop(Arc<Mutex<Vec<u32>>>);
+struct RecordingDesktop {
+    number: usize,
+    launches: Launches,
+}
 
 impl RunningPrivateDesktop for RecordingDesktop {
     fn launch_environment(&self) -> LaunchEnvironment {
         LaunchEnvironment {
-            set: [("WAYLAND_DISPLAY".into(), "/fake/wayland-1".into())].into(),
+            set: [(
+                "WAYLAND_DISPLAY".into(),
+                format!("/fake/wayland-{}", self.number),
+            )]
+            .into(),
             unset: vec!["DISPLAY".into()],
         }
     }
 
     fn adopt_launched(&self, process: u32) -> std::io::Result<()> {
-        self.0.lock().unwrap().push(process);
+        self.launches.lock().unwrap().push((self.number, process));
         Ok(())
     }
 
@@ -74,7 +92,7 @@ impl RunningPrivateDesktop for RecordingDesktop {
 
 fn test_socket(name: &str) -> PathBuf {
     std::env::temp_dir()
-        .join(format!("waldo-cli-launch-{}-{name}", std::process::id()))
+        .join(format!("wcl-{}-{name}", std::process::id()))
         .join("controller.sock")
 }
 
@@ -86,29 +104,40 @@ async fn launch_becomes_the_program_on_the_named_private_desktop() {
         &path,
         Duration::from_secs(30),
         no_backends(),
-        Arc::new(RecordingHost(Arc::clone(&launched))),
+        Arc::new(RecordingHost {
+            count: AtomicUsize::new(0),
+            launches: Arc::clone(&launched),
+        }),
     )
     .unwrap();
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let task = tokio::spawn(service.run_until(async {
         let _ = shutdown_rx.await;
     }));
-    let mut agent = ControllerClient::connect(&path, ClientId::new("agent").unwrap())
+    let mut first = ControllerClient::connect(&path, ClientId::new("first").unwrap())
         .await
         .unwrap();
-    let queried = agent
-        .request(&ClientMessage::Query {
-            request_id: RequestId::new(1),
-            request: QueryRequest {
-                include_windows: false,
-                desktop: Some(DesktopSelector::Private),
-            },
-        })
+    let mut second = ControllerClient::connect(&path, ClientId::new("second").unwrap())
         .await
         .unwrap();
-    let ServerMessage::Queried { result, .. } = queried else {
-        panic!("unexpected query response: {queried:?}");
+    let ask = ClientMessage::Query {
+        request_id: RequestId::new(1),
+        request: QueryRequest {
+            include_windows: false,
+            desktop: Some(DesktopSelector::Private),
+        },
     };
+    let ServerMessage::Queried {
+        result: first_desktop,
+        ..
+    } = first.request(&ask).await.unwrap()
+    else {
+        panic!("first Query failed");
+    };
+    let ServerMessage::Queried { result, .. } = second.request(&ask).await.unwrap() else {
+        panic!("second Query failed");
+    };
+    assert_ne!(result.desktop_id, first_desktop.desktop_id);
 
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_waldo"))
         .arg("--socket")
@@ -128,12 +157,15 @@ async fn launch_becomes_the_program_on_the_named_private_desktop() {
     assert!(output.status.success(), "{output:?}");
     let printed = String::from_utf8(output.stdout).unwrap();
     let recorded = launched.lock().unwrap().clone();
-    assert_eq!(recorded.len(), 1);
+    let [(desktop, process)] = recorded.as_slice() else {
+        panic!("expected one launch: {recorded:?}")
+    };
+    assert_eq!(*desktop, 2);
     // The program's own process identifier is the one the controller
     // recorded, and it ran in the desktop's environment.
     assert_eq!(
         printed.trim_end(),
-        format!("{} /fake/wayland-1 unset an argument", recorded[0])
+        format!("{process} /fake/wayland-2 unset an argument")
     );
 
     // A desktop that is not served is refused, and nothing is run.
@@ -148,7 +180,7 @@ async fn launch_becomes_the_program_on_the_named_private_desktop() {
     let value: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
     assert_eq!(value["error"]["code"], "unknown_desktop", "{value}");
 
-    drop(agent);
+    drop((first, second));
     shutdown_tx.send(()).unwrap();
     task.await.unwrap().unwrap();
     fs::remove_dir_all(path.parent().unwrap()).unwrap();

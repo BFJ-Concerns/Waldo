@@ -532,16 +532,6 @@ mod tests {
 
     use super::{AccessibilityCheck, NIRI_CONFIG, check_accessibility_service};
 
-    /// Whether the machine has what the accessibility check itself needs:
-    /// the programs a private desktop runs and the user's systemd manager.
-    fn can_check() -> bool {
-        if let Some(reason) = crate::program_limitation() {
-            eprintln!("the accessibility check cannot run here: {reason}");
-            return false;
-        }
-        true
-    }
-
     /// The scopes and runtime directories of accessibility checks this
     /// process ran that are still present.
     fn checks_left() -> Vec<String> {
@@ -570,10 +560,8 @@ mod tests {
     // Both checks name their scopes after this process, so they run in
     // one test to see each leave nothing of its own behind.
     #[test]
+    #[ignore = "requires dbus-daemon, AT-SPI and a systemd user manager"]
     fn the_accessibility_check_answers_either_way_and_leaves_nothing_behind() {
-        if !can_check() {
-            return;
-        }
         // AT-SPI is a documented prerequisite of private desktops: a machine
         // that has their programs but not the service fails here, naming it.
         let AccessibilityCheck {
@@ -615,6 +603,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the Niri binary"]
     fn the_nested_compositor_accepts_its_configuration() {
         let directory =
             std::env::temp_dir().join(format!("waldo-niri-config-{}", std::process::id()));
@@ -629,11 +618,8 @@ mod tests {
         std::fs::remove_dir_all(&directory).unwrap();
         // Niri falls back to its defaults when its configuration does not
         // parse, so a broken configuration shows only as gaps and
-        // half-width windows. Checked wherever Niri is installed.
-        let Ok(validated) = validated else {
-            eprintln!("Niri is not installed; the configuration was not checked");
-            return;
-        };
+        // half-width windows.
+        let validated = validated.expect("run niri validate");
         assert!(
             validated.status.success(),
             "niri rejected the nested desktop's configuration: {}",
