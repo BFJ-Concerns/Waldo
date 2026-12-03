@@ -16,9 +16,8 @@
 //!
 //! What a private desktop needs of the machine is discovered, never assumed:
 //! [`limitation`] names what is missing, the controller reports it as the
-//! `private_desktop` capability, and a test that needs a real private
-//! desktop returns early on it, as the live-session tests do on a missing
-//! session.
+//! `private_desktop` capability. Tests that start real private desktops
+//! are opt-in and require those prerequisites.
 
 use std::{
     env,
