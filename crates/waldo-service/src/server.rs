@@ -111,13 +111,20 @@ impl ServiceState {
                 .lock()
                 .await
                 .begin_idle_cleanup(self.elapsed());
-            let Some((desktop, owner)) = expired else {
+            let Some(cleanup) = expired else {
                 return;
             };
-            if let Some(served) = self.desktops.get(desktop) {
-                report_unfinished_cleanup("expired driving lease", served.executor.release_all());
+            if let Some(desktop) = self.desktops.get(cleanup.desktop()) {
+                report_unfinished_cleanup(
+                    "expired driving lease",
+                    desktop.release_held_input(&cleanup),
+                );
             }
-            let _ = self.controller.lock().await.stop(desktop, owner);
+            let _ = self
+                .controller
+                .lock()
+                .await
+                .stop(cleanup.desktop(), cleanup.owner());
         }
     }
 }
@@ -273,24 +280,34 @@ impl ControllerService {
             }
         };
 
+        // Every batch is cancelled and every lease retained before the
+        // connections are told to go: each driver's connection then ends its
+        // own lease as it quiesces.
         {
             let mut controller = self.state.controller.lock().await;
             for desktop in self.state.desktops.all() {
-                if let Some(owner) = controller
-                    .driving_session(desktop.id)
-                    .map(|session| session.owner())
-                {
-                    let _ = controller.begin_session_cleanup(desktop.id, owner);
-                }
+                let _ = controller.begin_lease_cleanup(desktop.id);
             }
         }
         self.state.shutdown.send_replace(true);
         while connections.join_next().await.is_some() {}
-        let live = self.state.desktops.live().id;
+        let live = self.state.desktops.live();
+        // A lease still held here belongs to a connection whose task ended
+        // without quiescing; it is ended like any other.
+        let unquiesced = self
+            .state
+            .controller
+            .lock()
+            .await
+            .begin_lease_cleanup(live.id);
+        if let Some(cleanup) = unquiesced {
+            report_unfinished_cleanup("controller shutdown", live.release_held_input(&cleanup));
+        }
         for desktop in self.state.desktops.all() {
-            if desktop.id == live {
-                report_unfinished_cleanup("controller shutdown", desktop.executor.release_all());
-            } else if let Ok(unended) = self.state.end_private_desktop(desktop.id).await {
+            if desktop.id == live.id {
+                continue;
+            }
+            if let Ok(unended) = self.state.end_private_desktop(desktop.id).await {
                 // No private desktop outlives the controller that serves it.
                 report_unfinished_cleanup("controller shutdown", unended);
             }
@@ -643,26 +660,26 @@ async fn quiesce_connection(
     connection_id: waldo_protocol::ConnectionId,
     active_act: &mut Option<tokio::task::JoinHandle<Result<(), TransportError>>>,
 ) {
-    let driven = {
+    let cleanups = {
         let mut controller = state.controller.lock().await;
-        let driven = controller.desktops_driven_by(connection_id);
-        for desktop in &driven {
-            let _ = controller.begin_session_cleanup(*desktop, connection_id);
-        }
-        if driven.is_empty() {
+        let cleanups = controller.begin_stop(connection_id).unwrap_or_default();
+        if cleanups.is_empty() {
             let _ = controller.disconnect(connection_id);
         }
-        driven
+        cleanups
     };
     if let Some(active) = active_act.take() {
         let _ = active.await;
     }
     // An unexpected request-task panic must not leave the exclusion marker set.
     state.finish_execution(connection_id).await;
-    if !driven.is_empty() {
-        for desktop in driven {
-            if let Some(served) = state.desktops.get(desktop) {
-                report_unfinished_cleanup("disconnected driver", served.executor.release_all());
+    if !cleanups.is_empty() {
+        for cleanup in &cleanups {
+            if let Some(desktop) = state.desktops.get(cleanup.desktop()) {
+                report_unfinished_cleanup(
+                    "disconnected driver",
+                    desktop.release_held_input(cleanup),
+                );
             }
         }
         let _ = state.controller.lock().await.disconnect(connection_id);
