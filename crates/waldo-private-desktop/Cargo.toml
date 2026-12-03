@@ -1,0 +1,16 @@
+[package]
+name = "waldo-private-desktop"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Stands up and ends the private desktops Waldo runs beside the live one."
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+waldo-endpoints = { path = "../waldo-endpoints" }
+waldo-protocol = { path = "../waldo-protocol" }

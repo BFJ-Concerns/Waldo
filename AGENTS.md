@@ -49,9 +49,12 @@ capabilities, outputs and keyboard layout through the controller.
 - `waldo-protocol` owns the shared wire schema and action/result types. An
   incompatible request change needs a new schema major; additive result
   fields stay ignorable.
-- `waldo-controller` owns sessions and the driving lease. `waldo-service`
-  connects that state machine to the live desktop, batches, verification and
-  the private controller socket.
+- `waldo-controller` owns sessions and the driving leases, one for each
+  desktop. `waldo-service` connects that state machine to the desktops it
+  serves — the live one and every private one, each with a set of backends
+  of its own — and to batches, verification and the private controller
+  socket. A request path takes the desktop its request resolved to and uses
+  that desktop's backends only.
 - `waldo-cli` and `waldo-mcp` are bindings over the same controller protocol;
   `waldo-socket` supplies their transport.
 - `waldo-settings` declares every runtime setting once — each value that
@@ -61,6 +64,15 @@ capabilities, outputs and keyboard layout through the controller.
 - `waldo-action` grounds ordered actions. The Niri, screencopy, accessibility,
   clipboard, virtual-pointer and virtual-keyboard crates provide the desktop
   backends.
+- `waldo-endpoints` names the sockets one desktop is reached through. A
+  backend is built for the endpoints of the desktop it serves and never
+  finds a desktop through the process environment, which names the live
+  desktop alone; a test in that crate lists the sources that still do, and
+  the service refuses to connect backends to any other desktop while that
+  list is not empty.
+- `waldo-private-desktop` stands a private desktop up and ends it: its own
+  compositor, display, session bus and runtime directory, and the
+  environment that places a launched program on it.
 - `waldo-verification` holds deterministic fixtures and outside-in evidence
   for the live contract.
 

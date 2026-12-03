@@ -1091,7 +1091,9 @@ mod tests {
         let executor = guarded_executor(ConnectionId::new(1), DrivingSessionId::new(1));
         let mut controller = Controller::new(Duration::from_secs(30));
         let owner = controller.connect();
-        let authority = controller.begin_execution(owner, Duration::ZERO).unwrap();
+        let authority = controller
+            .begin_execution(controller.live_desktop(), owner, Duration::ZERO)
+            .unwrap();
 
         let result = executor.execute(&Action::ClipboardPreserve, authority.cancellation());
 
@@ -1107,7 +1109,9 @@ mod tests {
         let executor = guarded_executor(ConnectionId::new(9), DrivingSessionId::new(9));
         let mut controller = Controller::new(Duration::from_secs(30));
         let owner = controller.connect();
-        let authority = controller.begin_execution(owner, Duration::ZERO).unwrap();
+        let authority = controller
+            .begin_execution(controller.live_desktop(), owner, Duration::ZERO)
+            .unwrap();
 
         let result = executor.execute(
             &Action::ClipboardRestore {
@@ -1128,7 +1132,9 @@ mod tests {
         let executor = guarded_executor(ConnectionId::new(9), DrivingSessionId::new(9));
         let mut controller = Controller::new(Duration::from_secs(30));
         let owner = controller.connect();
-        let authority = controller.begin_execution(owner, Duration::ZERO).unwrap();
+        let authority = controller
+            .begin_execution(controller.live_desktop(), owner, Duration::ZERO)
+            .unwrap();
 
         let result = executor.execute(
             &Action::ClipboardKeep {
@@ -1150,7 +1156,9 @@ mod tests {
         let executor = guarded_executor(ConnectionId::new(1), DrivingSessionId::new(1));
         let mut controller = Controller::new(Duration::from_secs(30));
         let owner = controller.connect();
-        let authority = controller.begin_execution(owner, Duration::ZERO).unwrap();
+        let authority = controller
+            .begin_execution(controller.live_desktop(), owner, Duration::ZERO)
+            .unwrap();
         let keep = Action::ClipboardKeep {
             preservation_id: ClipboardPreservationId::new(1),
         };
@@ -1181,7 +1189,9 @@ mod tests {
         let executor = guarded_executor(ConnectionId::new(1), DrivingSessionId::new(1));
         let mut controller = Controller::new(Duration::from_secs(30));
         let owner = controller.connect();
-        let authority = controller.begin_execution(owner, Duration::ZERO).unwrap();
+        let authority = controller
+            .begin_execution(controller.live_desktop(), owner, Duration::ZERO)
+            .unwrap();
 
         executor
             .restore_guard_with(

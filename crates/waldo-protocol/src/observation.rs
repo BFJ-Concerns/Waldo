@@ -2,8 +2,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CoordinateMapping, ElementHandle, LogicalRect, ObservationId, OutputId, SourceSelector,
-    WindowId,
+    CoordinateMapping, DesktopId, ElementHandle, LogicalRect, ObservationId, OutputId,
+    SourceSelector, WindowId,
 };
 
 /// How the compositor pixels behind a requested observation were obtained.
@@ -67,6 +67,8 @@ pub struct AccessibilityNode {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 pub struct Observation {
     pub id: ObservationId,
+    /// The desktop this frame shows, and the one a batch citing it runs on.
+    pub desktop_id: DesktopId,
     pub captured_at_unix_ms: u64,
     pub source: SourceSelector,
     pub stable_output_id: OutputId,

@@ -1,6 +1,7 @@
-use std::{collections::HashMap, env};
+use std::collections::HashMap;
 
 use niri_ipc::{KeyboardLayouts, Output, Request, Response, Window, Workspace, socket::Socket};
+use waldo_endpoints::DesktopEndpoints;
 use waldo_protocol::{
     BackendCapability, Capabilities, CompatibilityProfile, OutputState, ProtocolAdvertisement,
     WindowId, WindowState, WorkspaceState,
@@ -31,7 +32,7 @@ impl NiriSnapshot {
             profile: CompatibilityProfile {
                 waldo_version: env!("CARGO_PKG_VERSION").to_owned(),
                 niri_version: None,
-                wayland_display: env::var("WAYLAND_DISPLAY").ok(),
+                wayland_display: None,
                 protocols: Vec::new(),
             },
             outputs: Vec::new(),
@@ -52,10 +53,12 @@ pub struct ActiveKeyboardLayout {
     pub name: Option<String>,
 }
 
-/// Reads just the keyboard layouts from Niri, cheaply enough to run before
-/// every keyboard action.
-pub fn active_keyboard_layout() -> Result<ActiveKeyboardLayout, InspectionError> {
-    let mut socket = Socket::connect()?;
+/// Reads just the keyboard layouts from one desktop's Niri, cheaply enough
+/// to run before every keyboard action.
+pub fn active_keyboard_layout(
+    endpoints: &DesktopEndpoints,
+) -> Result<ActiveKeyboardLayout, InspectionError> {
+    let mut socket = connect(endpoints)?;
     let keyboard = response_keyboard(send(&mut socket, Request::KeyboardLayouts)?)?;
     let index = u32::from(keyboard.current_idx);
     Ok(ActiveKeyboardLayout {
@@ -69,14 +72,21 @@ pub trait SessionInspector: Send + Sync {
     fn inspect(&self, include_windows: bool) -> Result<NiriSnapshot, InspectionError>;
 }
 
-/// Direct inspector for the Niri IPC socket and Wayland registry.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct NiriInspector;
+/// Direct inspector for one desktop's Niri IPC socket and Wayland registry.
+#[derive(Clone, Debug)]
+pub struct NiriInspector {
+    endpoints: DesktopEndpoints,
+}
 
 impl NiriInspector {
+    /// An inspector for the desktop reached at `endpoints`, and no other.
+    pub fn new(endpoints: DesktopEndpoints) -> Self {
+        Self { endpoints }
+    }
+
     pub fn inspect(&self, include_windows: bool) -> Result<NiriSnapshot, InspectionError> {
-        let protocols = wayland_registry::advertised_protocols()?;
-        let mut socket = Socket::connect()?;
+        let protocols = wayland_registry::advertised_protocols(&self.endpoints)?;
+        let mut socket = connect(&self.endpoints)?;
         let version = response_version(send(&mut socket, Request::Version)?)?;
         let raw_outputs = response_outputs(send(&mut socket, Request::Outputs)?)?;
         let raw_workspaces = response_workspaces(send(&mut socket, Request::Workspaces)?)?;
@@ -104,7 +114,12 @@ impl NiriInspector {
             profile: CompatibilityProfile {
                 waldo_version: env!("CARGO_PKG_VERSION").to_owned(),
                 niri_version: Some(version),
-                wayland_display: env::var("WAYLAND_DISPLAY").ok(),
+                wayland_display: self
+                    .endpoints
+                    .wayland_socket()
+                    .ok()
+                    .and_then(|socket| socket.file_name())
+                    .map(|name| name.to_string_lossy().into_owned()),
                 protocols,
             },
             outputs,
@@ -141,6 +156,13 @@ impl SessionInspector for UnavailableInspector {
     fn inspect(&self, _include_windows: bool) -> Result<NiriSnapshot, InspectionError> {
         Ok(NiriSnapshot::unavailable(self.reason.clone()))
     }
+}
+
+fn connect(endpoints: &DesktopEndpoints) -> Result<Socket, InspectionError> {
+    let path = endpoints
+        .niri_socket()
+        .map_err(|_| InspectionError::NiriSocketUnknown)?;
+    Ok(Socket::connect_to(path)?)
 }
 
 fn send(socket: &mut Socket, request: Request) -> Result<Response, InspectionError> {
@@ -223,6 +245,9 @@ fn discovered_capabilities(version: &str, protocols: &[ProtocolAdvertisement]) -
         },
         accessibility: BackendCapability::unavailable("AT-SPI has not been probed"),
         clipboard: pending("zwlr_data_control_manager_v1", "clipboard backend"),
+        private_desktop: BackendCapability::unavailable(
+            "reported by the controller, not by a desktop's inspection",
+        ),
         physical_input_detection: BackendCapability::unavailable(
             "physical device distinction has not been verified",
         ),

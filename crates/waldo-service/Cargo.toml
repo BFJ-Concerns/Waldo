@@ -18,7 +18,9 @@ waldo-action = { path = "../waldo-action" }
 waldo-accessibility = { path = "../waldo-accessibility" }
 waldo-clipboard = { path = "../waldo-clipboard" }
 waldo-controller = { path = "../waldo-controller" }
+waldo-endpoints = { path = "../waldo-endpoints" }
 waldo-niri = { path = "../waldo-niri" }
+waldo-private-desktop = { path = "../waldo-private-desktop" }
 waldo-protocol = { path = "../waldo-protocol" }
 waldo-screencopy = { path = "../waldo-screencopy" }
 waldo-settings = { path = "../waldo-settings" }

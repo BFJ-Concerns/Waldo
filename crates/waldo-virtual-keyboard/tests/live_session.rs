@@ -75,7 +75,11 @@ fn live_modifier_cleanup_reports_no_limitation_on_a_healthy_connection() {
     let mut controller = waldo_controller::Controller::new(std::time::Duration::from_secs(30));
     let connection = controller.connect();
     let authority = controller
-        .begin_execution(connection, std::time::Duration::ZERO)
+        .begin_execution(
+            controller.live_desktop(),
+            connection,
+            std::time::Duration::ZERO,
+        )
         .unwrap();
     executor
         .execute(

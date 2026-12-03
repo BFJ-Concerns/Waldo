@@ -191,6 +191,7 @@ pub async fn execute(arguments: Arguments) -> Result<Value, CliError> {
                     request_id: RequestId::new(4),
                     request: HandoverRequest {
                         target: ConnectionId::new(connection),
+                        desktop: None,
                     },
                 })
                 .await;
@@ -202,7 +203,10 @@ pub async fn execute(arguments: Arguments) -> Result<Value, CliError> {
         Command::Schema => unreachable!("schema returned before opening the controller socket"),
         Command::Query { include_windows } => ClientMessage::Query {
             request_id,
-            request: QueryRequest { include_windows },
+            request: QueryRequest {
+                include_windows,
+                desktop: None,
+            },
         },
         Command::Observe { document } => ClientMessage::Observe {
             request_id,

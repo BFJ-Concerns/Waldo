@@ -8,16 +8,23 @@ client and the results they return. The
 
 | Tool | Request | Result |
 | --- | --- | --- |
-| `query` | `include_windows` | Outputs, workspaces, focus, keyboard layout, capabilities and lease state |
-| `observe` | `source`, `include_accessibility`, optional `continue_from` | An observation identifier, coordinates, a PNG and any available accessibility state; `accessibility_limitation` says why requested accessibility state is missing |
+| `query` | `include_windows`, optional `desktop` | One desktop's outputs, workspaces, focus, keyboard layout and lease state, with capabilities and the list of every desktop the controller serves |
+| `observe` | `source`, `include_accessibility`, optional `continue_from` and `desktop` | An observation identifier, coordinates, a PNG and any available accessibility state; `accessibility_limitation` says why requested accessibility state is missing |
 | `act` | `observation_id`, ordered `actions`, `verification` predicates | Per-action receipts, the application outcome and, when available, a resulting observation. Verification is judged on that resulting observation, so a predicate it cannot measure — an element predicate without accessibility, a frame comparison against another source — is refused before any action |
-| `stop` | Empty object | Cancels the client's batch and releases its driving lease and any held input; `cleanup_limitation` says what cleanup could not restore, such as a preserved clipboard |
+| `stop` | Empty object | Cancels the client's batch and releases its driving lease and any held input on every desktop it drives; `cleanup_limitation` says what cleanup could not restore, such as a preserved clipboard |
 
 A tool result is an error (`isError`) when the controller refused the
 request, when an `act` batch did not complete — its receipts are still in the
 result — or when its observation image could not be presented, in which case
 `presentation_error` says why and the image is withheld. A completed batch
 with an inconclusive application outcome is not an error.
+
+`desktop` names the desktop a Query or an Observe is about:
+`{"type":"live"}` for the live desktop, `{"type":"private"}` for the caller's
+own private desktop, which the first request that names it starts, or
+`{"type":"existing","desktop_id":N}` for one that Query listed. A request
+that names none is served from the live desktop. An `act` names no desktop:
+it runs on the desktop its observation was taken on.
 
 An observation source is a whole output, a window, or a region of an output.
 Actions are tagged by `type`, for example:
@@ -107,19 +114,21 @@ through `NIRI_SOCKET` and `WAYLAND_DISPLAY`, and the controller socket under
 `XDG_RUNTIME_DIR`. Query reports which backends are available and, for each
 unavailable one, its `limitation`.
 
-- There is no nested, headless or private desktop. No command creates,
-  selects or tears down a compositor session, and no MCP tool takes a session
-  argument. A second controller can serve another session only by starting
+- A private desktop is a nested compositor Waldo runs beside the session for
+  one client. Query's `private_desktop` capability says whether this
+  controller can run one and, when it cannot, why. A second controller can
+  serve another session only by starting
   `waldod` under that session's environment and pointing clients at its socket
   with `--socket` or `WALDO_SOCKET_PATH`.
   `scripts/verify-transformed-output.py` sets up a disposable nested Niri this
   way for one regression test; it is a test harness, not a supported session
   lifecycle.
-- Operation is foreground-only and single-driver. One connection holds the
-  driving lease, and pointer, keyboard and clipboard input land on the
-  foreground desktop; only window and workspace operations can target an
-  unfocused window by its ID. Background application input, private desktops,
-  independent seats and simultaneous user and agent work are not supported.
+- On each desktop, operation is foreground-only and single-driver. One
+  connection holds a desktop's driving lease, and pointer, keyboard and
+  clipboard input land on that desktop's foreground; only window and
+  workspace operations can target an unfocused window by its ID. Background
+  application input and an independent seat on the live desktop are not
+  supported.
 - Niri is the only supported compositor, and Claude Code the only fully
   supported agent.
 - Waldo is a supervised development tool for your own machine. It is not fit

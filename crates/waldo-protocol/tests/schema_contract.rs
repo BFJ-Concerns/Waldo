@@ -161,7 +161,16 @@ fn published_schema_names_every_top_level_operation() {
     let encoded = serde_json::to_string(&schema).unwrap();
 
     assert_eq!(schema.schema_major, waldo_protocol::SCHEMA_MAJOR_VERSION);
-    for operation in ["hello", "observe", "act", "query", "stop", "handover"] {
+    for operation in [
+        "hello",
+        "observe",
+        "act",
+        "query",
+        "stop",
+        "handover",
+        "end_desktop",
+        "prepare_launch",
+    ] {
         assert!(encoded.contains(operation), "schema omitted {operation}");
     }
     for result in [
@@ -171,6 +180,8 @@ fn published_schema_names_every_top_level_operation() {
         "queried",
         "stopped",
         "handed_over",
+        "desktop_ended",
+        "launch_prepared",
         "error",
     ] {
         assert!(encoded.contains(result), "schema omitted {result}");

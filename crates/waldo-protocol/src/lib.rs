@@ -6,6 +6,7 @@
 
 mod action;
 mod capability;
+mod desktop;
 mod diagnostic;
 mod error;
 mod geometry;
@@ -17,6 +18,7 @@ mod selector;
 
 pub use action::*;
 pub use capability::*;
+pub use desktop::*;
 pub use diagnostic::*;
 pub use error::*;
 pub use geometry::*;

@@ -56,6 +56,7 @@ async fn empty_clipboard_preservation_returns_through_the_service() {
                 source: SourceSelector::Output { output_id: output },
                 continue_from: None,
                 include_accessibility: false,
+                desktop: None,
             },
         })
         .await

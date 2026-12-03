@@ -34,6 +34,10 @@ pub struct Capabilities {
     pub physical_input_detection: BackendCapability,
     /// Unavailable: no driving-indicator backend is implemented.
     pub driving_indicator: BackendCapability,
+    /// Whether this machine can run a private desktop beside the live one.
+    /// It is a fact about the controller's machine, the same whichever
+    /// desktop the rest of this record describes.
+    pub private_desktop: BackendCapability,
 }
 
 impl Capabilities {
@@ -57,6 +61,7 @@ impl Capabilities {
             driving_indicator: BackendCapability::unavailable(
                 "no driving-indicator backend is implemented",
             ),
+            private_desktop: limitation(),
         }
     }
 }

@@ -11,6 +11,7 @@ description = "Wayland virtual-pointer input for Waldo."
 [dependencies]
 waldo-action = { path = "../waldo-action" }
 waldo-controller = { path = "../waldo-controller" }
+waldo-endpoints = { path = "../waldo-endpoints" }
 waldo-niri = { path = "../waldo-niri" }
 waldo-protocol = { path = "../waldo-protocol" }
 wayland-client.workspace = true

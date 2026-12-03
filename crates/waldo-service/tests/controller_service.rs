@@ -572,6 +572,7 @@ async fn connect_and_start_blocking_act(
                 },
                 continue_from: None,
                 include_accessibility: false,
+                desktop: None,
             },
         },
     )
@@ -730,6 +731,7 @@ async fn recoverably_framed_invalid_requests_keep_the_connection_and_lease_uncha
                 },
                 continue_from: None,
                 include_accessibility: false,
+                desktop: None,
             },
         },
     )
@@ -923,6 +925,7 @@ async fn continued_observation_reports_real_frame_continuity_and_rejects_other_s
                 source: source.clone(),
                 continue_from: None,
                 include_accessibility: false,
+                desktop: None,
             },
         })
         .await
@@ -941,6 +944,7 @@ async fn continued_observation_reports_real_frame_continuity_and_rejects_other_s
                 source: source.clone(),
                 continue_from: Some(first.id),
                 include_accessibility: false,
+                desktop: None,
             },
         })
         .await
@@ -981,6 +985,7 @@ async fn continued_observation_reports_real_frame_continuity_and_rejects_other_s
                 },
                 continue_from: Some(first.id),
                 include_accessibility: false,
+                desktop: None,
             },
         })
         .await
@@ -1039,6 +1044,7 @@ async fn a_region_the_client_placed_outside_its_output_is_an_invalid_request() {
                 },
                 continue_from: None,
                 include_accessibility: false,
+                desktop: None,
             },
         })
         .await
@@ -1104,6 +1110,7 @@ async fn tiled_window_limit_is_queryable_and_refused_before_screencopy() {
             request_id: RequestId::new(2),
             request: QueryRequest {
                 include_windows: true,
+                desktop: None,
             },
         })
         .await
@@ -1129,6 +1136,7 @@ async fn tiled_window_limit_is_queryable_and_refused_before_screencopy() {
                 },
                 continue_from: None,
                 include_accessibility: false,
+                desktop: None,
             },
         })
         .await
@@ -1206,6 +1214,7 @@ async fn floating_window_reports_the_exact_output_crop_consumed_by_screencopy() 
                 },
                 continue_from: None,
                 include_accessibility: false,
+                desktop: None,
             },
         })
         .await
@@ -1293,6 +1302,7 @@ async fn topology_mutation_refreshes_query_observe_grounding_and_final_dispatch(
                 },
                 continue_from: None,
                 include_accessibility: false,
+                desktop: None,
             },
         })
         .await
@@ -1358,6 +1368,7 @@ async fn topology_mutation_refreshes_query_observe_grounding_and_final_dispatch(
                 },
                 continue_from: None,
                 include_accessibility: false,
+                desktop: None,
             },
         })
         .await
@@ -1435,6 +1446,7 @@ async fn cross_output_drag_refusal_reaches_no_input_consumer_and_leaves_no_lease
                 },
                 continue_from: None,
                 include_accessibility: false,
+                desktop: None,
             },
         })
         .await
@@ -1587,6 +1599,7 @@ async fn pipelined_act_then_stop_never_executes_after_stop_completion() {
                 },
                 continue_from: None,
                 include_accessibility: false,
+                desktop: None,
             },
         },
     )
@@ -1807,6 +1820,7 @@ async fn handover_response_waits_for_the_old_executor_to_quiesce() {
             request_id: RequestId::new(4),
             request: HandoverRequest {
                 target: target.connection_id(),
+                desktop: None,
             },
         },
     )
@@ -1958,6 +1972,7 @@ async fn wait_and_capture_actions_return_predicate_and_selected_frame_evidence()
                 },
                 continue_from: None,
                 include_accessibility: false,
+                desktop: None,
             },
         })
         .await
@@ -2042,6 +2057,7 @@ async fn false_wait_stops_the_batch_with_a_false_predicate_receipt() {
                 },
                 continue_from: None,
                 include_accessibility: false,
+                desktop: None,
             },
         })
         .await
@@ -2111,6 +2127,7 @@ async fn final_capture_failure_preserves_receipts_for_executed_actions() {
                 },
                 continue_from: None,
                 include_accessibility: false,
+                desktop: None,
             },
         })
         .await
@@ -2182,6 +2199,7 @@ async fn service_queries_enforce_the_configured_idle_lease_expiry() {
                 },
                 continue_from: None,
                 include_accessibility: false,
+                desktop: None,
             },
         })
         .await
@@ -2323,7 +2341,10 @@ async fn a_failed_handover_leaves_the_session_executable_and_reports_its_cleanup
         &mut owner,
         &ClientMessage::Handover {
             request_id: RequestId::new(4),
-            request: HandoverRequest { target: target_id },
+            request: HandoverRequest {
+                target: target_id,
+                desktop: None,
+            },
         },
     )
     .await
@@ -2378,6 +2399,7 @@ async fn a_failed_handover_leaves_the_session_executable_and_reports_its_cleanup
                 },
                 continue_from: None,
                 include_accessibility: false,
+                desktop: None,
             },
         },
     )
@@ -2443,6 +2465,7 @@ async fn stop_reports_cleanup_that_left_state_unrestored() {
                 },
                 continue_from: None,
                 include_accessibility: false,
+                desktop: None,
             },
         })
         .await
@@ -2512,6 +2535,7 @@ async fn act_returns_mechanical_post_action_verification_results() {
                 },
                 continue_from: None,
                 include_accessibility: false,
+                desktop: None,
             },
         })
         .await
@@ -2581,6 +2605,7 @@ async fn act_refuses_verification_it_cannot_measure_before_any_action() {
                 },
                 continue_from: None,
                 include_accessibility: false,
+                desktop: None,
             },
         })
         .await
@@ -2676,6 +2701,7 @@ async fn a_pointer_path_waits_for_and_verifies_its_resulting_frame() {
                 },
                 continue_from: None,
                 include_accessibility: false,
+                desktop: None,
             },
         })
         .await
@@ -2752,6 +2778,7 @@ async fn act_waits_past_transient_changes_for_a_quiet_post_action_frame() {
                 },
                 continue_from: None,
                 include_accessibility: false,
+                desktop: None,
             },
         })
         .await
@@ -2823,6 +2850,7 @@ async fn cursor_only_damage_cannot_satisfy_application_frame_change() {
                 },
                 continue_from: None,
                 include_accessibility: false,
+                desktop: None,
             },
         })
         .await
@@ -2907,6 +2935,7 @@ async fn application_frame_change_satisfies_wait_at_the_final_consumer() {
                 },
                 continue_from: None,
                 include_accessibility: false,
+                desktop: None,
             },
         })
         .await
@@ -2992,6 +3021,7 @@ async fn continuous_repaint_is_changing_at_an_explicit_settle_deadline() {
                 },
                 continue_from: None,
                 include_accessibility: false,
+                desktop: None,
             },
         })
         .await
@@ -3066,6 +3096,7 @@ async fn contradictory_final_evidence_is_inconclusive_not_completed() {
                 },
                 continue_from: None,
                 include_accessibility: false,
+                desktop: None,
             },
         })
         .await
@@ -3165,6 +3196,7 @@ async fn intercepted_rejected_and_blocked_input_remains_only_dispatched() {
                 },
                 continue_from: None,
                 include_accessibility: false,
+                desktop: None,
             },
         })
         .await
@@ -3253,6 +3285,7 @@ async fn failed_grounding_validation_rolls_back_new_driving_authority() {
                 },
                 continue_from: None,
                 include_accessibility: false,
+                desktop: None,
             },
         })
         .await

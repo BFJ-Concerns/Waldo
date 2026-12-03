@@ -1,0 +1,553 @@
+//! The desktops this controller serves, each with a set of backends of its
+//! own.
+//!
+//! The live desktop is served for as long as the controller runs. A private
+//! desktop is stood up for one connection by a [`PrivateDesktopHost`] and
+//! served until it is ended. Every request path takes the [`Desktop`] its
+//! request resolved to — [`ServiceState::select_desktop`] for Observe, Query
+//! and Handover, the cited observation's desktop for Act — and uses that
+//! desktop's backends only, so nothing a request does can reach a desktop it
+//! did not name.
+
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
+
+use waldo_accessibility::AccessibilityBackend;
+use waldo_action::{ActionExecutor, UnavailableActionExecutor};
+use waldo_controller::LeaseError;
+use waldo_endpoints::DesktopEndpoints;
+use waldo_niri::{NiriInspector, SessionInspector};
+use waldo_private_desktop::{DesktopSpec, PrivateDesktop};
+use waldo_protocol::{
+    BackendCapability, Capabilities, ConnectionId, DesktopId, DesktopSelector, ErrorCode,
+    LaunchEnvironment, ProtocolError,
+};
+use waldo_screencopy::{ScreenCapturer, Screencopy, UnavailableCapturer};
+use waldo_virtual_keyboard::{ActiveLayout, ActiveLayoutSource};
+
+use crate::{
+    ServiceError,
+    executor::DesktopActionExecutor,
+    server::{ServiceState, enable_action_capabilities, enable_capture_capability},
+};
+
+/// The backends that still find their desktop through the process
+/// environment, which names the live desktop alone. While any is listed
+/// here, connecting a backend set to any other desktop is refused: built
+/// for a private desktop, such a backend would act on the operator's.
+/// A backend leaves this list in the change that gives it the endpoints of
+/// the desktop it serves, with its source leaving the list the endpoints
+/// crate's test keeps.
+const BACKENDS_SERVING_ONLY_THE_LIVE_DESKTOP: &[&str] = &[
+    "screen capture",
+    "the virtual pointer",
+    "the virtual keyboard",
+    "the clipboard",
+    "accessibility",
+    "Niri window and workspace actions",
+];
+
+/// Everything needed to see and act on one desktop.
+pub struct DesktopBackends {
+    pub inspector: Arc<dyn SessionInspector>,
+    pub capturer: Arc<dyn ScreenCapturer>,
+    pub accessibility: Option<Arc<AccessibilityBackend>>,
+    /// Why there is no accessibility backend, when it failed to initialise.
+    pub accessibility_failure: Option<String>,
+    pub executor: Arc<dyn ActionExecutor>,
+}
+
+impl DesktopBackends {
+    /// Connects every backend to the desktop reached at `endpoints`.
+    pub(crate) fn connect(
+        endpoints: &DesktopEndpoints,
+        settings: &waldo_settings::Settings,
+    ) -> Result<Self, ServiceError> {
+        if !BACKENDS_SERVING_ONLY_THE_LIVE_DESKTOP.is_empty() && !endpoints.is_process_environment()
+        {
+            return Err(ServiceError::BackendsNotAddressable(
+                BACKENDS_SERVING_ONLY_THE_LIVE_DESKTOP.join(", "),
+            ));
+        }
+        let inspector: Arc<dyn SessionInspector> = Arc::new(NiriInspector::new(endpoints.clone()));
+        let capturer: Arc<dyn ScreenCapturer> = Arc::new(Screencopy);
+        let (accessibility, accessibility_failure) = match AccessibilityBackend::initialise() {
+            Ok(backend) => (Some(Arc::new(backend)), None),
+            Err(error) => (
+                None,
+                Some(format!(
+                    "AT-SPI backend initialisation failed: {}",
+                    error.message
+                )),
+            ),
+        };
+        let layout_endpoints = endpoints.clone();
+        let active_layout: ActiveLayoutSource = Arc::new(move || {
+            waldo_niri::active_keyboard_layout(&layout_endpoints)
+                .map(|layout| ActiveLayout {
+                    index: layout.index,
+                    name: layout.name,
+                })
+                .map_err(|error| {
+                    ProtocolError::backend_failure(
+                        format!("read the active keyboard layout from Niri: {error}"),
+                        true,
+                    )
+                })
+        });
+        let executor: Arc<dyn ActionExecutor> = Arc::new(DesktopActionExecutor::initialise(
+            accessibility.as_ref().map(Arc::clone),
+            active_layout,
+            settings,
+        )?);
+        Ok(Self {
+            inspector,
+            capturer,
+            accessibility,
+            accessibility_failure,
+            executor,
+        })
+    }
+
+    /// The live desktop: the session this controller was started in.
+    pub(crate) fn connect_live(settings: &waldo_settings::Settings) -> Result<Self, ServiceError> {
+        Self::connect(&DesktopEndpoints::from_process_environment(), settings)
+    }
+
+    /// A desktop that can be inspected and nothing more, for tests of the
+    /// controller's transport and lease behaviour.
+    pub fn inspection_only(inspector: Arc<dyn SessionInspector>) -> Self {
+        Self {
+            inspector,
+            capturer: Arc::new(UnavailableCapturer),
+            accessibility: None,
+            accessibility_failure: None,
+            executor: Arc::new(UnavailableActionExecutor),
+        }
+    }
+}
+
+/// Stands private desktops up.
+///
+/// The controller binds one host: the nested-compositor host on a machine
+/// that can run one, and in tests a host that hands out fake backends, so
+/// that sessions, leases and Query across desktops are provable without a
+/// compositor.
+pub trait PrivateDesktopHost: Send + Sync {
+    /// Whether this host can stand a private desktop up on this machine,
+    /// and why not when it cannot. Query reports it as `private_desktop`.
+    fn capability(&self) -> BackendCapability;
+
+    /// Stands one private desktop up and returns once it can be observed
+    /// and driven. May block for as long as that takes.
+    fn stand_up(&self) -> Result<StoodUpDesktop, ProtocolError>;
+}
+
+/// A private desktop that has just been stood up.
+pub struct StoodUpDesktop {
+    pub backends: DesktopBackends,
+    pub running: Box<dyn RunningPrivateDesktop>,
+}
+
+/// The processes of one private desktop, for as long as it runs.
+pub trait RunningPrivateDesktop: Send + Sync {
+    /// The environment that places a launched program on this desktop and
+    /// gives it no route to any other.
+    fn launch_environment(&self) -> LaunchEnvironment;
+
+    /// Records a process launched into this desktop, so that ending the
+    /// desktop ends it too.
+    fn adopt_launched(&self, process: u32);
+
+    /// Ends the desktop with every application launched in it. Returns a
+    /// payload-free reason when something of it could not be ended.
+    fn end(self: Box<Self>) -> Option<String>;
+}
+
+impl RunningPrivateDesktop for PrivateDesktop {
+    fn launch_environment(&self) -> LaunchEnvironment {
+        PrivateDesktop::launch_environment(self)
+    }
+
+    fn adopt_launched(&self, process: u32) {
+        PrivateDesktop::adopt_launched(self, process);
+    }
+
+    fn end(self: Box<Self>) -> Option<String> {
+        PrivateDesktop::end(*self)
+    }
+}
+
+/// Stands each private desktop up as a nested compositor beside the live
+/// session, in a directory of its own under the controller's.
+pub(crate) struct NestedDesktops {
+    settings: waldo_settings::Settings,
+    /// The directory private desktops are created beneath.
+    root: std::path::PathBuf,
+    next: Mutex<u64>,
+}
+
+impl NestedDesktops {
+    pub(crate) fn new(settings: waldo_settings::Settings, root: std::path::PathBuf) -> Self {
+        Self {
+            settings,
+            root,
+            next: Mutex::new(1),
+        }
+    }
+}
+
+impl PrivateDesktopHost for NestedDesktops {
+    fn capability(&self) -> BackendCapability {
+        let limitation = waldo_private_desktop::limitation().or_else(|| {
+            (!BACKENDS_SERVING_ONLY_THE_LIVE_DESKTOP.is_empty()).then(|| {
+                ServiceError::BackendsNotAddressable(
+                    BACKENDS_SERVING_ONLY_THE_LIVE_DESKTOP.join(", "),
+                )
+                .to_string()
+            })
+        });
+        match limitation {
+            Some(limitation) => BackendCapability::unavailable(limitation),
+            None => BackendCapability {
+                available: true,
+                version: None,
+                limitation: None,
+            },
+        }
+    }
+
+    fn stand_up(&self) -> Result<StoodUpDesktop, ProtocolError> {
+        let directory = {
+            let mut next = self
+                .next
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let directory = self.root.join(next.to_string());
+            *next += 1;
+            directory
+        };
+        let running = PrivateDesktop::start(&DesktopSpec::in_directory(directory))
+            .map_err(|error| ProtocolError::unsupported_capability(error.to_string()))?;
+        match DesktopBackends::connect(running.endpoints(), &self.settings) {
+            Ok(backends) => Ok(StoodUpDesktop {
+                backends,
+                running: Box::new(running),
+            }),
+            Err(error) => {
+                let unended = running.end();
+                Err(ProtocolError::backend_failure(
+                    match unended {
+                        Some(unended) => format!("{error}; {unended}"),
+                        None => error.to_string(),
+                    },
+                    false,
+                ))
+            }
+        }
+    }
+}
+
+/// A host for a controller bound without one: every request for a private
+/// desktop is refused with the reason given.
+pub struct NoPrivateDesktops {
+    limitation: String,
+}
+
+impl NoPrivateDesktops {
+    pub fn new(limitation: impl Into<String>) -> Self {
+        Self {
+            limitation: limitation.into(),
+        }
+    }
+}
+
+impl PrivateDesktopHost for NoPrivateDesktops {
+    fn capability(&self) -> BackendCapability {
+        BackendCapability::unavailable(self.limitation.clone())
+    }
+
+    fn stand_up(&self) -> Result<StoodUpDesktop, ProtocolError> {
+        Err(ProtocolError::unsupported_capability(format!(
+            "no private desktop can be stood up: {}",
+            self.limitation
+        )))
+    }
+}
+
+/// One desktop the controller serves: its identity and its backends.
+pub(crate) struct Desktop {
+    pub id: DesktopId,
+    /// What this desktop's backends could do when they were connected.
+    pub capabilities: Capabilities,
+    pub inspector: Arc<dyn SessionInspector>,
+    pub capturer: Arc<dyn ScreenCapturer>,
+    pub accessibility: Option<Arc<AccessibilityBackend>>,
+    pub executor: Arc<dyn ActionExecutor>,
+    /// The processes of a private desktop until it is ended; always absent
+    /// for the live desktop, which Waldo neither starts nor ends.
+    running: Mutex<Option<Box<dyn RunningPrivateDesktop>>>,
+}
+
+impl Desktop {
+    fn new(
+        id: DesktopId,
+        backends: DesktopBackends,
+        running: Option<Box<dyn RunningPrivateDesktop>>,
+    ) -> Self {
+        let DesktopBackends {
+            inspector,
+            capturer,
+            accessibility,
+            accessibility_failure,
+            executor,
+        } = backends;
+        let mut capabilities = inspector
+            .inspect(false)
+            .map(|snapshot| snapshot.capabilities)
+            .unwrap_or_else(|error| {
+                eprintln!(
+                    "Waldo controller could not inspect desktop {} as it was connected: {error}",
+                    id.get()
+                );
+                Capabilities::unavailable_because(format!(
+                    "desktop inspection failed at start-up: {error}"
+                ))
+            });
+        enable_capture_capability(&mut capabilities, capturer.as_ref());
+        enable_action_capabilities(&mut capabilities, executor.as_ref());
+        if accessibility.is_some() {
+            capabilities.accessibility.available = true;
+            capabilities.accessibility.version = Some("2".into());
+            capabilities.accessibility.limitation = None;
+        } else if let Some(failure) = accessibility_failure {
+            capabilities.accessibility.available = false;
+            capabilities.accessibility.version = None;
+            capabilities.accessibility.limitation = Some(failure);
+        }
+        Self {
+            id,
+            capabilities,
+            inspector,
+            capturer,
+            accessibility,
+            executor,
+            running: Mutex::new(running),
+        }
+    }
+
+    fn running(&self) -> std::sync::MutexGuard<'_, Option<Box<dyn RunningPrivateDesktop>>> {
+        self.running
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// The live desktop and every private desktop currently served.
+pub(crate) struct Desktops {
+    live: Arc<Desktop>,
+    private: Mutex<BTreeMap<DesktopId, Arc<Desktop>>>,
+    host: Arc<dyn PrivateDesktopHost>,
+}
+
+impl Desktops {
+    pub(crate) fn new(
+        live_id: DesktopId,
+        live: DesktopBackends,
+        host: Arc<dyn PrivateDesktopHost>,
+    ) -> Self {
+        Self {
+            live: Arc::new(Desktop::new(live_id, live, None)),
+            private: Mutex::new(BTreeMap::new()),
+            host,
+        }
+    }
+
+    pub(crate) fn live(&self) -> Arc<Desktop> {
+        Arc::clone(&self.live)
+    }
+
+    /// The desktop served under this identifier, if any.
+    pub(crate) fn get(&self, desktop: DesktopId) -> Option<Arc<Desktop>> {
+        if desktop == self.live.id {
+            return Some(self.live());
+        }
+        self.private_desktops().get(&desktop).map(Arc::clone)
+    }
+
+    /// Every desktop served, the live one first.
+    pub(crate) fn all(&self) -> Vec<Arc<Desktop>> {
+        std::iter::once(self.live())
+            .chain(self.private_desktops().values().map(Arc::clone))
+            .collect()
+    }
+
+    /// Whether this machine can run a private desktop, as the host found it.
+    pub(crate) fn private_capability(&self) -> BackendCapability {
+        self.host.capability()
+    }
+
+    fn private_desktops(&self) -> std::sync::MutexGuard<'_, BTreeMap<DesktopId, Arc<Desktop>>> {
+        self.private
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+fn unknown_desktop(desktop: DesktopId) -> ProtocolError {
+    ProtocolError {
+        code: ErrorCode::UnknownDesktop,
+        message: LeaseError::UnknownDesktop(desktop).to_string(),
+        retryable: false,
+    }
+}
+
+impl ServiceState {
+    /// The desktop a request is about.
+    pub(crate) async fn select_desktop(
+        &self,
+        selector: Option<DesktopSelector>,
+        connection: ConnectionId,
+    ) -> Result<Arc<Desktop>, ProtocolError> {
+        match selector {
+            // A request naming no desktop is served from the live one. It
+            // comes to mean the caller's own private desktop in the change
+            // that also takes the schema to its next major version and
+            // re-records the saved request documents, because from then on
+            // a document that names no desktop is about a different one.
+            None | Some(DesktopSelector::Live) => Ok(self.desktops.live()),
+            Some(DesktopSelector::Private) => self.own_private_desktop(connection).await,
+            Some(DesktopSelector::Existing { desktop_id }) => self.served_desktop(desktop_id),
+        }
+    }
+
+    /// The desktop served under an identifier a client supplied.
+    pub(crate) fn served_desktop(&self, desktop: DesktopId) -> Result<Arc<Desktop>, ProtocolError> {
+        self.desktops
+            .get(desktop)
+            .ok_or_else(|| unknown_desktop(desktop))
+    }
+
+    /// The private desktop stood up for this connection, standing one up
+    /// when it has none. A connection's requests are served one at a time,
+    /// so two of them never stand a desktop up for it at once.
+    async fn own_private_desktop(
+        &self,
+        connection: ConnectionId,
+    ) -> Result<Arc<Desktop>, ProtocolError> {
+        let existing = self
+            .controller
+            .lock()
+            .await
+            .private_desktop_of(connection)
+            .and_then(|desktop| self.desktops.get(desktop));
+        if let Some(desktop) = existing {
+            return Ok(desktop);
+        }
+        let host = Arc::clone(&self.desktops.host);
+        let StoodUpDesktop { backends, running } =
+            tokio::task::spawn_blocking(move || host.stand_up())
+                .await
+                .map_err(|error| ProtocolError::internal(error.to_string()))??;
+        let opened = self
+            .controller
+            .lock()
+            .await
+            .open_private_desktop(connection);
+        let id = match opened {
+            Ok(id) => id,
+            Err(error) => {
+                // The connection closed while its desktop was starting.
+                let unended = tokio::task::spawn_blocking(move || running.end()).await;
+                if let Ok(Some(unended)) = unended {
+                    eprintln!(
+                        "Waldo controller could not end an unclaimed private desktop: {unended}"
+                    );
+                }
+                return Err(ProtocolError {
+                    code: ErrorCode::UnknownConnection,
+                    message: error.to_string(),
+                    retryable: false,
+                });
+            }
+        };
+        // Connecting a desktop's backends inspects it, which blocks.
+        let desktop =
+            tokio::task::spawn_blocking(move || Desktop::new(id, backends, Some(running)))
+                .await
+                .map_err(|error| ProtocolError::internal(error.to_string()))?;
+        let desktop = Arc::new(desktop);
+        self.desktops
+            .private_desktops()
+            .insert(id, Arc::clone(&desktop));
+        Ok(desktop)
+    }
+
+    /// Ends a private desktop with every application launched in it.
+    ///
+    /// The order is the one every end of a lease follows, then the
+    /// desktop's own: no new request resolves the desktop, its batch is
+    /// cancelled and has stopped touching the backends, held input is
+    /// released, the controller forgets the desktop and its observations,
+    /// and only then are its processes ended. Returns a payload-free reason
+    /// when something was left behind.
+    pub(crate) async fn end_private_desktop(
+        &self,
+        desktop: DesktopId,
+    ) -> Result<Option<String>, ProtocolError> {
+        if desktop == self.desktops.live.id {
+            return Err(ProtocolError::invalid_request(
+                LeaseError::LiveDesktop.to_string(),
+            ));
+        }
+        let ended = self
+            .desktops
+            .private_desktops()
+            .remove(&desktop)
+            .ok_or_else(|| unknown_desktop(desktop))?;
+        let driver = {
+            let mut controller = self.controller.lock().await;
+            let driver = controller
+                .driving_session(desktop)
+                .map(|session| session.owner());
+            if let Some(driver) = driver {
+                let _ = controller.begin_session_cleanup(desktop, driver);
+            }
+            driver
+        };
+        if let Some(driver) = driver {
+            self.wait_for_execution(driver).await;
+        }
+        let mut limitations: Vec<String> = ended.executor.release_all().into_iter().collect();
+        let _ = self.controller.lock().await.close_private_desktop(desktop);
+        let running = ended.running().take();
+        if let Some(running) = running {
+            match tokio::task::spawn_blocking(move || running.end()).await {
+                Ok(unended) => limitations.extend(unended),
+                Err(error) => limitations.push(format!("ending the desktop failed: {error}")),
+            }
+        }
+        Ok((!limitations.is_empty()).then(|| limitations.join("; ")))
+    }
+
+    /// The environment that launches a program into a private desktop,
+    /// recording `launcher` — the process asking, which becomes that
+    /// program — as launched there.
+    pub(crate) fn prepare_launch(
+        &self,
+        desktop: DesktopId,
+        launcher: u32,
+    ) -> Result<LaunchEnvironment, ProtocolError> {
+        let desktop = self.served_desktop(desktop)?;
+        let running = desktop.running();
+        let Some(running) = running.as_ref() else {
+            return Err(ProtocolError::invalid_request(
+                "the live desktop takes a program launched from your own shell; only a private desktop needs its launch environment",
+            ));
+        };
+        running.adopt_launched(launcher);
+        Ok(running.launch_environment())
+    }
+}

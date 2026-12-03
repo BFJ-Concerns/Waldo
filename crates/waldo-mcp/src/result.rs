@@ -314,6 +314,7 @@ mod tests {
     fn an_unpresentable_image_keeps_the_receipts_and_withholds_only_the_image() {
         let observation = json!({
             "id": 7,
+            "desktop_id": 1,
             "captured_at_unix_ms": 1,
             "source": {"type": "output", "output_id": "fixture"},
             "stable_output_id": "fixture",
@@ -365,6 +366,7 @@ mod tests {
             .write_to(&mut encoded, ImageFormat::Png)
             .unwrap();
         let mut observation = Observation {
+            desktop_id: waldo_protocol::DesktopId::new(1),
             id: ObservationId::new(7),
             captured_at_unix_ms: 1,
             source: SourceSelector::Output {

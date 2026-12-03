@@ -9,6 +9,8 @@ pub enum ErrorCode {
     InvalidRequest,
     UnsupportedCapability,
     UnknownConnection,
+    /// The request names a desktop the controller does not serve.
+    UnknownDesktop,
     LeaseHeld,
     NotLeaseOwner,
     StaleObservation,

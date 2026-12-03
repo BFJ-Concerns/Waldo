@@ -1302,6 +1302,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "waldo-endpoints"
+version = "0.1.0"
+dependencies = [
+ "wayland-client",
+]
+
+[[package]]
 name = "waldo-mcp"
 version = "0.1.0"
 dependencies = [
@@ -1329,8 +1336,17 @@ dependencies = [
  "serde_json",
  "waldo-action",
  "waldo-controller",
+ "waldo-endpoints",
  "waldo-protocol",
  "wayland-client",
+]
+
+[[package]]
+name = "waldo-private-desktop"
+version = "0.1.0"
+dependencies = [
+ "waldo-endpoints",
+ "waldo-protocol",
 ]
 
 [[package]]
@@ -1368,7 +1384,9 @@ dependencies = [
  "waldo-action",
  "waldo-clipboard",
  "waldo-controller",
+ "waldo-endpoints",
  "waldo-niri",
+ "waldo-private-desktop",
  "waldo-protocol",
  "waldo-screencopy",
  "waldo-settings",
@@ -1434,6 +1452,7 @@ version = "0.1.0"
 dependencies = [
  "waldo-action",
  "waldo-controller",
+ "waldo-endpoints",
  "waldo-niri",
  "waldo-protocol",
  "wayland-client",
