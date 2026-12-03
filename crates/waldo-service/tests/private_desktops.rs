@@ -9,27 +9,28 @@ use std::{
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicU64, Ordering},
+        mpsc,
     },
     time::Duration,
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use waldo_action::{ActionExecution, ActionExecutionFailure, ActionExecutor};
 use waldo_controller::ExecutionToken;
 use waldo_niri::{NiriSnapshot, SessionInspector};
 use waldo_protocol::{
     ActRequest, Action, ActionRoute, BackendCapability, ClientId, ClientMessage, DesktopId,
-    DesktopKind, DesktopSelector, EndDesktopRequest, ErrorCode, LaunchEnvironment, LogicalPoint,
-    LogicalRect, Observation, ObserveRequest, OutputId, OutputState, OutputTransform,
-    PrepareLaunchRequest, ProtocolError, QueryRequest, QueryResult, ReceiptStatus, RequestId,
-    ServerMessage, SourceSelector, StopRequest,
+    DesktopKind, DesktopSelector, EndDesktopRequest, ErrorCode, HandoverRequest, LaunchEnvironment,
+    LogicalPoint, LogicalRect, Observation, ObserveRequest, OutputId, OutputState, OutputTransform,
+    PrepareLaunchRequest, ProtocolError, QueryRequest, QueryResult, ReceiptStatus, ReleasedSession,
+    RequestId, ServerMessage, SourceSelector, StopRequest,
 };
 use waldo_screencopy::{Capture, CaptureError, ScreenCapturer};
 use waldo_service::{
     ControllerService, DesktopBackends, PrivateDesktopHost, RunningPrivateDesktop, StoodUpDesktop,
 };
-use waldo_socket::ControllerClient;
+use waldo_socket::{ControllerClient, PipelinedControllerClient};
 
 static NEXT_PATH: AtomicU64 = AtomicU64::new(1);
 
@@ -93,6 +94,13 @@ struct CountingExecutor {
     actions: Mutex<Vec<Action>>,
     released: AtomicU64,
     overlap: Option<Arc<Overlap>>,
+    ending: Option<Arc<EndingGate>>,
+}
+
+struct EndingGate {
+    entered: Notify,
+    cancelled: Notify,
+    proceed: Mutex<mpsc::Receiver<()>>,
 }
 
 #[derive(Default)]
@@ -105,9 +113,27 @@ impl ActionExecutor for CountingExecutor {
     fn execute(
         &self,
         action: &Action,
-        _cancellation: &ExecutionToken,
+        cancellation: &ExecutionToken,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
         self.actions.lock().unwrap().push(action.clone());
+        if let Some(ending) = &self.ending {
+            ending.entered.notify_one();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !cancellation.is_cancelled() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "ending never cancelled the action"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            ending.cancelled.notify_one();
+            ending
+                .proceed
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        }
         if let Some(overlap) = &self.overlap {
             let mut entered = overlap.entered.lock().unwrap();
             *entered += 1;
@@ -145,6 +171,7 @@ fn backends(output: &str, executor: Arc<CountingExecutor>) -> DesktopBackends {
 struct HostRecord {
     desktops: Mutex<Vec<Arc<PrivateRecord>>>,
     overlap: Option<Arc<Overlap>>,
+    ending: Option<Arc<EndingGate>>,
 }
 
 struct PrivateRecord {
@@ -177,6 +204,7 @@ impl PrivateDesktopHost for FakeHost {
             number: desktops.len() + 1,
             executor: Arc::new(CountingExecutor {
                 overlap: self.0.overlap.clone(),
+                ending: self.0.ending.clone(),
                 ..CountingExecutor::default()
             }),
             launched: Mutex::default(),
@@ -760,5 +788,163 @@ async fn three_private_desktop_batches_reach_their_own_executors_together() {
     assert_eq!(served.live_executor.released.load(Ordering::SeqCst), 0);
 
     drop((first, second, third, bystander));
+    served.stop().await;
+}
+
+#[tokio::test]
+async fn an_unqualified_handover_transfers_only_a_sole_lease() {
+    let served = Served::start();
+    let mut owner = served.connect().await;
+    let mut target = served.connect().await;
+    let target_id = target.connection_id();
+    let owner_id = owner.connection_id();
+    let private = query(&mut owner, None).await;
+    let ground = observe(&mut owner, "PRIVATE-1", existing(private.desktop_id))
+        .await
+        .unwrap();
+    assert_act(act(&mut owner, &ground).await, &ground);
+    let before = query(&mut owner, existing(private.desktop_id)).await;
+
+    let handover = |target| ClientMessage::Handover {
+        request_id: RequestId::new(15),
+        request: HandoverRequest {
+            target,
+            desktop: None,
+        },
+    };
+    let response = owner.request(&handover(target_id)).await.unwrap();
+    let ServerMessage::HandedOver { result, .. } = response else {
+        panic!("sole private lease did not transfer: {response:?}");
+    };
+    assert_eq!(Some(result.previous_session), before.driving_session);
+    assert_eq!(result.owner, target_id);
+    let transferred = query(&mut target, existing(private.desktop_id)).await;
+    assert_eq!(transferred.driving_session, Some(result.driving_session));
+    assert_eq!(transferred.driving_connection, Some(target_id));
+
+    let live_ground = observe(&mut target, "LIVE-1", Some(DesktopSelector::Live))
+        .await
+        .unwrap();
+    assert_act(act(&mut target, &live_ground).await, &live_ground);
+    let live = query(&mut target, Some(DesktopSelector::Live)).await;
+    let response = target.request(&handover(owner_id)).await.unwrap();
+    assert!(matches!(response, ServerMessage::Error { error, .. }
+        if error.code == ErrorCode::InvalidRequest && error.message.contains("several desktops")));
+    for before in [transferred, live] {
+        let after = query(&mut owner, existing(before.desktop_id)).await;
+        assert_eq!(after.driving_session, before.driving_session);
+        assert_eq!(after.driving_connection, Some(target_id));
+    }
+    served.stop().await;
+}
+
+#[tokio::test]
+async fn stop_waits_for_a_lease_already_ending_with_its_desktop() {
+    let (proceed, held) = mpsc::channel();
+    let ending = Arc::new(EndingGate {
+        entered: Notify::new(),
+        cancelled: Notify::new(),
+        proceed: Mutex::new(held),
+    });
+    let served = Served::with_host(HostRecord {
+        ending: Some(Arc::clone(&ending)),
+        ..HostRecord::default()
+    });
+    let owner = PipelinedControllerClient::connect(&served.path, ClientId::new("driver").unwrap())
+        .await
+        .unwrap();
+    let response = owner
+        .request(ClientMessage::Observe {
+            request_id: RequestId::new(20),
+            request: ObserveRequest {
+                source: SourceSelector::Output {
+                    output_id: OutputId("PRIVATE-1".into()),
+                },
+                continue_from: None,
+                include_accessibility: false,
+                desktop: Some(DesktopSelector::Private),
+            },
+        })
+        .await
+        .unwrap();
+    let ServerMessage::Observed { observation, .. } = response else {
+        panic!("test observation failed: {response:?}");
+    };
+    let batch = {
+        let owner = owner.clone();
+        tokio::spawn(async move {
+            owner
+                .request(ClientMessage::Act {
+                    request_id: RequestId::new(21),
+                    request: ActRequest {
+                        observation_id: observation.id,
+                        actions: vec![chord("a")],
+                        verification: vec![],
+                    },
+                })
+                .await
+                .unwrap()
+        })
+    };
+    let wait = Duration::from_secs(5);
+    tokio::time::timeout(wait, ending.entered.notified())
+        .await
+        .expect("action never started");
+    let mut operator = served.connect().await;
+    let desktop_id = observation.desktop_id;
+    let driving_session = query(&mut operator, existing(desktop_id))
+        .await
+        .driving_session
+        .unwrap();
+    let end = tokio::spawn(async move {
+        operator
+            .request(&ClientMessage::EndDesktop {
+                request_id: RequestId::new(22),
+                request: EndDesktopRequest { desktop_id },
+            })
+            .await
+            .unwrap()
+    });
+    tokio::time::timeout(wait, ending.cancelled.notified())
+        .await
+        .expect("desktop end never began");
+    let stop = owner.request(ClientMessage::Stop {
+        request_id: RequestId::new(23),
+        request: StopRequest::default(),
+    });
+    tokio::pin!(stop);
+    let premature = tokio::time::timeout(Duration::from_millis(200), &mut stop).await;
+    proceed.send(()).unwrap();
+    assert!(
+        premature.is_err(),
+        "Stop answered before the lease ending finished: {premature:?}"
+    );
+
+    let stopped = tokio::time::timeout(wait, stop).await.unwrap().unwrap();
+    let ServerMessage::Stopped { result, .. } = stopped else {
+        panic!("Stop failed: {stopped:?}");
+    };
+    assert_eq!(
+        result.released_sessions,
+        [ReleasedSession {
+            desktop_id,
+            driving_session
+        }]
+    );
+    assert_eq!(
+        served
+            .record
+            .desktop(1)
+            .executor
+            .released
+            .load(Ordering::SeqCst),
+        1
+    );
+    assert!(
+        matches!(tokio::time::timeout(wait, end).await.unwrap().unwrap(),
+        ServerMessage::DesktopEnded { result, .. } if result.desktop_id == desktop_id)
+    );
+    let batch = tokio::time::timeout(wait, batch).await.unwrap().unwrap();
+    assert_eq!(batch.request_id(), Some(RequestId::new(21)));
     served.stop().await;
 }

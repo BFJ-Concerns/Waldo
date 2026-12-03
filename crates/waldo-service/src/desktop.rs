@@ -4,11 +4,10 @@
 //! The live desktop is served for as long as the controller runs. A private
 //! desktop is stood up for one connection by a [`PrivateDesktopHost`] and
 //! served until it is ended. A request naming no desktop is about the
-//! caller's private desktop. Every request path takes the [`Desktop`] its
-//! request resolved to — [`ServiceState::select_desktop`] for Observe, Query
-//! and Handover, the cited observation's desktop for Act — and uses that
-//! desktop's backends only, so nothing a request does can reach a desktop it
-//! did not name.
+//! caller's private desktop for Observe and Query. Act uses the cited
+//! observation's desktop. Handover uses the desktop named by the caller or
+//! the sole desktop they drive. Each path uses the resolved [`Desktop`]'s
+//! own backends.
 
 use std::{
     collections::BTreeMap,

@@ -40,7 +40,7 @@ def probe():
 
     gi.require_version("Gtk", "4.0")
     gi.require_version("Gdk", "4.0")
-    from gi.repository import Gdk, Gtk
+    from gi.repository import Gdk, GLib, Gtk
 
     marker, red, green, blue, log_name = sys.argv[2:]
     log = Path(log_name)
@@ -67,7 +67,8 @@ def probe():
         window.set_child(overlay)
 
         click = Gtk.GestureClick(button=1)
-        click.connect("pressed", lambda *args: record("click"))
+        click.connect("pressed", lambda _, count, x, y: record(f"press {count} {x:.0f} {y:.0f}"))
+        click.connect("released", lambda _, count, x, y: record(f"release {count} {x:.0f} {y:.0f}"))
         drawing.add_controller(click)
 
         def key_pressed(_controller, keyval, _keycode, _state):
@@ -79,6 +80,20 @@ def probe():
         window.add_controller(keyboard)
         window.fullscreen()
         window.present()
+
+        def read_clipboard():
+            if not log.with_suffix(".read-clipboard").exists():
+                return GLib.SOURCE_CONTINUE
+
+            def save_text(clipboard, result):
+                temporary = log.with_suffix(".clipboard-tmp")
+                temporary.write_text(clipboard.read_text_finish(result) or "")
+                temporary.replace(log.with_suffix(".clipboard"))
+
+            window.get_display().get_clipboard().read_text_async(None, save_text)
+            return GLib.SOURCE_REMOVE
+
+        GLib.timeout_add(20, read_clipboard)
 
     application = Gtk.Application(application_id="org.example.WaldoDesktopProbe")
     application.connect("activate", activate)

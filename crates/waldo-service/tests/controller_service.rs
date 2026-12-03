@@ -3516,9 +3516,29 @@ async fn a_stop_meeting_an_act_that_fails_validation_leaves_the_desktop_drivable
     write_message(&mut stream, &act(3, observation.id))
         .await
         .unwrap();
-    tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(5)))
+        .await
+        .unwrap()
+        .expect("Act never started validation");
+    let mut observer = ControllerClient::connect(&path, ClientId::new("lease-observer").unwrap())
         .await
         .unwrap();
+    let queried = observer
+        .request(&ClientMessage::Query {
+            request_id: RequestId::new(1),
+            request: QueryRequest {
+                desktop: Some(DesktopSelector::Live),
+                include_windows: false,
+            },
+        })
+        .await
+        .unwrap();
+    let ServerMessage::Queried { result, .. } = queried else {
+        panic!("could not identify the lease taken by Act: {queried:?}");
+    };
+    let driving_session = result
+        .driving_session
+        .expect("Act took a provisional lease");
     write_message(
         &mut stream,
         &ClientMessage::Stop {
@@ -3528,14 +3548,29 @@ async fn a_stop_meeting_an_act_that_fails_validation_leaves_the_desktop_drivable
     )
     .await
     .unwrap();
-    // Stop is answered only after the Act quiesces, so nothing on the wire
-    // marks its start; this gives it time to reach the controller.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Stop has to wait while Act is still validating its grounding.
+    let premature = tokio::time::timeout(
+        Duration::from_millis(200),
+        read_message::<_, ServerMessage>(&mut stream),
+    )
+    .await;
     proceed_tx.send(()).unwrap();
+    assert!(
+        premature.is_err(),
+        "request answered during validation: {premature:?}"
+    );
 
     let mut answered = Vec::new();
     for _ in 0..2 {
-        answered.push(read_message::<_, ServerMessage>(&mut stream).await.unwrap());
+        answered.push(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                read_message::<_, ServerMessage>(&mut stream),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        );
     }
     assert!(answered.iter().any(|message| matches!(
         message,
@@ -3548,9 +3583,16 @@ async fn a_stop_meeting_an_act_that_fails_validation_leaves_the_desktop_drivable
         } if *id == RequestId::new(3)
     )));
     assert!(
-        answered
-            .iter()
-            .any(|message| matches!(message, ServerMessage::Stopped { .. }))
+        answered.iter().any(|message| matches!(
+            message,
+            ServerMessage::Stopped { request_id, result }
+                if *request_id == RequestId::new(4)
+                    && result.released_sessions == [waldo_protocol::ReleasedSession {
+                        desktop_id: observation.desktop_id,
+                        driving_session,
+                    }]
+        )),
+        "Stop did not name the lease Act took: {answered:?}"
     );
 
     // The desktop takes the next batch rather than refusing every Act as
