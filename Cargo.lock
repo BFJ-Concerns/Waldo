@@ -1230,6 +1230,7 @@ dependencies = [
 name = "waldo-endpoints"
 version = "0.1.0"
 dependencies = [
+ "nix",
  "wayland-client",
 ]
 

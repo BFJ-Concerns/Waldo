@@ -178,6 +178,11 @@ unavailable one, its `limitation`.
   Waldo cannot reach. Startup checks that the accessibility bus answers.
   Applications launched through Waldo use a disposable home directory for
   their profiles, which is removed when the desktop ends.
+- Query's `capabilities.x11` describes the desktop queried. Private
+  desktops use Niri's XWayland integration, which needs Xwayland and
+  xwayland-satellite with on-demand activation support. When X11 is available,
+  `waldo launch` gives applications that desktop's X display. Otherwise
+  Query explains the limitation and Wayland launches still work.
 - A private desktop stays open for two hours after its last use, including
   after Stop releases its driving lease. Requests and batches keep it open
   while they run. Ending the desktop closes its applications and their

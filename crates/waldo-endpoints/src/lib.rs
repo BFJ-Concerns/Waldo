@@ -24,6 +24,8 @@ use std::{
 
 use wayland_client::Connection;
 
+mod x11;
+
 /// The addresses of one desktop's compositor, Niri IPC and session bus.
 ///
 /// An address is absent when the desktop does not offer that service — a

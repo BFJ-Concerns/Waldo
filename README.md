@@ -82,6 +82,8 @@ holds an exclusive driving lease until it stops, disconnects or goes idle.
 - For private desktops: Xvfb, dbus-daemon with the AT-SPI bus service,
   `systemd-run` and `busctl`. Without them Waldo still serves your live
   desktop, and Query's `private_desktop` capability says what is missing.
+  X11 applications in a private desktop also need Xwayland and
+  xwayland-satellite with on-demand activation support.
 
 The OpenAI Codex CLI is optional; see [Codex](docs/installation.md#codex).
 

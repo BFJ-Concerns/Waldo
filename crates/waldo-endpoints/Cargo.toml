@@ -12,4 +12,5 @@ description = "Where one desktop's Wayland, Niri and D-Bus services are reached.
 path = "src/lib.rs"
 
 [dependencies]
+nix.workspace = true
 wayland-client.workspace = true

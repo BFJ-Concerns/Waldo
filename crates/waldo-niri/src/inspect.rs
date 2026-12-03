@@ -109,8 +109,22 @@ impl NiriInspector {
             .get(usize::from(keyboard.current_idx))
             .cloned();
 
+        let mut capabilities = discovered_capabilities(&version, &protocols);
+        capabilities.x11 = match self.endpoints.niri_x11_display() {
+            Ok(Some(_)) => BackendCapability {
+                available: true,
+                version: None,
+                limitation: None,
+            },
+            Ok(None) => BackendCapability::unavailable(
+                "Niri has no X11 listener for this desktop; it needs xwayland-satellite with on-demand activation support",
+            ),
+            Err(error) => BackendCapability::unavailable(format!(
+                "could not discover Niri's X11 display: {error}"
+            )),
+        };
         Ok(NiriSnapshot {
-            capabilities: discovered_capabilities(&version, &protocols),
+            capabilities,
             profile: CompatibilityProfile {
                 waldo_version: env!("CARGO_PKG_VERSION").to_owned(),
                 niri_version: Some(version),
@@ -248,6 +262,7 @@ fn discovered_capabilities(version: &str, protocols: &[ProtocolAdvertisement]) -
         private_desktop: BackendCapability::unavailable(
             "reported by the controller, not by a desktop's inspection",
         ),
+        x11: BackendCapability::unavailable("X11 support has not been probed"),
         physical_input_detection: BackendCapability::unavailable(
             "physical device distinction has not been verified",
         ),

@@ -69,6 +69,9 @@ pub(crate) async fn dispatch(
                 &mut snapshot.capabilities,
                 &state.connected_capabilities(&desktop),
             );
+            if desktop.id != state.desktops.live().id {
+                snapshot.capabilities.x11 = desktop.capabilities.x11.clone();
+            }
             let controller = state.controller.lock().await;
             let driving = controller.driving_session(desktop.id);
             ServerMessage::Queried {
