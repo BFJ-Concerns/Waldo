@@ -19,13 +19,3 @@ pub fn published_schema() -> PublishedSchema {
         server_messages: schema_for!(ServerMessage),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use crate::SCHEMA_MAJOR_VERSION;
-
-    #[test]
-    fn current_schema_uses_major_version_three() {
-        assert_eq!(SCHEMA_MAJOR_VERSION, 3);
-    }
-}

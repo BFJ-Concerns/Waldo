@@ -32,7 +32,7 @@
     },
     {
       "type": "text",
-      "text": "coherent-v3",
+      "text": "coherent-act",
       "route": "virtual_keyboard"
     },
     {

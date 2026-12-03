@@ -602,6 +602,47 @@ async fn connect_and_start_blocking_act(
 }
 
 #[tokio::test]
+async fn socket_rejects_the_pre_desktop_schema_during_hello() {
+    let path = test_socket();
+    let service = ControllerService::bind_with_inspector(
+        &path,
+        Duration::from_secs(30),
+        Arc::new(FixedInspector),
+    )
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(service.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
+    let mut stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+    let request_id = RequestId::new(1);
+    let legacy_major = 2;
+    write_message(
+        &mut stream,
+        &ClientMessage::Hello {
+            request_id,
+            schema_major: legacy_major,
+            client_id: ClientId::new("pre-desktop-peer").unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    let reply: ServerMessage = read_message(&mut stream).await.unwrap();
+    assert_eq!(
+        reply,
+        ServerMessage::Error {
+            request_id: Some(request_id),
+            error: ProtocolError::incompatible_schema(SCHEMA_MAJOR_VERSION, legacy_major),
+        }
+    );
+    assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+
+    shutdown_tx.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[tokio::test]
 async fn private_socket_accepts_a_query_from_the_current_user() {
     let path = test_socket();
     let service = bind_test_service(&path);
