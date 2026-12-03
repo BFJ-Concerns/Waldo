@@ -1382,6 +1382,7 @@ dependencies = [
  "memmap2",
  "niri-ipc",
  "nix",
+ "waldo-endpoints",
  "wayland-client",
  "wayland-protocols-wlr",
 ]
@@ -1455,6 +1456,7 @@ dependencies = [
  "nix",
  "waldo-action",
  "waldo-controller",
+ "waldo-endpoints",
  "waldo-protocol",
  "wayland-backend",
  "wayland-client",

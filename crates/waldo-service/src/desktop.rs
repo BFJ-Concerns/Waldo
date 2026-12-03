@@ -47,14 +47,7 @@ use crate::{
 /// A backend leaves this list in the change that gives it the endpoints of
 /// the desktop it serves, with its source leaving the list the endpoints
 /// crate's test keeps.
-const BACKENDS_SERVING_ONLY_THE_LIVE_DESKTOP: &[&str] = &[
-    "screen capture",
-    "the virtual pointer",
-    "the virtual keyboard",
-    "the clipboard",
-    "accessibility",
-    "Niri window and workspace actions",
-];
+const BACKENDS_SERVING_ONLY_THE_LIVE_DESKTOP: &[&str] = &["the clipboard", "accessibility"];
 
 /// Everything needed to see and act on one desktop.
 pub struct DesktopBackends {
@@ -79,7 +72,7 @@ impl DesktopBackends {
             ));
         }
         let inspector: Arc<dyn SessionInspector> = Arc::new(NiriInspector::new(endpoints.clone()));
-        let capturer: Arc<dyn ScreenCapturer> = Arc::new(Screencopy);
+        let capturer: Arc<dyn ScreenCapturer> = Arc::new(Screencopy::new(endpoints.clone()));
         let (accessibility, accessibility_failure) = match AccessibilityBackend::initialise() {
             Ok(backend) => (Some(Arc::new(backend)), None),
             Err(error) => (
@@ -105,6 +98,7 @@ impl DesktopBackends {
                 })
         });
         let executor: Arc<dyn ActionExecutor> = Arc::new(DesktopActionExecutor::initialise(
+            endpoints,
             accessibility.as_ref().map(Arc::clone),
             active_layout,
             settings,

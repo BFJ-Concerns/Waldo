@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nix::poll::{PollFd, PollFlags, poll};
+use waldo_endpoints::DesktopEndpoints;
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, WEnum,
     globals::{GlobalListContents, registry_queue_init},
@@ -28,11 +29,17 @@ pub struct Capture {
     pub captured_at_unix_ms: u64,
 }
 
-/// Stateless entry point for a single Niri output capture.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Screencopy;
+/// Captures the outputs of a named desktop.
+#[derive(Clone, Debug)]
+pub struct Screencopy {
+    endpoints: DesktopEndpoints,
+}
 
 impl Screencopy {
+    pub fn new(endpoints: DesktopEndpoints) -> Self {
+        Self { endpoints }
+    }
+
     pub fn capture_output(&self, output_name: &str) -> Result<Capture, CaptureError> {
         self.capture(output_name, None, true)
     }
@@ -72,7 +79,9 @@ impl Screencopy {
         region: Option<(i32, i32, i32, i32)>,
         overlay_cursor: bool,
     ) -> Result<Capture, CaptureError> {
-        let connection = Connection::connect_to_env()
+        let connection = self
+            .endpoints
+            .connect_wayland()
             .map_err(|error| CaptureError::Wayland(error.to_string()))?;
         let (globals, mut queue) = registry_queue_init::<State>(&connection)
             .map_err(|error| CaptureError::Wayland(error.to_string()))?;

@@ -1,5 +1,4 @@
 use std::{
-    env,
     io::{self, Read, Write},
     os::unix::net::UnixStream,
     time::{Duration, Instant},
@@ -8,12 +7,21 @@ use std::{
 use niri_ipc::{Action as NiriAction, Reply, Request, Response, SizeChange, WorkspaceReferenceArg};
 use waldo_action::{ActionExecution, ActionExecutionFailure, ActionExecutor};
 use waldo_controller::ExecutionToken;
+use waldo_endpoints::DesktopEndpoints;
 use waldo_protocol::{Action, ActionRoute, ProtocolError, WindowOperation, WorkspaceOperation};
 
 /// Executes the Waldo actions Niri can target positively: window actions by
 /// window ID and workspace actions by workspace ID.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct NiriActionExecutor;
+#[derive(Clone, Debug)]
+pub struct NiriActionExecutor {
+    endpoints: DesktopEndpoints,
+}
+
+impl NiriActionExecutor {
+    pub fn new(endpoints: DesktopEndpoints) -> Self {
+        Self { endpoints }
+    }
+}
 
 impl ActionExecutor for NiriActionExecutor {
     fn execute(
@@ -21,7 +29,9 @@ impl ActionExecutor for NiriActionExecutor {
         action: &Action,
         cancellation: &ExecutionToken,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
-        execute_with(action, cancellation, send_to_niri)
+        execute_with(action, cancellation, |request, cancellation| {
+            send_to_niri(&self.endpoints, request, cancellation)
+        })
     }
 
     fn supports(&self, route: ActionRoute) -> bool {
@@ -107,15 +117,13 @@ fn partial_execution(failure: ActionExecutionFailure) -> ActionExecutionFailure 
 }
 
 fn send_to_niri(
+    endpoints: &DesktopEndpoints,
     request: Request,
     cancellation: &ExecutionToken,
 ) -> Result<Reply, ActionExecutionFailure> {
-    let path = env::var_os(niri_ipc::socket::SOCKET_PATH_ENV).ok_or_else(|| {
+    let path = endpoints.niri_socket().map_err(|error| {
         ActionExecutionFailure::not_executed(ProtocolError::backend_failure(
-            format!(
-                "{} is not set; Niri IPC is unavailable",
-                niri_ipc::socket::SOCKET_PATH_ENV
-            ),
+            error.to_string(),
             true,
         ))
     })?;
@@ -544,7 +552,11 @@ mod tests {
         }
 
         assert!(matches!(
-            super::send_to_niri(Request::Version, &test_token()),
+            super::send_to_niri(
+                &super::DesktopEndpoints::from_process_environment(),
+                Request::Version,
+                &test_token()
+            ),
             Ok(Ok(Response::Version(_)))
         ));
     }

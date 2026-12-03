@@ -12,6 +12,7 @@ use std::{
 };
 
 use nix::sys::memfd::{MFdFlags, memfd_create};
+use waldo_endpoints::DesktopEndpoints;
 use waldo_protocol::ProtocolError;
 use wayland_client::{
     Connection, Dispatch, EventQueue, QueueHandle, WEnum,
@@ -64,8 +65,10 @@ impl Device {
     /// Connects, listens to the seat's keyboard, and creates the virtual
     /// keyboard. Returns the compositor's keymap text when the seat
     /// reported one.
-    pub(crate) fn connect() -> Result<(Self, Option<String>), ProtocolError> {
-        let connection = Connection::connect_to_env().map_err(|error| {
+    pub(crate) fn connect(
+        endpoints: &DesktopEndpoints,
+    ) -> Result<(Self, Option<String>), ProtocolError> {
+        let connection = endpoints.connect_wayland().map_err(|error| {
             ProtocolError::backend_failure(format!("connect to Wayland: {error}"), true)
         })?;
         let (globals, mut queue) =

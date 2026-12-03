@@ -1,3 +1,4 @@
+use waldo_endpoints::DesktopEndpoints;
 use waldo_screencopy::Screencopy;
 
 #[test]
@@ -5,7 +6,8 @@ fn captures_a_png_from_the_active_niri_output() {
     if std::env::var_os("NIRI_SOCKET").is_none() || std::env::var_os("WAYLAND_DISPLAY").is_none() {
         return;
     }
-    let output = niri_ipc::socket::Socket::connect()
+    let endpoints = DesktopEndpoints::from_process_environment();
+    let output = niri_ipc::socket::Socket::connect_to(endpoints.niri_socket().unwrap())
         .unwrap()
         .send(niri_ipc::Request::FocusedOutput)
         .unwrap()
@@ -18,7 +20,9 @@ fn captures_a_png_from_the_active_niri_output() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64;
-    let capture = Screencopy.capture_output(&output.name).unwrap();
+    let capture = Screencopy::new(endpoints)
+        .capture_output(&output.name)
+        .unwrap();
     let completed_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()

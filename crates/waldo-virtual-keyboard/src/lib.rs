@@ -23,6 +23,7 @@ use crate::{
     wayland::Device,
 };
 use waldo_action::{ActionExecution, ActionExecutionFailure, ActionExecutor};
+use waldo_endpoints::DesktopEndpoints;
 
 /// Longest text the virtual keyboard types in one action. Each character
 /// expands into key transitions planned before any is sent, so the bound
@@ -92,6 +93,7 @@ impl fmt::Display for KeyboardUnavailable {
 
 /// Executes key, chord, and supported text actions through virtual keyboard v1.
 pub struct VirtualKeyboardExecutor {
+    endpoints: DesktopEndpoints,
     active_layout: ActiveLayoutSource,
     origin: KeymapOrigin,
     layouts: Vec<String>,
@@ -102,9 +104,13 @@ impl VirtualKeyboardExecutor {
     /// Connects, establishes the keymap, uploads it, and reads the active
     /// layout once, so support is advertised only for a keyboard that can
     /// type.
-    pub fn initialise(active_layout: ActiveLayoutSource) -> Result<Self, KeyboardUnavailable> {
-        let (state, origin) = KeyboardState::connect(&active_layout)?;
+    pub fn initialise(
+        endpoints: DesktopEndpoints,
+        active_layout: ActiveLayoutSource,
+    ) -> Result<Self, KeyboardUnavailable> {
+        let (state, origin) = KeyboardState::connect(&endpoints, &active_layout)?;
         Ok(Self {
+            endpoints,
             active_layout,
             origin,
             layouts: state
@@ -137,7 +143,7 @@ impl VirtualKeyboardExecutor {
             ))
         })?;
         if guard.is_none() {
-            let (state, _) = KeyboardState::connect(&self.active_layout)
+            let (state, _) = KeyboardState::connect(&self.endpoints, &self.active_layout)
                 .map_err(|unavailable| ActionExecutionFailure::not_executed(unavailable.error))?;
             *guard = Some(state);
         }
@@ -205,10 +211,11 @@ struct KeyboardState {
 
 impl KeyboardState {
     fn connect(
+        endpoints: &DesktopEndpoints,
         active_layout: &ActiveLayoutSource,
     ) -> Result<(Self, KeymapOrigin), KeyboardUnavailable> {
         let (mut device, compositor_keymap) =
-            Device::connect().map_err(|error| KeyboardUnavailable {
+            Device::connect(endpoints).map_err(|error| KeyboardUnavailable {
                 limitation: format!("virtual keyboard is unavailable: {}", error.message),
                 error,
             })?;
@@ -533,12 +540,15 @@ mod release_tests {
             eprintln!("skipped: no live Niri session (NIRI_SOCKET and WAYLAND_DISPLAY needed)");
             return;
         }
-        let executor = VirtualKeyboardExecutor::initialise(Arc::new(|| {
-            Ok(ActiveLayout {
-                index: 0,
-                name: None,
-            })
-        }))
+        let executor = VirtualKeyboardExecutor::initialise(
+            DesktopEndpoints::from_process_environment(),
+            Arc::new(|| {
+                Ok(ActiveLayout {
+                    index: 0,
+                    name: None,
+                })
+            }),
+        )
         .unwrap();
         let mut controller = waldo_controller::Controller::new(Duration::from_secs(30));
         let connection = controller.connect();

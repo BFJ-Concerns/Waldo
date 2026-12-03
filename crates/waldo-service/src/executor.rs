@@ -8,6 +8,7 @@ use waldo_accessibility::AccessibilityBackend;
 use waldo_action::{ActionExecution, ActionExecutionFailure, ActionExecutor};
 use waldo_clipboard::ClipboardExecutor;
 use waldo_controller::ExecutionToken;
+use waldo_endpoints::DesktopEndpoints;
 use waldo_niri::NiriActionExecutor;
 use waldo_protocol::{Action, ActionRoute, ProtocolError, TextRoutePreference};
 use waldo_virtual_keyboard::{ActiveLayoutSource, KeyboardUnavailable, VirtualKeyboardExecutor};
@@ -42,17 +43,24 @@ impl PasteClipboard for ClipboardExecutor {
 }
 
 pub(crate) trait PasteKeyboard: ActionExecutor + Sized {
-    fn initialise(active_layout: ActiveLayoutSource) -> Result<Self, KeyboardUnavailable>;
+    fn initialise(
+        endpoints: DesktopEndpoints,
+        active_layout: ActiveLayoutSource,
+    ) -> Result<Self, KeyboardUnavailable>;
 }
 
 impl PasteKeyboard for VirtualKeyboardExecutor {
-    fn initialise(active_layout: ActiveLayoutSource) -> Result<Self, KeyboardUnavailable> {
-        Self::initialise(active_layout)
+    fn initialise(
+        endpoints: DesktopEndpoints,
+        active_layout: ActiveLayoutSource,
+    ) -> Result<Self, KeyboardUnavailable> {
+        Self::initialise(endpoints, active_layout)
     }
 }
 
-/// Routes each action to the one live backend which owns its semantics.
+/// Routes each action to the backend for its desktop and action type.
 pub(crate) struct DesktopActionExecutor<C = ClipboardExecutor, K = VirtualKeyboardExecutor> {
+    endpoints: DesktopEndpoints,
     niri: NiriActionExecutor,
     /// The pointer, or why it failed to initialise.
     pointer: Result<VirtualPointerExecutor, ProtocolError>,
@@ -70,16 +78,18 @@ pub(crate) struct DesktopActionExecutor<C = ClipboardExecutor, K = VirtualKeyboa
 
 impl DesktopActionExecutor {
     pub(crate) fn initialise(
+        endpoints: &DesktopEndpoints,
         accessibility: Option<Arc<AccessibilityBackend>>,
         active_layout: ActiveLayoutSource,
         settings: &waldo_settings::Settings,
     ) -> Result<Self, waldo_settings::SettingsError> {
         Self::with_backends(
+            endpoints.clone(),
             accessibility,
             Arc::clone(&active_layout),
             settings,
-            VirtualPointerExecutor::initialise(),
-            VirtualKeyboardExecutor::initialise(active_layout),
+            VirtualPointerExecutor::initialise(endpoints.clone()),
+            VirtualKeyboardExecutor::initialise(endpoints.clone(), active_layout),
             ClipboardExecutor::initialise(),
         )
     }
@@ -87,6 +97,7 @@ impl DesktopActionExecutor {
 
 impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
     fn with_backends(
+        endpoints: DesktopEndpoints,
         accessibility: Option<Arc<AccessibilityBackend>>,
         active_layout: ActiveLayoutSource,
         settings: &waldo_settings::Settings,
@@ -95,7 +106,8 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
         clipboard: Result<C, ProtocolError>,
     ) -> Result<Self, waldo_settings::SettingsError> {
         Ok(Self {
-            niri: NiriActionExecutor,
+            niri: NiriActionExecutor::new(endpoints.clone()),
+            endpoints,
             pointer,
             keyboard: Mutex::new(keyboard),
             active_layout,
@@ -115,7 +127,7 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
         if let Err(unavailable) = &*keyboard
             && unavailable.error.retryable
         {
-            *keyboard = K::initialise(Arc::clone(&self.active_layout));
+            *keyboard = K::initialise(self.endpoints.clone(), Arc::clone(&self.active_layout));
         }
         keyboard.as_ref().map(operation).map_err(Clone::clone)
     }
@@ -520,6 +532,7 @@ mod tests {
 
     impl super::PasteKeyboard for TestKeyboard {
         fn initialise(
+            _: waldo_endpoints::DesktopEndpoints,
             _: waldo_virtual_keyboard::ActiveLayoutSource,
         ) -> Result<Self, waldo_virtual_keyboard::KeyboardUnavailable> {
             panic!("the injected keyboard is already available")
@@ -553,6 +566,7 @@ mod tests {
         for failure in [None, Some(refusal.clone())] {
             let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let executor = super::DesktopActionExecutor::with_backends(
+                waldo_endpoints::DesktopEndpoints::from_process_environment(),
                 None,
                 std::sync::Arc::new(|| panic!("the injected keyboard needs no layout discovery")),
                 &settings,
@@ -610,6 +624,7 @@ mod tests {
             )
             .unwrap();
         let executor = super::DesktopActionExecutor::with_backends(
+            waldo_endpoints::DesktopEndpoints::from_process_environment(),
             None,
             std::sync::Arc::new(|| panic!("the injected keyboard needs no layout discovery")),
             &settings,
@@ -664,6 +679,7 @@ mod tests {
         .unwrap();
         let build = |keyboard: Option<&str>, clipboard: Option<&str>| {
             super::DesktopActionExecutor::with_backends(
+                waldo_endpoints::DesktopEndpoints::from_process_environment(),
                 None,
                 std::sync::Arc::new(|| panic!("the injected keyboard needs no layout discovery")),
                 &settings,
