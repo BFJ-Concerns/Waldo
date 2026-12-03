@@ -40,14 +40,17 @@ const OUTPUT_NAME_VERSION: u32 = 4;
 
 /// Executes Waldo pointer actions through the compositor's virtual-pointer protocol.
 pub struct VirtualPointerExecutor {
+    endpoints: DesktopEndpoints,
     state: Mutex<Option<PointerState>>,
 }
 
 impl VirtualPointerExecutor {
     /// Initialises the Wayland device so capability reporting reflects reality.
-    pub fn initialise() -> Result<Self, ProtocolError> {
+    pub fn initialise(endpoints: DesktopEndpoints) -> Result<Self, ProtocolError> {
+        let state = PointerState::connect(&endpoints)?;
         Ok(Self {
-            state: Mutex::new(Some(PointerState::connect()?)),
+            endpoints,
+            state: Mutex::new(Some(state)),
         })
     }
 
@@ -62,7 +65,10 @@ impl VirtualPointerExecutor {
             ))
         })?;
         if guard.is_none() {
-            *guard = Some(PointerState::connect().map_err(ActionExecutionFailure::not_executed)?);
+            *guard = Some(
+                PointerState::connect(&self.endpoints)
+                    .map_err(ActionExecutionFailure::not_executed)?,
+            );
         }
         let result = operation(guard.as_mut().expect("pointer state was initialised"));
         if matches!(result, Err(ActionExecutionFailure::Indeterminate { .. })) {
@@ -83,7 +89,7 @@ impl ActionExecutor for VirtualPointerExecutor {
         if cancellation.is_cancelled() {
             return Err(ActionExecutionFailure::not_executed(cancelled()));
         }
-        self.with_state(|state| state.execute(action, cancellation))?;
+        self.with_state(|state| state.execute(&self.endpoints, action, cancellation))?;
         Ok(ActionRoute::VirtualPointer.into())
     }
 
@@ -115,8 +121,8 @@ struct PointerState {
 }
 
 impl PointerState {
-    fn connect() -> Result<Self, ProtocolError> {
-        let connection = Connection::connect_to_env().map_err(|error| {
+    fn connect(endpoints: &DesktopEndpoints) -> Result<Self, ProtocolError> {
+        let connection = endpoints.connect_wayland().map_err(|error| {
             ProtocolError::backend_failure(format!("connect to Wayland: {error}"), true)
         })?;
         let (globals, mut queue) =
@@ -182,12 +188,13 @@ impl PointerState {
 
     fn execute(
         &mut self,
+        endpoints: &DesktopEndpoints,
         action: &Action,
         cancellation: &ExecutionToken,
     ) -> Result<(), ActionExecutionFailure> {
-        self.refresh_output_inventory()?;
-        let prepared =
-            PreparedAction::from_action(action).map_err(ActionExecutionFailure::not_executed)?;
+        self.refresh_output_inventory(endpoints)?;
+        let prepared = PreparedAction::from_action(action, endpoints)
+            .map_err(ActionExecutionFailure::not_executed)?;
         cancelled_before_dispatch(cancellation)?;
 
         match prepared {
@@ -252,11 +259,14 @@ impl PointerState {
         Ok(())
     }
 
-    fn refresh_output_inventory(&mut self) -> Result<(), ActionExecutionFailure> {
+    fn refresh_output_inventory(
+        &mut self,
+        endpoints: &DesktopEndpoints,
+    ) -> Result<(), ActionExecutionFailure> {
         if self.held_buttons.is_empty() {
             // A fresh device binds the compositor's current wl_output objects, including
             // remove-and-readd mutations which reuse an output name.
-            *self = Self::connect().map_err(ActionExecutionFailure::not_executed)?;
+            *self = Self::connect(endpoints).map_err(ActionExecutionFailure::not_executed)?;
             return Ok(());
         }
 
@@ -289,7 +299,7 @@ impl PointerState {
             return Ok(());
         }
 
-        let refreshed = Self::connect().map_err(ActionExecutionFailure::not_executed)?;
+        let refreshed = Self::connect(endpoints).map_err(ActionExecutionFailure::not_executed)?;
         *self = refreshed;
         Err(ActionExecutionFailure::indeterminate(
             ActionRoute::VirtualPointer,
@@ -423,10 +433,10 @@ enum PreparedAction {
 }
 
 impl PreparedAction {
-    fn from_action(action: &Action) -> Result<Self, ProtocolError> {
+    fn from_action(action: &Action, endpoints: &DesktopEndpoints) -> Result<Self, ProtocolError> {
         match action {
             Action::PointerMoveAbsolute { position } => {
-                let point = PreparedPoint::new(*position, &DesktopGeometry::inspect()?)?;
+                let point = PreparedPoint::new(*position, &DesktopGeometry::inspect(endpoints)?)?;
                 Ok(Self::MoveAbsolute(point))
             }
             Action::PointerMoveRelative { delta } => {
@@ -451,7 +461,7 @@ impl PreparedAction {
                         "pointer click count must be greater than zero",
                     ));
                 }
-                let point = PreparedPoint::new(*position, &DesktopGeometry::inspect()?)?;
+                let point = PreparedPoint::new(*position, &DesktopGeometry::inspect(endpoints)?)?;
                 Ok(Self::Click {
                     point,
                     button: *button,
@@ -469,7 +479,7 @@ impl PreparedAction {
                         "pointer drag duration must be at most 60000 milliseconds",
                     ));
                 }
-                let geometry = DesktopGeometry::inspect()?;
+                let geometry = DesktopGeometry::inspect(endpoints)?;
                 let steps = (u64::from(*duration_ms).div_ceil(PATH_STEP.as_millis() as u64)).max(1)
                     as usize;
                 let mut points = Vec::with_capacity(steps + 1);
@@ -498,7 +508,7 @@ impl PreparedAction {
                         "pointer path must contain at least one point",
                     ));
                 }
-                let geometry = DesktopGeometry::inspect()?;
+                let geometry = DesktopGeometry::inspect(endpoints)?;
                 let points = points
                     .iter()
                     .map(|point| PreparedPoint::new(*point, &geometry))
@@ -650,8 +660,8 @@ struct DesktopGeometry {
 }
 
 impl DesktopGeometry {
-    fn inspect() -> Result<Self, ProtocolError> {
-        let snapshot = NiriInspector::new(DesktopEndpoints::from_process_environment())
+    fn inspect(endpoints: &DesktopEndpoints) -> Result<Self, ProtocolError> {
+        let snapshot = NiriInspector::new(endpoints.clone())
             .inspect(false)
             .map_err(|error| {
                 ProtocolError::backend_failure(format!("inspect desktop geometry: {error}"), true)
@@ -772,7 +782,7 @@ fn cancelled() -> ProtocolError {
 
 #[cfg(test)]
 mod tests {
-    use super::{DesktopGeometry, PreparedPoint, button_code};
+    use super::{DesktopEndpoints, DesktopGeometry, PreparedPoint, button_code};
     use waldo_protocol::{
         LogicalPoint, LogicalRect, OutputId, OutputState, OutputTransform, PointerButton,
     };
@@ -788,10 +798,11 @@ mod tests {
             delta: LogicalDelta { x: 0.0, y },
         };
 
-        assert!(super::PreparedAction::from_action(&relative(8_388_607.0)).is_ok());
-        assert!(super::PreparedAction::from_action(&relative(1e100)).is_err());
-        assert!(super::PreparedAction::from_action(&scroll(-1e100)).is_err());
-        assert!(super::PreparedAction::from_action(&scroll(f64::NAN)).is_err());
+        let endpoints = DesktopEndpoints::from_process_environment();
+        assert!(super::PreparedAction::from_action(&relative(8_388_607.0), &endpoints).is_ok());
+        assert!(super::PreparedAction::from_action(&relative(1e100), &endpoints).is_err());
+        assert!(super::PreparedAction::from_action(&scroll(-1e100), &endpoints).is_err());
+        assert!(super::PreparedAction::from_action(&scroll(f64::NAN), &endpoints).is_err());
     }
 
     #[test]
@@ -803,7 +814,8 @@ mod tests {
             duration_ms: u32::MAX,
         };
 
-        let Err(error) = super::PreparedAction::from_action(&drag) else {
+        let endpoints = DesktopEndpoints::from_process_environment();
+        let Err(error) = super::PreparedAction::from_action(&drag, &endpoints) else {
             panic!("an overlong drag was prepared")
         };
         assert!(error.message.contains("duration"), "{}", error.message);
