@@ -273,11 +273,50 @@ the launch to an instance already running and open nothing of its own: on a
 private desktop, give it a profile directory created for the task, so the
 launch cannot land in the operator's running instance on the live desktop.
 
-Niri opens a new window at a preset column width, often half the output. When
-a window is too narrow for the task — a page falling back to its narrow
-layout, a dialog cut off — widen it before working in it with the `set_size`
-window operation, to at most the output's logical size, then observe again:
-the geometry changed.
+A launched program's window appears in Query's `windows` once the program
+has opened it. An entry's `application_id` and `title` come from the program,
+and its `pid` names the process that holds the window's connection to the
+compositor, which is not always the process you launched:
+
+- A program that draws through Wayland normally holds that connection
+  itself, so its window is the entry whose `pid` is the identifier you kept.
+- An X11 program never does. Niri serves a desktop's X11 programs through
+  one process, which holds the connection for all of them, so every X11
+  window on that desktop carries that one process's `pid`, whichever program
+  drew it, and none carries yours.
+
+So a Query in which no window has your identifier does not show that the
+launch failed. Match the window by what the launch changed: Query the
+windows before launching and again after, and take the entry that is new
+and whose `application_id` and `title` fit the program. On a private desktop
+every window comes from a program launched into it, so the new entry is that
+program's window. On the live desktop a new window may equally be the
+operator's, and its appearing proves nothing: where `application_id` and
+`title` do not tell yours from one of theirs, the window is not established
+as yours, which the ownership rule below covers.
+
+The identifier you kept stays the program's identity whatever its window
+reports: it is the `pid` a `process_exited` predicate names and the process
+you shut down when the task ends. A window's `pid` never stands in for it.
+For an X11 window that process serves every X11 window on the desktop — on
+the live desktop the operator's as well — and all of them close if it stops.
+
+Where a new window opens depends on the desktop:
+
+- **On a private desktop** a new window fills the output. Each further one
+  does the same beside the last, so the output shows one of them at a time:
+  the newest when it opens, then whichever was focused last. The others are
+  still open and still in Query's `windows`, but an observation of the
+  output does not show them. Bring one into view with the window `focus`
+  action, and when a task needs two in view together, give each a share of
+  the output's width with `set_size`; either way observe again before
+  acting. A window its application gives a fixed size, as dialogs usually
+  are, opens at that size over the others instead.
+- **On the live desktop** Niri opens a new window at a preset column width,
+  often half the output. When a window is too narrow for the task — a page
+  falling back to its narrow layout, a dialog cut off — widen it before
+  working in it with the `set_size` window operation, to at most the
+  output's logical size, then observe again: the geometry changed.
 
 Record at launch what you launched: the process handles and process groups,
 and the files and directories the launch created for the task (a temporary

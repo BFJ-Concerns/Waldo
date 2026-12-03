@@ -15,8 +15,27 @@ skill's JSON examples to the schema.
   private desktop starts empty: the agent launches each application into it
   from the shell with `waldo launch DESKTOP_ID -- COMMAND`, which becomes the
   program, and a program started any other way opens on the live desktop.
-  Niri opens a new window at a preset column width, so a window too narrow
-  for its task is widened with `set_size` before work begins in it.
+- **The windows of a launched program.** A window's `pid` in Query names
+  the process holding its connection to the compositor. For a program that
+  draws through Wayland that is normally the launched process itself. For
+  an X11 program it never is: one process serves X11 for a desktop, and
+  every X11 window there carries that process's `pid`. So the agent matches
+  a window to its launch by the entry that appeared in Query's `windows`
+  after the launch and by its `application_id` and `title`; on the live
+  desktop, where a new window may be the operator's, a window those do not
+  settle is not treated as the agent's. The process identifier kept at
+  launch stays the program's identity, for `process_exited` and for
+  clean-up, and the process a window reports is never signalled in its
+  place: stopping the one that serves X11 closes every X11 window on that
+  desktop. On a private desktop a new window fills the output and each
+  further one does the same beside it, so the output shows one at a time,
+  the newest and then whichever was focused last; the window `focus` action
+  brings another into view, `set_size` narrows windows that must be seen
+  together, and a window its application gives a fixed size, as dialogs
+  usually are, opens at that size over the others. On the live desktop Niri
+  opens a new window at a preset column width, often half the output, so a
+  window too narrow for its task is widened with `set_size` before work
+  begins in it.
 - **Where no private desktop starts.** A request for one fails with the
   reason. Either the installation cannot run a private desktop, which
   Query's `private_desktop` capability, read from the live desktop, also
