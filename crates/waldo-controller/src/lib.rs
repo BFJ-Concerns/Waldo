@@ -8,7 +8,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use waldo_protocol::{
@@ -282,7 +282,7 @@ pub struct Controller {
     next_connection: u64,
     next_driving_session: u64,
     next_observation: u64,
-    next_desktop: u64,
+    last_desktop: u64,
     connections: BTreeSet<ConnectionId>,
     live_desktop: DesktopId,
     desktops: BTreeMap<DesktopId, DesktopSlot>,
@@ -298,7 +298,7 @@ impl Controller {
             next_connection: 1,
             next_driving_session: 1,
             next_observation: 1,
-            next_desktop: 1,
+            last_desktop: 0,
             connections: BTreeSet::new(),
             live_desktop: DesktopId::new(0),
             desktops: BTreeMap::new(),
@@ -747,12 +747,23 @@ impl Controller {
             .ok_or(LeaseError::UnknownDesktop(desktop))
     }
 
+    /// Opens a desktop under an identifier no earlier run of the controller
+    /// issued, so an identifier kept across a restart names no desktop
+    /// rather than whichever one took its number. The identifier is the
+    /// wall-clock millisecond the desktop opened at, raised past the last
+    /// one issued: desktops open far less often than once a millisecond, so
+    /// a later run's identifiers start beyond every earlier one's unless
+    /// the system clock was set back between them.
     fn open_desktop(&mut self, kind: DesktopKind, owner: Option<ConnectionId>) -> DesktopId {
-        let desktop = DesktopId::new(self.next_desktop);
-        self.next_desktop = self
-            .next_desktop
-            .checked_add(1)
-            .expect("desktop identifier space exhausted");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX));
+        self.last_desktop = now.max(
+            self.last_desktop
+                .checked_add(1)
+                .expect("desktop identifier space exhausted"),
+        );
+        let desktop = DesktopId::new(self.last_desktop);
         self.desktops.insert(desktop, DesktopSlot::new(kind, owner));
         desktop
     }
@@ -810,6 +821,32 @@ mod tests {
             frame_fingerprint: 0,
             application_frame_fingerprint: 0,
         }
+    }
+
+    #[test]
+    fn desktop_identifiers_from_an_earlier_run_name_no_desktop() {
+        let mut earlier = Controller::new(IDLE_TIMEOUT);
+        let owner = earlier.connect();
+        let mut issued = vec![earlier.live_desktop()];
+        for _ in 0..3 {
+            issued.push(earlier.open_private_desktop(owner).unwrap());
+        }
+        assert!(issued.windows(2).all(|pair| pair[0] < pair[1]));
+        // A controller restarts no sooner than its predecessor exited, and
+        // opens desktops far less often than once a millisecond; opened
+        // back to back here, the earlier run's identifiers ran a few
+        // milliseconds ahead of the clock, which the pause covers.
+        std::thread::sleep(Duration::from_millis(20));
+
+        let mut later = Controller::new(IDLE_TIMEOUT);
+        let owner = later.connect();
+        let private = later.open_private_desktop(owner).unwrap();
+
+        assert!(later.live_desktop() > *issued.last().unwrap());
+        for desktop in issued {
+            assert!(!later.desktop_states().iter().any(|state| state.id == desktop));
+        }
+        assert!(private > later.live_desktop());
     }
 
     #[test]
