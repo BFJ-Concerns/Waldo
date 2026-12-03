@@ -70,6 +70,25 @@ work there once they say so. They have already said so when their request,
 or a standing instruction of theirs, put the work on their own desktop or
 allowed the live desktop where no private one can be had.
 
+### When your private desktop ends mid-task
+
+If your private desktop's compositor stops, requests for it are refused
+with `unknown_desktop`, retryable, saying "your private desktop N has
+ended"; one sent in the moment before may instead fail with a retryable
+`backend_failure`. Within half a minute Waldo closes the desktop with
+everything launched in it. Until then, naming `private` returns the same
+refusal; wait a few seconds and try again.
+
+Once it has closed, the next request naming `private` starts a new, empty
+desktop with a new `desktop_id`. Nothing of the old one carries over: its
+applications, windows and unsaved input are gone, and its observation,
+window and element identifiers mean nothing. Launch the applications again
+into the new desktop with its `desktop_id`, then redo the work that was
+lost. If a step's outcome cannot be known — a form you submitted just as the
+desktop ended — tell the operator before repeating it. This does not move
+the task to the live desktop: the new private desktop serves it as the old
+one did.
+
 ## Control loop
 
 1. Query the desktop for its outputs, windows, focus, capability limits and

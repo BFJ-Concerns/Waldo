@@ -26,6 +26,15 @@ skill's JSON examples to the schema.
   on the operator's word, given in the request, in a standing instruction
   or in answer, because input there takes over the operator's own pointer,
   keyboard focus and clipboard.
+- **Where a private desktop ends mid-task.** Once its compositor has
+  stopped, requests for it are refused with `unknown_desktop`, retryable,
+  "your private desktop N has ended" (a request in the moment before may
+  get a retryable `backend_failure`), until the controller closes it with
+  its applications, within half a minute. The next request for `private`
+  then starts a new, empty desktop with a new identifier: the agent
+  launches its applications again and redoes the lost work there, asks the
+  operator before repeating a step whose outcome it cannot know, and stays
+  off the live desktop.
 - **The control loop.** Query, then Observe, then one coherent Act batch that
   cites the observation it was planned from, then inspect every receipt and
   the returned image, then ground the next batch on fresh evidence — the
