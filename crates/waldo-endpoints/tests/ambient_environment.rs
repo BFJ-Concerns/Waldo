@@ -25,16 +25,6 @@ const AMBIENT_REACHES: &[&str] = &[
     "wl_clipboard_rs",
 ];
 
-/// Sources that still reach their desktop through the process environment,
-/// and so can serve the live desktop only. A source leaves this list in the
-/// change that gives it the endpoints of the desktop it serves; while any
-/// remain, the service refuses to connect backends to a private desktop.
-const STILL_AMBIENT: &[&str] = &[
-    "waldo-accessibility/src/lib.rs",
-    "waldo-clipboard/src/lib.rs",
-    "waldo-clipboard/src/stable_offer.rs",
-];
-
 /// The one source that reads the process environment by design: where the
 /// service describes the live desktop it was started in.
 const LIVE_DESKTOP_SOURCE: &str = "waldo-service/src/desktop.rs";
@@ -106,20 +96,9 @@ fn only_the_listed_sources_reach_a_desktop_through_the_process_environment() {
         ambient.remove(LIVE_DESKTOP_SOURCE),
         "{LIVE_DESKTOP_SOURCE} is where the live desktop's endpoints are read"
     );
-    let listed: BTreeSet<String> = STILL_AMBIENT
-        .iter()
-        .map(|path| (*path).to_owned())
-        .collect();
-    let unlisted: Vec<_> = ambient.difference(&listed).collect();
     assert!(
-        unlisted.is_empty(),
+        ambient.is_empty(),
         "these sources reach a desktop through the process environment; give them \
-         the DesktopEndpoints of the desktop they serve: {unlisted:#?}"
-    );
-    let converted: Vec<_> = listed.difference(&ambient).collect();
-    assert!(
-        converted.is_empty(),
-        "these sources no longer read the process environment; remove them from \
-         STILL_AMBIENT: {converted:#?}"
+         the DesktopEndpoints of the desktop they serve: {ambient:#?}"
     );
 }

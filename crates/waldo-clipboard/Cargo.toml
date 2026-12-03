@@ -13,11 +13,11 @@ base64.workspace = true
 nix.workspace = true
 waldo-action = { path = "../waldo-action" }
 waldo-controller = { path = "../waldo-controller" }
+waldo-endpoints = { path = "../waldo-endpoints" }
 waldo-protocol = { path = "../waldo-protocol" }
 wayland-client.workspace = true
-wayland-protocols.workspace = true
+wayland-protocols = { workspace = true, features = ["staging"] }
 wayland-protocols-wlr.workspace = true
-wl-clipboard-rs.workspace = true
 
 [lib]
 path = "src/lib.rs"

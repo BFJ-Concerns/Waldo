@@ -40,15 +40,6 @@ use crate::{
     server::{ServiceState, enable_action_capabilities, enable_capture_capability},
 };
 
-/// The backends that still find their desktop through the process
-/// environment, which names the live desktop alone. While any is listed
-/// here, connecting a backend set to any other desktop is refused: built
-/// for a private desktop, such a backend would act on the operator's.
-/// A backend leaves this list in the change that gives it the endpoints of
-/// the desktop it serves, with its source leaving the list the endpoints
-/// crate's test keeps.
-const BACKENDS_SERVING_ONLY_THE_LIVE_DESKTOP: &[&str] = &["the clipboard", "accessibility"];
-
 /// Everything needed to see and act on one desktop.
 pub struct DesktopBackends {
     pub inspector: Arc<dyn SessionInspector>,
@@ -65,24 +56,19 @@ impl DesktopBackends {
         endpoints: &DesktopEndpoints,
         settings: &waldo_settings::Settings,
     ) -> Result<Self, ServiceError> {
-        if !BACKENDS_SERVING_ONLY_THE_LIVE_DESKTOP.is_empty() && !endpoints.is_process_environment()
-        {
-            return Err(ServiceError::BackendsNotAddressable(
-                BACKENDS_SERVING_ONLY_THE_LIVE_DESKTOP.join(", "),
-            ));
-        }
         let inspector: Arc<dyn SessionInspector> = Arc::new(NiriInspector::new(endpoints.clone()));
         let capturer: Arc<dyn ScreenCapturer> = Arc::new(Screencopy::new(endpoints.clone()));
-        let (accessibility, accessibility_failure) = match AccessibilityBackend::initialise() {
-            Ok(backend) => (Some(Arc::new(backend)), None),
-            Err(error) => (
-                None,
-                Some(format!(
-                    "AT-SPI backend initialisation failed: {}",
-                    error.message
-                )),
-            ),
-        };
+        let (accessibility, accessibility_failure) =
+            match AccessibilityBackend::initialise(endpoints) {
+                Ok(backend) => (Some(Arc::new(backend)), None),
+                Err(error) => (
+                    None,
+                    Some(format!(
+                        "AT-SPI backend initialisation failed: {}",
+                        error.message
+                    )),
+                ),
+            };
         let layout_endpoints = endpoints.clone();
         let active_layout: ActiveLayoutSource = Arc::new(move || {
             waldo_niri::active_keyboard_layout(&layout_endpoints)
@@ -202,15 +188,7 @@ impl NestedDesktops {
 
 impl PrivateDesktopHost for NestedDesktops {
     fn capability(&self) -> BackendCapability {
-        let limitation = waldo_private_desktop::limitation().or_else(|| {
-            (!BACKENDS_SERVING_ONLY_THE_LIVE_DESKTOP.is_empty()).then(|| {
-                ServiceError::BackendsNotAddressable(
-                    BACKENDS_SERVING_ONLY_THE_LIVE_DESKTOP.join(", "),
-                )
-                .to_string()
-            })
-        });
-        match limitation {
+        match waldo_private_desktop::limitation() {
             Some(limitation) => BackendCapability::unavailable(limitation),
             None => BackendCapability {
                 available: true,

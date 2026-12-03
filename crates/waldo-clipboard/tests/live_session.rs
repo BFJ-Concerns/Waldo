@@ -11,6 +11,7 @@ use std::{
 use waldo_action::ActionExecutor;
 use waldo_clipboard::{ClipboardExecutor, ClipboardSnapshot};
 use waldo_controller::{Controller, ExecutionToken};
+use waldo_endpoints::DesktopEndpoints;
 use waldo_protocol::{Action, ActionOutput, ErrorCode};
 
 static CLIPBOARD: Mutex<()> = Mutex::new(());
@@ -36,7 +37,9 @@ struct Restore {
 }
 impl Restore {
     fn new() -> Self {
-        let executor = Arc::new(ClipboardExecutor::initialise().unwrap());
+        let executor = Arc::new(
+            ClipboardExecutor::initialise(&DesktopEndpoints::from_process_environment()).unwrap(),
+        );
         let snapshot = Some(executor.snapshot().unwrap());
         Self { executor, snapshot }
     }

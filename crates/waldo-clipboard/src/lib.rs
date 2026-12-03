@@ -1,4 +1,9 @@
 //! MIME-typed clipboard execution through Wayland data-control.
+//!
+//! A [`ClipboardExecutor`] serves the clipboard of one desktop: it reaches
+//! that desktop's compositor at the Wayland socket its
+//! [`DesktopEndpoints`] name and no other, so a clipboard built for a
+//! private desktop never reads or replaces the operator's.
 
 mod stable_offer;
 
@@ -7,13 +12,10 @@ use std::{collections::HashSet, sync::Mutex};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use waldo_action::{ActionExecution, ActionExecutionFailure, ActionExecutor};
 use waldo_controller::ExecutionToken;
+use waldo_endpoints::DesktopEndpoints;
 use waldo_protocol::{
     Action, ActionOutput, ActionRoute, ClipboardPreservationId, ClipboardRepresentation,
     ConnectionId, DrivingSessionId, ErrorCode, ProtocolError,
-};
-use wl_clipboard_rs::{
-    copy::{ClipboardType as CopyClipboardType, Seat as CopySeat, clear},
-    paste::{ClipboardType, Error as PasteError, Seat, get_mime_types},
 };
 
 const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
@@ -28,22 +30,24 @@ const TEXT_MIME_TYPES: &[&str] = &[
     "TEXT",
 ];
 
-/// Returns the named Wayland seat used for the regular clipboard.
-pub fn regular_clipboard_seat() -> Result<String, ProtocolError> {
-    stable_offer::probe()
+/// Returns the named Wayland seat used for the regular clipboard of the
+/// desktop reached at `endpoints`.
+pub fn regular_clipboard_seat(endpoints: &DesktopEndpoints) -> Result<String, ProtocolError> {
+    stable_offer::probe(endpoints).map(|seat| seat.name)
 }
 
 /// Reads and owns the regular Wayland clipboard through data-control.
 #[derive(Debug)]
 pub struct ClipboardExecutor {
-    seat: String,
+    seat: stable_offer::Seat,
     preservation: Mutex<PreservationState>,
 }
 
 /// Complete bounded clipboard contents retained while a temporary paste is served.
 #[derive(Clone, Debug)]
 pub struct ClipboardSnapshot {
-    seat: String,
+    /// The seat the snapshot was read from, and so the one it restores.
+    seat: stable_offer::Seat,
     sources: Vec<(String, Vec<u8>)>,
 }
 
@@ -88,19 +92,13 @@ struct PreservationGuard {
 }
 
 impl ClipboardExecutor {
-    /// Probes the seat and data-control protocol before advertising support.
-    pub fn initialise() -> Result<Self, ProtocolError> {
-        let seat = regular_clipboard_seat()?;
-        match get_mime_types(ClipboardType::Regular, Seat::Specific(seat.as_str())) {
-            Ok(_) | Err(PasteError::ClipboardEmpty) => Ok(Self {
-                seat,
-                preservation: Mutex::new(PreservationState::default()),
-            }),
-            Err(error) => Err(ProtocolError::backend_failure(
-                format!("initialise Wayland clipboard: {error}"),
-                false,
-            )),
-        }
+    /// Probes the seat and data-control protocol of the desktop reached at
+    /// `endpoints` before advertising support.
+    pub fn initialise(endpoints: &DesktopEndpoints) -> Result<Self, ProtocolError> {
+        Ok(Self {
+            seat: stable_offer::probe(endpoints)?,
+            preservation: Mutex::new(PreservationState::default()),
+        })
     }
 
     /// Reads every advertised MIME representation for later restoration.
@@ -161,14 +159,10 @@ impl ClipboardExecutor {
         snapshot: &ClipboardSnapshot,
     ) -> Result<Option<stable_offer::Publication>, ProtocolError> {
         if snapshot.sources.is_empty() {
-            clear(
-                CopyClipboardType::Regular,
-                CopySeat::Specific(snapshot.seat.clone()),
-            )
-            .map_err(|error| {
+            stable_offer::clear(&snapshot.seat).map_err(|error| {
                 ProtocolError::backend_failure(
-                    format!("restore empty Wayland clipboard: {error}"),
-                    true,
+                    format!("restore empty Wayland clipboard: {}", error.message),
+                    error.retryable,
                 )
             })?;
             return Ok(None);
@@ -732,6 +726,7 @@ mod tests {
     use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
     use waldo_action::{ActionExecutionFailure, ActionExecutor};
     use waldo_controller::Controller;
+    use waldo_endpoints::DesktopEndpoints;
     use waldo_protocol::{
         Action, ClipboardPreservationId, ClipboardRepresentation, ConnectionId, DrivingSessionId,
         ErrorCode, ProtocolError,
@@ -750,9 +745,27 @@ mod tests {
         assert!(executor.preservation.is_poisoned());
     }
 
+    /// A seat on a desktop whose compositor does not exist, so that any
+    /// clipboard operation that reaches Wayland fails without touching a
+    /// session this test runs in.
+    fn unreachable_seat(name: &str) -> super::stable_offer::Seat {
+        super::stable_offer::Seat {
+            endpoints: DesktopEndpoints::new(
+                "/nonexistent/waldo-clipboard-test/wayland-0".into(),
+                "/nonexistent/waldo-clipboard-test/niri.sock".into(),
+                "unix:path=/nonexistent/waldo-clipboard-test/bus".into(),
+            ),
+            name: name.into(),
+        }
+    }
+
+    fn live_endpoints() -> DesktopEndpoints {
+        DesktopEndpoints::from_process_environment()
+    }
+
     fn unused_seat_executor() -> ClipboardExecutor {
         ClipboardExecutor {
-            seat: "waldo-test-seat-that-does-not-exist".into(),
+            seat: unreachable_seat("waldo-test-seat-that-does-not-exist"),
             preservation: Mutex::new(PreservationState::default()),
         }
     }
@@ -836,7 +849,7 @@ mod tests {
     #[test]
     #[ignore = "requires a live Wayland data-control session"]
     fn live_snapshot_returns_within_its_hard_deadline() {
-        let executor = ClipboardExecutor::initialise().unwrap();
+        let executor = ClipboardExecutor::initialise(&live_endpoints()).unwrap();
         let started = Instant::now();
         let _ = executor.snapshot();
         assert!(started.elapsed() < Duration::from_secs(6));
@@ -873,7 +886,7 @@ mod tests {
         }
         assert!(state.exists(), "GTK clipboard fixture did not become ready");
 
-        let executor = ClipboardExecutor::initialise().unwrap();
+        let executor = ClipboardExecutor::initialise(&live_endpoints()).unwrap();
         let started = Instant::now();
         let result = executor.snapshot();
         let elapsed = started.elapsed();
@@ -888,7 +901,7 @@ mod tests {
     #[test]
     #[ignore = "requires an empty live Wayland clipboard and temporarily owns it"]
     fn live_ordered_publication_advertises_and_restores_one_exact_generation() {
-        let executor = ClipboardExecutor::initialise().unwrap();
+        let executor = ClipboardExecutor::initialise(&live_endpoints()).unwrap();
         let original = executor.snapshot().unwrap();
         if !original.sources.is_empty() {
             return;
@@ -1231,7 +1244,7 @@ mod tests {
 
     fn guarded_executor(owner: ConnectionId, session: DrivingSessionId) -> ClipboardExecutor {
         ClipboardExecutor {
-            seat: "seat0".into(),
+            seat: unreachable_seat("seat0"),
             preservation: Mutex::new(PreservationState {
                 next_id: 1,
                 guard: Some(PreservationGuard {
@@ -1239,7 +1252,7 @@ mod tests {
                     owner,
                     session,
                     snapshot: ClipboardSnapshot {
-                        seat: "seat0".into(),
+                        seat: unreachable_seat("seat0"),
                         sources: vec![("text/plain".into(), b"not retained evidence".to_vec())],
                     },
                 }),

@@ -12,6 +12,7 @@ description = "AT-SPI accessibility observation and element actions for Waldo."
 atspi-common.workspace = true
 waldo-action = { path = "../waldo-action" }
 waldo-controller = { path = "../waldo-controller" }
+waldo-endpoints = { path = "../waldo-endpoints" }
 waldo-protocol = { path = "../waldo-protocol" }
 zbus.workspace = true
 

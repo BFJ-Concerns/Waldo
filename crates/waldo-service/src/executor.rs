@@ -90,7 +90,7 @@ impl DesktopActionExecutor {
             settings,
             VirtualPointerExecutor::initialise(endpoints.clone()),
             VirtualKeyboardExecutor::initialise(endpoints.clone(), active_layout),
-            ClipboardExecutor::initialise(),
+            ClipboardExecutor::initialise(endpoints),
         )
     }
 }
