@@ -119,6 +119,7 @@ async fn act(
     before: &Observation,
     actions: Vec<Action>,
 ) -> ActResult {
+    let action_count = actions.len();
     let reply = request(
         client,
         ClientMessage::Act {
@@ -134,10 +135,12 @@ async fn act(
     let ServerMessage::Acted { result, .. } = reply else {
         panic!("Act failed: {reply:?}");
     };
+    assert_eq!(result.receipts.len(), action_count, "{result:?}");
     for receipt in &result.receipts {
         assert_eq!(receipt.status, ReceiptStatus::Executed, "{receipt:?}");
     }
     assert_eq!(result.first_not_executed, None);
+    assert_eq!(result.stop_reason, waldo_protocol::StopReason::Completed);
     result
 }
 
@@ -145,6 +148,7 @@ struct Probe {
     name: &'static str,
     colour: [u8; 3],
     key: &'static str,
+    position: LogicalPoint,
     log: PathBuf,
 }
 
@@ -176,6 +180,23 @@ impl Probe {
 
     fn input(&self) -> String {
         fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    fn expected_input(&self) -> String {
+        let LogicalPoint { x, y } = self.position;
+        format!(
+            "press 1 {x:.0} {y:.0}\nrelease 1 {x:.0} {y:.0}\nkey {}\n",
+            self.key
+        )
+    }
+
+    async fn assert_native_clipboard(&self) {
+        fs::write(self.log.with_extension("read-clipboard"), []).unwrap();
+        let contents = eventually(self.name, || {
+            fs::read_to_string(self.log.with_extension("clipboard")).ok()
+        })
+        .await;
+        assert_eq!(contents, self.name, "native clipboard on {}", self.name);
     }
 
     async fn descendant(&self) -> u32 {
@@ -233,7 +254,7 @@ impl Probe {
     fn actions(&self, gate: u32) -> Vec<Action> {
         vec![
             Action::PointerClick {
-                position: LogicalPoint { x: 300.0, y: 300.0 },
+                position: self.position,
                 button: PointerButton::Primary,
                 count: 1,
             },
@@ -407,15 +428,16 @@ async fn real_backends_address_three_nested_desktops_independently() {
     spec.output_height = 600;
     let ambient = PrivateDesktop::start(&spec).unwrap();
     let [a, b, c, outside] = [
-        ("Waldo probe crimson", [220, 0, 0], "a"),
-        ("Waldo probe green", [0, 200, 0], "b"),
-        ("Waldo probe blue", [0, 0, 220], "c"),
-        ("Waldo probe ambient", [180, 90, 0], "d"),
+        ("Waldo probe crimson", [220, 0, 0], "a", 300.0, 300.0),
+        ("Waldo probe green", [0, 200, 0], "b", 600.0, 450.0),
+        ("Waldo probe blue", [0, 0, 220], "c", 900.0, 600.0),
+        ("Waldo probe ambient", [180, 90, 0], "d", 0.0, 0.0),
     ]
-    .map(|(name, colour, key)| Probe {
+    .map(|(name, colour, key, x, y)| Probe {
         name,
         colour,
         key,
+        position: LogicalPoint { x, y },
         log: root.0.join(key),
     });
     let mut ambient_command = outside.program(&ambient, "ambient");
@@ -506,35 +528,55 @@ async fn real_backends_address_three_nested_desktops_independently() {
     let outside_frame = outside_setup.observation.unwrap();
     assert!(outside.input().is_empty());
 
-    // Every batch performs real input, then waits on the same process. It
-    // cannot finish before all three applications have seen their own input.
-    let mut gate = Process(
-        Command::new("cat")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let pid = gate.0.id();
-    let (a_result, b_result, c_result, ()) = tokio::join!(
-        act(&mut first, &frame_a, a.actions(pid)),
-        act(&mut second, &frame_b, b.actions(pid)),
-        act(&mut third, &frame_c, c.actions(pid)),
-        async {
-            eventually(
-                "input on all three desktops while batches are in flight",
-                || {
-                    [&a, &b, &c]
-                        .iter()
-                        .all(|probe| probe.input() == format!("click\nkey {}\n", probe.key))
-                        .then_some(())
-                },
-            )
-            .await;
-            drop(gate.0.stdin.take());
-            assert!(gate.wait().await.success());
+    // Hold the final actions until all three batches are pending, then
+    // release two and leave the third waiting on its own process.
+    let start_gate = || {
+        Process(
+            Command::new("cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let mut pair_gate = start_gate();
+    let mut blue_gate = start_gate();
+    let (a_result, b_result, c_result) = {
+        let a_batch = act(&mut first, &frame_a, a.actions(pair_gate.0.id()));
+        let b_batch = act(&mut second, &frame_b, b.actions(pair_gate.0.id()));
+        let c_batch = act(&mut third, &frame_c, c.actions(blue_gate.0.id()));
+        tokio::pin!(a_batch, b_batch, c_batch);
+        tokio::select! {
+            biased;
+            result = &mut a_batch => panic!("crimson batch answered before release: {result:?}"),
+            result = &mut b_batch => panic!("green batch answered before release: {result:?}"),
+            result = &mut c_batch => panic!("blue batch answered before release: {result:?}"),
+            () = async {
+                eventually("press, release and key on all three desktops", || {
+                    [&a, &b, &c].iter().all(|probe| probe.input().lines().count() >= 3).then_some(())
+                }).await;
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            } => {}
         }
-    );
+        for probe in [&a, &b, &c] {
+            assert_eq!(
+                probe.input(),
+                probe.expected_input(),
+                "input on {}",
+                probe.name
+            );
+        }
+        drop(pair_gate.0.stdin.take());
+        assert!(pair_gate.wait().await.success());
+        let (a_result, b_result) = tokio::select! {
+            biased;
+            result = &mut c_batch => panic!("blue batch answered while its gate was held: {result:?}"),
+            results = async { tokio::join!(a_batch, b_batch) } => results,
+        };
+        drop(blue_gate.0.stdin.take());
+        assert!(blue_gate.wait().await.success());
+        (a_result, b_result, c_batch.await)
+    };
     assert!(
         outside.input().is_empty(),
         "input reached the ambient desktop"
@@ -552,6 +594,13 @@ async fn real_backends_address_three_nested_desktops_independently() {
         assert_eq!(after.desktop_id, before.desktop_id);
         probe.assert_frame(after);
     }
+    // GTK reads each compositor's clipboard independently of Waldo.
+    tokio::join!(
+        a.assert_native_clipboard(),
+        b.assert_native_clipboard(),
+        c.assert_native_clipboard(),
+        outside.assert_native_clipboard(),
+    );
     tokio::join!(
         assert_clipboard(&mut first, &after_a, &a),
         assert_clipboard(&mut second, &after_b, &b),

@@ -565,12 +565,15 @@ fn become_program(command: Vec<OsString>, environment: &LaunchEnvironment) -> Cl
 }
 
 /// Whether a value [`execute`] returned records a failed request: a
-/// protocol error, a batch that did not complete, or a transport failure
-/// inside a composed result. The CLI exits unsuccessfully for these after
+/// protocol error, a batch that did not complete, unfinished cleanup, or
+/// a transport failure inside a composed result. The CLI exits unsuccessfully for these after
 /// printing the whole value.
 pub fn reports_failure(value: &Value) -> bool {
     match value["type"].as_str() {
         Some("error") => true,
+        Some("stopped" | "handed_over" | "desktop_ended") => {
+            !value["result"]["cleanup_limitation"].is_null()
+        }
         Some("acted") => {
             value["result"]["stop_reason"] != "completed"
                 || !value["result"]["completion_error"].is_null()
@@ -755,6 +758,32 @@ mod tests {
         assert!(super::reports_failure(
             &json!({"type": "act_handover", "act": acted("completed"), "handover": lost})
         ));
+    }
+
+    #[test]
+    fn unfinished_cleanup_fails_direct_and_composed_requests() {
+        use serde_json::json;
+
+        for kind in ["stopped", "handed_over", "desktop_ended"] {
+            let mut reply = json!({"type": kind, "result": {}});
+            assert!(!super::reports_failure(&reply));
+            reply["result"]["cleanup_limitation"] = json!("cleanup incomplete");
+            assert!(super::reports_failure(&reply));
+            let composed = match kind {
+                "stopped" => json!({
+                    "type": "act_stop",
+                    "act": {"type": "acted", "result": {"stop_reason": "cancelled"}},
+                    "stop": reply
+                }),
+                "handed_over" => json!({
+                    "type": "act_handover",
+                    "act": {"type": "acted", "result": {"stop_reason": "completed"}},
+                    "handover": reply
+                }),
+                _ => continue,
+            };
+            assert!(super::reports_failure(&composed));
+        }
     }
 
     #[test]

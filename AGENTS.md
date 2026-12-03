@@ -12,7 +12,8 @@ behaviour they describe.
 
 `scripts/gate` is the repository's quality gate: formatting, `cargo check`,
 Clippy with warnings denied, `systemd-analyze --user verify` on the service
-file, `cargo test --workspace`, and the Python launcher tests under
+file, `cargo test --workspace`, five private desktop tests when their
+prerequisites are available, and the Python launcher tests under
 `scripts/tests`. CI runs it as `scripts/gate --all`, which runs every stage
 and reports every failure rather than stopping at the first, on every push
 and pull request, and every pull request — documentation included — is
@@ -21,9 +22,11 @@ as passed, when the session variables they check are missing —
 `NIRI_SOCKET`, `WAYLAND_DISPLAY` or the D-Bus session bus, depending on the
 test — so a run where those are missing, as on CI, does not exercise them;
 run the gate inside the Niri session. The opt-in clipboard tests need a
-live Niri session with an empty clipboard. The opt-in private desktop
-tests use disposable nested sessions and need no live desktop. Run
-each group with the commands in [Development](docs/development.md).
+live Niri session with an empty clipboard. The private desktop tests use
+disposable nested sessions and need no live desktop. The gate names each
+omitted private desktop test and its missing prerequisite.
+[Development](docs/development.md) gives commands for running the clipboard
+and private desktop tests directly.
 Live-session tests that need a controller start their own on a private
 socket. Those that need a fixture window open it on the live desktop.
 

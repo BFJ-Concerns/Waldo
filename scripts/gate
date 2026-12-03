@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# The repository's quality gate: every check CI runs, in one command, so a
-# contributor sees locally exactly what a push will see. Exit status is
+# The repository's quality gate, also used by CI. Exit status is
 # non-zero when any stage fails. Stages run in order and the first failure
 # stops the run; pass --all to run every stage regardless and report at the
 # end, which is how CI runs it so one red stage never hides another. Pass
@@ -72,12 +71,67 @@ verify_service_file() {
     return "$status"
 }
 
+private_desktop_test() {
+    local name="$1" missing="$2"
+    shift 2
+    if [[ -n "$missing" ]]; then
+        printf 'Omitted %s (%s)\n' "$name" "$missing"
+    else
+        stage "$name" cargo test "$@" "$name" -- --ignored --exact
+    fi
+}
+
+test_private_desktops() {
+    local niri="" runtime="" gtk="" gtk_runtime program services
+    local -a missing=()
+    if ! type -P niri >/dev/null; then
+        niri="missing niri on PATH"
+    fi
+    for program in niri Xvfb dbus-daemon systemd-run systemctl busctl dbus-run-session; do
+        if ! type -P "$program" >/dev/null; then
+            missing+=("$program")
+        fi
+    done
+    if (( ${#missing[@]} )); then
+        runtime="missing on PATH: ${missing[*]}"
+    elif ! env -u DBUS_SESSION_BUS_ADDRESS busctl --user --timeout=2s \
+        status org.freedesktop.systemd1 >/dev/null 2>&1; then
+        runtime="systemd user manager unavailable"
+    elif ! services=$(dbus-run-session -- busctl --user --timeout=2s call \
+        org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ListActivatableNames); then
+        runtime="could not inspect the private D-Bus session"
+    elif [[ "$services" != *'"org.a11y.Bus"'* ]]; then
+        runtime="AT-SPI org.a11y.Bus service unavailable on a private D-Bus session"
+    fi
+    # Checking the typelib does not initialise GTK or open a display.
+    if ! python3 -c 'import gi; gi.require_version("Gtk", "4.0")' >/dev/null 2>&1; then
+        gtk="Python 3 with PyGObject and GTK 4 unavailable"
+    fi
+
+    gtk_runtime="${runtime:-$gtk}"
+    if [[ -n "$runtime" && -n "$gtk" ]]; then
+        gtk_runtime="$runtime, $gtk"
+    fi
+
+    private_desktop_test runtime::tests::the_nested_compositor_accepts_its_configuration \
+        "$niri" -p waldo-private-desktop --lib
+    private_desktop_test independent_desktops_have_a_seat_output_and_buses_and_end_their_applications \
+        "$gtk_runtime" -p waldo-private-desktop --test nested
+    private_desktop_test failed_start_removes_its_runtime_directory \
+        "$runtime" -p waldo-private-desktop --test nested
+    private_desktop_test real_backends_address_three_nested_desktops_independently \
+        "$gtk_runtime" -p waldo-service --test nested_service
+    private_desktop_test server::tests::idle_reaper_ends_the_desktop_and_its_application \
+        "$runtime" -p waldo-service --lib
+}
+
 stage "cargo fmt --check" cargo fmt --all --check
 stage "cargo check" cargo check --workspace --all-targets
 stage "clippy (warnings denied)" cargo clippy --workspace --all-targets -- -D warnings
 stage "systemd-analyze verify" verify_service_file
 if [[ "$check_only" == false ]]; then
     stage "cargo test" cargo test --workspace
+    test_private_desktops
     stage "Python launcher tests" python3 -m unittest discover -s scripts/tests -v
 fi
 

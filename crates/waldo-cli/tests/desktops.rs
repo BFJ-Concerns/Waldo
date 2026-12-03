@@ -134,7 +134,7 @@ impl RunningPrivateDesktop for RecordedDesktop {
 
     fn end(self: Box<Self>) -> Option<String> {
         self.ended.lock().unwrap().push(self.output.clone());
-        None
+        (self.output == "PRIVATE-1").then(|| "process remains".into())
     }
 }
 
@@ -195,9 +195,19 @@ async fn the_operator_lists_works_on_screenshots_and_ends_private_desktops() {
     )
     .unwrap();
 
-    // An invocation naming no desktop is refused rather than sent to one,
-    // whether the request is a Query, an Observe document or a raw
-    // message, and leaves no private desktop behind.
+    // Refused invocations leave the private desktop inventory empty.
+    let batch = directory.join("act.json");
+    fs::write(
+        &batch,
+        r#"{"observation_id":1,"actions":[],"verification":[]}"#,
+    )
+    .unwrap();
+    let raw_query = directory.join("raw-query.json");
+    fs::write(
+        &raw_query,
+        r#"{"type":"query","request_id":2,"request":{"include_windows":false}}"#,
+    )
+    .unwrap();
     let raw = directory.join("raw-observe.json");
     fs::write(
         &raw,
@@ -207,7 +217,14 @@ async fn the_operator_lists_works_on_screenshots_and_ends_private_desktops() {
     for arguments in [
         vec!["query"],
         vec!["observe", observe.to_str().unwrap()],
+        vec![
+            "act",
+            batch.to_str().unwrap(),
+            "--observe",
+            observe.to_str().unwrap(),
+        ],
         vec!["send", raw.to_str().unwrap()],
+        vec!["send", raw_query.to_str().unwrap()],
     ] {
         let (ok, refused) = waldo(&socket, &arguments).await;
         assert!(!ok, "{arguments:?} was sent: {refused}");
@@ -272,18 +289,19 @@ async fn the_operator_lists_works_on_screenshots_and_ends_private_desktops() {
         0o600
     );
 
-    // Ending it ends its processes, and it is no longer listed or served.
-    let (ok, ended_result) = waldo(&socket, &["end-desktop", &named]).await;
+    // The second desktop can end while the first is still served.
+    let (ok, ended_result) = waldo(&socket, &["end-desktop", &second_named]).await;
     assert!(ok, "{ended_result}");
     assert_eq!(ended_result["type"], "desktop_ended");
-    assert_eq!(*ended.lock().unwrap(), ["PRIVATE-1"]);
+    assert_eq!(ended_result["result"]["desktop_id"], second);
+    assert_eq!(*ended.lock().unwrap(), ["PRIVATE-2"]);
     let (_, listed) = waldo(&socket, &["desktops"]).await;
-    assert_eq!(private_ids(&listed), [second]);
+    assert_eq!(private_ids(&listed), [desktop_id]);
     let (ok, refused) = waldo(
         &socket,
         &[
             "screenshot",
-            &named,
+            &second_named,
             directory.join("gone.png").to_str().unwrap(),
         ],
     )
@@ -292,9 +310,18 @@ async fn the_operator_lists_works_on_screenshots_and_ends_private_desktops() {
     assert_eq!(refused["error"]["code"], "unknown_desktop");
     assert!(!directory.join("gone.png").exists());
 
+    let (ok, ended_result) = waldo(&socket, &["end-desktop", &named]).await;
+    assert!(!ok, "{ended_result}");
+    assert_eq!(ended_result["type"], "desktop_ended");
+    assert_eq!(ended_result["result"]["desktop_id"], desktop_id);
+    assert_eq!(
+        ended_result["result"]["cleanup_limitation"],
+        "process remains"
+    );
+
     shutdown_tx.send(()).unwrap();
     task.await.unwrap().unwrap();
-    assert_eq!(*ended.lock().unwrap(), ["PRIVATE-1", "PRIVATE-2"]);
+    assert_eq!(*ended.lock().unwrap(), ["PRIVATE-2", "PRIVATE-1"]);
     fs::remove_dir_all(directory).unwrap();
 }
 

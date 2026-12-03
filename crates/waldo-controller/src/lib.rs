@@ -497,7 +497,8 @@ impl Controller {
         self.connections.contains(&connection)
     }
 
-    /// Disconnects a client and releases any driving authority bound to it.
+    /// Disconnects a client and releases its leases that have no ending
+    /// in progress. An ending in progress keeps its lease until it finishes.
     pub fn disconnect(&mut self, connection: ConnectionId) -> Result<(), LeaseError> {
         if !self.connections.remove(&connection) {
             return Err(LeaseError::UnknownConnection(connection));
