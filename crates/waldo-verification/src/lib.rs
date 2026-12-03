@@ -4,6 +4,7 @@ mod conformance;
 mod fixture;
 mod private_root;
 mod run;
+mod saved_corpus;
 mod topology;
 
 pub use conformance::{
@@ -26,6 +27,7 @@ pub use run::{
     EvidenceDigest, EvidenceKind, FixtureIdentity, RunRecord, RunRecordError,
     SensitiveEvidenceManifest, VerificationIdentity, is_sha256_digest,
 };
+pub use saved_corpus::saved_corpus_directory_name;
 pub use topology::{
     TopologyError, TopologyOutput, TopologyPixelSize, TopologyRect, TopologySnapshot,
     TopologyTransform, capture_niri_topology,

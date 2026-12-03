@@ -196,5 +196,5 @@ fn published_schema_names_every_top_level_operation() {
         .unwrap();
     assert!(description.contains("bounded sampling"), "{description}");
     assert!(description.contains("completion_evidence"), "{description}");
-    assert_eq!(schema["schema_major"], 2);
+    assert_eq!(schema["schema_major"], waldo_protocol::SCHEMA_MAJOR_VERSION);
 }

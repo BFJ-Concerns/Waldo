@@ -428,9 +428,10 @@ impl FinalCampaignRecord {
                 "a final campaign requires final evidence and settled binding shapes".to_owned(),
             ));
         }
-        if self.corpus_schema_major != 2 {
+        if self.corpus_schema_major != waldo_protocol::SCHEMA_MAJOR_VERSION {
             return Err(ConformanceRecordError(format!(
-                "the final campaign must consume the v2 saved corpus, not schema major {}",
+                "the final campaign must consume the v{} saved corpus, not schema major {}",
+                waldo_protocol::SCHEMA_MAJOR_VERSION,
                 self.corpus_schema_major
             )));
         }
