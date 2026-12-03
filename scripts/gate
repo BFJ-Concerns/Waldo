@@ -4,7 +4,8 @@
 # stops the run; pass --all to run every stage regardless and report at the
 # end, which is how CI runs it so one red stage never hides another. Pass
 # --check to run the static stages only (everything but the test suite), the
-# minutes-cheap check to repeat while iterating on a change.
+# minutes-cheap check to repeat while iterating on a change. Pass
+# --private-desktops to run only the disposable private desktop tests.
 #
 # Live-session tests (screencopy, Niri IPC, virtual input, clipboard, AT-SPI)
 # skip themselves when no graphical session is present; run this inside the
@@ -15,16 +16,23 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
 run_all=false
 check_only=false
+private_only=false
 for arg in "$@"; do
     case "$arg" in
         --all) run_all=true ;;
         --check) check_only=true ;;
+        --private-desktops) private_only=true ;;
         *)
-            printf 'usage: scripts/gate [--all] [--check]\n' >&2
+            printf 'usage: scripts/gate [--all] [--check | --private-desktops]\n' >&2
             exit 2
             ;;
     esac
 done
+
+if [[ "$check_only" == true && "$private_only" == true ]]; then
+    printf 'usage: scripts/gate [--all] [--check | --private-desktops]\n' >&2
+    exit 2
+fi
 
 failed=()
 stage() {
@@ -71,50 +79,121 @@ verify_service_file() {
     return "$status"
 }
 
+run_one_private_desktop_test() {
+    local name="$1" output
+    shift
+    if ! output=$(cargo test --color never "$@" "$name" -- --ignored --exact); then
+        printf '%s\n' "$output"
+        return 1
+    fi
+    printf '%s\n' "$output"
+    if [[ "$output" != *"test $name ... ok"* ]]; then
+        printf 'Expected the ignored test %s to run and pass.\n' "$name" >&2
+        return 1
+    fi
+}
+
 private_desktop_test() {
     local name="$1" missing="$2"
     shift 2
     if [[ -n "$missing" ]]; then
         printf 'Omitted %s (%s)\n' "$name" "$missing"
     else
-        stage "$name" cargo test "$@" "$name" -- --ignored --exact
+        stage "$name" run_one_private_desktop_test "$name" "$@"
     fi
 }
 
-test_private_desktops() {
-    local niri="" runtime="" gtk="" gtk_runtime program services
+missing_programs() {
+    local program
     local -a missing=()
-    if ! type -P niri >/dev/null; then
-        niri="missing niri on PATH"
-    fi
-    for program in niri Xvfb dbus-daemon systemd-run systemctl busctl dbus-run-session; do
+    for program in "$@"; do
         if ! type -P "$program" >/dev/null; then
             missing+=("$program")
         fi
     done
     if (( ${#missing[@]} )); then
-        runtime="missing on PATH: ${missing[*]}"
-    elif ! env -u DBUS_SESSION_BUS_ADDRESS busctl --user --timeout=2s \
-        status org.freedesktop.systemd1 >/dev/null 2>&1; then
-        runtime="systemd user manager unavailable"
-    elif ! services=$(dbus-run-session -- busctl --user --timeout=2s call \
-        org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ListActivatableNames); then
-        runtime="could not inspect the private D-Bus session"
-    elif [[ "$services" != *'"org.a11y.Bus"'* ]]; then
-        runtime="AT-SPI org.a11y.Bus service unavailable on a private D-Bus session"
+        printf 'missing on PATH: %s' "${missing[*]}"
     fi
-    # Checking the typelib does not initialise GTK or open a display.
-    if ! python3 -c 'import gi; gi.require_version("Gtk", "4.0")' >/dev/null 2>&1; then
-        gtk="Python 3 with PyGObject and GTK 4 unavailable"
-    fi
+}
 
-    gtk_runtime="${runtime:-$gtk}"
-    if [[ -n "$runtime" && -n "$gtk" ]]; then
-        gtk_runtime="$runtime, $gtk"
+# Print what is missing. A failed probe is a gate error.
+private_desktop_bus_prerequisites() (
+    local names bus address pid
+    if [[ ! -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus" ]]; then
+        printf 'systemd user bus socket unavailable'
+        return 0
     fi
+    if ! names=$(env -u DBUS_SESSION_BUS_ADDRESS busctl --user --timeout=10s call \
+        org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ListNames); then
+        printf 'Could not inspect the systemd user bus.\n' >&2
+        return 1
+    fi
+    if [[ "$names" != *'"org.freedesktop.systemd1"'* ]]; then
+        printf 'systemd user manager unavailable'
+        return 0
+    fi
+    # Ask a disposable bus which services it can activate without
+    # activating any of them or consulting the live session.
+    if ! bus=$(dbus-daemon --session --fork --print-address=1 --print-pid=1); then
+        printf 'Could not start the prerequisite probe bus.\n' >&2
+        return 1
+    fi
+    address=${bus%$'\n'*}
+    pid=${bus##*$'\n'}
+    if [[ ! "$pid" =~ ^[1-9][0-9]*$ || "$address" != unix:* ]]; then
+        printf 'Unexpected address or PID from the prerequisite probe bus.\n' >&2
+        return 1
+    fi
+    local status=0
+    names=$(busctl --address="$address" --timeout=10s call org.freedesktop.DBus \
+        /org/freedesktop/DBus org.freedesktop.DBus ListActivatableNames) || status=$?
+    kill "$pid" || return 1
+    if (( status != 0 )); then
+        printf 'Could not inspect services on the prerequisite probe bus.\n' >&2
+        return 1
+    fi
+    if [[ "$names" != *'"org.a11y.Bus"'* ]]; then
+        printf 'AT-SPI org.a11y.Bus service unavailable on a private D-Bus session'
+    fi
+)
+
+private_desktop_gtk_prerequisites() {
+    local status=0
+    python3 - <<'PYTHON' || status=$?
+import sys
+
+try:
+    import gi
+    gi.require_version("Gtk", "4.0")
+except (ModuleNotFoundError, ValueError):
+    sys.exit(3)
+PYTHON
+    case "$status" in
+        0) ;;
+        3) printf 'Python 3 with PyGObject and GTK 4 unavailable' ;;
+        *) return "$status" ;;
+    esac
+}
+
+test_private_desktops() {
+    local niri compositor bus gtk runtime gtk_runtime
+    niri=$(missing_programs niri)
+    compositor=$(missing_programs niri Xvfb)
+    bus=$(missing_programs dbus-daemon systemd-run systemctl busctl)
+    if [[ -z "$bus" ]]; then
+        bus=$(private_desktop_bus_prerequisites) || return 1
+    fi
+    runtime="${compositor}${compositor:+${bus:+; }}${bus}"
+    gtk=$(missing_programs python3)
+    if [[ -z "$gtk" && -z "$runtime" ]]; then
+        gtk=$(private_desktop_gtk_prerequisites) || return 1
+    fi
+    gtk_runtime="${runtime:-$gtk}"
 
     private_desktop_test runtime::tests::the_nested_compositor_accepts_its_configuration \
         "$niri" -p waldo-private-desktop --lib
+    private_desktop_test runtime::tests::the_accessibility_check_answers_either_way_and_leaves_nothing_behind \
+        "$bus" -p waldo-private-desktop --lib
     private_desktop_test independent_desktops_have_a_seat_output_and_buses_and_end_their_applications \
         "$gtk_runtime" -p waldo-private-desktop --test nested
     private_desktop_test failed_start_removes_its_runtime_directory \
@@ -123,16 +202,22 @@ test_private_desktops() {
         "$gtk_runtime" -p waldo-service --test nested_service
     private_desktop_test server::tests::idle_reaper_ends_the_desktop_and_its_application \
         "$runtime" -p waldo-service --lib
+    private_desktop_test a_desktop_whose_compositor_died_is_closed_and_its_owner_given_a_new_one \
+        "$runtime" -p waldo-service --test private_desktop_failure
 }
 
-stage "cargo fmt --check" cargo fmt --all --check
-stage "cargo check" cargo check --workspace --all-targets
-stage "clippy (warnings denied)" cargo clippy --workspace --all-targets -- -D warnings
-stage "systemd-analyze verify" verify_service_file
-if [[ "$check_only" == false ]]; then
-    stage "cargo test" cargo test --workspace
-    test_private_desktops
-    stage "Python launcher tests" python3 -m unittest discover -s scripts/tests -v
+if [[ "$private_only" == true ]]; then
+    stage "private desktop tests" test_private_desktops
+else
+    stage "cargo fmt --check" cargo fmt --all --check
+    stage "cargo check" cargo check --workspace --all-targets
+    stage "clippy (warnings denied)" cargo clippy --workspace --all-targets -- -D warnings
+    stage "systemd-analyze verify" verify_service_file
+    if [[ "$check_only" == false ]]; then
+        stage "cargo test" cargo test --workspace
+        stage "private desktop tests" test_private_desktops
+        stage "Python launcher tests" python3 -m unittest discover -s scripts/tests -v
+    fi
 fi
 
 if [[ ${#failed[@]} -gt 0 ]]; then
@@ -141,6 +226,8 @@ if [[ ${#failed[@]} -gt 0 ]]; then
 fi
 if [[ "$check_only" == true ]]; then
     printf '\nCheck stages passed; the test suite was not run.\n'
+elif [[ "$private_only" == true ]]; then
+    printf '\nPrivate desktop stage passed.\n'
 else
     printf '\nGate passed.\n'
 fi

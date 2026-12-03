@@ -824,6 +824,224 @@ mod tests {
         );
     }
 
+    mod stop_order {
+        use std::{
+            future::{Future, poll_fn},
+            pin::{Pin, pin},
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+            task::Poll,
+            time::Duration,
+        };
+
+        use waldo_action::{ActionExecution, ActionExecutionFailure, ActionExecutor};
+        use waldo_controller::ExecutionToken;
+        use waldo_niri::UnavailableInspector;
+        use waldo_protocol::{
+            Action, BackendCapability, ClientMessage, DesktopSelector, EndDesktopRequest,
+            LaunchEnvironment, ProtocolError, ReleasedSession, RequestId, ServerMessage,
+            StopRequest,
+        };
+
+        use super::super::{
+            DesktopBackends, NoPrivateDesktops, PrivateDesktopHost, ServiceState, dispatch,
+        };
+        use crate::desktop::{RunningPrivateDesktop, StoodUpDesktop};
+
+        #[derive(Default)]
+        struct ReleaseCount(AtomicUsize);
+
+        impl ActionExecutor for ReleaseCount {
+            fn execute(
+                &self,
+                _action: &Action,
+                _cancellation: &ExecutionToken,
+            ) -> Result<ActionExecution, ActionExecutionFailure> {
+                unreachable!("these tests hold the execution before it dispatches input")
+            }
+
+            fn release_all(&self) -> Option<String> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+
+        fn backends(releases: &Arc<ReleaseCount>) -> DesktopBackends {
+            let mut backends =
+                DesktopBackends::inspection_only(Arc::new(UnavailableInspector::new("test only")));
+            backends.executor = releases.clone();
+            backends
+        }
+
+        struct TestHost(Arc<ReleaseCount>);
+
+        impl PrivateDesktopHost for TestHost {
+            fn capability(&self) -> BackendCapability {
+                BackendCapability {
+                    available: true,
+                    version: None,
+                    limitation: None,
+                }
+            }
+
+            fn stand_up(&self) -> Result<StoodUpDesktop, ProtocolError> {
+                Ok(StoodUpDesktop {
+                    backends: backends(&self.0),
+                    running: Box::new(TestDesktop),
+                })
+            }
+        }
+
+        struct TestDesktop;
+
+        impl RunningPrivateDesktop for TestDesktop {
+            fn launch_environment(&self) -> LaunchEnvironment {
+                unreachable!("this test launches no applications")
+            }
+
+            fn adopt_launched(&self, _process: u32) -> std::io::Result<()> {
+                unreachable!("this test launches no applications")
+            }
+
+            fn end(self: Box<Self>) -> Option<String> {
+                None
+            }
+        }
+
+        fn stop_request() -> ClientMessage {
+            ClientMessage::Stop {
+                request_id: RequestId::new(1),
+                request: StopRequest::default(),
+            }
+        }
+
+        async fn assert_pending(mut response: Pin<&mut impl Future>) {
+            poll_fn(|cx| {
+                assert!(
+                    response.as_mut().poll(cx).is_pending(),
+                    "controller replied before the lease could finish"
+                );
+                Poll::Ready(())
+            })
+            .await;
+        }
+
+        async fn assert_stopped(
+            response: impl Future<Output = ServerMessage>,
+            lease: ReleasedSession,
+        ) {
+            let response = tokio::time::timeout(Duration::from_secs(5), response)
+                .await
+                .expect("Stop did not finish");
+            let ServerMessage::Stopped { result, .. } = response else {
+                panic!("Stop failed: {response:?}");
+            };
+            assert_eq!(result.released_sessions, [lease]);
+        }
+
+        #[tokio::test]
+        async fn stop_waits_for_a_lease_already_ending_with_its_desktop() {
+            let releases = Arc::new(ReleaseCount::default());
+            let state = ServiceState::new(
+                Duration::from_secs(30),
+                backends(&Arc::new(ReleaseCount::default())),
+                Arc::new(TestHost(releases.clone())),
+            );
+            let owner = state.controller.lock().await.connect();
+            let operator = state.controller.lock().await.connect();
+            let desktop_id = state
+                .select_desktop(Some(DesktopSelector::Private), owner)
+                .await
+                .unwrap()
+                .id;
+            let act = state
+                .controller
+                .lock()
+                .await
+                .begin_execution(desktop_id, owner, state.elapsed())
+                .unwrap();
+
+            let mut end = pin!(dispatch(
+                ClientMessage::EndDesktop {
+                    request_id: RequestId::new(2),
+                    request: EndDesktopRequest { desktop_id },
+                },
+                &state,
+                operator,
+                0,
+                None,
+            ));
+            assert_pending(end.as_mut()).await;
+            assert!(act.cancellation().is_cancelled());
+
+            let mut stop = pin!(dispatch(stop_request(), &state, owner, 0, None));
+            assert_pending(stop.as_mut()).await;
+            assert_eq!(releases.0.load(Ordering::Relaxed), 0);
+
+            state.finish_execution(owner).await;
+            let ended = tokio::time::timeout(Duration::from_secs(5), end)
+                .await
+                .expect("EndDesktop did not finish");
+            assert!(matches!(
+                ended,
+                ServerMessage::DesktopEnded { result, .. } if result.desktop_id == desktop_id
+            ));
+            assert_stopped(
+                stop,
+                ReleasedSession {
+                    desktop_id,
+                    driving_session: act.session().id(),
+                },
+            )
+            .await;
+            assert_eq!(releases.0.load(Ordering::Relaxed), 1);
+        }
+
+        #[tokio::test]
+        async fn a_stop_meeting_an_act_that_fails_validation_leaves_the_desktop_drivable() {
+            let releases = Arc::new(ReleaseCount::default());
+            let state = ServiceState::new(
+                Duration::from_secs(30),
+                backends(&releases),
+                Arc::new(NoPrivateDesktops::new("test only")),
+            );
+            let (owner, desktop_id, act) = {
+                let mut controller = state.controller.lock().await;
+                let owner = controller.connect();
+                let desktop_id = controller.live_desktop();
+                let act = controller
+                    .begin_execution(desktop_id, owner, state.elapsed())
+                    .unwrap();
+                (owner, desktop_id, act)
+            };
+            let mut stop = pin!(dispatch(stop_request(), &state, owner, 0, None));
+            assert_pending(stop.as_mut()).await;
+            assert!(act.cancellation().is_cancelled());
+            assert_eq!(releases.0.load(Ordering::Relaxed), 0);
+
+            // This is the same abort Act uses when grounding validation fails.
+            state.abort_execution(owner, act.acquired_lease()).await;
+            assert_stopped(
+                stop,
+                ReleasedSession {
+                    desktop_id,
+                    driving_session: act.session().id(),
+                },
+            )
+            .await;
+            assert_eq!(releases.0.load(Ordering::Relaxed), 1);
+            let mut controller = state.controller.lock().await;
+            assert!(controller.driving_session(desktop_id).is_none());
+            assert!(
+                controller
+                    .begin_execution(desktop_id, owner, state.elapsed())
+                    .is_ok()
+            );
+        }
+    }
+
     #[tokio::test]
     #[ignore = "requires Niri, Xvfb, AT-SPI and a systemd user manager"]
     async fn idle_reaper_ends_the_desktop_and_its_application() {

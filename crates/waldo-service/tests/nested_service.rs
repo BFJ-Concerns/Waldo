@@ -25,6 +25,11 @@ const PROBE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/desktop_probe.py"
 );
+const FIXTURE_DEADLINE: Duration = Duration::from_secs(30);
+// A held process can span input on all three desktops and the first two
+// replies. Keep the request deadline beyond the predicate deadline.
+const PROCESS_GATE_TIMEOUT_MS: u32 = 120_000;
+const REQUEST_DEADLINE: Duration = Duration::from_secs(150);
 const CLIPBOARD_MIME: &str = "text/plain;charset=utf-8";
 
 struct TestDirectory(PathBuf);
@@ -51,7 +56,7 @@ impl Drop for Process {
 }
 
 async fn eventually<T>(description: &str, mut check: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + FIXTURE_DEADLINE;
     loop {
         if let Some(value) = check() {
             return value;
@@ -65,7 +70,7 @@ async fn eventually<T>(description: &str, mut check: impl FnMut() -> Option<T>) 
 }
 
 async fn request(client: &mut ControllerClient, message: ClientMessage) -> ServerMessage {
-    tokio::time::timeout(Duration::from_secs(20), client.request(&message))
+    tokio::time::timeout(REQUEST_DEADLINE, client.request(&message))
         .await
         .unwrap_or_else(|_| panic!("timed out: {message:?}"))
         .unwrap()
@@ -272,7 +277,7 @@ impl Probe {
             },
             Action::Wait {
                 predicate: Predicate::ProcessExited { pid: gate },
-                timeout_ms: 10_000,
+                timeout_ms: PROCESS_GATE_TIMEOUT_MS,
             },
         ]
     }
@@ -286,7 +291,7 @@ async fn ready_frame(
     let selection = Some(DesktopSelector::Existing {
         desktop_id: desktop.desktop_id,
     });
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + FIXTURE_DEADLINE;
     loop {
         let current = query(client, selection).await;
         let titles: Vec<_> = current
@@ -555,7 +560,6 @@ async fn real_backends_address_three_nested_desktops_independently() {
                 eventually("press, release and key on all three desktops", || {
                     [&a, &b, &c].iter().all(|probe| probe.input().lines().count() >= 3).then_some(())
                 }).await;
-                tokio::time::sleep(Duration::from_millis(150)).await;
             } => {}
         }
         for probe in [&a, &b, &c] {
@@ -571,7 +575,9 @@ async fn real_backends_address_three_nested_desktops_independently() {
         let (a_result, b_result) = tokio::select! {
             biased;
             result = &mut c_batch => panic!("blue batch answered while its gate was held: {result:?}"),
-            results = async { tokio::join!(a_batch, b_batch) } => results,
+            results = tokio::time::timeout(FIXTURE_DEADLINE, async { tokio::join!(a_batch, b_batch) }) => {
+                results.expect("released batches did not answer while the blue process was held")
+            },
         };
         drop(blue_gate.0.stdin.take());
         assert!(blue_gate.wait().await.success());

@@ -52,15 +52,19 @@ GTK 4.
 ## Private desktop tests
 
 The gate runs the private desktop tests that use fakes with the workspace
-suite. It also runs five of the seven tests that Cargo ignores by default. The configuration
-test needs Niri. The other tests in the gate need Xvfb, D-Bus, AT-SPI and a running systemd
-user manager as well. The two GTK fixture tests also need Python 3 with
-PyGObject and GTK 4. The gate names each omitted test and its missing
-prerequisite. If a test runs and fails to start its desktop, the gate fails.
+suite. It also runs seven tests that Cargo ignores by default. The
+configuration test needs Niri. The accessibility check needs D-Bus,
+AT-SPI and a running systemd user manager. The remaining tests need
+those services plus Niri and Xvfb. Two of them also need Python 3
+with PyGObject and GTK 4.
+
+Run `scripts/gate --private-desktops --all` from the repository root to
+run this stage on its own. It names each omitted test and a missing
+prerequisite. A failed prerequisite probe, a test that fails and an
+expected test that Cargo does not run each fail the stage.
 
 The tests start their own nested compositors where needed and can run
-without a live Niri session. To run them directly from the repository root,
-use these commands.
+without a live Niri session. To run them directly, use these commands.
 
 ```sh
 cargo test -p waldo-private-desktop --lib -- --ignored

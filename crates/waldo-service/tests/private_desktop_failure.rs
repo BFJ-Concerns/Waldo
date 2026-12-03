@@ -12,27 +12,60 @@ use std::{
     process::Command,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
 
 use tokio::sync::oneshot;
+use waldo_action::{ActionExecution, ActionExecutionFailure, ActionExecutor};
+use waldo_controller::ExecutionToken;
 use waldo_niri::{NiriInspector, UnavailableInspector};
 use waldo_private_desktop::{DesktopSpec, PrivateDesktop};
 use waldo_protocol::{
-    BackendCapability, ClientId, ClientMessage, DesktopId, DesktopSelector, DesktopState,
-    EndDesktopRequest, ErrorCode, ProtocolError, QueryRequest, RequestId, ServerMessage,
+    ActRequest, Action, BackendCapability, ClientId, ClientMessage, DesktopSelector, DesktopState,
+    EndDesktopRequest, ErrorCode, ObserveRequest, ProtocolError, QueryRequest, QueryResult,
+    RequestId, ServerMessage, SourceSelector,
 };
+use waldo_screencopy::Screencopy;
 use waldo_service::{ControllerService, DesktopBackends, PrivateDesktopHost, StoodUpDesktop};
 use waldo_socket::ControllerClient;
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
+struct TestDirectory(PathBuf);
+
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Stands real private desktops up, observed through their own Niri.
 struct RealDesktops {
     root: PathBuf,
-    started: Mutex<Vec<PathBuf>>,
+    started: Mutex<Vec<Arc<ReleaseRecord>>>,
+}
+
+struct ReleaseRecord {
+    directory: PathBuf,
+    releases: AtomicUsize,
+}
+
+impl ActionExecutor for ReleaseRecord {
+    fn execute(
+        &self,
+        _action: &Action,
+        _cancellation: &ExecutionToken,
+    ) -> Result<ActionExecution, ActionExecutionFailure> {
+        unreachable!("an empty batch takes a lease without issuing input");
+    }
+
+    fn release_all(&self) -> Option<String> {
+        assert!(self.directory.is_dir(), "desktop ended before its lease");
+        self.releases.fetch_add(1, Ordering::SeqCst);
+        None
+    }
 }
 
 impl PrivateDesktopHost for RealDesktops {
@@ -50,17 +83,24 @@ impl PrivateDesktopHost for RealDesktops {
             .join(NEXT.fetch_add(1, Ordering::Relaxed).to_string());
         let desktop = PrivateDesktop::start(&DesktopSpec::in_directory(&directory))
             .map_err(|error| ProtocolError::internal(error.to_string()))?;
-        self.started.lock().unwrap().push(directory);
+        let record = Arc::new(ReleaseRecord {
+            directory,
+            releases: AtomicUsize::new(0),
+        });
+        self.started.lock().unwrap().push(Arc::clone(&record));
+        let endpoints = desktop.endpoints().clone();
+        let mut backends =
+            DesktopBackends::inspection_only(Arc::new(NiriInspector::new(endpoints.clone())));
+        backends.capturer = Arc::new(Screencopy::new(endpoints));
+        backends.executor = record;
         Ok(StoodUpDesktop {
-            backends: DesktopBackends::inspection_only(Arc::new(NiriInspector::new(
-                desktop.endpoints().clone(),
-            ))),
+            backends,
             running: Box::new(desktop),
         })
     }
 }
 
-async fn query_private(client: &mut ControllerClient) -> Result<DesktopId, ProtocolError> {
+async fn query_private(client: &mut ControllerClient) -> Result<Box<QueryResult>, ProtocolError> {
     let response = client
         .request(&ClientMessage::Query {
             request_id: RequestId::new(2),
@@ -72,7 +112,7 @@ async fn query_private(client: &mut ControllerClient) -> Result<DesktopId, Proto
         .await
         .unwrap();
     match response {
-        ServerMessage::Queried { result, .. } => Ok(result.desktop_id),
+        ServerMessage::Queried { result, .. } => Ok(result),
         ServerMessage::Error { error, .. } => Err(error),
         other => panic!("unexpected query response: {other:?}"),
     }
@@ -119,7 +159,7 @@ fn kill_compositor(directory: &Path) {
 #[ignore = "requires Niri, Xvfb, AT-SPI and a systemd user manager"]
 async fn a_desktop_whose_compositor_died_is_closed_and_its_owner_given_a_new_one() {
     let directory = std::env::temp_dir().join(format!(
-        "waldo-dead-compositor-{}-{}",
+        "wdc-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
@@ -127,16 +167,16 @@ async fn a_desktop_whose_compositor_died_is_closed_and_its_owner_given_a_new_one
         .mode(0o700)
         .create(&directory)
         .unwrap();
-    let root = directory.join("desktops");
-    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let directory = TestDirectory(directory);
     let host = Arc::new(RealDesktops {
-        root,
+        root: directory.0.clone(),
         started: Mutex::new(Vec::new()),
     });
-    let socket = directory.join("controller.sock");
+    let socket = directory.0.join("controller.sock");
     let service = ControllerService::bind_with_desktops(
         &socket,
-        Duration::from_secs(30),
+        // Let the desktop sweep end the lease before the lease's own idle timer.
+        Duration::from_secs(180),
         DesktopBackends::inspection_only(Arc::new(UnavailableInspector::new(
             "this test reaches no live session",
         ))),
@@ -151,9 +191,46 @@ async fn a_desktop_whose_compositor_died_is_closed_and_its_owner_given_a_new_one
         .await
         .unwrap();
 
-    let first = query_private(&mut owner).await.unwrap();
-    let first_directory = host.started.lock().unwrap()[0].clone();
-    kill_compositor(&first_directory);
+    let desktop = query_private(&mut owner).await.unwrap();
+    let first = desktop.desktop_id;
+    let observation = owner
+        .request(&ClientMessage::Observe {
+            request_id: RequestId::new(5),
+            request: ObserveRequest {
+                source: SourceSelector::Output {
+                    output_id: desktop.outputs[0].id.clone(),
+                },
+                continue_from: None,
+                include_accessibility: false,
+                desktop: Some(DesktopSelector::Private),
+            },
+        })
+        .await
+        .unwrap();
+    let ServerMessage::Observed { observation, .. } = observation else {
+        panic!("private observation failed: {observation:?}");
+    };
+    let acted = owner
+        .request(&ClientMessage::Act {
+            request_id: RequestId::new(6),
+            request: ActRequest {
+                observation_id: observation.id,
+                actions: vec![],
+                verification: vec![],
+            },
+        })
+        .await
+        .unwrap();
+    let ServerMessage::Acted { result, .. } = acted else {
+        panic!("Act did not take a lease: {acted:?}");
+    };
+    assert_eq!(
+        query_private(&mut owner).await.unwrap().driving_session,
+        Some(result.driving_session)
+    );
+
+    let record = Arc::clone(&host.started.lock().unwrap()[0]);
+    kill_compositor(&record.directory);
 
     // Until the controller has closed it, the owner's desktop is refused
     // as ended, and the refusal says to try again. A request that reaches
@@ -163,7 +240,10 @@ async fn a_desktop_whose_compositor_died_is_closed_and_its_owner_given_a_new_one
     let refused = loop {
         assert!(Instant::now() < deadline, "the dead compositor went unseen");
         match query_private(&mut owner).await {
-            Ok(desktop) => assert_eq!(desktop, first, "a new desktop was stood up too soon"),
+            Ok(desktop) => assert_eq!(
+                desktop.desktop_id, first,
+                "a new desktop was stood up too soon"
+            ),
             Err(error) if error.code == ErrorCode::BackendFailure => assert!(error.retryable),
             Err(error) => break error,
         }
@@ -176,15 +256,14 @@ async fn a_desktop_whose_compositor_died_is_closed_and_its_owner_given_a_new_one
         format!("your private desktop {} has ended", first.get())
     );
 
-    // The controller calls it ended within its half-minute sweep, and
-    // ends what was left of it: it forgets the desktop first, then ends
-    // its processes and removes its directory.
-    let deadline = Instant::now() + Duration::from_secs(40);
+    // Allow for the sweep's 30-second cadence plus time to end the lease
+    // and tear down the runtime.
+    let deadline = Instant::now() + Duration::from_secs(60);
     while private_desktops(&mut owner)
         .await
         .iter()
         .any(|desktop| desktop.id == first)
-        || first_directory.exists()
+        || record.directory.exists()
     {
         assert!(
             Instant::now() < deadline,
@@ -194,7 +273,10 @@ async fn a_desktop_whose_compositor_died_is_closed_and_its_owner_given_a_new_one
     }
 
     // The owner's next request is given a new, empty desktop of its own.
-    let second = query_private(&mut owner).await.unwrap();
+    assert_eq!(record.releases.load(Ordering::SeqCst), 1);
+    let replacement = query_private(&mut owner).await.unwrap();
+    assert!(replacement.driving_session.is_none());
+    let second = replacement.desktop_id;
     assert_ne!(second, first);
     let listed = private_desktops(&mut owner).await;
     assert_eq!(listed.len(), 1);
@@ -218,5 +300,4 @@ async fn a_desktop_whose_compositor_died_is_closed_and_its_owner_given_a_new_one
     drop(owner);
     shutdown_tx.send(()).unwrap();
     task.await.unwrap().unwrap();
-    fs::remove_dir_all(&directory).unwrap();
 }
