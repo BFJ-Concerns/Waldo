@@ -90,16 +90,16 @@ stay internal.
 ## The desktop-control skill
 
 `plugins/waldo/skills/desktop-control/SKILL.md` is the driving guidance the
-plugin ships and the MCP server's instructions tell the model to load. A
-change the runtime needs the skill to carry — a new action variant, a
-changed result field, a grounding rule learnt from an agent going wrong —
-updates the skill's literal examples and stated facts here, in the same
-change, and is described in `docs/agent-guidance.md`. Keep such changes to the examples and facts; propose restructuring
-or rewording the skill in an issue rather than a direct edit. The protocol
-tests decode every JSON example in the skill through the protocol
-crate's wire types and require every action and predicate variant to have
-one, so a runtime change that outgrows the skill fails the gate until the
-skill catches up.
+plugin ships and the MCP server's instructions tell the model to load. Its
+literal examples and stated facts change with the runtime, in the same
+change: a new action variant, a changed result field, a new way to name a
+desktop, a grounding rule learnt from an agent going wrong.
+`docs/agent-guidance.md` gives the same facts to anyone adapting Waldo to
+another agent and changes with them. The protocol tests decode every JSON
+example in the skill through the protocol crate's wire types and require
+every action, predicate and desktop selector variant to have one, so a
+runtime change that outgrows the skill fails the gate until the skill
+catches up.
 
 Defects in Waldo are reported on the public issue tracker named in the
 README.

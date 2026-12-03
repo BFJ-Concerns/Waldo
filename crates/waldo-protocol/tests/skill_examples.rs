@@ -1,5 +1,6 @@
 //! The shipped desktop-control skill's literal JSON examples validate against
-//! the shared wire types, and every action variant the schema accepts has one.
+//! the shared wire types, and every action, predicate and desktop selector
+//! variant the schema accepts has one.
 //!
 //! The skill is what a stock agent reads before its first Act, so an example
 //! that the schema rejects, or a variant the skill never shows, is a defect
@@ -9,7 +10,8 @@ use std::{collections::BTreeSet, fs, path::Path};
 
 use serde_json::Value;
 use waldo_protocol::{
-    ActRequest, Action, ObserveRequest, Predicate, QueryRequest, SourceSelector, published_schema,
+    ActRequest, Action, DesktopSelector, ObserveRequest, Predicate, QueryRequest, SourceSelector,
+    published_schema,
 };
 
 fn skill_text() -> String {
@@ -78,6 +80,7 @@ fn variant_tags(definition: &str) -> BTreeSet<String> {
 fn every_json_example_in_the_skill_decodes_as_a_wire_type() {
     let actions = variant_tags("Action");
     let predicates = variant_tags("Predicate");
+    let desktops = variant_tags("DesktopSelector");
     let mut failures = Vec::new();
     for (line, example) in json_examples(&skill_text()) {
         let value: Value = match serde_json::from_str(&example) {
@@ -101,7 +104,12 @@ fn every_json_example_in_the_skill_decodes_as_a_wire_type() {
             Some(tag) if predicates.contains(tag) => serde_json::from_value::<Predicate>(value)
                 .map(drop)
                 .map_err(|e| e.to_string()),
-            Some(tag) => Err(format!("{tag:?} is neither an action nor a predicate tag")),
+            Some(tag) if desktops.contains(tag) => serde_json::from_value::<DesktopSelector>(value)
+                .map(drop)
+                .map_err(|e| e.to_string()),
+            Some(tag) => Err(format!(
+                "{tag:?} is not an action, predicate or desktop selector tag"
+            )),
             None if value.get("observation_id").is_some() => {
                 serde_json::from_value::<ActRequest>(value)
                     .map(drop)
@@ -130,13 +138,12 @@ fn every_json_example_in_the_skill_decodes_as_a_wire_type() {
     );
 }
 
-#[test]
-fn every_action_variant_has_a_literal_example_in_the_skill() {
-    let text = skill_text();
-    // A tag counts wherever it appears: an action inside a request's
-    // `actions`, a predicate inside a wait or a request's `verification`.
-    // A `source` subtree is a selector, whose `window`/`output` tags must
-    // not be credited as actions.
+/// The `type` tags the skill's examples show. A tag counts wherever it
+/// appears: an action inside a request's `actions`, a predicate inside a
+/// wait or a request's `verification`, a desktop selector inside a request's
+/// `desktop`. A `source` subtree is a selector, whose `window`/`output` tags
+/// must not be credited as actions.
+fn tags_shown_in_the_skill() -> BTreeSet<String> {
     fn collect_tags(value: &Value, shown: &mut BTreeSet<String>) {
         match value {
             Value::Object(fields) => {
@@ -153,11 +160,17 @@ fn every_action_variant_has_a_literal_example_in_the_skill() {
         }
     }
     let mut shown = BTreeSet::new();
-    for (_, example) in json_examples(&text) {
+    for (_, example) in json_examples(&skill_text()) {
         if let Ok(value) = serde_json::from_str::<Value>(&example) {
             collect_tags(&value, &mut shown);
         }
     }
+    shown
+}
+
+#[test]
+fn every_action_variant_has_a_literal_example_in_the_skill() {
+    let shown = tags_shown_in_the_skill();
     let missing: Vec<_> = variant_tags("Action").difference(&shown).cloned().collect();
     assert!(
         missing.is_empty(),
@@ -170,5 +183,18 @@ fn every_action_variant_has_a_literal_example_in_the_skill() {
     assert!(
         missing.is_empty(),
         "predicate variants the schema accepts but the skill never shows: {missing:?}"
+    );
+}
+
+#[test]
+fn every_way_to_name_a_desktop_has_a_literal_example_in_the_skill() {
+    let shown = tags_shown_in_the_skill();
+    let missing: Vec<_> = variant_tags("DesktopSelector")
+        .difference(&shown)
+        .cloned()
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "desktop selectors the schema accepts but the skill never shows: {missing:?}"
     );
 }
