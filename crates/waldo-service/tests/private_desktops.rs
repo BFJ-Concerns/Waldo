@@ -7,12 +7,13 @@ use std::{
     fs,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use tokio::sync::oneshot;
 use waldo_action::{ActionExecution, ActionExecutionFailure, ActionExecutor};
 use waldo_controller::ExecutionToken;
@@ -21,8 +22,8 @@ use waldo_protocol::{
     ActRequest, Action, ActionRoute, BackendCapability, ClientId, ClientMessage, DesktopId,
     DesktopKind, DesktopSelector, EndDesktopRequest, ErrorCode, LaunchEnvironment, LogicalPoint,
     LogicalRect, Observation, ObserveRequest, OutputId, OutputState, OutputTransform,
-    PrepareLaunchRequest, ProtocolError, QueryRequest, QueryResult, RequestId, ServerMessage,
-    SourceSelector, StopRequest,
+    PrepareLaunchRequest, ProtocolError, QueryRequest, QueryResult, ReceiptStatus, RequestId,
+    ServerMessage, SourceSelector, StopRequest,
 };
 use waldo_screencopy::{Capture, CaptureError, ScreenCapturer};
 use waldo_service::{
@@ -33,14 +34,14 @@ use waldo_socket::ControllerClient;
 static NEXT_PATH: AtomicU64 = AtomicU64::new(1);
 
 /// A desktop with one output, named so a test can tell desktops apart.
-struct OneOutput(&'static str);
+struct OneOutput(String);
 
 impl SessionInspector for OneOutput {
     fn inspect(&self, _include_windows: bool) -> Result<NiriSnapshot, waldo_niri::InspectionError> {
         let mut snapshot = NiriSnapshot::unavailable("fake desktop");
         snapshot.outputs = vec![OutputState {
-            id: OutputId(self.0.into()),
-            name: self.0.into(),
+            id: OutputId(self.0.clone()),
+            name: self.0.clone(),
             logical_bounds: LogicalRect {
                 origin: LogicalPoint { x: 0.0, y: 0.0 },
                 width: 1920.0,
@@ -55,16 +56,19 @@ impl SessionInspector for OneOutput {
     }
 }
 
-struct BlankCapturer;
+struct DesktopCapturer(String);
 
-impl ScreenCapturer for BlankCapturer {
+impl ScreenCapturer for DesktopCapturer {
     fn available(&self) -> bool {
         true
     }
 
-    fn capture_output(&self, _output_name: &str) -> Result<Capture, CaptureError> {
+    fn capture_output(&self, output_name: &str) -> Result<Capture, CaptureError> {
+        if output_name != self.0 {
+            return Err(CaptureError::OutputMissing(output_name.into()));
+        }
         Ok(Capture {
-            png: b"fake-png".to_vec(),
+            png: self.0.as_bytes().to_vec(),
             width: 1920,
             height: 1080,
             captured_at_unix_ms: 1,
@@ -83,21 +87,41 @@ impl ScreenCapturer for BlankCapturer {
     }
 }
 
-/// Counts the actions it was given and the times its held input was
-/// released, so a test can see which desktop's executor a request reached.
+/// Records the actual batch actions and cleanup calls for one desktop.
 #[derive(Default)]
 struct CountingExecutor {
-    executed: AtomicU64,
+    actions: Mutex<Vec<Action>>,
     released: AtomicU64,
+    overlap: Option<Arc<Overlap>>,
+}
+
+#[derive(Default)]
+struct Overlap {
+    entered: Mutex<usize>,
+    changed: Condvar,
 }
 
 impl ActionExecutor for CountingExecutor {
     fn execute(
         &self,
-        _action: &Action,
+        action: &Action,
         _cancellation: &ExecutionToken,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
-        self.executed.fetch_add(1, Ordering::SeqCst);
+        self.actions.lock().unwrap().push(action.clone());
+        if let Some(overlap) = &self.overlap {
+            let mut entered = overlap.entered.lock().unwrap();
+            *entered += 1;
+            overlap.changed.notify_all();
+            let (entered, _) = overlap
+                .changed
+                .wait_timeout_while(entered, Duration::from_secs(5), |entered| *entered < 3)
+                .unwrap();
+            if *entered < 3 {
+                return Err(ActionExecutionFailure::not_executed(
+                    ProtocolError::internal("three batches did not reach their executors together"),
+                ));
+            }
+        }
         Ok(ActionRoute::NiriIpc.into())
     }
 
@@ -107,23 +131,33 @@ impl ActionExecutor for CountingExecutor {
     }
 }
 
-fn backends(output: &'static str, executor: Arc<CountingExecutor>) -> DesktopBackends {
+fn backends(output: &str, executor: Arc<CountingExecutor>) -> DesktopBackends {
     DesktopBackends {
-        inspector: Arc::new(OneOutput(output)),
-        capturer: Arc::new(BlankCapturer),
+        inspector: Arc::new(OneOutput(output.into())),
+        capturer: Arc::new(DesktopCapturer(output.into())),
         accessibility: None,
         accessibility_failure: None,
         executor,
     }
 }
 
-/// What the fake host saw: each desktop's executor, the processes recorded
-/// as launched, and how many desktops were ended.
 #[derive(Default)]
 struct HostRecord {
-    executors: Mutex<Vec<Arc<CountingExecutor>>>,
+    desktops: Mutex<Vec<Arc<PrivateRecord>>>,
+    overlap: Option<Arc<Overlap>>,
+}
+
+struct PrivateRecord {
+    number: usize,
+    executor: Arc<CountingExecutor>,
     launched: Mutex<Vec<u32>>,
     ended: AtomicU64,
+}
+
+impl HostRecord {
+    fn desktop(&self, number: usize) -> Arc<PrivateRecord> {
+        Arc::clone(&self.desktops.lock().unwrap()[number - 1])
+    }
 }
 
 struct FakeHost(Arc<HostRecord>);
@@ -138,23 +172,37 @@ impl PrivateDesktopHost for FakeHost {
     }
 
     fn stand_up(&self) -> Result<StoodUpDesktop, ProtocolError> {
-        let executor = Arc::new(CountingExecutor::default());
-        self.0.executors.lock().unwrap().push(Arc::clone(&executor));
+        let mut desktops = self.0.desktops.lock().unwrap();
+        let desktop = Arc::new(PrivateRecord {
+            number: desktops.len() + 1,
+            executor: Arc::new(CountingExecutor {
+                overlap: self.0.overlap.clone(),
+                ..CountingExecutor::default()
+            }),
+            launched: Mutex::default(),
+            ended: AtomicU64::new(0),
+        });
+        let backends = backends(
+            &format!("PRIVATE-{}", desktop.number),
+            Arc::clone(&desktop.executor),
+        );
+        desktops.push(Arc::clone(&desktop));
         Ok(StoodUpDesktop {
-            backends: backends("PRIVATE-1", executor),
-            running: Box::new(FakeRunning(Arc::clone(&self.0))),
+            backends,
+            running: Box::new(FakeRunning(desktop)),
         })
     }
 }
 
-struct FakeRunning(Arc<HostRecord>);
+struct FakeRunning(Arc<PrivateRecord>);
 
 impl RunningPrivateDesktop for FakeRunning {
     fn launch_environment(&self) -> LaunchEnvironment {
         let mut environment = LaunchEnvironment::default();
-        environment
-            .set
-            .insert("WAYLAND_DISPLAY".into(), "/fake/wayland-1".into());
+        environment.set.insert(
+            "WAYLAND_DISPLAY".into(),
+            format!("/fake/wayland-{}", self.0.number),
+        );
         environment
     }
 
@@ -179,6 +227,10 @@ struct Served {
 
 impl Served {
     fn start() -> Self {
+        Self::with_host(HostRecord::default())
+    }
+
+    fn with_host(record: HostRecord) -> Self {
         let path = std::env::temp_dir()
             .join(format!(
                 "waldo-private-desktop-test-{}-{}",
@@ -186,7 +238,7 @@ impl Served {
                 NEXT_PATH.fetch_add(1, Ordering::Relaxed)
             ))
             .join("controller.sock");
-        let record = Arc::new(HostRecord::default());
+        let record = Arc::new(record);
         let live_executor = Arc::new(CountingExecutor::default());
         let service = ControllerService::bind_with_desktops(
             &path,
@@ -242,7 +294,10 @@ async fn observe(
         .await
         .unwrap();
     match response {
-        ServerMessage::Observed { observation, .. } => Ok(observation),
+        ServerMessage::Observed { observation, .. } => {
+            assert_frame(&observation, output);
+            Ok(observation)
+        }
         ServerMessage::Error { error, .. } => Err(error),
         other => panic!("unexpected observe response: {other:?}"),
     }
@@ -267,19 +322,51 @@ async fn query(client: &mut ControllerClient, desktop: Option<DesktopSelector>) 
 
 /// One window-free action that needs no coordinates, grounded on `observation`.
 async fn act(client: &mut ControllerClient, observation: &Observation) -> ServerMessage {
+    chord_on(client, observation, "a").await
+}
+
+fn chord(key: &str) -> Action {
+    Action::KeyChord {
+        keys: vec!["ctrl".into(), key.into()],
+    }
+}
+
+async fn chord_on(
+    client: &mut ControllerClient,
+    observation: &Observation,
+    key: &str,
+) -> ServerMessage {
     client
         .request(&ClientMessage::Act {
             request_id: RequestId::new(12),
             request: ActRequest {
                 observation_id: observation.id,
-                actions: vec![Action::KeyChord {
-                    keys: vec!["ctrl".into(), "a".into()],
-                }],
+                actions: vec![chord(key)],
                 verification: Vec::new(),
             },
         })
         .await
         .unwrap()
+}
+
+fn assert_frame(observation: &Observation, output: &str) {
+    assert_eq!(observation.stable_output_id.0, output);
+    assert_eq!(
+        STANDARD.decode(&observation.image.data_base64).unwrap(),
+        output.as_bytes()
+    );
+}
+
+fn assert_act(response: ServerMessage, before: &Observation) {
+    let ServerMessage::Acted { result, .. } = response else {
+        panic!("Act failed: {response:?}");
+    };
+    assert_eq!(result.first_not_executed, None, "{:?}", result.receipts);
+    assert_eq!(result.receipts.len(), 1);
+    assert_eq!(result.receipts[0].status, ReceiptStatus::Executed);
+    let after = result.observation.expect("Act returns a frame");
+    assert_eq!(after.desktop_id, before.desktop_id);
+    assert_frame(&after, &before.stable_output_id.0);
 }
 
 fn existing(desktop_id: DesktopId) -> Option<DesktopSelector> {
@@ -295,7 +382,7 @@ async fn each_session_drives_a_private_desktop_of_its_own() {
     let first_seen = observe(&mut first, "PRIVATE-1", Some(DesktopSelector::Private))
         .await
         .unwrap();
-    let second_seen = observe(&mut second, "PRIVATE-1", Some(DesktopSelector::Private))
+    let second_seen = observe(&mut second, "PRIVATE-2", Some(DesktopSelector::Private))
         .await
         .unwrap();
     assert_ne!(first_seen.desktop_id, second_seen.desktop_id);
@@ -304,23 +391,19 @@ async fn each_session_drives_a_private_desktop_of_its_own() {
         .await
         .unwrap();
     assert_eq!(again.desktop_id, first_seen.desktop_id);
-    assert_eq!(served.record.executors.lock().unwrap().len(), 2);
+    assert_eq!(served.record.desktops.lock().unwrap().len(), 2);
 
-    // A batch runs on the desktop its observation was taken on.
-    assert!(matches!(
-        act(&mut first, &first_seen).await,
-        ServerMessage::Acted { .. }
-    ));
-    assert!(matches!(
-        act(&mut second, &second_seen).await,
-        ServerMessage::Acted { .. }
-    ));
-    {
-        let executors = served.record.executors.lock().unwrap();
-        assert_eq!(executors[0].executed.load(Ordering::SeqCst), 1);
-        assert_eq!(executors[1].executed.load(Ordering::SeqCst), 1);
-    }
-    assert_eq!(served.live_executor.executed.load(Ordering::SeqCst), 0);
+    assert_act(act(&mut first, &first_seen).await, &first_seen);
+    assert_act(chord_on(&mut second, &second_seen, "b").await, &second_seen);
+    assert_eq!(
+        *served.record.desktop(1).executor.actions.lock().unwrap(),
+        [chord("a")]
+    );
+    assert_eq!(
+        *served.record.desktop(2).executor.actions.lock().unwrap(),
+        [chord("b")]
+    );
+    assert!(served.live_executor.actions.lock().unwrap().is_empty());
 
     // Each desktop has one driver: the second session can read the first's
     // desktop and is refused its lease.
@@ -369,6 +452,10 @@ async fn a_private_desktop_stays_until_it_is_ended_and_ends_with_the_controller(
         ServerMessage::Acted { .. }
     ));
 
+    let mut neighbour = served.connect().await;
+    let other = observe(&mut neighbour, "PRIVATE-2", None).await.unwrap();
+    assert_act(chord_on(&mut neighbour, &other, "b").await, &other);
+
     // Stop ends the driving session and leaves the desktop as it was.
     let stopped = owner
         .request(&ClientMessage::Stop {
@@ -378,7 +465,26 @@ async fn a_private_desktop_stays_until_it_is_ended_and_ends_with_the_controller(
         .await
         .unwrap();
     assert!(matches!(stopped, ServerMessage::Stopped { .. }));
-    assert_eq!(served.record.ended.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        served
+            .record
+            .desktop(1)
+            .executor
+            .released
+            .load(Ordering::SeqCst),
+        1
+    );
+    assert_eq!(
+        served
+            .record
+            .desktop(2)
+            .executor
+            .released
+            .load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(served.live_executor.released.load(Ordering::SeqCst), 0);
+    assert_eq!(served.record.desktop(1).ended.load(Ordering::SeqCst), 0);
     // So does its owner's connection closing.
     drop(owner);
     let mut operator = served.connect().await;
@@ -397,7 +503,8 @@ async fn a_private_desktop_stays_until_it_is_ended_and_ends_with_the_controller(
         .await
         .unwrap();
     assert!(matches!(ended, ServerMessage::DesktopEnded { .. }));
-    assert_eq!(served.record.ended.load(Ordering::SeqCst), 1);
+    assert_eq!(served.record.desktop(1).ended.load(Ordering::SeqCst), 1);
+    assert_eq!(served.record.desktop(2).ended.load(Ordering::SeqCst), 0);
     let gone = observe(&mut operator, "PRIVATE-1", existing(seen.desktop_id))
         .await
         .unwrap_err();
@@ -409,21 +516,27 @@ async fn a_private_desktop_stays_until_it_is_ended_and_ends_with_the_controller(
     assert_eq!(error.code, ErrorCode::StaleObservation);
 
     // A desktop still running when the controller stops is ended with it.
-    observe(&mut operator, "PRIVATE-1", Some(DesktopSelector::Private))
-        .await
-        .unwrap();
-    drop(operator);
+    assert_eq!(
+        query(&mut operator, existing(other.desktop_id))
+            .await
+            .outputs[0]
+            .id
+            .0,
+        "PRIVATE-2"
+    );
+    drop((operator, neighbour));
     let record = served.stop().await;
-    assert_eq!(record.ended.load(Ordering::SeqCst), 2);
+    assert_eq!(record.desktop(1).ended.load(Ordering::SeqCst), 1);
+    assert_eq!(record.desktop(2).ended.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
 async fn a_launch_is_given_its_desktops_environment_and_recorded_there() {
     let served = Served::start();
     let mut agent = served.connect().await;
-    let seen = observe(&mut agent, "PRIVATE-1", Some(DesktopSelector::Private))
-        .await
-        .unwrap();
+    assert_eq!(query(&mut agent, None).await.outputs[0].id.0, "PRIVATE-1");
+    let mut other = served.connect().await;
+    let target = query(&mut other, None).await;
 
     let mut launcher = served.connect().await;
     let prepare = |desktop_id| ClientMessage::PrepareLaunch {
@@ -431,14 +544,14 @@ async fn a_launch_is_given_its_desktops_environment_and_recorded_there() {
         request: PrepareLaunchRequest { desktop_id },
     };
     let ServerMessage::LaunchPrepared { result, .. } =
-        launcher.request(&prepare(seen.desktop_id)).await.unwrap()
+        launcher.request(&prepare(target.desktop_id)).await.unwrap()
     else {
         panic!("the launch environment was refused");
     };
-    assert_eq!(result.set["WAYLAND_DISPLAY"], "/fake/wayland-1");
+    assert_eq!(result.set["WAYLAND_DISPLAY"], "/fake/wayland-2");
     // The launcher is this test process, as the kernel reported it.
     assert_eq!(
-        *served.record.launched.lock().unwrap(),
+        *served.record.desktop(2).launched.lock().unwrap(),
         [std::process::id()]
     );
 
@@ -451,7 +564,8 @@ async fn a_launch_is_given_its_desktops_environment_and_recorded_there() {
     };
     assert_eq!(error.code, ErrorCode::InvalidRequest);
 
-    drop((agent, launcher));
+    assert!(served.record.desktop(1).launched.lock().unwrap().is_empty());
+    drop((agent, other, launcher));
     served.stop().await;
 }
 
@@ -468,8 +582,8 @@ async fn a_request_naming_the_live_desktop_never_stands_a_private_one_up() {
         ServerMessage::Acted { .. }
     ));
 
-    assert_eq!(served.live_executor.executed.load(Ordering::SeqCst), 1);
-    assert!(served.record.executors.lock().unwrap().is_empty());
+    assert_eq!(*served.live_executor.actions.lock().unwrap(), [chord("a")]);
+    assert!(served.record.desktops.lock().unwrap().is_empty());
     let listed = query(&mut client, Some(DesktopSelector::Live)).await;
     assert_eq!(listed.desktops.len(), 1);
     assert_eq!(listed.desktops[0].kind, DesktopKind::Live);
@@ -501,7 +615,7 @@ async fn a_request_naming_no_desktop_is_about_the_callers_private_desktop() {
         .await
         .unwrap();
     assert_eq!(named.desktop_id, listed.desktop_id);
-    assert_eq!(served.record.executors.lock().unwrap().len(), 1);
+    assert_eq!(served.record.desktops.lock().unwrap().len(), 1);
 
     // A batch grounded on it runs there, and the live desktop is untouched.
     assert!(matches!(
@@ -509,12 +623,10 @@ async fn a_request_naming_no_desktop_is_about_the_callers_private_desktop() {
         ServerMessage::Acted { .. }
     ));
     assert_eq!(
-        served.record.executors.lock().unwrap()[0]
-            .executed
-            .load(Ordering::SeqCst),
-        1
+        *served.record.desktop(1).executor.actions.lock().unwrap(),
+        [chord("a")]
     );
-    assert_eq!(served.live_executor.executed.load(Ordering::SeqCst), 0);
+    assert!(served.live_executor.actions.lock().unwrap().is_empty());
 
     drop(client);
     served.stop().await;
@@ -581,5 +693,72 @@ async fn stop_reports_every_session_it_released() {
     assert!(result.released_sessions.is_empty());
 
     drop(client);
+    served.stop().await;
+}
+
+#[tokio::test]
+async fn three_private_desktop_batches_reach_their_own_executors_together() {
+    let served = Served::with_host(HostRecord {
+        overlap: Some(Arc::new(Overlap::default())),
+        ..HostRecord::default()
+    });
+    let mut first = served.connect().await;
+    let mut second = served.connect().await;
+    let mut third = served.connect().await;
+    let one = observe(&mut first, "PRIVATE-1", None).await.unwrap();
+    let two = observe(&mut second, "PRIVATE-2", None).await.unwrap();
+    let three = observe(&mut third, "PRIVATE-3", None).await.unwrap();
+    assert_ne!(one.desktop_id, two.desktop_id);
+    assert_ne!(one.desktop_id, three.desktop_id);
+    assert_ne!(two.desktop_id, three.desktop_id);
+
+    let (a, b, c) = tokio::join!(
+        chord_on(&mut first, &one, "a"),
+        chord_on(&mut second, &two, "b"),
+        chord_on(&mut third, &three, "c"),
+    );
+    for (number, key, response, before) in [(1, "a", a, one), (2, "b", b, two), (3, "c", c, three)]
+    {
+        assert_act(response, &before);
+        assert_eq!(
+            *served
+                .record
+                .desktop(number)
+                .executor
+                .actions
+                .lock()
+                .unwrap(),
+            [chord(key)]
+        );
+    }
+    assert!(served.live_executor.actions.lock().unwrap().is_empty());
+
+    // A caller with no grant cannot release any of the three drivers.
+    let mut bystander = served.connect().await;
+    let ServerMessage::Stopped { result, .. } = bystander
+        .request(&ClientMessage::Stop {
+            request_id: RequestId::new(18),
+            request: StopRequest::default(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("Stop did not answer");
+    };
+    assert!(result.released_sessions.is_empty());
+    for number in 1..=3 {
+        assert_eq!(
+            served
+                .record
+                .desktop(number)
+                .executor
+                .released
+                .load(Ordering::SeqCst),
+            0
+        );
+    }
+    assert_eq!(served.live_executor.released.load(Ordering::SeqCst), 0);
+
+    drop((first, second, third, bystander));
     served.stop().await;
 }
