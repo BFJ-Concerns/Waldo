@@ -40,8 +40,8 @@ the authority on every action and predicate variant.
 ## Command-line client
 
 `waldo` speaks the same protocol as the MCP server, with subcommands `schema`,
-`query`, `observe`, `act` and `send`; run `waldo <command> --help` for a
-command's options. Each prints the controller's JSON response and exits with
+`query`, `observe`, `act`, `send` and `launch`; run `waldo <command> --help`
+for a command's options. Each but `launch` prints the controller's JSON response and exits with
 status 1 when that response is an error, a batch that did not complete, or a
 composed result with a failed part; a batch cut short by `--stop-after-ms`
 counts as succeeding only when it carries no `completion_error`; with one,
@@ -73,6 +73,15 @@ or handing it over happens within the same invocation: `waldo act
 `--handover-to CONNECTION` transfers the lease once the batch completes.
 Handover is available through the CLI only; MCP clients finish their driving
 session with Stop.
+
+`waldo launch DESKTOP_ID -- COMMAND [ARGUMENT...]` runs a program on a
+private desktop, named by the identifier Query lists it under. The `waldo`
+process becomes the program, in the environment that places it on that
+desktop and gives it no route to another, so the process identifier, exit
+status and output are the program's own, and the controller records the
+process as launched there. When the controller refuses, nothing is run: the
+refusal is printed and the exit status is 1. A program for the live desktop
+is started from the shell as usual.
 
 ## Image coordinates and results
 
