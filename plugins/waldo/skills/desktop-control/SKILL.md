@@ -281,8 +281,9 @@ to be X11-only, and when a launched program exits at once because it cannot
 open a display:
 
 - With `available` true, `waldo launch` gives the program the private
-  desktop's own X display. An X11 program is launched like any other, and
-  its windows are ordinary windows of that desktop.
+  desktop's own X display. An X11 program is launched like any other;
+  Query lists its windows under a `pid` that is not the program's, as
+  described below.
 - With `available` false, `limitation` says what the machine lacks and the
   launch offers no X display. A program that can run on Wayland still runs
   there: most choose Wayland themselves when no X display is offered, and
