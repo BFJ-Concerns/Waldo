@@ -133,8 +133,10 @@ what to do:
 
 - **Major 3** names desktops on the wire. Observe and Query results say
   which desktop they describe, Query lists every desktop the controller
-  serves, and Observe, Query and Handover requests can name one. A document
-  kept under major 2 needs no change.
+  serves, and Observe, Query and Handover requests can name one. EndDesktop
+  and PrepareLaunch also name a desktop. A request document kept under
+  major 2 needs no change. Observe and Query without a desktop still select
+  the live desktop under major 3.
 
 ## Scope and limits
 
