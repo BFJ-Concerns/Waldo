@@ -17,6 +17,15 @@ skill's JSON examples to the schema.
   program, and a program started any other way opens on the live desktop.
   Niri opens a new window at a preset column width, so a window too narrow
   for its task is widened with `set_size` before work begins in it.
+- **Where no private desktop starts.** A request for one fails with the
+  reason. Either the installation cannot run a private desktop, which
+  Query's `private_desktop` capability, read from the live desktop, also
+  reports, or the installation can run one and this desktop failed while
+  starting, which the capability does not show. In both cases the agent
+  tells the operator what Waldo reported, and acts on the live desktop only
+  on the operator's word, given in the request, in a standing instruction
+  or in answer, because input there takes over the operator's own pointer,
+  keyboard focus and clipboard.
 - **The control loop.** Query, then Observe, then one coherent Act batch that
   cites the observation it was planned from, then inspect every receipt and
   the returned image, then ground the next batch on fresh evidence — the
