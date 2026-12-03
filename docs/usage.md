@@ -174,8 +174,9 @@ unavailable one, its `limitation`.
   Wayland output, input seat, D-Bus session bus and accessibility bus. It
   requires Niri, Xvfb, D-Bus with the AT-SPI bus service installed, and a
   running systemd user manager to contain the desktop's processes. Query's
-  `private_desktop` capability reports missing executables or a user manager
-  Waldo cannot reach. Startup checks that the accessibility bus answers.
+  `private_desktop` capability reports missing executables, an unreachable
+  user manager or an AT-SPI registry that fails to answer on a private bus.
+  Startup checks the new desktop's own accessibility bus.
   Applications launched through Waldo use a disposable home directory for
   their profiles, which is removed when the desktop ends.
 - A private desktop stays open for two hours after its last use, including

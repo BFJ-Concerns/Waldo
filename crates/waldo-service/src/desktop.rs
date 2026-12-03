@@ -459,8 +459,13 @@ impl Desktops {
     }
 
     /// Whether this machine can run a private desktop, as the host found it.
-    pub(crate) fn private_capability(&self) -> BackendCapability {
-        self.host.capability()
+    pub(crate) async fn private_capability(&self) -> BackendCapability {
+        let host = Arc::clone(&self.host);
+        tokio::task::spawn_blocking(move || host.capability())
+            .await
+            .unwrap_or_else(|error| {
+                BackendCapability::unavailable(format!("private desktop probe failed: {error}"))
+            })
     }
 
     fn private_desktops(&self) -> std::sync::MutexGuard<'_, BTreeMap<DesktopId, Arc<Desktop>>> {

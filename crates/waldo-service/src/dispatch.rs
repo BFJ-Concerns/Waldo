@@ -69,7 +69,7 @@ pub(crate) async fn dispatch(
             );
             merge_controller_capabilities(
                 &mut snapshot.capabilities,
-                &state.connected_capabilities(&desktop),
+                &state.connected_capabilities(&desktop).await,
             );
             let controller = state.controller.lock().await;
             let driving = controller.driving_session(desktop.id);

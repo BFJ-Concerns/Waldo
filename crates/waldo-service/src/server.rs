@@ -60,9 +60,9 @@ impl ServiceState {
 
     /// The capabilities a desktop's backends reported when they were
     /// connected, with the controller's own facts beside them.
-    pub fn connected_capabilities(&self, desktop: &Desktop) -> Capabilities {
+    pub async fn connected_capabilities(&self, desktop: &Desktop) -> Capabilities {
         let mut capabilities = desktop.capabilities.clone();
-        capabilities.private_desktop = self.desktops.private_capability();
+        capabilities.private_desktop = self.desktops.private_capability().await;
         capabilities
     }
 
@@ -436,7 +436,7 @@ async fn handle_connection(
         &ServerMessage::Connected {
             request_id,
             connection_id,
-            capabilities: state.connected_capabilities(&state.desktops.live()),
+            capabilities: state.connected_capabilities(&state.desktops.live()).await,
         },
     )
     .await?;

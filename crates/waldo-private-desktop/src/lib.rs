@@ -96,7 +96,7 @@ pub fn missing_prerequisites() -> Vec<&'static Prerequisite> {
 pub fn limitation() -> Option<String> {
     let missing = missing_prerequisites();
     if missing.is_empty() {
-        return runtime::manager_limitation();
+        return runtime::manager_limitation().or_else(runtime::accessibility_limitation);
     }
     let named: Vec<_> = missing
         .iter()

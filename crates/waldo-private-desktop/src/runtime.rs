@@ -1,4 +1,5 @@
 use std::{
+    ffi::OsStr,
     fs::{self, File},
     io::{self, BufRead, BufReader, Write},
     os::unix::{fs::FileTypeExt, net::UnixStream},
@@ -42,27 +43,25 @@ pub(super) struct Runtime {
 
 impl Runtime {
     pub(super) fn start(spec: &DesktopSpec) -> Result<(Self, DesktopEndpoints), StartError> {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let mut runtime = Self {
-            directory: spec.directory.clone(),
-            scope: format!(
-                "waldo-desktop-{}-{nonce:x}-{}.scope",
-                std::process::id(),
-                NEXT_SCOPE.fetch_add(1, Ordering::Relaxed)
-            ),
-            children: Vec::new(),
-            supervisor: None,
-        };
+        let mut runtime = Self::new(spec.directory.clone());
         let endpoints = runtime.start_processes(spec)?;
         Ok((runtime, endpoints))
     }
 
-    fn start_processes(&mut self, spec: &DesktopSpec) -> Result<DesktopEndpoints, StartError> {
-        let authority = self.directory.join("Xauthority");
-        let display_file = self.directory.join("display");
+    fn new(directory: PathBuf) -> Self {
+        Self {
+            directory,
+            scope: format!("waldo-desktop-{}.scope", runtime_identifier()),
+            children: Vec::new(),
+            supervisor: None,
+        }
+    }
+
+    fn start_scope(
+        &mut self,
+        program: &str,
+        arguments: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    ) -> Result<(), StartError> {
         let mut supervisor = manager_command("systemd-run");
         supervisor
             .args([
@@ -78,20 +77,10 @@ impl Runtime {
             ])
             .arg(&self.directory)
             .arg(&self.scope)
-            .args([
-                "Xvfb",
-                "-displayfd",
-                "1",
-                "-screen",
-                "0",
-                &format!("{}x{}x24", spec.output_width, spec.output_height),
-                "-nolisten",
-                "tcp",
-                "-auth",
-            ])
-            .arg(&authority);
+            .arg(program)
+            .args(arguments);
         // systemd-run needs the user's runtime directory to reach its
-        // manager. Xvfb uses no session bus or Wayland connection.
+        // manager. The scope's first process needs no desktop connection.
         for name in ["WAYLAND_DISPLAY", "NIRI_SOCKET"]
             .into_iter()
             .chain(FOREIGN_DESKTOP_VARIABLES.iter().copied())
@@ -118,14 +107,44 @@ impl Runtime {
         }
         fs::create_dir(self.directory.join("home"))
             .map_err(|error| process_error("runtime directory", error))?;
-        let cookie =
-            display::write_authority(&authority).map_err(|error| process_error("Xvfb", error))?;
+        Ok(())
+    }
+
+    fn start_scope_process(&mut self) -> Result<(), StartError> {
         self.supervisor
             .as_mut()
             .unwrap()
             .1
             .write_all(b"start\n")
             .map_err(|error| process_error("desktop supervisor", error))?;
+        self.wait_for("desktop supervisor", |runtime| {
+            runtime.directory.join("scope-ready").exists().then_some(())
+        })
+    }
+
+    fn start_processes(&mut self, spec: &DesktopSpec) -> Result<DesktopEndpoints, StartError> {
+        let authority = self.directory.join("Xauthority");
+        let display_file = self.directory.join("scope-output");
+        let geometry = format!("{}x{}x24", spec.output_width, spec.output_height);
+        self.start_scope(
+            "Xvfb",
+            [
+                "-displayfd",
+                "1",
+                "-screen",
+                "0",
+                &geometry,
+                "-nolisten",
+                "tcp",
+                "-auth",
+            ]
+            .iter()
+            .map(OsStr::new)
+            .chain([authority.as_os_str()]),
+        )?;
+        let cookie =
+            display::write_authority(&authority).map_err(|error| process_error("Xvfb", error))?;
+        self.start_scope_process()?;
 
         let display = self.wait_for("Xvfb", |_| {
             fs::read_to_string(&display_file)
@@ -156,8 +175,13 @@ impl Runtime {
             (output_geometry(&ipc)? == (spec.output_width, spec.output_height, 1.0)).then_some(())
         })?;
 
-        // The bus and the services it activates inherit only the private
-        // Wayland display. They never receive the X display behind Niri.
+        let bus = self.start_session_bus(Some((&wayland, &ipc)))?;
+        Ok(DesktopEndpoints::new(wayland, ipc, bus))
+    }
+
+    fn start_session_bus(&mut self, display: Option<(&Path, &Path)>) -> Result<String, StartError> {
+        // The bus and its activated services get only this desktop's
+        // endpoints. The capability probe has no display to give them.
         let address_file = self.directory.join("bus-address");
         let mut bus = self.scoped_command("dbus-daemon");
         bus.args([
@@ -166,12 +190,13 @@ impl Runtime {
             "--address=unix:runtime=yes",
             "--print-address",
         ])
-        .env("WAYLAND_DISPLAY", &wayland)
-        .env("NIRI_SOCKET", &ipc)
         // dbus-broker would delegate registry activation to the user's
         // systemd. Keep activation inside this desktop's scope.
         .env("ATSPI_DBUS_IMPLEMENTATION", "dbus-daemon")
         .stdout(File::create(&address_file).map_err(|error| process_error("dbus-daemon", error))?);
+        if let Some((wayland, ipc)) = display {
+            bus.env("WAYLAND_DISPLAY", wayland).env("NIRI_SOCKET", ipc);
+        }
         self.spawn_scoped(bus, "dbus-daemon")?;
         let bus = self.wait_for("dbus-daemon", |_| {
             let address = fs::read_to_string(&address_file).ok()?;
@@ -181,7 +206,7 @@ impl Runtime {
                 .map(str::to_owned)
         })?;
         check_accessibility(&bus).map_err(|error| process_error("accessibility bus", error))?;
-        Ok(DesktopEndpoints::new(wayland, ipc, bus))
+        Ok(bus)
     }
 
     pub(super) fn directory(&self) -> &Path {
@@ -303,11 +328,11 @@ impl Runtime {
             if let Some(value) = probe(self) {
                 return Ok(value);
             }
-            if self.directory.join("Xvfb-exit").exists() {
-                let log = fs::read_to_string(self.directory.join("Xvfb.log")).unwrap_or_default();
+            if self.directory.join("scope-exit").exists() {
+                let log = fs::read_to_string(self.directory.join("scope.log")).unwrap_or_default();
                 return Err(process_error(
-                    "Xvfb",
-                    format!("display process exited: {}", log.trim()),
+                    program,
+                    format!("the scope's first process exited: {}", log.trim()),
                 ));
             }
             if Instant::now() >= deadline {
@@ -355,6 +380,37 @@ impl Drop for Runtime {
             eprintln!("Waldo private desktop cleanup: {error}");
         }
     }
+}
+
+fn runtime_identifier() -> String {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!(
+        "{}-{nonce:x}-{}",
+        std::process::id(),
+        NEXT_SCOPE.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+pub(super) fn accessibility_limitation() -> Option<String> {
+    fn probe() -> Result<(), StartError> {
+        let directory = std::env::var_os("XDG_RUNTIME_DIR")
+            .map_or_else(std::env::temp_dir, PathBuf::from)
+            .join(format!("waldo-a11y-{}", runtime_identifier()));
+        let mut runtime = Runtime::new(directory);
+        runtime.start_scope("sleep", ["infinity"])?;
+        runtime.start_scope_process()?;
+        runtime.start_session_bus(None)?;
+        runtime.end().map_or(Ok(()), |error| {
+            Err(process_error("accessibility probe", error))
+        })
+    }
+
+    probe()
+        .err()
+        .map(|error| format!("a private desktop needs a working AT-SPI service: {error}"))
 }
 
 pub(super) fn manager_limitation() -> Option<String> {
