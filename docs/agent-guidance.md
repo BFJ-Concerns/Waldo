@@ -169,7 +169,9 @@ to the schema.
   wait whose timeout passes fails with `wait_failed` and stops its batch,
   and the agent sends it again in a new batch grounded on a fresh
   observation, with the actions that were to follow it and without those
-  before it, which have already run. A repeated `frame_changed` wait keeps
+  before it, which have already run; a pointer action cannot follow a wait
+  in one batch, so one that was to follow goes in a later batch planned
+  from an observation taken once the wait has held. A repeated `frame_changed` wait keeps
   citing the frame it first compared against. Once the condition has stayed
   false for longer than the task could take, the agent stops and tells the
   operator what it was waiting for.
@@ -223,11 +225,13 @@ to the schema.
   Query's `capabilities.accessibility` reports, a request carrying one in
   either place is refused with `unsupported_capability`. Both refusals
   come before anything runs: no action was dispatched, and the agent sends
-  the batch with another predicate in its place. Where instead the batch's
-  resulting observation, whatever the cited one held, has no accessibility
-  state or stops short of the element, the actions have run and the
-  result's `completion_error` says the element could not be measured; the
-  agent reads the receipts and the frame before sending anything again.
+  the batch with another predicate in its place. Where instead a predicate
+  in `verification` meets a resulting observation, whatever the cited one
+  held, that has no accessibility state or stops short of the element, the
+  actions have run and the result's `completion_error` says the element
+  could not be measured; the agent reads the receipts and the frame before
+  sending anything again. A wait reads the element itself and needs
+  nothing from the resulting observation.
 - **Receipts are not outcomes.** `executed` confirms dispatch; `indeterminate`
   means the action may have executed, so current state must be observed
   before repeating it. `application_outcome` and `completion_evidence` say
@@ -237,8 +241,10 @@ to the schema.
 - **Errors and limitations.** An error is a `code`, a `message` giving the
   cause and `retryable`, and where it stands says what ran. A call that
   fails with an error and no receipts was refused whole and nothing ran,
-  unless it is a `backend_failure` whose message says the action may have
-  executed. A receipt's `error` belongs to the action that stopped the
+  unless it answers an Act with a `backend_failure` whose message says the
+  action may have executed, or with `internal`, where Waldo failed while
+  the batch ran, perhaps after some of its actions; after either the agent
+  observes before sending anything again. A receipt's `error` belongs to the action that stopped the
   batch: `failed` means it was not carried out, `indeterminate` that it may
   have been, the actions before it ran, and those after it are
   `not_executed`; MCP marks such a result as an error, and its receipts
@@ -263,7 +269,9 @@ to the schema.
   predicate was false when measured, once, shortly after the last action;
   the actions ran all the same, so the agent reads the image before sending
   anything again and waits for an effect that is only late. `inconclusive`
-  means the evidence settles nothing, and is not a failure. It is what a
+  means the evidence settles nothing, and does not say the task failed,
+  though MCP marks the result as an error where `stop_reason` is
+  `verification_failed` or `execution_failed`. It is what a
   batch that declared no condition returns however well it went, and what
   any batch returns that stopped before its end, whatever it declared. A
   batch that ran to its end returns it where `frame_state` is `changing`,
@@ -291,10 +299,12 @@ to the schema.
   runs out, which `settle_deadline_reached` reports; sooner, as usually
   happens, once a frame that changed has held still for a short quiet
   period, which `settled` reports; and sooner still where a Stop or a
-  failed capture ends it. Where `frames_compared` is 0,
+  failed capture ends it; a capture that fails after others leaves the
+  result with no observation, but with the count and `frame_state` of the
+  frames before it. Where `frames_compared` is 0,
   `unchanged` reports that nothing was compared: a batch of only waits,
-  clipboard actions and captures is given one frame, a result may carry no
-  observation, and the first frame of a newly captured source can take all
+  clipboard actions and captures is given one frame, a result whose first
+  capture failed carries no observation, and the first frame of a newly captured source can take all
   the sampling time. Where the result shows the cited source, the
   comparison starts from the cited observation, so `unchanged` means the
   application's pixels there were, at each sample, as that observation
@@ -356,13 +366,16 @@ to the schema.
   By `accessibility`, Waldo entered the text through the field's
   editable-text interface, left the caret after it, and read it back in the
   field. By `clipboard_paste`, Waldo found in the field the value the paste
-  should leave and restored the previous clipboard offer. By
+  should leave, and put back what the clipboard held before unless another
+  program had taken the clipboard after the chord. By
   `virtual_keyboard`, the keys were sent and nothing was read: the receipt
   does not say the text is in a field. A character the layout produces only
   through a dead key is typed as the dead key and then the base key, and
   arrives only where the application composes dead keys, with the receipt
-  `executed` either way, so the agent reads typed text beyond plain ASCII
-  back in the field or sends it by `clipboard_paste`. The
+  `executed` either way, so the agent sends text beyond plain ASCII by
+  `clipboard_paste` in place of typing it, and after typing such text reads
+  it back in the field and corrects from what it finds there: a paste of
+  the same text after typing it enters it twice. The
   accessibility route is unavailable where no editable text field has
   focus, as in a terminal, a canvas or a window with no accessibility tree.
   It takes ASCII text only and refuses text holding any other character
@@ -391,20 +404,39 @@ to the schema.
   the three it takes. `virtual_keyboard` named in the action looks for no
   field and types into whatever has focus within that window, and
   `automatic` types with only the window checked where it found no field,
-  as in a terminal. A paste checks before it replaces the clipboard and
-  again just before it sends the chord; a refusal at the second check
-  comes after the text was on offer, so a clipboard watcher may have a
-  copy; Waldo then restores the clipboard, and a restoration that fails
-  makes the receipt `indeterminate`. None of the text arrived, so after
+  as in a terminal. A paste checks the field and the window before it
+  replaces the clipboard, and again once its text is on offer, just before
+  it sends the chord, when it also checks that the clipboard still holds
+  its offer; a refusal at the second check comes after the text was on
+  offer, so a clipboard watcher may have a copy; Waldo then puts the
+  earlier clipboard back, and a restoration that fails makes the receipt
+  `indeterminate`. None of the text arrived, so after
   either of the first two the agent observes again, puts focus where the
   text belongs and sends the text again without risk of doubling it.
   `automatic` also tries no other route once a route is `indeterminate`: the
   text may be in the field, and the agent checks the destination, as for a
   paste below, before sending anything again.
+- **The keyboard's refusals.** Typed text, a paste's chord, and `key` and
+  `key_chord` actions share two refusals. `unsupported_capability` saying
+  the compositor's keymap cannot be used means Waldo could not compile the
+  keymap the compositor sent; no retry mends it, Waldo does not fall back
+  to the `XKB_DEFAULT_*` settings, and keys come back once the compositor
+  sends a keymap that compiles, so the agent enters the text by the
+  accessibility route where the field takes it and otherwise tells the
+  operator. A retryable `backend_failure` saying the layout changed, or
+  that the active layout lies outside the keymap, means the layout or the
+  keymap changed while Waldo planned the keys and nothing was sent; the
+  agent sends the action again.
 - **Pasted text.** The `clipboard_paste` text route offers the text on the
   desktop's clipboard, sends the focused application the paste chord, and
-  attempts to restore the previous offer when it finishes, including after
-  a failed paste. The receipt reports a restoration failure. On the live
+  when it finishes, failed or not, puts back what the clipboard held
+  before, while the clipboard still holds the paste's own offer: a program
+  that took the clipboard in the meantime keeps it. Where another program
+  took it before the chord, no chord is sent and the receipt is `failed`
+  with a retryable `backend_failure`. A restoration that fails makes the
+  receipt `indeterminate`. Waldo serves what it put back from `waldod`, so
+  it lasts only while `waldod` runs, unless a clipboard manager kept a
+  copy. On the live
   desktop a clipboard manager or another clipboard watcher can copy the
   text while it is on offer. `automatic` can paste too, so the agent reads
   a paste sent by either route this way. A `failed` paste receipt means
@@ -501,7 +533,9 @@ to the schema.
   effect and does not send the Act again as a retry. Stop also releases the
   lease and any held input on every desktop the agent's MCP server drives,
   so an Act sent after it starts afresh: it takes the lease again, or is
-  refused `lease_held` where another connection took the desktop first. It
+  refused `lease_held` where another connection drives the desktop, another
+  connection's batch is still running there, or a lease on it is still
+  being released. It
   does not close applications, remove files or end a private desktop.
   A batch cut short while it ran returns a result whose `stop_reason` is
   `cancelled`, which does not say what ended it; its receipts say how far

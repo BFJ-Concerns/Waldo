@@ -92,8 +92,9 @@ path. In applying the rules `SKILL.md` gives:
   naming the application's own profile or configuration would point it at
   the operator's: launch with it removed, as in `waldo launch <desktop_id>
   -- env -u <variable> <program>`. A task that needs the operator's
-  settings or logins in the application is one your private desktop cannot
-  serve, which `references/private-desktop-cannot-serve.md` covers.
+  settings or logins in the application, where nothing on its command line
+  can point it at them, is one your private desktop cannot serve, which
+  `references/private-desktop-cannot-serve.md` covers.
 
 ## X11 programs
 

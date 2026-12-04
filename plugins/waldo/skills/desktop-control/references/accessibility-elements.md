@@ -116,11 +116,14 @@ again is refused again. Put `frame_changed`, a window predicate or
 `process_exited` in the element predicate's place, and read the outcome in
 the frame.
 
-A batch that passes those checks can still end with nothing to measure.
-What decides it is the resulting observation, not the cited one: where its
+A batch with an element predicate in `verification` that passes those
+checks can still end with nothing to measure. What decides it is the
+resulting observation, not the cited one: where its
 elements were not read, as when the actions left no window focused or moved
 focus to a window whose tree is not found, or where its list stops short
 before the element, the actions have run and the result carries a
 `completion_error` saying the element could not be measured, and why. That
 reports missing evidence, not a failed action: read the receipts and the
-frame for what the actions did before sending anything again.
+frame for what the actions did before sending anything again. A wait's
+element predicate reads the element itself, so it needs nothing from the
+resulting observation.
