@@ -816,17 +816,25 @@ async fn text_entry_finds_the_focus_input_gave_without_observing_it() {
     })
     .await;
 
-    // In place of a selection, it replaces the selection and nothing else;
-    // text beyond ASCII makes the same edit.
+    // In place of a selection, it replaces the selection and nothing else.
+    // Text beyond ASCII, which the semantic route does not take, is pasted
+    // at the caret the entry before it left.
     let mut actions = press("Home").to_vec();
     actions.extend((0.."paste".len()).map(|_| chord(["shift", "Right"])));
     actions.extend([text("copy"), text("λ")]);
     let replaced = act(&mut client, &appended.observation.unwrap(), actions).await;
-    let last = replaced.receipts.last().unwrap();
+    let routes: Vec<_> = replaced.receipts[replaced.receipts.len() - 2..]
+        .iter()
+        .map(|receipt| receipt.route)
+        .collect();
     assert_eq!(
-        last.route,
-        Some(waldo_protocol::ActionRoute::Accessibility),
-        "{last:?}"
+        routes,
+        [
+            Some(waldo_protocol::ActionRoute::Accessibility),
+            Some(waldo_protocol::ActionRoute::ClipboardPaste)
+        ],
+        "{:?}",
+        replaced.receipts
     );
     eventually("the selection in field B replaced", || {
         (recorded()["b"] == "copyλ-λ end!").then_some(())

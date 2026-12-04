@@ -348,8 +348,8 @@ Every text route makes the same edit: the text goes in at the caret, or in
 place of the selection, and the rest of the field stays as it was. The
 accessibility route sets that edit through the field's editable-text
 interface and leaves the caret after the text, as a paste or typing would;
-it enters text beyond ASCII only into a field it can read whole, up to 512
-characters, and is otherwise unavailable for it. It reads the field back
+it enters ASCII text only, since toolkits count the length of other text
+differently, and is unavailable for text holding any other character. It reads the field back
 and receipts the entry `indeterminate` when it cannot: in a password field,
 or when the field does not show the text before the deadline. Setting a
 whole field is the accessibility action's `set_text` operation instead.

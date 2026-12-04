@@ -22,28 +22,20 @@ const DISPATCH_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long the field may take to show the entered text.
 const READBACK_DEADLINE: Duration = Duration::from_secs(1);
 
-/// How the edit is made through AT-SPI's EditableText.
-#[derive(Debug, Eq, PartialEq)]
-enum Edit {
-    /// Delete the selection, then insert the text at its start. Only for
-    /// ASCII text, whose length toolkits agree on whether they count bytes,
-    /// UTF-16 units or characters.
-    Insert,
-    /// Set the whole field to the value the edit leaves, worked out from
-    /// the field read whole.
-    Replace(String),
-}
-
-/// How to make the edit `text` makes at `place`; otherwise why the semantic
-/// route cannot make it.
-fn edit_for(place: &FieldPlace, text: &str) -> Result<Edit, &'static str> {
+/// Refuses text the semantic route cannot enter exactly. Toolkits disagree
+/// on whether AT-SPI InsertText's length counts bytes, UTF-16 units or
+/// characters, so only ASCII text, where the three agree, is inserted.
+/// Setting the whole value the edit should leave is no substitute: a field
+/// that limits its length truncates that value from the end, deleting text
+/// the edit was to keep.
+fn require_ascii(text: &str) -> Result<(), ProtocolError> {
     if text.is_ascii() {
-        return Ok(Edit::Insert);
+        Ok(())
+    } else {
+        Err(ProtocolError::unsupported_capability(
+            "the semantic route enters only ASCII text, since toolkits count the length of other text differently",
+        ))
     }
-    let before = place.text.as_deref().map_err(
-        |_| "text beyond ASCII is entered by the semantic route only into a field it reads whole",
-    )?;
-    edited_value(before, place.start, place.end, text).map(Edit::Replace)
 }
 
 impl AccessibilityBackend {
@@ -53,6 +45,7 @@ impl AccessibilityBackend {
     /// after the text. The field is read back for the text where it gives
     /// its text; otherwise the entry is receipted indeterminate.
     ///
+    /// Text beyond ASCII is refused as unsupported before anything is read.
     /// Focus seen to have left the field, or its window, refuses the entry
     /// as a changed focus, and focus that cannot be read refuses it as a
     /// stale target, with nothing entered. A field that offers no place to
@@ -63,6 +56,7 @@ impl AccessibilityBackend {
         element: &ElementHandle,
         text: &str,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
+        require_ascii(text).map_err(ActionExecutionFailure::not_executed)?;
         let found = self.state.lock().ok().and_then(|state| {
             let element = state.registry.handles.get(element)?.clone();
             Some((state.connection.inner().clone(), element))
@@ -76,12 +70,9 @@ impl AccessibilityBackend {
             .await
             .unwrap_or(Err(PlaceUnread::FocusUnknown))
             .map_err(|unread| ActionExecutionFailure::not_executed(refusal(unread)))?;
-        let edit = edit_for(&place, text).map_err(|reason| {
-            ActionExecutionFailure::not_executed(ProtocolError::unsupported_capability(reason))
-        })?;
         tokio::time::timeout(
             DISPATCH_TIMEOUT,
-            dispatch(&connection, &element, &place, text, &edit),
+            dispatch(&connection, &element, &place, text),
         )
         .await
         .unwrap_or_else(|_| {
@@ -91,7 +82,7 @@ impl AccessibilityBackend {
         })?;
         match tokio::time::timeout(
             READBACK_DEADLINE,
-            read_back(&connection, &element, &place, text, &edit),
+            read_back(&connection, &element, &place, text),
         )
         .await
         {
@@ -129,7 +120,8 @@ fn indeterminate(message: &str) -> ActionExecutionFailure {
     )
 }
 
-/// Makes `edit` and puts the caret after the text. A refusal before the
+/// Deletes the selection, inserts the text at its start and puts the caret
+/// after the text. A refusal before the
 /// field changed sends nothing; any failure after it leaves the field in an
 /// unknown state.
 async fn dispatch(
@@ -137,7 +129,6 @@ async fn dispatch(
     element: &ObservedElement,
     place: &FieldPlace,
     text: &str,
-    edit: &Edit,
 ) -> Result<(), ActionExecutionFailure> {
     let editable = text_proxy(connection, &element.key, EDITABLE_TEXT)
         .await
@@ -147,33 +138,22 @@ async fn dispatch(
             ))
         })?;
     let mut changed = false;
-    match edit {
-        Edit::Insert => {
-            if place.start < place.end {
-                step(
-                    &mut changed,
-                    "DeleteText",
-                    editable.call("DeleteText", &(place.start, place.end)).await,
-                )?;
-            }
-            let length = i32::try_from(text.len())
-                .map_err(|_| ActionExecutionFailure::not_executed(too_long()))?;
-            step(
-                &mut changed,
-                "InsertText",
-                editable
-                    .call("InsertText", &(place.start, text, length))
-                    .await,
-            )?;
-        }
-        Edit::Replace(value) => {
-            step(
-                &mut changed,
-                "SetTextContents",
-                editable.call("SetTextContents", &(value.as_str(),)).await,
-            )?;
-        }
+    if place.start < place.end {
+        step(
+            &mut changed,
+            "DeleteText",
+            editable.call("DeleteText", &(place.start, place.end)).await,
+        )?;
     }
+    let length =
+        i32::try_from(text.len()).map_err(|_| ActionExecutionFailure::not_executed(too_long()))?;
+    step(
+        &mut changed,
+        "InsertText",
+        editable
+            .call("InsertText", &(place.start, text, length))
+            .await,
+    )?;
     // Toolkits differ on whether an insertion moves the caret; the keyboard
     // and a paste leave it after the text, so the next entry follows it.
     if let Some(caret) = text_proxy(connection, &element.key, TEXT).await {
@@ -221,7 +201,6 @@ async fn read_back(
     element: &ObservedElement,
     place: &FieldPlace,
     text: &str,
-    edit: &Edit,
 ) -> Result<(), &'static str> {
     if place.password
         && let Err(reason) = place.text
@@ -234,7 +213,7 @@ async fn read_back(
     let inserted = text.chars().count() as i32;
     let expected_count = place.characters - (place.end - place.start) + inserted;
     loop {
-        if holds_edit(&field, place, text, edit, inserted, expected_count).await? {
+        if holds_edit(&field, place, text, inserted, expected_count).await? {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -248,7 +227,6 @@ async fn holds_edit(
     field: &Proxy<'_>,
     place: &FieldPlace,
     text: &str,
-    edit: &Edit,
     inserted: i32,
     expected_count: i32,
 ) -> Result<bool, &'static str> {
@@ -259,11 +237,11 @@ async fn holds_edit(
     if count != expected_count {
         return Ok(false);
     }
-    let whole = match (edit, &place.text) {
-        (Edit::Replace(value), _) => Some(value.clone()),
-        (Edit::Insert, Ok(before)) => edited_value(before, place.start, place.end, text).ok(),
-        (Edit::Insert, Err(_)) => None,
-    };
+    let whole = place
+        .text
+        .as_deref()
+        .ok()
+        .and_then(|before| edited_value(before, place.start, place.end, text).ok());
     Ok(match whole {
         Some(whole) => read_range(field, 0, count).await? == whole,
         None => read_range(field, place.start, place.start + inserted).await? == text,
@@ -272,30 +250,16 @@ async fn holds_edit(
 
 #[cfg(test)]
 mod tests {
-    use super::{Edit, FieldPlace, edit_for};
+    use waldo_protocol::ErrorCode;
 
-    fn place(text: Result<&str, &'static str>, start: i32, end: i32) -> FieldPlace {
-        FieldPlace {
-            start,
-            end,
-            characters: 5,
-            password: false,
-            text: text.map(str::to_owned),
-        }
-    }
+    use super::require_ascii;
 
     #[test]
-    fn ascii_is_inserted_and_other_text_replaces_a_field_read_whole() {
-        assert_eq!(edit_for(&place(Ok("alpha"), 5, 5), "!"), Ok(Edit::Insert));
-        assert_eq!(edit_for(&place(Err("long"), 2, 4), "ok"), Ok(Edit::Insert));
+    fn only_ascii_text_takes_the_semantic_route() {
+        assert!(require_ascii("Waldo 42!").is_ok());
         assert_eq!(
-            edit_for(&place(Ok("alpha"), 0, 2), "λ"),
-            Ok(Edit::Replace("λpha".to_owned()))
-        );
-        assert!(
-            edit_for(&place(Err("long"), 0, 0), "λ")
-                .unwrap_err()
-                .contains("reads whole")
+            require_ascii("λ").unwrap_err().code,
+            ErrorCode::UnsupportedCapability
         );
     }
 }
