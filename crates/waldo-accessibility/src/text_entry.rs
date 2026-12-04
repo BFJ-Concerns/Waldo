@@ -8,10 +8,12 @@ use atspi_common::{Interface, InterfaceSet};
 use zbus::{Connection, Proxy};
 
 use waldo_action::{ActionExecution, ActionExecutionFailure};
+use waldo_controller::ExecutionToken;
 use waldo_protocol::{ActionRoute, ElementHandle, ErrorCode, ProtocolError};
 
 use super::{
     ACCESSIBLE, AccessibilityBackend, EDITABLE_TEXT, ObservedElement, TEXT,
+    focused_field::focus_held,
     focused_field::{FieldPlace, PlaceUnread, edited_value, read_place, read_range, text_proxy},
     stale_target,
 };
@@ -56,6 +58,8 @@ impl AccessibilityBackend {
         &self,
         element: &ElementHandle,
         text: &str,
+        cancellation: &ExecutionToken,
+        check_window: impl FnOnce() -> Result<(), ActionExecutionFailure>,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
         require_ascii(text).map_err(ActionExecutionFailure::not_executed)?;
         let found = self.state.lock().ok().and_then(|state| {
@@ -67,13 +71,31 @@ impl AccessibilityBackend {
                 "the focused accessibility element was retired",
             ))
         })?;
-        let place = tokio::time::timeout(PLACE_TIMEOUT, read_place(&connection, &element))
-            .await
-            .unwrap_or(Err(PlaceUnread::FocusUnknown))
-            .map_err(|unread| ActionExecutionFailure::not_executed(refusal(unread)))?;
+        let (place, editable) = prepare_edit(
+            async {
+                let place = read_place(&connection, &element)
+                    .await
+                    .map_err(|unread| ActionExecutionFailure::not_executed(refusal(unread)))?;
+                let editable = editable_proxy(&connection, &element).await?;
+                match focus_held(&connection, &element).await {
+                    Some(true) => Ok((place, editable)),
+                    Some(false) => Err(ActionExecutionFailure::not_executed(
+                        ProtocolError::focus_changed(
+                            "the focused field lost focus before text dispatch",
+                        ),
+                    )),
+                    None => Err(ActionExecutionFailure::not_executed(refusal(
+                        PlaceUnread::FocusUnknown,
+                    ))),
+                }
+            },
+            cancellation,
+            check_window,
+        )
+        .await?;
         tokio::time::timeout(
             DISPATCH_TIMEOUT,
-            dispatch(&connection, &element, &place, text),
+            dispatch(&connection, &element, editable, &place, text),
         )
         .await
         .unwrap_or_else(|_| {
@@ -96,6 +118,32 @@ impl AccessibilityBackend {
             )),
         }
     }
+}
+
+async fn prepare_edit<T>(
+    preparing: impl Future<Output = Result<T, ActionExecutionFailure>>,
+    cancellation: &ExecutionToken,
+    check_window: impl FnOnce() -> Result<(), ActionExecutionFailure>,
+) -> Result<T, ActionExecutionFailure> {
+    let prepared = tokio::time::timeout(PLACE_TIMEOUT, preparing).await;
+    refuse_cancelled(cancellation)?;
+    let prepared = prepared.unwrap_or_else(|_| {
+        Err(ActionExecutionFailure::not_executed(refusal(
+            PlaceUnread::FocusUnknown,
+        )))
+    })?;
+    check_window()?;
+    refuse_cancelled(cancellation)?;
+    Ok(prepared)
+}
+
+fn refuse_cancelled(cancellation: &ExecutionToken) -> Result<(), ActionExecutionFailure> {
+    if cancellation.is_cancelled() {
+        return Err(ActionExecutionFailure::not_executed(
+            ProtocolError::cancelled("text entry was cancelled before AT-SPI dispatch"),
+        ));
+    }
+    Ok(())
 }
 
 fn refusal(unread: PlaceUnread) -> ProtocolError {
@@ -121,16 +169,10 @@ fn indeterminate(message: &str) -> ActionExecutionFailure {
     )
 }
 
-/// Deletes the selection, inserts the text at its start and puts the caret
-/// after the text. A refusal before the
-/// field changed sends nothing; any failure after it leaves the field in an
-/// unknown state.
-async fn dispatch(
+async fn editable_proxy<'a>(
     connection: &Connection,
-    element: &ObservedElement,
-    place: &FieldPlace,
-    text: &str,
-) -> Result<(), ActionExecutionFailure> {
+    element: &'a ObservedElement,
+) -> Result<Proxy<'a>, ActionExecutionFailure> {
     let unsupported = || {
         ActionExecutionFailure::not_executed(ProtocolError::unsupported_capability(
             "accessibility element does not expose editable text",
@@ -155,13 +197,21 @@ async fn dispatch(
     if !interfaces.contains(Interface::EditableText) {
         return Err(unsupported());
     }
-    let editable = text_proxy(connection, &element.key, EDITABLE_TEXT)
+    text_proxy(connection, &element.key, EDITABLE_TEXT)
         .await
-        .ok_or_else(|| {
-            ActionExecutionFailure::not_executed(ProtocolError::unsupported_capability(
-                "accessibility element does not expose editable text",
-            ))
-        })?;
+        .ok_or_else(unsupported)
+}
+
+/// Once mutation starts, completes the selection replacement as one edit.
+async fn dispatch(
+    connection: &Connection,
+    element: &ObservedElement,
+    editable: Proxy<'_>,
+    place: &FieldPlace,
+    text: &str,
+) -> Result<(), ActionExecutionFailure> {
+    let length =
+        i32::try_from(text.len()).map_err(|_| ActionExecutionFailure::not_executed(too_long()))?;
     let mut changed = false;
     if place.start < place.end {
         step(
@@ -170,8 +220,6 @@ async fn dispatch(
             editable.call("DeleteText", &(place.start, place.end)).await,
         )?;
     }
-    let length =
-        i32::try_from(text.len()).map_err(|_| ActionExecutionFailure::not_executed(too_long()))?;
     step(
         &mut changed,
         "InsertText",
@@ -284,7 +332,7 @@ async fn holds_edit(
 mod tests {
     use waldo_protocol::ErrorCode;
 
-    use super::require_ascii;
+    use super::{ActionExecutionFailure, prepare_edit, require_ascii};
 
     #[test]
     fn only_ascii_text_takes_the_semantic_route() {
@@ -293,5 +341,41 @@ mod tests {
             require_ascii("λ").unwrap_err().code,
             ErrorCode::UnsupportedCapability
         );
+    }
+
+    #[tokio::test]
+    async fn stop_during_the_field_or_window_check_leaves_no_prepared_edit() {
+        use std::time::Duration;
+        use waldo_controller::Controller;
+
+        for stop_during_field_check in [true, false] {
+            let mut controller = Controller::new(Duration::from_secs(30));
+            let connection = controller.connect();
+            let authority = controller
+                .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
+                .unwrap();
+            let cancellation = authority.cancellation();
+            let failure = prepare_edit(
+                async {
+                    if stop_during_field_check {
+                        cancellation.cancel();
+                    }
+                    Ok(())
+                },
+                cancellation,
+                || {
+                    assert!(!stop_during_field_check);
+                    cancellation.cancel();
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(
+                failure,
+                ActionExecutionFailure::NotExecuted { .. }
+            ));
+            assert_eq!(failure.error().code, ErrorCode::Cancelled);
+        }
     }
 }

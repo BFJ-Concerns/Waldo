@@ -63,3 +63,63 @@ fn a_read_keeps_completed_bytes_when_the_offer_is_withdrawn() {
     }
     assert_eq!(desktop.end(), None);
 }
+
+#[test]
+#[ignore = "requires Niri, Xvfb, AT-SPI and a systemd user manager"]
+fn paste_leaves_a_new_clipboard_owner_in_place() {
+    let root = desktop_directory::DesktopDirectory::new();
+    let desktop = PrivateDesktop::start(&DesktopSpec::in_directory(root.desktop_path())).unwrap();
+    let executor = ClipboardExecutor::initialise(desktop.endpoints()).unwrap();
+    let start_owner = |payload: &[u8]| {
+        owner::Owner::start(
+            desktop.endpoints().connect_wayland().unwrap(),
+            Some(payload.to_vec()),
+            false,
+        )
+    };
+    let cancellation = token();
+    let previous = start_owner(b"previous");
+    let mut snapshot = executor.snapshot_for_paste(&cancellation).unwrap();
+    previous
+        .transfers
+        .try_recv()
+        .expect("the old owner served the snapshot");
+    let replacement = start_owner(b"replacement");
+
+    let failure = executor
+        .offer_paste_text("temporary", &mut snapshot, &cancellation)
+        .unwrap_err();
+    assert!(matches!(
+        failure,
+        waldo_action::ActionExecutionFailure::NotExecuted { .. }
+    ));
+    assert_eq!(
+        failure.error().code,
+        waldo_protocol::ErrorCode::BackendFailure
+    );
+    assert!(failure.error().retryable);
+    assert!(
+        failure
+            .error()
+            .message
+            .contains("clipboard ownership changed")
+    );
+    let read = executor
+        .execute(
+            &Action::ClipboardRead {
+                mime_type: owner::MIME.into(),
+            },
+            &cancellation,
+        )
+        .unwrap();
+    let Some(ActionOutput::Clipboard { data_base64, .. }) = read.output else {
+        panic!("read must return clipboard bytes");
+    };
+    assert_eq!(BASE64.decode(data_base64).unwrap(), b"replacement");
+    replacement
+        .transfers
+        .try_recv()
+        .expect("the new owner still served the read");
+    drop((replacement, previous));
+    assert_eq!(desktop.end(), None);
+}

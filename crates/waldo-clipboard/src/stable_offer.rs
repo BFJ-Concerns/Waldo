@@ -296,14 +296,81 @@ fn read_offer(
     let deadline = Instant::now() + SNAPSHOT_TIMEOUT;
     let (discovered, _device) =
         open_device(seat, deadline, "read current clipboard offer", cancellation)?;
-    let Discovered {
-        connection,
-        mut queue,
-        mut state,
-        ..
-    } = discovered;
+    read_open_offer(
+        discovered,
+        max_bytes,
+        requested_mime,
+        cancellation,
+        deadline,
+    )
+    .map(|(representations, _)| representations)
+}
+
+pub(crate) struct PasteSelection {
+    discovered: Discovered,
+    generation: u64,
+}
+
+type Representations = Vec<(String, Vec<u8>)>;
+
+pub(crate) fn snapshot_for_paste(
+    seat: &Seat,
+    max_bytes: usize,
+    cancellation: &ExecutionToken,
+) -> Result<(Representations, PasteSelection), ProtocolError> {
+    let deadline = Instant::now() + SNAPSHOT_TIMEOUT;
+    let (discovered, _) = open_device(
+        seat,
+        deadline,
+        "read current clipboard offer",
+        Some(cancellation),
+    )?;
+    let generation = discovered.state.selection_generation;
+    let (representations, discovered) =
+        read_open_offer(discovered, max_bytes, None, Some(cancellation), deadline)?;
+    Ok((
+        representations,
+        PasteSelection {
+            discovered,
+            generation,
+        },
+    ))
+}
+
+impl PasteSelection {
+    fn confirm(
+        &mut self,
+        deadline: Instant,
+        cancellation: &ExecutionToken,
+    ) -> Result<(), ProtocolError> {
+        let operation = "confirm the clipboard is still safe to replace";
+        self.discovered
+            .roundtrip(deadline, operation, Some(cancellation))?;
+        self.discovered.require_live_device(operation)?;
+        require_selection_generation(&self.discovered.state, self.generation)
+    }
+}
+
+fn require_selection_generation(state: &OfferState, generation: u64) -> Result<(), ProtocolError> {
+    if state.selection_generation != generation {
+        return Err(ProtocolError::backend_failure(
+            "clipboard ownership changed while Waldo was preserving the offer",
+            true,
+        ));
+    }
+    Ok(())
+}
+
+fn read_open_offer(
+    mut discovered: Discovered,
+    max_bytes: usize,
+    requested_mime: Option<&str>,
+    cancellation: Option<&ExecutionToken>,
+    deadline: Instant,
+) -> Result<(Representations, Discovered), ProtocolError> {
+    let state = &discovered.state;
     let Some(selection) = state.selection.clone() else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), discovered));
     };
     let generation = state.selection_generation;
     let mime_types = state
@@ -331,7 +398,7 @@ fn read_offer(
             ProtocolError::backend_failure(format!("create clipboard transfer pipe: {error}"), true)
         })?;
         selection.receive(mime_type.clone(), writer.as_fd());
-        connection.flush().map_err(|error| {
+        discovered.connection.flush().map_err(|error| {
             ProtocolError::backend_failure(
                 format!("request clipboard representation: {error}"),
                 true,
@@ -360,32 +427,14 @@ fn read_offer(
     // A read is complete at EOF. Only a preservation snapshot also needs
     // the original owner to remain the selection throughout the transfers.
     if requested_mime.is_some() {
-        return Ok(representations);
+        return Ok((representations, discovered));
     }
-    bounded_roundtrip(
-        &connection,
-        &mut queue,
-        &mut state,
-        deadline,
-        "confirm stable clipboard offer generation",
-        cancellation,
-    )?;
-    if state.device_finished {
-        return Err(ProtocolError::backend_failure(
-            "confirm stable clipboard offer generation: the compositor ended Waldo's clipboard data control",
-            true,
-        ));
-    }
-    if state.selection_generation != generation
-        || state.selection.as_ref().map(ClipboardOffer::id) != Some(selection.id())
-    {
-        return Err(ProtocolError::backend_failure(
-            "clipboard ownership changed while Waldo was preserving the offer",
-            true,
-        ));
-    }
+    let operation = "confirm stable clipboard offer generation";
+    discovered.roundtrip(deadline, operation, cancellation)?;
+    discovered.require_live_device(operation)?;
+    require_selection_generation(&discovered.state, generation)?;
 
-    Ok(representations)
+    Ok((representations, discovered))
 }
 
 /// Owns the clipboard with these representations, served until another
@@ -394,21 +443,33 @@ pub(crate) fn publish(
     seat: &Seat,
     representations: Vec<(String, Vec<u8>)>,
 ) -> Result<Publication, ProtocolError> {
-    publish_offer(seat, representations, false)
+    publish_offer(seat, representations, false, |_| Ok(()))
 }
 
 /// Serves every reader while the paste holds its publication handle.
 pub(crate) fn publish_temporary(
     seat: &Seat,
-    representations: Vec<(String, Vec<u8>)>,
-) -> Result<Publication, ProtocolError> {
-    publish_offer(seat, representations, true)
+    representations: Representations,
+    mut selection: PasteSelection,
+    cancellation: &ExecutionToken,
+) -> Result<Publication, (ProtocolError, bool)> {
+    let attempted = Arc::new(AtomicBool::new(false));
+    let marking = Arc::clone(&attempted);
+    let cancellation = cancellation.clone();
+    publish_offer(seat, representations, true, move |deadline| {
+        selection.confirm(deadline, &cancellation)?;
+        require_not_cancelled(Some(&cancellation))?;
+        marking.store(true, Ordering::Release);
+        Ok(())
+    })
+    .map_err(|error| (error, attempted.load(Ordering::Acquire)))
 }
 
 fn publish_offer(
     seat: &Seat,
-    representations: Vec<(String, Vec<u8>)>,
+    representations: Representations,
     temporary: bool,
+    before_claim: impl FnOnce(Instant) -> Result<(), ProtocolError> + Send + 'static,
 ) -> Result<Publication, ProtocolError> {
     let seat = seat.clone();
     let publication = Publication {
@@ -430,6 +491,7 @@ fn publish_offer(
                     ..OfferState::default()
                 },
                 deadline,
+                before_claim,
             )
         },
         move |(mut queue, mut state)| {
@@ -632,6 +694,7 @@ fn prepare_publication(
     seat: &Seat,
     state: OfferState,
     deadline: Instant,
+    before_claim: impl FnOnce(Instant) -> Result<(), ProtocolError>,
 ) -> Result<(EventQueue<OfferState>, OfferState), ProtocolError> {
     let mut discovered = discover(
         &seat.endpoints,
@@ -655,6 +718,7 @@ fn prepare_publication(
             }
             let device = manager.get_data_device(&seat, &qh, ());
             require_deadline(deadline, "claim ordered clipboard publication")?;
+            before_claim(deadline)?;
             device.set_selection(Some(&source));
             discovered.state.owned_source = Some(ClipboardSource::Ext { _proxy: source });
         }
@@ -665,6 +729,7 @@ fn prepare_publication(
             }
             let device = manager.get_data_device(&seat, &qh, ());
             require_deadline(deadline, "claim ordered clipboard publication")?;
+            before_claim(deadline)?;
             device.set_selection(Some(&source));
             discovered.state.owned_source = Some(ClipboardSource::Wlr { _proxy: source });
         }

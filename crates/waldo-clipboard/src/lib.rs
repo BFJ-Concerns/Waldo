@@ -51,6 +51,18 @@ pub struct ClipboardSnapshot {
     sources: Vec<(String, Vec<u8>)>,
 }
 
+/// Clipboard contents and the selection generation they were read from.
+pub struct PasteSnapshot {
+    contents: ClipboardSnapshot,
+    selection: Option<stable_offer::PasteSelection>,
+}
+
+impl PasteSnapshot {
+    pub fn into_contents(self) -> ClipboardSnapshot {
+        self.contents
+    }
+}
+
 #[derive(Debug, Default)]
 struct PreservationState {
     next_id: u64,
@@ -114,21 +126,55 @@ impl ClipboardExecutor {
         })
     }
 
-    /// Offers temporary text to every requesting client until restoration.
-    pub fn offer_paste_text(&self, text: &str) -> Result<(), ActionExecutionFailure> {
+    pub fn snapshot_for_paste(
+        &self,
+        cancellation: &ExecutionToken,
+    ) -> Result<PasteSnapshot, ProtocolError> {
+        self.ensure_mutation_allowed()?;
+        let (sources, selection) =
+            stable_offer::snapshot_for_paste(&self.seat, MAX_CLIPBOARD_BYTES, cancellation)?;
+        for (mime_type, _) in &sources {
+            validate_mime_type(mime_type)?;
+        }
+        Ok(PasteSnapshot {
+            contents: ClipboardSnapshot {
+                seat: self.seat.clone(),
+                sources,
+            },
+            selection: Some(selection),
+        })
+    }
+
+    /// Offers temporary text until restoration, after checking the original
+    /// selection is still current.
+    pub fn offer_paste_text(
+        &self,
+        text: &str,
+        snapshot: &mut PasteSnapshot,
+        cancellation: &ExecutionToken,
+    ) -> Result<(), ActionExecutionFailure> {
         self.ensure_mutation_allowed()
             .map_err(ActionExecutionFailure::not_executed)?;
         let representations =
             temporary_text_representations(text).map_err(ActionExecutionFailure::not_executed)?;
+        if snapshot.contents.seat != self.seat {
+            return Err(ActionExecutionFailure::not_executed(
+                ProtocolError::invalid_request("the paste snapshot belongs to another clipboard"),
+            ));
+        }
+        let selection = snapshot.selection.take().ok_or_else(|| {
+            ActionExecutionFailure::not_executed(ProtocolError::internal(
+                "the paste snapshot was already used",
+            ))
+        })?;
         let publication =
-            stable_offer::publish_temporary(&self.seat, representations).map_err(|error| {
-                ActionExecutionFailure::indeterminate(
-                    ActionRoute::Clipboard,
-                    ProtocolError::backend_failure(
-                        format!("offer temporary paste text: {}", error.message),
-                        error.retryable,
-                    ),
-                )
+            stable_offer::publish_temporary(&self.seat, representations, selection, cancellation)
+                .map_err(|(error, attempted)| {
+                if attempted {
+                    ActionExecutionFailure::indeterminate(ActionRoute::Clipboard, error)
+                } else {
+                    ActionExecutionFailure::not_executed(error)
+                }
             })?;
         self.replace_publication(Some(publication), None)
             .map_err(|error| ActionExecutionFailure::indeterminate(ActionRoute::Clipboard, error))
@@ -869,16 +915,14 @@ mod tests {
 
     #[test]
     fn oversized_temporary_text_is_refused_before_publication() {
-        let executor = unused_seat_executor();
         let text = "x".repeat(super::MAX_CLIPBOARD_BYTES / super::TEXT_MIME_TYPES.len() + 1);
-        let failure = executor.offer_paste_text(&text).unwrap_err();
-        assert_eq!(failure.error().code, ErrorCode::UnsupportedCapability);
+        let error = super::temporary_text_representations(&text).unwrap_err();
+        assert_eq!(error.code, ErrorCode::UnsupportedCapability);
         assert!(
-            failure.error().message.contains("byte transfer limit"),
+            error.message.contains("byte transfer limit"),
             "{}",
-            failure.error().message
+            error.message
         );
-        assert!(executor.preservation.lock().unwrap().publication.is_none());
     }
 
     #[test]
