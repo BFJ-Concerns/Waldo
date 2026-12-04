@@ -537,6 +537,7 @@ mod tests {
             title: None,
             application_id: None,
             pid: None,
+            logical_size: None,
             logical_bounds: None,
             is_floating: true,
             capture: waldo_protocol::WindowCaptureCapability {

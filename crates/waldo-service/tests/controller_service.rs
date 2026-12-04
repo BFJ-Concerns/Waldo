@@ -59,6 +59,7 @@ impl SessionInspector for FixedInspector {
                 title: Some("test window".into()),
                 application_id: Some("waldo-test".into()),
                 pid: None,
+                logical_size: None,
                 logical_bounds: None,
                 is_floating: true,
                 capture: waldo_protocol::WindowCaptureCapability {

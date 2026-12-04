@@ -667,6 +667,7 @@ mod tests {
             title: None,
             application_id: None,
             pid: None,
+            logical_size: None,
             logical_bounds: Some(LogicalRect {
                 origin: LogicalPoint {
                     x: 3000.0,

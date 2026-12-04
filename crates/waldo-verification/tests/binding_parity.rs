@@ -146,6 +146,7 @@ impl SessionInspector for ParityInspector {
             title: Some("Binding parity fixture".into()),
             application_id: Some("waldo-parity".into()),
             pid: None,
+            logical_size: None,
             logical_bounds: Some(LogicalRect {
                 origin: LogicalPoint { x: 0.0, y: 0.0 },
                 width: 800.0,
