@@ -62,8 +62,6 @@ for (const required of ["state", "events", "control"]) {
   }
 }
 
-app.commandLine.appendSwitch("ozone-platform", "wayland");
-
 app.whenReady().then(() => {
   const fixture = descriptor(seed);
   const window = new BrowserWindow({
