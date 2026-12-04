@@ -18,22 +18,57 @@ use waldo_protocol::{
 
 const MAX_RETAINED_OBSERVATIONS: usize = 256;
 
-/// The largest desktop identifier, the largest integer a JSON client
-/// reading numbers as doubles holds exactly.
-const MAX_DESKTOP_IDENTIFIER: u64 = (1 << 53) - 1;
+/// The desktop codes one run of the controller has issued, each drawn from
+/// the operating system's random source so that a code kept across a
+/// restart names no desktop rather than whichever one took it.
+///
+/// No two desktops of one run share a code: a draw that lands on an issued
+/// one moves on to the next free code. Nothing is kept between runs and the
+/// clock plays no part, so a code kept from an earlier run names a desktop
+/// of a later one only by chance: one in [`DesktopId::CODES`] (268,785) for
+/// each desktop the later run serves when the code is given.
+#[derive(Debug)]
+struct DesktopCodes {
+    /// One bit per code, set once the code is issued.
+    issued: Vec<u64>,
+    count: u32,
+}
 
-/// How many desktops one run of the controller may open.
-const DESKTOPS_PER_RUN: u64 = 1 << 32;
+impl DesktopCodes {
+    fn new() -> Self {
+        Self {
+            issued: vec![0; DesktopId::CODES.div_ceil(64) as usize],
+            count: 0,
+        }
+    }
 
-/// Where this run's desktop identifiers start: drawn from the operating
-/// system's random source, so that an identifier kept across a restart names
-/// no desktop rather than whichever one took its number. Nothing is kept
-/// between runs and the clock plays no part; two runs share an identifier
-/// only if their starts fall within the number of desktops opened, a chance
-/// of about one in 2^53 for each desktop.
-fn first_desktop_identifier() -> u64 {
-    let drawn = getrandom::u64().expect("the operating system's random source is unavailable");
-    drawn % (MAX_DESKTOP_IDENTIFIER - DESKTOPS_PER_RUN) + 1
+    /// A code this run has not issued, or `None` once it has issued all.
+    fn draw(&mut self) -> Option<DesktopId> {
+        if self.count == DesktopId::CODES {
+            return None;
+        }
+        let drawn = getrandom::u32().expect("the operating system's random source is unavailable");
+        self.issue_from(drawn)
+    }
+
+    /// Issues the code `drawn` lands on, or the next free one after it,
+    /// or `None` once every code has been issued.
+    fn issue_from(&mut self, drawn: u32) -> Option<DesktopId> {
+        if self.count == DesktopId::CODES {
+            return None;
+        }
+        let mut index = drawn % DesktopId::CODES;
+        while self.is_issued(index) {
+            index = (index + 1) % DesktopId::CODES;
+        }
+        self.issued[(index / 64) as usize] |= 1 << (index % 64);
+        self.count += 1;
+        DesktopId::from_index(index)
+    }
+
+    fn is_issued(&self, index: u32) -> bool {
+        self.issued[(index / 64) as usize] & (1 << (index % 64)) != 0
+    }
 }
 
 /// Desktop facts whose stability determines whether a planned action is safe.
@@ -125,6 +160,9 @@ struct RetainedObservation {
 /// of every other's, so one driver per desktop is the whole exclusion rule.
 #[derive(Debug)]
 struct DesktopSlot {
+    /// How many desktops this run opened before this one, which orders the
+    /// listing: codes are drawn at random and say nothing of it.
+    opened: u64,
     kind: DesktopKind,
     owner: Option<ConnectionId>,
     driving_session: Option<DrivingSession>,
@@ -139,8 +177,9 @@ struct DesktopSlot {
 }
 
 impl DesktopSlot {
-    fn new(kind: DesktopKind, owner: Option<ConnectionId>) -> Self {
+    fn new(opened: u64, kind: DesktopKind, owner: Option<ConnectionId>) -> Self {
         Self {
+            opened,
             kind,
             owner,
             driving_session: None,
@@ -306,6 +345,9 @@ pub enum LeaseError {
     CleanupInProgress,
     /// The controller is shutting down and starts no new driving.
     ShuttingDown,
+    /// This run of the controller has issued every desktop code, so it opens
+    /// no further desktop until it restarts.
+    DesktopCodesExhausted,
 }
 
 impl fmt::Display for LeaseError {
@@ -319,7 +361,7 @@ impl fmt::Display for LeaseError {
                 )
             }
             Self::UnknownDesktop(desktop) => {
-                write!(formatter, "unknown desktop {}", desktop.get())
+                write!(formatter, "unknown desktop {desktop}")
             }
             Self::LiveDesktop => formatter.write_str("the live desktop cannot be closed"),
             Self::HeldBy(owner) => {
@@ -343,6 +385,9 @@ impl fmt::Display for LeaseError {
             Self::CleanupInProgress => formatter
                 .write_str("the previous driving session is still completing backend cleanup"),
             Self::ShuttingDown => formatter.write_str("the controller is shutting down"),
+            Self::DesktopCodesExhausted => formatter.write_str(
+                "the controller has issued every desktop identifier; restart it to open another desktop",
+            ),
         }
     }
 }
@@ -363,7 +408,7 @@ pub struct Controller {
     next_connection: u64,
     next_driving_session: u64,
     next_observation: u64,
-    next_desktop: u64,
+    desktop_codes: DesktopCodes,
     connections: BTreeSet<ConnectionId>,
     live_desktop: DesktopId,
     desktops: BTreeMap<DesktopId, DesktopSlot>,
@@ -380,14 +425,16 @@ impl Controller {
             next_connection: 1,
             next_driving_session: 1,
             next_observation: 1,
-            next_desktop: first_desktop_identifier(),
+            desktop_codes: DesktopCodes::new(),
             connections: BTreeSet::new(),
-            live_desktop: DesktopId::new(0),
+            live_desktop: DesktopId::from_index(0).expect("there is a desktop code"),
             desktops: BTreeMap::new(),
             observations: BTreeMap::new(),
             shutting_down: false,
         };
-        controller.live_desktop = controller.open_desktop(DesktopKind::Live, None);
+        controller.live_desktop = controller
+            .open_desktop(DesktopKind::Live, None)
+            .expect("a new controller has issued no desktop code");
         controller
     }
 
@@ -399,17 +446,19 @@ impl Controller {
     /// Opens the record and lease of a private desktop stood up for `owner`.
     pub fn open_private_desktop(&mut self, owner: ConnectionId) -> Result<DesktopId, LeaseError> {
         self.require_connection(owner)?;
-        Ok(self.open_desktop(DesktopKind::Private, Some(owner)))
+        self.open_desktop(DesktopKind::Private, Some(owner))
+            .ok_or(LeaseError::DesktopCodesExhausted)
     }
 
     /// The private desktop stood up for this connection, while it is open
-    /// and not ending.
+    /// and not ending: the first opened, where it has several.
     pub fn private_desktop_of(&self, owner: ConnectionId) -> Option<DesktopId> {
         self.desktops
             .iter()
-            .find(|(_, slot)| {
+            .filter(|(_, slot)| {
                 slot.kind == DesktopKind::Private && slot.owner == Some(owner) && !slot.closing
             })
+            .min_by_key(|(_, slot)| slot.opened)
             .map(|(desktop, _)| *desktop)
     }
 
@@ -461,11 +510,17 @@ impl Controller {
             .is_some_and(|slot| !slot.closing)
     }
 
-    /// Every desktop the controller serves, with its owner and lease.
+    /// Every desktop the controller serves, in the order they were opened,
+    /// with its owner and lease.
     pub fn desktop_states(&self) -> Vec<DesktopState> {
-        self.desktops
+        let mut served: Vec<_> = self
+            .desktops
             .iter()
             .filter(|(_, slot)| !slot.closing)
+            .collect();
+        served.sort_by_key(|(_, slot)| slot.opened);
+        served
+            .into_iter()
             .map(|(desktop, slot)| DesktopState {
                 id: *desktop,
                 kind: slot.kind,
@@ -913,15 +968,18 @@ impl Controller {
             .ok_or(LeaseError::UnknownDesktop(desktop))
     }
 
-    fn open_desktop(&mut self, kind: DesktopKind, owner: Option<ConnectionId>) -> DesktopId {
-        let desktop = DesktopId::new(self.next_desktop);
-        self.next_desktop = self
-            .next_desktop
-            .checked_add(1)
-            .filter(|next| *next <= MAX_DESKTOP_IDENTIFIER)
-            .expect("desktop identifier space exhausted");
-        self.desktops.insert(desktop, DesktopSlot::new(kind, owner));
-        desktop
+    /// Opens a desktop under a code this run has not issued, or `None` once
+    /// every code has been.
+    fn open_desktop(
+        &mut self,
+        kind: DesktopKind,
+        owner: Option<ConnectionId>,
+    ) -> Option<DesktopId> {
+        let opened = u64::from(self.desktop_codes.count);
+        let desktop = self.desktop_codes.draw()?;
+        self.desktops
+            .insert(desktop, DesktopSlot::new(opened, kind, owner));
+        Some(desktop)
     }
 
     fn take_connection_sequence(&mut self) -> u64 {
@@ -945,13 +1003,13 @@ impl Controller {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{collections::BTreeSet, time::Duration};
 
-    use waldo_protocol::ConnectionId;
+    use waldo_protocol::{ConnectionId, DesktopId};
 
     use super::{
-        Controller, LeaseEnding, LeaseError, MAX_RETAINED_OBSERVATIONS, ObservationGrounding,
-        SessionCleanup,
+        Controller, DesktopCodes, LeaseEnding, LeaseError, MAX_RETAINED_OBSERVATIONS,
+        ObservationGrounding, SessionCleanup,
     };
 
     const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -999,32 +1057,57 @@ mod tests {
     }
 
     #[test]
-    fn desktop_identifiers_from_an_earlier_run_name_no_desktop() {
-        // Runs started back to back, as a clock set back or held still
-        // would leave them, still draw unrelated identifiers.
-        let mut earlier = Controller::new(IDLE_TIMEOUT);
-        let owner = earlier.connect();
-        let mut issued = vec![earlier.live_desktop()];
-        for _ in 0..3 {
-            issued.push(earlier.open_private_desktop(owner).unwrap());
-        }
-        assert!(issued.windows(2).all(|pair| pair[0] < pair[1]));
+    fn a_draw_issues_the_code_it_lands_on_or_the_next_free_one() {
+        let code = |index| DesktopId::from_index(index).unwrap();
+        let last = DesktopId::CODES - 1;
+        let mut codes = DesktopCodes::new();
 
-        let mut later = Controller::new(IDLE_TIMEOUT);
-        let owner = later.connect();
-        later.open_private_desktop(owner).unwrap();
+        assert_eq!(codes.issue_from(7), Some(code(7)));
+        assert_eq!(codes.issue_from(7), Some(code(8)));
+        assert_eq!(codes.issue_from(7 + DesktopId::CODES), Some(code(9)));
+        assert_eq!(codes.issue_from(last), Some(code(last)));
+        assert_eq!(codes.issue_from(last), Some(code(0)));
+    }
 
-        for desktop in &issued {
-            assert!(
-                !later
-                    .desktop_states()
-                    .iter()
-                    .any(|state| state.id == *desktop)
-            );
+    #[test]
+    fn desktops_are_listed_in_the_order_they_were_opened() {
+        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let owner = controller.connect();
+        let mut opened = vec![controller.live_desktop()];
+        for _ in 0..8 {
+            opened.push(controller.open_private_desktop(owner).unwrap());
         }
-        for state in later.desktop_states() {
-            assert!(state.id.get() <= super::MAX_DESKTOP_IDENTIFIER);
+
+        let listed: Vec<_> = controller
+            .desktop_states()
+            .iter()
+            .map(|state| state.id)
+            .collect();
+        assert_eq!(listed, opened);
+    }
+
+    #[test]
+    fn a_connections_private_desktop_is_the_first_it_was_given() {
+        for _ in 0..32 {
+            let mut controller = Controller::new(IDLE_TIMEOUT);
+            let owner = controller.connect();
+            let first = controller.open_private_desktop(owner).unwrap();
+            for _ in 0..4 {
+                controller.open_private_desktop(owner).unwrap();
+            }
+            assert_eq!(controller.private_desktop_of(owner), Some(first));
         }
+    }
+
+    #[test]
+    fn no_two_desktops_of_one_run_share_a_code() {
+        let mut codes = DesktopCodes::new();
+        let mut seen = BTreeSet::new();
+        for _ in 0..DesktopId::CODES {
+            assert!(seen.insert(codes.draw().unwrap()));
+        }
+        assert_eq!(codes.draw(), None);
+        assert_eq!(codes.issue_from(0), None);
     }
 
     #[test]
@@ -1257,10 +1340,11 @@ mod tests {
             granted
                 .iter()
                 .map(|ending| (ending.desktop(), matches!(ending, LeaseEnding::Granted(_))))
-                .collect::<Vec<_>>(),
-            [(live, true), (private, true)]
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([(live, true), (private, true)])
         );
-        assert_eq!(granted[0].session(), session.id());
+        let live_ending = granted.iter().find(|ending| ending.desktop() == live);
+        assert_eq!(live_ending.unwrap().session(), session.id());
         assert!(batch.cancellation().is_cancelled());
         assert_eq!(
             controller.acquire_driving_lease(live, reader, Duration::ZERO),

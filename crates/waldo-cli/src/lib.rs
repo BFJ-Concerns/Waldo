@@ -92,7 +92,7 @@ pub enum Command {
     /// End a private desktop with every application launched in it.
     EndDesktop {
         /// The private desktop, by the identifier `waldo desktops` lists.
-        desktop_id: u64,
+        desktop_id: DesktopId,
     },
     /// Save a screenshot of one output of a desktop as a PNG file.
     ///
@@ -102,7 +102,7 @@ pub enum Command {
         /// The desktop, by its identifier: `waldo desktops` lists a private
         /// desktop's, and `waldo --desktop live query` reports the live
         /// desktop's.
-        desktop_id: u64,
+        desktop_id: DesktopId,
         /// Where to write the PNG.
         path: PathBuf,
         /// The output to capture; by default the desktop's focused output,
@@ -117,7 +117,7 @@ pub enum Command {
     /// the program's own. Nothing is printed unless the launch is refused.
     Launch {
         /// The private desktop, by the identifier Query lists it under.
-        desktop_id: u64,
+        desktop_id: DesktopId,
         /// The program and its arguments, after `--`.
         #[arg(required = true, last = true)]
         command: Vec<OsString>,
@@ -156,11 +156,7 @@ impl fmt::Display for CliError {
                 write!(formatter, "could not write {}: {error}", path.display())
             }
             Self::NoOutput(desktop) => {
-                write!(
-                    formatter,
-                    "desktop {} has no output to capture",
-                    desktop.get()
-                )
+                write!(formatter, "desktop {desktop} has no output to capture")
             }
             Self::UnreadableImage(error) => {
                 write!(
@@ -309,9 +305,7 @@ pub async fn execute(arguments: Arguments) -> Result<Value, CliError> {
         let prepared = client
             .request(ClientMessage::PrepareLaunch {
                 request_id,
-                request: PrepareLaunchRequest {
-                    desktop_id: DesktopId::new(desktop_id),
-                },
+                request: PrepareLaunchRequest { desktop_id },
             })
             .await?;
         let ServerMessage::LaunchPrepared { result, .. } = prepared else {
@@ -359,15 +353,13 @@ pub async fn execute(arguments: Arguments) -> Result<Value, CliError> {
         }
         Command::EndDesktop { desktop_id } => ClientMessage::EndDesktop {
             request_id,
-            request: EndDesktopRequest {
-                desktop_id: DesktopId::new(desktop_id),
-            },
+            request: EndDesktopRequest { desktop_id },
         },
         Command::Screenshot {
             desktop_id,
             path,
             output,
-        } => return save_screenshot(&client, DesktopId::new(desktop_id), &path, output).await,
+        } => return save_screenshot(&client, desktop_id, &path, output).await,
         Command::Act { .. } => unreachable!("Act returned through its composed CLI path"),
         Command::Launch { .. } => unreachable!("Launch returned through its own CLI path"),
         Command::Send { document } => {
@@ -395,9 +387,7 @@ fn parse_desktop(value: &str) -> Result<DesktopSelector, String> {
         "private" => Ok(DesktopSelector::Private {}),
         identifier => identifier
             .parse()
-            .map(|desktop_id| DesktopSelector::Existing {
-                desktop_id: DesktopId::new(desktop_id),
-            })
+            .map(|desktop_id| DesktopSelector::Existing { desktop_id })
             .map_err(|_| {
                 format!("expected live, private or a desktop identifier, not {identifier:?}")
             }),

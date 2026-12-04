@@ -1,7 +1,7 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use waldo_accessibility::TreeCoverage;
-use waldo_controller::ObservationGrounding;
+use waldo_controller::{ExecutionToken, ObservationGrounding};
 use waldo_protocol::{
     CaptureProvenance, CaptureRoute, CoordinateMapping, ErrorCode, FocusState, ImageData,
     LogicalPoint, LogicalRect, Observation, ObservationContinuation, ObservationId, OutputState,
@@ -50,7 +50,16 @@ pub(crate) async fn observe(
         None
     };
 
-    match capture_observation(source, include_accessibility, state, desktop, connection_id).await {
+    match capture_observation(
+        source,
+        include_accessibility,
+        state,
+        desktop,
+        connection_id,
+        None,
+    )
+    .await
+    {
         Ok(CapturedObservation {
             mut observation, ..
         }) => {
@@ -103,16 +112,19 @@ pub(crate) async fn capture_observation(
     state: &ServiceState,
     desktop: &Desktop,
     connection_id: waldo_protocol::ConnectionId,
+    cancellation: Option<&ExecutionToken>,
 ) -> Result<CapturedObservation, ProtocolError> {
     let capture_source = source.clone();
     let inspector = std::sync::Arc::clone(&desktop.inspector);
     let capturer = std::sync::Arc::clone(&desktop.capturer);
+    let capture_token = cancellation.cloned();
     let captured = tokio::task::spawn_blocking(move || {
         capture_frame(
             &capture_source,
             inspector.as_ref(),
             capturer.as_ref(),
             include_accessibility,
+            capture_token.as_ref(),
         )
     })
     .await;
@@ -129,6 +141,7 @@ pub(crate) async fn capture_observation(
         Ok(Err(error)) => return Err(error),
         Err(error) => return Err(ProtocolError::backend_failure(error.to_string(), true)),
     };
+    check_capture_cancellation(cancellation)?;
     let frame_fingerprint = frame_fingerprint(&capture.png);
     let observation_id = state.controller.lock().await.record_observation(
         connection_id,
@@ -187,17 +200,24 @@ pub(crate) async fn capture_observation(
             ),
             (Some(backend), Some(window)) => {
                 let backend = std::sync::Arc::clone(backend);
-                match tokio::task::spawn_blocking(move || backend.snapshot(&window, logical_bounds))
-                    .await
+                let cancellation = cancellation.cloned();
+                match tokio::task::spawn_blocking(move || {
+                    check_capture_cancellation(cancellation.as_ref())?;
+                    Ok(match backend.snapshot(&window, logical_bounds) {
+                        Ok(snapshot) => snapshot_evidence(snapshot),
+                        Err(error) => (
+                            Vec::new(),
+                            None,
+                            false,
+                            false,
+                            Some(format!("accessibility snapshot failed: {}", error.message)),
+                        ),
+                    })
+                })
+                .await
                 {
-                    Ok(Ok(snapshot)) => snapshot_evidence(snapshot),
-                    Ok(Err(error)) => (
-                        Vec::new(),
-                        None,
-                        false,
-                        false,
-                        Some(format!("accessibility snapshot failed: {}", error.message)),
-                    ),
+                    Ok(Ok(evidence)) => evidence,
+                    Ok(Err(error)) => return Err(error),
                     Err(error) => (
                         Vec::new(),
                         None,
@@ -300,12 +320,23 @@ pub(crate) struct CapturedFrame {
     pub(crate) application_frame_fingerprint: u64,
 }
 
+fn check_capture_cancellation(cancellation: Option<&ExecutionToken>) -> Result<(), ProtocolError> {
+    if cancellation.is_some_and(ExecutionToken::is_cancelled) {
+        return Err(ProtocolError::cancelled(
+            "the action batch was cancelled during capture",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn capture_frame(
     source: &SourceSelector,
     inspector: &dyn waldo_niri::SessionInspector,
     capturer: &dyn ScreenCapturer,
     include_windows: bool,
+    cancellation: Option<&ExecutionToken>,
 ) -> Result<CapturedFrame, ProtocolError> {
+    check_capture_cancellation(cancellation)?;
     let snapshot = inspector
         .inspect(include_windows || matches!(source, SourceSelector::Window { .. }))
         .map_err(|error| ProtocolError::backend_failure(error.to_string(), true))?;
@@ -334,6 +365,7 @@ pub(crate) fn capture_frame(
         width: region.width,
         height: region.height,
     });
+    check_capture_cancellation(cancellation)?;
     let capture = match resolved.region {
         Some(region) => {
             let (x, y, width, height) = region_coordinates(region, output.logical_bounds)?;
@@ -342,6 +374,7 @@ pub(crate) fn capture_frame(
         None => capturer.capture_output(&output.name),
     }
     .map_err(|error| ProtocolError::backend_failure(error.to_string(), true))?;
+    check_capture_cancellation(cancellation)?;
     let application_capture = match resolved.region {
         Some(region) => {
             let (x, y, width, height) = region_coordinates(region, output.logical_bounds)?;

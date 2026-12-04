@@ -159,12 +159,12 @@ async fn waldo(socket: &Path, arguments: &[&str]) -> (bool, Value) {
     (output.status.success(), printed)
 }
 
-fn private_ids(listed: &Value) -> Vec<u64> {
+fn private_ids(listed: &Value) -> Vec<String> {
     listed["desktops"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|desktop| desktop["id"].as_u64().unwrap())
+        .map(|desktop| desktop["id"].as_str().unwrap().to_owned())
         .collect()
 }
 
@@ -246,32 +246,33 @@ async fn the_operator_lists_works_on_screenshots_and_ends_private_desktops() {
     // invocation that asked.
     let (ok, queried) = waldo(&socket, &["--desktop", "private", "query"]).await;
     assert!(ok, "{queried}");
-    let desktop_id = queried["result"]["desktop_id"].as_u64().unwrap();
+    let desktop_id = queried["result"]["desktop_id"].as_str().unwrap().to_owned();
     assert_eq!(queried["result"]["outputs"][0]["id"], "PRIVATE-1");
     let (_, listed) = waldo(&socket, &["desktops"]).await;
-    assert_eq!(private_ids(&listed), [desktop_id]);
+    assert_eq!(private_ids(&listed), [desktop_id.as_str()]);
     let owner = &listed["desktops"][0]["owner"];
     assert!(owner.is_u64(), "{listed}");
 
-    // Repeated invocations naming it keep working on it.
-    let named = desktop_id.to_string();
-    for _ in 0..2 {
+    // Repeated invocations naming it keep working on it, in whichever
+    // letter case the operator types its code.
+    let named = desktop_id.clone();
+    for typed in [named.clone(), named.to_uppercase()] {
         let (ok, observed) = waldo(
             &socket,
-            &["--desktop", &named, "observe", observe.to_str().unwrap()],
+            &["--desktop", &typed, "observe", observe.to_str().unwrap()],
         )
         .await;
         assert!(ok, "{observed}");
         assert_eq!(observed["observation"]["desktop_id"], desktop_id);
     }
     let (_, listed) = waldo(&socket, &["desktops"]).await;
-    assert_eq!(private_ids(&listed), [desktop_id]);
+    assert_eq!(private_ids(&listed), [desktop_id.as_str()]);
 
     let (ok, queried) = waldo(&socket, &["--desktop", "private", "query"]).await;
     assert!(ok, "{queried}");
-    let second = queried["result"]["desktop_id"].as_u64().unwrap();
+    let second = queried["result"]["desktop_id"].as_str().unwrap().to_owned();
     assert_ne!(desktop_id, second);
-    let second_named = second.to_string();
+    let second_named = second.clone();
 
     // Select the second desktop for the screenshot while both are served.
     let screenshot = directory.join("private.png");
@@ -296,7 +297,7 @@ async fn the_operator_lists_works_on_screenshots_and_ends_private_desktops() {
     assert_eq!(ended_result["result"]["desktop_id"], second);
     assert_eq!(*ended.lock().unwrap(), ["PRIVATE-2"]);
     let (_, listed) = waldo(&socket, &["desktops"]).await;
-    assert_eq!(private_ids(&listed), [desktop_id]);
+    assert_eq!(private_ids(&listed), [desktop_id.as_str()]);
     let (ok, refused) = waldo(
         &socket,
         &[
@@ -482,7 +483,7 @@ async fn desktop_inventory_does_not_inspect_the_live_desktop() {
     assert!(ok, "{listed}");
     assert_eq!(
         private_ids(&listed),
-        [opened["result"]["desktop_id"].as_u64().unwrap()]
+        [opened["result"]["desktop_id"].as_str().unwrap()]
     );
     assert_eq!(live_inspections.load(Ordering::SeqCst), startup_inspections);
 

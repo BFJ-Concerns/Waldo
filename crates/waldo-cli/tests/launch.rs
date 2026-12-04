@@ -16,8 +16,8 @@ use tokio::sync::oneshot;
 use waldo_action::UnavailableActionExecutor;
 use waldo_niri::UnavailableInspector;
 use waldo_protocol::{
-    BackendCapability, ClientId, ClientMessage, DesktopSelector, LaunchEnvironment, ProtocolError,
-    QueryRequest, RequestId, ServerMessage,
+    BackendCapability, ClientId, ClientMessage, DesktopId, DesktopSelector, LaunchEnvironment,
+    ProtocolError, QueryRequest, RequestId, ServerMessage,
 };
 use waldo_screencopy::UnavailableCapturer;
 use waldo_service::{
@@ -139,10 +139,12 @@ async fn launch_becomes_the_program_on_the_named_private_desktop() {
     };
     assert_ne!(result.desktop_id, first_desktop.desktop_id);
 
+    // An operator may type the desktop's code in capitals; it is the same code.
+    let typed = result.desktop_id.to_string().to_uppercase();
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_waldo"))
         .arg("--socket")
         .arg(&path)
-        .args(["launch", &result.desktop_id.get().to_string(), "--"])
+        .args(["launch", &typed, "--"])
         .args([
             "sh",
             "-c",
@@ -169,16 +171,35 @@ async fn launch_becomes_the_program_on_the_named_private_desktop() {
     );
 
     // A desktop that is not served is refused, and nothing is run.
+    let unserved = (0..DesktopId::CODES)
+        .filter_map(DesktopId::from_index)
+        .find(|code| *code != result.desktop_id && *code != first_desktop.desktop_id)
+        .unwrap()
+        .to_string();
     let refused = tokio::process::Command::new(env!("CARGO_BIN_EXE_waldo"))
         .arg("--socket")
         .arg(&path)
-        .args(["launch", "999", "--", "sh", "-c", "echo ran"])
+        .args(["launch", &unserved, "--", "sh", "-c", "echo ran"])
         .output()
         .await
         .unwrap();
     assert!(!refused.status.success());
     let value: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
     assert_eq!(value["error"]["code"], "unknown_desktop", "{value}");
+
+    // Something that is no desktop code at all is refused before the
+    // controller is asked, with the shape a code takes.
+    let malformed = tokio::process::Command::new(env!("CARGO_BIN_EXE_waldo"))
+        .arg("--socket")
+        .arg(&path)
+        .args(["launch", "999", "--", "sh", "-c", "echo ran"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!malformed.status.success());
+    assert!(malformed.stdout.is_empty());
+    let message = String::from_utf8_lossy(&malformed.stderr);
+    assert!(message.contains("rampant-badger"), "{message}");
 
     drop((first, second));
     shutdown_tx.send(()).unwrap();

@@ -276,6 +276,7 @@ pub(crate) fn lease_error(request_id: RequestId, error: LeaseError) -> ServerMes
         LeaseError::NoActiveLease | LeaseError::NotOwner { .. } => ErrorCode::NotLeaseOwner,
         LeaseError::ExecutionInProgress | LeaseError::CleanupInProgress => ErrorCode::LeaseHeld,
         LeaseError::ShuttingDown => ErrorCode::Cancelled,
+        LeaseError::DesktopCodesExhausted => ErrorCode::Internal,
     };
     ServerMessage::Error {
         request_id: Some(request_id),
