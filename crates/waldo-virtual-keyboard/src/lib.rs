@@ -123,6 +123,9 @@ pub enum KeymapOrigin {
 pub struct KeyboardUnavailable {
     pub limitation: String,
     pub error: ProtocolError,
+    /// A later compositor keymap can restore the route independently of
+    /// whether retrying the action against the current keymap can help.
+    pub recheck_keymap: bool,
 }
 
 impl fmt::Display for KeyboardUnavailable {
@@ -196,25 +199,57 @@ impl VirtualKeyboardExecutor {
 }
 
 impl VirtualKeyboardExecutor {
-    /// Runs a target check after keyboard refresh and before emitting keys.
+    /// Plans after refreshing the keyboard, checks the target, then checks
+    /// that the plan's layout is still current. The final check can guard
+    /// an input dependency such as the paste offer immediately before emission.
     pub fn execute_after_refresh(
         &self,
         action: &Action,
         cancellation: &ExecutionToken,
-        check: impl FnOnce() -> Result<(), ActionExecutionFailure>,
+        check_target: impl FnOnce() -> Result<(), ActionExecutionFailure>,
+        confirm: impl FnOnce() -> Result<(), ActionExecutionFailure>,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
         if cancellation.is_cancelled() {
             return Err(ActionExecutionFailure::not_executed(cancelled()));
         }
         self.with_state(|state| {
             state
-                .refresh(&self.active_layout)
+                .refresh_keymap()
                 .map_err(ActionExecutionFailure::not_executed)?;
-            check()?;
+            let layout = active_group(&self.active_layout, &state.keymap)
+                .map_err(ActionExecutionFailure::not_executed)?;
+            state.group = layout.index;
+            let mut model = state.model.clone();
+            model.set_group(layout.index);
+            let prepared = state.prepare(action).map_err(ActionExecutionFailure::not_executed)?;
+            let transitions = model.plan(prepared).map_err(ActionExecutionFailure::not_executed)?;
             if cancellation.is_cancelled() {
                 return Err(ActionExecutionFailure::not_executed(cancelled()));
             }
-            state.execute(action)
+            check_target()?;
+            if cancellation.is_cancelled() {
+                return Err(ActionExecutionFailure::not_executed(cancelled()));
+            }
+            let current = (self.active_layout)().map_err(ActionExecutionFailure::not_executed)?;
+            let keymap_changed = state
+                .refresh_keymap()
+                .map_err(ActionExecutionFailure::not_executed)?;
+            if cancellation.is_cancelled() {
+                return Err(ActionExecutionFailure::not_executed(cancelled()));
+            }
+            if keymap_changed || current != layout {
+                return Err(ActionExecutionFailure::not_executed(
+                    ProtocolError::backend_failure(
+                        "the keyboard layout changed before key dispatch; retry on the current layout",
+                        true,
+                    ),
+                ));
+            }
+            confirm()?;
+            if cancellation.is_cancelled() {
+                return Err(ActionExecutionFailure::not_executed(cancelled()));
+            }
+            state.emit_plan(model, transitions)
         })?;
         Ok(ActionRoute::VirtualKeyboard.into())
     }
@@ -226,7 +261,7 @@ impl ActionExecutor for VirtualKeyboardExecutor {
         action: &Action,
         cancellation: &ExecutionToken,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
-        self.execute_after_refresh(action, cancellation, || Ok(()))
+        self.execute_after_refresh(action, cancellation, || Ok(()), || Ok(()))
     }
 
     fn supports(&self, route: ActionRoute) -> bool {
@@ -274,18 +309,14 @@ impl KeyboardState {
             Device::connect(endpoints).map_err(|error| KeyboardUnavailable {
                 limitation: format!("virtual keyboard is unavailable: {}", error.message),
                 error,
+                recheck_keymap: false,
             })?;
         let (keymap, origin) = match compositor_keymap {
             Some(text) => (
-                CompiledKeymap::compile(&text).map_err(|error| {
-                    let error = ProtocolError::backend_failure(
-                        format!("the compositor's keymap cannot be used: {error}"),
-                        true,
-                    );
-                    KeyboardUnavailable {
-                        limitation: error.message.clone(),
-                        error,
-                    }
+                compile_compositor_keymap(&text).map_err(|error| KeyboardUnavailable {
+                    limitation: error.message.clone(),
+                    error,
+                    recheck_keymap: true,
                 })?,
                 KeymapOrigin::Compositor,
             ),
@@ -296,21 +327,23 @@ impl KeyboardState {
             .map_err(|error| KeyboardUnavailable {
                 limitation: format!("virtual keyboard is unavailable: {}", error.message),
                 error,
+                recheck_keymap: false,
             })?;
         let group = active_group(active_layout, &keymap).map_err(|error| KeyboardUnavailable {
             limitation: error.message.clone(),
             error,
+            recheck_keymap: false,
         })?;
         let model = KeyboardModel::new(
             keymap.modifiers_by_keycode.clone(),
             keymap.locking_modifiers_by_keycode.clone(),
-            group,
+            group.index,
         );
         Ok((
             Self {
                 device,
                 keymap,
-                group,
+                group: group.index,
                 model,
                 stale: None,
             },
@@ -318,28 +351,23 @@ impl KeyboardState {
         ))
     }
 
-    /// Picks up a keymap the compositor changed and the group it has
-    /// active now, or reports why the keyboard no longer matches.
-    fn refresh(&mut self, active_layout: &ActiveLayoutSource) -> Result<(), ProtocolError> {
+    /// Adopts a replacement keymap, returning whether it changed.
+    fn refresh_keymap(&mut self) -> Result<bool, ProtocolError> {
         if let Some(text) = self.device.poll_keymap()? {
-            let keymap = match CompiledKeymap::compile(&text) {
+            let keymap = match compile_compositor_keymap(&text) {
                 Ok(keymap) => keymap,
                 Err(error) => {
-                    let error = ProtocolError::backend_failure(
-                        format!("the compositor's new keymap cannot be used: {error}"),
-                        true,
-                    );
                     self.stale = Some(error.clone());
                     return Err(error);
                 }
             };
-            // The old tables are the only record of what is held down, so
-            // release everything through them before they are replaced.
-            // The new tables are adopted whether or not that release
-            // flushed, so they match the compositor either way; a failed
-            // flush is reported once the keymap is in place.
+            // Release held keys with the tables that recorded them before
+            // adopting the new tables.
             let released = self.release_held();
-            self.device.upload_keymap(&keymap.text)?;
+            if let Err(error) = self.device.upload_keymap(&keymap.text) {
+                self.stale = Some(error.clone());
+                return Err(error);
+            }
             self.model = KeyboardModel::new(
                 keymap.modifiers_by_keycode.clone(),
                 keymap.locking_modifiers_by_keycode.clone(),
@@ -348,13 +376,12 @@ impl KeyboardState {
             self.keymap = keymap;
             self.stale = None;
             released?;
+            return Ok(true);
         }
         if let Some(error) = &self.stale {
             return Err(error.clone());
         }
-        self.group = active_group(active_layout, &self.keymap)?;
-        self.model.set_group(self.group);
-        Ok(())
+        Ok(false)
     }
 
     fn group_table(&self) -> &GroupTable {
@@ -363,14 +390,12 @@ impl KeyboardState {
             .expect("refresh keeps the group inside the keymap")
     }
 
-    fn execute(&mut self, action: &Action) -> Result<(), ActionExecutionFailure> {
-        let prepared = self
-            .prepare(action)
-            .map_err(ActionExecutionFailure::not_executed)?;
-        let transitions = self
-            .model
-            .plan(prepared)
-            .map_err(ActionExecutionFailure::not_executed)?;
+    fn emit_plan(
+        &mut self,
+        model: KeyboardModel,
+        transitions: Vec<KeyboardTransition>,
+    ) -> Result<(), ActionExecutionFailure> {
+        self.model = model;
         for transition in transitions {
             self.emit(transition);
         }
@@ -492,6 +517,14 @@ impl Drop for KeyboardState {
     }
 }
 
+fn compile_compositor_keymap(text: &str) -> Result<CompiledKeymap, ProtocolError> {
+    CompiledKeymap::compile(text).map_err(|error| {
+        ProtocolError::unsupported_capability(format!(
+            "the compositor's keymap cannot be used: {error}"
+        ))
+    })
+}
+
 /// The keymap the operator's XKB configuration compiles to, taken only when
 /// `XKB_DEFAULT_LAYOUT` is set explicitly; an unset environment is an
 /// unsupported report, not a default layout.
@@ -520,11 +553,11 @@ fn xkb_environment_keymap() -> Result<CompiledKeymap, KeyboardUnavailable> {
 fn active_group(
     active_layout: &ActiveLayoutSource,
     keymap: &CompiledKeymap,
-) -> Result<u32, ProtocolError> {
+) -> Result<ActiveLayout, ProtocolError> {
     let active = active_layout()?;
     let groups = keymap.groups.len();
     if (active.index as usize) < groups {
-        return Ok(active.index);
+        return Ok(active);
     }
     Err(ProtocolError::backend_failure(
         format!(
@@ -544,6 +577,7 @@ fn unsupported_layout(limitation: impl Into<String>) -> KeyboardUnavailable {
     let limitation = limitation.into();
     KeyboardUnavailable {
         error: ProtocolError::unsupported_capability(limitation.clone()),
+        recheck_keymap: false,
         limitation,
     }
 }
@@ -561,6 +595,15 @@ mod active_group_tests {
     use super::{ActiveLayout, active_group, keymap::tests::keymap};
 
     #[test]
+    fn an_uncompilable_compositor_keymap_is_unsupported() {
+        let error = super::compile_compositor_keymap("invalid keymap")
+            .err()
+            .unwrap();
+        assert_eq!(error.code, waldo_protocol::ErrorCode::UnsupportedCapability);
+        assert!(!error.retryable);
+    }
+
+    #[test]
     fn a_layout_outside_the_keymap_is_refused_as_retryable() {
         let keymap = keymap("us,de");
         let layout = |index| -> super::ActiveLayoutSource {
@@ -572,7 +615,7 @@ mod active_group_tests {
             })
         };
 
-        assert_eq!(active_group(&layout(1), &keymap), Ok(1));
+        assert_eq!(active_group(&layout(1), &keymap).unwrap().index, 1);
         let refused = active_group(&layout(2), &keymap).unwrap_err();
         assert_eq!(refused.code, ErrorCode::BackendFailure);
         assert!(refused.retryable);

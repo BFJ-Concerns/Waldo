@@ -27,6 +27,7 @@ pub(crate) enum PreparedKeyboardAction {
     Text(Vec<KeySequence>),
 }
 
+#[derive(Clone)]
 pub(crate) struct KeyboardModel {
     modifiers_by_keycode: BTreeMap<u32, u32>,
     locking_modifiers_by_keycode: BTreeMap<u32, u32>,
