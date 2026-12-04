@@ -112,7 +112,9 @@ New guidance goes in a reference file unless every session needs it, and a
 fact is stated in one file only. A file refers to another by the same path
 from the skill's directory, wherever the reference is written, since that
 path is also what resolves against the skill's URI when the skill is read as
-an MCP resource.
+an MCP resource. The MCP server serves each file from a table in
+`crates/waldo-mcp/src/guidance.rs`, and its tests fail until a file added to
+or removed from the skill's directory is added to or removed from that table.
 
 The skill's literal examples and stated facts change with the runtime, in
 the same change: a new action variant, a changed result field, a new way to

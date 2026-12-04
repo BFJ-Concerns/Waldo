@@ -7,12 +7,17 @@
 //! file the plugin ships, embedded here and served as it stands: the server
 //! holds no second copy of anything the skill says.
 //!
-//! The skill is served as one MCP resource, at [`SKILL_URI`]. The URI and the
-//! resource's metadata follow the MCP Skills extension
+//! The skill is its directory: `SKILL.md`, which every session reads, and the
+//! files under `references/` it names where they apply. Each file is served
+//! as an MCP resource at `skill://desktop-control/<path>`, its path from the
+//! skill's directory, [`SKILL_URI`] for `SKILL.md` itself. The URIs and the
+//! resources' metadata follow the MCP Skills extension
 //! (`io.modelcontextprotocol/skills`), so a host that loads skills from a
 //! server finds a skill where it expects one, and a host that does not reads
-//! an ordinary resource. The instructions name the URI, which is how a model
-//! with no skill of that name learns where the rest of the guidance is.
+//! ordinary resources. The instructions name [`SKILL_URI`], which is how a
+//! model with no skill of that name learns where the rest of the guidance is,
+//! and `SKILL.md` tells it to put a file's path in place of `SKILL.md` in that
+//! URI to read the file.
 //!
 //! A text the server gives a model is added here: its words beside the
 //! others, and whatever is derived from a shipped file read from that file.
@@ -60,40 +65,110 @@ const fn char_count(text: &str) -> usize {
     count
 }
 
-/// The desktop-control skill as the plugin ships it, byte for byte.
-pub(crate) const SKILL: &str =
-    include_str!("../../../plugins/waldo/skills/desktop-control/SKILL.md");
+/// Every file of the desktop-control skill as the plugin ships it, byte for
+/// byte, by its path from the skill's directory, `SKILL.md` first. A test
+/// checks the table against the directory, so a file added to the skill and
+/// not here fails the build's tests rather than going unserved.
+pub(crate) const SKILL_FILES: &[(&str, &str)] = &[
+    ("SKILL.md", SKILL),
+    (
+        "references/action-shapes.md",
+        include_str!("../../../plugins/waldo/skills/desktop-control/references/action-shapes.md"),
+    ),
+    (
+        "references/launched-applications.md",
+        include_str!(
+            "../../../plugins/waldo/skills/desktop-control/references/launched-applications.md"
+        ),
+    ),
+    (
+        "references/long-gestures-and-waits.md",
+        include_str!(
+            "../../../plugins/waldo/skills/desktop-control/references/long-gestures-and-waits.md"
+        ),
+    ),
+    (
+        "references/private-desktop-cannot-serve.md",
+        include_str!(
+            "../../../plugins/waldo/skills/desktop-control/references/private-desktop-cannot-serve.md"
+        ),
+    ),
+    (
+        "references/private-desktop-ended.md",
+        include_str!(
+            "../../../plugins/waldo/skills/desktop-control/references/private-desktop-ended.md"
+        ),
+    ),
+];
 
-/// The resource the skill is read from. The segment before `SKILL.md` is the
-/// skill's `name`, as the Skills extension requires of a skill's URI.
+/// The skill's body, `SKILL.md`, as the plugin ships it.
+const SKILL: &str = include_str!("../../../plugins/waldo/skills/desktop-control/SKILL.md");
+
+/// The prefix of every URI the skill's files are read from. Its segment is
+/// the skill's `name`, as the Skills extension requires of a skill's URI.
+pub(crate) const SKILL_URI_PREFIX: &str = "skill://desktop-control/";
+
+/// The resource the skill's body is read from.
 pub(crate) const SKILL_URI: &str = "skill://desktop-control/SKILL.md";
 
 const SKILL_MIME_TYPE: &str = "text/markdown";
 
-/// The skill's entry in `resources/list`, the same in every revision. Its
-/// name and description are the skill's own, read from its frontmatter.
-pub(crate) fn skill_resource() -> Value {
-    json!({
-        "uri": SKILL_URI,
-        "name": skill_frontmatter("name"),
-        "title": "Waldo desktop control",
-        "description": skill_frontmatter("description"),
-        "mimeType": SKILL_MIME_TYPE,
-        "size": SKILL.len(),
-        "annotations": { "audience": ["assistant"], "priority": 1.0 }
-    })
+/// The `resources/list` entries, one for each of the skill's files, the same
+/// in every revision. The body's name and description are the skill's own,
+/// read from its frontmatter; a reference file is named by its path and
+/// titled by its first heading, and ranked below the body, which says when
+/// each is to be read.
+pub(crate) fn skill_resources() -> Vec<Value> {
+    SKILL_FILES
+        .iter()
+        .map(|&(path, text)| {
+            if path == "SKILL.md" {
+                json!({
+                    "uri": SKILL_URI,
+                    "name": skill_frontmatter("name"),
+                    "title": "Waldo desktop control",
+                    "description": skill_frontmatter("description"),
+                    "mimeType": SKILL_MIME_TYPE,
+                    "size": text.len(),
+                    "annotations": { "audience": ["assistant"], "priority": 1.0 }
+                })
+            } else {
+                json!({
+                    "uri": format!("{SKILL_URI_PREFIX}{path}"),
+                    "name": path,
+                    "title": first_heading(path, text),
+                    "description": "Part of the desktop-control skill, read where `SKILL.md` names it.",
+                    "mimeType": SKILL_MIME_TYPE,
+                    "size": text.len(),
+                    "annotations": { "audience": ["assistant"], "priority": 0.5 }
+                })
+            }
+        })
+        .collect()
 }
 
-/// The skill as `resources/read` returns it in `contents`, the same in every
-/// revision. `None` for a URI that names nothing the server serves.
+/// The file at `uri` as `resources/read` returns it in `contents`, the same
+/// in every revision. `None` for a URI that names nothing the server serves.
 pub(crate) fn read_resource(uri: &str) -> Option<Value> {
-    (uri == SKILL_URI).then(|| {
-        json!([{
-            "uri": SKILL_URI,
-            "mimeType": SKILL_MIME_TYPE,
-            "text": SKILL
-        }])
-    })
+    let path = uri.strip_prefix(SKILL_URI_PREFIX)?;
+    SKILL_FILES
+        .iter()
+        .find(|&&(served, _)| served == path)
+        .map(|&(_, text)| {
+            json!([{
+                "uri": uri,
+                "mimeType": SKILL_MIME_TYPE,
+                "text": text
+            }])
+        })
+}
+
+/// The text of a reference file's first line, a `# ` heading.
+fn first_heading(path: &str, text: &'static str) -> &'static str {
+    text.lines()
+        .next()
+        .and_then(|line| line.strip_prefix("# "))
+        .unwrap_or_else(|| panic!("the skill's {path} opens with a `# ` heading"))
 }
 
 /// One field of the skill's YAML frontmatter, which holds each field as
@@ -112,9 +187,34 @@ fn skill_frontmatter(field: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
     use super::{
-        INSTRUCTIONS_ROOM, SERVER_INSTRUCTIONS, SKILL, SKILL_URI, read_resource, skill_resource,
+        INSTRUCTIONS_ROOM, SERVER_INSTRUCTIONS, SKILL, SKILL_FILES, SKILL_URI, SKILL_URI_PREFIX,
+        read_resource, skill_resources,
     };
+
+    /// The skill's directory in the repository.
+    fn skill_directory() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/waldo/skills/desktop-control")
+    }
+
+    /// Every file under `directory`, by its path from `root`.
+    fn files_under(root: &Path, directory: &Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(directory).expect("the skill's directory is readable") {
+            let path = entry.expect("a directory entry").path();
+            if path.is_dir() {
+                files_under(root, &path, found);
+            } else {
+                found.push(
+                    path.strip_prefix(root)
+                        .expect("under the root")
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+        }
+    }
 
     #[test]
     fn server_instructions_fit_the_room_a_client_keeps() {
@@ -149,7 +249,8 @@ mod tests {
 
     #[test]
     fn the_skill_resource_is_named_and_described_by_the_shipped_skill() {
-        let resource = skill_resource();
+        let resources = skill_resources();
+        let resource = &resources[0];
         assert_eq!(resource["uri"], SKILL_URI);
         // The Skills extension has the URI's last directory be the skill's name.
         assert_eq!(
@@ -165,11 +266,57 @@ mod tests {
         assert_eq!(resource["size"], SKILL.len());
     }
 
+    /// A file added to the skill, or one removed from it, fails here until the
+    /// table matches the directory.
     #[test]
-    fn reading_the_skill_returns_the_shipped_text_and_nothing_else_is_served() {
-        let contents = read_resource(SKILL_URI).unwrap();
-        assert_eq!(contents[0]["text"], SKILL);
-        assert_eq!(contents[0]["uri"], SKILL_URI);
-        assert!(read_resource("skill://desktop-control").is_none());
+    fn every_file_of_the_skill_directory_is_served_and_nothing_else() {
+        let root = skill_directory();
+        let mut on_disk = Vec::new();
+        files_under(&root, &root, &mut on_disk);
+        on_disk.sort();
+        let mut served: Vec<String> = SKILL_FILES
+            .iter()
+            .map(|&(path, _)| path.to_owned())
+            .collect();
+        served.sort();
+        assert_eq!(served, on_disk);
+        for &(path, text) in SKILL_FILES {
+            let shipped = std::fs::read_to_string(root.join(path)).expect("a shipped file");
+            assert_eq!(text, shipped, "{path} is served as the plugin ships it");
+        }
+        assert_eq!(SKILL_FILES[0].0, "SKILL.md");
+    }
+
+    #[test]
+    fn each_file_is_listed_and_read_at_its_path_under_the_skill_uri() {
+        let resources = skill_resources();
+        assert_eq!(resources.len(), SKILL_FILES.len());
+        for (resource, &(path, text)) in resources.iter().zip(SKILL_FILES) {
+            let uri = format!("{SKILL_URI_PREFIX}{path}");
+            assert_eq!(resource["uri"], uri);
+            assert_eq!(resource["size"], text.len());
+            let contents = read_resource(&uri).unwrap();
+            assert_eq!(contents[0]["text"], text);
+            assert_eq!(contents[0]["uri"], uri);
+        }
+        assert_eq!(
+            resources[1]["title"],
+            "Action shapes beyond the everyday ones"
+        );
+    }
+
+    #[test]
+    fn nothing_but_the_skill_files_is_served() {
+        for uri in [
+            "skill://desktop-control",
+            "skill://desktop-control/",
+            "skill://desktop-control/references",
+            "skill://desktop-control/references/",
+            "skill://desktop-control/../Cargo.toml",
+            "skill://other/SKILL.md",
+            "SKILL.md",
+        ] {
+            assert!(read_resource(uri).is_none(), "{uri}");
+        }
     }
 }
