@@ -32,6 +32,11 @@ This needs Rust 1.88 or later and the libxkbcommon development headers.
 `scripts/gate --all`, which reports every failing stage instead of stopping
 at the first.
 
+The hosted gate installs Xvfb, xauth and GTK 4 with PyGObject for the
+fixture window tests. It sets `WALDO_GATE_PYTHON` to the system interpreter
+so the Python test suite can import the installed GTK bindings. The
+Python test suite uses `python3` by default.
+
 ## Tests that need a live desktop
 
 Cargo reports the live-session tests as ignored in the workspace suite.
