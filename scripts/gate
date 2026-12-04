@@ -120,6 +120,8 @@ test_live_session() {
     niri=$(missing_session_variables NIRI_SOCKET WAYLAND_DISPLAY)
     accessibility=$(missing_session_variables NIRI_SOCKET WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS)
 
+    test_with_prerequisites action::tests::live_niri_transport_round_trips_a_read_only_request \
+        "$(missing_session_variables NIRI_SOCKET)" -p waldo-niri --lib
     test_with_prerequisites active_niri_session_advertises_the_required_protocols \
         "$niri" -p waldo-niri --test live_session
     test_with_prerequisites captures_a_png_from_the_active_niri_output \

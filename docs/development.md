@@ -35,11 +35,11 @@ at the first.
 ## Tests that need a live desktop
 
 Cargo reports the live-session tests as ignored in the workspace suite.
-The gate runs them in a separate stage when `NIRI_SOCKET` and
-`WAYLAND_DISPLAY` are set. The AT-SPI test also needs
-`DBUS_SESSION_BUS_ADDRESS`. If a variable is missing, the gate names the
-omitted tests and their missing variables. Run the gate inside a Niri
-session to exercise these tests, or run individual targets with
+The gate runs them in a separate stage. The Niri IPC round-trip test
+needs only `NIRI_SOCKET`. The other tests also need `WAYLAND_DISPLAY`,
+and the AT-SPI test needs `DBUS_SESSION_BUS_ADDRESS` as well. The gate
+names each omitted test and its missing variables. Run the gate inside
+a Niri session to exercise these tests, or run individual targets with
 `--ignored` after Cargo's `--`.
 
 Seven clipboard tests are ignored by default. Run them inside the Niri

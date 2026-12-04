@@ -546,11 +546,8 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a live Niri IPC socket"]
     fn live_niri_transport_round_trips_a_read_only_request() {
-        if std::env::var_os(niri_ipc::socket::SOCKET_PATH_ENV).is_none() {
-            return;
-        }
-
         assert!(matches!(
             super::send_to_niri(
                 &super::DesktopEndpoints::from_process_environment(),
