@@ -181,10 +181,10 @@ impl Runtime {
             .env("XAUTHORITY", authority)
             .env("WINIT_UNIX_BACKEND", "x11")
             .env("WINIT_X11_SCALE_FACTOR", "1");
-        let niri = self.spawn_scoped(niri, "niri")?;
-        let announced = self.tell_supervisor(&format!("niri {}\n", niri.id()));
-        self.compositor = Some(Compositor::new(niri, started));
-        announced?;
+        self.compositor = Some(Compositor::new(
+            self.spawn_scoped(niri, "niri", true)?,
+            started,
+        ));
         let (wayland, ipc) = self.wait_for("niri", |runtime| {
             let wayland = runtime.socket("wayland-", "")?;
             let ipc = runtime.socket("niri.", ".sock")?;
@@ -227,7 +227,7 @@ impl Runtime {
         if let Some((wayland, ipc)) = display {
             bus.env("WAYLAND_DISPLAY", wayland).env("NIRI_SOCKET", ipc);
         }
-        self.bus = Some(self.spawn_scoped(bus, "dbus-daemon")?);
+        self.bus = Some(self.spawn_scoped(bus, "dbus-daemon", false)?);
         let bus = self.wait_for("dbus-daemon", |_| {
             let address = fs::read_to_string(&address_file).ok()?;
             address
@@ -300,10 +300,14 @@ impl Runtime {
         command
     }
 
+    /// Starts `command` in the desktop's scope. With `name_to_supervisor`,
+    /// the supervisor is told its PID before it runs, so that a controller
+    /// dying at any point after leaves the supervisor able to stop it.
     fn spawn_scoped(
         &mut self,
         mut command: Command,
         program: &'static str,
+        name_to_supervisor: bool,
     ) -> Result<Child, StartError> {
         let mut child = command
             .stdin(Stdio::piped())
@@ -312,10 +316,20 @@ impl Runtime {
             .map_err(|error| process_error(program, error))?;
         let mut gate = child.stdin.take().expect("spawned with piped stdin");
         let pid = child.id();
-        if let Err(error) = self.attach(pid).and_then(|()| gate.write_all(b"start\n")) {
+        let started = if name_to_supervisor {
+            self.tell_supervisor(&format!("{program} {pid}\n"))
+        } else {
+            Ok(())
+        }
+        .and_then(|()| {
+            self.attach(pid)
+                .and_then(|()| gate.write_all(b"start\n"))
+                .map_err(|error| process_error(program, error))
+        });
+        if let Err(error) = started {
             drop(gate);
             let _ = child.wait();
-            return Err(process_error(program, error));
+            return Err(error);
         }
         Ok(child)
     }
