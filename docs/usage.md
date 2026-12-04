@@ -48,8 +48,9 @@ from a randomly drawn starting point, so in practice an identifier kept from
 an earlier run names no desktop. A private desktop outlasts a Stop and the end of its owner's
 connection. The MCP server keeps one connection for its session and, if
 that connection fails, opens a new one at the next tool call; `private`
-then starts a new desktop, and the earlier one stays listed in `desktops`
-and is reached as `existing`.
+then starts a new desktop. The earlier one can be tried as `existing` while
+`desktops` lists it: a listed desktop whose compositor has stopped answers
+`unknown_desktop`, which means it has ended.
 
 An observation source is a whole output, a window, or a region of an output.
 Actions are tagged by `type`, for example:
@@ -84,11 +85,16 @@ Every command but `launch` exits with status 1 when what it prints records
 a failure: a refusal (`"type":"error"`), a batch that did not complete or
 carries a `completion_error`, a reply carrying a `cleanup_limitation`, or a
 lost connection within a composed result. The cancellation `--stop-after-ms`
-asks for is not a failure. A document that is not valid JSON or does not
-match the protocol schema is refused in that printed form, and nothing is
-sent. A failure with no response to print, such as a file that cannot be
-read or a controller that cannot be reached, is written to standard error
-as `waldo: ...`, also with status 1. `waldod` serves
+asks for is not a failure. A failure with no response to print, such as a
+file that cannot be read or a controller that cannot be reached, is written
+to standard error as `waldo: ...`, also with status 1.
+
+Every command but `schema` connects to the controller first, before it
+reads any document or checks that its request names a desktop. A document
+that is not valid JSON or does not match the protocol schema, and a request
+that names no desktop, are then refused in the printed form above, and the
+request is not sent. With no controller running, every such command reports
+the unreachable controller on standard error instead, whatever the request. `waldod` serves
 `$XDG_RUNTIME_DIR/waldo/controller.sock` unless the `WALDO_SOCKET_PATH`
 setting names another socket, and both `waldod` and `waldo` accept
 `--socket PATH`.
@@ -96,12 +102,11 @@ setting names another socket, and both `waldod` and `waldo` accept
 Each `waldo` invocation is a controller connection of its own, so a Query,
 Observe or Act grounding names its desktop in its document or with
 `--desktop`: `live`, `private`, or a desktop identifier. There is no
-default: a request naming neither is refused and nothing is sent, because
-the controller would take it as that invocation's own private desktop and
-leave one behind unasked. `--desktop private` stands up a private desktop
-for the invocation, which stays after it exits and is listed by
-`waldo desktops`; pass its identifier as `--desktop N` to keep later
-invocations on it.
+default: a request naming neither is refused, because the controller would
+take it as that invocation's own private desktop and leave one behind
+unasked. `--desktop private` stands up a private desktop for the
+invocation, which stays after it exits and is listed by `waldo desktops`;
+pass its identifier as `--desktop N` to keep later invocations on it.
 
 An observation and its identifier belong to the controller connection that
 requested it, so separate `waldo` invocations do not share one. `waldo act`
@@ -122,8 +127,9 @@ and `act.json`:
 
 `OUTPUT_NAME` is an output identifier from `waldo --desktop DESKTOP_ID query`,
 and the click position, in desktop-logical coordinates, must lie within that
-output. The `observation_id` can be any number: `waldo act` replaces it with
-the identifier of the observation it takes. Then run:
+output. Write `0` as the `observation_id`, which must be an unsigned
+integer: `waldo act` replaces it with the identifier of the observation it
+takes. Then run:
 
 ```sh
 waldo --desktop DESKTOP_ID act act.json --observe observe.json
@@ -305,7 +311,8 @@ reports which backends are available and, for each unavailable one, its
   application input and an independent seat on the live desktop are not
   supported.
 - Niri is the only supported compositor. The installer installs and proves
-  the plugin in Claude Code, which it requires, and in Codex where it is
-  present.
+  the plugin in Claude Code, which it requires, and in Codex where Codex is
+  present. A Codex failure does not fail the installation, and the result
+  for each agent is recorded in the environment file.
 - Waldo is a development tool for your own machine, not for a shared
   workstation, and no packaged releases exist.
