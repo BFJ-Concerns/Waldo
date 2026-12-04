@@ -61,7 +61,10 @@ def image_block(data="iVBORw0KGgo="):
     return {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}}
 
 
-LIVE_DESKTOP_ID = 4921572089646227
+LIVE_DESKTOP_ID = "rampant-badger"
+OTHER_DESKTOP_ID = "quiet-otter"
+# The form desktop identifiers took before they were codes of words.
+NUMERIC_DESKTOP_ID = 4921572089646227
 
 
 def observation(delivered, desktop_id=LIVE_DESKTOP_ID):
@@ -147,7 +150,7 @@ elif args[0] == "-p":
     media = home / "antigravity-cli/brain/c/media_0.png"
     media.parent.mkdir(parents=True, exist_ok=True)
     media.write_bytes(bytes.fromhex("PNG_HEX"))
-    desktop = int(os.environ["LIVE_DESKTOP_ID"]) + (1 if probe == "agy-proof" else 0)
+    desktop = "quiet-otter" if probe == "agy-proof" else os.environ["LIVE_DESKTOP_ID"]
     observed = {"type": "observed", "observation": {"id": 1, "desktop_id": desktop,
                                                      "image": {"delivered_as_content": True}}}
     for event in (
@@ -190,7 +193,7 @@ elif args[:2] == ["plugin", "add"]:
 elif args[0] == "exec":
     if probe == "codex-turn" or "--json" not in args or args[args.index("--sandbox") + 1] != "read-only":
         sys.exit(1)
-    observed = {"type": "observed", "observation": {"id": 1, "desktop_id": int(os.environ["LIVE_DESKTOP_ID"]),
+    observed = {"type": "observed", "observation": {"id": 1, "desktop_id": os.environ["LIVE_DESKTOP_ID"],
                                                      "image": {"delivered_as_content": True}}}
     for item in (
         {"type": "mcp_tool_call", "server": "waldo", "tool": "observe", "result": {
@@ -793,7 +796,7 @@ class InstallerTests(unittest.TestCase):
 
     def test_claude_proof_requires_the_installers_live_desktop(self):
         candidate = self.candidate_plugin()
-        for desktop_id in (LIVE_DESKTOP_ID + 1, None, str(LIVE_DESKTOP_ID)):
+        for desktop_id in (OTHER_DESKTOP_ID, None, NUMERIC_DESKTOP_ID):
             with self.subTest(desktop_id=desktop_id):
                 events = [
                     init_event("waldo@personal", str(candidate)),
@@ -878,7 +881,7 @@ class InstallerTests(unittest.TestCase):
 
     def test_codex_proof_requires_the_installers_live_desktop(self):
         candidate = self.candidate_plugin()
-        for index, desktop_id in enumerate((LIVE_DESKTOP_ID + 1, None, str(LIVE_DESKTOP_ID))):
+        for index, desktop_id in enumerate((OTHER_DESKTOP_ID, None, NUMERIC_DESKTOP_ID)):
             with self.subTest(desktop_id=desktop_id):
                 # A cache of its own: the proof links the login into the
                 # cache and refuses to replace one already there.
@@ -950,7 +953,7 @@ class InstallerTests(unittest.TestCase):
             "image file not a PNG": observe(agy_observe_output(not_png)),
             "image file a PNG signature and no header": observe(agy_observe_output(signature_only)),
             "image the observation did not deliver in-turn": observe(agy_observe_output(media, delivered=False)),
-            "another desktop": observe(agy_observe_output(media, desktop_id=LIVE_DESKTOP_ID + 1)),
+            "another desktop": observe(agy_observe_output(media, desktop_id=OTHER_DESKTOP_ID)),
             "no desktop": observe(agy_observe_output(media, desktop_id=None)),
             # Each of these has one Observe result that would prove on its
             # own, so it is refused only by the rule it names.

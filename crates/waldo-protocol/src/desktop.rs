@@ -66,7 +66,6 @@ pub struct LaunchEnvironment {
 #[cfg(test)]
 mod tests {
     use super::DesktopSelector;
-    use crate::DesktopId;
 
     #[test]
     fn selectors_use_the_tagged_shape_of_every_other_selector() {
@@ -74,9 +73,9 @@ mod tests {
             (r#"{"type":"private"}"#, DesktopSelector::Private {}),
             (r#"{"type":"live"}"#, DesktopSelector::Live {}),
             (
-                r#"{"type":"existing","desktop_id":4}"#,
+                r#"{"type":"existing","desktop_id":"rampant-badger"}"#,
                 DesktopSelector::Existing {
-                    desktop_id: DesktopId::new(4),
+                    desktop_id: "rampant-badger".parse().unwrap(),
                 },
             ),
         ];

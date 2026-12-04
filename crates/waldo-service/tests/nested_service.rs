@@ -223,7 +223,7 @@ impl Probe {
             .env("GDK_BACKEND", backend)
             .arg(socket)
             .arg(SCHEMA_MAJOR_VERSION.to_string())
-            .arg(desktop.desktop_id.get().to_string());
+            .arg(desktop.desktop_id.to_string());
         command
     }
 
@@ -464,13 +464,7 @@ async fn wait_for_window(
         }
     })
     .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "{} did not open on {}",
-            probe.name,
-            desktop.desktop_id.get()
-        )
-    });
+    .unwrap_or_else(|_| panic!("{} did not open on {}", probe.name, desktop.desktop_id));
 }
 
 fn has_window(desktop: &QueryResult, title: &str) -> bool {

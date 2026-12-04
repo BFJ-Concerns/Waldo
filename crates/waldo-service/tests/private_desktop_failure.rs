@@ -259,7 +259,7 @@ async fn a_desktop_whose_compositor_died_is_closed_and_its_owner_given_a_new_one
     assert!(refused.retryable);
     assert_eq!(
         refused.message,
-        format!("your private desktop {} has ended", first.get())
+        format!("your private desktop {first} has ended")
     );
 
     // Allow for the sweep's 30-second cadence plus time to end the lease
