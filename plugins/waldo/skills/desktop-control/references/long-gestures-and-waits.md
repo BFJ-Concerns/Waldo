@@ -1,9 +1,8 @@
 # Gestures and waits longer than a minute
 
-A drag's or path's `duration_ms` and a wait's `timeout_ms` are each at most
-60000. A batch holding a larger value is refused whole with
-`invalid_request` before any of its actions runs, so none of it has
-happened: send it again within the limit.
+A batch holding a `duration_ms` or `timeout_ms` above the limit `SKILL.md`
+gives is refused whole with `invalid_request` before any of its actions
+runs, so none of it has happened: send it again within the limit.
 
 **A longer gesture** is one batch of successive actions, each within the
 limit. A path continues as further `pointer_path` actions, each beginning at
@@ -13,15 +12,12 @@ button between them. Keep the whole gesture in one batch: a button still
 held when a batch ends is released if the driving lease lapses before the
 next one, which takes only a short time without an Act.
 
-Those paths carry the movement `pointer_drag` would have made for you. A
-path sends the pointer to its first point at once and to each later point
-after an equal interval, `duration_ms` divided by the number of gaps
-between its points, and does not move it between them. A path given only
-its two ends therefore holds the pointer still for its whole duration and
-then jumps. So give each path intermediate points, no farther apart than
-the application may see the pointer jump, and for an even speed keep the
-same distance and the same interval between points from one path to the
-next. A ninety-second drag that moves 40 logical pixels every ten seconds is
+Those paths carry the movement `pointer_drag` would have made for you, and
+a path moves the pointer only at its points, as
+`references/action-shapes.md` sets out. So give each path intermediate
+points, and for an even speed keep the same distance and the same interval
+between points from one path to the next. A ninety-second drag that moves
+40 logical pixels every ten seconds is
 
 ```json
 {"observation_id":55,"actions":[

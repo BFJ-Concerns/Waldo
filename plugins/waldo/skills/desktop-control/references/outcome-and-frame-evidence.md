@@ -1,23 +1,23 @@
 # What an Act's outcome and frame evidence rest on
 
-`SKILL.md` says what each `application_outcome` means and what a frame state
-never shows. This file gives the rest: how the condition a batch declares is
-measured, what to do with an outcome that is not `completed`, what each
-frame state compared, and how a `frame_changed` predicate is measured and
-refused.
+`SKILL.md` says which condition a batch declares, what each
+`application_outcome` means and what a frame state never shows. This file
+gives the rest: how the condition is measured, what to do with an outcome
+that is not `completed`, what each frame state compared, and how a
+`frame_changed` predicate is measured and refused.
 
 ## How the declared condition is measured
 
-The predicates in `verification` are measured once, on the result's
-observation, when Waldo has finished watching the screen after the last
-action. The result's `verification` array gives what each one measured, in
-the order you declared them. A `wait` is measured again and again until its
-predicate holds or its timeout passes, and its receipt carries the result as
+The predicates in `verification` are measured once, when Waldo has
+finished watching the screen after the last action, and not all on the same
+evidence. `frame_changed` and the element predicates are measured on the
+result's observation. `window_exists` and `focused_window` are measured on
+a look at the desktop's windows taken just after that observation, and
+`process_exited` on the process itself at that moment. The result's
+`verification` array gives what each one measured, in the order you
+declared them. A `wait` is measured again and again until its predicate
+holds or its timeout passes, and its receipt carries the result as
 `predicate_result`.
-
-Where `verification` is empty, a wait is the batch's condition only when it
-is the batch's last action. A wait with actions after it was a precondition
-for them and says nothing of how they went.
 
 Declare the predicate that would be false had the step gone wrong.
 `window_exists` shows that a window is open, not that its content has
@@ -27,7 +27,6 @@ it.
 
 ## A `failed` outcome
 
-Every predicate in `verification` was false when it was measured.
 `stop_reason` is `verification_failed` and `completion_error` says the same.
 The actions were sent all the same and are not undone, and the effect may
 only be late: a single measurement shortly after the last action cannot
@@ -38,22 +37,15 @@ Where it shows the effect still on its way, wait for it in a new batch,
 with the same predicate inside a `wait`. Where it shows the step did
 nothing, plan the step again from that observation.
 
-## An `inconclusive` outcome
+## An `inconclusive` outcome from a batch that ran to its end
 
-The evidence does not settle the condition either way. It is not a failure,
-and which of these applies says what to do:
+A batch that declared a condition and whose every action ran is
+`inconclusive` where the evidence does not settle the condition either way.
+It is not a failure, and which of these applies says what to do:
 
-- **The batch declared no condition.** This is the ordinary result of such
-  a batch whether or not it worked. Judge the batch from the image and from
-  any non-visual check, and declare a condition next time one exists.
-- **The batch stopped before its end.** `stop_reason` is something other
-  than `completed`: a failed action, a wait whose timeout passed, stale
-  grounding, cancellation. The receipts say which actions ran, and
-  `references/long-gestures-and-waits.md` says how a wait that ran out is
-  repeated.
 - **`frame_state` is `changing`.** The screen was still moving when Waldo
-  stopped watching, so nothing measured on it is relied on, a predicate
-  that held included. Observe again, or put the condition in a `wait`.
+  stopped watching, so nothing measured on it is relied on, whether the
+  predicates held or not. Observe again, or put the condition in a `wait`.
 - **`frames_compared` is 0 after a batch holding an action that can change
   the screen.** Waldo could not tell whether the screen was still moving,
   and the same applies.
@@ -61,6 +53,9 @@ and which of these applies says what to do:
   others did not. The `verification` array says which.
 - **`stop_reason` is `verification_failed`.** With this outcome it means
   the predicates could not be measured, and `completion_error` says why.
+- **`stop_reason` is `execution_failed` though every receipt is
+  `executed`.** The result's observation could not be taken, so nothing was
+  measured, and `completion_error` says why. Observe.
 
 ## What each frame state compared
 
@@ -73,22 +68,23 @@ captures that source repeatedly for a bounded time and compares each frame
 with the one before it. `frames_compared` is how many frames it compared so.
 
 - `settled`: the application's pixels changed and then held still.
-- `changing`: they were still changing when the time ran out, so the image
-  shows a change under way.
+- `changing`: they were still changing when Waldo stopped sampling, so the
+  image shows a change under way. Sampling stops when its time runs out,
+  and sooner where a Stop or a capture that failed ends it.
 - `cursor_only`: only the pointer's own image changed.
 - `unchanged`: no frame differed from the one it was compared with.
 
 `settle_deadline_reached` is true where Waldo sampled for the whole of that
-time without seeing a change settle.
+time without seeing a change settle, and false where the sampling ended
+sooner for any reason.
 
 What `unchanged` tells you depends on what was compared:
 
-- **`frames_compared` is 0.** Nothing was compared, so `unchanged` reports
-  only that there is no evidence, not a screen that stayed as it was. This
-  is the result of a batch holding no action that can change the screen,
-  only waits, clipboard actions and captures, for which Waldo takes one
-  frame; of a result that carries no observation; and of a `capture` of
-  another source whose first frame took all the time there was.
+- **`frames_compared` is 0.** This is the count after a batch holding no
+  action that can change the screen, only waits, clipboard actions and
+  captures, for which Waldo takes one frame; in a result that carries no
+  observation; and after a `capture` of another source whose first frame
+  took all the time there was.
 - **The result shows the source the batch cited.** The comparison starts
   from the cited observation, so `unchanged` says that at each sample the
   application's pixels in that source were as that observation showed
