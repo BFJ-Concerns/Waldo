@@ -13,6 +13,7 @@ use waldo_endpoints::DesktopEndpoints;
 use waldo_protocol::{LogicalSize, WindowState};
 use x11rb::{
     connection::{Connection as _, RequestConnection as _},
+    errors::ReplyError,
     protocol::{
         res::{self, ClientIdMask, ClientIdSpec, ConnectionExt as _},
         xproto::{AtomEnum, ConnectionExt as _, MapState, Window},
@@ -86,6 +87,18 @@ fn ask_server(
         .niri_x11_display()?
         .ok_or("Niri serves no X display")?;
     let (connection, screen) = RustConnection::connect(Some(&display))?;
+    owner_on_server(&connection, screen, bridge, title, size)
+}
+
+/// The process owning the one X11 window on `connection`'s server that is
+/// the window titled `title`, which the bridge process `bridge` shows.
+fn owner_on_server(
+    connection: &RustConnection,
+    screen: usize,
+    bridge: u32,
+    title: &str,
+    size: Option<LogicalSize>,
+) -> Result<X11Owner, Box<dyn Error>> {
     if connection
         .extension_information(res::X11_EXTENSION_NAME)?
         .is_none()
@@ -97,7 +110,7 @@ fn ask_server(
     connection.res_query_version(1, 2)?.reply()?;
     // Every client's process: the bridge must be among them for the server's
     // windows to be the ones Niri shows through it.
-    if !client_processes(&connection, 0)?.contains(&bridge) {
+    if !client_processes(connection, 0)?.contains(&bridge) {
         return Ok(X11Owner::Unknown(format!(
             "process {bridge}, which serves it, is not a client of the desktop's X server"
         )));
@@ -110,12 +123,17 @@ fn ask_server(
             "the desktop's X server holds more than the {MAX_X11_WINDOWS} top-level windows searched"
         )));
     }
-    let windows = viewable_windows(&connection, &children)?;
+    let Some(windows) = viewable_windows(connection, &children)? else {
+        return Ok(X11Owner::Unknown(
+            "an X11 window of the desktop's X server could not be read, and it may be the one that is the observed window"
+                .to_owned(),
+        ));
+    };
     let window = match identify(&windows, title, size) {
         Ok(window) => window,
         Err(reason) => return Ok(X11Owner::Unknown(reason.to_owned())),
     };
-    Ok(match client_processes(&connection, window)?.first() {
+    Ok(match client_processes(connection, window)?.first() {
         Some(pid) => X11Owner::Process(*pid),
         None => X11Owner::Unknown(
             "the desktop's X server does not know the process that created its X11 window"
@@ -149,12 +167,15 @@ struct X11Window {
     height: u16,
 }
 
-/// The viewable windows among `children`, with their titles and sizes. A
-/// window that went away while it was read is passed over.
+/// The viewable windows among `children`, with their titles and sizes;
+/// `None` when any window could not be read. A window whose attributes,
+/// title or size failed to read, or that went away while it was read, may
+/// have been the observed window, so the rest show no window to be the
+/// only one carrying its title.
 fn viewable_windows(
     connection: &RustConnection,
     children: &[Window],
-) -> Result<Vec<X11Window>, Box<dyn Error>> {
+) -> Result<Option<Vec<X11Window>>, Box<dyn Error>> {
     let net_wm_name = connection
         .intern_atom(false, b"_NET_WM_NAME")?
         .reply()?
@@ -164,13 +185,15 @@ fn viewable_windows(
         .iter()
         .map(|window| connection.get_window_attributes(*window))
         .collect::<Result<Vec<_>, _>>()?;
-    let viewable: Vec<Window> = children
-        .iter()
-        .zip(attributes)
-        .filter_map(|(window, cookie)| {
-            (cookie.reply().ok()?.map_state == MapState::VIEWABLE).then_some(*window)
-        })
-        .collect();
+    let mut viewable = Vec::new();
+    for (window, cookie) in children.iter().zip(attributes) {
+        let Some(attributes) = answered(cookie.reply())? else {
+            return Ok(None);
+        };
+        if attributes.map_state == MapState::VIEWABLE {
+            viewable.push(*window);
+        }
+    }
 
     let mut requests = Vec::new();
     for window in viewable {
@@ -188,36 +211,49 @@ fn viewable_windows(
             connection.get_geometry(window)?,
         ));
     }
-    Ok(requests
-        .into_iter()
-        .filter_map(|(id, utf8_title, legacy_title, geometry)| {
-            let utf8_title = utf8_title.reply().ok()?;
-            let legacy_title = legacy_title.reply().ok()?;
-            let geometry = geometry.reply().ok()?;
-            let title = if utf8_title.value_len > 0 {
-                Some(String::from_utf8_lossy(&utf8_title.value).into_owned())
-            } else if legacy_title.value_len > 0 {
-                // WM_NAME is Latin-1 unless the client says otherwise.
-                Some(if legacy_title.type_ == u32::from(AtomEnum::STRING) {
-                    legacy_title
-                        .value
-                        .iter()
-                        .map(|byte| char::from(*byte))
-                        .collect()
-                } else {
-                    String::from_utf8_lossy(&legacy_title.value).into_owned()
-                })
+    let mut windows = Vec::new();
+    for (id, utf8_title, legacy_title, geometry) in requests {
+        let (Some(utf8_title), Some(legacy_title), Some(geometry)) = (
+            answered(utf8_title.reply())?,
+            answered(legacy_title.reply())?,
+            answered(geometry.reply())?,
+        ) else {
+            return Ok(None);
+        };
+        let title = if utf8_title.value_len > 0 {
+            Some(String::from_utf8_lossy(&utf8_title.value).into_owned())
+        } else if legacy_title.value_len > 0 {
+            // WM_NAME is Latin-1 unless the client says otherwise.
+            Some(if legacy_title.type_ == u32::from(AtomEnum::STRING) {
+                legacy_title
+                    .value
+                    .iter()
+                    .map(|byte| char::from(*byte))
+                    .collect()
             } else {
-                None
-            };
-            Some(X11Window {
-                id,
-                title,
-                width: geometry.width,
-                height: geometry.height,
+                String::from_utf8_lossy(&legacy_title.value).into_owned()
             })
-        })
-        .collect())
+        } else {
+            None
+        };
+        windows.push(X11Window {
+            id,
+            title,
+            width: geometry.width,
+            height: geometry.height,
+        });
+    }
+    Ok(Some(windows))
+}
+
+/// A reply the server answered; `None` where it refused the request, as it
+/// does for a window that has gone. A lost connection stays an error.
+fn answered<T>(reply: Result<T, ReplyError>) -> Result<Option<T>, Box<dyn Error>> {
+    match reply {
+        Ok(reply) => Ok(Some(reply)),
+        Err(ReplyError::X11Error(_)) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// The one X11 window that is the observed window: the window carrying its
@@ -258,11 +294,22 @@ fn identify(
 
 #[cfg(test)]
 mod tests {
-    use std::{env, fs, os::unix::fs::symlink};
+    use std::{
+        env, fs,
+        io::{BufRead as _, BufReader, Write as _},
+        os::unix::fs::symlink,
+        process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    };
 
     use waldo_protocol::LogicalSize;
+    use x11rb::{
+        connection::Connection as _,
+        protocol::xproto::{AtomEnum, ConnectionExt as _, CreateWindowAux, PropMode, WindowClass},
+        rust_connection::RustConnection,
+        wrapper::ConnectionExt as _,
+    };
 
-    use super::{X11Window, identify, is_bridge};
+    use super::{X11Owner, X11Window, identify, is_bridge, owner_on_server, viewable_windows};
 
     fn window(id: u32, title: &str, width: u16, height: u16) -> X11Window {
         X11Window {
@@ -312,5 +359,191 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
 
         assert_eq!(found, [true, true, false, false]);
+    }
+
+    /// Set in a copy of the test binary that holds an X11 window open for
+    /// the X server test: `<display> <title> <width> <height>`. It is
+    /// internal to the test, not a Waldo setting, so it carries no `WALDO_`
+    /// prefix.
+    const WINDOW_HOLDER: &str = "X11_OWNER_TEST_WINDOW";
+    const X_SERVER_TEST: &str =
+        "x11_owner::tests::the_x_server_names_the_process_that_created_the_window";
+
+    #[test]
+    #[ignore = "requires Xvfb"]
+    fn the_x_server_names_the_process_that_created_the_window() {
+        if let Ok(spec) = env::var(WINDOW_HOLDER) {
+            hold_window(&spec);
+            return;
+        }
+        let server = XServer::start();
+        let (connection, screen) = RustConnection::connect(Some(&server.display)).unwrap();
+        // The test's own connection stands in for the bridge, which must be
+        // a client of the server.
+        let bridge = std::process::id();
+        let size = |width, height| Some(LogicalSize { width, height });
+        let owner =
+            |title: &str, size| match owner_on_server(&connection, screen, bridge, title, size)
+                .unwrap()
+            {
+                X11Owner::Process(pid) => Ok(pid),
+                X11Owner::Unknown(reason) => Err(reason),
+                X11Owner::NotBridged => unreachable!("the server is asked directly"),
+            };
+
+        let intended = server.window("Editor", 300, 200);
+        let decoy = server.window("Editor", 640, 480);
+        let notes = server.window("Notes", 640, 480);
+        assert_eq!(owner("Notes", None), Ok(notes.pid()));
+        assert_eq!(owner("Editor", size(300.0, 200.0)), Ok(intended.pid()));
+        assert_eq!(owner("Editor", size(640.0, 480.0)), Ok(decoy.pid()));
+        assert!(owner("Editor", None).is_err());
+        assert!(owner("Missing", size(300.0, 200.0)).is_err());
+
+        let twin = server.window("Editor", 300, 200);
+        assert!(owner("Editor", size(300.0, 200.0)).is_err());
+        drop(twin);
+
+        // A window that cannot be read may be the observed one, so the
+        // windows that were read show none to be the only match.
+        let root = connection.setup().roots[screen].root;
+        let mut children = connection
+            .query_tree(root)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .children;
+        assert!(viewable_windows(&connection, &children).unwrap().is_some());
+        children.push(connection.generate_id().unwrap());
+        assert!(viewable_windows(&connection, &children).unwrap().is_none());
+    }
+
+    /// A private X server, ended when dropped.
+    struct XServer {
+        process: Child,
+        display: String,
+    }
+
+    impl XServer {
+        fn start() -> Self {
+            let mut process = Command::new("sh")
+                .args([
+                    "-c",
+                    "exec Xvfb -displayfd 3 -nolisten tcp -screen 0 1280x1024x24 3>&1 1>/dev/null 2>/dev/null",
+                ])
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("Xvfb must be installed to run this test");
+            let mut number = String::new();
+            BufReader::new(process.stdout.take().unwrap())
+                .read_line(&mut number)
+                .unwrap();
+            assert!(!number.trim().is_empty(), "Xvfb did not report its display");
+            Self {
+                process,
+                display: format!(":{}", number.trim()),
+            }
+        }
+
+        /// A window held open by a process of its own until the returned
+        /// holder is dropped.
+        fn window(&self, title: &str, width: u16, height: u16) -> WindowHolder {
+            let mut process = Command::new(env::current_exe().unwrap())
+                .args([X_SERVER_TEST, "--exact", "--ignored", "--nocapture"])
+                .env(
+                    WINDOW_HOLDER,
+                    format!("{} {title} {width} {height}", self.display),
+                )
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut ready = String::new();
+            let mut stdout = BufReader::new(process.stdout.take().unwrap());
+            while !ready.starts_with("ready") {
+                ready.clear();
+                assert_ne!(
+                    stdout.read_line(&mut ready).unwrap(),
+                    0,
+                    "the window holder exited"
+                );
+            }
+            WindowHolder {
+                stdin: process.stdin.take(),
+                _stdout: stdout,
+                process,
+            }
+        }
+    }
+
+    impl Drop for XServer {
+        fn drop(&mut self) {
+            let _ = self.process.kill();
+            let _ = self.process.wait();
+        }
+    }
+
+    struct WindowHolder {
+        process: Child,
+        stdin: Option<ChildStdin>,
+        /// Held so the holder's test harness can report without a broken
+        /// pipe.
+        _stdout: BufReader<ChildStdout>,
+    }
+
+    impl WindowHolder {
+        fn pid(&self) -> u32 {
+            self.process.id()
+        }
+    }
+
+    impl Drop for WindowHolder {
+        fn drop(&mut self) {
+            // Closing its input ends the holder, and its window with it.
+            drop(self.stdin.take());
+            let _ = self.process.wait();
+        }
+    }
+
+    /// Opens the window `spec` describes, says `ready`, and holds the window
+    /// until standard input closes.
+    fn hold_window(spec: &str) {
+        let parts: Vec<&str> = spec.split(' ').collect();
+        let [display, title, width, height] = parts.as_slice() else {
+            panic!("{WINDOW_HOLDER} must be `<display> <title> <width> <height>`");
+        };
+        let (connection, screen) = RustConnection::connect(Some(display)).unwrap();
+        let root = connection.setup().roots[screen].root;
+        let window = connection.generate_id().unwrap();
+        connection
+            .create_window(
+                0,
+                window,
+                root,
+                0,
+                0,
+                width.parse().unwrap(),
+                height.parse().unwrap(),
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        connection
+            .change_property8(
+                PropMode::REPLACE,
+                window,
+                AtomEnum::WM_NAME,
+                AtomEnum::STRING,
+                title.as_bytes(),
+            )
+            .unwrap();
+        connection.map_window(window).unwrap();
+        connection.sync().unwrap();
+        println!("ready");
+        std::io::stdout().flush().unwrap();
+        let mut rest = String::new();
+        while std::io::stdin().read_line(&mut rest).unwrap() > 0 {}
     }
 }
