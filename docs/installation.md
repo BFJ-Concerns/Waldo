@@ -80,15 +80,16 @@ read-only `query` and `observe` tools pre-approved and permission prompts
 turned off, so any other tool call is denied unless your own Claude Code
 settings (permission rules, hooks or permission mode) allow it. The turn
 passes only when its transcript shows the plugin loaded from the
-marketplace, its reported version and its manifest, MCP configuration and
-skill bytes matching the candidate, and its MCP server connected.
+marketplace, its reported version, its manifest and MCP configuration
+matching the candidate byte for byte, every file of its skills matching the
+candidate's, and its MCP server connected.
 
 ### Codex CLI
 
 The installer registers the plugin in Codex's personal marketplace,
 `~/.agents/plugins/marketplace.json`, and adds `waldo` from it. The plugin
-Codex installs must have the candidate's exact version and matching plugin
-and MCP manifest bytes. The proof turn runs `codex exec` in a read-only
+Codex installs must have the candidate's exact version, matching plugin and
+MCP manifest bytes, and the candidate's skill files. The proof turn runs `codex exec` in a read-only
 sandbox.
 
 ### Antigravity CLI
@@ -96,7 +97,8 @@ sandbox.
 The installer installs the plugin with `agy plugin install`, which copies it
 to `~/.gemini/config/plugins/waldo`, replacing an earlier copy. `agy plugin
 list` must then show the candidate's exact version enabled, and the
-installed manifest, MCP configuration and skill must match the candidate.
+installed manifest, MCP configuration and every skill file must match the
+candidate.
 The proof turn runs `agy -p` with its terminal sandboxed, Waldo's `query`
 and `observe` tools allowed and `act` and `stop` denied; any other tool
 asks for approval, which a headless turn cannot obtain. The CLI records a
@@ -104,9 +106,6 @@ tool result's image as a file saved beside its conversation, so the turn
 passes only where the Observe result names a saved file that holds a PNG.
 That screenshot stays with the conversation, as any Antigravity CLI
 session's images do.
-
-The Antigravity CLI loads only the first 24,000 bytes of a skill's body,
-so it sees the desktop-control skill cut short.
 
 ## Rehearsal installs
 
