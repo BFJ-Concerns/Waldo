@@ -96,7 +96,7 @@ another drives the live one.
   later as `claude`, the OpenAI Codex CLI as `codex`, or the Antigravity CLI
   as `agy`. Sign in to every supported agent on `PATH` before installing.
   The installer installs and proves Waldo in each one.
-- Git, jq, realpath, rsync, sha256sum and systemctl on `PATH`.
+- Git, jq, realpath, rsync, sha256sum, systemctl and GNU timeout on `PATH`.
 - For private desktops: Xvfb, dbus-daemon with the AT-SPI bus service,
   `systemd-run` and `busctl`. Without them Waldo still serves your live
   desktop, and Query's `private_desktop` capability says what is missing.
