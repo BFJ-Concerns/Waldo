@@ -165,7 +165,8 @@ anything showed whether it took effect.
 6. Ground the next batch in fresh evidence. The Act result's own fresh
    post-action observation comes from bounded sampling and is grounding when
    it is present and shows the source the next batch needs; otherwise Observe
-   again. `completion_evidence` says whether the application settled.
+   again. `completion_evidence` says whether the application settled, and
+   of one source only (*What the frame evidence says*).
    Grounding goes stale: changed output layout, geometry or relevant focus, or
    a wait, invalidates coordinates planned before it, as does a Waldo report
    of stale geometry, focus or target state. Plan the next batch from the
@@ -178,6 +179,54 @@ anything showed whether it took effect.
    releases the driving lease and any held input on every desktop you were
    driving. It closes no applications, removes no files and ends no desktop:
    a private desktop stays as you left it.
+
+## What the frame evidence says
+
+`completion_evidence.frame_state` describes one source, the one the result's
+observation shows: the source of the observation the batch cited or, where
+the batch held a `capture` action, the source its last `capture` named.
+After a batch holding an action that can change the screen, Waldo captures
+that source repeatedly for a bounded time and compares each frame with the
+one before it:
+
+- `settled`: the application's pixels changed and then held still.
+- `changing`: they were still changing when the time ran out, so the image
+  shows a change under way and `application_outcome` is `inconclusive`.
+- `cursor_only`: only the pointer's own image changed.
+- `unchanged`: no frame differed from the one it was compared with.
+
+`settle_deadline_reached` is true where Waldo sampled for the whole of that
+time without seeing a change settle.
+
+What `unchanged` tells you depends on where the comparison started:
+
+- **The result shows the source the batch cited.** The comparison starts
+  from the cited observation, so `unchanged` says the application's pixels
+  in that source are as that observation showed them: the batch changed
+  nothing visible there, or its effect has yet to appear.
+- **A `capture` made the result show another source.** The cited
+  observation is no frame of that source, so the comparison starts from the
+  first frame taken after the batch. `unchanged` then says only that the
+  source held still while Waldo watched it afterwards, and `settled` that
+  it was still changing after the batch and has stopped. Neither says what
+  the batch changed there: a change finished before that first frame is in
+  none of the frames compared. Judge that from the returned image, from a
+  non-visual check, or from a `frame_changed` predicate in `verification`
+  that names an earlier observation of that same source, where you hold
+  one. With observation 52 taken of window 16 and the batch planned from
+  observation 55 of the output, that is
+  `{"observation_id":55,"actions":[{"type":"pointer_click","position":{"x":3600,"y":250},"button":"primary","count":1},{"type":"capture","source":{"type":"window","window_id":"16"}}],"verification":[{"type":"frame_changed","from":52}]}`.
+  A `frame_changed` in `verification` that names an observation of any
+  other source, as observation 55 is here, has the batch refused whole
+  with `invalid_request` before anything runs.
+- **The batch held no action that can change the screen**, only waits,
+  clipboard actions and captures. Waldo takes one frame and compares
+  nothing, so `unchanged` reports no comparison, not a screen that stayed
+  as it was. The same holds where the result carries no observation.
+
+In none of these does `unchanged` show that the application finished what
+the batch asked: an application that has not yet begun to respond looks
+the same.
 
 ## Action shapes
 
@@ -214,24 +263,18 @@ action:
   `"element"`:
   `{"type":"wait","predicate":{"type":"element_state","element":"element-17","state":"focused","present":true},"timeout_ms":500}`.
 
-The other variants are in `references/action-shapes.md`. Read it before
-sending one, because a guessed shape is refused: `pointer_move_relative`,
-`pointer_button` for a held button, `pointer_drag`, `pointer_path`, `key`
-for one key held or released, the window operations `move_to_workspace` and
-`move_to_output`, `workspace`, the accessibility operations `set_text`,
-`set_value`, `focus` and `select`, `capture`, and the `clipboard_` actions
-that read and write the clipboard and put the operator's back after
-temporary use on the live desktop.
+Read `references/action-shapes.md` for relative pointer movement, held
+buttons and keys, drags, paths, window moves, workspaces, accessibility
+operations, captures and clipboard actions.
 
-A drag's or path's `duration_ms` and a wait's `timeout_ms` are each at most
-60000, and a batch holding a larger value is refused whole with
-`invalid_request` before any of its actions runs. For a gesture or a wait
-that must last longer, read `references/long-gestures-and-waits.md`.
+Drags, paths and waits have a 60000 ms limit. Larger values cause
+`invalid_request` before any action runs. For longer gestures and waits,
+read `references/long-gestures-and-waits.md`.
 
-Predicates go in `verification` or inside a `wait`, never in `actions`:
-frame-change verification names the observation it compares against, the
-same identifier supplied as `observation_id` —
-`{"type":"frame_changed","from":55}`; the others are
+Predicates go in `verification` or inside a `wait`, never in `actions`.
+Frame-change verification names a retained observation of the source the
+result will show (*What the frame evidence says*):
+`{"type":"frame_changed","from":55}`. The other predicates are
 `{"type":"element_exists","element":"element-17"}`,
 `{"type":"window_exists","window_id":"16"}`,
 `{"type":"focused_window","window_id":"16"}` and

@@ -13,10 +13,11 @@ is the authority when an example and a guess disagree.
 - holding a button is a pair of
   `{"type":"pointer_button","button":"primary","state":"pressed"}` and
   `{"type":"pointer_button","button":"primary","state":"released"}` around
-  the movement between them;
-- a drag in one declared action is
+  the movement between them; a drag in one declared action, which Waldo
+  moves steadily from one end to the other, is
   `{"type":"pointer_drag","from":{"x":300,"y":400},"to":{"x":520,"y":400},"button":"primary","duration_ms":400}`;
-- a continuous path that visits its points in order over its duration is
+  a path sends the pointer to each of its points in order, evenly spaced in
+  time over its duration, and adds no movement between them:
   `{"type":"pointer_path","points":[{"x":300,"y":400},{"x":360,"y":380},{"x":420,"y":400}],"duration_ms":300}`.
 
 A drag's or path's `duration_ms` is at most 60000:

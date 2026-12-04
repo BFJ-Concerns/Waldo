@@ -15,7 +15,7 @@ use waldo_controller::ExecutionToken;
 use waldo_endpoints::DesktopEndpoints;
 use waldo_protocol::{
     Action, ActionOutput, ActionRoute, ClipboardPreservationId, ClipboardRepresentation,
-    ConnectionId, DrivingSessionId, ErrorCode, ProtocolError,
+    ConnectionId, DrivingSessionId, ErrorCode, ProtocolError, TextRoutePreference,
 };
 
 const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
@@ -606,9 +606,9 @@ impl ActionExecutor for ClipboardExecutor {
     }
 }
 
-/// Validates the full advertised size before allocating any representation.
+/// Validates the full advertised size and reports whether to offer STRING.
 /// STRING is ISO Latin-1; all other text aliases carry UTF-8.
-fn temporary_text_representations(text: &str) -> Result<Vec<(String, Vec<u8>)>, ProtocolError> {
+fn validate_temporary_text(text: &str) -> Result<bool, ProtocolError> {
     let latin1 = text.chars().all(|character| u32::from(character) <= 255);
     let count = TEXT_MIME_TYPES.len() - usize::from(!latin1);
     if text
@@ -620,6 +620,11 @@ fn temporary_text_representations(text: &str) -> Result<Vec<(String, Vec<u8>)>, 
             "clipboard value exceeds Waldo's {MAX_CLIPBOARD_BYTES}-byte transfer limit"
         )));
     }
+    Ok(latin1)
+}
+
+fn temporary_text_representations(text: &str) -> Result<Vec<(String, Vec<u8>)>, ProtocolError> {
+    let latin1 = validate_temporary_text(text)?;
     Ok(TEXT_MIME_TYPES
         .iter()
         .filter(|mime| **mime != "STRING" || latin1)
@@ -637,6 +642,10 @@ fn temporary_text_representations(text: &str) -> Result<Vec<(String, Vec<u8>)>, 
 /// Checks clipboard arguments without reading or changing the clipboard.
 pub fn validate_action_shape(action: &Action) -> Result<(), ProtocolError> {
     match action {
+        Action::Text {
+            text,
+            route: TextRoutePreference::ClipboardPaste,
+        } => validate_temporary_text(text).map(|_| ()),
         Action::ClipboardRead { mime_type } => validate_mime_type(mime_type),
         Action::ClipboardWrite {
             mime_type,

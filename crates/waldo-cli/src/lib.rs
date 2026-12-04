@@ -229,7 +229,8 @@ pub async fn execute(arguments: Arguments) -> Result<Value, CliError> {
         if document == Path::new("-") && observe == Path::new("-") {
             return Err(CliError::SharedStdin);
         }
-        let mut request: ActRequest = match request_document(&document, RequestId::new(3))? {
+        let act_request_id = RequestId::new(3);
+        let mut request: ActRequest = match request_document(&document, act_request_id)? {
             Ok(request) => request,
             Err(response) => return Ok(response),
         };
@@ -245,6 +246,12 @@ pub async fn execute(arguments: Arguments) -> Result<Value, CliError> {
         ) {
             return Ok(refusal);
         }
+        if let Err(error) = validate_replay_grounding(&mut request) {
+            return Ok(serde_json::to_value(ServerMessage::Error {
+                request_id: Some(act_request_id),
+                error,
+            })?);
+        }
         let observed = client
             .request(ClientMessage::Observe {
                 request_id,
@@ -254,14 +261,12 @@ pub async fn execute(arguments: Arguments) -> Result<Value, CliError> {
         let ServerMessage::Observed { observation, .. } = observed else {
             return Ok(serde_json::to_value(observed)?);
         };
-        if let Err(error) = rebind_act_grounding(&mut request, observation.id) {
-            return Ok(serde_json::to_value(ServerMessage::Error {
-                request_id: Some(RequestId::new(3)),
-                error,
-            })?);
+        for from in replay_frame_references(&mut request) {
+            *from = observation.id;
         }
+        request.observation_id = observation.id;
         let act_message = ClientMessage::Act {
-            request_id: RequestId::new(3),
+            request_id: act_request_id,
             request,
         };
         if let Some(delay_ms) = stop_after_ms {
@@ -601,11 +606,23 @@ fn read_document<T: DeserializeOwned>(
 }
 
 /// A replay has one fresh baseline, corresponding to the batch's grounding.
-fn rebind_act_grounding(
-    request: &mut ActRequest,
-    fresh: ObservationId,
-) -> Result<(), ProtocolError> {
+fn validate_replay_grounding(request: &mut ActRequest) -> Result<(), ProtocolError> {
     let saved = request.observation_id;
+    if let Some(from) = replay_frame_references(request).find(|from| **from != saved) {
+        return Err(ProtocolError {
+            code: ErrorCode::StaleObservation,
+            message: format!(
+                "cannot replay frame observation {}: waldo act can only recreate the batch's grounding observation {}",
+                from.get(),
+                saved.get()
+            ),
+            retryable: false,
+        });
+    }
+    Ok(())
+}
+
+fn replay_frame_references(request: &mut ActRequest) -> impl Iterator<Item = &mut ObservationId> {
     let waits = request
         .actions
         .iter_mut()
@@ -613,24 +630,12 @@ fn rebind_act_grounding(
             Action::Wait { predicate, .. } => Some(predicate),
             _ => None,
         });
-    for predicate in waits.chain(&mut request.verification) {
-        if let Predicate::FrameChanged { from } = predicate {
-            if *from != saved {
-                return Err(ProtocolError {
-                    code: ErrorCode::StaleObservation,
-                    message: format!(
-                        "cannot replay frame observation {}: waldo act can only recreate the batch's grounding observation {}",
-                        from.get(),
-                        saved.get()
-                    ),
-                    retryable: false,
-                });
-            }
-            *from = fresh;
-        }
-    }
-    request.observation_id = fresh;
-    Ok(())
+    waits
+        .chain(&mut request.verification)
+        .filter_map(|predicate| match predicate {
+            Predicate::FrameChanged { from } => Some(from),
+            _ => None,
+        })
 }
 
 fn request_document<T: DeserializeOwned>(

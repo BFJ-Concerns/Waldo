@@ -11,18 +11,30 @@ the point where the one before ended. A drag becomes a button held around
 such paths, because successive `pointer_drag` actions would release the
 button between them. Keep the whole gesture in one batch: a button still
 held when a batch ends is released if the driving lease lapses before the
-next one, which takes only a short time without an Act. A ninety-second drag
-is
+next one, which takes only a short time without an Act.
+
+Those paths carry the movement `pointer_drag` would have made for you. A
+path sends the pointer to its first point at once and to each later point
+after an equal interval, `duration_ms` divided by the number of gaps
+between its points, and does not move it between them. A path given only
+its two ends therefore holds the pointer still for its whole duration and
+then jumps. So give each path intermediate points, no farther apart than
+the application may see the pointer jump, and for an even speed keep the
+same distance and the same interval between points from one path to the
+next. A ninety-second drag that moves 40 logical pixels every ten seconds is
 
 ```json
 {"observation_id":55,"actions":[
   {"type":"pointer_move_absolute","position":{"x":300,"y":400}},
   {"type":"pointer_button","button":"primary","state":"pressed"},
-  {"type":"pointer_path","points":[{"x":300,"y":400},{"x":520,"y":400}],"duration_ms":60000},
-  {"type":"pointer_path","points":[{"x":520,"y":400},{"x":630,"y":400}],"duration_ms":30000},
+  {"type":"pointer_path","points":[{"x":300,"y":400},{"x":340,"y":400},{"x":380,"y":400},{"x":420,"y":400},{"x":460,"y":400},{"x":500,"y":400},{"x":540,"y":400}],"duration_ms":60000},
+  {"type":"pointer_path","points":[{"x":540,"y":400},{"x":580,"y":400},{"x":620,"y":400},{"x":660,"y":400}],"duration_ms":30000},
   {"type":"pointer_button","button":"primary","state":"released"}
 ],"verification":[]}
 ```
+
+A drag the application must see as continuous takes closer points, and so
+more of them in each path.
 
 **A longer wait** is repeated across batches. When a wait's timeout passes
 with its predicate still false, its receipt is `failed` with `wait_failed`
