@@ -143,6 +143,19 @@ impl ScriptedCompositor {
         self.socket.write_all(&message)
     }
 
+    /// Sends several events, each an object, opcode and `words`, in one
+    /// write, so that the client reads them in one dispatch.
+    pub fn events_together(&mut self, events: &[(u32, u16, &[u8])]) -> io::Result<()> {
+        let mut message = Vec::new();
+        for (object, opcode, words) in events {
+            let size = u32::try_from(8 + words.len()).map_err(io::Error::other)?;
+            message.extend_from_slice(&object.to_ne_bytes());
+            message.extend_from_slice(&((size << 16) | u32::from(*opcode)).to_ne_bytes());
+            message.extend_from_slice(words);
+        }
+        self.socket.write_all(&message)
+    }
+
     /// Advertises a global on `registry`.
     pub fn global(
         &mut self,

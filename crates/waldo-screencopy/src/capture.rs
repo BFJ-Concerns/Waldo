@@ -447,6 +447,8 @@ mod tests {
         thread,
     };
 
+    use waldo_endpoints::scripted_compositor::{ScriptedCompositor, push_string};
+
     use super::*;
 
     /// Sends a native-endian Wayland message on the test compositor's socket.
@@ -457,68 +459,14 @@ mod tests {
         socket.write_all(words)
     }
 
-    /// Appends a Wayland string argument: its length with the terminating
-    /// NUL, then the bytes padded to a whole word.
-    fn push_string(words: &mut Vec<u8>, text: &str) {
-        words.extend_from_slice(&u32::try_from(text.len() + 1).unwrap().to_ne_bytes());
-        words.extend_from_slice(text.as_bytes());
+    fn announce_global(socket: &mut UnixStream, registry: u32, name: u32, interface: &str) {
+        let mut words = name.to_ne_bytes().to_vec();
+        words.extend_from_slice(&u32::try_from(interface.len() + 1).unwrap().to_ne_bytes());
+        words.extend_from_slice(interface.as_bytes());
         words.push(0);
         words.resize(words.len().next_multiple_of(4), 0);
-    }
-
-    fn announce_global(socket: &mut UnixStream, registry: u32, name: u32, interface: &str) {
-        announce_global_version(socket, registry, name, interface, 1);
-    }
-
-    fn announce_global_version(
-        socket: &mut UnixStream,
-        registry: u32,
-        name: u32,
-        interface: &str,
-        version: u32,
-    ) {
-        let mut words = name.to_ne_bytes().to_vec();
-        push_string(&mut words, interface);
-        words.extend_from_slice(&version.to_ne_bytes());
+        words.extend_from_slice(&1u32.to_ne_bytes());
         send_event(socket, registry, 0, &words).unwrap();
-    }
-
-    /// Reads requests until one for `object` with `opcode` arrives, and
-    /// returns that request's arguments, passing each earlier one to `seen`.
-    fn read_until(
-        socket: &mut UnixStream,
-        object: u32,
-        opcode: u16,
-        mut seen: impl FnMut(u32, u16, &[u8]),
-    ) -> Vec<u8> {
-        loop {
-            let mut header = [0; 8];
-            socket.read_exact(&mut header).unwrap();
-            let id = u32::from_ne_bytes(header[..4].try_into().unwrap());
-            let kind = u32::from_ne_bytes(header[4..].try_into().unwrap());
-            let mut body = vec![0; (kind >> 16) as usize - 8];
-            socket.read_exact(&mut body).unwrap();
-            if id == object && kind as u16 == opcode {
-                return body;
-            }
-            seen(id, kind as u16, &body);
-        }
-    }
-
-    fn word(body: &[u8], index: usize) -> u32 {
-        u32::from_ne_bytes(body[index * 4..index * 4 + 4].try_into().unwrap())
-    }
-
-    /// One Wayland event as bytes, so several can go out in one write and
-    /// reach the client in one dispatch.
-    fn event(id: u32, opcode: u16, args: &[u32]) -> Vec<u8> {
-        let size = u32::try_from(8 + args.len() * 4).unwrap();
-        let mut bytes = id.to_ne_bytes().to_vec();
-        bytes.extend_from_slice(&((size << 16) | u32::from(opcode)).to_ne_bytes());
-        for arg in args {
-            bytes.extend_from_slice(&arg.to_ne_bytes());
-        }
-        bytes
     }
 
     const FRAME_BUFFER: u16 = 0;
@@ -529,57 +477,50 @@ mod tests {
     const SHM_XRGB8888: u32 = 1;
     const SHM_ABGR8888: u32 = 0x3432_4241;
 
+    fn words(args: &[u32]) -> Vec<u8> {
+        args.iter().flat_map(|arg| arg.to_ne_bytes()).collect()
+    }
+
     /// Runs a capture of output "test" against a compositor that offers
     /// version 3 screencopy and one named output, and hands the frame the
     /// capture requests to `frame`, which plays the rest of the protocol.
     fn capture_against(
-        frame: impl FnOnce(&mut UnixStream, u32) + Send + 'static,
+        frame: impl FnOnce(&mut ScriptedCompositor, u32) + Send + 'static,
     ) -> Result<Capture, CaptureError> {
-        let (client, mut server) = UnixStream::pair().unwrap();
-        server
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let connection = Connection::from_socket(client).unwrap();
+        let (connection, mut compositor) =
+            ScriptedCompositor::pair(Duration::from_secs(5)).unwrap();
         let peer = thread::spawn(move || {
-            let mut requests = [0; 24];
-            server.read_exact(&mut requests).unwrap();
-            let registry = u32::from_ne_bytes(requests[8..12].try_into().unwrap());
-            let sync = u32::from_ne_bytes(requests[20..24].try_into().unwrap());
-            announce_global_version(&mut server, registry, 1, "wl_shm", 1);
-            announce_global_version(&mut server, registry, 2, "zwlr_screencopy_manager_v1", 3);
-            announce_global_version(&mut server, registry, 3, "wl_output", 4);
-            send_event(&mut server, sync, 0, &0u32.to_ne_bytes()).unwrap();
+            let registry = compositor.read_until_sync().unwrap();
+            let id = registry.registry().unwrap();
+            compositor.global(id, 1, "wl_shm", 1).unwrap();
+            compositor
+                .global(id, 2, "zwlr_screencopy_manager_v1", 3)
+                .unwrap();
+            compositor.global(id, 3, "wl_output", 4).unwrap();
+            compositor.done(&registry).unwrap();
 
-            // Each bind names the global, its interface, the version and
-            // the new object; the global's name says which this is.
-            let mut bound = std::collections::HashMap::new();
-            let output_sync = read_until(&mut server, 1, 0, |id, opcode, body| {
-                if id == registry && opcode == 0 {
-                    let name = word(body, 0);
-                    let length = word(body, 1) as usize;
-                    let rest = 8 + length.next_multiple_of(4);
-                    bound.insert(name, word(&body[rest..], 1));
-                }
-            });
-            let output_sync = word(&output_sync, 0);
-            let (manager, output) = (bound[&2], bound[&3]);
-            let mut geometry = Vec::new();
-            for value in [0i32, 0, 0, 0, 0] {
-                geometry.extend_from_slice(&value.to_ne_bytes());
-            }
+            let outputs = compositor.read_until_sync().unwrap();
+            let manager = outputs.bound("zwlr_screencopy_manager_v1").unwrap();
+            let output = outputs.bound("wl_output").unwrap();
+            let mut geometry = words(&[0, 0, 0, 0, 0]);
             push_string(&mut geometry, "make");
             push_string(&mut geometry, "model");
             geometry.extend_from_slice(&0i32.to_ne_bytes());
-            send_event(&mut server, output, 0, &geometry).unwrap();
+            compositor.event(output, 0, &geometry).unwrap();
             let mut name = Vec::new();
             push_string(&mut name, "test");
-            send_event(&mut server, output, 4, &name).unwrap();
-            send_event(&mut server, output_sync, 0, &0u32.to_ne_bytes()).unwrap();
+            compositor.event(output, 4, &name).unwrap();
+            compositor.done(&outputs).unwrap();
 
-            let capture = read_until(&mut server, manager, 0, |_, _, _| {});
-            frame(&mut server, word(&capture, 0));
+            let capture = loop {
+                let request = compositor.read_request().unwrap();
+                if request.object == manager && request.opcode == 0 {
+                    break request;
+                }
+            };
+            frame(&mut compositor, capture.word(0));
             // The client may still be writing when the frame ends.
-            server
+            compositor
         });
         let deadline = Instant::now() + Duration::from_secs(5);
         let result = Screencopy::capture_on(&connection, "test", None, false, deadline);
@@ -589,10 +530,13 @@ mod tests {
 
     #[test]
     fn an_unsupported_format_is_reported_when_buffer_done_follows_it() {
-        let result = capture_against(|server, frame| {
-            let mut events = event(frame, FRAME_BUFFER, &[SHM_ABGR8888, 2, 2, 8]);
-            events.extend(event(frame, FRAME_BUFFER_DONE, &[]));
-            server.write_all(&events).unwrap();
+        let result = capture_against(|compositor, frame| {
+            compositor
+                .events_together(&[
+                    (frame, FRAME_BUFFER, &words(&[SHM_ABGR8888, 2, 2, 8])),
+                    (frame, FRAME_BUFFER_DONE, &[]),
+                ])
+                .unwrap();
         });
 
         match result {
@@ -605,15 +549,24 @@ mod tests {
 
     #[test]
     fn unknown_frame_flags_refuse_the_capture() {
-        let result = capture_against(|server, frame| {
-            let mut events = event(frame, FRAME_BUFFER, &[SHM_XRGB8888, 2, 2, 8]);
-            events.extend(event(frame, FRAME_BUFFER_DONE, &[]));
-            server.write_all(&events).unwrap();
-            read_until(server, frame, FRAME_COPY, |_, _, _| {});
+        let result = capture_against(|compositor, frame| {
+            compositor
+                .events_together(&[
+                    (frame, FRAME_BUFFER, &words(&[SHM_XRGB8888, 2, 2, 8])),
+                    (frame, FRAME_BUFFER_DONE, &[]),
+                ])
+                .unwrap();
+            while !matches!(
+                compositor.read_request().unwrap(),
+                request if request.object == frame && request.opcode == FRAME_COPY
+            ) {}
             // y-invert with a bit no bound version defines, then the frame.
-            let mut events = event(frame, FRAME_FLAGS, &[3]);
-            events.extend(event(frame, FRAME_READY, &[0, 0, 0]));
-            server.write_all(&events).unwrap();
+            compositor
+                .events_together(&[
+                    (frame, FRAME_FLAGS, &words(&[3])),
+                    (frame, FRAME_READY, &words(&[0, 0, 0])),
+                ])
+                .unwrap();
         });
 
         match result {
@@ -687,8 +640,6 @@ mod tests {
 
     #[test]
     fn a_frame_answered_after_the_deadline_is_not_taken() {
-        use waldo_endpoints::scripted_compositor::{ScriptedCompositor, push_string};
-
         let (connection, mut compositor) =
             ScriptedCompositor::pair(Duration::from_secs(5)).unwrap();
         let started = Instant::now();
