@@ -114,15 +114,14 @@ impl ClipboardExecutor {
         })
     }
 
-    /// Offers temporary UTF-8 text and withdraws it after one completed
-    /// transfer.
-    pub fn offer_text_once(&self, text: &str) -> Result<(), ActionExecutionFailure> {
+    /// Offers temporary text to every requesting client until restoration.
+    pub fn offer_paste_text(&self, text: &str) -> Result<(), ActionExecutionFailure> {
         self.ensure_mutation_allowed()
             .map_err(ActionExecutionFailure::not_executed)?;
         let representations =
             temporary_text_representations(text).map_err(ActionExecutionFailure::not_executed)?;
         let publication =
-            stable_offer::publish_once(&self.seat, representations).map_err(|error| {
+            stable_offer::publish_temporary(&self.seat, representations).map_err(|error| {
                 ActionExecutionFailure::indeterminate(
                     ActionRoute::Clipboard,
                     ProtocolError::backend_failure(
@@ -135,9 +134,8 @@ impl ClipboardExecutor {
             .map_err(|error| ActionExecutionFailure::indeterminate(ActionRoute::Clipboard, error))
     }
 
-    /// Whether the temporary paste offer has delivered its text: false while
-    /// it waits, an error when serving it failed.
-    pub fn temporary_paste_delivered(&self) -> Result<bool, ProtocolError> {
+    /// Whether any consumer has received the temporary text.
+    pub fn temporary_paste_transferred(&self) -> Result<bool, ProtocolError> {
         let state = self.preservation.lock().map_err(|_| {
             ProtocolError::internal("clipboard preservation state lock is poisoned")
         })?;
@@ -150,7 +148,7 @@ impl ClipboardExecutor {
                 format!("serve temporary paste text: {}", error.message),
                 error.retryable,
             )),
-            None => Ok(publication.delivered()),
+            None => Ok(publication.transferred()),
         }
     }
 
@@ -192,6 +190,7 @@ impl ClipboardExecutor {
             route: ActionRoute::Clipboard,
             output: Some(ActionOutput::Clipboard {
                 mime_type: mime_type.to_owned(),
+                text: clipboard_text(mime_type, &data),
                 data_base64: BASE64.encode(data),
             }),
         })
@@ -424,6 +423,13 @@ impl ClipboardExecutor {
                     .preservation
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if state
+                    .publication
+                    .as_ref()
+                    .is_some_and(stable_offer::Publication::is_temporary)
+                {
+                    state.publication = None;
+                }
                 if state.guard.is_none() {
                     state.fallback_restore = Some(snapshot);
                 }
@@ -658,6 +664,68 @@ pub fn validate_action_shape(action: &Action) -> Result<(), ProtocolError> {
     }
 }
 
+/// Decodes text only when the offer names an encoding we can interpret
+/// exactly. The original bytes remain available for every MIME type.
+fn clipboard_text(mime_type: &str, data: &[u8]) -> Option<String> {
+    let text = decode_clipboard_text(mime_type, data)?;
+    // The receipt also contains base64 and can include an observation.
+    // Control characters can expand to six bytes each in the JSON frame.
+    let json_bytes: usize = text
+        .bytes()
+        .map(|byte| match byte {
+            b'"' | b'\\' | b'\t' | b'\r' | b'\n' | 8 | 12 => 2,
+            0..=31 => 6,
+            _ => 1,
+        })
+        .sum();
+    (json_bytes <= MAX_CLIPBOARD_BYTES).then_some(text)
+}
+
+fn decode_clipboard_text(mime_type: &str, data: &[u8]) -> Option<String> {
+    if mime_type == "STRING" {
+        return Some(data.iter().copied().map(char::from).collect());
+    }
+    if matches!(mime_type, "UTF8_STRING" | "TEXT") {
+        return std::str::from_utf8(data).ok().map(str::to_owned);
+    }
+
+    let (media_type, parameters) = mime_type.split_once(';').unwrap_or((mime_type, ""));
+    let (top_level, subtype) = media_type.trim().split_once('/')?;
+    if !top_level.eq_ignore_ascii_case("text") || subtype.is_empty() {
+        return None;
+    }
+    let mut quoted = false;
+    let mut escaped = false;
+    let charset = parameters
+        .split(|character| {
+            if escaped {
+                escaped = false;
+                return false;
+            }
+            match character {
+                '\\' if quoted => escaped = true,
+                '"' => quoted = !quoted,
+                ';' if !quoted => return true,
+                _ => {}
+            }
+            false
+        })
+        .find_map(|parameter| {
+            let (name, value) = parameter.split_once('=')?;
+            name.trim()
+                .eq_ignore_ascii_case("charset")
+                .then(|| value.trim().trim_matches('"'))
+        });
+    match charset.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("utf-8" | "utf8") => std::str::from_utf8(data).ok().map(str::to_owned),
+        Some("us-ascii" | "ascii") if data.is_ascii() => {
+            std::str::from_utf8(data).ok().map(str::to_owned)
+        }
+        Some("iso-8859-1" | "latin1") => Some(data.iter().copied().map(char::from).collect()),
+        _ => None,
+    }
+}
+
 fn decode_value(mime_type: &str, data_base64: &str) -> Result<Vec<u8>, ProtocolError> {
     validate_mime_type(mime_type)?;
     let data = BASE64.decode(data_base64).map_err(|error| {
@@ -799,7 +867,7 @@ mod tests {
     fn oversized_temporary_text_is_refused_before_publication() {
         let executor = unused_seat_executor();
         let text = "x".repeat(super::MAX_CLIPBOARD_BYTES / super::TEXT_MIME_TYPES.len() + 1);
-        let failure = executor.offer_text_once(&text).unwrap_err();
+        let failure = executor.offer_paste_text(&text).unwrap_err();
         assert_eq!(failure.error().code, ErrorCode::UnsupportedCapability);
         assert!(
             failure.error().message.contains("byte transfer limit"),
@@ -807,6 +875,44 @@ mod tests {
             failure.error().message
         );
         assert!(executor.preservation.lock().unwrap().publication.is_none());
+    }
+
+    #[test]
+    fn text_reads_decode_supported_encodings_without_loss() {
+        for (mime, bytes, expected) in [
+            ("text/plain", "Waldo λ".as_bytes(), Some("Waldo λ")),
+            (
+                "TEXT/HTML; Charset=\"UTF-8\"",
+                b"<b>Waldo</b>",
+                Some("<b>Waldo</b>"),
+            ),
+            (
+                r#"text/plain; other="a; charset=latin1"; charset=utf-8"#,
+                "λ".as_bytes(),
+                Some("λ"),
+            ),
+            ("text/plain;charset=us-ascii", b"", Some("")),
+            ("text/plain;charset=us-ascii", b"\xe9", None),
+            ("text/plain;charset=ISO-8859-1", b"caf\xe9", Some("café")),
+            ("TEXT", "café".as_bytes(), Some("café")),
+            ("UTF8_STRING", "λ".as_bytes(), Some("λ")),
+            ("STRING", b"caf\xe9", Some("café")),
+            ("text/plain;charset=shift_jis", b"plain ASCII", None),
+            ("text/plain;charset=utf-8", b"\xff", None),
+            ("application/octet-stream", b"plain ASCII", None),
+        ] {
+            assert_eq!(
+                super::clipboard_text(mime, bytes).as_deref(),
+                expected,
+                "{mime}"
+            );
+        }
+    }
+
+    #[test]
+    fn clipboard_text_is_omitted_when_json_expansion_exceeds_its_budget() {
+        let data = vec![0; super::MAX_CLIPBOARD_BYTES / 6 + 1];
+        assert_eq!(super::clipboard_text("text/plain", &data), None);
     }
 
     #[test]

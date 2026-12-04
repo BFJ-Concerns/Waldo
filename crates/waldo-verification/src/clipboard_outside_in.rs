@@ -634,10 +634,12 @@ fn run_recoverable(
     write_stage(&options.evidence_directory, "text_routes_verified")?;
     let accept_route_passed = text_routes.iter().any(|case| {
         case.scenario == "accept"
-            && case.receipt_status == "executed"
-            && case.route.as_deref() == Some("clipboard_paste")
-            && accepted_application_outcome(&case.application_outcome)
-            && case.destination_digest_matched
+            && masked_paste_delivered(
+                &case.receipt_status,
+                case.route.as_deref(),
+                &case.application_outcome,
+                case.destination_digest_matched,
+            )
     });
 
     let cancellation_before = clipboard_inventory(&seat)?;
@@ -1394,6 +1396,20 @@ fn accepted_application_outcome(outcome: &str) -> bool {
     matches!(outcome, "completed" | "inconclusive")
 }
 
+/// The masked field hides its value from Waldo. The fixture's digest
+/// independently confirms delivery while Waldo reports it as indeterminate.
+fn masked_paste_delivered(
+    receipt_status: &str,
+    route: Option<&str>,
+    application_outcome: &str,
+    destination_digest_matched: bool,
+) -> bool {
+    receipt_status == "indeterminate"
+        && route == Some("clipboard_paste")
+        && accepted_application_outcome(application_outcome)
+        && destination_digest_matched
+}
+
 /// What is wrong with a case whose destination must not receive the text:
 /// a malformed response, a claimed completion, or a destination that did
 /// receive the expected text after all.
@@ -1506,8 +1522,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        accepted_application_outcome, is_pre_dispatch_focus_changed, negative_case_contradiction,
-        require_receipt,
+        accepted_application_outcome, is_pre_dispatch_focus_changed, masked_paste_delivered,
+        negative_case_contradiction, require_receipt,
     };
 
     #[test]
@@ -1516,6 +1532,53 @@ mod tests {
         assert!(accepted_application_outcome("inconclusive"));
         assert!(!accepted_application_outcome("failed"));
         assert!(!accepted_application_outcome("missing"));
+    }
+
+    #[test]
+    fn masked_paste_requires_an_indeterminate_receipt_and_a_matching_digest() {
+        for (status, route, outcome, digest_matched, expected) in [
+            (
+                "indeterminate",
+                Some("clipboard_paste"),
+                "inconclusive",
+                true,
+                true,
+            ),
+            (
+                "indeterminate",
+                Some("clipboard_paste"),
+                "inconclusive",
+                false,
+                false,
+            ),
+            (
+                "executed",
+                Some("clipboard_paste"),
+                "completed",
+                true,
+                false,
+            ),
+            (
+                "indeterminate",
+                Some("virtual_keyboard"),
+                "inconclusive",
+                true,
+                false,
+            ),
+            (
+                "indeterminate",
+                Some("clipboard_paste"),
+                "failed",
+                true,
+                false,
+            ),
+        ] {
+            assert_eq!(
+                masked_paste_delivered(status, route, outcome, digest_matched),
+                expected,
+                "{status}, {route:?}, {outcome}, digest matched: {digest_matched}",
+            );
+        }
     }
 
     #[test]

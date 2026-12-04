@@ -54,7 +54,8 @@ The live clipboard tests are ignored by default. Run them inside the Niri
 session with an empty clipboard:
 
 ```sh
-cargo test -p waldo-clipboard -- --ignored
+cargo test -p waldo-clipboard --lib live_ -- --ignored
+cargo test -p waldo-clipboard --test live_session -- --ignored
 cargo test -p waldo-service --test live_clipboard -- --ignored
 ```
 
@@ -101,7 +102,8 @@ sockets and locks are removed, having compared nothing.
 
 These checks cover Niri configuration, the accessibility check, runtime
 startup and cleanup, routing and overlapping batches through the daemon,
-X11 launch isolation, Wayland launches without X11, idle expiry through the
+X11 launch isolation, clipboard paste while a watcher reads every offer,
+Wayland launches without X11, idle expiry through the
 daemon argument, and the end of a desktop whose compositor died. On hosts
 where nested Niri serves X11, the compositor-death test checks that both a
 crashed desktop and its explicitly closed replacement release their X11

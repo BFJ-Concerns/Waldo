@@ -175,6 +175,9 @@ pub enum ActionOutput {
     Clipboard {
         mime_type: String,
         data_base64: String,
+        /// Decoded contents of a supported text representation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
     },
     ClipboardPreservation {
         preservation_id: crate::ClipboardPreservationId,
