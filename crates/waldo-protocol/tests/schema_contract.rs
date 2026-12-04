@@ -243,6 +243,7 @@ fn published_schema_names_every_top_level_operation() {
         "application_outcome",
         "completion_evidence",
         "frame_state",
+        "frames_compared",
         "settle_deadline_reached",
         "verification_agreement",
     ] {

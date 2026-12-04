@@ -205,12 +205,15 @@ pub enum ApplicationOutcome {
     Inconclusive,
 }
 
-/// State of the application pixels at the end of bounded post-action sampling.
+/// What bounded post-action sampling saw of the application's pixels. Each
+/// state is a claim about the frames compared, and
+/// [`CompletionEvidence::frames_compared`] says how many those were.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApplicationFrameState {
-    /// No frame change established. Sampling may have found identical
-    /// frames or used a single capture when no visual change was expected.
+    /// No compared frame differed from the one before it. That holds of no
+    /// comparisons as it does of many, so beside a `frames_compared` of zero
+    /// it says nothing of the screen.
     Unchanged,
     CursorOnly,
     Settled,
@@ -230,6 +233,14 @@ pub enum EvidenceAgreement {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 pub struct CompletionEvidence {
     pub frame_state: ApplicationFrameState,
+    /// How many frames post-action sampling compared with the frame before:
+    /// the first with the cited observation's where the result shows that
+    /// observation's source, and each later one with the sample before it.
+    /// Zero means no two frames were compared, and `frame_state` is then
+    /// `unchanged` for want of evidence. Absent where the controller that
+    /// wrote the result reports no count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frames_compared: Option<u32>,
     pub settle_deadline_reached: bool,
     pub verification_agreement: EvidenceAgreement,
 }

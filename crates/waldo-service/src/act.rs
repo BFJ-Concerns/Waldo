@@ -211,36 +211,44 @@ pub(crate) async fn act(
             return error_response(request_id, ErrorCode::Internal, &error.to_string(), true);
         }
     };
-    let (observation, frame_state, settle_deadline_reached, mut completion_error, mut stop_reason) =
-        match capture_post_action_observation(
-            result_source,
-            &grounding,
-            expect_visual_change,
-            state,
-            &desktop,
-            connection_id,
-        )
-        .await
-        {
-            Ok(post_action) => (
-                Some(post_action.captured),
-                post_action.frame_state,
-                post_action.settle_deadline_reached,
-                None,
-                execution.stop_reason,
-            ),
-            Err(error) => (
-                None,
-                ApplicationFrameState::Unchanged,
-                false,
-                Some(error),
-                if execution.stop_reason == waldo_protocol::StopReason::Completed {
-                    waldo_protocol::StopReason::ExecutionFailed
-                } else {
-                    execution.stop_reason
-                },
-            ),
-        };
+    let (
+        observation,
+        frame_state,
+        frames_compared,
+        settle_deadline_reached,
+        mut completion_error,
+        mut stop_reason,
+    ) = match capture_post_action_observation(
+        result_source,
+        &grounding,
+        expect_visual_change,
+        state,
+        &desktop,
+        connection_id,
+    )
+    .await
+    {
+        Ok(post_action) => (
+            Some(post_action.captured),
+            post_action.frame_state,
+            post_action.frames_compared,
+            post_action.settle_deadline_reached,
+            None,
+            execution.stop_reason,
+        ),
+        Err(error) => (
+            None,
+            ApplicationFrameState::Unchanged,
+            0,
+            false,
+            Some(error),
+            if execution.stop_reason == waldo_protocol::StopReason::Completed {
+                waldo_protocol::StopReason::ExecutionFailed
+            } else {
+                execution.stop_reason
+            },
+        ),
+    };
     let verification_results = if let Some(captured) = &observation {
         match verification.evaluate(captured, &desktop).await {
             Ok(results) => results,
@@ -286,6 +294,7 @@ pub(crate) async fn act(
             application_outcome,
             completion_evidence: CompletionEvidence {
                 frame_state,
+                frames_compared: Some(frames_compared),
                 settle_deadline_reached,
                 verification_agreement,
             },
@@ -295,8 +304,9 @@ pub(crate) async fn act(
 
 /// Observes `source` after a batch, sampling until the application's frame
 /// settles when a visual change is expected. Only frames of the returned
-/// source can serve as its baseline. The grounding determines whether to
-/// read accessibility state.
+/// source can serve as its baseline, and `frames_compared` counts the frames
+/// that had one. The grounding determines whether to read accessibility
+/// state.
 async fn capture_post_action_observation(
     source: waldo_protocol::SourceSelector,
     grounding: &ObservationGrounding,
@@ -314,6 +324,7 @@ async fn capture_post_action_observation(
     let mut last_change = Instant::now();
     let mut composite_changed = false;
     let mut application_changed = false;
+    let mut frames_compared = 0;
     loop {
         let captured = capture_observation(
             source.clone(),
@@ -327,6 +338,7 @@ async fn capture_post_action_observation(
             return Ok(PostActionObservation {
                 captured,
                 frame_state: ApplicationFrameState::Unchanged,
+                frames_compared,
                 settle_deadline_reached: false,
             });
         }
@@ -336,6 +348,7 @@ async fn capture_post_action_observation(
         if let Some((previous_frame, previous_application_frame)) =
             previous.replace((frame, application_frame))
         {
+            frames_compared += 1;
             composite_changed |= frame != previous_frame;
             if application_frame != previous_application_frame {
                 last_change = now;
@@ -347,6 +360,7 @@ async fn capture_post_action_observation(
             return Ok(PostActionObservation {
                 captured,
                 frame_state: ApplicationFrameState::Settled,
+                frames_compared,
                 settle_deadline_reached: false,
             });
         }
@@ -360,6 +374,7 @@ async fn capture_post_action_observation(
                 } else {
                     ApplicationFrameState::Unchanged
                 },
+                frames_compared,
                 settle_deadline_reached: true,
             });
         }
@@ -370,6 +385,7 @@ async fn capture_post_action_observation(
 struct PostActionObservation {
     captured: CapturedObservation,
     frame_state: ApplicationFrameState,
+    frames_compared: u32,
     settle_deadline_reached: bool,
 }
 
