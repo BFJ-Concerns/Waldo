@@ -13,9 +13,7 @@ use waldo_protocol::{ActionRoute, ElementHandle, ErrorCode, ProtocolError};
 
 use super::{
     ACCESSIBLE, AccessibilityBackend, EDITABLE_TEXT, ObservedElement, TEXT,
-    focused_field::{
-        FieldPlace, PlaceUnread, edited_value, read_place, read_range, require_focus, text_proxy,
-    },
+    focused_field::{FieldPlace, PlaceUnread, edited_value, read_place, read_range, text_proxy},
     stale_target,
 };
 
@@ -81,11 +79,6 @@ impl AccessibilityBackend {
                     .await
                     .map_err(|unread| ActionExecutionFailure::not_executed(refusal(unread)))
             },
-            || async {
-                require_focus(&connection, &element)
-                    .await
-                    .map_err(|unread| ActionExecutionFailure::not_executed(refusal(unread)))
-            },
         )
         .await?;
         tokio::time::timeout(
@@ -120,21 +113,16 @@ async fn prepare_edit<T, P>(
     cancellation: &ExecutionToken,
     check_window: impl FnOnce() -> Result<(), ActionExecutionFailure>,
     read_place: impl AsyncFnOnce() -> Result<P, ActionExecutionFailure>,
-    check_field: impl AsyncFnOnce() -> Result<(), ActionExecutionFailure>,
 ) -> Result<(T, P), ActionExecutionFailure> {
     let timed_out = |_| ActionExecutionFailure::not_executed(refusal(PlaceUnread::FocusUnknown));
     let prepared = tokio::time::timeout(PLACE_TIMEOUT, preparing).await;
     refuse_cancelled(cancellation)?;
     let prepared = prepared.map_err(timed_out)??;
-    let place = tokio::time::timeout(PLACE_TIMEOUT, read_place()).await;
-    refuse_cancelled(cancellation)?;
-    let place = place.map_err(timed_out)??;
     check_window()?;
     refuse_cancelled(cancellation)?;
-    let focused = tokio::time::timeout(PLACE_TIMEOUT, check_field()).await;
+    let place = tokio::time::timeout(PLACE_TIMEOUT, read_place()).await;
     refuse_cancelled(cancellation)?;
-    focused.map_err(timed_out)??;
-    Ok((prepared, place))
+    Ok((prepared, place.map_err(timed_out)??))
 }
 
 fn refuse_cancelled(cancellation: &ExecutionToken) -> Result<(), ActionExecutionFailure> {
@@ -345,38 +333,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn focus_lost_while_reading_the_selection_refuses_the_edit() {
+    async fn edit_uses_the_selection_read_after_the_window_check() {
         use std::{cell::Cell, time::Duration};
         use waldo_controller::Controller;
-        use waldo_protocol::ProtocolError;
 
         let mut controller = Controller::new(Duration::from_secs(30));
         let connection = controller.connect();
         let authority = controller
             .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
             .unwrap();
-        let focus = Cell::new(true);
-        let failure = prepare_edit(
+        let selection = Cell::new((0, 0));
+        let (_, place) = prepare_edit(
             async { Ok(()) },
             authority.cancellation(),
-            || Ok(()),
-            async || {
-                focus.set(false);
-                Ok(3..5)
+            || {
+                selection.set((3, 5));
+                Ok(())
             },
-            async || {
-                if focus.get() {
-                    Ok(())
-                } else {
-                    Err(ActionExecutionFailure::not_executed(
-                        ProtocolError::focus_changed("the field lost focus"),
-                    ))
-                }
-            },
+            async || Ok(selection.get()),
         )
         .await
-        .unwrap_err();
-        assert_eq!(failure.error().code, ErrorCode::FocusChanged);
+        .unwrap();
+        assert_eq!(place, (3, 5));
     }
 
     #[tokio::test]
@@ -384,7 +362,7 @@ mod tests {
         use std::time::Duration;
         use waldo_controller::Controller;
 
-        for stop_at in 0..4 {
+        for stop_at in 0..3 {
             let mut controller = Controller::new(Duration::from_secs(30));
             let connection = controller.connect();
             let authority = controller
@@ -400,13 +378,6 @@ mod tests {
                 },
                 cancellation,
                 || {
-                    assert!(stop_at >= 2);
-                    if stop_at == 2 {
-                        cancellation.cancel();
-                    }
-                    Ok(())
-                },
-                async || {
                     assert_ne!(stop_at, 0);
                     if stop_at == 1 {
                         cancellation.cancel();
@@ -414,7 +385,7 @@ mod tests {
                     Ok(())
                 },
                 async || {
-                    assert_eq!(stop_at, 3);
+                    assert_eq!(stop_at, 2);
                     cancellation.cancel();
                     Ok(())
                 },
