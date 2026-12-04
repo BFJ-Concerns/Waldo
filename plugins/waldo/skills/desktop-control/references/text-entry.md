@@ -103,19 +103,28 @@ looks for no field, so it types into whatever has focus within that
 window, and `automatic` types with only the window checked where it found
 no field, as in a terminal.
 
-A paste checks the field and the window twice: before it replaces the
-clipboard, and again once its text is on offer. With the text on offer its
+Where the keyboard sends the input, as it does typed text, a paste's chord
+and a `key` or `key_chord` action, Waldo makes these checks on either side
+of its last read of the keyboard layout and the keymap. That read asks the
+compositor, and focus can move while it answers. So after it Waldo checks
+the window again, and with it the field where the route found one. A
+refusal at the second check has the same codes as one at the first, and
+none of the action's keys were sent.
+
+A paste checks the field and the window before it replaces the clipboard,
+and twice more once its text is on offer. With the text on offer its
 checks come in this order: it reads the field's caret and selection, asks
-the compositor whether the clipboard still holds its offer, reads the
-field and the window a last time, and reads the keyboard layout and the
-keymap. Last, just before it sends the paste chord, it looks at whether
-the compositor has told it since that the offer was replaced. That look
-asks the compositor nothing, so it catches only a replacement Waldo has
-already been told of. A refusal at any of these checks, the layout's among
-them, comes after the text was on offer: `references/clipboard-paste.md`
-says who may have a copy of it by then and what the clipboard holds
-afterwards. Where the earlier clipboard could not be put back, the receipt
-is `indeterminate` and keeps the refusal's code.
+the compositor whether the clipboard still holds its offer, checks the
+field and the window, reads the keyboard layout and the keymap, and checks
+the field and the window again, as all keyboard input does. Last, just
+before it sends the paste chord, it looks at whether the compositor has
+told it since that the offer was replaced. That look asks the compositor
+nothing, so it catches only a replacement Waldo has already been told of.
+A refusal at any of these checks, the layout's among them, comes after the
+text was on offer: `references/clipboard-paste.md` says who may have a
+copy of it by then and what the clipboard holds afterwards. Where the
+earlier clipboard could not be put back, the receipt is `indeterminate`
+and keeps the refusal's code.
 
 None of the text arrived, so sending it again cannot enter it twice: after
 either of the first two, observe again, put focus where the text belongs,
@@ -135,10 +144,11 @@ chord alike, and for `key` and `key_chord` actions too:
 - `backend_failure`, marked retryable, saying the keyboard layout changed
   before key dispatch: Waldo plans the keys on the layout active as the
   action begins, and reads the layout and the keymap again once it has
-  checked the window and any field it found, after which only a paste has
-  a check left to make. The refusal means one of them had changed since
-  the keys were planned, and none of the action's keys were sent. Send the
-  action again; it is planned on the layout active then.
+  checked the window and any field it found. It reads neither after that:
+  what follows checks focus once more and, for a paste, the offer. The
+  refusal means one of them had changed since the keys were planned, and
+  none of the action's keys were sent. Send the action again; it is
+  planned on the layout active then.
 - `backend_failure`, marked retryable, saying the active layout is outside
   the layouts of the keymap in use: before planning anything, Waldo read
   the compositor's active layout and found the keymap it holds lacks it,

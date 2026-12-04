@@ -9,10 +9,10 @@ what an agent needs to drive Waldo well, and anyone adapting Waldo to
 another agent should carry the same facts. The skill is `SKILL.md`, which an
 agent loads whole, and the files under `references/`, each of which
 `SKILL.md` names, by its path from the skill's directory, at the point an
-agent needs it. `SKILL.md` is short enough for every supported agent to load
-whole; the Antigravity CLI loads only the first 24,000 bytes of a skill's
-body. The protocol tests hold the JSON examples in every file of the skill
+agent needs it. The protocol tests hold the JSON examples in every file of the skill
 to the schema.
+
+## Desktops, launches and windows
 
 - **Which desktop.** Query and Observe name their desktop in a `desktop`
   field, every time, since a request naming none is taken as `private`:
@@ -91,8 +91,11 @@ to the schema.
   acts. Where focus moves to another window after the agent observed, a
   pointer, key, text, accessibility or clipboard action is refused
   `focus_changed`: the whole Act before anything runs where the move came
-  first, or that action's receipt where it came while the batch ran. The
-  agent observes again and plans from the new observation.
+  first, or that action's receipt where it came while the batch ran. A key,
+  key chord or text action reads the focused window once more just before
+  it sends anything, so a move that comes while it is being prepared
+  refuses it too. The agent observes again and plans from the new
+  observation.
 - **Where a new window opens.** On a private desktop a new window fills the
   output, and each further one does the same beside the last, so the output
   shows one at a time: the newest when it opens, then whichever was focused
@@ -139,6 +142,8 @@ to the schema.
 - **Where a private desktop ends.** The agent recognises the end, tells an
   ended desktop from a lost connection, and recovers as
   [When a private desktop ends](#when-a-private-desktop-ends) describes.
+## The control loop and actions
+
 - **The control loop.** Query, then Observe, then one coherent Act batch that
   cites the observation it was planned from, then inspect every receipt and
   the returned image, then ground the next batch on fresh evidence — the
@@ -179,16 +184,19 @@ to the schema.
   [Image coordinates and results](usage.md#image-coordinates-and-results), with
   no undeclared display or preview scale and no second rotation or reflection
   on transformed outputs.
+## Accessibility elements
+
 - **Accessibility elements.** An observation taken with
   `include_accessibility` lists the focused window's elements, each with a
   handle, role, states, actions and, where Waldo could place it on the
   screen, `bounds` in logical desktop coordinates, which a pointer position
   uses unconverted. The agent acts on an element, by its handle as much as
-  by a pointer position, only where the frame shows it: Waldo acts only on
-  what is visible, the list holds elements that are scrolled out of view or
-  covered by something else as well as those the frame shows, and an action
-  by handle on one of those is not refused, so its `executed` receipt is no
-  sign that the element was visible. An element carries a name, a value or
+  by a pointer position, only where the frame shows it, because Waldo does
+  not check that for it: the list holds elements that are scrolled out of
+  view or covered by something else as well as those the frame shows, a
+  pointer action lands on whatever the frame shows at its position, and an
+  action by handle on a hidden element is not refused, so its `executed`
+  receipt is no sign that the element was visible. An element carries a name, a value or
   text only where its application gives one, so an element with no name is
   ordinary.
   `accessibility_available` says whether the elements were read, and
@@ -228,10 +236,14 @@ to the schema.
   the batch with another predicate in its place. Where instead a predicate
   in `verification` meets a resulting observation, whatever the cited one
   held, that has no accessibility state or stops short of the element, the
-  actions have run and the result's `completion_error` says the element
-  could not be measured; the agent reads the receipts and the frame before
-  sending anything again. A wait reads the element itself and needs
+  result's `completion_error` says the element could not be measured.
+  Verification is measured once the batch has ended, however far it got,
+  so the error does not say how many actions ran: the receipts do, and the
+  agent reads them and the frame before sending anything again. A batch
+  ended by a Stop or a cancellation is not verified at all. A wait reads the element itself and needs
   nothing from the resulting observation.
+## Reading results
+
 - **Receipts are not outcomes.** `executed` confirms dispatch; `indeterminate`
   means the action may have executed, so current state must be observed
   before repeating it. `application_outcome` and `completion_evidence` say
@@ -333,6 +345,8 @@ to the schema.
   one, and with `stale_observation` where the controller holds no such
   observation for the connection on the batch's desktop, because it was
   taken on another desktop or is no longer kept.
+## Text entry and the clipboard
+
 - **Clipboard reads.** A `clipboard_read` receipt carries the bytes it read
   as base64 in `output.data_base64` and, for a text type, the decoded string
   in `output.text` as well, which the agent reads where it is present. Text
@@ -397,26 +411,32 @@ to the schema.
   field still had focus; and `cancelled`, where the batch was stopped while
   the action looked for the field or checked its focus. Every route checks
   the focused window, `virtual_keyboard` included: it has to be the one
-  the cited observation recorded, or the one focused when the action
-  began if there is no observation. Waldo rechecks the window before
-  dispatch. For an accessibility edit it then reads the caret or selection
-  and confirms field focus. The field, found
+  the cited observation recorded, or the one focused as the action began
+  without an observation. An accessibility edit checks the window before
+  reading the selection and checks field focus after reading the offsets.
+  Keyboard input checks focus before and after the final layout and keymap
+  read. The field, found
   as the action began, is checked by every route that found one: the
   accessibility and clipboard-paste routes, and `automatic` whichever of
   the three it takes. `virtual_keyboard` named in the action looks for no
   field and types into whatever has focus within that window, and
   `automatic` types with only the window checked where it found no field,
   as in a terminal. A paste checks the field and the window before it
-  replaces the clipboard. Once its text is on offer, Waldo reads the caret
-  and selection, probes ownership of the offer, rechecks the field and
-  window, then checks the active layout and keymap. It checks for any
-  ownership loss the clipboard worker has observed before sending the
-  chord. A clipboard watcher may already have a copy when any of these
-  checks refuses dispatch. A restoration that fails makes the receipt
-  `indeterminate`. When a check refused dispatch and restoration succeeded,
-  none of the text arrived, so after
-  either of the first two the agent observes again, puts focus where the
-  text belongs and sends the text again without risk of doubling it.
+  replaces the clipboard. Once its text is on offer, Waldo reads the
+  caret and selection, probes ownership of the offer, and checks the
+  field and window before and after the final layout and keymap read.
+  It checks for ownership loss the clipboard worker has already observed
+  before sending the chord. A refusal
+  after the text was on offer comes when a clipboard watcher may already
+  have a copy. Waldo then puts the earlier clipboard back where the
+  clipboard still holds the paste's offer, and leaves the offer of a
+  program that has taken it, as *Pasted text* below describes. None of the
+  text arrived, so after a `focus_changed` or `stale_accessibility_target`
+  refusal the agent observes again, puts focus where the text belongs and
+  sends the text again without risk of doubling it. A Stop that comes once
+  a paste's text is on offer leaves the receipt `indeterminate`, with the
+  code `cancelled`, because the clipboard has not yet been put back; where
+  it came after the chord, the text may be in the field.
   `automatic` also tries no other route once a route is `indeterminate`: the
   text may be in the field, and the agent checks the destination, as for a
   paste below, before sending anything again.
@@ -427,32 +447,44 @@ to the schema.
   to the `XKB_DEFAULT_*` settings, and keys come back once the compositor
   sends a keymap that compiles, so the agent enters the text by the
   accessibility route where the field takes it and otherwise tells the
-  operator. A retryable `backend_failure` saying the layout changed
-  before key dispatch means the final check after the window and any
-  field check found a layout or keymap change. The action's planned keys
-  were withheld, so the agent sends the action again. The separate
-  retryable refusal for an active layout outside the keymap occurs
-  before planning and can recur until the compositor's active layout
-  and keymap agree. Adopting a replacement keymap releases held keys.
-  Include any required presses again in the retrying batch.
+  operator. Two retryable `backend_failure` refusals withhold the action's
+  planned keys. Adopting a replacement keymap releases held keys, so
+  include any required presses again in the retrying batch. One
+  saying the keyboard layout changed before key dispatch means the layout
+  or the keymap changed between Waldo planning the keys and sending them;
+  the agent sends the action again, and it is planned on the layout then
+  active. One saying the active layout is outside the layouts of the
+  keymap in use comes from Waldo's first reading of the layout, before it
+  plans any keys: the compositor's active layout and its keymap disagree,
+  and the refusal lasts until they agree, so sending the action again can
+  meet it again. Where it returns, the agent tells the operator.
 - **Pasted text.** The `clipboard_paste` text route offers the text on the
   desktop's clipboard, sends the focused application the paste chord, and
   when it finishes, failed or not, puts back what the clipboard held
   before, while the clipboard still holds the paste's own offer: a program
   that took the clipboard in the meantime keeps it. Where another program
-  took it before the chord, no chord is sent and the receipt is `failed`
-  with a retryable `backend_failure`. A restoration that fails makes the
-  receipt `indeterminate`. Stop defers restoration to lease cleanup.
-  If Waldo cannot then confirm ownership, it tries to disconnect only
-  its temporary source and discards the saved contents and any
-  preservation guard. The Stop's `cleanup_limitation` reports what
-  could not be restored without confirming what the clipboard now holds.
-  Tell the operator if withdrawal failed, since the text may still be
-  on offer. The next lease can write again.
-  Waldo serves what it put back from `waldod`, so
-  it lasts only while `waldod` runs, unless a clipboard manager kept a
-  copy. On the live
-  desktop a clipboard manager or another clipboard watcher can copy the
+  took it before the chord, no chord is sent and the paste comes back
+  `failed` with a retryable `backend_failure`. `automatic` goes on to type
+  the text with the virtual keyboard only where it pasted first; where it
+  came to the paste because typing refused before sending anything, that
+  refusal of the paste is its answer. A restoration that fails makes the
+  receipt `indeterminate`, and clipboard writes, `clipboard_preserve`,
+  `clipboard_keep` and pastes are then refused. Where the restoration
+  failed before it began to write the clipboard, and Waldo can still tell
+  whether the clipboard holds the paste's offer, Waldo tries it again when
+  the driving lease ends, and the refusals last until a restoration
+  succeeds or Waldo gives up at lease end. A Stop that interrupts a
+  paste defers its restoration to the end of the lease. If restoration
+  began writing and failed, or the final attempt fails, Waldo tries to
+  disconnect only its temporary source and discards the saved contents
+  and any preservation guard. Stop reports this in `cleanup_limitation`,
+  which gives no confirmation of the contents now on offer. Tell the
+  operator if withdrawal failed, since the text may still be on offer.
+  The next lease can write and preserve again. A `clipboard_restore` of
+  a preservation the lease holds still runs while the refusals last and
+  lifts them where it succeeds. Waldo serves what it put back from
+  `waldod`, so it lasts only while `waldod` runs, unless a clipboard
+  manager kept a copy. On the live desktop a clipboard watcher can copy the
   text while it is on offer. `automatic` can paste too, so the agent reads
   a paste sent by either route this way. A `failed` paste receipt means
   Waldo stopped before sending the chord, at times after the text was on
@@ -524,6 +556,8 @@ to the schema.
   `indeterminate` too, so the agent does it once, reports what is still
   unconfirmed, and asks the operator before a step that a wrong value would
   make costly.
+## Safety, Stop and ownership
+
 - **Grounding goes stale.** An observation belongs to one connection. Changed
   layout, geometry or focus, or a wait, invalidates coordinates planned before
   it. Tiled windows report direct capture unavailable and Observe refuses

@@ -255,27 +255,58 @@ fn published_schema_names_every_top_level_operation() {
             "error",
         ]
     );
-    for evidence in [
-        "application_outcome",
-        "completion_evidence",
-        "frame_state",
-        "frames_compared",
-        "settle_deadline_reached",
-        "verification_agreement",
-    ] {
-        assert!(encoded.contains(evidence), "schema omitted {evidence}");
-    }
-    let schema = serde_json::to_value(schema).unwrap();
     for removed in ["\"cursor\"", "CursorState"] {
         assert!(!encoded.contains(removed), "schema advertises {removed}");
     }
-    let client = schema["client_messages"].to_string();
+    let client = value["client_messages"].to_string();
     assert!(client.contains("Reserved for wire compatibility; unread by the controller"));
-    let result = &schema["server_messages"]["$defs"]["ActResult"];
-    let description = result["properties"]["observation"]["description"]
-        .as_str()
-        .unwrap();
+}
+
+#[test]
+fn acted_schema_exposes_completion_evidence_under_the_result() {
+    let server = serde_json::to_value(published_schema().server_messages).unwrap();
+    let acted = server["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["properties"]["type"]["const"] == "acted")
+        .expect("the schema publishes Acted");
+    assert_eq!(acted["properties"]["result"]["$ref"], "#/$defs/ActResult");
+
+    let result = &server["$defs"]["ActResult"]["properties"];
+    assert_eq!(
+        result["application_outcome"]["$ref"],
+        "#/$defs/ApplicationOutcome"
+    );
+    assert_eq!(
+        result["completion_evidence"]["$ref"],
+        "#/$defs/CompletionEvidence"
+    );
+    let evidence = &server["$defs"]["CompletionEvidence"];
+    let properties = &evidence["properties"];
+    assert_eq!(
+        properties["frame_state"]["$ref"],
+        "#/$defs/ApplicationFrameState"
+    );
+    assert_eq!(properties["settle_deadline_reached"]["type"], "boolean");
+    assert_eq!(
+        properties["verification_agreement"]["$ref"],
+        "#/$defs/EvidenceAgreement"
+    );
+    assert_eq!(
+        properties["frames_compared"]["type"],
+        serde_json::json!(["integer", "null"])
+    );
+    assert_eq!(properties["frames_compared"]["minimum"], 0);
+    assert!(
+        !evidence["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|name| name == "frames_compared")
+    );
+
+    let description = result["observation"]["description"].as_str().unwrap();
     assert!(description.contains("bounded sampling"), "{description}");
     assert!(description.contains("completion_evidence"), "{description}");
-    assert_eq!(schema["schema_major"], waldo_protocol::SCHEMA_MAJOR_VERSION);
 }

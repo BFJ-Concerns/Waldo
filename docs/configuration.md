@@ -56,20 +56,18 @@ request again does not help, and a keyboard configuration the compositor
 can describe does. Where the active layout or the keymap changes between
 Waldo planning the keys and sending them, the action is refused with a
 retryable `backend_failure` and nothing is sent: send it again and it is
-planned on the layout then active.
+planned on the layout then active. Where the compositor's active layout is
+not one of the keymap's layouts, the action is refused before any keys are
+planned, also with a retryable `backend_failure`; the refusal lasts until
+the active layout and the keymap agree, so sending the action again can
+meet it again.
 
 Waldo presses the dead key and then the base key; the character arrives
 only where the receiving application composes dead keys, which not every
-application does. Clipboard paste offers the requested string directly and
-checks the resulting field value where it can read it back. The automatic
-route first tries accessibility text entry on the element that has focus
-when the action runs; every route puts the text at the caret or in place of
-the selection. Where accessibility is unavailable, it pastes if it can read
-the field back to confirm the paste, and otherwise types with the keyboard,
-trying the other of the two if the first is unavailable. It stops if a
-route may have entered the text, and when a route refuses because focus
-moved, because whether the field still had focus could not be read, or
-because the batch was stopped.
+application does. The clipboard-paste route offers the string itself, so
+characters the layout cannot type arrive as they are. [Text entry](usage.md#text-entry)
+describes how the automatic route chooses between accessibility, paste and
+typing, and when each refuses.
 
 ## Installer settings
 
@@ -93,7 +91,7 @@ beneath `WALDO_RUNTIME_DIR`.
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `WALDO_INSTALL_ROOT` | unset | Names a disposable installation tree for a rehearsal install that leaves the canonical service alone; the settings below default beneath it. |
+| `WALDO_INSTALL_ROOT` | unset | Names a disposable installation tree for a rehearsal install that leaves the canonical service alone. In a rehearsal, the Cargo install root, plugin home, Codex marketplace manifest, service file, profile file and Codex home default beneath it; the other settings keep the defaults their rows give. |
 | `WALDO_CARGO_INSTALL_ROOT` | `${CARGO_INSTALL_ROOT:-${CARGO_HOME:-~/.cargo}}` | Cargo install root; binaries land in `<root>/bin`. Rehearsal default: `<install root>/cargo`. Relative paths are resolved from the invocation directory. |
 | `WALDO_MARKETPLACE_NAME` | `waldo` | Name given to a marketplace manifest the installer creates. New and existing marketplace names must match `^[A-Za-z0-9_-]+$`. An existing manifest keeps its own name and owner, and the plugin is registered under that name. If Claude Code already uses the name at a different root, choose that root's plugin directory, or set a new plugin parent and unused marketplace name. |
 | `WALDO_MARKETPLACE_OWNER` | your login name | Owner name given to a marketplace manifest the installer creates. |

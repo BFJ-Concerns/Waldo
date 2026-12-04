@@ -201,7 +201,7 @@ fn every_json_example_in_the_skill_decodes_as_a_wire_type() {
 /// `desktop`. A `source` subtree is a selector, and so is an example shown
 /// bare that decodes as a selector and not as an action; their
 /// `window`/`output` tags must not be credited as actions.
-fn tags_shown_in_the_skill() -> BTreeSet<String> {
+fn tags_shown_in_examples(examples: impl IntoIterator<Item = String>) -> BTreeSet<String> {
     fn collect_tags(value: &Value, shown: &mut BTreeSet<String>) {
         match value {
             Value::Object(fields) => {
@@ -218,7 +218,7 @@ fn tags_shown_in_the_skill() -> BTreeSet<String> {
         }
     }
     let mut shown = BTreeSet::new();
-    for (_, example) in skill_examples() {
+    for example in examples {
         if let Ok(value) = serde_json::from_str::<Value>(&example)
             && !is_bare_source_selector(&value)
         {
@@ -238,18 +238,24 @@ fn is_bare_source_selector(value: &Value) -> bool {
 
 #[test]
 fn a_bare_window_selector_is_not_an_example_of_the_window_action() {
-    let selector: Value = serde_json::from_str(r#"{"type":"window","window_id":"16"}"#).unwrap();
-    let action: Value =
-        serde_json::from_str(r#"{"type":"window","window_id":"8","operation":{"type":"focus"}}"#)
-            .unwrap();
+    let selector = r#"{"type":"window","window_id":"16"}"#;
+    let observe = r#"{"source":{"type":"window","window_id":"16"},"include_accessibility":false}"#;
+    let action = r#"{"type":"window","window_id":"8","operation":{"type":"focus"}}"#;
 
-    assert!(is_bare_source_selector(&selector));
-    assert!(!is_bare_source_selector(&action));
+    for example in [selector, observe] {
+        let shown = tags_shown_in_examples([example.to_owned()]);
+        assert!(
+            !shown.contains("window"),
+            "credited {example} as a window action"
+        );
+    }
+    let shown = tags_shown_in_examples([action.to_owned()]);
+    assert!(shown.contains("window"));
 }
 
 #[test]
 fn every_action_variant_has_a_literal_example_in_the_skill() {
-    let shown = tags_shown_in_the_skill();
+    let shown = tags_shown_in_examples(skill_examples().into_iter().map(|(_, example)| example));
     let missing: Vec<_> = variant_tags("Action").difference(&shown).cloned().collect();
     assert!(
         missing.is_empty(),
@@ -267,7 +273,7 @@ fn every_action_variant_has_a_literal_example_in_the_skill() {
 
 #[test]
 fn every_way_to_name_a_desktop_has_a_literal_example_in_the_skill() {
-    let shown = tags_shown_in_the_skill();
+    let shown = tags_shown_in_examples(skill_examples().into_iter().map(|(_, example)| example));
     let missing: Vec<_> = variant_tags("DesktopSelector")
         .difference(&shown)
         .cloned()
