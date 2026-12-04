@@ -136,11 +136,7 @@ impl ScriptedCompositor {
 
     /// Sends one event of `words`, already in wire order.
     pub fn event(&mut self, object: u32, opcode: u16, words: &[u8]) -> io::Result<()> {
-        let size = u32::try_from(8 + words.len()).map_err(io::Error::other)?;
-        let mut message = object.to_ne_bytes().to_vec();
-        message.extend_from_slice(&((size << 16) | u32::from(opcode)).to_ne_bytes());
-        message.extend_from_slice(words);
-        self.socket.write_all(&message)
+        self.events_together(&[(object, opcode, words)])
     }
 
     /// Sends several events, each an object, opcode and `words`, in one
