@@ -87,8 +87,9 @@ test needs Niri. The accessibility check needs D-Bus, AT-SPI and a running
 systemd user manager. The remaining tests need those services plus Niri and
 Xvfb. The GTK fixture tests, including the clipboard snapshot, also need
 Python 3 with PyGObject and GTK 4.
-The X11 window test needs Xwayland and xwayland-satellite with on-demand
-activation support.
+The X11 window tests need Xwayland and xwayland-satellite with on-demand
+activation support. The test of how the accessibility snapshot learns from
+an X server which process owns an X11 window needs only Xvfb.
 
 Run `scripts/gate --private-desktops --all` from the repository root to
 run this stage on its own. It names each omitted test and a missing
@@ -106,19 +107,23 @@ cargo test -p waldo-clipboard --test private_desktop -- --ignored
 cargo test -p waldo-service --test nested_service -- --ignored
 cargo test -p waldo-service --test private_desktop_failure -- --ignored
 cargo test -p waldo-service --lib idle_reaper_ends -- --ignored
+cargo test -p waldo-accessibility --lib x11_owner -- --ignored
 ```
 
 On a machine without X11 support, add
-`--skip x11_launch_opens_a_window_only_on_its_private_desktop` after
-`--ignored` in the `nested_service` command. On a machine with it, set
+`--skip x11_launch_opens_a_window_only_on_its_private_desktop` and
+`--skip an_x11_window_takes_its_accessibility_tree_from_the_process_its_x_server_names`
+after `--ignored` in the `nested_service` command. On a machine with it, set
 `WALDO_TEST_REQUIRE_PRIVATE_X11=1` for the `nested_service` and
 `private_desktop_failure` commands, as the gate does. Without it, a
 nested Niri that opens no X11 display passes the checks that its
 sockets and locks are removed, having compared nothing.
 
-These checks cover Niri configuration, the accessibility check, runtime
+These checks cover Niri configuration, the accessibility check, the X
+server's record of which process owns an X11 window, runtime
 startup and cleanup, routing and overlapping batches through the daemon,
-X11 launch isolation, clipboard paste while a watcher reads every offer,
+X11 launch isolation, the accessibility tree of an X11 window shown
+through Niri's X11 bridge, clipboard paste while a watcher reads every offer,
 Wayland launches without X11, idle expiry through the
 daemon argument, and the end of a desktop whose compositor died. On hosts
 where nested Niri serves X11, the compositor-death test checks that both a
