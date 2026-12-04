@@ -60,6 +60,11 @@ pub struct ToolkitPreflight {
     pub event_count: u64,
     pub event_log_sha256: Option<String>,
     pub compositor_window_seen: bool,
+    /// Whether Niri names the fixture's own process, or one it started, as
+    /// the window's client: a native Wayland client's window is its own,
+    /// and an X11 window is the X11 bridge's. `None` where Niri named no
+    /// process.
+    pub window_owned_by_fixture: Option<bool>,
     pub x11_root_window_seen: Option<bool>,
     pub cleanup_complete: bool,
     pub limitation: Option<String>,
@@ -227,6 +232,7 @@ fn preflight_fixture(
         event_count: 0,
         event_log_sha256: None,
         compositor_window_seen: false,
+        window_owned_by_fixture: None,
         x11_root_window_seen: (spec.display_route == DisplayRoute::Xwayland).then_some(false),
         cleanup_complete: true,
         limitation: probe_error.or(descriptor_problem),
@@ -288,6 +294,18 @@ fn preflight_fixture(
                         result.limitation = Some(format!("Niri window probe failed: {error}"));
                     }
                 }
+                if result.compositor_window_seen {
+                    match niri_window_pid(title) {
+                        Ok(pid) => {
+                            result.window_owned_by_fixture =
+                                pid.map(|pid| process_descends_from(pid, child.0.id()));
+                        }
+                        Err(error) => {
+                            result.limitation =
+                                Some(format!("Niri window owner probe failed: {error}"));
+                        }
+                    }
+                }
                 if spec.display_route == DisplayRoute::Xwayland {
                     match wait_for_window(|| x11_window_seen(title)) {
                         Ok(seen) => result.x11_root_window_seen = Some(seen),
@@ -335,6 +353,27 @@ fn preflight_fixture(
     if result.final_consumer_ready && !result.compositor_window_seen {
         result.limitation =
             Some("fixture became ready but no matching Niri window was observed".to_owned());
+    }
+    if result.compositor_window_seen {
+        match (spec.display_route, result.window_owned_by_fixture) {
+            (_, None) => {
+                result.limitation = Some("Niri named no client process for the fixture window, so its display route was not seen".to_owned());
+            }
+            (DisplayRoute::NativeWayland, Some(false)) => {
+                result.limitation = Some("Niri names another process than the fixture as the window's client, so the fixture did not reach Niri as a native Wayland client".to_owned());
+            }
+            (DisplayRoute::Xwayland, Some(true)) => {
+                result.limitation = Some("Niri names the fixture as the window's client, so the fixture reached Niri as a native Wayland client, not through X11".to_owned());
+            }
+            _ => {}
+        }
+    }
+    if result.compositor_window_seen
+        && spec.display_route == DisplayRoute::Xwayland
+        && result.x11_root_window_seen != Some(true)
+    {
+        result.limitation =
+            Some("the X server's client list did not show the fixture window".to_owned());
     }
     if spec.display_route == DisplayRoute::Xwayland
         && result.runtime_backend.as_deref() != Some("xcb")
@@ -432,6 +471,60 @@ fn niri_window_seen(title: &str) -> Result<bool, String> {
         .filter(|window| window.title.as_deref() == Some(title))
         .count()
         == 1)
+}
+
+/// The process Niri names as the client of the one window titled `title`.
+fn niri_window_pid(title: &str) -> Result<Option<i32>, String> {
+    let mut socket = Socket::connect().map_err(|error| format!("connect to Niri: {error}"))?;
+    let Response::Windows(windows) = socket
+        .send(Request::Windows)
+        .map_err(|error| format!("ask Niri for windows: {error}"))??
+    else {
+        return Err("Niri returned an unexpected response to Windows".to_owned());
+    };
+    match windows
+        .iter()
+        .filter(|window| window.title.as_deref() == Some(title))
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        [window] => Ok(window.pid),
+        windows => Err(format!(
+            "{} windows carry the fixture's title",
+            windows.len()
+        )),
+    }
+}
+
+/// Whether `pid` is `ancestor` or a process descended from it, read from
+/// each process's parent in `/proc`. A launcher that execs keeps the pid;
+/// one that forks leaves the client a descendant.
+fn process_descends_from(pid: i32, ancestor: u32) -> bool {
+    let mut current = pid;
+    // Bounded, so a parent chain read while processes come and go cannot
+    // loop.
+    for _ in 0..64 {
+        if u32::try_from(current) == Ok(ancestor) {
+            return true;
+        }
+        match parent_process(current) {
+            Some(parent) if parent > 1 => current = parent,
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn parent_process(pid: i32) -> Option<i32> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The command name in parentheses may hold spaces; the state and parent
+    // follow its closing parenthesis.
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
 }
 
 /// Runs an X11 query tool, failing when it cannot run or reports failure.
@@ -1077,6 +1170,27 @@ mod tests {
                 .to_string()
                 .contains("electron was not found on PATH")
         );
+    }
+
+    #[test]
+    fn a_process_descends_from_itself_and_its_ancestors_only() {
+        let own = std::process::id();
+        let mut child = std::process::Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .unwrap();
+        let child_pid = i32::try_from(child.id()).unwrap();
+        let own_pid = i32::try_from(own).unwrap();
+
+        let descends = process_descends_from(child_pid, own);
+        let itself = process_descends_from(own_pid, own);
+        let reversed = process_descends_from(own_pid, child.id());
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        assert!(descends);
+        assert!(itself);
+        assert!(!reversed);
     }
 
     #[test]
