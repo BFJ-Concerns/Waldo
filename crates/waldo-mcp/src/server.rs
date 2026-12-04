@@ -242,6 +242,8 @@ mod tests {
         let instructions = initialized["result"]["instructions"].as_str().unwrap();
         assert!(instructions.contains("act on the live desktop only on their word"));
         assert!(instructions.contains("answers only for the desktop queried"));
+        assert!(instructions.contains("The program's `HOME` is the desktop's own"));
+        assert!(instructions.contains("save what must last outside it"));
         assert!(instructions.contains("on the new, empty desktop launch again"));
         assert!(instructions.contains("try the old one as `existing`"));
         assert!(instructions.contains("that answers `unknown_desktop`, it ended"));
