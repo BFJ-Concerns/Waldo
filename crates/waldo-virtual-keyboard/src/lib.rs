@@ -535,11 +535,8 @@ mod release_tests {
     use std::time::Duration;
 
     #[test]
+    #[ignore = "requires a live Niri session"]
     fn live_release_flush_failure_is_reported_by_explicit_cleanup() {
-        if env::var_os("NIRI_SOCKET").is_none() || env::var_os("WAYLAND_DISPLAY").is_none() {
-            eprintln!("skipped: no live Niri session (NIRI_SOCKET and WAYLAND_DISPLAY needed)");
-            return;
-        }
         let executor = VirtualKeyboardExecutor::initialise(
             DesktopEndpoints::from_process_environment(),
             Arc::new(|| {
