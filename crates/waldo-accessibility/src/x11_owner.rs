@@ -608,8 +608,9 @@ mod tests {
         }
     }
 
-    /// Opens the window `spec` describes, says `ready`, and holds the window
-    /// until standard input closes.
+    /// Opens the window `spec` describes and reports `ready <id>`. The
+    /// child keeps the window open while its standard input stays open.
+    /// The parent kills and reaps the child when it drops the holder.
     fn hold_window(spec: &str) {
         let parts: Vec<&str> = spec.split(' ').collect();
         let [display, title, width, height] = parts.as_slice() else {
