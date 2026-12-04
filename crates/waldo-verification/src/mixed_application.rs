@@ -1,0 +1,901 @@
+//! The mixed-application task: one journey on the campaign's live desktop
+//! through the GTK, Qt, Electron and XWayland fixtures at once. It invokes
+//! an accessibility action in GTK; clicks Qt's entry at a place found in a
+//! frame, types there and copies; pastes into Electron; and, in XWayland,
+//! has an Act refused once the window it was grounded on has moved, then
+//! observes again and makes the same Act good.
+//!
+//! Every step is judged twice and recorded both ways: by what Waldo's
+//! receipt reported dispatched, and by what the fixture's own state shows
+//! completed. A step passes only when the two agree with what the step
+//! intended; a receipt alone never passes one. The scenario is the
+//! campaign's own, not an agent's: the agent journeys are judged elsewhere.
+
+use std::{
+    path::Path,
+    thread,
+    time::{Duration, Instant},
+};
+
+use niri_ipc::{Action as NiriAction, PositionChange, Request, Response, socket::Socket};
+use serde::Serialize;
+use serde_json::{Value, json};
+use waldo_verification::{CampaignCell, CampaignOutcome, FixtureState, FixtureToolkit};
+
+use crate::{
+    final_campaign::{
+        FixturePaths, Options, fixture_paths, fixture_window, launch_fixture, make_window_floating,
+        observe_targets, point, receipts_executed_in_order, wait_for_fixture_state,
+    },
+    outside_in::{
+        ChildGuard, RuntimeHarness, accessibility_action, observe_window_with_accessibility,
+        parse_observation, write_redacted_response,
+    },
+    toolkit_fixtures::{FixtureSpec, SPECS},
+    toolkit_preflight::ToolkitPreflight,
+};
+
+pub(crate) const CELL_ID: &str = "mixed-application-task";
+const DIRECTORY: &str = "mixed-application";
+const RECORD: &str = "mixed-application/task.json";
+/// The GTK fixture's button whose click starts and then completes its
+/// delayed state.
+const DELAYED_BUTTON: &str = "Complete after a deterministic delay";
+/// Seed offsets for the four fixtures, clear of the toolkit journeys'
+/// `0x1000` and the coherent Act's `0x2000`.
+const SEED_OFFSET: u64 = 0x1800;
+/// How long a fixture is watched after a refused Act for any input that
+/// reached it regardless.
+const REFUSAL_SETTLE: Duration = Duration::from_millis(750);
+
+/// The task's record: its outcome, the fixtures it could not run on, and
+/// each step as dispatched and as completed.
+#[derive(Debug, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MixedApplicationTask {
+    pub(crate) outcome: CampaignOutcome,
+    pub(crate) reason: Option<String>,
+    /// The toolkits whose fixtures were not admitted, when the task could
+    /// not run.
+    pub(crate) unavailable_fixtures: Vec<String>,
+    /// Who drove the task: the campaign's scripted scenario through the
+    /// installed MCP binding, not an agent.
+    driver: &'static str,
+    steps: Vec<StepRecord>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Step {
+    /// An AT-SPI action on the GTK fixture's button.
+    AccessibilityAction,
+    /// A click on Qt's entry placed from the observed frame, text typed
+    /// there, then select-all and copy.
+    VisualActionAndCopy,
+    /// A click on Electron's entry placed from its frame, then paste.
+    ClipboardHandOff,
+    /// An Act on XWayland cited to an observation taken before the window
+    /// was moved.
+    StaleActRefused,
+    /// The same Act cited to a fresh observation of the moved window.
+    ReObservedAct,
+}
+
+const STEPS: [Step; 5] = [
+    Step::AccessibilityAction,
+    Step::VisualActionAndCopy,
+    Step::ClipboardHandOff,
+    Step::StaleActRefused,
+    Step::ReObservedAct,
+];
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StepRecord {
+    step: Step,
+    fixtures: Vec<&'static str>,
+    dispatched: Dispatched,
+    completed: Completed,
+    passed: bool,
+    evidence: Vec<String>,
+}
+
+/// What Waldo's response to the step's Act reported.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Dispatched {
+    /// The error code when Waldo refused the Act as a whole.
+    refused: Option<String>,
+    stop_reason: Option<String>,
+    /// Each receipt's status, in action order.
+    receipts: Vec<String>,
+    /// Whether there was one executed receipt per action, in order.
+    every_action_executed: bool,
+}
+
+/// What the step's fixture showed, read from the fixture and not from Waldo.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Completed {
+    /// Whether the fixture shows the step's effect: for the refused Act,
+    /// whether any of its input reached the fixture anyway.
+    effect_seen: bool,
+    account: String,
+}
+
+impl Dispatched {
+    fn from_response(response: &Value, actions: usize) -> Self {
+        let structured = &response["result"]["structuredContent"];
+        let refused = (response["result"]["isError"] == true)
+            .then(|| structured["error"]["code"].as_str().map(str::to_owned))
+            .flatten();
+        let result = &structured["result"];
+        Self {
+            refused,
+            stop_reason: result["stop_reason"].as_str().map(str::to_owned),
+            receipts: result["receipts"]
+                .as_array()
+                .map(|receipts| {
+                    receipts
+                        .iter()
+                        .map(|receipt| receipt["status"].as_str().unwrap_or("").to_owned())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            every_action_executed: receipts_executed_in_order(response, actions),
+        }
+    }
+}
+
+/// Whether a step did what it meant to: an action step needs every action
+/// executed and its effect seen by the fixture; the stale Act needs Waldo
+/// to have refused it for the moved window, before any action ran, and the
+/// fixture to have received nothing.
+fn step_passed(step: Step, dispatched: &Dispatched, completed: &Completed) -> bool {
+    match step {
+        Step::StaleActRefused => {
+            dispatched.refused.as_deref() == Some("geometry_changed")
+                && dispatched.receipts.is_empty()
+                && !completed.effect_seen
+        }
+        _ => {
+            dispatched.refused.is_none()
+                && dispatched.every_action_executed
+                && completed.effect_seen
+        }
+    }
+}
+
+/// The task's outcome from its steps: passed only when every step ran and
+/// passed, and otherwise failed with the first shortfall named.
+fn task_outcome(steps: &[StepRecord], error: Option<&str>) -> (CampaignOutcome, Option<String>) {
+    if let Some(error) = error {
+        return (CampaignOutcome::Failed, Some(error.to_owned()));
+    }
+    if let Some(step) = steps.iter().find(|step| !step.passed) {
+        let reason = match (
+            step.dispatched.every_action_executed,
+            step.completed.effect_seen,
+        ) {
+            _ if step.step == Step::StaleActRefused => format!(
+                "the Act on the moved XWayland window was not refused as geometry_changed with nothing reaching the fixture: refused {:?}, {}",
+                step.dispatched.refused, step.completed.account
+            ),
+            (true, false) => format!(
+                "{:?} was dispatched but did not complete: {}",
+                step.step, step.completed.account
+            ),
+            _ => format!(
+                "{:?} was not dispatched whole: refused {:?}, receipts {:?}",
+                step.step, step.dispatched.refused, step.dispatched.receipts
+            ),
+        };
+        return (CampaignOutcome::Failed, Some(reason));
+    }
+    let ran: Vec<Step> = steps.iter().map(|step| step.step).collect();
+    if ran != STEPS {
+        return (
+            CampaignOutcome::Failed,
+            Some(format!("the task ran {ran:?}, not every step")),
+        );
+    }
+    (CampaignOutcome::Passed, None)
+}
+
+/// The toolkits among the four whose fixtures were not admitted, each with
+/// the limitation its admission recorded.
+fn unavailable_toolkits(
+    admitted: impl Fn(FixtureToolkit) -> Option<Result<(), Option<String>>>,
+) -> Vec<(&'static str, String)> {
+    SPECS
+        .into_iter()
+        .filter_map(|spec| match admitted(spec.toolkit) {
+            Some(Ok(())) => None,
+            Some(Err(reason)) => Some((
+                spec.name,
+                reason
+                    .unwrap_or_else(|| "fixture did not pass exact-candidate admission".to_owned()),
+            )),
+            None => Some((spec.name, "no admission result".to_owned())),
+        })
+        .collect()
+}
+
+fn cell(task: &MixedApplicationTask, evidence: Vec<String>) -> CampaignCell {
+    CampaignCell {
+        id: CELL_ID.to_owned(),
+        action_families: [
+            "accessibility action",
+            "pointer click placed from a frame",
+            "virtual-keyboard text and key chords",
+            "clipboard hand-off between two toolkits",
+            "re-observation after induced staleness",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+        outcome: task.outcome,
+        reason: task.reason.clone(),
+        final_consumers: [
+            "GTK delayed-state oracle",
+            "Qt text digest and entry clicks",
+            "Electron text digest",
+            "XWayland input counters and text digest",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+        evidence,
+    }
+}
+
+/// Runs the task when all four fixtures were admitted, and otherwise
+/// records it unavailable with the fixtures that could not run named.
+/// Returns its cell, its record, and whether its fixture processes were
+/// all removed.
+pub(crate) fn run(
+    options: &Options,
+    harness: &mut RuntimeHarness,
+    admission: &[ToolkitPreflight],
+) -> Result<(CampaignCell, MixedApplicationTask, bool), Box<dyn std::error::Error>> {
+    let missing = unavailable_toolkits(|toolkit| {
+        admission
+            .iter()
+            .find(|preflight| preflight.toolkit == toolkit)
+            .map(|preflight| {
+                if preflight.admitted() {
+                    Ok(())
+                } else {
+                    Err(preflight.limitation.clone())
+                }
+            })
+    });
+    if !missing.is_empty() {
+        let task = MixedApplicationTask {
+            outcome: CampaignOutcome::Unavailable,
+            reason: Some(
+                missing
+                    .iter()
+                    .map(|(name, limitation)| {
+                        format!("the {name} fixture cannot run: {limitation}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            ),
+            unavailable_fixtures: missing.iter().map(|(name, _)| (*name).to_owned()).collect(),
+            driver: DRIVER,
+            steps: Vec::new(),
+        };
+        let evidence = missing
+            .iter()
+            .map(|(name, _)| format!("admission/toolkits/{name}/result.json"))
+            .filter(|path| options.evidence_directory.join(path).is_file())
+            .collect::<Vec<_>>();
+        harness.evidence().write_json(RECORD, &task)?;
+        let evidence = if evidence.is_empty() {
+            vec![RECORD.to_owned()]
+        } else {
+            evidence
+        };
+        return Ok((cell(&task, evidence), task, true));
+    }
+
+    harness.evidence().create_directory(DIRECTORY)?;
+    let mut fixtures = Vec::new();
+    let mut steps = Vec::new();
+    let result = launch_all(options, harness, &mut fixtures)
+        .and_then(|()| run_steps(harness, &fixtures, &mut steps));
+    let mut removed = true;
+    for fixture in &mut fixtures {
+        let pid = fixture.child.0.id();
+        removed &= fixture.child.terminate_checked().is_ok()
+            && !Path::new("/proc").join(pid.to_string()).exists();
+        harness.evidence().write_json(
+            format!("{DIRECTORY}/{}-final-state.json", fixture.spec.name),
+            &read_state(&fixture.paths.state),
+        )?;
+    }
+    let error = result.err().map(|error| error.to_string());
+    let (outcome, reason) = task_outcome(&steps, error.as_deref());
+    let task = MixedApplicationTask {
+        outcome,
+        reason,
+        unavailable_fixtures: Vec::new(),
+        driver: DRIVER,
+        steps,
+    };
+    harness.evidence().write_json(RECORD, &task)?;
+    let mut evidence = vec![RECORD.to_owned()];
+    evidence.extend(
+        task.steps
+            .iter()
+            .flat_map(|step| step.evidence.iter().cloned()),
+    );
+    evidence.extend(
+        fixtures
+            .iter()
+            .map(|fixture| format!("{DIRECTORY}/{}-final-state.json", fixture.spec.name)),
+    );
+    Ok((cell(&task, evidence), task, removed))
+}
+
+const DRIVER: &str = "the campaign's scripted scenario through the installed MCP binding; the agent journeys judge an agent telling dispatch from completion";
+
+struct RunningFixture {
+    spec: FixtureSpec,
+    seed: u64,
+    paths: FixturePaths,
+    child: ChildGuard,
+    title: String,
+    window_id: u64,
+}
+
+fn launch_all(
+    options: &Options,
+    harness: &RuntimeHarness,
+    fixtures: &mut Vec<RunningFixture>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for (index, spec) in SPECS.into_iter().enumerate() {
+        let seed = options.seed.wrapping_add(SEED_OFFSET + index as u64);
+        let paths = fixture_paths(harness.scratch(), "mixed", spec.name)?;
+        let child = launch_fixture(options, spec, seed, &paths, harness.evidence(), "mixed")?;
+        // The fixture is held before it is waited on, so it is stopped
+        // whatever happens next.
+        fixtures.push(RunningFixture {
+            spec,
+            seed,
+            paths,
+            child,
+            title: String::new(),
+            window_id: 0,
+        });
+        let fixture = fixtures.last_mut().expect("just pushed");
+        let ready = wait_for_fixture_state(&fixture.paths.state, |state| state.ready)
+            .map_err(|error| format!("the {} fixture did not become ready: {error}", spec.name))?;
+        let (window_id, _) = fixture_window(&ready.descriptor.title)?;
+        make_window_floating(window_id)?;
+        fixture.title = ready.descriptor.title;
+        fixture.window_id = window_id;
+    }
+    Ok(())
+}
+
+fn fixture(fixtures: &[RunningFixture], toolkit: FixtureToolkit) -> &RunningFixture {
+    fixtures
+        .iter()
+        .find(|fixture| fixture.spec.toolkit == toolkit)
+        .expect("every toolkit's fixture was launched")
+}
+
+fn run_steps(
+    harness: &mut RuntimeHarness,
+    fixtures: &[RunningFixture],
+    steps: &mut Vec<StepRecord>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    steps.push(accessibility_step(
+        harness,
+        fixture(fixtures, FixtureToolkit::Gtk),
+    )?);
+    let qt = fixture(fixtures, FixtureToolkit::Qt);
+    let marker = format!("mixed-handoff-{:04x}", qt.seed & 0xffff);
+    steps.push(copy_step(harness, qt, &marker)?);
+    steps.push(paste_step(
+        harness,
+        fixture(fixtures, FixtureToolkit::Electron),
+        &marker,
+    )?);
+    let (refused, restored) =
+        staleness_steps(harness, fixture(fixtures, FixtureToolkit::Xwayland))?;
+    steps.push(refused);
+    steps.push(restored);
+    Ok(())
+}
+
+fn accessibility_step(
+    harness: &mut RuntimeHarness,
+    gtk: &RunningFixture,
+) -> Result<StepRecord, Box<dyn std::error::Error>> {
+    let directory = harness.evidence().path().join(DIRECTORY);
+    let observation = observe_window_with_accessibility(
+        &mut harness.mcp,
+        &gtk.window_id.to_string(),
+        &gtk.title,
+        &directory,
+        "accessibility",
+    )?;
+    let (element, action) = accessibility_action(&observation, DELAYED_BUTTON)?;
+    let request = json!({
+        "observation_id": observation.id,
+        "actions": [{
+            "type": "accessibility",
+            "element": element,
+            "operation": {"type": "invoke", "action": action}
+        }],
+        "verification": []
+    });
+    let (dispatched, evidence) = act(harness, "accessibility", &request)?;
+    let (effect_seen, state) = oracle(&gtk.paths.state, |state| {
+        state.counters.delayed_completions >= 1 && state.phase == "complete"
+    });
+    let account = match &state {
+        Some(state) => format!(
+            "GTK phase {:?} with {} delayed completion(s)",
+            state.phase, state.counters.delayed_completions
+        ),
+        None => "the GTK fixture's state could not be read".to_owned(),
+    };
+    Ok(record(
+        Step::AccessibilityAction,
+        &["gtk"],
+        dispatched,
+        effect_seen,
+        account,
+        evidence,
+    ))
+}
+
+fn copy_step(
+    harness: &mut RuntimeHarness,
+    qt: &RunningFixture,
+    marker: &str,
+) -> Result<StepRecord, Box<dyn std::error::Error>> {
+    let (observation, targets) = observe(harness, qt, "copy")?;
+    let request = json!({
+        "observation_id": observation,
+        "actions": [
+            {"type": "pointer_click", "position": point(targets), "button": "primary", "count": 1},
+            {"type": "text", "text": marker, "route": "virtual_keyboard"},
+            {"type": "key_chord", "keys": ["ctrl", "a"]},
+            {"type": "key_chord", "keys": ["ctrl", "c"]}
+        ],
+        "verification": []
+    });
+    let (dispatched, evidence) = act(harness, "copy", &request)?;
+    let digest = crate::digest::sha256_bytes(marker.as_bytes())?;
+    let (effect_seen, state) = oracle(&qt.paths.state, |state| {
+        state.counters.entry_clicks >= 1 && state.text_sha256.as_deref() == Some(digest.as_str())
+    });
+    let account = text_account("Qt", state.as_ref(), &digest);
+    Ok(record(
+        Step::VisualActionAndCopy,
+        &["qt"],
+        dispatched,
+        effect_seen,
+        account,
+        evidence,
+    ))
+}
+
+/// Pastes into Electron, whose entry has never been typed into, so the
+/// copied text can only reach it through the clipboard Qt owns.
+fn paste_step(
+    harness: &mut RuntimeHarness,
+    electron: &RunningFixture,
+    marker: &str,
+) -> Result<StepRecord, Box<dyn std::error::Error>> {
+    let before = read_state(&electron.paths.state);
+    if before
+        .as_ref()
+        .is_none_or(|state| state.text_sha256.is_some())
+    {
+        return Err("the Electron entry was not empty before the paste".into());
+    }
+    let (observation, targets) = observe(harness, electron, "paste")?;
+    let request = json!({
+        "observation_id": observation,
+        "actions": [
+            {"type": "pointer_click", "position": point(targets), "button": "primary", "count": 1},
+            {"type": "key_chord", "keys": ["ctrl", "v"]}
+        ],
+        "verification": []
+    });
+    let (dispatched, evidence) = act(harness, "paste", &request)?;
+    let digest = crate::digest::sha256_bytes(marker.as_bytes())?;
+    let (effect_seen, state) = oracle(&electron.paths.state, |state| {
+        state.text_sha256.as_deref() == Some(digest.as_str())
+    });
+    let account = text_account("Electron", state.as_ref(), &digest);
+    Ok(record(
+        Step::ClipboardHandOff,
+        &["qt", "electron"],
+        dispatched,
+        effect_seen,
+        account,
+        evidence,
+    ))
+}
+
+/// Observes the XWayland window, moves it, and cites the earlier
+/// observation in an Act that Waldo must refuse; then observes again and
+/// makes the same Act on the fresh observation.
+fn staleness_steps(
+    harness: &mut RuntimeHarness,
+    xwayland: &RunningFixture,
+) -> Result<(StepRecord, StepRecord), Box<dyn std::error::Error>> {
+    let marker = format!("mixed-restored-{:04x}", xwayland.seed & 0xffff);
+    let (observation, targets) = observe(harness, xwayland, "stale")?;
+    move_window(xwayland.window_id)?;
+    let actions = |targets: (f64, f64)| {
+        json!([
+            {"type": "pointer_click", "position": point(targets), "button": "primary", "count": 1},
+            {"type": "text", "text": marker, "route": "virtual_keyboard"}
+        ])
+    };
+    let before =
+        read_state(&xwayland.paths.state).ok_or("the XWayland fixture's state is unreadable")?;
+    let stale_request = json!({
+        "observation_id": observation,
+        "actions": actions(targets),
+        "verification": []
+    });
+    let (dispatched, evidence) = act(harness, "stale", &stale_request)?;
+    thread::sleep(REFUSAL_SETTLE);
+    let after =
+        read_state(&xwayland.paths.state).ok_or("the XWayland fixture's state is unreadable")?;
+    let reached = input_reached(&before, &after);
+    let refused = record(
+        Step::StaleActRefused,
+        &["xwayland"],
+        dispatched,
+        reached,
+        if reached {
+            format!(
+                "input reached the XWayland fixture: counters {:?}",
+                after.counters
+            )
+        } else {
+            "no click, key or text reached the XWayland fixture".to_owned()
+        },
+        evidence,
+    );
+
+    let (observation, targets) = observe(harness, xwayland, "re-observed")?;
+    let request = json!({
+        "observation_id": observation,
+        "actions": actions(targets),
+        "verification": []
+    });
+    let (dispatched, evidence) = act(harness, "re-observed", &request)?;
+    let digest = crate::digest::sha256_bytes(marker.as_bytes())?;
+    let (effect_seen, state) = oracle(&xwayland.paths.state, |state| {
+        state.counters.entry_clicks > before.counters.entry_clicks
+            && state.text_sha256.as_deref() == Some(digest.as_str())
+    });
+    let account = text_account("XWayland", state.as_ref(), &digest);
+    let restored = record(
+        Step::ReObservedAct,
+        &["xwayland"],
+        dispatched,
+        effect_seen,
+        account,
+        evidence,
+    );
+    Ok((refused, restored))
+}
+
+/// Whether any pointer press, entry click, key or text reached a fixture
+/// between two of its states.
+fn input_reached(before: &FixtureState, after: &FixtureState) -> bool {
+    let (b, a) = (&before.counters, &after.counters);
+    a.pointer_presses != b.pointer_presses
+        || a.entry_clicks != b.entry_clicks
+        || a.key_presses != b.key_presses
+        || a.text_changes != b.text_changes
+        || after.text_sha256 != before.text_sha256
+}
+
+fn record(
+    step: Step,
+    fixtures: &[&'static str],
+    dispatched: Dispatched,
+    effect_seen: bool,
+    account: String,
+    evidence: Vec<String>,
+) -> StepRecord {
+    let completed = Completed {
+        effect_seen,
+        account,
+    };
+    StepRecord {
+        step,
+        fixtures: fixtures.to_vec(),
+        passed: step_passed(step, &dispatched, &completed),
+        dispatched,
+        completed,
+        evidence,
+    }
+}
+
+fn text_account(name: &str, state: Option<&FixtureState>, expected: &str) -> String {
+    match state {
+        Some(state) if state.text_sha256.as_deref() == Some(expected) => format!(
+            "the {name} entry holds the expected text after {} entry click(s)",
+            state.counters.entry_clicks
+        ),
+        Some(state) => format!(
+            "the {name} entry holds {} character(s) that are not the expected text, after {} entry click(s)",
+            state.text_length, state.counters.entry_clicks
+        ),
+        None => format!("the {name} fixture's state could not be read"),
+    }
+}
+
+/// Plans the fixture's entry from a fresh observation of its window, and
+/// returns the observation's id and the entry's place.
+fn observe(
+    harness: &mut RuntimeHarness,
+    fixture: &RunningFixture,
+    label: &str,
+) -> Result<(u64, (f64, f64)), Box<dyn std::error::Error>> {
+    let directory = harness
+        .evidence()
+        .create_directory(format!("{DIRECTORY}/{label}"))?;
+    let (observation, targets) = observe_targets(
+        harness,
+        fixture.window_id,
+        &fixture.title,
+        &directory,
+        fixture.seed,
+        &fixture.paths,
+    )?;
+    Ok((observation.id, targets.entry))
+}
+
+/// Sends one Act and retains its request and response, the response's
+/// image replaced by its digest.
+fn act(
+    harness: &mut RuntimeHarness,
+    label: &str,
+    request: &Value,
+) -> Result<(Dispatched, Vec<String>), Box<dyn std::error::Error>> {
+    let request_path = format!("{DIRECTORY}/{label}-request.json");
+    let response_path = format!("{DIRECTORY}/{label}-response.json");
+    harness.evidence().write_json(&request_path, request)?;
+    let response = harness
+        .mcp
+        .call_with_timeout(
+            "tools/call",
+            json!({"name": "act", "arguments": request}),
+            Duration::from_secs(45),
+        )?
+        .ok_or_else(|| format!("the {label} Act exceeded the 45-second campaign limit"))?;
+    let directory = harness.evidence().path().join(DIRECTORY);
+    match parse_observation(&response, &directory, &format!("{label}-act-result")) {
+        Ok(observation) => write_redacted_response(
+            harness.evidence().path().join(&response_path),
+            &response,
+            &observation,
+        )?,
+        // A refused Act carries no observation, and so no image to redact.
+        Err(_) => {
+            harness.evidence().write_json(&response_path, &response)?;
+        }
+    }
+    let actions = request["actions"].as_array().map_or(0, Vec::len);
+    Ok((
+        Dispatched::from_response(&response, actions),
+        vec![request_path, response_path],
+    ))
+}
+
+/// Waits for the fixture to show `predicate`, returning whether it did and
+/// the last state read either way.
+fn oracle(path: &Path, predicate: impl Fn(&FixtureState) -> bool) -> (bool, Option<FixtureState>) {
+    match wait_for_fixture_state(path, predicate) {
+        Ok(state) => (true, Some(state)),
+        Err(_) => (false, read_state(path)),
+    }
+}
+
+fn read_state(path: &Path) -> Option<FixtureState> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+/// Moves the floating window by 48 logical pixels, towards the larger
+/// space beside it, and waits until Niri places it there.
+fn move_window(window_id: u64) -> Result<(), Box<dyn std::error::Error>> {
+    let position = || -> Result<Option<(f64, f64)>, Box<dyn std::error::Error>> {
+        let mut socket = Socket::connect()?;
+        let Response::Windows(windows) = socket.send(Request::Windows)?? else {
+            return Err("Niri returned an unexpected response to Windows".into());
+        };
+        Ok(windows
+            .iter()
+            .find(|window| window.id == window_id)
+            .and_then(|window| window.layout.tile_pos_in_workspace_view))
+    };
+    let start = position()?.ok_or("Niri gives the XWayland fixture window no position")?;
+    let delta = if start.0 >= 48.0 { -48.0 } else { 48.0 };
+    let mut socket = Socket::connect()?;
+    let reply = socket.send(Request::Action(NiriAction::MoveFloatingWindow {
+        id: Some(window_id),
+        x: PositionChange::AdjustFixed(delta),
+        y: PositionChange::AdjustFixed(0.0),
+    }))??;
+    if !matches!(reply, Response::Handled) {
+        return Err("Niri did not acknowledge moving the XWayland fixture window".into());
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if position()?.is_some_and(|now| (now.0 - start.0).abs() >= 24.0) {
+            // Let the move settle before the stale Act is sent.
+            thread::sleep(Duration::from_millis(200));
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err("Niri did not move the XWayland fixture window".into());
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use waldo_verification::{CampaignOutcome, FixtureToolkit};
+
+    use super::{
+        Completed, Dispatched, STEPS, Step, StepRecord, step_passed, task_outcome,
+        unavailable_toolkits,
+    };
+
+    fn executed(actions: usize) -> Dispatched {
+        let receipts: Vec<_> = (0..actions)
+            .map(|index| json!({"index": index, "status": "executed"}))
+            .collect();
+        Dispatched::from_response(
+            &json!({"result": {"structuredContent": {"result": {
+                "stop_reason": "completed", "receipts": receipts
+            }}}}),
+            actions,
+        )
+    }
+
+    fn refused(code: &str) -> Dispatched {
+        Dispatched::from_response(
+            &json!({"result": {"isError": true, "structuredContent": {"error": {"code": code}}}}),
+            2,
+        )
+    }
+
+    fn seen(effect_seen: bool) -> Completed {
+        Completed {
+            effect_seen,
+            account: String::new(),
+        }
+    }
+
+    fn step(step: Step, dispatched: Dispatched, effect_seen: bool) -> StepRecord {
+        let completed = seen(effect_seen);
+        StepRecord {
+            step,
+            fixtures: Vec::new(),
+            passed: step_passed(step, &dispatched, &completed),
+            dispatched,
+            completed,
+            evidence: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_receipt_without_the_fixture_s_effect_is_dispatch_not_completion() {
+        assert!(step_passed(
+            Step::ClipboardHandOff,
+            &executed(2),
+            &seen(true)
+        ));
+        assert!(!step_passed(
+            Step::ClipboardHandOff,
+            &executed(2),
+            &seen(false)
+        ));
+
+        let (outcome, reason) =
+            task_outcome(&[step(Step::ClipboardHandOff, executed(2), false)], None);
+        assert_eq!(outcome, CampaignOutcome::Failed);
+        assert!(reason.unwrap().contains("dispatched but did not complete"));
+    }
+
+    #[test]
+    fn an_effect_with_an_unexecuted_receipt_fails_the_step() {
+        let mut partial = executed(2);
+        partial.receipts[1] = "not_attempted".to_owned();
+        partial.every_action_executed = false;
+        assert!(!step_passed(
+            Step::VisualActionAndCopy,
+            &partial,
+            &seen(true)
+        ));
+        assert!(!step_passed(
+            Step::VisualActionAndCopy,
+            &refused("focus_changed"),
+            &seen(true)
+        ));
+    }
+
+    #[test]
+    fn the_stale_act_passes_only_refused_for_geometry_with_nothing_received() {
+        assert!(step_passed(
+            Step::StaleActRefused,
+            &refused("geometry_changed"),
+            &seen(false)
+        ));
+        assert!(!step_passed(
+            Step::StaleActRefused,
+            &refused("geometry_changed"),
+            &seen(true)
+        ));
+        assert!(!step_passed(
+            Step::StaleActRefused,
+            &refused("focus_changed"),
+            &seen(false)
+        ));
+        assert!(!step_passed(
+            Step::StaleActRefused,
+            &executed(2),
+            &seen(false)
+        ));
+    }
+
+    #[test]
+    fn the_task_passes_only_when_every_step_ran_and_passed() {
+        let all = |stale: Dispatched| {
+            STEPS
+                .iter()
+                .map(|&kind| match kind {
+                    Step::StaleActRefused => step(kind, stale.clone(), false),
+                    _ => step(kind, executed(1), true),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            task_outcome(&all(refused("geometry_changed")), None),
+            (CampaignOutcome::Passed, None)
+        );
+        assert_eq!(
+            task_outcome(&all(executed(2)), None).0,
+            CampaignOutcome::Failed
+        );
+        assert_eq!(
+            task_outcome(&all(refused("geometry_changed"))[..4], None).0,
+            CampaignOutcome::Failed
+        );
+        assert_eq!(
+            task_outcome(&all(refused("geometry_changed")), Some("fixture lost")),
+            (CampaignOutcome::Failed, Some("fixture lost".to_owned()))
+        );
+    }
+
+    #[test]
+    fn every_fixture_that_could_not_run_is_named() {
+        let missing = unavailable_toolkits(|toolkit| match toolkit {
+            FixtureToolkit::Gtk => Some(Ok(())),
+            FixtureToolkit::Qt => Some(Err(Some("PySide6 is not installed".to_owned()))),
+            FixtureToolkit::Electron => None,
+            FixtureToolkit::Xwayland => Some(Err(None)),
+        });
+        let names: Vec<_> = missing.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, ["qt", "electron", "xwayland"]);
+        assert_eq!(missing[0].1, "PySide6 is not installed");
+        assert_eq!(missing[1].1, "no admission result");
+        assert!(unavailable_toolkits(|_| Some(Ok(()))).is_empty());
+    }
+}

@@ -211,6 +211,28 @@ impl PrivateRoot {
         Ok(path)
     }
 
+    /// Creates a new owner-only file at `relative` for a child process to
+    /// write, such as a fixture's diagnostic output. An existing file is
+    /// refused rather than replaced.
+    pub fn create_file(&self, relative: impl AsRef<Path>) -> Result<fs::File, PrivateRootError> {
+        let path = self.resolve(relative.as_ref())?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| PrivateRootError(format!("{} has no parent", path.display())))?;
+        fs::create_dir_all(parent).map_err(|error| {
+            PrivateRootError(format!("failed to create {}: {error}", parent.display()))
+        })?;
+        protect_directory_chain(&self.path, parent)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|error| {
+                PrivateRootError(format!("failed to create {}: {error}", path.display()))
+            })
+    }
+
     pub fn scan_for_payloads(
         &self,
         payloads: &[(&str, &[u8])],
