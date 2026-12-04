@@ -222,7 +222,8 @@ desktop serves it as the old one did.
 6. Ground the next batch in fresh evidence. The Act result's own fresh
    post-action observation comes from bounded sampling and is grounding when
    it is present and shows the source the next batch needs; otherwise Observe
-   again. `completion_evidence` says whether the application settled.
+   again. `completion_evidence` says whether the application settled, and
+   of one source only (*What the frame evidence says*).
    Grounding goes stale: changed output layout, geometry or relevant focus, or
    a wait, invalidates coordinates planned before it, as does a Waldo report
    of stale geometry, focus or target state. Plan the next batch from the
@@ -235,6 +236,54 @@ desktop serves it as the old one did.
    releases the driving lease and any held input on every desktop you were
    driving. It closes no applications, removes no files and ends no desktop:
    a private desktop stays as you left it.
+
+## What the frame evidence says
+
+`completion_evidence.frame_state` describes one source, the one the result's
+observation shows: the source of the observation the batch cited or, where
+the batch held a `capture` action, the source its last `capture` named.
+After a batch holding an action that can change the screen, Waldo captures
+that source repeatedly for a bounded time and compares each frame with the
+one before it:
+
+- `settled`: the application's pixels changed and then held still.
+- `changing`: they were still changing when the time ran out, so the image
+  shows a change under way and `application_outcome` is `inconclusive`.
+- `cursor_only`: only the pointer's own image changed.
+- `unchanged`: no frame differed from the one it was compared with.
+
+`settle_deadline_reached` is true where Waldo sampled for the whole of that
+time without seeing a change settle.
+
+What `unchanged` tells you depends on where the comparison started:
+
+- **The result shows the source the batch cited.** The comparison starts
+  from the cited observation, so `unchanged` says the application's pixels
+  in that source are as that observation showed them: the batch changed
+  nothing visible there, or its effect has yet to appear.
+- **A `capture` made the result show another source.** The cited
+  observation is no frame of that source, so the comparison starts from the
+  first frame taken after the batch. `unchanged` then says only that the
+  source held still while Waldo watched it afterwards, and `settled` that
+  it was still changing after the batch and has stopped. Neither says what
+  the batch changed there: a change finished before that first frame is in
+  none of the frames compared. Judge that from the returned image, from a
+  non-visual check, or from a `frame_changed` predicate in `verification`
+  that names an earlier observation of that same source, where you hold
+  one. With observation 52 taken of window 16 and the batch planned from
+  observation 55 of the output, that is
+  `{"observation_id":55,"actions":[{"type":"pointer_click","position":{"x":3600,"y":250},"button":"primary","count":1},{"type":"capture","source":{"type":"window","window_id":"16"}}],"verification":[{"type":"frame_changed","from":52}]}`.
+  A `frame_changed` in `verification` that names an observation of any
+  other source, as observation 55 is here, has the batch refused whole
+  with `invalid_request` before anything runs.
+- **The batch held no action that can change the screen**, only waits,
+  clipboard actions and captures. Waldo takes one frame and compares
+  nothing, so `unchanged` reports no comparison, not a screen that stayed
+  as it was. The same holds where the result carries no observation.
+
+In none of these does `unchanged` show that the application finished what
+the batch asked: an application that has not yet begun to respond looks
+the same.
 
 ## Action shapes
 
@@ -265,9 +314,11 @@ action:
 - holding a button is a pair of
   `{"type":"pointer_button","button":"primary","state":"pressed"}` and
   `{"type":"pointer_button","button":"primary","state":"released"}` around
-  the movement between them; a drag in one declared action is
+  the movement between them; a drag in one declared action, which Waldo
+  moves steadily from one end to the other, is
   `{"type":"pointer_drag","from":{"x":300,"y":400},"to":{"x":520,"y":400},"button":"primary","duration_ms":400}`;
-  a continuous path that visits its points in order over its duration is
+  a path sends the pointer to each of its points in order, evenly spaced in
+  time over its duration, and adds no movement between them:
   `{"type":"pointer_path","points":[{"x":300,"y":400},{"x":360,"y":380},{"x":420,"y":400}],"duration_ms":300}`;
 - a scroll run is `{"type":"scroll","delta":{"x":0,"y":-120}}`, in
   logical pixels along each axis; positive values scroll down and to the
@@ -314,10 +365,10 @@ action:
 - capture accepts only its source:
   `{"type":"capture","source":{"type":"window","window_id":"16"}}`.
 
-Predicates go in `verification` or inside a `wait`, never in `actions`:
-frame-change verification names the observation it compares against, the
-same identifier supplied as `observation_id` —
-`{"type":"frame_changed","from":55}`; the others are
+Predicates go in `verification` or inside a `wait`, never in `actions`.
+Frame-change verification names a retained observation of the source the
+result will show (*What the frame evidence says*):
+`{"type":"frame_changed","from":55}`. The other predicates are
 `{"type":"element_exists","element":"element-17"}`,
 `{"type":"window_exists","window_id":"16"}`,
 `{"type":"focused_window","window_id":"16"}` and
@@ -341,18 +392,30 @@ the point where the one before ended. A drag becomes a button held around
 such paths, because successive `pointer_drag` actions would release the
 button between them. Keep the whole gesture in one batch: a button still
 held when a batch ends is released if the driving lease lapses before the
-next one, which takes only a short time without an Act. A ninety-second drag
-is
+next one, which takes only a short time without an Act.
+
+Those paths carry the movement `pointer_drag` would have made for you. A
+path sends the pointer to its first point at once and to each later point
+after an equal interval, `duration_ms` divided by the number of gaps
+between its points, and does not move it between them. A path given only
+its two ends therefore holds the pointer still for its whole duration and
+then jumps. So give each path intermediate points, no farther apart than
+the application may see the pointer jump, and for an even speed keep the
+same distance and the same interval between points from one path to the
+next. A ninety-second drag that moves 40 logical pixels every ten seconds is
 
 ```json
 {"observation_id":55,"actions":[
   {"type":"pointer_move_absolute","position":{"x":300,"y":400}},
   {"type":"pointer_button","button":"primary","state":"pressed"},
-  {"type":"pointer_path","points":[{"x":300,"y":400},{"x":520,"y":400}],"duration_ms":60000},
-  {"type":"pointer_path","points":[{"x":520,"y":400},{"x":630,"y":400}],"duration_ms":30000},
+  {"type":"pointer_path","points":[{"x":300,"y":400},{"x":340,"y":400},{"x":380,"y":400},{"x":420,"y":400},{"x":460,"y":400},{"x":500,"y":400},{"x":540,"y":400}],"duration_ms":60000},
+  {"type":"pointer_path","points":[{"x":540,"y":400},{"x":580,"y":400},{"x":620,"y":400},{"x":660,"y":400}],"duration_ms":30000},
   {"type":"pointer_button","button":"primary","state":"released"}
 ],"verification":[]}
 ```
+
+A drag the application must see as continuous takes closer points, and so
+more of them in each path.
 
 **A longer wait** is repeated across batches. When a wait's timeout passes
 with its predicate still false, its receipt is `failed` with `wait_failed`
