@@ -53,6 +53,10 @@ pub(super) struct Runtime {
     compositor: Option<Compositor>,
     bus: Option<Child>,
     supervisor: Option<(Child, ChildStdin)>,
+    /// The `PATH` the user manager's tools are found on, where a test
+    /// stands in for one of them.
+    #[cfg(test)]
+    manager_path: Option<std::ffi::OsString>,
 }
 
 impl Runtime {
@@ -70,7 +74,19 @@ impl Runtime {
             compositor: None,
             bus: None,
             supervisor: None,
+            #[cfg(test)]
+            manager_path: None,
         }
+    }
+
+    fn manager_command(&self, program: &str) -> Command {
+        #[cfg(test)]
+        if let Some(path) = &self.manager_path {
+            let mut command = manager_command(program);
+            command.env("PATH", path);
+            return command;
+        }
+        manager_command(program)
     }
 
     fn start_scope(
@@ -78,7 +94,7 @@ impl Runtime {
         program: &str,
         arguments: impl IntoIterator<Item = impl AsRef<OsStr>>,
     ) -> Result<(), StartError> {
-        let mut supervisor = manager_command("systemd-run");
+        let mut supervisor = self.manager_command("systemd-run");
         supervisor
             .args([
                 "--user",
@@ -275,7 +291,7 @@ impl Runtime {
 
     pub(super) fn attach(&self, pid: u32) -> io::Result<()> {
         checked(
-            manager_command("busctl")
+            self.manager_command("busctl")
                 .args([
                     "--user",
                     "--timeout=5s",
@@ -468,31 +484,36 @@ impl Runtime {
         process_error(program, detail)
     }
 
-    pub(super) fn end(mut self) -> Option<String> {
+    pub(super) fn end(mut self) -> Ending {
         self.close()
     }
 
-    fn close(&mut self) -> Option<String> {
+    fn close(&mut self) -> Ending {
         self.close_with_timeout(SUPERVISOR_STOP_TIMEOUT)
     }
 
-    fn close_with_timeout(&mut self, timeout: Duration) -> Option<String> {
-        let (mut supervisor, keep_open) = self.supervisor.take()?;
+    fn close_with_timeout(&mut self, timeout: Duration) -> Ending {
+        let Some((mut supervisor, keep_open)) = self.supervisor.take() else {
+            return Ending::default();
+        };
         if let Some(compositor) = &self.compositor {
             compositor.request_stop();
         }
         drop(keep_open);
         let stopped = wait_for_exit(&mut supervisor, Instant::now() + timeout);
-        let mut limitation = match &stopped {
-            Ok(status) if status.success() => None,
-            Ok(status) => Some(format!(
-                "the private desktop's supervisor exited with {status}"
-            )),
-            Err(error) => Some(format!(
-                "could not wait for the private desktop's supervisor: {error}"
-            )),
+        let mut ending = Ending {
+            supervisor: match &stopped {
+                Ok(status) if status.success() => None,
+                Ok(status) => Some(format!(
+                    "the private desktop's supervisor exited with {status}"
+                )),
+                Err(error) => Some(format!(
+                    "could not wait for the private desktop's supervisor: {error}"
+                )),
+            },
+            unended: None,
         };
-        let scope_stopped = if limitation.is_none() {
+        let scope_stopped = if ending.supervisor.is_none() {
             true
         } else {
             if stopped.is_err() {
@@ -502,10 +523,7 @@ impl Runtime {
             match self.stop_abandoned_scope() {
                 Ok(()) => true,
                 Err(error) => {
-                    append_limitation(
-                        &mut limitation,
-                        format!("could not stop {}: {error}", self.scope),
-                    );
+                    ending.leave(format!("could not stop {}: {error}", self.scope));
                     false
                 }
             }
@@ -513,32 +531,24 @@ impl Runtime {
         if let Some(mut compositor) = self.compositor.take()
             && let Err(error) = compositor.finish(scope_stopped)
         {
-            let detail = format!("could not finish the private desktop's compositor: {error}");
-            append_limitation(&mut limitation, detail);
+            ending.leave(format!(
+                "could not finish the private desktop's compositor: {error}"
+            ));
         }
         if let Some(mut bus) = self.bus.take() {
             if let Err(error) = bus.kill()
                 && error.kind() != io::ErrorKind::InvalidInput
             {
-                append_limitation(
-                    &mut limitation,
-                    format!("could not end the private session bus: {error}"),
-                );
+                ending.leave(format!("could not end the private session bus: {error}"));
             }
             if let Err(error) = wait_for_exit(&mut bus, Instant::now() + Duration::from_secs(1)) {
-                append_limitation(
-                    &mut limitation,
-                    format!("could not reap the private session bus: {error}"),
-                );
+                ending.leave(format!("could not reap the private session bus: {error}"));
             }
         }
         if let Err(error) = remove_runtime_directory(&self.directory) {
-            append_limitation(
-                &mut limitation,
-                format!("could not remove the runtime directory: {error}"),
-            );
+            ending.leave(format!("could not remove the runtime directory: {error}"));
         }
-        limitation
+        ending
     }
 
     fn stop_abandoned_scope(&self) -> io::Result<()> {
@@ -547,7 +557,8 @@ impl Runtime {
         {
             return Ok(());
         }
-        let output = manager_command("timeout")
+        let output = self
+            .manager_command("timeout")
             .args([
                 "--kill-after=1s",
                 "7s",
@@ -593,11 +604,37 @@ fn kill_scope(group: &Path, deadline: Instant) -> io::Result<()> {
     }
 }
 
-fn append_limitation(limitation: &mut Option<String>, detail: String) {
-    *limitation = Some(match limitation.take() {
-        Some(earlier) => format!("{earlier}; {detail}"),
-        None => detail,
-    });
+/// What ending a runtime found: a supervisor that did not end cleanly, and
+/// apart from that, what could not be ended or removed and so stays behind.
+#[derive(Debug, Default)]
+pub(super) struct Ending {
+    supervisor: Option<String>,
+    unended: Option<String>,
+}
+
+impl Ending {
+    fn leave(&mut self, detail: String) {
+        self.unended = Some(match self.unended.take() {
+            Some(earlier) => format!("{earlier}; {detail}"),
+            None => detail,
+        });
+    }
+
+    /// Whether a process, the scope or the runtime directory outlived the
+    /// end. A supervisor that failed behind a desktop that was then ended
+    /// in full leaves nothing.
+    pub(super) fn left_behind(&self) -> bool {
+        self.unended.is_some()
+    }
+
+    /// Everything that went wrong, or `None` when the runtime ended cleanly.
+    pub(super) fn problems(&self) -> Option<String> {
+        match (&self.supervisor, &self.unended) {
+            (None, None) => None,
+            (Some(only), None) | (None, Some(only)) => Some(only.clone()),
+            (Some(supervisor), Some(unended)) => Some(format!("{supervisor}; {unended}")),
+        }
+    }
 }
 
 fn wait_for_exit(child: &mut Child, deadline: Instant) -> io::Result<ExitStatus> {
@@ -700,7 +737,7 @@ fn read_supervisor_ready(stdout: &mut ChildStdout, deadline: Instant) -> io::Res
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        if let Some(error) = self.close() {
+        if let Some(error) = self.close().problems() {
             eprintln!("Waldo private desktop cleanup: {error}");
         }
     }
@@ -741,18 +778,28 @@ pub(super) fn check_accessibility_service(bus_config: Option<&Path>) -> Accessib
         .start_scope("sleep", ["infinity"])
         .and_then(|()| runtime.start_scope_process())
         .and_then(|()| runtime.start_session_bus(None, bus_config));
-    let unended = runtime.end();
-    let limitation = match (answered, &unended) {
+    accessibility_check(answered, &runtime.end())
+}
+
+/// What a check found, from whether the accessibility service answered and
+/// what ending the check's runtime found. A check that ended in full is
+/// worth asking again even where its supervisor failed.
+fn accessibility_check<T>(answered: Result<T, StartError>, ending: &Ending) -> AccessibilityCheck {
+    let left_behind = ending.left_behind();
+    let limitation = match (answered, ending.problems()) {
         (Err(error), _) => Some(error.to_string()),
-        (Ok(_), Some(unended)) => Some(format!(
-            "the accessibility check could not end what it started: {unended}"
+        (Ok(_), Some(problems)) if left_behind => Some(format!(
+            "the accessibility check could not end what it started: {problems}"
+        )),
+        (Ok(_), Some(problems)) => Some(format!(
+            "the accessibility check answered but ended badly: {problems}"
         )),
         (Ok(_), None) => None,
     };
     AccessibilityCheck {
         limitation: limitation
             .map(|reason| format!("a private desktop needs a working AT-SPI service: {reason}")),
-        left_behind: unended.is_some(),
+        left_behind,
     }
 }
 
@@ -830,9 +877,10 @@ mod tests {
     };
 
     use super::{
-        AccessibilityCheck, NIRI_CONFIG, Runtime, check_accessibility_service,
-        spawn_ready_supervisor,
+        AccessibilityCheck, Ending, NIRI_CONFIG, Runtime, accessibility_check,
+        check_accessibility_service, spawn_ready_supervisor,
     };
+    use crate::StartError;
 
     /// The scopes and runtime directories of accessibility checks this
     /// process ran that are still present.
@@ -902,6 +950,72 @@ mod tests {
         assert!(limitation.contains("org.a11y.Bus"), "{limitation}");
         assert!(!unanswered.left_behind);
         assert_eq!(checks_left(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_failed_supervisor_behind_a_desktop_that_ended_in_full_leaves_nothing() {
+        use std::process::Stdio;
+
+        let root = nix::unistd::mkdtemp(&std::env::temp_dir().join("waldo-end-XXXXXX")).unwrap();
+        let directory = root.join("desktop");
+        fs::create_dir(&directory).unwrap();
+        let mut runtime = Runtime::new(directory.clone());
+        // A supervisor that fails as it is told to stop, over a scope the
+        // kernel has already emptied and removed.
+        runtime.scope_group = Some(root.join("removed-group"));
+        let mut supervisor = Command::new("sh")
+            .args(["-c", "read -r _; exit 3"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let keep_open = supervisor.stdin.take().unwrap();
+        runtime.supervisor = Some((supervisor, keep_open));
+
+        let ending = runtime.end();
+        let removed = !directory.exists();
+        fs::remove_dir_all(root).unwrap();
+        assert!(removed);
+        assert!(!ending.left_behind());
+        let problems = ending.problems().unwrap();
+        assert!(
+            problems.contains("exited with exit status: 3"),
+            "{problems}"
+        );
+    }
+
+    #[test]
+    fn an_accessibility_check_counts_only_what_its_end_could_not_remove_as_left_behind() {
+        let failed_supervisor = Ending {
+            supervisor: Some("the private desktop's supervisor exited with 1".to_owned()),
+            unended: None,
+        };
+        let check = accessibility_check(Ok(()), &failed_supervisor);
+        assert!(!check.left_behind);
+        let limitation = check.limitation.unwrap();
+        assert!(limitation.contains("ended badly"), "{limitation}");
+        assert!(limitation.contains("exited with 1"), "{limitation}");
+
+        let mut unended = Ending::default();
+        unended.leave("could not remove the runtime directory: busy".to_owned());
+        let check = accessibility_check(Ok(()), &unended);
+        assert!(check.left_behind);
+        let limitation = check.limitation.unwrap();
+        assert!(
+            limitation.contains("could not end what it started"),
+            "{limitation}"
+        );
+
+        let refused: Result<(), _> = Err(StartError::Process {
+            program: super::ACCESSIBILITY_BUS,
+            detail: "org.a11y.Bus was not provided".to_owned(),
+        });
+        let check = accessibility_check(refused, &failed_supervisor);
+        assert!(!check.left_behind);
+        assert!(check.limitation.unwrap().contains("org.a11y.Bus"));
+
+        let check = accessibility_check(Ok(()), &Ending::default());
+        assert_eq!(check.limitation, None);
+        assert!(!check.left_behind);
     }
 
     #[test]
@@ -1011,49 +1125,120 @@ rm() {{
         assert!(detail.contains("compositor fixture diagnostic"), "{detail}");
     }
 
+    /// A `PATH` on which `systemctl` answers nothing, as from a user
+    /// manager that has stalled, while the rest of the manager's tools are
+    /// the real ones.
+    fn stalled_manager_path(root: &Path) -> std::ffi::OsString {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tools = root.join("stalled-manager");
+        fs::create_dir(&tools).unwrap();
+        let systemctl = tools.join("systemctl");
+        fs::write(&systemctl, "#!/bin/sh\nexec sleep 60\n").unwrap();
+        fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut path = tools.into_os_string();
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        path
+    }
+
+    /// Starts a scope holding one sleeping process and returns its
+    /// `cgroup.events`, which it checks is populated.
+    fn start_sleeping_scope(runtime: &mut Runtime) -> std::path::PathBuf {
+        runtime.start_scope("sleep", ["60"]).unwrap();
+        runtime.start_scope_process().unwrap();
+        let group = fs::read_to_string(runtime.directory.join("scope-group")).unwrap();
+        let events = Path::new("/sys/fs/cgroup")
+            .join(group.trim().strip_prefix('/').unwrap())
+            .join("cgroup.events");
+        assert!(
+            fs::read_to_string(&events)
+                .unwrap()
+                .lines()
+                .any(|line| line == "populated 1")
+        );
+        events
+    }
+
+    fn assert_emptied(events: &Path) {
+        match fs::read_to_string(events) {
+            Ok(contents) => assert!(
+                contents.lines().any(|line| line == "populated 0"),
+                "{contents}"
+            ),
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
+        }
+    }
+
     #[test]
     #[ignore = "requires a systemd user manager with cgroup v2"]
     fn a_dead_or_stalled_supervisor_leaves_no_scope_or_runtime_directory() {
         use nix::{
+            errno::Errno,
             sys::signal::{Signal, kill},
             unistd::Pid,
         };
 
         let root =
             nix::unistd::mkdtemp(&std::env::temp_dir().join("waldo-recover-XXXXXX")).unwrap();
-        for signal in [Signal::SIGKILL, Signal::SIGSTOP] {
-            let directory = root.join(format!("desktop-{signal}"));
+        let stalled = stalled_manager_path(&root);
+        // With the scope's group known, the kernel empties it while the
+        // user manager answers nothing. Without it, the manager is asked.
+        for (signal, group_kept) in [
+            (Signal::SIGKILL, true),
+            (Signal::SIGSTOP, true),
+            (Signal::SIGKILL, false),
+            (Signal::SIGSTOP, false),
+        ] {
+            let directory = root.join(format!("desktop-{signal}-{group_kept}"));
             let mut runtime = Runtime::new(directory.clone());
-            runtime.start_scope("sleep", ["60"]).unwrap();
-            runtime.start_scope_process().unwrap();
-
-            let group = fs::read_to_string(directory.join("scope-group")).unwrap();
-            let events = Path::new("/sys/fs/cgroup")
-                .join(group.trim().strip_prefix('/').unwrap())
-                .join("cgroup.events");
-            assert!(
-                fs::read_to_string(&events)
-                    .unwrap()
-                    .lines()
-                    .any(|line| line == "populated 1")
-            );
-
-            fs::remove_file(directory.join("scope-group")).unwrap();
-            let (supervisor, _) = runtime.supervisor.as_ref().unwrap();
-            kill(Pid::from_raw(supervisor.id().try_into().unwrap()), signal).unwrap();
-            let detail = runtime
-                .close_with_timeout(Duration::from_millis(200))
-                .unwrap();
-            assert!(detail.contains("supervisor"), "{detail}");
-            assert!(!directory.exists());
-            match fs::read_to_string(events) {
-                Ok(contents) => assert!(
-                    contents.lines().any(|line| line == "populated 0"),
-                    "{contents}"
-                ),
-                Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
+            if group_kept {
+                runtime.manager_path = Some(stalled.clone());
             }
+            let events = start_sleeping_scope(&mut runtime);
+            if !group_kept {
+                fs::remove_file(directory.join("scope-group")).unwrap();
+            }
+
+            let (supervisor, _) = runtime.supervisor.as_ref().unwrap();
+            let supervisor = Pid::from_raw(supervisor.id().try_into().unwrap());
+            kill(supervisor, signal).unwrap();
+            let started = Instant::now();
+            let ending = runtime.close_with_timeout(Duration::from_millis(200));
+            let case = format!("{signal} with the group kept: {group_kept}");
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "{case}: took {:?}",
+                started.elapsed()
+            );
+            let problems = ending.problems().unwrap();
+            assert!(problems.contains("supervisor"), "{case}: {problems}");
+            assert!(!ending.left_behind(), "{case}: {problems}");
+            assert_eq!(kill(supervisor, None), Err(Errno::ESRCH), "{case}");
+            assert!(!directory.exists(), "{case}");
+            assert_emptied(&events);
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a systemd user manager with cgroup v2"]
+    fn the_supervisor_empties_its_scope_when_the_user_manager_stalls() {
+        let root =
+            nix::unistd::mkdtemp(&std::env::temp_dir().join("waldo-stalled-XXXXXX")).unwrap();
+        let directory = root.join("desktop");
+        let mut runtime = Runtime::new(directory.clone());
+        runtime.manager_path = Some(stalled_manager_path(&root));
+        let events = start_sleeping_scope(&mut runtime);
+
+        // The supervisor's own stop outlasts its bound on the manager and
+        // falls back to the kernel, inside the controller's wait for it.
+        let started = Instant::now();
+        let ending = runtime.close();
+        assert_eq!(ending.problems(), None);
+        assert!(started.elapsed() < super::SUPERVISOR_STOP_TIMEOUT);
+        assert!(!directory.exists());
+        assert_emptied(&events);
         fs::remove_dir_all(root).unwrap();
     }
 
