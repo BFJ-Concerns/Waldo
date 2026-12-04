@@ -31,6 +31,12 @@ consequence is not already authorised. Split a batch at a consequential
 boundary — sending, paying, deleting, publishing, anything the operator has not
 already authorised — so the approval can be obtained before that step runs.
 
+Guidance needed only at a particular moment is in files beside this one,
+each named below, where it applies, by its path from this skill's directory:
+read it at that point, before you act. Where this skill reached you as an
+MCP resource and not as a file, each of them is a resource beside it: put
+its path in place of `SKILL.md` in this skill's URI.
+
 ## Naming the desktop
 
 Query and Observe say which desktop they mean in a `desktop` field. Name it in
@@ -57,104 +63,41 @@ desktop that reported them and mean nothing on another.
 
 ### When your private desktop cannot serve the task
 
-A request naming `private` can fail, and its error says why. Not every
-installation can run a private desktop: where this one cannot, the request
-is refused with what is missing, and `capabilities.private_desktop` in a
-Query of the live desktop reports the same; that Query only reads, and
-disturbs nothing of the operator's. And on an installation that can run
-one, a desktop can still fail while it is starting, which the capability
-does not show.
-
-A private desktop that is running can still lack something the task needs,
-as *Applications you launch* explains: one that does not serve X11 cannot
-run a program that has no Wayland support, and an application launched into
-one has none of the operator's settings or logins.
+A request naming `private` can fail, and its error says why. A private
+desktop that is running can still lack something the task needs: one that
+does not serve X11 cannot run a program that has no Wayland support, and an
+application launched into one has none of the operator's settings or logins.
 
 In each of these cases the task does not move to the live desktop on your own
 decision: acting there takes over the operator's screen, pointer, keyboard
 focus and clipboard, perhaps while they are using them, so whether the task
-is worth that is theirs to say.
-
-Nor is the live desktop offered for work that nothing has shown it can do.
-It has capabilities of its own, and what your private desktop lacks it may
-lack as well: X11 on either desktop rests on the same programs on the
-machine. So where the task needs a program with no Wayland support, Query
-the live desktop, `{"include_windows":false,"desktop":{"type":"live"}}`,
-and read `capabilities.x11` in the result before you offer the live
-desktop, and before you move there on authority the operator gave in
-advance. That Query only reads, so it needs no authority from them. With
-`available` false, or where the Query fails, nothing shows the program
-would run there: tell the operator what Waldo reported of each desktop, and
-leave the live desktop unoffered and unused, because moving there would
-cost them their desktop for a program that exits at start.
-
-Where the live desktop's `capabilities.x11` is available, or the task does
-not depend on X11, tell the operator what Waldo reported and
-that the task can be done on their live desktop if they want it there, and
-work there once they say so. They have already said so when their request,
-or a standing instruction of theirs, put the work on their own desktop or
-allowed the live desktop where a private one cannot do the work.
+is worth that is theirs to say. Nor is the live desktop offered for work that
+nothing has shown it can do. Read
+`references/private-desktop-cannot-serve.md` before you tell the operator,
+and before you offer the live desktop or move there on authority they gave
+in advance: it says what to check on the live desktop first, what to report,
+and what counts as their having already said so.
 
 ### When your private desktop ends
 
 A private desktop can end while the task still needs it: its compositor can
 stop, the operator can end it, or Waldo ends it after a long time unused.
-Everything launched in it ends with it.
+Everything launched in it ends with it. You find out in one of two ways:
 
-You find out from a refusal. From the moment the desktop stops, or Waldo
-begins closing it, a request naming it by its `desktop_id` answers
-`unknown_desktop`, and Query's `desktops` no longer lists it. A request sent
-just as the compositor stops may fail with a retryable `backend_failure`
-first: repeat it. An Act names no desktop, so it fails as ordinary staleness
-does, with `stale_observation`; when the Observe you send next answers
-`unknown_desktop`, the desktop has ended rather than changed.
+- **A refusal.** A request naming the desktop by its `desktop_id` answers
+  `unknown_desktop`, or one sent just as the compositor stops fails with a
+  retryable `backend_failure`: repeat that one.
+- **A stale Act.** An Act names no desktop, so it fails as ordinary
+  staleness does, with `stale_observation`; when the Observe you send next
+  answers `unknown_desktop`, the desktop has ended rather than changed.
 
-Then start a new private desktop with a Query naming `private`, the one time
-`private` is sent again, and keep the new `desktop_id` to name the new desktop
-by. That Query can itself be refused for a short while. Waldo looks for
-stopped desktops about every half minute and begins closing each one it
-finds, and until it has begun closing yours, `private` may fail with
-`unknown_desktop`, marked retryable, saying "your private desktop N has
-ended". Repeat the Query every several seconds. The refusal stops as soon as
-the closing has begun, so it seldom lasts longer than that half minute, and a
-closing that is slow to finish does not prolong it. A refusal that has lasted
-a couple of minutes means the closing has not begun: tell the operator what
-Waldo reported. They can begin it from their shell with
-`waldo end-desktop <desktop_id>`. That command answers `unknown_desktop` for a
-desktop whose closing has already begun, by Waldo's own check or by an
-earlier command, so that answer means the desktop has ended, not that ending
-it failed: repeat your Query.
-
-The new desktop is empty, and nothing carries over. The applications, windows
-and unsaved input of the old desktop are gone, with every file saved under
-its home (*Applications you launch*), and its observations and identifiers
-mean nothing on the new one. Waldo ends every process launched in a desktop
-it closes, so drop those processes from your launch record and do not signal
-them, now or at clean-up: a process identifier you recorded may by then
-belong to another program. The files and directories you recorded are still
-yours to delete. Launch the applications again with the new `desktop_id`, and
-redo the work that existed only in the old desktop.
-
-Because the new desktop can answer before Waldo has finished ending the old
-one's processes, one of them may for a short while still hold something that
-lies outside the desktop, such as a network port or a lock on a file. Waldo
-is ending it. If an application you launch again fails on something the old
-one held, wait several seconds and launch it again.
-
-One kind of step is not simply redone: an act that would happen a second
-time if repeated — a form submitted, a message sent, an order placed — and
-that was in flight when the desktop ended, so that nothing reached you
-showing whether it took effect. Look first for evidence the desktop's end
-did not destroy: a file, the application's own record once it is open
-again, a confirmation the service sent. Where that settles it, go on from
-what it shows. Where it does not, leave the act unrepeated, tell the
-operator what you sent and that you cannot tell whether it took effect, ask
-whether to send it again, and wait for their answer; telling them and going
-straight on is not asking. The exception is a request of theirs that
-already says what to do when an outcome cannot be known.
-
-A desktop ending does not move the task to the live desktop: the new private
-desktop serves it as the old one did.
+On either sign, read `references/private-desktop-ended.md` before your next
+request: it says how to start a new private desktop, how long to repeat a
+refused Query, and how to carry on there. Whatever it leads to, two things
+hold. The task does not move to the live desktop. And an act that would
+happen a second time if repeated — a form submitted, a message sent, an
+order placed — is not sent again on a guess when the desktop ended before
+anything showed whether it took effect.
 
 ## Control loop
 
@@ -181,8 +124,8 @@ desktop serves it as the old one did.
    and a visible foreground window whose Query `capture` is available is
    `{"source":{"type":"window","window_id":"16"},"include_accessibility":true,"desktop":{"type":"live"}}`.
    Accessibility element handles exist only in an observation taken with
-   `include_accessibility` true; *Accessibility elements* says how to read
-   and use them. The returned observation identifier,
+   `include_accessibility` true; `references/accessibility-elements.md` says
+   how to read and use them. The returned observation identifier,
    geometry, focus, target identity and image are one grounding record, and it
    belongs to the connection that requested it.
    - Images are already oriented to the logical desktop: `coordinates.transform`
@@ -291,35 +234,11 @@ The tool's input schema (also published by `waldo schema`) is the authority
 when an example and a guess disagree. Every variant below is a literal, valid
 action:
 
-- a compositor focus action is
-  `{"type":"window","window_id":"8","operation":{"type":"focus"}}`;
-  closing a window is `{"type":"window","window_id":"8","operation":{"type":"close"}}`,
-  resizing keeps `width` and `height`, in logical pixels, inside the
-  operation:
-  `{"type":"window","window_id":"20","operation":{"type":"set_size","width":420,"height":380}}`,
-  and a window moves with
-  `{"type":"window","window_id":"20","operation":{"type":"move_to_workspace","workspace_id":2}}`
-  or `{"type":"window","window_id":"20","operation":{"type":"move_to_output","output":"DP-2"}}`;
-- a workspace action has the same shape:
-  `{"type":"workspace","workspace_id":1,"operation":{"type":"focus"}}` or
-  `{"type":"workspace","workspace_id":1,"operation":{"type":"move_to_output","output":"DP-2"}}`;
-- absolute pointer movement is
-  `{"type":"pointer_move_absolute","position":{"x":3600,"y":250}}`;
-  relative movement is
-  `{"type":"pointer_move_relative","delta":{"x":40,"y":-10}}`; a primary
-  click is
+- a primary click is
   `{"type":"pointer_click","position":{"x":3600,"y":250},"button":"primary","count":1}`
   (`count` 2 double-clicks; buttons are `primary`, `secondary`, `middle`,
-  `back`, `forward`);
-- holding a button is a pair of
-  `{"type":"pointer_button","button":"primary","state":"pressed"}` and
-  `{"type":"pointer_button","button":"primary","state":"released"}` around
-  the movement between them; a drag in one declared action, which Waldo
-  moves steadily from one end to the other, is
-  `{"type":"pointer_drag","from":{"x":300,"y":400},"to":{"x":520,"y":400},"button":"primary","duration_ms":400}`;
-  a path sends the pointer to each of its points in order, evenly spaced in
-  time over its duration, and adds no movement between them:
-  `{"type":"pointer_path","points":[{"x":300,"y":400},{"x":360,"y":380},{"x":420,"y":400}],"duration_ms":300}`;
+  `back`, `forward`), and absolute pointer movement is
+  `{"type":"pointer_move_absolute","position":{"x":3600,"y":250}}`;
 - a scroll run is `{"type":"scroll","delta":{"x":0,"y":-120}}`, in
   logical pixels along each axis; positive values scroll down and to the
   right;
@@ -328,42 +247,35 @@ action:
   automatic text targets the focused element and has no element field:
   `{"type":"text","text":"Waldo 42!","route":"automatic"}` (routes are
   `automatic`, `accessibility`, `clipboard_paste` and `virtual_keyboard`);
-  a chord is `{"type":"key_chord","keys":["ctrl","a"]}`, and a single key
-  held or released on its own is
-  `{"type":"key","key":"shift","state":"pressed"}` then
-  `{"type":"key","key":"shift","state":"released"}` — key names are keysym
-  names (`Return`, `Escape`, `F5`, `a`) or the aliases `ctrl`, `shift`,
-  `alt`, `altgr`, `super`, `enter`, `esc`, `backspace`, `tab`, `space`, `delete`,
-  the arrows and `home`, `end`, `pageup`, `pagedown`;
+- a chord is `{"type":"key_chord","keys":["ctrl","a"]}` — key names are
+  keysym names (`Return`, `Escape`, `F5`, `a`) or the aliases `ctrl`,
+  `shift`, `alt`, `altgr`, `super`, `enter`, `esc`, `backspace`, `tab`,
+  `space`, `delete`, the arrows and `home`, `end`, `pageup`, `pagedown`;
+- a compositor focus action is
+  `{"type":"window","window_id":"8","operation":{"type":"focus"}}`;
+  closing a window is `{"type":"window","window_id":"8","operation":{"type":"close"}}`,
+  and resizing keeps `width` and `height`, in logical pixels, inside the
+  operation:
+  `{"type":"window","window_id":"20","operation":{"type":"set_size","width":420,"height":380}}`;
 - an accessibility action names `"element"` and nests its operation:
   `{"type":"accessibility","element":"element-9","operation":{"type":"invoke","action":"Click"}}`;
-  the other operations are
-  `{"type":"accessibility","element":"element-9","operation":{"type":"set_text","text":"Waldo"}}`,
-  `{"type":"accessibility","element":"element-9","operation":{"type":"set_value","value":"42"}}`,
-  `{"type":"accessibility","element":"element-9","operation":{"type":"focus"}}` and
-  `{"type":"accessibility","element":"element-9","operation":{"type":"select"}}`;
-- clipboard reads and writes name MIME types and carry data as base64:
-  `{"type":"clipboard_read","mime_type":"text/plain"}`,
-  `{"type":"clipboard_write","mime_type":"text/plain","data_base64":"V2FsZG8="}`,
-  and one logical offer with several representations is
-  `{"type":"clipboard_write_offer","representations":[{"mime_type":"text/plain","data_base64":"V2FsZG8="},{"mime_type":"text/html","data_base64":"PGI+V2FsZG88L2I+"}]}`.
-  They act on the clipboard of the batch's desktop: a private desktop's own,
-  or on the live desktop the operator's;
-- temporary clipboard use brackets its writes with a preservation guard, which
-  is how the operator's clipboard survives work on the live desktop:
-  `{"type":"clipboard_preserve"}` snapshots the desktop's current offer
-  and its receipt's `output.preservation_id` names the guard; afterwards
-  `{"type":"clipboard_restore","preservation_id":3}` puts the exact prior
-  offer back, or `{"type":"clipboard_keep","preservation_id":3}` releases
-  the guard leaving the new contents in place. One guard exists per
-  driving session: a second `clipboard_preserve` while one is active is
-  refused, and a batch that preserved without restoring or keeping
-  leaves the guard for the next batch to restore or keep;
 - a wait names `"predicate"`, whose accessibility handle is also called
   `"element"`:
-  `{"type":"wait","predicate":{"type":"element_state","element":"element-17","state":"focused","present":true},"timeout_ms":500}`;
-- capture accepts only its source:
-  `{"type":"capture","source":{"type":"window","window_id":"16"}}`.
+  `{"type":"wait","predicate":{"type":"element_state","element":"element-17","state":"focused","present":true},"timeout_ms":500}`.
+
+The other variants are in `references/action-shapes.md`. Read it before
+sending one, because a guessed shape is refused: `pointer_move_relative`,
+`pointer_button` for a held button, `pointer_drag`, `pointer_path`, `key`
+for one key held or released, the window operations `move_to_workspace` and
+`move_to_output`, `workspace`, the accessibility operations `set_text`,
+`set_value`, `focus` and `select`, `capture`, and the `clipboard_` actions
+that read and write the clipboard and put the operator's back after
+temporary use on the live desktop.
+
+A drag's or path's `duration_ms` and a wait's `timeout_ms` are each at most
+60000, and a batch holding a larger value is refused whole with
+`invalid_request` before any of its actions runs. For a gesture or a wait
+that must last longer, read `references/long-gestures-and-waits.md`.
 
 Predicates go in `verification` or inside a `wait`, never in `actions`.
 Frame-change verification names a retained observation of the source the
@@ -373,148 +285,12 @@ result will show (*What the frame evidence says*):
 `{"type":"window_exists","window_id":"16"}`,
 `{"type":"focused_window","window_id":"16"}` and
 `{"type":"process_exited","pid":4242}`. The two element predicates have
-requirements of their own, under *Element predicates*.
+requirements of their own: read `references/accessibility-elements.md`
+before you send one.
 Every action variant is a `type` tag with its own fields. There is no
 `focus_window` variant, no generic `pointer` action with a nested
 operation, no action that launches a program, and no `target`, `handle`,
 `condition`, `desktop` or `include_accessibility` field on an action.
-
-### Gestures and waits longer than a minute
-
-A drag's or path's `duration_ms` and a wait's `timeout_ms` are each at most
-60000. A batch holding a larger value is refused whole with
-`invalid_request` before any of its actions runs, so none of it has
-happened: send it again within the limit.
-
-**A longer gesture** is one batch of successive actions, each within the
-limit. A path continues as further `pointer_path` actions, each beginning at
-the point where the one before ended. A drag becomes a button held around
-such paths, because successive `pointer_drag` actions would release the
-button between them. Keep the whole gesture in one batch: a button still
-held when a batch ends is released if the driving lease lapses before the
-next one, which takes only a short time without an Act.
-
-Those paths carry the movement `pointer_drag` would have made for you. A
-path sends the pointer to its first point at once and to each later point
-after an equal interval, `duration_ms` divided by the number of gaps
-between its points, and does not move it between them. A path given only
-its two ends therefore holds the pointer still for its whole duration and
-then jumps. So give each path intermediate points, no farther apart than
-the application may see the pointer jump, and for an even speed keep the
-same distance and the same interval between points from one path to the
-next. A ninety-second drag that moves 40 logical pixels every ten seconds is
-
-```json
-{"observation_id":55,"actions":[
-  {"type":"pointer_move_absolute","position":{"x":300,"y":400}},
-  {"type":"pointer_button","button":"primary","state":"pressed"},
-  {"type":"pointer_path","points":[{"x":300,"y":400},{"x":340,"y":400},{"x":380,"y":400},{"x":420,"y":400},{"x":460,"y":400},{"x":500,"y":400},{"x":540,"y":400}],"duration_ms":60000},
-  {"type":"pointer_path","points":[{"x":540,"y":400},{"x":580,"y":400},{"x":620,"y":400},{"x":660,"y":400}],"duration_ms":30000},
-  {"type":"pointer_button","button":"primary","state":"released"}
-],"verification":[]}
-```
-
-A drag the application must see as continuous takes closer points, and so
-more of them in each path.
-
-**A longer wait** is repeated across batches. When a wait's timeout passes
-with its predicate still false, its receipt is `failed` with `wait_failed`
-and no later action in the batch runs. Ground a new batch in fresh evidence
-as after any other: the result's own observation where it is present,
-otherwise a new Observe. Where that observation does not already show what
-you were waiting for, the new batch holds the wait again and whatever was to
-follow it, and never the actions that came before the wait, which have
-already run. A `frame_changed` wait keeps the `from` it had, the frame the
-change is measured against, whichever observation the new batch cites:
-`{"observation_id":61,"actions":[{"type":"wait","predicate":{"type":"frame_changed","from":55},"timeout_ms":60000}],"verification":[]}`.
-Once the condition has stayed false for longer than the task could
-reasonably take, stop repeating the wait and tell the operator what you were
-waiting for.
-
-## Accessibility elements
-
-An observation taken with `include_accessibility` true lists the elements of
-the focused window, and of no other, in `accessibility`. Each has a `handle`,
-a `role`, a `name`, its `states`, the `actions` it offers and, where Waldo
-could place it on the screen, `bounds`. Two fields beside the list say what
-it is worth: `accessibility_available` is whether the window's elements were
-read at all, and `accessibility_limitation` says in sentences what is missing
-and why. Read both before relying on the list. The frame stays the authority
-for what is visible.
-
-`bounds` is a rectangle in logical desktop coordinates, the space pointer
-positions are given in, so a point inside it is used as it stands, with no
-conversion from the image: its centre is `origin.x + width / 2`,
-`origin.y + height / 2`. Confirm in the frame that the element is shown
-there, uncovered, before clicking it.
-
-### Elements with no bounds
-
-Waldo can place an element on the screen only when it knows where the
-element's window is, and for a tiled window, as most are, it usually does
-not. The limitation then says the application's accessibility coordinates
-could not be anchored to the window's place on the screen, and every element
-below the window has no `bounds`. Those elements are still the window's own:
-their handles, names, states and actions hold, and only their positions are
-unknown. Reach one in either of two ways:
-
-- **By its handle**, where its `actions` lists one that does what a click
-  would. A batch that clicks this way carries no coordinates:
-  `{"observation_id":55,"actions":[{"type":"accessibility","element":"element-9","operation":{"type":"invoke","action":"Click"}}],"verification":[{"type":"frame_changed","from":55}]}`.
-  `action` is spelled as the element's `actions` lists it, and the other
-  accessibility operations under *Action shapes* reach the element the same
-  way. Prefer this route where it serves: it needs no position, and it lands
-  on the element the handle names or fails as stale, never on a neighbour.
-- **In the frame**, where no listed action serves. Find the element in the
-  image by the name and role the list gives it, and convert that image point
-  to a pointer position as step 3 of the control loop sets out. Its position
-  comes from the image alone: the order of the list says nothing about where
-  an element is drawn.
-
-A single element with no `bounds`, under no such limitation, lies outside the
-captured frame or was given no extent by its application. Act on it by its
-handle, or find it in a frame that shows it.
-
-### A window whose elements were not read
-
-When `accessibility_available` is false no elements were read, and the empty
-`accessibility` beside it says nothing about the window: not that it has no
-elements, and not that the one you want is absent. `accessibility_limitation`
-gives the cause. Where it says no window has focus, focus the window with a
-window action and observe again. Where it says the window's accessibility
-tree was not found, Waldo could not show that any accessible application is
-that window's own, so there are no handles to act on: work in that window
-from the frame, with pointer and keyboard input, and verify with
-`frame_changed` or a window predicate.
-
-An element predicate has nothing to be measured on there. A batch that
-verifies with one still runs its actions, and its result then carries a
-`completion_error` saying element verification could not be measured. That
-reports missing evidence, not a failed action: the actions ran, so read the
-receipts and the frame for what they did before sending anything again.
-
-### Element predicates
-
-`element_exists` and `element_state` are measured on accessibility evidence,
-in `verification` and in a `wait` alike. Two things follow:
-
-- **The cited observation is one taken with `include_accessibility` true.**
-  The handle comes from there, and the batch's resulting observation, which
-  `verification` is measured on, is taken the way the cited one was. An
-  element predicate in `verification` that cites any other observation is
-  refused with `invalid_request`.
-- **The desktop has an accessibility backend.** `capabilities.accessibility`
-  in a Query of the desktop says whether it has, with the reason where it has
-  not, and an observation of it taken with `include_accessibility` true gives
-  the same reason in `accessibility_limitation`. On a desktop with none, a
-  request carrying an element predicate is refused with
-  `unsupported_capability`.
-
-Both refusals come before anything runs: no action in the batch was
-dispatched, so there is nothing to check or undo, and the same request sent
-again is refused again. Put `frame_changed`, a window predicate or
-`process_exited` in the element predicate's place, and read the outcome in
-the frame.
 
 ## Grounding rules
 
@@ -544,104 +320,36 @@ identity.
   desktop, so the process you started is the application itself: start it as
   you would any long-running program and keep its process identifier. A
   program started any other way from your shell opens on the live desktop, in
-  front of the operator, because the shell's environment points there.
-- **On the live desktop**, start the program from the shell directly.
+  front of the operator, because the shell's environment points there. Give
+  the launch neither the operator's home nor their profile directory: an
+  application that keeps one instance per profile, as browsers do, would
+  hand it to the operator's running instance, on the live desktop.
+- **On the live desktop**, start the program from the shell directly, and
+  give an application that keeps one instance per profile a profile
+  directory created for the task, so the launch does not land in the
+  operator's running instance.
 
 A program launched with `waldo launch` has a home directory of its own, not
-the operator's. Its `HOME` is a directory made for that desktop: empty when
-the desktop starts, shared by every program launched into it, and deleted
-when the desktop ends. `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`
-and `XDG_STATE_HOME` are removed from its environment, so its settings,
-data, cache and state lie under that home too. Its working directory is
-still your shell's. `waldo launch <desktop_id> -- printenv HOME` prints the
-home's path. Three things follow:
+the operator's: its `HOME` is a directory made for that desktop, empty when
+the desktop starts and deleted when the desktop ends. So the application
+starts without the operator's settings, profiles or logins, the operator's
+files are reached by their full paths, and what must outlast the desktop is
+saved by full path outside that home and confirmed from the shell.
 
-- **The operator's files are not under the program's home.** To the program
-  `~` means that home, as does Home in a file manager or a file dialog, and
-  either may open on it. Reach the operator's files by their full paths, on
-  the command line or typed into the dialog.
-- **What must outlast the desktop is saved outside that home.** Where a save
-  dialog starts is the application's choice — that home, a usual place under
-  it such as Downloads, or your shell's working directory — and a file saved
-  under the home is deleted with the desktop, which can end before the task
-  does. Save by full path to a directory outside it — the one the task
-  names, or one you recorded for the task's output — and confirm from the
-  shell that the file is there.
-- **The application starts without the operator's settings, profiles or
-  logins**: as on a first run, then with whatever earlier launches into the
-  desktop left in the home. Any other variable your shell exports reaches
-  the program unchanged, so one naming the application's own profile or
-  configuration still points it there. A task that needs the operator's
-  settings or logins in the application is one your private desktop cannot
-  serve, which *When your private desktop cannot serve the task* covers.
+Find a launched program's window by what the launch changed: Query the
+windows before launching and again after, and take the entry that is new and
+whose `application_id` and `title` fit the program. A window's `pid` is not
+always the process you launched, and for an X11 program never is, so a Query
+in which no window has your identifier does not show that the launch failed.
+The identifier you kept stays the program's identity: it is the `pid` a
+`process_exited` predicate names and the process you shut down when the task
+ends, and a window's `pid` never stands in for it.
 
-Every private desktop runs Wayland applications. It runs X11 applications as
-well where the machine has what Niri needs to serve them, and
-`capabilities.x11` in a Query of that private desktop says which. The
-capability belongs to the desktop queried: the live desktop's Query does
-not answer for a private one, nor a private one's for the live desktop.
-Read it before launching a program you know to be X11-only, and when a
-launched program exits at once because it cannot open a display:
-
-- With `available` true, `waldo launch` gives the program the private
-  desktop's own X display. An X11 program is launched like any other;
-  Query lists its windows under a `pid` that is not the program's, as
-  described below.
-- With `available` false, `limitation` says what the machine lacks and the
-  launch offers no X display. A program that can run on Wayland still runs
-  there: most choose Wayland themselves when no X display is offered, and
-  one that defaults to X11 usually has an option for its Wayland backend
-  (`--ozone-platform=wayland` for Electron and Chromium applications). A
-  program with no Wayland support exits at start; it never opens on the
-  live desktop. A task that needs such a program is one your private
-  desktop cannot serve, which
-  *When your private desktop cannot serve the task* covers.
-
-An application that keeps one instance per profile, as browsers do, hands a
-launch to an instance already running on that profile and opens nothing of
-its own: the process you started exits at once, reporting success.
-
-- **Launched with `waldo launch`**, it finds the operator's running instance
-  neither by its profile, which lies under the desktop's home, nor on the
-  session bus, which is the desktop's own, so it starts an instance of its
-  own on your desktop and needs no profile directory made for it. A second
-  launch of it into the same desktop joins the first. Given the operator's
-  home or profile directory instead, it hands the launch to their instance,
-  which opens it on the live desktop in front of them. An application that
-  finds its instance some other way may still do that: when a launch exits
-  at once reporting success and no window of it appears on your desktop, an
-  instance elsewhere most likely took it, and that instance is not yours. A
-  launch that exits at once with a failure did not start.
-- **On the live desktop**, give it a profile directory created for the
-  task, so the launch does not land in the operator's running instance.
-
-A launched program's window appears in Query's `windows` once the program
-has opened it. An entry's `application_id` and `title` come from the program,
-and its `pid` names the process that holds the window's connection to the
-compositor, which is not always the process you launched:
-
-- A program that draws through Wayland normally holds that connection
-  itself, so its window is the entry whose `pid` is the identifier you kept.
-- An X11 program never does. Niri serves a desktop's X11 programs through
-  one process, which holds the connection for all of them, so every X11
-  window on that desktop carries that one process's `pid`, whichever program
-  drew it, and none carries yours.
-
-So a Query in which no window has your identifier does not show that the
-launch failed. Match the window by what the launch changed: Query the
-windows before launching and again after, and take the entry that is new
-and whose `application_id` and `title` fit the program. On a private desktop
-every window comes from a program launched into it, so the new entry is that
-program's window. On the live desktop a new window may equally be the
-operator's, and its appearing proves nothing: where `application_id` and
-`title` do not tell yours from one of theirs, the window is not established
-as yours, which the ownership rule below covers.
-
-The identifier you kept stays the program's identity whatever its window
-reports: it is the `pid` a `process_exited` predicate names and the process
-you shut down when the task ends. A window's `pid` never stands in for it.
-For an X11 window that process serves every X11 window on the desktop — on
-the live desktop the operator's as well — and all of them close if it stops.
+`references/launched-applications.md` gives the rest. Read it before a task
+opens or saves a file from a launched application; before launching a
+program you know to be X11-only; when a launched program exits at once,
+whether it reports success or failure; and when `application_id` and `title`
+do not settle which window is yours.
 
 Where a new window opens depends on the desktop:
 

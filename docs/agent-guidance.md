@@ -6,8 +6,13 @@ description: What an agent driving Waldo needs to be told, for anyone adapting W
 
 The desktop-control skill in `plugins/waldo/skills/desktop-control/` carries
 what an agent needs to drive Waldo well, and anyone adapting Waldo to
-another agent should carry the same facts. The protocol tests hold the
-skill's JSON examples to the schema.
+another agent should carry the same facts. The skill is `SKILL.md`, which an
+agent loads whole, and the files under `references/`, each of which
+`SKILL.md` names, by its path from the skill's directory, at the point an
+agent needs it. `SKILL.md` is short enough for every supported agent to load
+whole; the Antigravity CLI loads only the first 24,000 bytes of a skill's
+body. The protocol tests hold the JSON examples in every file of the skill
+to the schema.
 
 - **Which desktop.** Query and Observe name their desktop in a `desktop`
   field, every time, since a request naming none is taken as `private`:
