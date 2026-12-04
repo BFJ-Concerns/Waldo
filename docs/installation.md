@@ -23,7 +23,7 @@ The installer:
 1. checks that at least one supported agent is on `PATH` — `claude`
    (Claude Code), `codex` (the Codex CLI) or `agy` (the Antigravity CLI) —
    and that each present agent's marketplace manifest, where it has one, is
-   readable JSON;
+   a readable, non-empty JSON manifest;
 2. builds and installs `waldod`, `waldo` and `waldo-mcp` with `cargo install`
    (into `~/.cargo/bin` by default);
 3. installs and starts the `waldod` user service;
@@ -55,23 +55,22 @@ marketplace manifest — leaves the file as it was.
 Each agent's turn runs from an empty private directory, is given the same
 request, and is judged from its transcript, never from the model's reply.
 The turn is asked to Query and then Observe your live desktop, naming it in
-both requests. The profile records the live desktop's outputs and keyboard
-layout as environment facts. It reports availability for the Niri IPC and
-screencopy capabilities exercised by Query and Observe. Other capabilities
-that Query reports as available are marked as unexercised in the profile.
-Use Query to see what the controller currently offers. It passes only when the transcript shows exactly one
-Observe call, whose result carries an image of the live desktop, and no Act
-or Stop call; the model's reply supplies a completion marker that shows
-the turn ran to its end.
+both requests. It passes when the transcript shows exactly one Observe call
+with an image of the live desktop and no Act or Stop call. The model's
+completion marker shows that the turn ran to its end.
 
-The installed plugin starts `waldo-mcp` by its absolute path, so agent
-sessions need no extra `PATH` setup. To check the controller afterwards with
-the command-line client, which lives in Cargo's bin directory (`~/.cargo/bin`
-unless you configured another; add it to your `PATH` or use the full path):
+The profile records the live desktop's outputs and keyboard layout as
+environment facts. It marks the Niri IPC and screencopy capabilities that
+Query and Observe exercise as available. It marks other capabilities that
+Query discovers as unexercised. Use Query to see what the controller
+currently offers.
 
-```sh
-waldo --desktop live query --include-windows
-```
+A new agent session starts the plugin's `waldo-mcp` by absolute path with
+the installation's runtime overrides. To query the controller from a
+shell, use the command printed at the end of a successful installation.
+It includes the installed `waldo` path, the configuration home and any
+explicit socket override. Add `--include-windows` to include the live
+desktop's window list.
 
 Run `./install-local` again to upgrade after pulling new changes.
 Marketplace updates preserve other plugins' entries and replace the manifest
@@ -95,8 +94,9 @@ candidate's, and its MCP server connected.
 
 ### Codex CLI
 
-The installer registers the plugin in Codex's personal marketplace,
-`~/.agents/plugins/marketplace.json`, and adds `waldo` from it. The plugin
+The installer adds `waldo` from Codex's personal marketplace by default.
+With a custom `WALDO_MARKETPLACE`, it registers that marketplace in Codex
+first so later sessions can find it. The plugin
 Codex installs must have the candidate's exact version, matching plugin and
 MCP manifest bytes, and the candidate's skill files. The proof turn runs `codex exec` in a read-only
 sandbox.

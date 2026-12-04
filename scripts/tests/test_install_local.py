@@ -176,19 +176,24 @@ probe = os.environ.get("FAIL_PROBE")
 home = pathlib.Path(os.environ["HOME"])
 if args == ["--version"]:
     sys.exit(46) if probe == "codex" else print("fixture-codex")
+elif args[:3] == ["plugin", "marketplace", "add"]:
+    (pathlib.Path(os.environ["CODEX_HOME"]) / "marketplace-root").write_text(args[3])
 elif args[:2] == ["plugin", "add"]:
     name = args[2].split("@", 1)[1]
-    marketplace = json.loads((home / ".agents/plugins/marketplace.json").read_text())
+    registered = pathlib.Path(os.environ["CODEX_HOME"]) / "marketplace-root"
+    root = pathlib.Path(registered.read_text()) if registered.exists() else home
+    marketplace = json.loads((root / ".agents/plugins/marketplace.json").read_text())
     assert marketplace["name"] == name
     entry = next(plugin for plugin in marketplace["plugins"] if plugin["name"] == "waldo")
     source = pathlib.Path(entry["source"]["path"])
-    source = source if source.is_absolute() else home / source
+    source = root / source
     version = json.loads((source / ".codex-plugin/plugin.json").read_text())["version"]
     cached = pathlib.Path(os.environ["CODEX_HOME"]) / "plugins/cache" / name / "waldo" / version
     shutil.rmtree(cached, ignore_errors=True)
     shutil.copytree(source, cached)
 elif args[0] == "exec":
-    if probe == "codex-turn" or "--json" not in args or args[args.index("--sandbox") + 1] != "read-only":
+    if ("WALDO_SOCKET_PATH" in os.environ or "WALDO_MODEL_IMAGE_MAX_EDGE" in os.environ
+            or probe == "codex-turn" or "--json" not in args or args[args.index("--sandbox") + 1] != "read-only"):
         sys.exit(1)
     observed = {"type": "observed", "observation": {"id": 1, "desktop_id": int(os.environ["LIVE_DESKTOP_ID"]),
                                                      "image": {"delivered_as_content": True}}}
@@ -237,7 +242,7 @@ class InstallerTests(unittest.TestCase):
         return result.stdout
 
     def rehearsal_entry(self, failure="", runtime=None, socket_parent=None, service_file=None, profile_file=None,
-                        agents=("claude",), arguments=()):
+                        agents=("claude",), arguments=(), canonical=False, settings=None):
         """Run the real entry point; external builds and agent turns are isolated.
 
         No rehearsal step reaches the desktop session, so the entry point's
@@ -251,7 +256,7 @@ class InstallerTests(unittest.TestCase):
         root.mkdir()
         commands = root / "commands"
         commands.mkdir(exist_ok=True)
-        for name in ("bash", "python3", "jq", "realpath", "rsync", "systemctl", "id",
+        for name in ("bash", "python3", "jq", "realpath", "rsync", "id",
                      "dirname", "basename", "mktemp", "chmod", "rm", "rmdir",
                      "stat", "cut", "date", "cmp", "diff", "ls", "env", "sleep", "ln", "od", "head", "tr", "mv"):
             (commands / name).symlink_to(shutil.which(name))
@@ -283,6 +288,16 @@ class InstallerTests(unittest.TestCase):
             'sys.exit(result.returncode)\n')
         installer.chmod(0o755)
         scripts = {
+            "systemctl": '#!/bin/bash\n'
+                         '[[ "$1" == --user ]] || exit 64\n'
+                         'shift\n'
+                         'case "$1" in\n'
+                         '  enable) [[ "$2" == /* && -f "$2" ]] || exit 65; printf "%s" "$2" > "$ENTRY/unit";;\n'
+                         '  show) if [[ -f "$ENTRY/unit" ]]; then read -r -d "" unit < "$ENTRY/unit"; printf "%s" "$unit"; fi;;\n'
+                         '  restart) [[ "$2" == waldod.service && -f "$ENTRY/unit" ]] || exit 66;;\n'
+                         '  import-environment|daemon-reload) ;;\n'
+                         '  *) exit 64;;\n'
+                         'esac\n',
             "cargo": '#!/bin/bash\nroot=""\nwhile (($#)); do if [[ "$1" == --root ]]; then root="$2"; fi; shift; done\n'
                      'install -d "$root/bin"\ninstall -m 0755 "$ENTRY/daemon" "$root/bin/waldod"\n'
                      'install -m 0755 "$ENTRY/query" "$root/bin/waldo"\n'
@@ -319,8 +334,7 @@ class InstallerTests(unittest.TestCase):
         runtime = runtime or root / "runtime"
         socket_parent = socket_parent or Path(runtime) / "waldo"
         profile_file = profile_file or install_root / "state/waldo/environment.json"
-        result = subprocess.run([BASH, str(REPO / "install-local"), *arguments], text=True,
-                                capture_output=True, timeout=30, env=self.env | {
+        invocation = self.env | {
                                     "PATH": str(commands), "ENTRY": str(root), "FAIL_PROBE": failure,
                                     "WAYLAND_DISPLAY": str(root / "stand-in-wayland"),
                                     "NIRI_SOCKET": str(root / "stand-in-niri.sock"),
@@ -331,7 +345,13 @@ class InstallerTests(unittest.TestCase):
                                     "WALDO_PROFILE_FILE": str(profile_file),
                                     "WALDO_RUNTIME_DIR": str(runtime),
                                     "WALDO_SERVICE_FILE": str(service_file or install_root / "home/.config/systemd/user/waldod.service"),
-                                    "WALDO_SOCKET_PATH": str(socket_parent / "controller.sock")})
+                                    "WALDO_SOCKET_PATH": str(socket_parent / "controller.sock")}
+        if canonical:
+            del invocation["WALDO_INSTALL_ROOT"]
+            invocation["CODEX_HOME"] = str(root / "operator-codex")
+            Path(invocation["CODEX_HOME"]).mkdir()
+        result = subprocess.run([BASH, str(REPO / "install-local"), *arguments], text=True,
+                                capture_output=True, timeout=30, env=invocation | (settings or {}))
         if not profile_file.is_file():
             return result, None, install_root
         profile = json.loads(profile_file.read_text())
@@ -378,6 +398,41 @@ class InstallerTests(unittest.TestCase):
                 else:
                     self.assertFalse((self.root / "entry/runtime").exists())
                 shutil.rmtree(self.root / "entry")
+
+    def test_canonical_install_carries_overrides_to_the_service_and_installed_agent(self):
+        config = self.root / "custom config"
+        marketplace_root = self.root / "custom marketplace"
+        marketplace = marketplace_root / ".agents/plugins/marketplace.json"
+        plugin = self.root / "external plugin"
+        cargo = self.root / "custom binaries"
+        service = self.root / "custom unit/waldod.service"
+        socket = self.root / "custom socket/controller.sock"
+        result, profile, _ = self.rehearsal_entry(
+            agents=("codex",), canonical=True, settings={
+                "XDG_CONFIG_HOME": str(config), "WALDO_MARKETPLACE": str(marketplace),
+                "WALDO_MARKETPLACE_NAME": "workshop", "WALDO_PLUGIN_HOME": str(plugin),
+                "WALDO_CARGO_INSTALL_ROOT": str(cargo), "WALDO_SERVICE_FILE": str(service),
+                "WALDO_SOCKET_PATH": str(socket), "WALDO_MODEL_IMAGE_MAX_EDGE": "800",
+            })
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(profile["installation"]["available"])
+        self.assertEqual((self.root / "entry/unit").read_text(), str(service))
+        cli = next(line for line in result.stdout.splitlines() if line.startswith("  env "))
+        self.assertEqual(shlex.split(cli), [
+            "env", "-u", "WALDO_SOCKET_PATH", f"XDG_CONFIG_HOME={config}", str(cargo / "bin/waldo"),
+            "--socket", str(socket), "--desktop", "live", "query",
+        ])
+        record = profile["installation"]["agents"]["codex"]
+        installed = Path(record["plugin_manifest"]["path"]).parent.parent
+        server = json.loads((installed / ".mcp.json").read_text())["mcpServers"]["waldo"]
+        self.assertEqual(server["command"], str(cargo / "bin/waldo-mcp"))
+        self.assertEqual(server["env"], {
+            "WALDO_SOCKET_PATH": str(socket), "WALDO_MODEL_IMAGE_MAX_EDGE": "800", "XDG_CONFIG_HOME": str(config),
+        })
+        unit = service.read_text()
+        for name, value in server["env"].items():
+            self.assertIn(f'Environment="{name}={value}"', unit)
+        self.assertEqual((marketplace.parent / "waldo-local").resolve(), plugin)
 
     def test_profile_reports_availability_only_for_exercised_capabilities(self):
         result, profile, _ = self.rehearsal_entry()
@@ -569,20 +624,22 @@ class InstallerTests(unittest.TestCase):
         unit = service.read_text()
         self.assertIn('ExecStart="' + str(binary).replace('"', '\\"')
                       .replace('%', '%%') + '"', unit)
-        self.assertNotIn("WALDO_SOCKET_PATH", unit)
+        self.assertNotIn('Environment="WALDO_SOCKET_PATH=', unit)
         checked = subprocess.run(
             ["systemd-analyze", "--user", "--man=no", "--generators=no", "verify", str(service)],
             env=self.env, text=True, capture_output=True)
         self.assertEqual(checked.returncode, 0, checked.stderr)
 
-    def test_service_carries_only_explicit_socket_and_config_overrides(self):
+    def test_service_carries_runtime_overrides_and_ignores_ambient_manager_settings(self):
         service = self.root / "units/waldod.service"
         socket = str(self.root / 'socket % " $name.sock')
         config = str(self.root / "config")
         self.successful_steps('resolve_installation\nwrite_service_file',
                               WALDO_SERVICE_FILE=str(service), WALDO_SOCKET_PATH=socket,
-                              XDG_CONFIG_HOME=config)
+                              XDG_CONFIG_HOME=config, WALDO_CLIPBOARD_PASTE_CHORD="ctrl+shift+v")
         unit = service.read_text()
+        self.assertIn('Environment="WALDO_CLIPBOARD_PASTE_CHORD=ctrl+shift+v"', unit)
+        self.assertIn("UnsetEnvironment=WALDO_LEASE_IDLE_TIMEOUT_SECONDS", unit)
         self.assertIn('Environment="WALDO_SOCKET_PATH=' + socket.replace('"', '\\"')
                       .replace('%', '%%') + '"', unit)
         self.assertIn(f'Environment="XDG_CONFIG_HOME={config}"', unit)
@@ -617,7 +674,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(socket.relative_to(socket.parent.parent), Path("waldo/controller.sock"))
 
     def test_codex_marketplace_takes_configured_identity_only_when_created(self):
-        marketplace = self.root / "marketplace.json"
+        marketplace = Path(self.env["HOME"]) / ".agents/plugins/marketplace.json"
         configured = dict(WALDO_MARKETPLACE=str(marketplace), WALDO_MARKETPLACE_NAME="workshop",
                           WALDO_MARKETPLACE_OWNER='Workshop "Owner"')
         self.successful_steps('resolve_installation\nwrite_codex_marketplace', **configured)
@@ -636,7 +693,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(manifest["owner"], {"name": "Old Owner", "email": "old@example.org"})
 
     def test_created_marketplace_defaults_to_waldo_owned_by_the_installing_user(self):
-        marketplace = self.root / "marketplace.json"
+        marketplace = Path(self.env["HOME"]) / ".agents/plugins/marketplace.json"
         self.successful_steps('resolve_installation\nwrite_codex_marketplace',
                               WALDO_MARKETPLACE=str(marketplace))
         manifest = json.loads(marketplace.read_text())
@@ -717,7 +774,7 @@ class InstallerTests(unittest.TestCase):
         for name in (".mcp.json", ".mcp.claude.json", "mcp_config.json"):
             with self.subTest(manifest=name):
                 server = json.loads((plugin_home / name).read_text())["mcpServers"]["waldo"]
-                self.assertNotIn("env", server)
+                self.assertEqual(server["env"], {"XDG_CONFIG_HOME": str(Path(self.env["HOME"]) / ".config")})
 
     def test_plugin_copy_names_the_resolved_binary_in_every_mcp_manifest(self):
         sources = {name: (REPO / "plugins/waldo" / name).read_bytes()
@@ -729,7 +786,7 @@ class InstallerTests(unittest.TestCase):
         self.successful_steps('resolve_installation\ninstall_plugin_copy',
                               WALDO_INSTALL_ROOT=str(install_root),
                               WALDO_CARGO_INSTALL_ROOT=str(destination),
-                              WALDO_SOCKET_PATH=socket)
+                              WALDO_SOCKET_PATH=socket, WALDO_MODEL_IMAGE_MAX_EDGE="800")
         for name, original in sources.items():
             with self.subTest(manifest=name):
                 installed = json.loads((plugin_home / name).read_text())
@@ -737,7 +794,8 @@ class InstallerTests(unittest.TestCase):
                 expected["mcpServers"]["waldo"]["command"] = str(destination / "bin/waldo-mcp")
                 # The overrides the service receives travel with the server.
                 expected["mcpServers"]["waldo"]["env"] = {
-                    "WALDO_SOCKET_PATH": socket, "XDG_CONFIG_HOME": str(install_root / "home/.config")}
+                    "WALDO_SOCKET_PATH": socket, "XDG_CONFIG_HOME": str(install_root / "home/.config"),
+                    "WALDO_MODEL_IMAGE_MAX_EDGE": "800"}
                 self.assertEqual(installed, expected)
                 self.assertEqual((REPO / "plugins/waldo" / name).read_bytes(), original)
         for client in ("claude", "codex", "antigravity"):
@@ -1122,6 +1180,23 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(json.loads(manifest.read_text())["name"], "workshop")
         self.assertIn("plugin install waldo@workshop", (self.root / "claude-calls").read_text())
 
+    def test_claude_collision_with_existing_manifest_names_a_working_retry(self):
+        manifest = self.root / "plugins/.claude-plugin/marketplace.json"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text('{"name":"waldo","owner":{"name":"Operator"},"plugins":[]}')
+        root = self.root / "registered"
+        taken = json.dumps([{"name": "waldo", "installLocation": str(root)}])
+        verdict, diagnostic, _ = self.claude_registration_steps(registered=taken, WALDO_MARKETPLACE_NAME="workshop")
+        self.assertEqual(verdict, "refused")
+        self.assertIn("Set WALDO_PLUGIN_HOME to a direct child of that root", diagnostic)
+        self.assertIn(str(root), diagnostic)
+        result = self.successful_steps(
+            'resolve_installation\n'
+            'claude() { if [[ "$*" == "plugin marketplace list --json" ]]; then printf "%s" "$REGISTERED"; fi; }\n'
+            'claude_registration', REGISTERED=taken, WALDO_PLUGIN_HOME=str(root / "waldo"))
+        self.assertEqual(result, "")
+        self.assertTrue((root / ".claude-plugin/marketplace.json").exists())
+
     def test_claude_registration_names_the_command_that_failed(self):
         for failing in ("plugin install", "plugin update"):
             with self.subTest(failing=failing):
@@ -1151,6 +1226,15 @@ class InstallerTests(unittest.TestCase):
                             'if check_agent_marketplaces; then echo accepted; else echo refused; fi', **settings)
         self.assertEqual(absent.stdout.strip(), "accepted", absent.stderr)
 
+    def test_empty_marketplace_is_left_untouched_and_names_a_recovery(self):
+        manifest = Path(self.env["HOME"]) / ".agents/plugins/marketplace.json"
+        manifest.parent.mkdir(parents=True)
+        manifest.touch()
+        result = self.steps("resolve_installation\npresent_agents=(codex)\ncheck_agent_marketplaces")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Restore a valid manifest or move it aside", result.stderr)
+        self.assertEqual(manifest.read_bytes(), b"")
+
     def test_corrupt_codex_marketplace_refuses_the_codex_step_untouched(self):
         candidate = self.candidate_plugin()
         cache_home, _ = self.codex_cache(candidate)
@@ -1164,7 +1248,8 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(manifest.read_text(), "{not json")
 
     def test_interrupted_marketplace_write_leaves_original_bytes(self):
-        manifest = self.root / "marketplace.json"
+        manifest = Path(self.env["HOME"]) / ".agents/plugins/marketplace.json"
+        manifest.parent.mkdir(parents=True)
         original = '{"name":"shared","plugins":[{"name":"sentinel","source":"./sentinel"}]}\n'
         manifest.write_text(original)
         stubs = self.root / "write-failure"

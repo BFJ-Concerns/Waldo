@@ -65,25 +65,26 @@ canonical default is `CARGO_INSTALL_ROOT`, then `CARGO_HOME`, then `~/.cargo`
 Binaries land in `<root>/bin`, and that directory supplies the service and
 proof clients regardless of the caller's `PATH`.
 
-The controller, readiness query and plugin proof honour `WALDO_SOCKET_PATH`,
-then the runtime settings file, then the runtime default. An environment
-socket override is written into the installed service and the installed
-plugin's MCP server entries; without one, both resolve the socket through the
-settings file and default. A custom `XDG_CONFIG_HOME` is carried into the
-service and the MCP server entries too. Rehearsals
-use `<install root>/home/.config` as their config home and, when no socket
-override is set, export a private socket beneath `WALDO_RUNTIME_DIR` to every
-child so they cannot connect to the live controller.
+The installed service and MCP server use the configuration home and runtime
+environment overrides from the installation. A new agent session loads that
+configuration from the installed plugin. For command-line diagnostics, use
+the command the installer prints. If you use `waldo` directly, put the
+installed binary on `PATH` and use the same configuration home and socket.
+Settings in that configuration home's `waldo/settings` apply to all three
+binaries unless overridden.
+
+Rehearsals use `<install root>/home/.config` and default to a private socket
+beneath `WALDO_RUNTIME_DIR`.
 
 | Setting | Default | Effect |
 | --- | --- | --- |
 | `WALDO_INSTALL_ROOT` | unset | Names a disposable installation tree for a rehearsal install that leaves the canonical service alone; the settings below default beneath it. |
 | `WALDO_CARGO_INSTALL_ROOT` | `${CARGO_INSTALL_ROOT:-${CARGO_HOME:-~/.cargo}}` | Cargo install root; binaries land in `<root>/bin`. Rehearsal default: `<install root>/cargo`. Relative paths are resolved from the invocation directory. |
-| `WALDO_MARKETPLACE_NAME` | `waldo` | Name given to a marketplace manifest the installer creates. An existing manifest keeps its own name and owner, and the plugin is registered under that name. Registration refuses a Claude Code marketplace of the same name that lives elsewhere. |
+| `WALDO_MARKETPLACE_NAME` | `waldo` | Name given to a marketplace manifest the installer creates. An existing manifest keeps its own name and owner, and the plugin is registered under that name. If Claude Code already uses the name at a different root, choose that root's plugin directory, or set a new plugin parent and unused marketplace name. |
 | `WALDO_MARKETPLACE_OWNER` | your login name | Owner name given to a marketplace manifest the installer creates. |
 | `WALDO_PLUGIN_HOME` | `${XDG_DATA_HOME:-~/.local/share}/waldo/plugins/waldo` | Where the plugin source is copied for the agents' marketplaces. Each install replaces the directory's contents, so it must be absent, empty or an earlier Waldo plugin copy, and outside the checkout. Its parent directory is the Claude Code marketplace, whose manifest `<parent>/.claude-plugin/marketplace.json` keeps any other plugins it lists. |
-| `WALDO_MARKETPLACE` | `~/.agents/plugins/marketplace.json` | The Codex marketplace file the plugin is registered in; other plugins it lists are kept. |
-| `WALDO_SERVICE_FILE` | `$XDG_CONFIG_HOME/systemd/user/waldod.service` where `XDG_CONFIG_HOME` is an absolute path, else `~/.config/systemd/user/waldod.service` | Where the user service file is written. It must be named `waldod.service`, since the installer enables and restarts the unit by that name, and be the file the user manager resolves that name to; the installer checks both and stops otherwise. |
+| `WALDO_MARKETPLACE` | `~/.agents/plugins/marketplace.json` | The Codex marketplace manifest. For a custom marketplace, use `<marketplace root>/.agents/plugins/marketplace.json`. The installer registers the root with Codex. If the plugin directory lives outside the root, the marketplace uses a link beneath it. Other plugin entries are kept. |
+| `WALDO_SERVICE_FILE` | `$XDG_CONFIG_HOME/systemd/user/waldod.service` where `XDG_CONFIG_HOME` is an absolute path, else `~/.config/systemd/user/waldod.service` | Where the user service file is written. Use the name `waldod.service`. If the user manager already loads the service from a different file, use that file. Otherwise systemd can link the configured file into its search path. The file must be accessible whenever the user manager starts. |
 | `WALDO_PROFILE_FILE` | `${XDG_STATE_HOME:-~/.local/state}/waldo/environment.json` | Where the recorded installation environment is written. |
 | `WALDO_CODEX_HOME` | `<install root>/codex` | Rehearsal installs with `codex` present only: the Codex home the plugin is installed and proved in. |
 | `WALDO_CODEX_AUTH_SOURCE` | `${CODEX_HOME:-~/.codex}/auth.json` | Rehearsal installs with `codex` present only: the existing Codex login linked into that home. |
