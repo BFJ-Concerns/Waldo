@@ -55,7 +55,8 @@ session with an empty clipboard:
 
 ```sh
 cargo test -p waldo-clipboard --lib live_ -- --ignored
-cargo test -p waldo-clipboard --test live_session -- --ignored
+cargo test -p waldo-clipboard --test live_session -- \
+  --ignored --skip a_read_keeps_completed_bytes_when_the_offer_is_withdrawn
 cargo test -p waldo-service --test live_clipboard -- --ignored
 ```
 
@@ -87,6 +88,7 @@ without a live Niri session. To run them directly, use these commands.
 cargo test -p waldo-private-desktop --lib -- --ignored
 cargo test -p waldo-private-desktop --test nested -- --ignored
 cargo test -p waldo-clipboard --lib snapshot_reads_a_gtk_offer -- --ignored
+cargo test -p waldo-clipboard --test live_session a_read_keeps_completed_bytes -- --ignored
 cargo test -p waldo-service --test nested_service -- --ignored
 cargo test -p waldo-service --test private_desktop_failure -- --ignored
 cargo test -p waldo-service --lib idle_reaper_ends -- --ignored

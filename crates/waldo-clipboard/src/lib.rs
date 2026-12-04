@@ -807,6 +807,10 @@ fn blocked_by_restore(error: &ProtocolError) -> ProtocolError {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/desktop_directory.rs"]
+mod desktop_directory;
+
+#[cfg(test)]
 mod tests {
     use std::{
         process::Command,
@@ -989,18 +993,9 @@ mod tests {
     #[test]
     #[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
     fn snapshot_reads_a_gtk_offer_within_its_deadline() {
-        struct TestDirectory(std::path::PathBuf);
-
-        impl Drop for TestDirectory {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-
-        let root =
-            TestDirectory(nix::unistd::mkdtemp(&std::env::temp_dir().join("wcg-XXXXXX")).unwrap());
+        let root = super::desktop_directory::DesktopDirectory::new();
         let desktop =
-            PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("desktop"))).unwrap();
+            PrivateDesktop::start(&DesktopSpec::in_directory(root.desktop_path())).unwrap();
         let executor = ClipboardExecutor::initialise(desktop.endpoints()).unwrap();
         let ready = desktop.directory().join("gtk-offer-ready");
         let mime = "text/plain;charset=utf-8";
