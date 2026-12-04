@@ -105,14 +105,20 @@ without the plugin can read the whole of it.
 [Guidance for driving agents](agent-guidance.md) gives the same facts for a
 reader.
 
-The server sends the controller one `act` at a time, in the order they
-arrive. `notifications/cancelled` naming a running `act` stops its batch as
-`stop` does, releasing the server's driving lease, and that `act` is never
-answered. One naming an `act` still waiting its turn withdraws it unsent,
-and the running one carries on. A cancelled `observe` or `query` is not
-answered either, and a private desktop started for it is ended. When the
-client closes the server's standard input, the server answers nothing more
-and closes its controller connection, which ends any batch still running.
+The server sends the controller one `act` at a time, in the order their
+lines arrive. A `stop` stops the running batch and withdraws every `act`
+that arrived before it and is still waiting its turn: each is answered with
+`cancelled` and none of its actions runs, so no `act` sent before a `stop`
+reaches the desktop after that `stop` has returned. An `act` sent after the
+`stop` runs in its turn. `notifications/cancelled` naming a running `act`
+stops its batch as `stop` does, releasing the server's driving lease, and
+that `act` is never answered. One naming an `act` still waiting its turn
+withdraws it unsent, and the running one carries on. A cancelled `observe`
+or `query` is not answered either, and a private desktop started for it is
+ended, or left to its idle timeout where the controller will not end it.
+When the client closes the server's standard input, the server answers
+nothing more and closes its controller connection, which ends any batch
+still running.
 
 ## Command-line client
 

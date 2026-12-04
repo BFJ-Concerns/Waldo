@@ -1528,3 +1528,130 @@ async fn under_2026_07_28_a_request_cancelled_while_its_desktop_starts_leaves_no
     service_task.await.unwrap().unwrap();
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }
+
+#[tokio::test]
+async fn a_stop_withdraws_every_act_read_before_it_that_had_not_reached_the_controller() {
+    let RunningAct {
+        path,
+        observation_id,
+        started,
+        finished,
+        mut writer,
+        mut reader,
+        mcp_task,
+        shutdown_tx,
+        service_task,
+    } = running_act().await;
+
+    for id in [4, 5] {
+        send(&mut writer, json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+            "name":"act","arguments":{"observation_id":observation_id,"actions":[{"type":"key_chord","keys":["Return"]}],"verification":[]}
+        }}))
+        .await;
+    }
+    send(
+        &mut writer,
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"stop","arguments":{}}}),
+    )
+    .await;
+    let mut answered = std::collections::BTreeMap::new();
+    for _ in 0..4 {
+        let response = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+            .await
+            .unwrap();
+        answered.insert(response["id"].as_u64().unwrap(), response);
+    }
+    assert!(
+        finished.load(Ordering::Acquire),
+        "the running act was stopped"
+    );
+    assert_eq!(
+        answered[&6]["result"]["structuredContent"]["type"], "stopped",
+        "{}",
+        answered[&6]
+    );
+    for id in [4, 5] {
+        let withdrawn = &answered[&id]["result"];
+        assert_eq!(withdrawn["isError"], true, "{withdrawn}");
+        assert_eq!(
+            withdrawn["structuredContent"]["error"]["code"], "cancelled",
+            "{withdrawn}"
+        );
+    }
+    assert!(
+        started.try_recv().is_err(),
+        "an act read before the stop reached the controller"
+    );
+
+    drop(writer);
+    mcp_task.await.unwrap().unwrap();
+    shutdown_tx.send(()).unwrap();
+    service_task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
+
+// Several worker threads, so tasks spawned in line order can start in another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn acts_reach_the_controller_in_the_order_their_lines_arrived() {
+    let path = test_socket();
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let service = ControllerService::bind_with_all_backends(
+        &path,
+        Duration::from_secs(30),
+        Arc::new(FixedInspector),
+        Arc::new(FixedCapturer),
+        Arc::new(RecordingExecutor {
+            actions: Arc::clone(&recorded),
+        }),
+    )
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let service_task = tokio::spawn(service.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
+    let (mut writer, mut reader, mcp_task) = start_test_mcp(path.clone()).await;
+
+    send(&mut writer, json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
+        "name":"observe","arguments":{"source":{"type":"output","output_id":"DP-1"},"include_accessibility":false,"desktop":{"type":"live"}}
+    }}))
+    .await;
+    let observed = receive(&mut reader).await;
+    let observation_id = observed["result"]["structuredContent"]["observation"]["id"].clone();
+
+    // Fewer than the observations the controller retains, so all may cite one.
+    let xs: Vec<f64> = (0..5).map(|step| f64::from(100 + step * 10)).collect();
+    for (id, x) in (10_u64..).zip(&xs) {
+        send(
+            &mut writer,
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+                "name":"act","arguments":{"observation_id":observation_id,"actions":[
+                    {"type":"pointer_click","position":{"x":x,"y":100},"button":"primary","count":1}
+                ],"verification":[]}
+            }}),
+        )
+        .await;
+    }
+    for _ in &xs {
+        let response = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+            .await
+            .unwrap();
+        assert_ne!(response["result"]["isError"], true, "{response}");
+    }
+
+    let clicked: Vec<f64> = recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|action| match action {
+            Action::PointerClick { position, .. } => position.x,
+            other => panic!("unexpected action {other:?}"),
+        })
+        .collect();
+    assert_eq!(clicked, xs);
+
+    drop(writer);
+    mcp_task.await.unwrap().unwrap();
+    shutdown_tx.send(()).unwrap();
+    service_task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
