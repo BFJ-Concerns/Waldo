@@ -141,10 +141,8 @@ impl Discovered {
                     true,
                 )
             })?;
-            return Err(ProtocolError::backend_failure(
-                format!("{operation}: lost selection acknowledgement"),
-                true,
-            ));
+            let socket = self.connection.as_fd().try_clone_to_owned().unwrap();
+            UnixStream::from(socket).shutdown(Shutdown::Both).unwrap();
         }
         self.roundtrip(deadline, operation, None)?;
         self.require_live_device(operation)

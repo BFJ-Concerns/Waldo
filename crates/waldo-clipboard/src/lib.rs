@@ -1318,14 +1318,14 @@ mod tests {
             failure
                 .error()
                 .message
-                .contains("lost selection acknowledgement")
+                .contains("acknowledge ordered clipboard publication")
         );
         executor.restore_paste(snapshot, cancellation).unwrap_err();
         assert!(
             executor
                 .release_all()
                 .unwrap()
-                .contains("lost selection acknowledgement")
+                .contains("acknowledge ordered clipboard publication")
         );
 
         for original_is_empty in [true, false] {
@@ -1340,16 +1340,16 @@ mod tests {
                 .unwrap();
             LOSE_SELECTION_ACKNOWLEDGEMENT.set(true);
             let failure = executor.restore_paste(snapshot, cancellation).unwrap_err();
-            assert!(failure.message.contains("lost selection acknowledgement"));
+            let operation = if original_is_empty {
+                "clear the clipboard"
+            } else {
+                "acknowledge ordered clipboard publication"
+            };
+            assert!(failure.message.contains(operation), "{failure:?}");
             let state = executor.preservation.lock().unwrap();
             assert!(state.pending_paste_restore.as_ref().unwrap().owner.is_err());
             drop(state);
-            assert!(
-                executor
-                    .release_all()
-                    .unwrap()
-                    .contains("lost selection acknowledgement")
-            );
+            assert!(executor.release_all().unwrap().contains(operation));
         }
         assert_eq!(desktop.end(), None);
     }
@@ -1371,7 +1371,10 @@ mod tests {
             mime_type: "text/plain".into(),
         };
 
-        for probe_unavailable in [false, true] {
+        let replacement = ClipboardExecutor::initialise(desktop.endpoints()).unwrap();
+        for (probe_unavailable, replacement_arrives) in
+            [(false, false), (true, false), (true, true)]
+        {
             let connection = controller.connect();
             let authority = controller
                 .begin_execution(session, connection, Duration::ZERO)
@@ -1399,6 +1402,15 @@ mod tests {
                     .unwrap()
                     .refuse_ownership_probes_for_test();
             }
+            // Holding a handle keeps the serving worker alive unless cleanup
+            // actively shuts down its connection.
+            let publication = snapshot
+                .publication
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .clone();
             cancellation.cancel();
             assert_eq!(
                 executor
@@ -1411,28 +1423,76 @@ mod tests {
             let cleanup = controller
                 .begin_session_cleanup(session, connection)
                 .unwrap();
-            let limitation = executor.release_all();
+            let limitation = if replacement_arrives {
+                let mut state = executor.preservation.lock().unwrap();
+                let error =
+                    ClipboardExecutor::restore_pending_paste(&mut state, None, |seat, _, _, _| {
+                        // A replacement arrives while the cleanup attempt still
+                        // has no ownership proof. It must survive abandonment.
+                        replacement
+                            .replace_publication(
+                                Some(
+                                    super::stable_offer::publish(
+                                        seat,
+                                        vec![("text/plain".into(), b"new offer".to_vec())],
+                                    )
+                                    .unwrap(),
+                                ),
+                                None,
+                            )
+                            .unwrap();
+                        Err((
+                            ProtocolError::backend_failure("ownership check failed", true),
+                            false,
+                        ))
+                    })
+                    .unwrap_err();
+                Some(error.message)
+            } else {
+                executor.release_all()
+            };
             controller.end_lease(cleanup);
             if probe_unavailable {
                 let limitation = limitation.unwrap();
                 assert!(limitation.contains("ownership check"));
                 assert!(limitation.contains("saved clipboard was discarded"));
                 assert!(limitation.contains("preservation guard"));
-                assert!(super::stable_offer::selection_is_empty(&executor.seat).unwrap());
             } else {
                 assert_eq!(limitation, None);
+            }
+            if probe_unavailable && !replacement_arrives {
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while !publication.ownership_unrecoverable() {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "cleanup left the temporary source connected"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                while !super::stable_offer::selection_is_empty(&executor.seat).unwrap() {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the compositor retained the temporary selection"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
             }
 
             let next = controller.connect();
             let authority = controller
                 .begin_execution(session, next, Duration::ZERO)
                 .unwrap();
-            if !probe_unavailable {
+            if !probe_unavailable || replacement_arrives {
                 let outcome = executor.execute(&read, authority.cancellation()).unwrap();
                 let Some(ActionOutput::Clipboard { data_base64, .. }) = outcome.output else {
                     panic!("the prior selection should be restored");
                 };
-                assert_eq!(data_base64, "cHJpb3I=");
+                let expected = if replacement_arrives {
+                    "bmV3IG9mZmVy"
+                } else {
+                    "cHJpb3I="
+                };
+                assert_eq!(data_base64, expected);
             }
             executor.execute(&write, authority.cancellation()).unwrap();
             controller.finish_execution(next);

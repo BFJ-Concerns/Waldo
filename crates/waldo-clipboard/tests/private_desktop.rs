@@ -185,6 +185,19 @@ fn paste_leaves_a_new_clipboard_owner_in_place() {
     executor
         .confirm_paste_offer(&snapshot, &cancellation)
         .unwrap();
+    let late_owner = start_owner(b"late replacement");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if let Err(error) = executor.check_paste_offer(&snapshot) {
+            assert!(error.message.contains("clipboard ownership changed"));
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the worker did not observe ownership loss"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     executor.restore_paste(snapshot, &cancellation).unwrap();
 
     let read = executor
@@ -198,7 +211,7 @@ fn paste_leaves_a_new_clipboard_owner_in_place() {
     let Some(ActionOutput::Clipboard { data_base64, .. }) = read.output else {
         panic!("read must return clipboard bytes");
     };
-    assert_eq!(BASE64.decode(data_base64).unwrap(), b"replacement");
-    drop((replacement, previous));
+    assert_eq!(BASE64.decode(data_base64).unwrap(), b"late replacement");
+    drop((late_owner, replacement, previous));
     assert_eq!(desktop.end(), None);
 }
