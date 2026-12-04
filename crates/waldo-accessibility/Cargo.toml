@@ -14,6 +14,7 @@ waldo-action = { path = "../waldo-action" }
 waldo-controller = { path = "../waldo-controller" }
 waldo-endpoints = { path = "../waldo-endpoints" }
 waldo-protocol = { path = "../waldo-protocol" }
+x11rb = { workspace = true, features = ["res"] }
 zbus.workspace = true
 
 [lib]

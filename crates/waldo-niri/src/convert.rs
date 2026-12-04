@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use niri_ipc::{Output, Transform, Window, Workspace};
 use waldo_protocol::{
-    LogicalPoint, LogicalRect, OutputId, OutputState, OutputTransform, PixelSize,
+    LogicalPoint, LogicalRect, LogicalSize, OutputId, OutputState, OutputTransform, PixelSize,
     WindowCaptureCapability, WindowId, WindowState, WorkspaceId, WorkspaceState,
 };
 
@@ -94,12 +94,14 @@ pub(crate) fn windows(
                 .and_then(|name| output_bounds.get(name.as_str()).copied())
                 .and_then(|output| window_bounds(&window, output));
             let capture = window_capture_capability(window.is_floating, logical_bounds.is_some());
+            let logical_size = Some(window_size(&window));
             WindowState {
                 id: WindowId(window.id.to_string()),
                 title: window.title,
                 application_id: window.app_id,
                 pid: window.pid.and_then(|pid| u32::try_from(pid).ok()),
                 logical_bounds,
+                logical_size,
                 is_floating: window.is_floating,
                 capture,
                 focused: window.is_focused,
@@ -140,15 +142,25 @@ fn window_capture_capability(
 fn window_bounds(window: &Window, output: LogicalRect) -> Option<LogicalRect> {
     let (tile_x, tile_y) = window.layout.tile_pos_in_workspace_view?;
     let (offset_x, offset_y) = window.layout.window_offset_in_tile;
-    let (width, height) = window.layout.window_size;
+    let LogicalSize { width, height } = window_size(window);
     Some(LogicalRect {
         origin: LogicalPoint {
             x: output.origin.x + tile_x + offset_x,
             y: output.origin.y + tile_y + offset_y,
         },
+        width,
+        height,
+    })
+}
+
+/// The window's own geometry, which Niri reports whether or not it knows
+/// where the window is.
+fn window_size(window: &Window) -> LogicalSize {
+    let (width, height) = window.layout.window_size;
+    LogicalSize {
         width: f64::from(width),
         height: f64::from(height),
-    })
+    }
 }
 
 #[cfg(test)]
@@ -254,6 +266,13 @@ mod tests {
         let converted_windows = windows(vec![window(None)], &[workspace()], &converted_outputs);
 
         assert_eq!(converted_windows[0].logical_bounds, None);
+        assert_eq!(
+            converted_windows[0].logical_size,
+            Some(waldo_protocol::LogicalSize {
+                width: 790.0,
+                height: 590.0
+            })
+        );
         assert!(!converted_windows[0].capture.available);
     }
 
