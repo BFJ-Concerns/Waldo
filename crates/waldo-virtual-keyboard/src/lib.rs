@@ -199,8 +199,8 @@ impl VirtualKeyboardExecutor {
 }
 
 impl VirtualKeyboardExecutor {
-    /// Plans keys, prepares input dependencies, and then checks layout and
-    /// target. The final callback checks already observed state without
+    /// Plans keys, prepares input dependencies, and then checks the target
+    /// followed by the layout. The final callback checks already observed state without
     /// waiting for another backend.
     pub fn execute_after_refresh(
         &self,
@@ -231,11 +231,11 @@ impl VirtualKeyboardExecutor {
             if cancellation.is_cancelled() {
                 return Err(ActionExecutionFailure::not_executed(cancelled()));
             }
-            let current = (self.active_layout)().map_err(ActionExecutionFailure::not_executed)?;
+            check_target()?;
             if cancellation.is_cancelled() {
                 return Err(ActionExecutionFailure::not_executed(cancelled()));
             }
-            check_target()?;
+            let current = (self.active_layout)().map_err(ActionExecutionFailure::not_executed)?;
             if cancellation.is_cancelled() {
                 return Err(ActionExecutionFailure::not_executed(cancelled()));
             }
@@ -739,12 +739,12 @@ mod release_tests {
             .execute_after_refresh(
                 &action,
                 cancellation,
+                || Ok(()),
                 || {
                     layout.store(99, std::sync::atomic::Ordering::Relaxed);
                     Ok(())
                 },
-                || Ok(()),
-                || Ok(()),
+                || panic!("layout change must refuse before final confirmation"),
             )
             .unwrap_err();
         assert!(
@@ -754,27 +754,56 @@ mod release_tests {
                 .contains("changed before key dispatch")
         );
 
+        layout.store(0, std::sync::atomic::Ordering::Relaxed);
+        let (queue_keymap, original) = executor
+            .with_state(|state| {
+                Ok((
+                    state.device.keymap_injector_for_test(),
+                    state.keymap.text.clone(),
+                ))
+            })
+            .unwrap();
+        let replacement = ["us,de", "de,us"]
+            .into_iter()
+            .map(|layouts| {
+                CompiledKeymap::from_names("evdev", "pc105", layouts, "", None)
+                    .unwrap()
+                    .text
+            })
+            .find(|keymap| keymap != &original)
+            .unwrap();
+        let changed = executor
+            .execute_after_refresh(
+                &action,
+                cancellation,
+                || Ok(()),
+                || {
+                    queue_keymap(replacement.clone());
+                    Ok(())
+                },
+                || panic!("a late keymap must refuse before final confirmation"),
+            )
+            .unwrap_err();
+        assert!(
+            changed
+                .error()
+                .message
+                .contains("changed before key dispatch")
+        );
         executor
             .with_state(|state| {
                 assert!(state.model.held_keys().is_empty());
-                layout.store(0, std::sync::atomic::Ordering::Relaxed);
-
-                // Inject seat events at the same boundary the Wayland listener uses.
-                let original = state.keymap.text.clone();
-                state.device.queue_keymap_for_test(original.clone());
+                assert_eq!(state.keymap.text, replacement);
+                queue_keymap(replacement.clone());
                 assert!(!state.refresh_keymap().unwrap());
-                state.device.queue_keymap_for_test("invalid keymap".into());
+                queue_keymap("invalid keymap".into());
                 assert_eq!(
                     state.refresh_keymap().unwrap_err().code,
                     waldo_protocol::ErrorCode::UnsupportedCapability,
                 );
                 assert!(state.refresh_keymap().is_err());
 
-                let replacement = CompiledKeymap::from_names("evdev", "pc105", "us,de", "", None)
-                    .unwrap()
-                    .text;
-                assert_ne!(replacement, original);
-                state.device.queue_keymap_for_test(replacement.clone());
+                queue_keymap(original.clone());
                 let error = state
                     .refresh_keymap_with(|_, _| {
                         Err(ProtocolError::backend_failure(
@@ -784,15 +813,28 @@ mod release_tests {
                     })
                     .unwrap_err();
                 assert!(error.retryable);
-                assert_eq!(state.keymap.text, original);
-                assert!(state.refresh_keymap().unwrap());
                 assert_eq!(state.keymap.text, replacement);
+                assert!(state.refresh_keymap().unwrap());
+                assert_eq!(state.keymap.text, original);
                 assert!(!state.refresh_keymap().unwrap());
                 Ok(())
             })
             .unwrap();
         executor.execute(&action, cancellation).unwrap();
         assert_eq!(executor.release_all(), None);
+        let stopped = executor
+            .execute_after_refresh(
+                &action,
+                cancellation,
+                || Ok(()),
+                || {
+                    cancellation.cancel();
+                    Ok(())
+                },
+                || panic!("Stop during the target check must refuse before final confirmation"),
+            )
+            .unwrap_err();
+        assert_eq!(stopped.error().code, waldo_protocol::ErrorCode::Cancelled);
     }
 
     #[test]
