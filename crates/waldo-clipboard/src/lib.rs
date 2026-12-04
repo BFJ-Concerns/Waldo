@@ -67,12 +67,7 @@ pub struct ClipboardSnapshot {
 pub struct PasteSnapshot {
     contents: ClipboardSnapshot,
     selection: Option<stable_offer::PasteSelection>,
-}
-
-impl PasteSnapshot {
-    pub fn into_contents(self) -> ClipboardSnapshot {
-        self.contents
-    }
+    publication: Option<stable_offer::Publication>,
 }
 
 #[derive(Debug, Default)]
@@ -80,6 +75,7 @@ struct PreservationState {
     next_id: u64,
     guard: Option<PreservationGuard>,
     fallback_restore: Option<ClipboardSnapshot>,
+    pending_paste_restore: Option<(ClipboardSnapshot, stable_offer::Publication)>,
     published_restore: Option<ClipboardSnapshot>,
     publication: Option<stable_offer::Publication>,
     /// A failed restoration of the operator's clipboard; mutation is blocked
@@ -154,6 +150,7 @@ impl ClipboardExecutor {
                 sources,
             },
             selection: Some(selection),
+            publication: None,
         })
     }
 
@@ -188,8 +185,63 @@ impl ClipboardExecutor {
                     ActionExecutionFailure::not_executed(error)
                 }
             })?;
+        snapshot.publication = Some(publication.clone());
         self.replace_publication(Some(publication), None)
             .map_err(|error| ActionExecutionFailure::indeterminate(ActionRoute::Clipboard, error))
+    }
+
+    /// Verifies that the compositor still holds this paste's temporary offer.
+    pub fn confirm_paste_offer(&self, snapshot: &PasteSnapshot) -> Result<(), ProtocolError> {
+        snapshot
+            .publication
+            .as_ref()
+            .ok_or_else(|| ProtocolError::internal("no temporary paste offer is active"))?
+            .confirm_temporary()
+    }
+
+    /// Replaces only the paste's own offer, leaving any newer owner in place.
+    pub fn restore_paste(&self, snapshot: PasteSnapshot) -> Result<(), ProtocolError> {
+        if snapshot.contents.seat != self.seat {
+            return Err(ProtocolError::invalid_request(
+                "the paste snapshot belongs to another clipboard",
+            ));
+        }
+        let Some(publication) = snapshot.publication else {
+            // A failed publication did not leave a source whose ownership
+            // we can confirm. The publication's receipt carries the uncertainty.
+            return Ok(());
+        };
+        let mut state = self.preservation.lock().map_err(|_| {
+            ProtocolError::internal("clipboard preservation state lock is poisoned")
+        })?;
+        state.pending_paste_restore = Some((snapshot.contents, publication));
+        Self::restore_pending_paste(&mut state)
+    }
+
+    fn restore_pending_paste(state: &mut PreservationState) -> Result<(), ProtocolError> {
+        let Some((snapshot, owner)) = state.pending_paste_restore.take() else {
+            return Ok(());
+        };
+        let restored = if snapshot.sources.is_empty() {
+            stable_offer::clear_if(&snapshot.seat, |deadline| owner.owns_selection(deadline))
+                .map(|_| None)
+        } else {
+            stable_offer::publish_if_owned(&snapshot.seat, snapshot.sources.clone(), owner.clone())
+        };
+        match restored {
+            Ok(replacement) => {
+                state.publication = replacement;
+                state.published_restore = state.publication.as_ref().map(|_| snapshot);
+                state.failure = None;
+                state.publication_failure = None;
+                Ok(())
+            }
+            Err(error) => {
+                state.pending_paste_restore = Some((snapshot, owner));
+                state.failure = Some(error.clone());
+                Err(error)
+            }
+        }
     }
 
     /// Whether any consumer has received the temporary text.
@@ -512,6 +564,7 @@ impl ClipboardExecutor {
         let mut state = self.preservation.lock().map_err(|_| {
             ProtocolError::internal("clipboard preservation state lock is poisoned")
         })?;
+        Self::restore_pending_paste(&mut state)?;
         Self::promote_publication_failure(&mut state);
         let snapshot = state
             .guard
@@ -1462,6 +1515,7 @@ mod tests {
                     },
                 }),
                 fallback_restore: None,
+                pending_paste_restore: None,
                 published_restore: None,
                 publication: None,
                 failure: None,

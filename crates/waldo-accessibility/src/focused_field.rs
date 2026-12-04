@@ -42,15 +42,6 @@ pub(crate) async fn read_place(
     connection: &Connection,
     element: &ObservedElement,
 ) -> Result<FieldPlace, PlaceUnread> {
-    match focus_held(connection, element).await {
-        Some(true) => {}
-        Some(false) => {
-            return Err(PlaceUnread::FocusMoved(
-                "the focused field lost focus, or its window did, before the text was entered",
-            ));
-        }
-        None => return Err(PlaceUnread::FocusUnknown),
-    }
     let unread = |_| PlaceUnread::NoPlace(UNREADABLE);
     let accessible = text_proxy(connection, &element.key, ACCESSIBLE)
         .await
@@ -66,6 +57,21 @@ pub(crate) async fn read_place(
         .await
         .ok_or(PlaceUnread::NoPlace(UNREADABLE))?;
     let characters: i32 = text.get_property("CharacterCount").await.map_err(unread)?;
+    let password = role == Role::PasswordText;
+    let value = if password {
+        Err("the focused field is a password field, which does not give its text")
+    } else {
+        read_whole_text(&text, characters).await
+    };
+    match focus_held(connection, element).await {
+        Some(true) => {}
+        Some(false) => {
+            return Err(PlaceUnread::FocusMoved(
+                "the focused field lost focus, or its window did, before the text was entered",
+            ));
+        }
+        None => return Err(PlaceUnread::FocusUnknown),
+    }
     let (start, end) = match text
         .call::<_, _, i32>("GetNSelections", &())
         .await
@@ -85,18 +91,12 @@ pub(crate) async fn read_place(
     if !(0 <= start && start <= end && end <= characters) {
         return Err(PlaceUnread::NoPlace(UNPLACED));
     }
-    let password = role == Role::PasswordText;
-    let text = if password {
-        Err("the focused field is a password field, which does not give its text")
-    } else {
-        read_text(&text).await
-    };
     Ok(FieldPlace {
         start,
         end,
         characters,
         password,
-        text,
+        text: value,
     })
 }
 
@@ -150,6 +150,10 @@ pub(crate) async fn read_text(proxy: &Proxy<'_>) -> Result<String, &'static str>
         .get_property("CharacterCount")
         .await
         .map_err(|_| UNREADABLE)?;
+    read_whole_text(proxy, length).await
+}
+
+async fn read_whole_text(proxy: &Proxy<'_>, length: i32) -> Result<String, &'static str> {
     let characters = usize::try_from(length).map_err(|_| UNREADABLE)?;
     if characters > MAX_TEXT_CHARACTERS {
         return Err("the focused field holds more than 512 characters");

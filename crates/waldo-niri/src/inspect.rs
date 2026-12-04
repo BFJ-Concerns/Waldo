@@ -78,6 +78,11 @@ pub fn active_keyboard_layout(
 pub trait SessionInspector: Send + Sync {
     fn inspect(&self, include_windows: bool) -> Result<NiriSnapshot, InspectionError>;
 
+    /// Reads the currently focused window for input dispatch.
+    fn focused_window(&self) -> Result<Option<WindowId>, InspectionError> {
+        Ok(self.inspect(false)?.focused_window)
+    }
+
     /// Inspects the live desktop for Query, including its current X11 support.
     fn inspect_for_query(&self, include_windows: bool) -> Result<NiriSnapshot, InspectionError> {
         self.inspect(include_windows)
@@ -146,6 +151,15 @@ impl NiriInspector {
 }
 
 impl SessionInspector for NiriInspector {
+    fn focused_window(&self) -> Result<Option<WindowId>, InspectionError> {
+        let mut socket =
+            InspectSocket::connect(&self.endpoints, Instant::now() + INSPECTION_TIMEOUT)?;
+        Ok(
+            response_focused_window(socket.send(Request::FocusedWindow)?)?
+                .map(|window| WindowId(window.id.to_string())),
+        )
+    }
+
     fn inspect(&self, include_windows: bool) -> Result<NiriSnapshot, InspectionError> {
         Self::inspect(self, include_windows)
     }

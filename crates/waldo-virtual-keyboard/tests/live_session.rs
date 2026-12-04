@@ -104,6 +104,44 @@ fn an_active_layout_outside_the_keymap_is_a_distinct_mismatch_report() {
     let recovered = attempt();
     assert_eq!(recovered.status, ReceiptStatus::Executed);
     assert_eq!(recovered.route, Some(ActionRoute::VirtualKeyboard));
+
+    let chord = Action::KeyChord {
+        keys: vec!["shift".into()],
+    };
+    let changed = executor
+        .execute_after_refresh(
+            &chord,
+            authority.cancellation(),
+            || {
+                layout.store(99, Ordering::Relaxed);
+                Ok(())
+            },
+            || panic!("a changed layout must stop before the final dispatch check"),
+        )
+        .unwrap_err();
+    assert_eq!(changed.error().code, ErrorCode::BackendFailure);
+    assert!(changed.error().retryable);
+    assert!(
+        changed
+            .error()
+            .message
+            .contains("changed before key dispatch")
+    );
+
+    layout.store(0, Ordering::Relaxed);
+    assert_eq!(attempt().status, ReceiptStatus::Executed);
+    let stopped = executor
+        .execute_after_refresh(
+            &chord,
+            authority.cancellation(),
+            || {
+                authority.cancellation().cancel();
+                Ok(())
+            },
+            || panic!("a Stop during the target check must prevent dispatch"),
+        )
+        .unwrap_err();
+    assert_eq!(stopped.error().code, ErrorCode::Cancelled);
 }
 
 #[test]

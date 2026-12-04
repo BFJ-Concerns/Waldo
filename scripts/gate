@@ -331,6 +331,8 @@ test_private_desktops() {
         "$runtime" -p waldo-clipboard --test private_desktop
     test_with_prerequisites paste_leaves_a_new_clipboard_owner_in_place \
         "$runtime" -p waldo-clipboard --test private_desktop
+    test_with_prerequisites executor::tests::a_paste_replaced_after_publication_sends_no_keys_and_leaves_the_new_owner \
+        "$runtime" -p waldo-service --lib
     test_with_prerequisites tests::snapshot_reads_a_gtk_offer_within_its_deadline \
         "$gtk_runtime" -p waldo-clipboard --lib
     test_with_prerequisites failed_start_removes_its_runtime_directory \

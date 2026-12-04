@@ -44,7 +44,7 @@ fn a_read_keeps_completed_bytes_when_the_offer_is_withdrawn() {
         assert_eq!(BASE64.decode(data_base64).unwrap(), expected);
         owner
             .transfers
-            .try_recv()
+            .recv_timeout(std::time::Duration::from_secs(1))
             .expect("the owner served the read");
     }
 
@@ -58,7 +58,7 @@ fn a_read_keeps_completed_bytes_when_the_offer_is_withdrawn() {
         );
         owner
             .transfers
-            .try_recv()
+            .recv_timeout(std::time::Duration::from_secs(1))
             .expect("the owner served the snapshot");
     }
     assert_eq!(desktop.end(), None);
@@ -79,10 +79,30 @@ fn paste_leaves_a_new_clipboard_owner_in_place() {
     };
     let cancellation = token();
     let previous = start_owner(b"previous");
+    let mut oversized_snapshot = executor.snapshot_for_paste(&cancellation).unwrap();
+    let failure = executor
+        .offer_paste_text(
+            &"x".repeat(16 * 1024 * 1024),
+            &mut oversized_snapshot,
+            &cancellation,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        failure,
+        waldo_action::ActionExecutionFailure::NotExecuted { .. }
+    ));
+    assert_eq!(
+        failure.error().code,
+        waldo_protocol::ErrorCode::UnsupportedCapability
+    );
+    previous
+        .transfers
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .unwrap();
     let mut snapshot = executor.snapshot_for_paste(&cancellation).unwrap();
     previous
         .transfers
-        .try_recv()
+        .recv_timeout(std::time::Duration::from_secs(1))
         .expect("the old owner served the snapshot");
     let replacement = start_owner(b"replacement");
 
@@ -118,8 +138,27 @@ fn paste_leaves_a_new_clipboard_owner_in_place() {
     assert_eq!(BASE64.decode(data_base64).unwrap(), b"replacement");
     replacement
         .transfers
-        .try_recv()
+        .recv_timeout(std::time::Duration::from_secs(1))
         .expect("the new owner still served the read");
+    let mut snapshot = executor.snapshot_for_paste(&cancellation).unwrap();
+    executor
+        .offer_paste_text("temporary", &mut snapshot, &cancellation)
+        .unwrap();
+    executor.confirm_paste_offer(&snapshot).unwrap();
+    executor.restore_paste(snapshot).unwrap();
+
+    let read = executor
+        .execute(
+            &Action::ClipboardRead {
+                mime_type: owner::MIME.into(),
+            },
+            &cancellation,
+        )
+        .unwrap();
+    let Some(ActionOutput::Clipboard { data_base64, .. }) = read.output else {
+        panic!("read must return clipboard bytes");
+    };
+    assert_eq!(BASE64.decode(data_base64).unwrap(), b"replacement");
     drop((replacement, previous));
     assert_eq!(desktop.end(), None);
 }
