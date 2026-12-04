@@ -277,9 +277,23 @@ impl McpClient {
             output: BufReader::new(output).lines(),
             task,
         };
-        let _ = client
-            .call(1, "initialize", json!({"protocolVersion": "2025-06-18"}))
+        let initialized = client
+            .call(
+                1,
+                "initialize",
+                json!({
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "binding-parity", "version": "1"}
+                }),
+            )
             .await;
+        assert!(initialized["result"].is_object(), "{initialized}");
+        client
+            .input
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+            .await
+            .unwrap();
         client
     }
 

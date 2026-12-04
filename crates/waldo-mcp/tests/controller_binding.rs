@@ -222,6 +222,32 @@ async fn receive(
     serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap()
 }
 
+/// Opens a session at an earlier MCP revision, as Claude Code and the Codex
+/// CLI do: `initialize` with the client's metadata, then
+/// `notifications/initialized`.
+async fn open_session(
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    reader: &mut tokio::io::Lines<BufReader<impl tokio::io::AsyncRead + Unpin>>,
+) {
+    send(
+        writer,
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":"2025-06-18",
+            "capabilities":{},
+            "clientInfo":{"name":"waldo-test","version":"1"}
+        }}),
+    )
+    .await;
+    let initialized = receive(reader).await;
+    assert_eq!(initialized["id"], 1);
+    assert_eq!(initialized["result"]["protocolVersion"], "2025-06-18");
+    send(
+        writer,
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn invalid_tool_arguments_are_structured_and_do_not_touch_controller_state() {
     let path = test_socket();
@@ -247,17 +273,7 @@ async fn invalid_tool_arguments_are_structured_and_do_not_touch_controller_state
     let mcp_task = tokio::spawn(async move { server.run(server_reader, server_writer).await });
     let mut client_reader = BufReader::new(client_reader).lines();
 
-    send(
-        &mut client_writer,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {"protocolVersion": "2025-06-18"}
-        }),
-    )
-    .await;
-    let _ = receive(&mut client_reader).await;
+    open_session(&mut client_writer, &mut client_reader).await;
 
     for (id, name, arguments) in [
         (
@@ -351,17 +367,7 @@ async fn stop_overtakes_and_quiesces_an_active_mcp_act() {
     let mcp_task = tokio::spawn(async move { server.run(server_reader, server_writer).await });
     let mut client_reader = BufReader::new(client_reader).lines();
 
-    send(
-        &mut client_writer,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": { "protocolVersion": "2025-06-18" }
-        }),
-    )
-    .await;
-    assert_eq!(receive(&mut client_reader).await["id"], 1);
+    open_session(&mut client_writer, &mut client_reader).await;
 
     send(
         &mut client_writer,
@@ -497,17 +503,7 @@ async fn resized_model_grid_maps_to_the_exact_final_pointer_consumer() {
     let mcp_task = tokio::spawn(async move { server.run(server_reader, server_writer).await });
     let mut client_reader = BufReader::new(client_reader).lines();
 
-    send(
-        &mut client_writer,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": { "protocolVersion": "2025-06-18" }
-        }),
-    )
-    .await;
-    let _ = receive(&mut client_reader).await;
+    open_session(&mut client_writer, &mut client_reader).await;
     send(
         &mut client_writer,
         json!({
@@ -645,8 +641,7 @@ async fn binary_resolves_image_edge_settings_and_reports_delivered_dimensions() 
         let mut child = command.spawn().unwrap();
         let mut writer = child.stdin.take().unwrap();
         let mut reader = BufReader::new(child.stdout.take().unwrap()).lines();
-        send(&mut writer, json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}})).await;
-        assert!(receive(&mut reader).await["result"]["protocolVersion"].is_string());
+        open_session(&mut writer, &mut reader).await;
         send(
             &mut writer,
             json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
@@ -721,13 +716,12 @@ async fn start_test_mcp(
     let server = McpServer::new(path);
     let task = tokio::spawn(async move { server.run(server_reader, server_writer).await });
     let mut reader = BufReader::new(reader).lines();
-    send(&mut writer, json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}})).await;
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
-            .await
-            .unwrap()["id"],
-        1
-    );
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        open_session(&mut writer, &mut reader),
+    )
+    .await
+    .unwrap();
     send(
         &mut writer,
         json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
@@ -999,4 +993,239 @@ async fn an_mcp_session_naming_no_desktop_works_on_one_private_desktop_of_its_ow
     shutdown_tx.send(()).unwrap();
     service_task.await.unwrap().unwrap();
     fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+/// Stands up a controller whose one action blocks until it is cancelled,
+/// opens an MCP session on it, and starts an Act that the controller is
+/// running when this returns.
+async fn running_act() -> RunningAct {
+    let path = test_socket();
+    let (started_tx, started_rx) = mpsc::channel();
+    let finished = Arc::new(AtomicBool::new(false));
+    let service = ControllerService::bind_with_all_backends(
+        &path,
+        Duration::from_secs(30),
+        Arc::new(FixedInspector),
+        Arc::new(FixedCapturer),
+        Arc::new(BlockingExecutor {
+            started: started_tx,
+            finished: Arc::clone(&finished),
+        }),
+    )
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let service_task = tokio::spawn(service.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
+    let (mut writer, mut reader, mcp_task) = start_test_mcp(path.clone()).await;
+
+    send(&mut writer, json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+        "name":"observe","arguments":{"source":{"type":"output","output_id":"DP-1"},"include_accessibility":false,"desktop":{"type":"live"}}
+    }}))
+    .await;
+    let observed = receive(&mut reader).await;
+    let observation_id = observed["result"]["structuredContent"]["observation"]["id"].clone();
+    send(&mut writer, json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
+        "name":"act","arguments":{"observation_id":observation_id,"actions":[{"type":"key_chord","keys":["test"]}],"verification":[]}
+    }}))
+    .await;
+    tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(5)))
+        .await
+        .unwrap()
+        .unwrap();
+    RunningAct {
+        path,
+        finished,
+        writer,
+        reader,
+        mcp_task,
+        shutdown_tx,
+        service_task,
+    }
+}
+
+struct RunningAct {
+    path: PathBuf,
+    finished: Arc<AtomicBool>,
+    writer: tokio::io::DuplexStream,
+    reader: tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
+    mcp_task: tokio::task::JoinHandle<Result<(), waldo_mcp::McpError>>,
+    shutdown_tx: oneshot::Sender<()>,
+    service_task: tokio::task::JoinHandle<Result<(), waldo_service::ServiceError>>,
+}
+
+async fn wait_until(flag: &AtomicBool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !flag.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the controller cancelled the running batch");
+}
+
+#[tokio::test]
+async fn a_cancelled_act_is_stopped_at_the_controller_and_never_answered() {
+    let RunningAct {
+        path,
+        finished,
+        mut writer,
+        mut reader,
+        mcp_task,
+        shutdown_tx,
+        service_task,
+    } = running_act().await;
+
+    send(
+        &mut writer,
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3,"reason":"operator changed their mind"}}),
+    )
+    .await;
+    wait_until(&finished).await;
+
+    send(
+        &mut writer,
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{
+            "name":"query","arguments":{"include_windows":false,"desktop":{"type":"live"}}
+        }}),
+    )
+    .await;
+    let next = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+        .await
+        .unwrap();
+    assert_eq!(
+        next["id"], 4,
+        "the cancelled Act must not be answered: {next}"
+    );
+    assert_eq!(
+        next["result"]["structuredContent"]["result"]["driving_session"],
+        Value::Null,
+        "the cancellation released the driving lease as Stop does: {next}"
+    );
+
+    drop(writer);
+    mcp_task.await.unwrap().unwrap();
+    assert!(reader.next_line().await.unwrap().is_none());
+    shutdown_tx.send(()).unwrap();
+    service_task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[tokio::test]
+async fn closing_stdin_ends_a_running_act_and_answers_nothing_more() {
+    let RunningAct {
+        path,
+        finished,
+        writer,
+        mut reader,
+        mcp_task,
+        shutdown_tx,
+        service_task,
+    } = running_act().await;
+
+    drop(writer);
+    tokio::time::timeout(Duration::from_secs(5), mcp_task)
+        .await
+        .expect("the server exits once stdin closes")
+        .unwrap()
+        .unwrap();
+    wait_until(&finished).await;
+    assert!(
+        reader.next_line().await.unwrap().is_none(),
+        "nothing is written after stdin closes"
+    );
+
+    shutdown_tx.send(()).unwrap();
+    service_task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[tokio::test]
+async fn a_2026_07_28_client_drives_the_four_tools_without_a_handshake() {
+    let path = test_socket();
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let service = ControllerService::bind_with_all_backends(
+        &path,
+        Duration::from_secs(30),
+        Arc::new(FixedInspector),
+        Arc::new(FixedCapturer),
+        Arc::new(RecordingExecutor {
+            actions: Arc::clone(&recorded),
+        }),
+    )
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let service_task = tokio::spawn(service.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
+    let (mut writer, server_reader) = tokio::io::duplex(64 * 1024);
+    let (server_writer, reader) = tokio::io::duplex(512 * 1024);
+    let server = McpServer::new(path.clone());
+    let mcp_task = tokio::spawn(async move { server.run(server_reader, server_writer).await });
+    let mut reader = BufReader::new(reader).lines();
+    let meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+        "io.modelcontextprotocol/clientInfo": {"name": "waldo-test", "version": "1"}
+    });
+    let mut call = async |id: u64, name: &str, arguments: Value| {
+        send(
+            &mut writer,
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+                "_meta": meta, "name": name, "arguments": arguments
+            }}),
+        )
+        .await;
+        let response = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+            .await
+            .unwrap();
+        assert_eq!(response["id"], id);
+        assert_eq!(response["result"]["resultType"], "complete", "{response}");
+        assert_eq!(
+            response["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            "waldo"
+        );
+        assert_ne!(response["result"]["isError"], true, "{response}");
+        response["result"].clone()
+    };
+
+    let queried = call(
+        1,
+        "query",
+        json!({"include_windows": false, "desktop": {"type": "live"}}),
+    )
+    .await;
+    assert_eq!(queried["structuredContent"]["type"], "queried");
+    let observed = call(
+        2,
+        "observe",
+        json!({"source": {"type": "output", "output_id": "DP-1"}, "include_accessibility": false, "desktop": {"type": "live"}}),
+    )
+    .await;
+    assert_eq!(observed["content"][1]["type"], "image");
+    let observation_id = observed["structuredContent"]["observation"]["id"].clone();
+    let acted = call(
+        3,
+        "act",
+        json!({
+            "observation_id": observation_id,
+            "actions": [{"type": "pointer_click", "position": {"x": 960, "y": 540}, "button": "primary", "count": 1}],
+            "verification": []
+        }),
+    )
+    .await;
+    assert_eq!(
+        acted["structuredContent"]["result"]["stop_reason"],
+        "completed"
+    );
+    assert_eq!(acted["content"][1]["type"], "image");
+    let stopped = call(4, "stop", json!({})).await;
+    assert_eq!(stopped["structuredContent"]["type"], "stopped");
+    assert_eq!(recorded.lock().unwrap().len(), 1);
+
+    drop(writer);
+    mcp_task.await.unwrap().unwrap();
+    shutdown_tx.send(()).unwrap();
+    service_task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(path.parent().unwrap());
 }
