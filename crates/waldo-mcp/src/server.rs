@@ -131,6 +131,11 @@ struct InFlight {
 struct Cancellation(watch::Receiver<bool>);
 
 impl Cancellation {
+    /// Whether the call has been cancelled by now.
+    fn is_requested(&self) -> bool {
+        *self.0.borrow()
+    }
+
     /// Resolves once the call is cancelled, and never if it is not.
     async fn requested(&mut self) {
         if self.0.wait_for(|cancelled| *cancelled).await.is_err() {
@@ -464,7 +469,17 @@ impl McpServer {
             Era::Handshake => None,
         };
         let pending = {
-            let _sending = self.sending.lock().await;
+            let sending = self.sending.lock().await;
+            // A call cancelled before it is queued is withdrawn unsent: an
+            // Act once queued is run by the controller before it reads a
+            // Stop sent after it.
+            if cancel.is_requested() {
+                drop(sending);
+                if let Some(desktop_id) = started {
+                    self.end_unclaimed_desktop(desktop_id).await;
+                }
+                return None;
+            }
             if turn
                 .as_ref()
                 .is_some_and(|turn| turn.stops_read != self.stops_read.load(Ordering::SeqCst))

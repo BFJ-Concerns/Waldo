@@ -1746,3 +1746,63 @@ async fn acts_reach_the_controller_in_the_order_their_lines_arrived() {
     service_task.await.unwrap().unwrap();
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }
+
+#[tokio::test]
+async fn an_act_cancelled_before_it_is_sent_never_runs() {
+    let path = test_socket();
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let service = ControllerService::bind_with_all_backends(
+        &path,
+        Duration::from_secs(30),
+        Arc::new(FixedInspector),
+        Arc::new(FixedCapturer),
+        Arc::new(RecordingExecutor {
+            actions: Arc::clone(&recorded),
+        }),
+    )
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let service_task = tokio::spawn(service.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
+    let (mut writer, mut reader, mcp_task) = start_test_mcp(path.clone()).await;
+
+    send(&mut writer, json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
+        "name":"observe","arguments":{"source":{"type":"output","output_id":"DP-1"},"include_accessibility":false,"desktop":{"type":"live"}}
+    }}))
+    .await;
+    let observed = receive(&mut reader).await;
+    let observation_id = observed["result"]["structuredContent"]["observation"]["id"].clone();
+
+    // One write, so the cancellation is read before the Act's task first
+    // runs, and the query after both shows the cancellation was acted on.
+    let act = json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{
+        "name":"act","arguments":{"observation_id":observation_id,"actions":[
+            {"type":"pointer_click","position":{"x":100,"y":100},"button":"primary","count":1}
+        ],"verification":[]}
+    }});
+    let cancelled =
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":4}});
+    let query = json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{
+        "name":"query","arguments":{"include_windows":false,"desktop":{"type":"live"}}
+    }});
+    writer
+        .write_all(format!("{act}\n{cancelled}\n{query}\n").as_bytes())
+        .await
+        .unwrap();
+    let next = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+        .await
+        .unwrap();
+    assert_eq!(next["id"], 5, "the cancelled act was answered: {next}");
+
+    drop(writer);
+    mcp_task.await.unwrap().unwrap();
+    assert!(reader.next_line().await.unwrap().is_none());
+    assert!(
+        recorded.lock().unwrap().is_empty(),
+        "the cancelled act reached the controller and ran"
+    );
+    shutdown_tx.send(()).unwrap();
+    service_task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
