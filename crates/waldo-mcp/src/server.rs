@@ -168,6 +168,12 @@ impl McpServer {
         };
         let JsonRpcMessage { id, method, params } = message;
         let Some(id) = id else {
+            // A notification's params, where present, are an object in every
+            // revision. One that is malformed is ignored, as notifications
+            // are never answered: it cannot complete the handshake.
+            if params.as_ref().is_some_and(|params| !params.is_object()) {
+                return None;
+            }
             match method.as_str() {
                 "notifications/initialized" => handshake.confirm(),
                 "notifications/cancelled" => self.cancel(params.as_ref(), tasks, in_flight),
@@ -772,5 +778,25 @@ mod tests {
                 -32602
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_malformed_initialized_notification_leaves_the_handshake_open() {
+        let responses = exchange(&[
+            initialize(1),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": 7}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
+        ])
+        .await;
+        let [_, refused, listed] = responses.as_slice() else {
+            panic!("{responses:?}");
+        };
+
+        assert_eq!(refused["id"], 2);
+        assert_eq!(refused["error"]["code"], -32602);
+        assert_eq!(listed["id"], 3);
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 4);
     }
 }
