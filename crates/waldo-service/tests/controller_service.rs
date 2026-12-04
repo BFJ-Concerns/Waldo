@@ -2997,7 +2997,7 @@ async fn element_verification_on_a_desktop_without_accessibility_is_refused_befo
                 },
                 continue_from: None,
                 include_accessibility: true,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         })
         .await
@@ -3018,7 +3018,7 @@ async fn element_verification_on_a_desktop_without_accessibility_is_refused_befo
                 observation_id: observation.id,
                 actions: vec![Action::Window {
                     window_id: WindowId("41".into()),
-                    operation: waldo_protocol::WindowOperation::Focus,
+                    operation: waldo_protocol::WindowOperation::Focus {},
                 }],
                 verification: vec![Predicate::ElementExists {
                     element: waldo_protocol::ElementHandle("element-1".into()),
