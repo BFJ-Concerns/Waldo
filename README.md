@@ -56,8 +56,8 @@ two hours, when its compositor stops, when you end it with
 live desktop only by naming it.
 
 Waldo talks to each desktop through Niri's IPC socket, the wlr screencopy,
-virtual-pointer, virtual-keyboard and data-control Wayland protocols, and the
-AT-SPI accessibility bus. Each desktop has one driver at a time: the first
+virtual-pointer and virtual-keyboard Wayland protocols, the ext or wlr
+data-control protocol for the clipboard, and the AT-SPI accessibility bus. Each desktop has one driver at a time: the first
 client to act on it holds that desktop's driving lease until it stops,
 hands the lease over, disconnects or goes idle. Leases on different
 desktops are independent, so one client can drive its private desktop while
@@ -77,10 +77,7 @@ another drives the live one.
   sampling; `completion_evidence` says whether the application settled, so
   the agent checks what actually happened.
 - **One protocol, two clients.** The CLI and the MCP server speak one
-  versioned wire schema, which `waldo schema` prints. The tests decode
-  every JSON example in the shipped skill against it and require an
-  example of every action, so the skill's examples cannot drift from the
-  code.
+  versioned wire schema, which `waldo schema` prints.
 - **Tested from the outside in.** Beyond unit and live-session tests,
   `waldo-verification` drives the real binaries against disposable GTK, Qt
   and Electron applications and checks what each application received.
@@ -92,8 +89,8 @@ another drives the live one.
 - A Rust toolchain with Cargo (Rust 1.88 or later) and the libxkbcommon
   development headers.
 - At least one supported agent on `PATH`:
-  [Claude Code](https://docs.anthropic.com/en/docs/claude-code) 2.1.259 or
-  later as `claude`, the OpenAI Codex CLI as `codex`, or the Antigravity CLI
+  [Claude Code](https://docs.anthropic.com/en/docs/claude-code) as
+  `claude`, the OpenAI Codex CLI as `codex`, or the Antigravity CLI
   as `agy`. Sign in to every supported agent on `PATH` before installing.
   The installer installs and proves Waldo in each one.
 - Git, jq, realpath, rsync, sha256sum, systemctl and GNU timeout on `PATH`.
@@ -217,7 +214,7 @@ installer's.
 
 ## Limitations
 
-- Niri is the only supported compositor so far (see [Roadmap](#roadmap)).
+- Niri is the only supported compositor.
   The installer installs and proves the plugin in each supported agent on
   `PATH`, and any agent's failure fails the installation.
 - On each desktop Waldo drives the foreground, with one driver at a time.
@@ -229,30 +226,18 @@ installer's.
 
 [Scope and limits](docs/usage.md#scope-and-limits) has the details.
 
-## Roadmap
-
-Waldo is meant for the Linux desktop as a whole, not for one compositor.
-Niri is where it starts, because no existing tool let a coding agent work on
-a Niri desktop.
-
-Most of what Waldo relies on is not specific to Niri. Screen capture,
-virtual input and the clipboard use the wlr Wayland protocols, which other
-compositors implement too, and accessibility goes through AT-SPI, which
-works across desktops. Niri's IPC supplies the desktop model: outputs,
-windows, workspaces and the keyboard layout.
-
-## Development
+## Building and testing
 
 ```sh
 cargo build --workspace
 scripts/gate
 ```
 
-`scripts/gate` runs the formatting, lint and test checks CI runs. On a
+`scripts/gate` runs the formatting, lint and test checks. On a
 headless machine it starts a disposable Niri session for the tests that
-need a desktop. [Development](docs/development.md) covers prerequisites,
-the live tests and verification fixtures, and [`AGENTS.md`](AGENTS.md)
-covers the crate layout. [Guidance for driving agents](docs/agent-guidance.md) lists what any
+need a desktop. [Building and testing Waldo](docs/development.md) covers
+prerequisites, the live tests and verification fixtures, and
+[`AGENTS.md`](AGENTS.md) covers the crate layout. [Guidance for driving agents](docs/agent-guidance.md) lists what any
 agent driving Waldo needs to be told.
 [Headless conformance](docs/headless-conformance.md) covers running the
 conformance campaign on a build machine, in one command through a container

@@ -13,8 +13,8 @@ client and the results they return. The
 | Tool | Request | Result |
 | --- | --- | --- |
 | `query` | `include_windows`, optional `desktop` | One desktop's outputs, workspaces, focus, keyboard layout and lease state, with capabilities and the list of every desktop the controller serves |
-| `observe` | `source`, `include_accessibility`, optional `continue_from` and `desktop` | An observation identifier, coordinates, a PNG and any available accessibility state; where requested accessibility state is missing or partial (a tree cut short, a window whose tree was not found because no application was shown to be its own, its application's windows could not be told apart, or the search was left incomplete (an application or window of the owner could not be read or went away during the search, an application's process could not be learnt, or the search stopped at its bound; another observation may get past all but the bound), element bounds that could not be placed on the screen), `accessibility_limitation` says what and why |
-| `act` | `observation_id`, ordered `actions`, `verification` predicates | Per-action receipts, the application outcome and, when available, a resulting observation. Verification runs once the actions finish: a frame-change or element predicate is judged on that resulting observation, a window predicate on a fresh inspection of the desktop's windows, and `process_exited` on whether the process still exists. An element predicate cited against an observation made without `include_accessibility`, or a frame comparison against another source, is refused before any action. An element predicate whose resulting observation has no accessibility state, because it was unavailable, fails after the actions have run |
+| `observe` | `source`, `include_accessibility`, optional `continue_from` and `desktop` | An observation identifier, coordinates, a PNG and any available accessibility state; where requested accessibility state is missing or partial, `accessibility_limitation` says what and why (see [Accessibility limitations](#accessibility-limitations)) |
+| `act` | `observation_id`, ordered `actions`, `verification` predicates | Per-action receipts, the application outcome and, when available, a resulting observation. Verification runs once the actions finish: a frame-change or element predicate is judged on that resulting observation, a window predicate on a fresh inspection of the desktop's windows, and `process_exited` on whether the process still exists. An element predicate cited against an observation made without `include_accessibility`, or a frame comparison against another source, is refused before any action. An element predicate whose resulting observation has no accessibility state, because it was unavailable, is reported in `completion_error` as not measured; that comes once the batch has ended, however far it got, and the receipts say which actions ran. A batch ended by a Stop or a cancellation skips verification |
 | `stop` | Empty object | Cancels the client's batch, withdraws each `act` sent before it that has not begun, answered `cancelled`, and releases its driving lease and any held input on every desktop it drives, and touches no desktop the client does not drive; `released_sessions` lists each driving session it ended with its `desktop_id`, and `cleanup_limitation` says what cleanup could not restore, such as a preserved clipboard |
 
 A tool result carries `isError` when the controller refuses the request,
@@ -343,6 +343,44 @@ Batches
 stop at a failed or unverifiable execution boundary and do not roll back
 earlier actions. An indeterminate receipt means an action may have executed.
 
+## Accessibility limitations
+
+Where an observation asked for accessibility state and it is missing or
+partial, `accessibility_limitation` says why.
+
+No accessibility state was read, and `accessibility_available` is false,
+where:
+
+- the desktop has no accessibility backend, for the reason Query's
+  `capabilities.accessibility` gives;
+- no window has focus, since the elements are read for the focused window
+  alone;
+- Niri does not report the focused window's process, so its accessible
+  application could not be identified;
+- the window's tree was not found, because no accessible application was
+  shown to be the window's own, because its application was found but none
+  of its windows could be told to be the observed one, or because the
+  search was left incomplete: an application or window of the owner could
+  not be read or went away during the search, an application's process
+  could not be learnt, or the search stopped at its bound. Another
+  observation may get past an incomplete search, but not one that stopped
+  at its bound;
+- the accessibility snapshot failed, with the reason it gave.
+
+The elements were read but are partial where:
+
+- the tree was too large to read whole and was cut short, so an element
+  missing from the list is not thereby absent;
+- the application's coordinates could not be anchored to the window's
+  place on the screen, so the elements below the window carry no `bounds`
+  while their other fields still hold; the window's own element still
+  carries the window's bounds where Niri reports them within the observed
+  area.
+
+Where both apply, the limitation gives each, separated by a semicolon.
+
+## Clipboard reads
+
 A `clipboard_read` receipt returns the requested MIME type and its original
 bytes in `data_base64`. Supported text representations also provide a
 decoded `text` string. Waldo supports UTF-8, US-ASCII and ISO-8859-1 for
@@ -351,11 +389,21 @@ X11 text aliases `UTF8_STRING`, `TEXT` and `STRING`. The string is omitted
 when the encoding is unsupported, the bytes do not decode, or the JSON
 string's contents would exceed 16 MiB after escaping.
 
+## Text entry
+
 Text entry finds the element that has focus when the action runs, in the
 window Niri has focused, so it needs no earlier accessibility observation.
 Focus moved by a click or a key earlier in the same batch counts once the
 application has acted on it; a click it has not yet handled leaves the
 earlier field found.
+
+A text action names its route or takes `automatic`. The automatic route
+tries the accessibility route first. Where that is unavailable, it pastes
+where it could read the focused field, and so can check the paste
+afterwards, and otherwise types with the virtual keyboard, trying the
+other of the two only where the first refused before sending anything. It
+tries no other route after a `focus_changed`, `stale_accessibility_target`
+or `cancelled` refusal, nor once a route is `indeterminate`.
 
 Every text route makes the same edit: the text goes in at the caret, or in
 place of the selection, and the rest of the field stays as it was. The
@@ -367,6 +415,8 @@ and receipts the entry `indeterminate` when it cannot: in a password field,
 or when the field does not show the text before the deadline. Setting a
 whole field is the accessibility action's `set_text` operation instead.
 
+### Clipboard paste
+
 The clipboard-paste route offers the text until the paste is confirmed or
 its deadline expires. Other clipboard readers can take a copy during that
 time. When the paste ends, failed or not, Waldo puts back what the
@@ -374,43 +424,82 @@ clipboard held before, while the clipboard still holds the paste's own
 offer; a program that took the clipboard in the meantime keeps it, and the
 receipt does not change for that. Where one took it before the paste chord,
 no chord is sent and the paste fails with a retryable `backend_failure`.
+The automatic route goes on to type the text with the virtual keyboard
+only where it pasted first; where it came to the paste because typing
+refused before sending anything, that refusal of the paste is its answer.
 Waldo serves the contents it put back from `waldod` itself, so they last
 only while `waldod` runs: stopping or restarting the service, as an upgrade
 does, leaves the clipboard empty unless a clipboard manager kept a copy.
 It reports the paste indeterminate when it cannot read
 the expected value back from the focused field, or when restoring the
-clipboard fails. Readback needs an editable field that is not a password
+clipboard fails. After a restoration that failed, clipboard writes,
+`clipboard_preserve`, `clipboard_keep` and pastes are refused, and what
+follows depends on how it failed:
+
+- Where the restoration failed before it began to write the clipboard,
+  and Waldo can still tell whether the clipboard holds the paste's offer,
+  it tries the restoration again when the driving lease ends. The
+  refusals last until a restoration succeeds, as the clipboard's
+  `limitation` in Query says. A Stop that interrupts a paste leaves its
+  restoration to the lease's end this way.
+- Where the restoration had begun writing the clipboard and failed, or
+  Waldo can no longer tell whether the clipboard holds the paste's offer,
+  nothing is tried again. The refusals last until the driving lease ends,
+  as the `limitation` says; then Waldo leaves the clipboard as it is,
+  gives up the contents it saved and any clipboard a `clipboard_preserve`
+  was holding, and reports that in the Stop's `cleanup_limitation`. The
+  next lease can write and preserve again. A retry at the lease's end that
+  begins and fails ends the same way.
+
+Where another program has taken the clipboard by the lease's end, Waldo
+leaves it to that program. A `clipboard_restore` of a preservation the
+lease holds still runs while the refusals last, and lifts them where it
+succeeds.
+
+Readback needs an editable field that is not a password
 field, with a readable selection or caret, and checks values up to 512
 characters; the receipt says why readback was unavailable.
+
+### When text entry refuses
 
 The accessibility and clipboard-paste routes refuse text with
 `focus_changed`, entering nothing, when they see focus leave the field or
 its window after the action found it, and with
 `stale_accessibility_target` when they can no longer read whether the field
 has focus. A paste checks the field and the window before the clipboard is
-replaced, and again once its text is on offer, just before it sends the
-paste chord, when it also checks that the clipboard still holds its offer.
-A refusal at the second check comes after the text was on offer; Waldo then
-puts the earlier clipboard back, and a restoration that fails makes the
-receipt indeterminate. The keyboard
+replaced. Once its text is on offer, it asks whether the clipboard still
+holds that offer, then reads the layout, the field and the window a last
+time, and just before it sends the paste chord checks that it has not seen
+another program take the clipboard since. A refusal after the text was on
+offer puts the earlier clipboard back where the clipboard still holds the
+paste's offer, and leaves another program's offer where one has taken it;
+a restoration that fails makes the receipt indeterminate. The keyboard
 typing for `automatic` checks the field it found in the same way. Every
-text route, the virtual-keyboard route included, refuses with
-`focus_changed` when the focused window is no longer the one the batch's
-cited observation recorded, as a batch with a pointer or key action is
-refused, and reads the focused window again just before it sends anything.
+text route, the virtual-keyboard route included, and every key and key
+chord, refuses with `focus_changed` when the focused window is no longer
+the one the batch's cited observation recorded, and reads the focused
+window again just before it sends anything.
 The virtual-keyboard route, named in the action, makes no check of the
 field: it types into whatever has focus in that window. A Stop
 during the search for the focused element, or during those checks,
-ends the action with nothing entered; where it comes after a paste's text
-was on offer, Waldo puts the earlier clipboard back as after a refusal.
+ends the action with nothing entered. Where it comes after a paste's text
+was on offer, the receipt is indeterminate, with the code `cancelled`,
+because the clipboard has not been put back yet: Waldo restores it when
+the Stop ends the lease, as [Clipboard paste](#clipboard-paste) describes.
 
-The keyboard refuses typed text, a paste's chord and key actions in two
+### Keyboard refusals
+
+The keyboard refuses typed text, a paste's chord and key actions in three
 ways of its own. A compositor keymap that xkbcommon cannot compile is
 refused with `unsupported_capability`, which no retry mends; Waldo does not
 fall back to the `XKB_DEFAULT_*` settings, and keys return once the
 compositor sends a keymap that compiles. A layout or keymap that changed
-while Waldo planned the keys is refused with a retryable
-`backend_failure`, nothing sent, and the action can be sent again.
+between Waldo planning the keys and sending them is refused with a
+retryable `backend_failure`, nothing sent, and the action can be sent
+again. An active layout outside the layouts of the keymap in use is
+refused, before any keys are planned, with a retryable `backend_failure`
+that lasts until the compositor's active layout and keymap agree, so
+sending the action again can meet it again.
 
 ## Schema majors
 
