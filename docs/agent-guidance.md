@@ -35,10 +35,9 @@ skill's JSON examples to the schema.
   gives it a profile directory created for the task.
 - **The windows of a launched program.** A window's `pid` in Query is the
   process Niri reports for the window, which need not be the process the
-  agent launched. An X11 program's windows reach the compositor through
-  xwayland-satellite, which serves the desktop's X display, so their `pid`
-  is not the program's. So the agent matches a window to its launch by the
-  entry that appeared in Query's `windows` after the launch and by its
+  agent launched; Waldo passes on Niri's value unchanged. So the agent
+  matches a window to its launch by the entry that appeared in Query's
+  `windows` after the launch and by its
   `application_id` and `title`; on the live desktop, where a new window may
   be the operator's, a window those do not settle is not treated as the
   agent's. The process identifier kept at launch stays the program's
