@@ -610,22 +610,24 @@ async fn connection_loop(
                     Ok(IncomingMessage::Valid(message @ (ClientMessage::Stop { .. } | ClientMessage::Handover { .. }))) => {
                         // A Stop withdraws every Act queued behind the one
                         // it overtakes, which would otherwise run after the
-                        // Stop had returned.
-                        if matches!(message, ClientMessage::Stop { .. }) {
-                            for response in withdraw_queued_acts(&mut queued) {
-                                if let Err(error) = write_message(&mut *writer.lock().await, &response).await {
-                                    quiesce_connection(&state, connection_id, &mut active_act).await;
-                                    return Err(error.into());
-                                }
-                            }
-                        }
+                        // Stop had returned. Their answers are written only
+                        // once the Stop has been served, so a client slow to
+                        // read cannot hold the Stop back.
+                        let mut responses = if matches!(message, ClientMessage::Stop { .. }) {
+                            withdraw_queued_acts(&mut queued)
+                        } else {
+                            Vec::new()
+                        };
                         // Authority-ending operations may overtake an Act to
                         // cancel it, but cannot respond until it has quiesced.
-                        let response =
-                            dispatch(message, &state, connection_id, peer_process, None).await;
-                        if let Err(error) = write_message(&mut *writer.lock().await, &response).await {
-                            quiesce_connection(&state, connection_id, &mut active_act).await;
-                            return Err(error.into());
+                        responses.push(
+                            dispatch(message, &state, connection_id, peer_process, None).await,
+                        );
+                        for response in responses {
+                            if let Err(error) = write_message(&mut *writer.lock().await, &response).await {
+                                quiesce_connection(&state, connection_id, &mut active_act).await;
+                                return Err(error.into());
+                            }
                         }
                     }
                     Ok(IncomingMessage::Valid(message)) => queued.push_back(message),
