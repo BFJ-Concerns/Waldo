@@ -1,6 +1,6 @@
 use zbus::Connection;
 
-use waldo_protocol::{ElementHandle, ProtocolError};
+use waldo_protocol::{ElementHandle, ErrorCode, ProtocolError};
 
 use super::{
     AccessibilityBackend, MAX_TEXT_CHARACTERS, ObservedElement, TEXT,
@@ -33,7 +33,8 @@ impl AccessibilityBackend {
     /// readable value that the paste would change there is no evidence that
     /// the paste changed the field, and the readback says why. Focus seen to
     /// have left the field, or its window, refuses the paste as a changed
-    /// focus, so nothing is sent to wherever focus went.
+    /// focus, and focus that cannot be read refuses it as a stale target, so
+    /// nothing is sent to wherever focus went.
     pub async fn prepare_paste(
         &self,
         element: &ElementHandle,
@@ -54,7 +55,11 @@ impl AccessibilityBackend {
                 )));
             }
             Err(PlaceUnread::FocusUnknown) => {
-                return Ok(PasteReadback::Unavailable(UNREADABLE.to_owned()));
+                return Err(ProtocolError {
+                    code: ErrorCode::StaleAccessibilityTarget,
+                    message: "whether the focused field still had focus could not be read; nothing was pasted".to_owned(),
+                    retryable: true,
+                });
             }
             Err(PlaceUnread::NoPlace(reason)) => {
                 return Ok(PasteReadback::Unavailable(reason.to_owned()));
