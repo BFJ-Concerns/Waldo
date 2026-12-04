@@ -170,14 +170,21 @@ impl FromStr for DesktopId {
     type Err = InvalidDesktopId;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let invalid = || InvalidDesktopId(value.to_owned());
-        let (adjective, noun) = value.split_once('-').ok_or_else(invalid)?;
+        let invalid = |reason| InvalidDesktopId {
+            value: value.to_owned(),
+            reason,
+        };
+        let (adjective, noun) = value
+            .split_once('-')
+            .filter(|(adjective, noun)| is_code_word(adjective) && is_code_word(noun))
+            .ok_or_else(|| invalid(InvalidDesktopIdReason::Malformed))?;
         let position = |list: &[&str], word: &str| {
             list.iter()
                 .position(|candidate| candidate.eq_ignore_ascii_case(word))
         };
-        let adjective = position(&ADJECTIVES, adjective).ok_or_else(invalid)?;
-        let noun = position(&NOUNS, noun).ok_or_else(invalid)?;
+        let unknown = || invalid(InvalidDesktopIdReason::UnknownWords);
+        let adjective = position(&ADJECTIVES, adjective).ok_or_else(unknown)?;
+        let noun = position(&NOUNS, noun).ok_or_else(unknown)?;
         Ok(Self((adjective * NOUNS.len() + noun) as u32))
     }
 }
@@ -223,17 +230,45 @@ impl JsonSchema for DesktopId {
 /// against the controller's lists when the code is read.
 const DESKTOP_CODE_PATTERN: &str = "^[A-Za-z]+-[A-Za-z]+$";
 
+/// Whether `word` could be one word of a desktop code, as
+/// [`DESKTOP_CODE_PATTERN`] has it.
+fn is_code_word(word: &str) -> bool {
+    !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_alphabetic())
+}
+
 /// A desktop identifier was not two words of the desktop code lists joined
 /// by a hyphen.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct InvalidDesktopId(String);
+pub struct InvalidDesktopId {
+    value: String,
+    reason: InvalidDesktopIdReason,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InvalidDesktopIdReason {
+    /// Not two words of letters joined by a hyphen.
+    Malformed,
+    /// Two words of the right shape, at least one of them on neither of
+    /// the controller's lists.
+    UnknownWords,
+}
 
 impl fmt::Display for InvalidDesktopId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "{:?} is not a desktop identifier, which is two words joined by a hyphen, such as rampant-badger",
-            self.0
+        match self.reason {
+            InvalidDesktopIdReason::Malformed => write!(
+                formatter,
+                "{:?} is not a desktop identifier, which is two words joined by a hyphen, such as rampant-badger",
+                self.value
+            )?,
+            InvalidDesktopIdReason::UnknownWords => write!(
+                formatter,
+                "{:?} is not a desktop identifier: it has the shape of one, but its words are not Waldo's",
+                self.value
+            )?,
+        }
+        formatter.write_str(
+            "; copy a desktop's code from a result's desktop_id or from what `waldo desktops` lists",
         )
     }
 }
@@ -327,6 +362,31 @@ mod tests {
             assert!(value.parse::<DesktopId>().is_err(), "{value:?}");
         }
         assert!(serde_json::from_str::<DesktopId>("4").is_err());
+    }
+
+    #[test]
+    fn a_malformed_code_is_refused_with_the_shape_a_code_takes() {
+        for value in ["5397876606190503", "rampant_badger", "rampant-badger-hill", "rampant-"] {
+            let message = value.parse::<DesktopId>().unwrap_err().to_string();
+            assert!(
+                message.contains("two words joined by a hyphen, such as rampant-badger"),
+                "{message}"
+            );
+            assert!(!message.contains("not Waldo's"), "{message}");
+            assert!(message.contains("desktop_id"), "{message}");
+            assert!(message.contains("waldo desktops"), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_code_of_the_right_shape_with_unlisted_words_is_refused_as_not_waldos() {
+        for value in ["rampant-badgr", "badger-rampant", "Florp-Quux"] {
+            let message = value.parse::<DesktopId>().unwrap_err().to_string();
+            assert!(message.contains("its words are not Waldo's"), "{message}");
+            assert!(!message.contains("joined by a hyphen"), "{message}");
+            assert!(message.contains("desktop_id"), "{message}");
+            assert!(message.contains("waldo desktops"), "{message}");
+        }
     }
 
     #[test]
