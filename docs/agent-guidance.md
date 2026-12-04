@@ -91,8 +91,11 @@ to the schema.
   acts. Where focus moves to another window after the agent observed, a
   pointer, key, text, accessibility or clipboard action is refused
   `focus_changed`: the whole Act before anything runs where the move came
-  first, or that action's receipt where it came while the batch ran. The
-  agent observes again and plans from the new observation.
+  first, or that action's receipt where it came while the batch ran. A key,
+  key chord or text action reads the focused window once more just before
+  it sends anything, so a move that comes while it is being prepared
+  refuses it too. The agent observes again and plans from the new
+  observation.
 - **Where a new window opens.** On a private desktop a new window fills the
   output, and each further one does the same beside the last, so the output
   shows one at a time: the newest when it opens, then whichever was focused
@@ -228,9 +231,10 @@ to the schema.
   the batch with another predicate in its place. Where instead a predicate
   in `verification` meets a resulting observation, whatever the cited one
   held, that has no accessibility state or stops short of the element, the
-  actions have run and the result's `completion_error` says the element
-  could not be measured; the agent reads the receipts and the frame before
-  sending anything again. A wait reads the element itself and needs
+  result's `completion_error` says the element could not be measured. That
+  is measured once the batch has ended, however far it got, so the error
+  does not say how many actions ran: the receipts do, and the agent reads
+  them and the frame before sending anything again. A wait reads the element itself and needs
   nothing from the resulting observation.
 - **Receipts are not outcomes.** `executed` confirms dispatch; `indeterminate`
   means the action may have executed, so current state must be observed
@@ -405,38 +409,60 @@ to the schema.
   field and types into whatever has focus within that window, and
   `automatic` types with only the window checked where it found no field,
   as in a terminal. A paste checks the field and the window before it
-  replaces the clipboard, and again once its text is on offer, just before
-  it sends the chord, when it also checks that the clipboard still holds
-  its offer; a refusal at the second check comes after the text was on
-  offer, so a clipboard watcher may have a copy; Waldo then puts the
-  earlier clipboard back, and a restoration that fails makes the receipt
-  `indeterminate`. None of the text arrived, so after
-  either of the first two the agent observes again, puts focus where the
-  text belongs and sends the text again without risk of doubling it.
+  replaces the clipboard. Once its text is on offer, it asks whether the
+  clipboard still holds that offer, then reads the layout, the field and
+  the window a last time, and just before it sends the chord checks that
+  it has not seen another program take the clipboard since. A refusal
+  after the text was on offer comes when a clipboard watcher may already
+  have a copy. Waldo then puts the earlier clipboard back where the
+  clipboard still holds the paste's offer, and leaves the offer of a
+  program that has taken it, as *Pasted text* below describes. None of the
+  text arrived, so after a `focus_changed` or `stale_accessibility_target`
+  refusal the agent observes again, puts focus where the text belongs and
+  sends the text again without risk of doubling it. A Stop that comes once
+  a paste's text is on offer leaves the receipt `indeterminate`, with the
+  code `cancelled`, because the clipboard has not yet been put back; where
+  it came after the chord, the text may be in the field.
   `automatic` also tries no other route once a route is `indeterminate`: the
   text may be in the field, and the agent checks the destination, as for a
   paste below, before sending anything again.
 - **The keyboard's refusals.** Typed text, a paste's chord, and `key` and
-  `key_chord` actions share two refusals. `unsupported_capability` saying
+  `key_chord` actions share three refusals. `unsupported_capability` saying
   the compositor's keymap cannot be used means Waldo could not compile the
   keymap the compositor sent; no retry mends it, Waldo does not fall back
   to the `XKB_DEFAULT_*` settings, and keys come back once the compositor
   sends a keymap that compiles, so the agent enters the text by the
   accessibility route where the field takes it and otherwise tells the
-  operator. A retryable `backend_failure` saying the layout changed, or
-  that the active layout lies outside the keymap, means the layout or the
-  keymap changed while Waldo planned the keys and nothing was sent; the
-  agent sends the action again.
+  operator. Two retryable `backend_failure` refusals send nothing. One
+  saying the keyboard layout changed before key dispatch means the layout
+  or the keymap changed between Waldo planning the keys and sending them;
+  the agent sends the action again, and it is planned on the layout then
+  active. One saying the active layout is outside the layouts of the
+  keymap in use comes from Waldo's first reading of the layout, before it
+  plans any keys: the compositor's active layout and its keymap disagree,
+  and the refusal lasts until they agree, so sending the action again can
+  meet it again. Where it returns, the agent tells the operator.
 - **Pasted text.** The `clipboard_paste` text route offers the text on the
   desktop's clipboard, sends the focused application the paste chord, and
   when it finishes, failed or not, puts back what the clipboard held
   before, while the clipboard still holds the paste's own offer: a program
   that took the clipboard in the meantime keeps it. Where another program
-  took it before the chord, no chord is sent and the receipt is `failed`
-  with a retryable `backend_failure`. A restoration that fails makes the
-  receipt `indeterminate`. Waldo serves what it put back from `waldod`, so
-  it lasts only while `waldod` runs, unless a clipboard manager kept a
-  copy. On the live
+  took it before the chord, no chord is sent: named in the action,
+  `clipboard_paste` comes back `failed` with a retryable `backend_failure`,
+  and `automatic` goes on to type the text with the virtual keyboard. A
+  restoration that fails makes the receipt `indeterminate`, and clipboard
+  writes, `clipboard_preserve` and pastes are then refused until the
+  driving lease ends, when Waldo tries the restoration again; where that
+  attempt fails for a passing reason too, the refusals last until one
+  succeeds, and the clipboard's `limitation` in Query says so. A Stop that
+  interrupts a paste leaves the restoration to the end of the lease the
+  Stop releases. Where Waldo cannot show at the end of the lease that the
+  clipboard still holds the paste's offer, it leaves the clipboard as it
+  is, gives up the contents it saved and any clipboard a
+  `clipboard_preserve` was holding, and says so in the Stop's
+  `cleanup_limitation`; the next lease can write and preserve again. Waldo
+  serves what it put back from `waldod`, so it lasts only while `waldod`
+  runs, unless a clipboard manager kept a copy. On the live
   desktop a clipboard manager or another clipboard watcher can copy the
   text while it is on offer. `automatic` can paste too, so the agent reads
   a paste sent by either route this way. A `failed` paste receipt means

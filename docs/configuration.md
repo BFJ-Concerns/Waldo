@@ -56,7 +56,11 @@ request again does not help, and a keyboard configuration the compositor
 can describe does. Where the active layout or the keymap changes between
 Waldo planning the keys and sending them, the action is refused with a
 retryable `backend_failure` and nothing is sent: send it again and it is
-planned on the layout then active.
+planned on the layout then active. Where the compositor's active layout is
+not one of the keymap's layouts, the action is refused before any keys are
+planned, also with a retryable `backend_failure`; the refusal lasts until
+the active layout and the keymap agree, so sending the action again can
+meet it again.
 
 Waldo presses the dead key and then the base key; the character arrives
 only where the receiving application composes dead keys, which not every
@@ -66,7 +70,9 @@ route first tries accessibility text entry on the element that has focus
 when the action runs; every route puts the text at the caret or in place of
 the selection. Where accessibility is unavailable, it pastes if it can read
 the field back to confirm the paste, and otherwise types with the keyboard,
-trying the other of the two if the first is unavailable. It stops if a
+trying the other of the two where the first refused before sending
+anything, as a paste does when another program has taken the clipboard
+before its chord. It stops if a
 route may have entered the text, and when a route refuses because focus
 moved, because whether the field still had focus could not be read, or
 because the batch was stopped.
