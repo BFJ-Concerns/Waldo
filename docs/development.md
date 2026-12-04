@@ -110,8 +110,9 @@ cargo test -p waldo-service --lib executor::tests -- --ignored
 cargo test -p waldo-accessibility --lib x11_owner -- --ignored
 ```
 
-The supervisor recovery test needs cgroup v2. On a machine without it, add
+The supervisor recovery tests need cgroup v2. On a machine without it, add
 `--skip a_dead_or_stalled_supervisor_leaves_no_scope_or_runtime_directory`
+and `--skip the_supervisor_empties_its_scope_when_the_user_manager_stalls`
 after `--ignored` in the `waldo-private-desktop --lib` command.
 
 On a machine without X11 support, add

@@ -362,6 +362,65 @@ mod tests {
         );
     }
 
+    /// Runs the keyboard's set-up against a compositor that answers its
+    /// first `answered` round trips, the first of them late, and never the
+    /// next. Returns the error and how long the set-up took.
+    fn stall_after(answered: usize) -> (super::ProtocolError, std::time::Duration) {
+        use std::time::{Duration, Instant};
+        use waldo_endpoints::scripted_compositor::ScriptedCompositor;
+
+        let (connection, mut compositor) =
+            ScriptedCompositor::pair(Duration::from_secs(5)).unwrap();
+        let (finished, hold_open) = std::sync::mpsc::channel::<()>();
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(1);
+        let peer = std::thread::spawn(move || {
+            let registry = compositor.read_until_sync().unwrap();
+            let id = registry.registry().unwrap();
+            compositor
+                .global(id, 1, "zwp_virtual_keyboard_manager_v1", 1)
+                .unwrap();
+            compositor.global(id, 2, "wl_seat", 7).unwrap();
+            // Late, so that a later stage given a deadline of its own
+            // would outlast the set-up's.
+            std::thread::sleep(Duration::from_millis(700));
+            compositor.done(&registry).unwrap();
+            if answered >= 2 {
+                let bound = compositor.read_until_sync().unwrap();
+                let seat = bound.bound("wl_seat").unwrap();
+                // Capabilities: a keyboard.
+                compositor.event(seat, 0, &2u32.to_ne_bytes()).unwrap();
+                compositor.done(&bound).unwrap();
+            }
+            let unanswered = compositor.read_until_sync().unwrap();
+            let _ = hold_open.recv_timeout(Duration::from_secs(5));
+            unanswered
+        });
+        let error = super::Device::connect_on(connection, deadline)
+            .err()
+            .unwrap();
+        let took = started.elapsed();
+        drop(finished);
+        peer.join().unwrap();
+        (error, took)
+    }
+
+    #[test]
+    fn each_setup_stage_shares_one_deadline() {
+        for (answered, stage) in [(1, "read seat capabilities"), (2, "read seat keymap")] {
+            let (error, took) = stall_after(answered);
+            assert!(error.message.contains(stage), "{error:?}");
+            assert!(
+                error.message.contains("reply deadline elapsed"),
+                "{error:?}"
+            );
+            assert!(
+                took < std::time::Duration::from_millis(1400),
+                "{stage} took {took:?}"
+            );
+        }
+    }
+
     #[test]
     fn keymap_sizes_outside_the_bound_are_refused_before_reading() {
         for size in [0, MAX_KEYMAP_BYTES + 1, u32::MAX] {

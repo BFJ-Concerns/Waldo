@@ -286,14 +286,34 @@ impl PointerState {
             return Ok(());
         }
 
-        // While a button is held the device and its outputs are kept, so
-        // compare the registry's output globals, which an output removed and
-        // re-added under the same name does not keep.
+        if self.output_globals_unchanged(Instant::now() + WAYLAND_TIMEOUT)? {
+            return Ok(());
+        }
+
+        let refreshed = Self::connect(endpoints).map_err(ActionExecutionFailure::not_executed)?;
+        *self = refreshed;
+        Err(ActionExecutionFailure::indeterminate(
+            ActionRoute::VirtualPointer,
+            ProtocolError::backend_failure(
+                "output topology changed while a pointer button was held; Waldo released the virtual device before refusing further dispatch",
+                true,
+            ),
+        ))
+    }
+
+    /// Whether the registry still advertises the output globals this
+    /// device bound. While a button is held the device and its outputs are
+    /// kept, so this compares the registry's output globals, which an
+    /// output removed and re-added under the same name does not keep.
+    fn output_globals_unchanged(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<bool, ActionExecutionFailure> {
         roundtrip(
             &self.connection,
             &mut self.queue,
             &mut self.wayland_state,
-            Instant::now() + WAYLAND_TIMEOUT,
+            deadline,
         )
         .map_err(|error| {
             ActionExecutionFailure::indeterminate(
@@ -316,19 +336,7 @@ impl PointerState {
             .filter(|global| global.interface == "wl_output")
             .map(|global| global.name)
             .collect::<BTreeSet<_>>();
-        if known == live {
-            return Ok(());
-        }
-
-        let refreshed = Self::connect(endpoints).map_err(ActionExecutionFailure::not_executed)?;
-        *self = refreshed;
-        Err(ActionExecutionFailure::indeterminate(
-            ActionRoute::VirtualPointer,
-            ProtocolError::backend_failure(
-                "output topology changed while a pointer button was held; Waldo released the virtual device before refusing further dispatch",
-                true,
-            ),
-        ))
+        Ok(known == live)
     }
 
     fn send_absolute(&mut self, point: &PreparedPoint) -> Result<(), ActionExecutionFailure> {
@@ -841,6 +849,112 @@ mod tests {
             error.message.contains("reply deadline elapsed"),
             "{error:?}"
         );
+    }
+
+    /// Answers the pointer's first round trip with a manager and one
+    /// output, late, and then its output names where `name_outputs` is set.
+    fn answer_setup(
+        compositor: &mut waldo_endpoints::scripted_compositor::ScriptedCompositor,
+        name_outputs: bool,
+    ) {
+        use std::time::Duration;
+        use waldo_endpoints::scripted_compositor::push_string;
+
+        let registry = compositor.read_until_sync().unwrap();
+        let id = registry.registry().unwrap();
+        compositor
+            .global(id, 1, "zwlr_virtual_pointer_manager_v1", 2)
+            .unwrap();
+        compositor.global(id, 2, "wl_output", 4).unwrap();
+        // Late, so that a later stage given a deadline of its own would
+        // outlast the set-up's.
+        std::thread::sleep(Duration::from_millis(700));
+        compositor.done(&registry).unwrap();
+        if name_outputs {
+            let bound = compositor.read_until_sync().unwrap();
+            for output in bound.all_bound("wl_output") {
+                let mut name = Vec::new();
+                push_string(&mut name, "WL-1");
+                compositor.event(output, 4, &name).unwrap();
+            }
+            compositor.done(&bound).unwrap();
+        }
+    }
+
+    #[test]
+    fn output_names_share_the_setup_deadline() {
+        use std::time::{Duration, Instant};
+        use waldo_endpoints::scripted_compositor::ScriptedCompositor;
+
+        let (connection, mut compositor) =
+            ScriptedCompositor::pair(Duration::from_secs(5)).unwrap();
+        let (finished, hold_open) = std::sync::mpsc::channel::<()>();
+        let started = Instant::now();
+        let peer = std::thread::spawn(move || {
+            answer_setup(&mut compositor, false);
+            let unanswered = compositor.read_until_sync().unwrap();
+            let _ = hold_open.recv_timeout(Duration::from_secs(5));
+            unanswered
+        });
+        let error = super::PointerState::connect_on(connection, started + Duration::from_secs(1))
+            .err()
+            .unwrap();
+        let took = started.elapsed();
+        drop(finished);
+        let unanswered = peer.join().unwrap();
+        assert!(unanswered.bound("wl_output").is_some());
+        assert!(
+            error.message.contains("read Wayland output names"),
+            "{error:?}"
+        );
+        assert!(
+            error.message.contains("reply deadline elapsed"),
+            "{error:?}"
+        );
+        assert!(took < Duration::from_millis(1400), "took {took:?}");
+    }
+
+    #[test]
+    fn the_output_check_while_a_button_is_held_gives_up_at_its_deadline() {
+        use std::time::{Duration, Instant};
+        use waldo_endpoints::scripted_compositor::ScriptedCompositor;
+
+        let (connection, mut compositor) =
+            ScriptedCompositor::pair(Duration::from_secs(5)).unwrap();
+        let (finished, hold_open) = std::sync::mpsc::channel::<()>();
+        let peer = std::thread::spawn(move || {
+            answer_setup(&mut compositor, true);
+            // The output check's round trip, which is never answered.
+            compositor.read_until_sync().unwrap();
+            let _ = hold_open.recv_timeout(Duration::from_secs(5));
+        });
+        let mut pointer =
+            super::PointerState::connect_on(connection, Instant::now() + Duration::from_secs(2))
+                .unwrap();
+        pointer
+            .held_buttons
+            .insert(button_code(PointerButton::Primary));
+        let started = Instant::now();
+        let failure = pointer
+            .output_globals_unchanged(started + Duration::from_millis(200))
+            .unwrap_err();
+        let took = started.elapsed();
+        drop(finished);
+        peer.join().unwrap();
+        let error = failure.error();
+        assert!(
+            matches!(failure, super::ActionExecutionFailure::Indeterminate { .. }),
+            "{failure:?}"
+        );
+        assert!(
+            error.message.contains("read Wayland output changes"),
+            "{error:?}"
+        );
+        assert!(
+            error.message.contains("reply deadline elapsed"),
+            "{error:?}"
+        );
+        assert!(took < Duration::from_secs(1), "took {took:?}");
     }
 
     #[test]

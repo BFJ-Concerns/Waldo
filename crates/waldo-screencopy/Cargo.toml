@@ -17,6 +17,7 @@ wayland-client.workspace = true
 wayland-protocols-wlr.workspace = true
 
 [dev-dependencies]
+waldo-endpoints = { path = "../waldo-endpoints", features = ["scripted-compositor"] }
 niri-ipc.workspace = true
 
 [lib]

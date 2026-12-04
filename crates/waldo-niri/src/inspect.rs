@@ -435,12 +435,59 @@ mod ipc_tests {
             "fixture"
         );
 
-        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-        server.write_all(b"{\"Ok\":{\"Outputs\":{}}}\n").unwrap();
-        assert!(matches!(
-            socket.send(Request::Outputs),
-            Err(InspectionError::NiriIo(error)) if error.kind() == io::ErrorKind::TimedOut
-        ));
+        // The next request goes out in time; its reply comes after the
+        // deadline.
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(
+                (deadline + Duration::from_millis(100)).saturating_duration_since(Instant::now()),
+            );
+            let _ = server.write_all(b"{\"Ok\":{\"Outputs\":{}}}\n");
+            server
+        });
+        let result = socket.send(Request::Outputs);
+        let finished = Instant::now();
+        drop(late.join().unwrap());
+        assert!(
+            matches!(
+                &result,
+                Err(InspectionError::NiriIo(error)) if error.kind() == io::ErrorKind::TimedOut
+            ),
+            "{result:?}"
+        );
+        assert!(finished < deadline + Duration::from_millis(100));
+    }
+
+    #[test]
+    fn a_reply_trickled_in_fragments_ends_at_the_deadline() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(200);
+        let mut socket = InspectSocket {
+            stream: BufReader::new(client),
+            deadline,
+        };
+        // A whole reply, one byte every 40 milliseconds: about a second,
+        // each fragment well inside the time left.
+        let trickle = std::thread::spawn(move || {
+            for byte in b"{\"Ok\":{\"Version\":\"fixture\"}}\n" {
+                std::thread::sleep(Duration::from_millis(40));
+                if server.write_all(&[*byte]).is_err() {
+                    break;
+                }
+            }
+        });
+        let result = socket.send(Request::Version);
+        let took = started.elapsed();
+        drop(socket);
+        trickle.join().unwrap();
+        assert!(
+            matches!(
+                &result,
+                Err(InspectionError::NiriIo(error)) if error.kind() == io::ErrorKind::TimedOut
+            ),
+            "{result:?}"
+        );
+        assert!(took < Duration::from_millis(500), "took {took:?}");
     }
 
     #[test]
