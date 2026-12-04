@@ -78,11 +78,10 @@ resolve_installation() {
     # the manifest and the plugin directories it lists.
     claude_marketplace_root="$(realpath -m -- "$(dirname -- "$plugin_home")")"
     claude_marketplace="$claude_marketplace_root/.claude-plugin/marketplace.json"
-    # A marketplace that already exists keeps its own name, which is the
-    # name its plugins are installed under.
-    claude_marketplace_name="$(existing_marketplace_name "$claude_marketplace")" || return 1
 }
 
+# A marketplace that already exists keeps its own name, which is the name its
+# plugins are installed under; an unreadable one is refused.
 existing_marketplace_name() {
     local name=""
     if [[ -f "$1" ]]; then
@@ -117,15 +116,41 @@ check_plugin_home() {
     fi
 }
 
-# Claude Code is the supported agent and is required. Codex registration and
-# its proof are best-effort: they run only when codex is on PATH.
+# The supported agents, by command and by name. Each one whose command is on
+# PATH is installed and proved alike, and the installation needs at least one.
+supported_agents=(claude codex agy)
+declare -A agent_names=([claude]="Claude Code" [codex]="Codex CLI" [agy]="Antigravity CLI")
+
 require_commands() {
     local command
-    for command in cargo claude git jq realpath rsync sha256sum systemctl; do
+    for command in cargo git jq realpath rsync sha256sum systemctl; do
         command -v "$command" >/dev/null || {
             printf 'Waldo installation requires %s on PATH.\n' "$command" >&2
             return 1
         }
+    done
+    present_agents=()
+    for command in "${supported_agents[@]}"; do
+        if command -v "$command" >/dev/null; then
+            present_agents+=("$command")
+        fi
+    done
+    if ((${#present_agents[@]} == 0)); then
+        printf 'Waldo installation requires a supported agent on PATH: claude (Claude Code), codex (Codex CLI) or agy (Antigravity CLI).\n' >&2
+        return 1
+    fi
+}
+
+# Each present agent's shared marketplace manifest is read before anything is
+# built, so an unreadable one stops the installation while nothing has
+# changed.
+check_agent_marketplaces() {
+    local agent
+    for agent in "${present_agents[@]}"; do
+        case "$agent" in
+            claude) existing_marketplace_name "$claude_marketplace" >/dev/null || return 1 ;;
+            codex) existing_marketplace_name "$marketplace" >/dev/null || return 1 ;;
+        esac
     done
 }
 
@@ -186,7 +211,7 @@ install_plugin_copy() {
     # without them still reach the controller this installation serves.
     server_env="$(jq -n '$ENV | {WALDO_SOCKET_PATH, XDG_CONFIG_HOME}
         | with_entries(select(.value != null and .value != ""))')"
-    for manifest in .mcp.json .mcp.claude.json; do
+    for manifest in .mcp.json .mcp.claude.json mcp_config.json; do
         manifest_tmp="$(mktemp)"
         jq --arg command "$mcp_bin" --argjson env "$server_env" \
             '.mcpServers.waldo.command = $command
@@ -196,7 +221,7 @@ install_plugin_copy() {
         rm -f -- "$manifest_tmp"
     done
     cachebuster="$(date -u +%Y%m%d%H%M%S)"
-    for client in codex claude; do
+    for client in codex claude antigravity; do
         manifest="$plugin_home/.$client-plugin/plugin.json"
         manifest_tmp="$(mktemp)"
         jq --arg cachebuster "$cachebuster" --arg client "$client" \
@@ -244,9 +269,8 @@ write_marketplace() {
     rm -f -- "$manifest_tmp"
 }
 
-# The Codex marketplace's name is read here rather than at resolution, so an
-# unreadable Codex manifest fails only the best-effort Codex step, never the
-# Claude Code installation.
+# Each writer reads its marketplace's name as it writes, so it registers the
+# plugin under the name the manifest has then.
 write_codex_marketplace() {
     local marketplace_source entry
     codex_marketplace_name="$(existing_marketplace_name "$marketplace")" || return 1
@@ -267,14 +291,17 @@ write_codex_marketplace() {
 
 write_claude_marketplace() {
     local entry
+    claude_marketplace_name="$(existing_marketplace_name "$claude_marketplace")" || return 1
     entry="$(jq -n --arg source "./$(basename -- "$plugin_home")" '{"name": "waldo", "source": $source}')" || return 1
     write_marketplace "$claude_marketplace" "$entry" "$claude_marketplace_name"
 }
 
-# Codex keeps its login under CODEX_HOME, so a rehearsal redirects its home
-# and links the operator's login in. Claude Code's login is never copied:
-# both modes run it as the operator, and the rehearsal loads the candidate
-# plugin for one session with --plugin-dir instead of registering it.
+# Codex keeps its login under CODEX_HOME and the Antigravity CLI under
+# ~/.gemini, so a rehearsal runs each under a disposable home with the
+# operator's login linked in, and installs the plugin there. Claude Code's
+# login is never copied: both modes run it as the operator, and the rehearsal
+# loads the candidate plugin for one session with --plugin-dir instead of
+# registering it.
 run_codex() {
     if [[ "$install_mode" == redirected ]]; then
         env HOME="$install_home" CODEX_HOME="$codex_home" PATH="$bin_dir:$PATH" "$@"
@@ -283,8 +310,43 @@ run_codex() {
     fi
 }
 
+run_agy() {
+    if [[ "$install_mode" == redirected ]]; then
+        env HOME="$install_home" PATH="$bin_dir:$PATH" "$@"
+    else
+        env PATH="$bin_dir:$PATH" "$@"
+    fi
+}
+
 run_claude() {
     env PATH="$bin_dir:$PATH" "$@"
+}
+
+# Link the operator's existing login for one agent into a rehearsal's
+# disposable home. A relative source is resolved from the invocation
+# directory; an existing file at the destination is never replaced, and
+# cleanup removes only the links recorded here.
+link_login() {
+    local source="$1" destination="$2" name="$3"
+    if [[ ! -f "$source" ]]; then
+        agent_diagnostic="the rehearsal $name proof needs an existing $name login at $source"
+        return 1
+    fi
+    source="$(realpath -e -- "$source")" || {
+        agent_diagnostic="could not resolve the $name login path $source"
+        return 1
+    }
+    if [[ -e "$destination" || -L "$destination" ]]; then
+        agent_diagnostic="refusing to replace existing rehearsal $name authentication at $destination"
+        return 1
+    fi
+    local parent
+    parent="$(dirname -- "$destination")"
+    { [[ -d "$parent" ]] || install -d -m 0700 "$parent"; } && ln -s -- "$source" "$destination" || {
+        agent_diagnostic="could not link the $name login into $parent"
+        return 1
+    }
+    auth_links+=("$destination")
 }
 
 wait_for_controller() {
@@ -332,6 +394,12 @@ The check passes only when the turn holds exactly one Observe call and no Act or
 
 When Observe has returned its screenshot, reply with MCP_IMAGE_PROOF_OK and nothing else. The installer reads that marker only as a sign that the turn ran to its end. If either call is refused or fails, do not repeat it: reply with one sentence naming the call and the error it returned, and leave the marker out.
 PROMPT
+
+# The skills an agent installed are the candidate's, file for file: a skill
+# is its whole directory, the reference files its body names included.
+same_skills() {
+    diff -r -q -- "$1/skills" "$2/skills" >/dev/null
+}
 
 # Claude Code's stream-json transcript: the init event lists loaded plugins
 # and connected MCP servers, tool calls are assistant tool_use blocks named
@@ -386,12 +454,15 @@ summarise_claude_turn() {
     ' <<<"$summary" >/dev/null; then
         loaded_root="$(jq -r '.plugin_paths[0]' <<<"$summary")" || return 1
         matches=true
-        for file in .claude-plugin/plugin.json .mcp.claude.json .mcp.json skills/desktop-control/SKILL.md; do
+        for file in .claude-plugin/plugin.json .mcp.claude.json .mcp.json; do
             if ! cmp -s -- "$candidate/$file" "$loaded_root/$file"; then
                 matches=false
                 break
             fi
         done
+        if ! same_skills "$candidate" "$loaded_root"; then
+            matches=false
+        fi
     fi
     jq --argjson matches "$matches" '. + {candidate_matches: $matches}' <<<"$summary" || return 1
 }
@@ -464,73 +535,208 @@ codex_turn_proves() {
     ' <<<"$1" >/dev/null
 }
 
-# Best-effort: a failure here is recorded in the environment file and
-# reported, never fatal. Every step names its own diagnostic, because a
-# function called under `if` runs with errexit suspended.
-codex_registration_and_proof() {
-    codex_diagnostic=""
-    codex_summary="null"
-    installed_codex_manifest=""
-    codex_version=""
-    codex_manifest_sha256=""
-    codex_version="$(codex --version)" || {
-        codex_diagnostic="could not obtain the Codex version"
+# The Antigravity CLI's stream-json transcript: each tool call is a
+# step_update whose tool_info names call_mcp_tool with the server, namespaced
+# as <plugin>_<server>, and the tool. An MCP tool result reaches the
+# transcript as its text, and an image in it as a line naming the file the
+# CLI saved it to. The CLI gives the model that image in the same turn, but
+# the transcript shows only the saved file, so the summary counts what it
+# shows: saved files that open with a PNG signature and header chunk.
+summarise_agy_turn() {
+    local transcript="$1" live_id="$2" summary path saved_png_images=0
+    summary="$(jq -s --argjson live_id "$live_id" '
+        . as $events
+        | [$events[]
+            | select(.event == "step_update")
+            | .step_update
+            | select(.step_type == "tool" and .tool_info.name == "call_mcp_tool"
+                and .tool_info.parameters.ServerName == "waldo_waldo")] as $steps
+        | [$steps[] | select(.tool_info.parameters.ToolName == "observe")] as $observe_steps
+        | [$observe_steps[]
+            | select(.state == "DONE")
+            | .tool_info.output
+            | strings
+            | {
+                observation: ((split("\n")[0] | fromjson?) // {} | .observation),
+                images: [scan("\\[Resource offloaded to file://(/[^\\]\n]+\\.png)\\]")[0]]
+            }
+            | select(.observation.desktop_id == $live_id
+                and .observation.image.delivered_as_content == true
+                and (.images | length) > 0)
+            | .images[0]] as $image_paths
+        | {
+            observe_calls: ($observe_steps | unique_by(.step_index) | length),
+            image_paths: $image_paths,
+            mutating_calls: ([$steps[]
+                | select(.tool_info.parameters.ToolName == "act" or .tool_info.parameters.ToolName == "stop")]
+                | unique_by(.step_index) | length),
+            completion_markers: ([$events[]
+                | select(.event == "result" and ((.result.response // "") | contains("MCP_IMAGE_PROOF_OK")))]
+                | length)
+        }' "$transcript")" || return 1
+    while IFS= read -r path; do
+        if [[ "$(head -c 16 -- "$path" 2>/dev/null | od -An -tx1 | tr -d ' \n')" \
+            == 89504e470d0a1a0a????????49484452 ]]; then
+            saved_png_images=$((saved_png_images + 1))
+        fi
+    done < <(jq -r '.image_paths[]' <<<"$summary")
+    jq --argjson saved_png_images "$saved_png_images" '. + {saved_png_images: $saved_png_images}' <<<"$summary"
+}
+
+agy_turn_proves() {
+    jq -e '
+        .observe_calls == 1
+        and .saved_png_images == 1
+        and .mutating_calls == 0
+        and .completion_markers >= 1
+    ' <<<"$1" >/dev/null
+}
+
+# Every agent step below installs the plugin in one agent and proves it in a
+# real turn. Each sets agent_version, agent_summary (the judged transcript)
+# and agent_detail (what else the profile records of the agent) as it goes,
+# and on failure agent_diagnostic, naming its own failure because a step
+# called under `if` runs with errexit suspended.
+begin_agent_step() {
+    agent_version=""
+    agent_summary="null"
+    agent_detail="{}"
+    agent_diagnostic=""
+    agent_version="$("$1" --version)" || {
+        agent_diagnostic="could not obtain the ${agent_names[$1]} version"
         return 1
     }
+}
+
+# A canonical install registers the plugin with Claude Code through the
+# directory marketplace beside the plugin home. The registered marketplace of
+# that name must be this one, or Claude Code would install another plugin, and
+# that is checked before the manifest is written, so a refused name is never
+# left in it for the next attempt to read.
+claude_registration() {
+    local registered_root
+    claude_marketplace_name="$(existing_marketplace_name "$claude_marketplace")" || {
+        agent_diagnostic="could not read the Claude Code marketplace $claude_marketplace"
+        return 1
+    }
+    registered_root="$(claude plugin marketplace list --json \
+        | jq -r --arg name "$claude_marketplace_name" '.[] | select(.name == $name) | .installLocation // empty')" || {
+        agent_diagnostic="could not list Claude Code's plugin marketplaces"
+        return 1
+    }
+    if [[ -n "$registered_root" && "$(realpath -m -- "$registered_root")" != "$claude_marketplace_root" ]]; then
+        agent_diagnostic="Claude Code already has a marketplace named $claude_marketplace_name at $registered_root; set WALDO_MARKETPLACE_NAME to another name or WALDO_PLUGIN_HOME beneath that root"
+        return 1
+    fi
+    write_claude_marketplace || {
+        agent_diagnostic="could not read or write the Claude Code marketplace $claude_marketplace"
+        return 1
+    }
+    if [[ -z "$registered_root" ]]; then
+        claude plugin marketplace add "$claude_marketplace_root" || {
+            agent_diagnostic="claude plugin marketplace add $claude_marketplace_root failed"
+            return 1
+        }
+    else
+        claude plugin marketplace update "$claude_marketplace_name" || {
+            agent_diagnostic="claude plugin marketplace update $claude_marketplace_name failed"
+            return 1
+        }
+    fi
+    claude plugin install "waldo@$claude_marketplace_name" || {
+        agent_diagnostic="claude plugin install waldo@$claude_marketplace_name failed"
+        return 1
+    }
+    claude plugin update "waldo@$claude_marketplace_name" || {
+        agent_diagnostic="claude plugin update waldo@$claude_marketplace_name failed"
+        return 1
+    }
+}
+
+# The turn runs from an empty private directory so no project guidance or
+# project MCP configuration joins it, with the built-in tools removed and
+# only the two read-only Waldo tools permitted; anything else is denied.
+claude_registration_and_proof() {
+    begin_agent_step claude || return 1
+    local plugin_source session
+    if [[ "$install_mode" == canonical ]]; then
+        claude_registration || return 1
+        plugin_source="waldo@$claude_marketplace_name"
+        session=(--setting-sources user)
+    else
+        plugin_source="waldo@inline"
+        session=(--setting-sources local --plugin-dir "$plugin_home")
+    fi
+    agent_detail="$(jq -n --arg plugin_source "$plugin_source" '{plugin_source: $plugin_source}')" || return 1
+    local transcript="$proof_dir/claude.jsonl"
+    (
+        cd "$proof_dir/cwd" || exit 1
+        run_claude claude -p "$proof_prompt" \
+            --output-format stream-json \
+            --verbose \
+            --no-session-persistence \
+            --tools "" \
+            --allowedTools mcp__plugin_waldo_waldo__query mcp__plugin_waldo_waldo__observe \
+            --permission-prompts none \
+            "${session[@]}" </dev/null >"$transcript"
+    ) || {
+        agent_diagnostic="claude -p failed"
+        return 1
+    }
+    agent_summary="$(summarise_claude_turn "$transcript" "$plugin_source" "$live_desktop_id")" || {
+        agent_summary="null"
+        agent_diagnostic="Claude Code transcript could not be summarised"
+        return 1
+    }
+    claude_turn_proves "$agent_summary" || {
+        agent_diagnostic="Claude Code did not prove plugin loading and one MCP image from the live desktop: $(jq -c . <<<"$agent_summary")"
+        return 1
+    }
+}
+
+codex_registration_and_proof() {
+    begin_agent_step codex || return 1
     if [[ "$install_mode" == redirected ]]; then
-        local auth_source="${WALDO_CODEX_AUTH_SOURCE:-$operator_codex_home/auth.json}"
-        if [[ ! -f "$auth_source" ]]; then
-            codex_diagnostic="redirected Codex proof needs an existing Codex login at $auth_source"
-            return 1
-        fi
-        auth_source="$(realpath -e -- "$auth_source")" || {
-            codex_diagnostic="could not resolve the Codex login path $auth_source"
-            return 1
-        }
-        local auth_candidate="$codex_home/auth.json"
-        if [[ -e "$auth_candidate" || -L "$auth_candidate" ]]; then
-            codex_diagnostic="refusing to replace existing redirected Codex authentication at $auth_candidate"
-            return 1
-        fi
-        ln -s -- "$auth_source" "$auth_candidate" || {
-            codex_diagnostic="could not link the Codex login into $codex_home"
-            return 1
-        }
-        # Cleanup removes only a link this run created.
-        auth_link="$auth_candidate"
+        link_login "${WALDO_CODEX_AUTH_SOURCE:-$operator_codex_home/auth.json}" \
+            "$codex_home/auth.json" "Codex CLI" || return 1
     fi
     write_codex_marketplace || {
-        codex_diagnostic="could not read or write the Codex marketplace $marketplace"
+        agent_diagnostic="could not read or write the Codex marketplace $marketplace"
         return 1
     }
     run_codex codex plugin add "waldo@$codex_marketplace_name" || {
-        codex_diagnostic="codex plugin add waldo@$codex_marketplace_name failed"
+        agent_diagnostic="codex plugin add waldo@$codex_marketplace_name failed"
         return 1
     }
-    local candidate_version
+    local candidate_version installed_manifest manifest_sha256 installed_root
     candidate_version="$(jq -er '.version | strings | select(length > 0 and (contains("/") | not))' \
         "$plugin_home/.codex-plugin/plugin.json")" || {
-        codex_diagnostic="could not read the candidate Codex plugin version"
+        agent_diagnostic="could not read the candidate Codex plugin version"
         return 1
     }
-    installed_codex_manifest="$codex_home/plugins/cache/$codex_marketplace_name/waldo/$candidate_version/.codex-plugin/plugin.json"
-    cmp -s -- "$plugin_home/.codex-plugin/plugin.json" "$installed_codex_manifest" || {
-        codex_diagnostic="installed Codex plugin manifest does not match the candidate version $candidate_version"
+    installed_manifest="$codex_home/plugins/cache/$codex_marketplace_name/waldo/$candidate_version/.codex-plugin/plugin.json"
+    cmp -s -- "$plugin_home/.codex-plugin/plugin.json" "$installed_manifest" || {
+        agent_diagnostic="installed Codex plugin manifest does not match the candidate version $candidate_version"
         return 1
     }
-    codex_manifest_sha256="$(sha256sum "$installed_codex_manifest" | cut -d' ' -f1)" || {
-        codex_diagnostic="could not checksum the installed Codex plugin manifest"
+    manifest_sha256="$(sha256sum "$installed_manifest" | cut -d' ' -f1)" || {
+        agent_diagnostic="could not checksum the installed Codex plugin manifest"
         return 1
     }
-    local installed_root
-    installed_root="$(dirname -- "$(dirname -- "$installed_codex_manifest")")" || {
-        codex_diagnostic="could not resolve the installed Codex plugin root"
+    installed_root="$(dirname -- "$(dirname -- "$installed_manifest")")" || {
+        agent_diagnostic="could not resolve the installed Codex plugin root"
         return 1
     }
     cmp -s "$plugin_home/.mcp.json" "$installed_root/.mcp.json" || {
-        codex_diagnostic="installed Codex MCP manifest bytes do not match the candidate plugin"
+        agent_diagnostic="installed Codex MCP manifest bytes do not match the candidate plugin"
         return 1
     }
+    same_skills "$plugin_home" "$installed_root" || {
+        agent_diagnostic="the installed Codex plugin's skills do not match the candidate plugin"
+        return 1
+    }
+    agent_detail="$(jq -n --arg path "$installed_manifest" --arg sha256 "$manifest_sha256" \
+        '{plugin_manifest: {path: $path, sha256: $sha256}}')" || return 1
     local transcript="$proof_dir/codex.jsonl"
     run_codex codex exec \
         --json \
@@ -539,24 +745,143 @@ codex_registration_and_proof() {
         --cd "$proof_dir/cwd" \
         --skip-git-repo-check \
         "$proof_prompt" </dev/null >"$transcript" || {
-        codex_diagnostic="codex exec failed"
+        agent_diagnostic="codex exec failed"
         return 1
     }
-    local summary
-    summary="$(summarise_codex_turn "$transcript" "$live_desktop_id")" || {
-        codex_diagnostic="Codex transcript could not be summarised"
+    agent_summary="$(summarise_codex_turn "$transcript" "$live_desktop_id")" || {
+        agent_summary="null"
+        agent_diagnostic="Codex transcript could not be summarised"
         return 1
     }
-    codex_summary="$summary"
-    codex_turn_proves "$codex_summary" || {
-        codex_diagnostic="Codex did not prove plugin loading and one MCP image from the live desktop"
+    codex_turn_proves "$agent_summary" || {
+        agent_diagnostic="Codex did not prove plugin loading and one MCP image from the live desktop: $(jq -c . <<<"$agent_summary")"
         return 1
     }
+}
+
+# The Antigravity CLI installs a plugin by copying its directory into
+# ~/.gemini/config/plugins, replacing an earlier copy. Its proof session
+# runs from the same empty directory with its terminal sandboxed, the two
+# read-only Waldo tools allowed and Act and Stop denied; any other tool asks
+# for approval, which a headless turn cannot obtain.
+agy_proof_settings='{"permissions": {
+    "allow": ["mcp(waldo_waldo/query)", "mcp(waldo_waldo/observe)"],
+    "deny": ["mcp(waldo_waldo/act)", "mcp(waldo_waldo/stop)"]
+}}'
+
+agy_registration_and_proof() {
+    begin_agent_step agy || return 1
+    if [[ "$install_mode" == redirected ]]; then
+        link_login "${WALDO_ANTIGRAVITY_AUTH_SOURCE:-$operator_home/.gemini/antigravity-cli/antigravity-oauth-token}" \
+            "$install_home/.gemini/antigravity-cli/antigravity-oauth-token" "Antigravity CLI" || return 1
+    fi
+    run_agy agy plugin install "$plugin_home" || {
+        agent_diagnostic="agy plugin install $plugin_home failed"
+        return 1
+    }
+    local candidate_version listed installed_root file manifest_sha256
+    candidate_version="$(jq -er '.version | strings | select(length > 0)' \
+        "$plugin_home/.antigravity-plugin/plugin.json")" || {
+        agent_diagnostic="could not read the candidate Antigravity CLI plugin version"
+        return 1
+    }
+    listed="$(run_agy agy plugin list --json)" || {
+        agent_diagnostic="agy plugin list failed"
+        return 1
+    }
+    installed_root="$(jq -er --arg version "$candidate_version" '
+        [.[] | select(.name == "waldo" and .enabled == true and .version == $version) | .path | strings]
+        | select(length == 1) | .[0]' <<<"$listed")" || {
+        agent_diagnostic="the Antigravity CLI does not list the candidate Waldo plugin $candidate_version as installed and enabled"
+        return 1
+    }
+    for file in .antigravity-plugin/plugin.json mcp_config.json; do
+        cmp -s -- "$plugin_home/$file" "$installed_root/$file" || {
+            agent_diagnostic="the installed Antigravity CLI plugin's $file does not match the candidate plugin"
+            return 1
+        }
+    done
+    same_skills "$plugin_home" "$installed_root" || {
+        agent_diagnostic="the installed Antigravity CLI plugin's skills do not match the candidate plugin"
+        return 1
+    }
+    manifest_sha256="$(sha256sum "$installed_root/.antigravity-plugin/plugin.json" | cut -d' ' -f1)" || {
+        agent_diagnostic="could not checksum the installed Antigravity CLI plugin manifest"
+        return 1
+    }
+    agent_detail="$(jq -n --arg path "$installed_root/.antigravity-plugin/plugin.json" --arg sha256 "$manifest_sha256" \
+        '{plugin_manifest: {path: $path, sha256: $sha256}}')" || return 1
+    local transcript="$proof_dir/agy.jsonl"
+    (
+        cd "$proof_dir/cwd" || exit 1
+        run_agy agy -p "$proof_prompt" \
+            --output-format stream-json \
+            --sandbox \
+            --settings "$agy_proof_settings" </dev/null >"$transcript"
+    ) || {
+        agent_diagnostic="agy -p failed"
+        return 1
+    }
+    agent_summary="$(summarise_agy_turn "$transcript" "$live_desktop_id")" || {
+        agent_summary="null"
+        agent_diagnostic="Antigravity CLI transcript could not be summarised"
+        return 1
+    }
+    agy_turn_proves "$agent_summary" || {
+        agent_diagnostic="the Antigravity CLI did not prove plugin loading and one MCP image from the live desktop: $(jq -c . <<<"$agent_summary")"
+        return 1
+    }
+}
+
+# The usage text needs no external command, so it prints whatever is on PATH.
+read -r -d '' usage_text <<'USAGE' || true
+Usage: ./install-local
+
+Run from a terminal inside your Niri session. Builds and installs waldod,
+waldo and waldo-mcp, installs and restarts the waldod user service, installs
+the Waldo plugin in every supported agent on PATH (Claude Code as claude, the
+Codex CLI as codex, the Antigravity CLI as agy) and proves each in one real
+turn that sends a screenshot of one of your live outputs to that agent's
+service. The installation fails if any of those proofs fails.
+
+It takes no arguments. Settings are environment variables, listed in
+docs/configuration.md under "Installer settings"; WALDO_INSTALL_ROOT
+rehearses an installation in a disposable directory.
+USAGE
+
+print_usage() {
+    printf '%s\n' "$usage_text"
+}
+
+# "A", "A and B", "A, B and C".
+joined_names() {
+    local text="$1"
+    shift
+    while (($# > 1)); do
+        text+=", $1"
+        shift
+    done
+    if (($# == 1)); then
+        text+=" and $1"
+    fi
+    printf '%s\n' "$text"
 }
 
 # Installation entry point. Sourcing exposes only the steps above.
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
     return 0
+fi
+
+# The installer takes no arguments, and anything given one stops here, before
+# it builds, restarts the service or sends a screenshot anywhere.
+if (($# > 0)); then
+    if [[ $# -eq 1 && ( "$1" == --help || "$1" == -h ) ]]; then
+        print_usage
+        exit 0
+    fi
+    printf 'install-local takes no arguments.\n\n' >&2
+    print_usage >&2
+    exit 2
 fi
 
 require_commands
@@ -567,9 +892,10 @@ if [[ -z "${XDG_RUNTIME_DIR:-}" || -z "${WAYLAND_DISPLAY:-}" || -z "${NIRI_SOCKE
 fi
 resolve_installation
 check_plugin_home
+check_agent_marketplaces
 
 controller_pid=""
-auth_link=""
+auth_links=()
 proof_dir=""
 query_output=""
 failure_stage="initialisation"
@@ -635,12 +961,12 @@ cleanup() {
         fi
         controller_pid=""
     fi
-    if [[ -n "$auth_link" && -L "$auth_link" ]]; then
-        if ! rm -f -- "$auth_link"; then
-            printf 'Failed to remove temporary Codex authentication link %s.\n' "$auth_link" >&2
+    for auth_link in "${auth_links[@]}"; do
+        if [[ -L "$auth_link" ]] && ! rm -f -- "$auth_link"; then
+            printf 'Failed to remove temporary agent authentication link %s.\n' "$auth_link" >&2
             failed=true
         fi
-    fi
+    done
     if [[ -n "$proof_dir" ]]; then
         if ! rm -rf -- "$proof_dir"; then
             printf 'Failed to remove temporary proof transcripts %s.\n' "$proof_dir" >&2
@@ -746,28 +1072,6 @@ fi
 failure_stage="plugin installation"
 install_plugin_copy
 
-# Registration changes the operator's Claude Code configuration, so only a
-# canonical install performs it; a rehearsal proves the candidate through a
-# one-session --plugin-dir load below.
-failure_stage="Claude Code plugin registration"
-if [[ "$install_mode" == canonical ]]; then
-    registered_root="$(claude plugin marketplace list --json \
-        | jq -r --arg name "$claude_marketplace_name" '.[] | select(.name == $name) | .installLocation // empty')"
-    if [[ -n "$registered_root" && "$(realpath -m -- "$registered_root")" != "$claude_marketplace_root" ]]; then
-        printf 'Claude Code already has a marketplace named %s at %s; set WALDO_MARKETPLACE_NAME to another name or WALDO_PLUGIN_HOME beneath that root.\n' \
-            "$claude_marketplace_name" "$registered_root" >&2
-        exit 1
-    fi
-    write_claude_marketplace
-    if [[ -z "$registered_root" ]]; then
-        claude plugin marketplace add "$claude_marketplace_root"
-    else
-        claude plugin marketplace update "$claude_marketplace_name"
-    fi
-    claude plugin install "waldo@$claude_marketplace_name"
-    claude plugin update "waldo@$claude_marketplace_name"
-fi
-
 failure_stage="controller readiness"
 query_output="$(mktemp)"
 if ! wait_for_controller "$query_output"; then
@@ -787,63 +1091,34 @@ live_desktop_id="$(jq -er '
     | select(. as $id | any($desktop.desktops[]?; .id == $id and .kind == "live"))
 ' "$query_output")"
 
-failure_stage="Claude Code plugin and first-image proof"
 proof_dir="$(mktemp -d)"
 chmod 0700 "$proof_dir"
-# The turn runs from an empty private directory so no project guidance or
-# project MCP configuration joins it, with the built-in tools removed and
-# only the two read-only Waldo tools permitted; anything else is denied.
 install -d -m 0700 "$proof_dir/cwd"
-if [[ "$install_mode" == canonical ]]; then
-    claude_plugin_source="waldo@$claude_marketplace_name"
-    claude_session=(--setting-sources user)
-else
-    claude_plugin_source="waldo@inline"
-    claude_session=(--setting-sources local --plugin-dir "$plugin_home")
-fi
-claude_transcript="$proof_dir/claude.jsonl"
-(
-    cd "$proof_dir/cwd"
-    run_claude claude -p "$proof_prompt" \
-        --output-format stream-json \
-        --verbose \
-        --no-session-persistence \
-        --tools "" \
-        --allowedTools mcp__plugin_waldo_waldo__query mcp__plugin_waldo_waldo__observe \
-        --permission-prompts none \
-        "${claude_session[@]}" </dev/null >"$claude_transcript"
-)
-claude_summary="$(summarise_claude_turn "$claude_transcript" "$claude_plugin_source" "$live_desktop_id")"
-if ! claude_turn_proves "$claude_summary"; then
-    printf 'Claude Code did not prove plugin loading and one MCP image from the live desktop: %s\n' \
-        "$claude_summary" >&2
-    exit 1
-fi
 
-failure_stage="best-effort Codex registration and proof"
-codex_record='{"present": false}'
-if command -v codex >/dev/null; then
-    if codex_registration_and_proof; then
-        codex_record="$(jq -n \
-            --arg version "$codex_version" \
-            --arg plugin_manifest "$installed_codex_manifest" \
-            --arg plugin_manifest_sha256 "$codex_manifest_sha256" \
-            --argjson proof "$codex_summary" \
-            '{
-                present: true,
-                proved: true,
-                version: $version,
-                plugin_manifest: {path: $plugin_manifest, sha256: $plugin_manifest_sha256},
-                proof: $proof
-            }')"
-    else
-        printf 'Codex (best-effort) did not complete: %s\n' "$codex_diagnostic" >&2
-        codex_record="$(jq -n \
-            --arg version "$codex_version" \
-            --arg diagnostic "$codex_diagnostic" \
-            --argjson proof "$codex_summary" \
-            '{present: true, proved: false, version: $version, diagnostic: $diagnostic, proof: $proof}')"
+# Every present agent is installed and proved, even after another has failed,
+# so one run names every agent that needs attention.
+agent_records='{}'
+proved_agents=()
+failed_agents=()
+for agent in "${supported_agents[@]}"; do
+    if [[ " ${present_agents[*]} " != *" $agent "* ]]; then
+        agent_records="$(jq --arg agent "$agent" '.[$agent] = {present: false}' <<<"$agent_records")"
+        continue
     fi
+    failure_stage="${agent_names[$agent]} plugin installation and proof"
+    if "${agent}_registration_and_proof"; then
+        agent_records="$(jq --arg agent "$agent" --arg version "$agent_version" \
+            --argjson proof "$agent_summary" --argjson detail "$agent_detail" \
+            '.[$agent] = {present: true, version: $version} + $detail + {proof: $proof}' <<<"$agent_records")"
+        proved_agents+=("${agent_names[$agent]}")
+    else
+        printf '%s: %s\n' "${agent_names[$agent]}" "$agent_diagnostic" >&2
+        failed_agents+=("${agent_names[$agent]}")
+    fi
+done
+if ((${#failed_agents[@]} > 0)); then
+    failure_stage="plugin installation and proof in $(joined_names "${failed_agents[@]}")"
+    exit 1
 fi
 
 failure_stage="verified environment recording"
@@ -855,7 +1130,6 @@ if [[ -z "$source_status" ]]; then
     source_tree_clean=true
 fi
 mcp_binary_sha256="$(sha256sum "$mcp_bin" | cut -d' ' -f1)"
-claude_version="$(claude --version)"
 profile_tmp="$(mktemp)"
 jq \
     --arg recorded_at "$recorded_at" \
@@ -865,9 +1139,7 @@ jq \
     --arg plugin_home "$plugin_home" \
     --arg mcp_binary "$mcp_bin" \
     --arg mcp_binary_sha256 "$mcp_binary_sha256" \
-    --arg claude_version "$claude_version" \
-    --argjson claude_proof "$claude_summary" \
-    --argjson codex "$codex_record" \
+    --argjson agents "$agent_records" \
     '{
         recorded_at: $recorded_at,
         installation: {
@@ -879,10 +1151,7 @@ jq \
             mcp_image_delivery: true,
             plugin_home: $plugin_home,
             mcp_binary: {path: $mcp_binary, sha256: $mcp_binary_sha256},
-            agents: {
-                claude: {version: $claude_version, proof: $claude_proof},
-                codex: $codex
-            }
+            agents: $agents
         },
         profile: .result.profile,
         capabilities: .result.capabilities,
@@ -894,5 +1163,5 @@ install -m 0600 "$profile_tmp" "$profile_file"
 rm -f -- "$profile_tmp"
 
 installation_succeeded=true
-printf 'Installed Waldo, proved plugin loading and first in-turn MCP image delivery in Claude Code, and recorded %s\n' \
-    "$profile_file"
+printf 'Installed Waldo, proved plugin loading and first in-turn MCP image delivery in %s, and recorded %s\n' \
+    "$(joined_names "${proved_agents[@]}")" "$profile_file"
