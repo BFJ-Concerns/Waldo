@@ -103,6 +103,35 @@ impl ScreenCapturer for FixedCapturer {
     }
 }
 
+/// The crop always differs from the full output, even when nothing moves.
+struct DifferentCropCapturer;
+
+impl ScreenCapturer for DifferentCropCapturer {
+    fn available(&self) -> bool {
+        true
+    }
+
+    fn capture_output(&self, output_name: &str) -> Result<Capture, CaptureError> {
+        FixedCapturer.capture_output(output_name)
+    }
+
+    fn capture_region(
+        &self,
+        _output_name: &str,
+        _x: i32,
+        _y: i32,
+        width: i32,
+        height: i32,
+    ) -> Result<Capture, CaptureError> {
+        Ok(Capture {
+            png: b"fixed-crop".to_vec(),
+            width: width as u32,
+            height: height as u32,
+            captured_at_unix_ms: 1,
+        })
+    }
+}
+
 struct BlockingExecutor {
     started: mpsc::Sender<()>,
     finished: Arc<AtomicBool>,
@@ -2023,7 +2052,7 @@ async fn wait_and_capture_actions_return_predicate_and_selected_frame_evidence()
         &path,
         Duration::from_secs(30),
         Arc::new(FixedInspector),
-        Arc::new(FixedCapturer),
+        Arc::new(DifferentCropCapturer),
         Arc::new(SuccessfulExecutor),
     )
     .unwrap();
@@ -2062,6 +2091,9 @@ async fn wait_and_capture_actions_return_predicate_and_selected_frame_evidence()
             request: waldo_protocol::ActRequest {
                 observation_id: observation.id,
                 actions: vec![
+                    Action::KeyChord {
+                        keys: vec!["Return".into()],
+                    },
                     Action::Wait {
                         predicate: Predicate::ProcessExited { pid: u32::MAX },
                         timeout_ms: 0,
@@ -2083,10 +2115,17 @@ async fn wait_and_capture_actions_return_predicate_and_selected_frame_evidence()
     };
 
     assert_eq!(result.stop_reason, StopReason::Completed);
-    assert_eq!(result.receipts[0].route, Some(ActionRoute::ControllerWait));
-    assert_eq!(result.receipts[0].predicate_result, Some(true));
-    assert_eq!(result.receipts[1].route, Some(ActionRoute::Screencopy));
-    assert_eq!(result.receipts[1].predicate_result, None);
+    // The output and its crop have different pixels. That difference
+    // supplies no evidence of change in the returned region.
+    assert_eq!(
+        result.completion_evidence.frame_state,
+        ApplicationFrameState::Unchanged
+    );
+    assert!(!result.completion_evidence.settle_deadline_reached);
+    assert_eq!(result.receipts[1].route, Some(ActionRoute::ControllerWait));
+    assert_eq!(result.receipts[1].predicate_result, Some(true));
+    assert_eq!(result.receipts[2].route, Some(ActionRoute::Screencopy));
+    assert_eq!(result.receipts[2].predicate_result, None);
     assert_eq!(
         result.observation.unwrap().source,
         SourceSelector::Region {

@@ -144,6 +144,12 @@ or handing it over happens within the same invocation: `waldo act
 Handover is available through the CLI only; MCP clients finish their driving
 session with Stop.
 
+Act's completion evidence uses the batch's grounding as its baseline. If
+the final capture uses another source, the evidence reports no established
+frame change (`unchanged`). An explicit frame-change verification predicate
+still compares the resulting capture with the earlier observation it cites
+of that same source.
+
 ### Launching onto a private desktop
 
 `waldo launch DESKTOP_ID -- COMMAND [ARGUMENT...]` runs a program on a

@@ -272,9 +272,9 @@ pub(crate) async fn act(
 }
 
 /// Observes `source` after a batch, sampling until the application's frame
-/// settles when a visual change is expected. `grounding` is the observation
-/// the batch cited: the frames to compare against, and whether to read
-/// accessibility state.
+/// settles when a visual change is expected and the grounding supplies a
+/// baseline for the returned source. The grounding also determines whether
+/// to read accessibility state.
 async fn capture_post_action_observation(
     source: waldo_protocol::SourceSelector,
     grounding: &ObservationGrounding,
@@ -284,6 +284,7 @@ async fn capture_post_action_observation(
     connection_id: ConnectionId,
 ) -> Result<PostActionObservation, ProtocolError> {
     let include_accessibility = grounding.include_accessibility;
+    let compare_frames = expect_visual_change && source == grounding.source;
     let previous_frame = grounding.frame_fingerprint;
     let deadline = Instant::now() + POST_ACTION_FRAME_TIMEOUT;
     let mut latest_frame = previous_frame;
@@ -299,7 +300,7 @@ async fn capture_post_action_observation(
             connection_id,
         )
         .await?;
-        if !expect_visual_change {
+        if !compare_frames {
             return Ok(PostActionObservation {
                 captured,
                 frame_state: ApplicationFrameState::Unchanged,
