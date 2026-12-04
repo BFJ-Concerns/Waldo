@@ -87,5 +87,5 @@ child so they cannot connect to the live controller.
 | `WALDO_PROFILE_FILE` | `${XDG_STATE_HOME:-~/.local/state}/waldo/environment.json` | Where the recorded installation environment is written. |
 | `WALDO_CODEX_HOME` | `<install root>/codex` | Rehearsal installs with `codex` present only: the Codex home the plugin is installed and proved in. |
 | `WALDO_CODEX_AUTH_SOURCE` | `${CODEX_HOME:-~/.codex}/auth.json` | Rehearsal installs with `codex` present only: the existing Codex login linked into that home. |
-| `WALDO_ANTIGRAVITY_AUTH_SOURCE` | `~/.gemini/antigravity-cli/antigravity-oauth-token` | Rehearsal installs with `agy` present only: the existing Antigravity CLI login linked into `<install root>/home/.gemini/antigravity-cli`, where the plugin is installed and proved. |
+| `WALDO_ANTIGRAVITY_AUTH_SOURCE` | `~/.gemini/antigravity-cli/antigravity-oauth-token` | Rehearsal installs with `agy` present only: the existing Antigravity CLI login linked into `<install root>/home/.gemini/antigravity-cli`. The plugin is installed and proved under that home, in `<install root>/home/.gemini/config/plugins/waldo`. |
 | `WALDO_RUNTIME_DIR` | `$XDG_RUNTIME_DIR/waldo-install-<hash>` | Rehearsal installs only: the runtime directory holding the temporary controller socket. |

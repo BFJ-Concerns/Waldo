@@ -6,8 +6,9 @@ description: What ./install-local does, how it proves the installation in each s
 
 Run `./install-local` from a terminal inside your Niri session; the
 [README](../README.md#requirements) lists what it needs. It takes no
-arguments: `./install-local --help` prints how it is used, and any other
-argument is refused, in both cases before anything is built or changed.
+arguments: `./install-local --help` or `-h` alone prints how it is used, and
+any other argument is refused, in both cases before anything is built or
+changed.
 Its settings are environment variables, listed under
 [Installer settings](configuration.md#installer-settings).
 
@@ -35,13 +36,19 @@ The installer:
 
 Every agent on `PATH` is installed and proved, even after another has
 failed, and the installation fails if any of them fails, naming each one
-and what went wrong. An agent that is not on `PATH` is skipped and recorded
-as `{"present": false}` under `installation.agents` in the environment
-file; each proved agent is recorded there with its version and the summary
-of its proof turn. A failed install, or a failed required metadata probe,
-records the installation as unavailable. An available profile requires the
-binary checksum, the source revision and working-tree status to have been
-obtained successfully.
+and what went wrong.
+
+A successful installation records every supported agent under
+`installation.agents` in the environment file: an agent that is not on
+`PATH` as `{"present": false}`, and each proved agent with its version and
+the summary of its proof turn. It also requires the binary checksum, the
+source revision and working-tree status to have been obtained. Once
+building has begun, a failure at any later step, a failed proof or a failed
+metadata probe included, replaces the file with one that records the
+installation as unavailable and names the step that failed; that file holds
+no agent records. A refusal before building — an argument, no supported
+agent on `PATH`, no Niri session, an unsuitable setting or an unreadable
+marketplace manifest — leaves the file as it was.
 
 ## The proof turn
 
@@ -101,9 +108,11 @@ installed manifest, MCP configuration and every skill file must match the
 candidate.
 The proof turn runs `agy -p` with its terminal sandboxed, Waldo's `query`
 and `observe` tools allowed and `act` and `stop` denied; any other tool
-asks for approval, which a headless turn cannot obtain. The CLI records a
-tool result's image as a file saved beside its conversation, so the turn
-passes only where the Observe result names a saved file that holds a PNG.
+asks for approval, which a headless turn cannot obtain. The CLI gives the
+model a tool result's image in the turn, and its transcript records the
+image only as a file saved beside the conversation. The turn passes only
+where the Observe result names such a file and the file holds a PNG, and
+the recorded summary counts these as `saved_png_images`.
 That screenshot stays with the conversation, as any Antigravity CLI
 session's images do.
 
