@@ -227,6 +227,14 @@ fn read_dispatched_reply(
     }
 }
 
+/// Checks arguments Niri cannot represent before inspecting the desktop.
+pub fn validate_action_shape(action: &Action) -> Result<(), ProtocolError> {
+    match action {
+        Action::Window { .. } | Action::Workspace { .. } => translate(action).map(|_| ()),
+        _ => Ok(()),
+    }
+}
+
 fn translate(action: &Action) -> Result<Vec<Request>, ProtocolError> {
     let actions = match action {
         Action::Window {
@@ -239,8 +247,8 @@ fn translate(action: &Action) -> Result<Vec<Request>, ProtocolError> {
                 )
             })?;
             match operation {
-                WindowOperation::Focus => vec![NiriAction::FocusWindow { id }],
-                WindowOperation::Close => vec![NiriAction::CloseWindow { id: Some(id) }],
+                WindowOperation::Focus {} => vec![NiriAction::FocusWindow { id }],
+                WindowOperation::Close {} => vec![NiriAction::CloseWindow { id: Some(id) }],
                 WindowOperation::MoveToWorkspace { workspace_id } => {
                     vec![NiriAction::MoveWindowToWorkspace {
                         window_id: Some(id),
@@ -274,7 +282,7 @@ fn translate(action: &Action) -> Result<Vec<Request>, ProtocolError> {
             workspace_id,
             operation,
         } => match operation {
-            WorkspaceOperation::Focus => vec![NiriAction::FocusWorkspace {
+            WorkspaceOperation::Focus {} => vec![NiriAction::FocusWorkspace {
                 reference: WorkspaceReferenceArg::Id(workspace_id.get()),
             }],
             WorkspaceOperation::MoveToOutput { output } => {
@@ -340,14 +348,14 @@ mod tests {
     #[test]
     fn translates_targeted_focus_close_and_moves() {
         assert!(matches!(
-            translate(&window(WindowOperation::Focus)),
+            translate(&window(WindowOperation::Focus {})),
             Ok(requests) if matches!(
                 requests.as_slice(),
                 [Request::Action(NiriAction::FocusWindow { id: 42 })]
             )
         ));
         assert!(matches!(
-            translate(&window(WindowOperation::Close)),
+            translate(&window(WindowOperation::Close {})),
             Ok(requests) if matches!(
                 requests.as_slice(),
                 [Request::Action(NiriAction::CloseWindow { id: Some(42) })]
@@ -404,7 +412,7 @@ mod tests {
         assert!(matches!(
             translate(&Action::Workspace {
                 workspace_id: WorkspaceId::new(7),
-                operation: WorkspaceOperation::Focus,
+                operation: WorkspaceOperation::Focus {},
             }),
             Ok(requests) if matches!(
                 requests.as_slice(),
@@ -419,7 +427,7 @@ mod tests {
     fn rejects_invalid_ids_sizes_and_non_niri_actions() {
         let invalid = Action::Window {
             window_id: WindowId("not-niri".into()),
-            operation: WindowOperation::Focus,
+            operation: WindowOperation::Focus {},
         };
         assert_eq!(
             translate(&invalid).unwrap_err().code,
@@ -447,7 +455,7 @@ mod tests {
     #[test]
     fn executor_reports_the_niri_route_after_successful_dispatch() {
         let result = execute_with(
-            &window(WindowOperation::Focus),
+            &window(WindowOperation::Focus {}),
             &test_token(),
             |request, _| {
                 assert!(matches!(
@@ -462,7 +470,7 @@ mod tests {
 
     #[test]
     fn executor_maps_rejection_transport_failure_and_cancellation() {
-        let rejected = execute_with(&window(WindowOperation::Focus), &test_token(), |_, _| {
+        let rejected = execute_with(&window(WindowOperation::Focus {}), &test_token(), |_, _| {
             Ok(Err("window vanished".into()))
         })
         .unwrap_err();
@@ -472,7 +480,7 @@ mod tests {
                 if error.code == ErrorCode::BackendFailure && !error.retryable
         ));
 
-        let transport = execute_with(&window(WindowOperation::Focus), &test_token(), |_, _| {
+        let transport = execute_with(&window(WindowOperation::Focus {}), &test_token(), |_, _| {
             Err(super::indeterminate_transport_failure(
                 "read test response",
                 std::io::Error::new(std::io::ErrorKind::ConnectionReset, "socket closed"),
@@ -489,7 +497,7 @@ mod tests {
 
         let token = test_token();
         token.cancel();
-        let cancelled = execute_with(&window(WindowOperation::Focus), &token, |_, _| {
+        let cancelled = execute_with(&window(WindowOperation::Focus {}), &token, |_, _| {
             panic!("a cancelled action must not reach Niri")
         })
         .unwrap_err();

@@ -335,6 +335,73 @@ impl SessionInspector for HeadlessInspector {
 }
 
 #[tokio::test]
+async fn a_saved_act_replays_frame_waits_and_verification_against_fresh_grounding() {
+    let directory = scratch("act-replay");
+    let socket = directory.join("controller").join("controller.sock");
+    let service = ControllerService::bind_with_all_backends(
+        &socket,
+        Duration::from_secs(30),
+        Arc::new(OneOutput("LIVE-1".into())),
+        Arc::new(NamedFrames("LIVE-1".into())),
+        Arc::new(UnavailableActionExecutor),
+    )
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(service.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
+    let observe = directory.join("observe.json");
+    fs::write(
+        &observe,
+        r#"{"source":{"type":"output","output_id":"LIVE-1"},"include_accessibility":false}"#,
+    )
+    .unwrap();
+    let act = directory.join("act.json");
+    let arguments = [
+        "--desktop",
+        "live",
+        "act",
+        act.to_str().unwrap(),
+        "--observe",
+        observe.to_str().unwrap(),
+    ];
+    for saved_id in [0, 85] {
+        let predicate = serde_json::json!({"type": "frame_changed", "from": saved_id});
+        let document = serde_json::json!({
+            "observation_id": saved_id,
+            "actions": [{"type": "wait", "predicate": predicate, "timeout_ms": 0}],
+            "verification": [predicate],
+        });
+        fs::write(&act, document.to_string()).unwrap();
+        let (_, replayed) = waldo(&socket, &arguments).await;
+        assert_eq!(replayed["type"], "acted", "{replayed}");
+        assert_eq!(
+            replayed["result"]["stop_reason"], "wait_failed",
+            "{replayed}"
+        );
+        assert_eq!(replayed["result"]["receipts"][0]["predicate_result"], false);
+        assert_eq!(
+            replayed["result"]["verification"],
+            serde_json::json!([false])
+        );
+    }
+
+    let unmatched = serde_json::json!({
+        "observation_id": 85,
+        "actions": [],
+        "verification": [{"type": "frame_changed", "from": 1}],
+    });
+    fs::write(&act, unmatched.to_string()).unwrap();
+    let (ok, refused) = waldo(&socket, &arguments).await;
+    assert!(!ok, "{refused}");
+    assert_eq!(refused["error"]["code"], "stale_observation", "{refused}");
+
+    shutdown_tx.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
 async fn desktop_inventory_does_not_inspect_the_live_desktop() {
     let directory = scratch("headless");
     let socket = directory.join("controller").join("controller.sock");

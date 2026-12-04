@@ -398,7 +398,7 @@ async fn stop_overtakes_and_quiesces_an_active_mcp_act() {
                     "observation_id": observation_id,
                     "actions": [{
                         "type": "key_chord",
-                        "keys": ["test"]
+                        "keys": ["Return"]
                     }],
                     "verification": []
                 }

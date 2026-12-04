@@ -975,7 +975,7 @@ mod tests {
             let owner = state.controller.lock().await.connect();
             let operator = state.controller.lock().await.connect();
             let desktop_id = state
-                .select_desktop(Some(DesktopSelector::Private), owner)
+                .select_desktop(Some(DesktopSelector::Private {}), owner)
                 .await
                 .unwrap()
                 .id;
@@ -1017,7 +1017,7 @@ mod tests {
                 ServerMessage::Error { error, .. } if error.code == ErrorCode::UnknownDesktop
             ));
             let replacement = state
-                .select_desktop(Some(DesktopSelector::Private), owner)
+                .select_desktop(Some(DesktopSelector::Private {}), owner)
                 .await
                 .unwrap();
             assert_ne!(replacement.id, desktop_id);
@@ -1069,7 +1069,7 @@ mod tests {
             let owner = state.controller.lock().await.connect();
             // Act holds this reference until it finishes using the backends.
             let desktop = state
-                .select_desktop(Some(DesktopSelector::Private), owner)
+                .select_desktop(Some(DesktopSelector::Private {}), owner)
                 .await
                 .unwrap();
             let act = state
@@ -1178,7 +1178,7 @@ mod tests {
         let state = Arc::clone(&service.state);
         let owner = state.controller.lock().await.connect();
         let id = state
-            .select_desktop(Some(DesktopSelector::Private), owner)
+            .select_desktop(Some(DesktopSelector::Private {}), owner)
             .await
             .unwrap()
             .id;

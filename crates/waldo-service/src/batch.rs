@@ -299,15 +299,15 @@ fn action_requires_stable_grounding(action: &Action) -> bool {
 fn action_grounding_invalidation(action: &Action) -> Option<GroundingFailure> {
     match action {
         Action::Window {
-            operation: WindowOperation::Focus,
+            operation: WindowOperation::Focus {},
             ..
         }
         | Action::Workspace {
-            operation: WorkspaceOperation::Focus,
+            operation: WorkspaceOperation::Focus {},
             ..
         } => Some(GroundingFailure::FocusChanged),
         Action::Window {
-            operation: WindowOperation::Close,
+            operation: WindowOperation::Close {},
             ..
         } => Some(GroundingFailure::TargetLost),
         Action::Window {
