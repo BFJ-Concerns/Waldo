@@ -6,6 +6,7 @@ import unittest.mock
 from pathlib import Path
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -109,48 +110,6 @@ class Machine(unittest.TestCase):
         self.assertEqual(command[-2:], [tool.TOOLS_TAG, "true"])
 
 
-class Settling(unittest.TestCase):
-    def setUp(self):
-        self.run_dir = Path(tempfile.mkdtemp(prefix="fresh-machine-test-"))
-        self.addCleanup(subprocess.run, ["rm", "-rf", str(self.run_dir)])
-        (self.run_dir / "disk.qcow2").write_text("overlay")
-        (self.run_dir / "walkthrough").mkdir()
-        self.commands = []
-
-        def fake_run(command, **_):
-            self.commands.append(command)
-            if command[-2:] == [str(self.run_dir / tool.SETTLE_RAW),
-                                  str(self.run_dir / tool.END_STATE)]:
-                (self.run_dir / tool.END_STATE).write_text("standalone")
-            else:
-                (self.run_dir / tool.SETTLE_RAW).write_text("raw")
-            return subprocess.CompletedProcess(command, 0)
-
-        patcher = unittest.mock.patch.object(tool.subprocess, "run", fake_run)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
-    def test_a_machine_that_removed_its_login_and_powered_off_keeps_its_overlay(self):
-        (self.run_dir / "walkthrough" / "login-removed").write_text("")
-        kept = tool.settle(Path("/image"), self.run_dir, {"stopped": "powered-off"})
-        self.assertEqual(kept, "overlay")
-        self.assertEqual((self.run_dir / tool.END_STATE).read_text(), "overlay")
-        self.assertEqual(sorted(p.name for p in self.run_dir.iterdir()),
-                         [tool.END_STATE, "walkthrough"])
-
-    def test_a_machine_stopped_from_outside_keeps_the_scrubbed_copy(self):
-        (self.run_dir / "walkthrough" / "login-removed").write_text("")
-        kept = tool.settle(Path("/image"), self.run_dir, {"stopped": "timed-out"})
-        self.assertEqual(kept, "standalone")
-        self.assertEqual((self.run_dir / tool.END_STATE).read_text(), "standalone")
-        self.assertEqual(sorted(p.name for p in self.run_dir.iterdir()),
-                         [tool.END_STATE, "walkthrough"])
-
-    def test_a_machine_whose_runner_left_the_login_keeps_the_scrubbed_copy(self):
-        kept = tool.settle(Path("/image"), self.run_dir, {"stopped": "powered-off"})
-        self.assertEqual(kept, "standalone")
-
-
 class DiskScripts(unittest.TestCase):
     """Run the settle and read scripts against a real ext4 disk, with only
     qemu-img stood in for, under paths holding spaces."""
@@ -197,7 +156,7 @@ class DiskScripts(unittest.TestCase):
         return "File not found" not in said.stdout + said.stderr
 
     def test_settling_copies_the_record_out_and_leaves_no_login_on_the_disk(self):
-        settled = self.sh(tool.settle_command(Path("/image"), self.run_dir)[-1])
+        settled = self.sh(tool.settle_script(self.run_dir))
         self.assertEqual(settled.returncode, 0, settled.stderr)
         record = self.run_dir / "walkthrough"
         self.assertEqual((record / "transcript.jsonl").read_text(), "{}\n")
@@ -208,13 +167,33 @@ class DiskScripts(unittest.TestCase):
         self.assertNotIn(self.SECRET.encode(), work.read_bytes())
         self.assertTrue(self.guest_has(work, "/var/lib/walkthrough/transcript.jsonl"))
 
+    def test_retained_disk_comes_from_the_host_scrub_even_with_a_guest_marker(self):
+        # The fixture disk holds the login despite claiming its removal.
+        subprocess.run(["debugfs", "-w", "-R",
+                        "write /dev/null /var/lib/walkthrough/login-removed",
+                        str(self.run_dir / "disk.qcow2")], check=True, capture_output=True)
+
+        def run_tools(command, **_):
+            result = subprocess.run(command, env=self.env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        with unittest.mock.patch.object(tool, "run_tools", run_tools):
+            tool.settle(Path("/image"), self.run_dir)
+
+        record = self.run_dir / "walkthrough"
+        self.assertTrue((record / "login-removed").is_file())
+        kept = self.run_dir / tool.END_STATE
+        self.assertNotIn(self.SECRET.encode(), kept.read_bytes())
+        for path in tool.GUEST_LOGIN_FILES:
+            self.assertFalse(self.guest_has(kept, path), path)
+
     def test_unconfirmed_login_removal_fails_before_the_record_is_copied(self):
         debugfs = self.stubs / "debugfs"
         debugfs.write_text(
             '#!/bin/sh\nif [ "$1" = -w ]; then exit 0; fi\n'
             f'exec "{shutil.which("debugfs")}" "$@"\n')
         debugfs.chmod(0o755)
-        settled = self.sh(tool.settle_command(Path("/image"), self.run_dir)[-1])
+        settled = self.sh(tool.settle_script(self.run_dir))
         self.assertNotEqual(settled.returncode, 0)
         self.assertIn("Could not confirm removal", settled.stderr)
         self.assertFalse((self.run_dir / "walkthrough").exists())
@@ -368,6 +347,7 @@ class RunFailures(unittest.TestCase):
             self.addCleanup(patcher.stop)
 
     def stopped_machine(self, options, image, run_dir, machine):
+        (run_dir / "seed.img").write_text("seed login")
         (run_dir / "disk.qcow2").write_text("login")
         (run_dir / "console.log").write_text("serial console")
         machine["stopped"] = "powered-off"
@@ -387,7 +367,7 @@ class RunFailures(unittest.TestCase):
                             return subprocess.CompletedProcess(command, 0)
                     raise subprocess.CalledProcessError(1, [stage])
 
-                with unittest.mock.patch.object(tool.subprocess, "run", fail):
+                with unittest.mock.patch.object(tool, "run_tools", fail):
                     self.assertEqual(tool.main(args), 1)
                 self.assertEqual(sorted(p.name for p in out.iterdir()),
                                  ["console.log", "machine.json"])
@@ -402,21 +382,116 @@ class RunFailures(unittest.TestCase):
             self.assertEqual(tool.main(self.args), 1)
         machine = json.loads((self.out / "machine.json").read_text())
         self.assertEqual(machine["stopped"], "not-started")
+        self.assertEqual(machine["collection"], "not-attempted")
         self.assertNotIn("end_state", machine)
 
     def test_the_host_reports_guest_seed_failure_and_keeps_the_scrubbed_disk(self):
-        def collect(image, out, machine):
-            (out / "walkthrough").mkdir()
-            (out / "walkthrough" / "seed-failed").touch()
-            (out / tool.END_STATE).write_text("scrubbed copy")
-            return "standalone"
-
-        with unittest.mock.patch.object(tool, "settle", collect):
+        with unittest.mock.patch.object(tool, "settle", self.collect_seed_failure):
             self.assertEqual(tool.main(self.args), 1)
         machine = json.loads((self.out / "machine.json").read_text())
         self.assertEqual(machine["stopped"], "seed-failed")
         self.assertEqual(machine["end_state"], "standalone")
         self.assertFalse((self.out / "disk.qcow2").exists())
+
+    def test_a_seed_failure_marker_cannot_override_the_timeout(self):
+        def time_out(options, image, run_dir, machine):
+            self.stopped_machine(options, image, run_dir, machine)
+            machine["stopped"] = "timed-out"
+
+        with (unittest.mock.patch.object(tool, "start_machine", time_out),
+              unittest.mock.patch.object(tool, "settle", self.collect_seed_failure)):
+            self.assertEqual(tool.main(self.args), 0)
+        machine = json.loads((self.out / "machine.json").read_text())
+        self.assertEqual(machine["stopped"], "timed-out")
+        self.assertEqual(machine["collection"], "complete")
+
+    def test_an_existing_empty_output_directory_is_made_private_before_launch(self):
+        self.out.mkdir()
+        self.out.chmod(0o777)
+
+        def collect(image, out):
+            self.assertEqual(out.stat().st_mode & 0o777, 0o700)
+            (out / tool.END_STATE).touch()
+
+        with unittest.mock.patch.object(tool, "settle", collect):
+            self.assertEqual(tool.main(self.args), 0)
+
+    def test_sigterm_during_collection_removes_partial_disks_and_preserves_stop(self):
+        def collect(image, out):
+            self.assertFalse((out / "seed.img").exists())
+            (out / tool.SETTLE_RAW).write_text("partial raw")
+            (out / tool.END_STATE).write_text("partial conversion")
+            signal.raise_signal(signal.SIGTERM)
+
+        with unittest.mock.patch.object(tool, "settle", collect):
+            self.assertEqual(tool.main(self.args), 128 + signal.SIGTERM)
+        machine = json.loads((self.out / "machine.json").read_text())
+        self.assertEqual(machine["stopped"], "powered-off")
+        self.assertEqual(machine["collection"], "interrupted")
+        self.assertEqual(machine["interrupted_by"], "SIGTERM")
+        self.assertNotIn("end_state", machine)
+        self.assertEqual(sorted(p.name for p in self.out.iterdir()),
+                         ["console.log", "machine.json"])
+
+    @staticmethod
+    def collect_seed_failure(image, out):
+        (out / "walkthrough").mkdir()
+        (out / "walkthrough" / "seed-failed").touch()
+        (out / tool.END_STATE).write_text("scrubbed copy")
+
+
+class RunInterruption(unittest.TestCase):
+    def test_sigterm_stops_the_vm_before_removing_its_seed_and_disk(self):
+        with tempfile.TemporaryDirectory(prefix="fresh-machine-signal-") as scratch:
+            root = Path(scratch)
+            out = root / "run"
+            prompt = root / "prompt"
+            prompt.write_text("Test prompt")
+            args = ["run", "--out", str(out), "--prompt", str(prompt)]
+            active = {}
+
+            def docker(command, **_):
+                match command[1]:
+                    case "create":
+                        active[command[3]] = command
+                    case "start":
+                        created = active[command[-1]]
+                        if "mke2fs" in created:
+                            # Check the mode after the same mkfs command Docker runs.
+                            subprocess.run(created[created.index("mke2fs"):], check=True)
+                        elif "qemu-img" in created:
+                            (out / "disk.qcow2").touch()
+                        else:
+                            self.assertIn("qemu-system-x86_64", created)
+                            self.assertEqual((out / "seed.img").stat().st_mode & 0o777, 0o600)
+                            signal.raise_signal(signal.SIGTERM)
+                    case "rm":
+                        created = active.pop(command[-1])
+                        if "qemu-system-x86_64" in created:
+                            self.assertTrue((out / "seed.img").is_file())
+                            self.assertTrue((out / "disk.qcow2").is_file())
+                            # A second signal during removal must leave cleanup running.
+                            signal.raise_signal(signal.SIGTERM)
+                return subprocess.CompletedProcess(command, 0, "", "")
+
+            real_subprocess_run = subprocess.run
+
+            def run(command, **kwargs):
+                if command[0] == "docker":
+                    return docker(command, **kwargs)
+                return real_subprocess_run(command, **kwargs)
+
+            with (unittest.mock.patch.object(tool, "load_image",
+                                            return_value=(root, {"id": "base"})),
+                  unittest.mock.patch.object(tool, "ensure_tools"),
+                  unittest.mock.patch.object(tool.subprocess, "run", run)):
+                self.assertEqual(tool.main(args), 128 + signal.SIGTERM)
+            self.assertEqual(active, {})
+            self.assertEqual(list(out.iterdir()), [out / "machine.json"])
+            machine = json.loads((out / "machine.json").read_text())
+            self.assertEqual(machine["stopped"], "qemu-interrupted")
+            self.assertEqual(machine["collection"], "not-attempted")
+            self.assertEqual(machine["interrupted_by"], "SIGTERM")
 
 
 class Directories(unittest.TestCase):
