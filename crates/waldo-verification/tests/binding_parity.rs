@@ -96,6 +96,7 @@ impl ActionExecutor for RecordingExecutor {
         let output = match action {
             Action::ClipboardRead { mime_type } => Some(ActionOutput::Clipboard {
                 mime_type: mime_type.clone(),
+                text: Some("parity".into()),
                 data_base64: "cGFyaXR5".into(),
             }),
             Action::ClipboardPreserve {} => Some(ActionOutput::ClipboardPreservation {
@@ -328,9 +329,7 @@ impl McpClient {
 
 #[tokio::test]
 async fn saved_corpus_has_stable_cli_mcp_semantics_and_final_consumers() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("corpus")
-        .join(saved_corpus_directory_name());
+    let root = Path::new("corpus").join(saved_corpus_directory_name());
     let corpus: Corpus =
         serde_json::from_slice(&fs::read(root.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(corpus.schema_major, SCHEMA_MAJOR_VERSION);
@@ -451,6 +450,11 @@ fn normalise(value: &mut Value, observed_desktop: u64) {
         Value::Object(object) => {
             object.remove("request_id");
             object.remove("captured_at_unix_ms");
+            // Sampling runs on each controller's clock. The two runs can
+            // compare different numbers of frames.
+            if let Some(count) = object.get_mut("frames_compared") {
+                *count = Value::Bool(count.as_u64().expect("numeric frame count") > 0);
+            }
             for field in [
                 "driving_session",
                 "previous_session",

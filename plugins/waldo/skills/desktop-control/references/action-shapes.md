@@ -56,7 +56,16 @@ An accessibility action names `"element"` and nests its operation. Beside
   and one logical offer with several representations is
   `{"type":"clipboard_write_offer","representations":[{"mime_type":"text/plain","data_base64":"V2FsZG8="},{"mime_type":"text/html","data_base64":"PGI+V2FsZG88L2I+"}]}`.
   They act on the clipboard of the batch's desktop: a private desktop's own,
-  or on the live desktop the operator's;
+  or on the live desktop the operator's.
+  A read's receipt carries what was
+  read in `output`: the bytes as base64 in `output.data_base64`, and for a
+  text type the decoded string in `output.text` as well, which is the one to
+  read. Text types are `text/*` in UTF-8, US-ASCII or ISO-8859-1 (UTF-8
+  where the type names no charset) and the aliases `UTF8_STRING`, `TEXT` and
+  `STRING`. A successful read always carries its original bytes in
+  `data_base64`. The `text` field is omitted for binary data, unsupported
+  encodings, invalid text, or strings that exceed 16 MiB after JSON
+  escaping;
 - temporary clipboard use brackets its writes with a preservation guard, which
   is how the operator's clipboard survives work on the live desktop:
   `{"type":"clipboard_preserve"}` snapshots the desktop's current offer

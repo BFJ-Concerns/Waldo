@@ -246,6 +246,8 @@ action:
 Read `references/action-shapes.md` for relative pointer movement, held
 buttons and keys, drags, paths, window moves, workspaces, accessibility
 operations, captures and clipboard actions.
+Read `references/clipboard-paste.md` when using the paste route. Check the
+destination before repeating an `indeterminate` paste.
 
 Drags, paths and waits have a 60000 ms limit. Larger values cause
 `invalid_request` before any action runs. For longer gestures and waits,

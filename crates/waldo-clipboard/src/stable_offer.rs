@@ -4,7 +4,7 @@ use std::{
     os::fd::{AsFd, OwnedFd},
     os::unix::net::UnixStream,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc::sync_channel,
     },
@@ -357,6 +357,11 @@ fn read_offer(
         representations.push((mime_type, data));
     }
 
+    // A read is complete at EOF. Only a preservation snapshot also needs
+    // the original owner to remain the selection throughout the transfers.
+    if requested_mime.is_some() {
+        return Ok(representations);
+    }
     bounded_roundtrip(
         &connection,
         &mut queue,
@@ -389,30 +394,31 @@ pub(crate) fn publish(
     seat: &Seat,
     representations: Vec<(String, Vec<u8>)>,
 ) -> Result<Publication, ProtocolError> {
-    publish_with(seat, representations, None)
+    publish_offer(seat, representations, false)
 }
 
-/// Owns the clipboard for exactly one completed transfer, then withdraws
-/// the offer; [`Publication::delivered`] reports that transfer.
-pub(crate) fn publish_once(
+/// Serves every reader while the paste holds its publication handle.
+pub(crate) fn publish_temporary(
     seat: &Seat,
     representations: Vec<(String, Vec<u8>)>,
 ) -> Result<Publication, ProtocolError> {
-    publish_with(seat, representations, Some(1))
+    publish_offer(seat, representations, true)
 }
 
-fn publish_with(
+fn publish_offer(
     seat: &Seat,
     representations: Vec<(String, Vec<u8>)>,
-    transfers: Option<u32>,
+    temporary: bool,
 ) -> Result<Publication, ProtocolError> {
     let seat = seat.clone();
     let publication = Publication {
         failure: Arc::new(Mutex::new(None)),
-        delivered: Arc::new(AtomicBool::new(false)),
+        transferred: Arc::new(AtomicBool::new(false)),
+        scope: temporary.then(|| Arc::new(())),
     };
-    let background_publication = publication.clone();
-    let delivered = Arc::clone(&publication.delivered);
+    let scope = publication.scope.as_ref().map(Arc::downgrade);
+    let failure = Arc::clone(&publication.failure);
+    let transferred = Arc::clone(&publication.transferred);
     coordinate_publication(
         SNAPSHOT_TIMEOUT,
         move |deadline| {
@@ -420,16 +426,17 @@ fn publish_with(
                 &seat,
                 OfferState {
                     publication: representations,
-                    transfers_remaining: transfers,
-                    delivered: Some(delivered),
+                    transferred: Some(transferred),
                     ..OfferState::default()
                 },
                 deadline,
             )
         },
         move |(mut queue, mut state)| {
-            if let Err(error) = serve_owned_publication(&mut queue, &mut state) {
-                background_publication.record_failure(error);
+            if let Err(error) = serve_owned_publication(&mut queue, &mut state, scope.as_ref()) {
+                *failure
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
             }
         },
     )?;
@@ -506,13 +513,14 @@ where
 #[derive(Clone, Debug)]
 pub(crate) struct Publication {
     failure: Arc<Mutex<Option<ProtocolError>>>,
-    delivered: Arc<AtomicBool>,
+    transferred: Arc<AtomicBool>,
+    scope: Option<Arc<()>>,
 }
 
 impl Publication {
-    /// Whether a one-shot offer completed its transfer to a consumer.
-    pub(crate) fn delivered(&self) -> bool {
-        self.delivered.load(Ordering::Acquire)
+    /// Whether the offer has completed a transfer to any consumer.
+    pub(crate) fn transferred(&self) -> bool {
+        self.transferred.load(Ordering::Acquire)
     }
 
     pub(crate) fn failure(&self) -> Option<ProtocolError> {
@@ -522,35 +530,37 @@ impl Publication {
             .clone()
     }
 
-    fn record_failure(&self, error: ProtocolError) {
-        *self
-            .failure
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
+    pub(crate) fn is_temporary(&self) -> bool {
+        self.scope.is_some()
     }
 
     #[cfg(test)]
     pub(crate) fn failed(error: ProtocolError) -> Self {
-        let publication = Self {
-            failure: Arc::new(Mutex::new(None)),
-            delivered: Arc::new(AtomicBool::new(false)),
-        };
-        publication.record_failure(error);
-        publication
+        Self {
+            failure: Arc::new(Mutex::new(Some(error))),
+            transferred: Arc::new(AtomicBool::new(false)),
+            scope: None,
+        }
     }
 }
 
 fn serve_owned_publication(
     queue: &mut EventQueue<OfferState>,
     state: &mut OfferState,
+    scope: Option<&Weak<()>>,
 ) -> Result<(), ProtocolError> {
+    let poll_interval = if scope.is_some() {
+        Duration::from_millis(100)
+    } else {
+        Duration::from_secs(1)
+    };
     loop {
         // A failure recorded while preparing, or by the last dispatch, ends
         // serving with that failure even when it also cancelled the offer.
         if let Some(error) = state.publication_failure.take() {
             return Err(error);
         }
-        if state.publication_cancelled {
+        if state.publication_cancelled || scope.is_some_and(|scope| scope.strong_count() == 0) {
             return Ok(());
         }
         let dispatched = queue.dispatch_pending(state).map_err(|error| {
@@ -572,7 +582,7 @@ fn serve_owned_publication(
             thread::sleep(Duration::from_millis(1));
             continue;
         };
-        if wait_for_publication_readable(read_guard.connection_fd(), Duration::from_secs(1))? {
+        if wait_for_publication_readable(read_guard.connection_fd(), poll_interval)? {
             read_guard.read().map_err(|error| {
                 ProtocolError::backend_failure(
                     format!("serve ordered clipboard publication: read events: {error}"),
@@ -686,21 +696,10 @@ fn require_deadline(deadline: Instant, operation: &str) -> Result<(), ProtocolEr
 }
 
 impl OfferState {
-    /// Counts one completed transfer. Returns true when a one-shot offer has
-    /// now served its transfers and must withdraw itself.
-    fn record_completed_transfer(&mut self) -> bool {
-        let Some(remaining) = self.transfers_remaining.as_mut() else {
-            return false;
-        };
-        *remaining = remaining.saturating_sub(1);
-        if *remaining > 0 {
-            return false;
+    fn record_completed_transfer(&self) {
+        if let Some(transferred) = &self.transferred {
+            transferred.store(true, Ordering::Release);
         }
-        if let Some(delivered) = &self.delivered {
-            delivered.store(true, Ordering::Release);
-        }
-        self.publication_cancelled = true;
-        true
     }
 }
 
@@ -724,10 +723,7 @@ struct OfferState {
     owned_source: Option<ClipboardSource>,
     publication_cancelled: bool,
     publication_failure: Option<ProtocolError>,
-    /// Transfers left before a one-shot offer withdraws itself; `None` for
-    /// an offer served until it is replaced.
-    transfers_remaining: Option<u32>,
-    delivered: Option<Arc<AtomicBool>>,
+    transferred: Option<Arc<AtomicBool>>,
     device_finished: bool,
 }
 
@@ -975,11 +971,7 @@ impl Dispatch<ZwlrDataControlSourceV1, ()> for OfferState {
         match event {
             zwlr_data_control_source_v1::Event::Send { mime_type, fd } => {
                 match serve_publication(&state.publication, &mime_type, fd) {
-                    Ok(Transfer::Completed) => {
-                        if state.record_completed_transfer() {
-                            proxy.destroy();
-                        }
-                    }
+                    Ok(Transfer::Completed) => state.record_completed_transfer(),
                     Ok(Transfer::Abandoned) => {}
                     Err(error) => {
                         state.publication_failure = Some(error);
@@ -1008,11 +1000,7 @@ impl Dispatch<ExtDataControlSourceV1, ()> for OfferState {
         match event {
             ext_data_control_source_v1::Event::Send { mime_type, fd } => {
                 match serve_publication(&state.publication, &mime_type, fd) {
-                    Ok(Transfer::Completed) => {
-                        if state.record_completed_transfer() {
-                            proxy.destroy();
-                        }
-                    }
+                    Ok(Transfer::Completed) => state.record_completed_transfer(),
                     Ok(Transfer::Abandoned) => {}
                     Err(error) => {
                         state.publication_failure = Some(error);
@@ -1329,25 +1317,22 @@ mod tests {
         )
         .unwrap();
 
-        // The offer survives, but the abandoned read delivered nothing.
+        // The offer survives, but the abandoned read transferred nothing.
         assert_eq!(transfer, Transfer::Abandoned);
     }
 
     #[test]
-    fn a_one_shot_offer_counts_only_a_completed_transfer_as_delivery() {
-        let delivered = Arc::new(AtomicBool::new(false));
-        let mut state = OfferState {
-            transfers_remaining: Some(1),
-            delivered: Some(Arc::clone(&delivered)),
+    fn completed_transfers_leave_the_publication_available() {
+        let transferred = Arc::new(AtomicBool::new(false));
+        let state = OfferState {
+            transferred: Some(Arc::clone(&transferred)),
             ..OfferState::default()
         };
-        let mut persistent = OfferState::default();
 
-        assert!(state.record_completed_transfer());
-        assert!(delivered.load(Ordering::Acquire));
-        assert!(state.publication_cancelled);
-        assert!(!persistent.record_completed_transfer());
-        assert!(!persistent.publication_cancelled);
+        assert!(!transferred.load(Ordering::Acquire));
+        state.record_completed_transfer();
+        assert!(transferred.load(Ordering::Acquire));
+        assert!(!state.publication_cancelled);
     }
 
     #[test]
