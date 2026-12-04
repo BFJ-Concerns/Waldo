@@ -98,7 +98,9 @@ pub enum Command {
     /// The file is written readable by its owner alone, since a desktop's
     /// screen can show anything.
     Screenshot {
-        /// The desktop, by the identifier `waldo desktops` lists.
+        /// The desktop, by its identifier: `waldo desktops` lists a private
+        /// desktop's, and `waldo --desktop live query` reports the live
+        /// desktop's.
         desktop_id: u64,
         /// Where to write the PNG.
         path: PathBuf,

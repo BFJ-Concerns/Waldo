@@ -62,9 +62,10 @@ disturbs nothing of the operator's. And on an installation that can run
 one, a desktop can still fail while it is starting, which the capability
 does not show.
 
-A private desktop that is running can still lack something the task needs:
-one that does not serve X11 cannot run a program that has no Wayland
-support, as *Applications you launch* explains.
+A private desktop that is running can still lack something the task needs,
+as *Applications you launch* explains: one that does not serve X11 cannot
+run a program that has no Wayland support, and an application launched into
+one has none of the operator's settings or logins.
 
 In each of these cases the task does not move to the live desktop on your own
 decision: acting there takes over the operator's screen, pointer, keyboard
@@ -132,8 +133,9 @@ ways.
 
 Once the old desktop has ended, the desktop that answers `private` is a new,
 empty one, and nothing carries over. The applications, windows and unsaved
-input of the old desktop are gone, and its observations and identifiers
-mean nothing on the new one. Waldo ends every process launched in a desktop
+input of the old desktop are gone, with every file saved under its home
+(*Applications you launch*), and its observations and identifiers mean
+nothing on the new one. Waldo ends every process launched in a desktop
 it closes, so drop those processes from your launch record and do not signal
 them, now or at clean-up: a process identifier you recorded may by then
 belong to another program. The files and directories you recorded are still
@@ -359,6 +361,34 @@ identity.
   front of the operator, because the shell's environment points there.
 - **On the live desktop**, start the program from the shell directly.
 
+A program launched with `waldo launch` has a home directory of its own, not
+the operator's. Its `HOME` is a directory made for that desktop: empty when
+the desktop starts, shared by every program launched into it, and deleted
+when the desktop ends. `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`
+and `XDG_STATE_HOME` are removed from its environment, so its settings,
+data, cache and state lie under that home too. Its working directory is
+still your shell's. `waldo launch <desktop_id> -- printenv HOME` prints the
+home's path. Three things follow:
+
+- **The operator's files are not under the program's home.** To the program
+  `~` means that home, as does Home in a file manager or a file dialog, and
+  either may open on it. Reach the operator's files by their full paths, on
+  the command line or typed into the dialog.
+- **What must outlast the desktop is saved outside that home.** Where a save
+  dialog starts is the application's choice — that home, a usual place under
+  it such as Downloads, or your shell's working directory — and a file saved
+  under the home is deleted with the desktop, which can end before the task
+  does. Save by full path to a directory outside it — the one the task
+  names, or one you recorded for the task's output — and confirm from the
+  shell that the file is there.
+- **The application starts without the operator's settings, profiles or
+  logins**: as on a first run, then with whatever earlier launches into the
+  desktop left in the home. Any other variable your shell exports reaches
+  the program unchanged, so one naming the application's own profile or
+  configuration still points it there. A task that needs the operator's
+  settings or logins in the application is one your private desktop cannot
+  serve, which *When your private desktop cannot serve the task* covers.
+
 Every private desktop runs Wayland applications. It runs X11 applications as
 well where the machine has what Niri needs to serve them, and
 `capabilities.x11` in a Query of that private desktop says which. The
@@ -381,10 +411,23 @@ launched program exits at once because it cannot open a display:
   desktop cannot serve, which
   *When your private desktop cannot serve the task* covers.
 
-An application that keeps one instance per profile, as browsers do, may hand
-the launch to an instance already running and open nothing of its own: on a
-private desktop, give it a profile directory created for the task, so the
-launch cannot land in the operator's running instance on the live desktop.
+An application that keeps one instance per profile, as browsers do, hands a
+launch to an instance already running on that profile and opens nothing of
+its own: the process you started exits at once, reporting success.
+
+- **Launched with `waldo launch`**, it finds the operator's running instance
+  neither by its profile, which lies under the desktop's home, nor on the
+  session bus, which is the desktop's own, so it starts an instance of its
+  own on your desktop and needs no profile directory made for it. A second
+  launch of it into the same desktop joins the first. Given the operator's
+  home or profile directory instead, it hands the launch to their instance,
+  which opens it on the live desktop in front of them. An application that
+  finds its instance some other way may still do that: when a launch exits
+  at once reporting success and no window of it appears on your desktop, an
+  instance elsewhere most likely took it, and that instance is not yours. A
+  launch that exits at once with a failure did not start.
+- **On the live desktop**, give it a profile directory created for the
+  task, so the launch does not land in the operator's running instance.
 
 A launched program's window appears in Query's `windows` once the program
 has opened it. An entry's `application_id` and `title` come from the program,

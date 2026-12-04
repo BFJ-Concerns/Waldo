@@ -240,8 +240,16 @@ mod tests {
 
         assert_eq!(initialized["result"]["protocolVersion"], "2025-06-18");
         let instructions = initialized["result"]["instructions"].as_str().unwrap();
-        assert!(instructions.contains("act on the live desktop only on their word"));
         assert!(instructions.contains("answers only for the desktop queried"));
+        // These two sentences are held whole: each clause is a fact a
+        // plugin-less client has from nowhere else, and the text has little
+        // room left, so a cut for room must not take one unnoticed.
+        assert!(instructions.contains(
+            "The program's `HOME` is the desktop's own, empty, deleted with it and without the operator's settings or logins: reach their files by full path and save what must last outside it."
+        ));
+        assert!(instructions.contains(
+            "Where your private desktop cannot serve the task — its request fails with the reason, it lacks X11, or the task needs those settings or logins — tell the operator what Waldo reported, and act on the live desktop only on their word, because input there takes over their pointer, keyboard focus and clipboard."
+        ));
         assert!(instructions.contains("on the new, empty desktop launch again"));
         assert!(instructions.contains("try the old one as `existing`"));
         assert!(instructions.contains("that answers `unknown_desktop`, it ended"));
