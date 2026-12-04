@@ -263,19 +263,13 @@ action:
   `"element"`:
   `{"type":"wait","predicate":{"type":"element_state","element":"element-17","state":"focused","present":true},"timeout_ms":500}`.
 
-The other variants are in `references/action-shapes.md`. Read it before
-sending one, because a guessed shape is refused: `pointer_move_relative`,
-`pointer_button` for a held button, `pointer_drag`, `pointer_path`, `key`
-for one key held or released, the window operations `move_to_workspace` and
-`move_to_output`, `workspace`, the accessibility operations `set_text`,
-`set_value`, `focus` and `select`, `capture`, and the `clipboard_` actions
-that read and write the clipboard and put the operator's back after
-temporary use on the live desktop.
+Read `references/action-shapes.md` for relative pointer movement, held
+buttons and keys, drags, paths, window moves, workspaces, accessibility
+operations, captures and clipboard actions.
 
-A drag's or path's `duration_ms` and a wait's `timeout_ms` are each at most
-60000, and a batch holding a larger value is refused whole with
-`invalid_request` before any of its actions runs. For a gesture or a wait
-that must last longer, read `references/long-gestures-and-waits.md`.
+Drags, paths and waits have a 60000 ms limit. Larger values cause
+`invalid_request` before any action runs. For longer gestures and waits,
+read `references/long-gestures-and-waits.md`.
 
 Predicates go in `verification` or inside a `wait`, never in `actions`.
 Frame-change verification names a retained observation of the source the
