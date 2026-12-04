@@ -212,6 +212,24 @@ class DiskScripts(unittest.TestCase):
         self.assertEqual((destination / "transcript.jsonl").read_text(), "{}\n")
         self.assertFalse((self.run_dir / "read.raw").exists())
 
+    def test_read_leaves_an_existing_read_raw_alone(self):
+        (self.run_dir / "disk.qcow2").rename(self.run_dir / "end-state.qcow2")
+        (self.run_dir / "machine.json").write_text('{"end_state": "standalone"}')
+        unrelated = self.run_dir / "read.raw"
+        unrelated.write_text("keep")
+        destination = self.scratch / "read"
+        options = tool.parse_options(["read", str(self.run_dir),
+                                      "/var/lib/walkthrough/transcript.jsonl",
+                                      "--to", str(destination)])
+
+        with (unittest.mock.patch.object(tool, "tools_command", lambda command, **_: command),
+              unittest.mock.patch.dict(os.environ, self.env)):
+            tool.read(options)
+        self.assertEqual(unrelated.read_text(), "keep")
+        self.assertEqual((destination / "transcript.jsonl").read_text(), "{}\n")
+        self.assertEqual(sorted(p.name for p in self.run_dir.iterdir()),
+                         ["end-state.qcow2", "machine.json", "read.raw"])
+
     def test_reading_a_path_the_disk_lacks_fails_with_debugfs_s_reason(self):
         destination = self.scratch / "read"
         destination.mkdir()
@@ -221,6 +239,100 @@ class DiskScripts(unittest.TestCase):
         self.assertNotEqual(read.returncode, 0)
         self.assertIn("File not found", read.stderr)
         self.assertFalse((self.run_dir / "read.raw").exists())
+
+
+class Build(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(prefix="fresh-machine-build-")
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.image = self.root / "image"
+        self.options = tool.parse_options(["build", "--image", str(self.image)])
+
+    @staticmethod
+    def export_image(args):
+        if "--output" in args:
+            dest = Path(args[-1].split("dest=", 1)[1])
+            dest.mkdir()
+            for name in ("disk.qcow2", "vmlinuz", "initramfs.img"):
+                (dest / name).touch()
+
+    def test_rebuild_only_replaces_an_image_the_launcher_recognises(self):
+        for name in ("image.new", "image.old"):
+            (self.root / name).mkdir()
+            (self.root / name / "keep").write_text(name)
+        with unittest.mock.patch.object(tool, "docker_build", self.export_image):
+            tool.build(self.options)
+            first = tool.load_image(self.image)[1]["id"]
+            tool.build(self.options)
+        self.assertNotEqual(tool.load_image(self.image)[1]["id"], first)
+        for name in ("image.new", "image.old"):
+            self.assertEqual((self.root / name / "keep").read_text(), name)
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()),
+                         ["image", "image.new", "image.old"])
+
+    def test_build_refuses_an_image_directory_containing_an_extra_file(self):
+        with unittest.mock.patch.object(tool, "docker_build", self.export_image):
+            tool.build(self.options)
+        extra = self.image / "keep"
+        extra.write_text("user data")
+        with unittest.mock.patch.object(tool, "docker_build") as docker:
+            with self.assertRaisesRegex(tool.Refusal, "already exists"):
+                tool.build(self.options)
+            docker.assert_not_called()
+        self.assertEqual(extra.read_text(), "user data")
+
+    def test_build_refuses_a_symlink_even_when_it_points_to_a_built_image(self):
+        with unittest.mock.patch.object(tool, "docker_build", self.export_image):
+            tool.build(self.options)
+        moved = self.image.rename(self.root / "real-image")
+        self.image.symlink_to(moved)
+        with self.assertRaisesRegex(tool.Refusal, "already exists"):
+            tool.build(self.options)
+        self.assertEqual(tool.load_image(self.image)[0], moved)
+
+    def test_build_refuses_a_directory_with_a_bogus_manifest(self):
+        with unittest.mock.patch.object(tool, "docker_build", self.export_image):
+            tool.build(self.options)
+        manifest = self.image / "manifest.json"
+        manifest.write_text('{"id": "unrelated"}')
+        with self.assertRaisesRegex(tool.Refusal, "already exists"):
+            tool.build(self.options)
+        self.assertEqual(manifest.read_text(), '{"id": "unrelated"}')
+
+    def test_failed_export_preserves_the_old_image_and_removes_staging(self):
+        with unittest.mock.patch.object(tool, "docker_build", self.export_image):
+            tool.build(self.options)
+        first = tool.load_image(self.image)[1]["id"]
+
+        def fail_after_export(args):
+            self.export_image(args)
+            if "--output" in args:
+                raise subprocess.CalledProcessError(1, ["docker", "build"])
+
+        with unittest.mock.patch.object(tool, "docker_build", fail_after_export):
+            with self.assertRaises(subprocess.CalledProcessError):
+                tool.build(self.options)
+        self.assertEqual(tool.load_image(self.image)[1]["id"], first)
+        self.assertEqual(list(self.root.iterdir()), [self.image])
+
+    def test_failed_publication_restores_the_old_image(self):
+        with unittest.mock.patch.object(tool, "docker_build", self.export_image):
+            tool.build(self.options)
+        first = tool.load_image(self.image)[1]["id"]
+        rename = Path.rename
+
+        def fail_publishing(path, target):
+            if path.name == "image" and path != self.image:
+                raise OSError("publish failed")
+            return rename(path, target)
+
+        with (unittest.mock.patch.object(tool, "docker_build", self.export_image),
+              unittest.mock.patch.object(Path, "rename", fail_publishing)):
+            with self.assertRaisesRegex(OSError, "publish failed"):
+                tool.build(self.options)
+        self.assertEqual(tool.load_image(self.image)[1]["id"], first)
+        self.assertEqual(list(self.root.iterdir()), [self.image])
 
 
 class Directories(unittest.TestCase):

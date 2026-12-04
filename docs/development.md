@@ -215,8 +215,11 @@ renderer, so the session's Niri runs as a window on a virtual X display,
 as a private desktop's does, and its one output is Niri's 1280×800 `winit`
 output. It writes the image to `~/.cache/waldo-fresh-machine`
 (`--image` names another directory). Building again reuses Docker's cache;
-`--refresh` takes current packages and Claude Code instead. Rebuilding
-replaces the image, after which earlier runs' disks can no longer be read.
+`--refresh` takes current packages and Claude Code instead. The destination
+must be a new path or a directory containing only the files from a
+previous build. A successful rebuild replaces that image. Earlier runs
+whose disks read through the old image then become unreadable. Standalone
+disks remain readable.
 
 `run` starts a throwaway machine on a copy-on-write disk over the image, so
 the image itself is never changed and every run starts from the same

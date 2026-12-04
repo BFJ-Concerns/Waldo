@@ -13,7 +13,9 @@ Docker and /dev/kvm.
 """
 
 import argparse
+from contextlib import contextmanager
 import datetime
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -22,6 +24,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import uuid
 
 HERE = Path(__file__).resolve().parent
@@ -136,30 +139,82 @@ def ensure_tools():
 # --- build ----------------------------------------------------------------
 
 def build(options):
-    image = options.image.resolve()
+    # Resolve the parent, but never follow a symlink at the replacement path.
+    requested = options.image.absolute()
+    image = requested.parent.resolve() / requested.name
     check_host_path(image)
     if "," in str(image):
         raise Refusal(f"{image} holds a comma, which Docker's --output cannot be given")
-    fresh = image.with_name(image.name + ".new")
-    stale = image.with_name(image.name + ".old")
-    for leftover in (fresh, stale):
-        shutil.rmtree(leftover, ignore_errors=True)
+
+    image.parent.mkdir(parents=True, exist_ok=True)
+    check_build_target(image)
     cache = ["--no-cache", "--pull"] if options.refresh else []
-    docker_build([*cache, "--target", "tools", "-t", TOOLS_TAG])
-    docker_build([*cache, "--target", "image",
-                  "--build-arg", f"CLAUDE_CODE_CHANNEL={options.claude_code}",
-                  "--output", f"type=local,dest={fresh}"])
-    manifest = {
-        "id": str(uuid.uuid4()),
-        "built_at": now(),
-        "claude_code": options.claude_code,
-    }
-    (fresh / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    if image.exists():
-        image.rename(stale)
-    fresh.rename(image)
-    shutil.rmtree(stale, ignore_errors=True)
+    staging = Path(tempfile.mkdtemp(prefix=".waldo-build-", dir=image.parent))
+    fresh = staging / "image"
+    stale = staging / "previous"
+    published = False
+    try:
+        docker_build([*cache, "--target", "tools", "-t", TOOLS_TAG])
+        docker_build([*cache, "--target", "image",
+                      "--build-arg", f"CLAUDE_CODE_CHANNEL={options.claude_code}",
+                      "--output", f"type=local,dest={fresh}"])
+        manifest = {
+            "id": str(uuid.uuid4()),
+            "built_at": now(),
+            "claude_code": options.claude_code,
+        }
+        (fresh / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        publish_image(image, fresh, stale)
+        published = True
+    finally:
+        if published or not stale.exists():
+            shutil.rmtree(staging)
     print(f"Built the fresh-machine image {manifest['id']} in {image}")
+
+
+def check_build_target(image):
+    if not image.exists() and not image.is_symlink():
+        return
+    if not image.is_symlink() and image.is_dir():
+        entries = list(image.iterdir())
+        if {entry.name for entry in entries} == set(IMAGE_FILES) and all(
+            entry.is_file() and not entry.is_symlink() for entry in entries
+        ):
+            try:
+                _, manifest = load_image(image)
+                uuid.UUID(manifest["id"])
+                if all(isinstance(manifest[key], str) for key in ("built_at", "claude_code")):
+                    return
+            except (KeyError, TypeError, ValueError, AttributeError):
+                pass
+    raise Refusal(f"{image} already exists and is not a fresh-machine image directory")
+
+
+@contextmanager
+def directory_lock(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def publish_image(image, fresh, stale):
+    # Serialize publication by builders sharing this parent directory.
+    with directory_lock(image.parent):
+        check_build_target(image)
+        try:
+            if image.exists():
+                image.rename(stale)
+            fresh.rename(image)
+        except BaseException:
+            if stale.exists() and not image.exists():
+                try:
+                    stale.rename(image)
+                except OSError as failure:
+                    raise Refusal(f"could not restore the earlier image from {stale}: {failure}") from failure
+            raise
 
 
 def load_image(image):
@@ -364,9 +419,10 @@ def read(options):
     destination = options.to.resolve()
     check_host_path(destination)
     destination.mkdir(parents=True, exist_ok=True)
-    script = read_script(disk, run_dir / "read.raw", options.guest_path, destination)
-    copied = subprocess.run(tools_command(["sh", "-c", script], read_only=read_only,
-                                          writable=[run_dir, destination]))
+    with tempfile.TemporaryDirectory(prefix=".waldo-read-", dir=run_dir) as staging:
+        script = read_script(disk, Path(staging) / "read.raw", options.guest_path, destination)
+        copied = subprocess.run(tools_command(["sh", "-c", script], read_only=read_only,
+                                              writable=[run_dir, destination]))
     if copied.returncode != 0:
         raise Refusal(f"could not copy everything named into {destination}; "
                       "debugfs's reason is above")
@@ -422,6 +478,9 @@ def main(argv=None):
         {"build": build, "run": run, "read": read}[options.command](options)
     except Refusal as refusal:
         print(f"fresh-machine: {refusal}", file=sys.stderr)
+        return 1
+    except OSError as failure:
+        print(f"fresh-machine: {failure}", file=sys.stderr)
         return 1
     except subprocess.CalledProcessError as failure:
         print(f"fresh-machine: {shlex.join(map(str, failure.cmd))} failed "
