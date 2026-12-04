@@ -40,7 +40,7 @@ serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = { version = "=1.0.150" }
 tokio = { version = "=1.52.3", features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 wayland-client = { version = "=0.31.14" }
-wayland-backend = { version = "=0.3.15" }
+wayland-backend = { version = "=0.3.15", features = ["log"] }
 wayland-protocols = { version = "=0.32.12", features = ["client"] }
 wayland-protocols-wlr = { version = "=0.3.12", features = ["client"] }
 wayland-scanner = { version = "=0.31.10" }

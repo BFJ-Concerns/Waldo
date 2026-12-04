@@ -25,7 +25,7 @@ use waldo_action::{ActionExecutor, UnavailableActionExecutor};
 use waldo_controller::{LeaseEnding, LeaseError, SessionCleanup};
 use waldo_endpoints::DesktopEndpoints;
 use waldo_niri::{NiriInspector, SessionInspector};
-use waldo_private_desktop::{DesktopSpec, PrivateDesktop};
+use waldo_private_desktop::{DesktopSpec, PrivateDesktop, Readiness};
 use waldo_protocol::{
     BackendCapability, Capabilities, ConnectionId, DesktopId, DesktopSelector, ErrorCode,
     LaunchEnvironment, ProtocolError,
@@ -144,6 +144,11 @@ pub trait RunningPrivateDesktop: Send + Sync {
         BackendCapability::unavailable("this private desktop has no X11 display")
     }
 
+    /// Whether the processes needed to serve this desktop are still running.
+    fn is_running(&mut self) -> bool {
+        true
+    }
+
     /// The environment that places a launched program on this desktop and
     /// gives it no route to any other.
     fn launch_environment(&self) -> LaunchEnvironment;
@@ -169,6 +174,10 @@ impl RunningPrivateDesktop for PrivateDesktop {
         }
     }
 
+    fn is_running(&mut self) -> bool {
+        PrivateDesktop::is_running(self)
+    }
+
     fn launch_environment(&self) -> LaunchEnvironment {
         PrivateDesktop::launch_environment(self)
     }
@@ -189,21 +198,25 @@ pub(crate) struct NestedDesktops {
     /// The directory private desktops are created beneath.
     root: PathBuf,
     next: Mutex<u64>,
+    readiness: Readiness,
 }
 
 impl NestedDesktops {
     pub(crate) fn new(settings: waldo_settings::Settings, root: PathBuf) -> Self {
+        let readiness = Readiness::new();
+        readiness.check_in_background();
         Self {
             settings,
             root,
             next: Mutex::new(1),
+            readiness,
         }
     }
 }
 
 impl PrivateDesktopHost for NestedDesktops {
     fn capability(&self) -> BackendCapability {
-        match waldo_private_desktop::limitation() {
+        match self.readiness.limitation() {
             Some(limitation) => BackendCapability::unavailable(limitation),
             None => BackendCapability {
                 available: true,
@@ -225,8 +238,10 @@ impl PrivateDesktopHost for NestedDesktops {
             *next += 1;
             directory
         };
-        let running = PrivateDesktop::start(&DesktopSpec::in_directory(directory))
-            .map_err(|error| ProtocolError::unsupported_capability(error.to_string()))?;
+        let started = PrivateDesktop::start(&DesktopSpec::in_directory(directory));
+        self.readiness.observe_start(started.as_ref());
+        let running =
+            started.map_err(|error| ProtocolError::unsupported_capability(error.to_string()))?;
         match DesktopBackends::connect(running.endpoints(), &self.settings) {
             Ok(backends) => Ok(StoodUpDesktop {
                 backends,
@@ -393,6 +408,12 @@ impl Desktop {
         self.executor.release_all()
     }
 
+    fn is_running(&self) -> bool {
+        self.running()
+            .as_mut()
+            .is_none_or(|running| running.is_running())
+    }
+
     fn running(&self) -> std::sync::MutexGuard<'_, Option<Box<dyn RunningPrivateDesktop>>> {
         self.running
             .lock()
@@ -413,7 +434,9 @@ impl Deref for DesktopUse {
 
 impl Drop for DesktopUse {
     fn drop(&mut self) {
-        *self.0.last_used() = Instant::now();
+        if self.is_running() {
+            *self.last_used() = Instant::now();
+        }
     }
 }
 
@@ -457,9 +480,12 @@ impl Desktops {
     }
 
     /// The desktop a request resolves under this identifier: one served,
-    /// whose end has not begun.
+    /// whose end has not begun and whose processes still run.
     pub(crate) fn use_desktop(&self, desktop: DesktopId) -> Option<DesktopUse> {
-        self.serving(desktop).map(DesktopUse)
+        // Take the reference under the registry lock, so a reaper sees
+        // this request as a user until it has finished with the desktop.
+        let desktop = self.serving(desktop)?;
+        desktop.is_running().then(|| DesktopUse(desktop))
     }
 
     fn serving(&self, desktop: DesktopId) -> Option<Arc<Desktop>> {
@@ -481,21 +507,23 @@ impl Desktops {
         self.ending_desktops().remove(&desktop);
     }
 
-    fn take_idle(&self, now: Instant, timeout: Duration) -> Vec<Arc<Desktop>> {
+    fn take_unused(&self, now: Instant, timeout: Duration) -> Vec<Arc<Desktop>> {
         let mut private = self.private_desktops();
         let mut ending = self.ending_desktops();
         let mut ended = Vec::new();
         private.retain(|_, desktop| {
-            // Resolution and removal take the same registry lock. Any
-            // request that resolved the desktop holds a reference until
-            // it has updated last_used and finished using the backends.
-            let idle = Arc::strong_count(desktop) == 1
-                && now.saturating_duration_since(*desktop.last_used()) >= timeout;
-            if idle {
+            // A request holds a reference until it finishes and updates
+            // last_used. This protects against idle expiry. A stopped
+            // desktop begins ending even with an active batch, which the
+            // ordered end cancels before cleaning up.
+            let ready_to_end = !desktop.is_running()
+                || (Arc::strong_count(desktop) == 1
+                    && now.saturating_duration_since(*desktop.last_used()) >= timeout);
+            if ready_to_end {
                 ended.push(Arc::clone(desktop));
                 ending.insert(desktop.id, Arc::clone(desktop));
             }
-            !idle
+            !ready_to_end
         });
         ended
     }
@@ -508,8 +536,13 @@ impl Desktops {
     }
 
     /// Whether this machine can run a private desktop, as the host found it.
-    pub(crate) fn private_capability(&self) -> BackendCapability {
-        self.host.capability()
+    pub(crate) async fn private_capability(&self) -> BackendCapability {
+        let host = Arc::clone(&self.host);
+        tokio::task::spawn_blocking(move || host.capability())
+            .await
+            .unwrap_or_else(|error| {
+                BackendCapability::unavailable(format!("private desktop probe failed: {error}"))
+            })
     }
 
     fn private_desktops(&self) -> std::sync::MutexGuard<'_, BTreeMap<DesktopId, Arc<Desktop>>> {
@@ -564,14 +597,13 @@ impl ServiceState {
         &self,
         connection: ConnectionId,
     ) -> Result<DesktopUse, ProtocolError> {
-        let existing = self
-            .controller
-            .lock()
-            .await
-            .private_desktop_of(connection)
-            .and_then(|desktop| self.desktops.use_desktop(desktop));
-        if let Some(desktop) = existing {
-            return Ok(desktop);
+        let existing = self.controller.lock().await.private_desktop_of(connection);
+        if let Some(id) = existing {
+            return self.desktops.use_desktop(id).ok_or_else(|| ProtocolError {
+                code: ErrorCode::UnknownDesktop,
+                message: format!("your private desktop {} has ended", id.get()),
+                retryable: true,
+            });
         }
         let host = Arc::clone(&self.desktops.host);
         let StoodUpDesktop { backends, running } =
@@ -654,11 +686,14 @@ impl ServiceState {
         Ok(self.finish_desktop(desktop, ended, ending).await)
     }
 
-    pub(crate) async fn cleanup_idle_desktops(&self, timeout: Duration) {
-        let idle = {
+    /// Ends every private desktop that has gone unused for the idle
+    /// timeout or whose processes have stopped, each through the same
+    /// ordered end as [`ServiceState::end_private_desktop`].
+    pub(crate) async fn reap_unused_desktops(&self, timeout: Duration) {
+        let unused = {
             let mut controller = self.controller.lock().await;
             self.desktops
-                .take_idle(Instant::now(), timeout)
+                .take_unused(Instant::now(), timeout)
                 .into_iter()
                 .map(|desktop| {
                     let ending = controller.begin_desktop_end(desktop.id).ok().flatten();
@@ -666,9 +701,11 @@ impl ServiceState {
                 })
                 .collect::<Vec<_>>()
         };
-        for (desktop, ending) in idle {
+        for (desktop, ending) in unused {
             if let Some(limitation) = self.finish_desktop(desktop.id, Some(desktop), ending).await {
-                eprintln!("Waldo controller could not end an idle private desktop: {limitation}");
+                eprintln!(
+                    "Waldo controller could not end an idle or stopped private desktop: {limitation}"
+                );
             }
         }
     }
@@ -729,16 +766,76 @@ impl ServiceState {
 #[cfg(test)]
 mod tests {
     use std::{
-        sync::Arc,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
         time::{Duration, Instant},
     };
 
     use waldo_niri::UnavailableInspector;
-    use waldo_protocol::DesktopId;
+    use waldo_protocol::{DesktopId, LaunchEnvironment};
 
     use super::{
         Desktop, DesktopBackends, Desktops, NoPrivateDesktops, PRIVATE_DESKTOP_IDLE_TIMEOUT,
+        RunningPrivateDesktop,
     };
+
+    struct StoppableDesktop(Arc<AtomicBool>);
+
+    impl RunningPrivateDesktop for StoppableDesktop {
+        fn is_running(&mut self) -> bool {
+            self.0.load(Ordering::Relaxed)
+        }
+
+        fn launch_environment(&self) -> LaunchEnvironment {
+            LaunchEnvironment::default()
+        }
+
+        fn adopt_launched(&self, _process: u32) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn end(self: Box<Self>) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_stopped_desktop_is_not_reused_or_kept_alive_by_a_request() {
+        let backends = || {
+            DesktopBackends::inspection_only(Arc::new(UnavailableInspector::new("test desktop")))
+        };
+        let live = DesktopId::new(1);
+        let private = DesktopId::new(2);
+        let desktops = Desktops::new(
+            live,
+            backends(),
+            Arc::new(NoPrivateDesktops::new("test host")),
+        );
+        let running = Arc::new(AtomicBool::new(true));
+        let desktop = Desktop::new(
+            private,
+            backends(),
+            Some(Box::new(StoppableDesktop(Arc::clone(&running)))),
+        );
+        let first_use = *desktop.last_used();
+        desktops
+            .private_desktops()
+            .insert(private, Arc::new(desktop));
+
+        let in_use = desktops.use_desktop(private).unwrap();
+        running.store(false, Ordering::Relaxed);
+        assert!(desktops.use_desktop(private).is_none());
+        let ended = desktops.take_unused(Instant::now(), PRIVATE_DESKTOP_IDLE_TIMEOUT);
+        assert_eq!(ended.len(), 1);
+        drop(in_use);
+        assert_eq!(ended[0].id, private);
+        assert_eq!(*ended[0].last_used(), first_use);
+        assert!(desktops.use_desktop(private).is_none());
+        desktops.finish_end(private);
+        assert!(desktops.get(private).is_none());
+    }
 
     #[test]
     fn a_desktop_survives_use_and_expires_after_the_last_request_finishes() {
@@ -762,7 +859,7 @@ mod tests {
         let in_use = desktops.use_desktop(private).unwrap();
         assert!(
             desktops
-                .take_idle(
+                .take_unused(
                     first_use + PRIVATE_DESKTOP_IDLE_TIMEOUT,
                     PRIVATE_DESKTOP_IDLE_TIMEOUT
                 )
@@ -772,14 +869,14 @@ mod tests {
         drop(in_use);
         assert!(
             desktops
-                .take_idle(
+                .take_unused(
                     completed + PRIVATE_DESKTOP_IDLE_TIMEOUT - Duration::from_secs(1),
                     PRIVATE_DESKTOP_IDLE_TIMEOUT
                 )
                 .is_empty()
         );
 
-        let idle = desktops.take_idle(
+        let idle = desktops.take_unused(
             Instant::now() + PRIVATE_DESKTOP_IDLE_TIMEOUT,
             PRIVATE_DESKTOP_IDLE_TIMEOUT,
         );

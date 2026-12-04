@@ -1,4 +1,4 @@
-# Run in a scope separate from the controller's service and from Xvfb.
+# Run in a scope separate from the controller's service and from the desktop processes.
 # The controller owns the only writer of stdin. EOF means either an
 # explicit close or that the controller has died.
 set -u
@@ -21,11 +21,11 @@ fi
         --property=TimeoutStopSec=5s --unit "$scope" \
         sh -c 'marker=$1; shift; : > "$marker" || exit 1; exec "$@"' \
         _ "$directory/scope-ready" "$@" \
-        </dev/null >"$directory/display" 2>"$directory/Xvfb.log"
-    echo "$?" >"$directory/Xvfb-exit"
+        </dev/null >"$directory/scope-output" 2>"$directory/scope.log"
+    echo "$?" >"$directory/scope-exit"
 ) </dev/null &
-xvfb=$!
-while [ ! -f "$directory/scope-ready" ] && [ ! -f "$directory/Xvfb-exit" ]; do
+scope_process=$!
+while [ ! -f "$directory/scope-ready" ] && [ ! -f "$directory/scope-exit" ]; do
     sleep 0.025
 done
 
@@ -39,5 +39,5 @@ if [ "$status" -ne 0 ] && [ "$status" -ne 5 ]; then
     printf '%s\n' "$stop_error" >&2
     exit "$status"
 fi
-wait "$xvfb" 2>/dev/null
+wait "$scope_process" 2>/dev/null
 rm -rf -- "$directory"

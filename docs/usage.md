@@ -99,8 +99,11 @@ is started from the shell as usual.
 
 `waldo desktops` lists the private desktops, each with the connection it was
 stood up for (`owner`, which may since have disconnected) and the session and
-connection driving it, if any. `waldo end-desktop DESKTOP_ID` ends one, with
-every application launched in it, whoever drives it.
+connection driving it, if any. The list is available on a headless machine.
+`waldo end-desktop DESKTOP_ID` ends one, with every application launched in
+it, whoever drives it. The desktop leaves the list when its ending
+begins. A repeated command for that ID returns `unknown_desktop`, even
+while cleanup is still in progress.
 `waldo screenshot DESKTOP_ID PATH` captures the desktop's focused output, or
 `--output OUTPUT_ID`, and writes it to `PATH` as a PNG readable by its owner
 alone; it prints the desktop, output and path, or the controller's refusal,
@@ -174,8 +177,12 @@ unavailable one, its `limitation`.
   Wayland output, input seat, D-Bus session bus and accessibility bus. It
   requires Niri, Xvfb, D-Bus with the AT-SPI bus service installed, and a
   running systemd user manager to contain the desktop's processes. Query's
-  `private_desktop` capability reports missing executables or a user manager
-  Waldo cannot reach. Startup checks that the accessibility bus answers.
+  `private_desktop` capability reports missing executables, an unreachable
+  user manager or an AT-SPI registry that fails to answer on a private bus.
+  The controller checks the AT-SPI registry when it starts and keeps the
+  answer, checking again in the background once the answer is a minute old
+  and whenever a private desktop starts, so installing or removing the
+  service shows in Query within about a minute.
   Applications launched through Waldo use a disposable home directory for
   their profiles, which is removed when the desktop ends.
 - Query's `capabilities.x11` describes the desktop queried. Private
@@ -183,11 +190,16 @@ unavailable one, its `limitation`.
   xwayland-satellite with on-demand activation support. When X11 is available,
   `waldo launch` gives applications that desktop's X display. Otherwise
   Query explains the limitation and Wayland launches still work.
-- A private desktop stays open for two hours after its last use, including
-  after Stop releases its driving lease. Requests and batches keep it open
-  while they run. Ending the desktop closes its applications and their
-  child processes. If the controller exits abruptly, a separate supervisor
-  closes the desktop and removes its runtime directory.
+- By default, a private desktop's two-hour idle timeout starts after its last
+  request or batch finishes. Stop releases the driving lease and leaves the desktop
+  open. The controller checks for stopped compositors about every half
+  minute and begins closing their desktops, cancelling any active batch.
+  Until closing begins, the owner's requests for `private` can return retryable
+  `unknown_desktop`. Once closing begins, the owner's next request for
+  `private` starts a replacement, even while the old desktop's
+  applications and their child processes are still shutting down. If the
+  controller exits abruptly, a separate supervisor closes the desktop
+  and removes its runtime directory.
 - On each desktop, operation is foreground-only and single-driver. One
   connection holds a desktop's driving lease, and pointer, keyboard and
   clipboard input land on that desktop's foreground; only window and

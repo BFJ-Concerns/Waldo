@@ -303,7 +303,8 @@ wait_for_controller() {
 # The proof turn: one real headless turn of the agent with the plugin loaded,
 # judged from its transcript. The judge counts tool results, never the
 # model's words: an image content block delivered inside an Observe tool
-# result, with the observation's delivered_as_content flag, is the proof;
+# result, whose observation identifies the same live desktop as the installer's
+# CLI query and carries the delivered_as_content flag, is the proof;
 # the completion marker only shows the turn ran to its end.
 #
 # Both calls name the live desktop, the one whose Query result the installer
@@ -337,11 +338,12 @@ PROMPT
 # mcp__plugin_<plugin>_<server>__<tool>, and each tool result is a user event
 # whose tool_use_result carries the content blocks and structured content.
 # $2 names the plugin source the turn must have loaded: waldo@<marketplace>
-# for a registered plugin, waldo@inline for a --plugin-dir load. The optional
-# $3 is the candidate root; its version and bytes must match the reported path.
+# for a registered plugin, waldo@inline for a --plugin-dir load. $3 is the
+# live desktop ID. The optional $4 is the candidate root whose version and
+# bytes must match the reported path.
 summarise_claude_turn() {
-    local transcript="$1" plugin_source="$2" candidate="${3:-$plugin_home}" summary
-    summary="$(jq -s --arg plugin_source "$plugin_source" '
+    local transcript="$1" plugin_source="$2" live_id="$3" candidate="${4:-$plugin_home}" summary
+    summary="$(jq -s --arg plugin_source "$plugin_source" --argjson live_id "$live_id" '
         . as $events
         | [$events[] | select(.type == "system" and .subtype == "init")] as $inits
         | [$events[] | select(.type == "assistant") | .message.content[]? | select(.type == "tool_use")] as $tool_uses
@@ -359,6 +361,7 @@ summarise_claude_turn() {
                     and (.source.data | type == "string")
                     and (.source.data | length > 0)
                 )
+                and .structuredContent.observation.desktop_id == $live_id
                 and .structuredContent.observation.image.delivered_as_content == true
             )] as $image_results
         | {
@@ -408,8 +411,8 @@ claude_turn_proves() {
 # Codex's exec --json transcript: MCP tool calls and their results arrive
 # as item.completed events, the result carried as an object or as JSON text.
 summarise_codex_turn() {
-    local transcript="$1"
-    jq -s '
+    local transcript="$1" live_id="$2"
+    jq -s --argjson live_id "$live_id" '
         . as $events
         | [$events[]
             | select(
@@ -422,6 +425,7 @@ summarise_codex_turn() {
             | .item.result
             | (., (.. | strings | select(startswith("{")) | fromjson?))
             | objects
+            | (.structuredContent // .structured_content).observation as $observation
             | select(
                 any(.content[]?;
                     .type == "image"
@@ -429,7 +433,8 @@ summarise_codex_turn() {
                     and (.data | type == "string")
                     and (.data | length > 0)
                 )
-                and ((.structuredContent // .structured_content).observation.image.delivered_as_content == true)
+                and $observation.desktop_id == $live_id
+                and $observation.image.delivered_as_content == true
             )] as $image_results
         | {
             observe_calls: ($observe_calls | length),
@@ -538,13 +543,13 @@ codex_registration_and_proof() {
         return 1
     }
     local summary
-    summary="$(summarise_codex_turn "$transcript")" || {
+    summary="$(summarise_codex_turn "$transcript" "$live_desktop_id")" || {
         codex_diagnostic="Codex transcript could not be summarised"
         return 1
     }
     codex_summary="$summary"
     codex_turn_proves "$codex_summary" || {
-        codex_diagnostic="Codex did not prove plugin loading and one structured MCP image"
+        codex_diagnostic="Codex did not prove plugin loading and one MCP image from the live desktop"
         return 1
     }
 }
@@ -775,7 +780,12 @@ if ! wait_for_controller "$query_output"; then
 fi
 
 failure_stage="installed CLI query"
-jq -e '.type == "queried" and (.result.outputs | length) > 0' "$query_output" >/dev/null
+live_desktop_id="$(jq -er '
+    select(.type == "queried" and (.result.outputs | length) > 0)
+    | .result as $desktop
+    | $desktop.desktop_id | numbers
+    | select(. as $id | any($desktop.desktops[]?; .id == $id and .kind == "live"))
+' "$query_output")"
 
 failure_stage="Claude Code plugin and first-image proof"
 proof_dir="$(mktemp -d)"
@@ -803,9 +813,9 @@ claude_transcript="$proof_dir/claude.jsonl"
         --permission-prompts none \
         "${claude_session[@]}" </dev/null >"$claude_transcript"
 )
-claude_summary="$(summarise_claude_turn "$claude_transcript" "$claude_plugin_source")"
+claude_summary="$(summarise_claude_turn "$claude_transcript" "$claude_plugin_source" "$live_desktop_id")"
 if ! claude_turn_proves "$claude_summary"; then
-    printf 'Claude Code did not prove plugin loading and one in-turn MCP image: %s\n' \
+    printf 'Claude Code did not prove plugin loading and one MCP image from the live desktop: %s\n' \
         "$claude_summary" >&2
     exit 1
 fi

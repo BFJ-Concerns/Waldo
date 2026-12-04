@@ -1,7 +1,7 @@
 use waldo_controller::LeaseError;
 use waldo_protocol::{
-    ClientMessage, ConnectionId, EndDesktopResult, ErrorCode, HandoverResult, ProtocolError,
-    QueryResult, ReleasedSession, RequestId, ServerMessage, StopResult,
+    ClientMessage, ConnectionId, DesktopKind, EndDesktopResult, ErrorCode, HandoverResult,
+    ProtocolError, QueryResult, ReleasedSession, RequestId, ServerMessage, StopResult,
 };
 
 use crate::{
@@ -20,7 +20,9 @@ pub(crate) async fn dispatch(
     act_ready: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> ServerMessage {
     let request_id = message.request_id();
-    state.cleanup_expired_lease().await;
+    if !matches!(message, ClientMessage::ListDesktops { .. }) {
+        state.cleanup_expired_lease().await;
+    }
     match message {
         ClientMessage::Hello { .. } => ServerMessage::Error {
             request_id: Some(request_id),
@@ -72,7 +74,7 @@ pub(crate) async fn dispatch(
             );
             merge_controller_capabilities(
                 &mut snapshot.capabilities,
-                &state.connected_capabilities(&desktop),
+                &state.connected_capabilities(&desktop).await,
             );
             if !live {
                 snapshot.capabilities.x11 = desktop.capabilities.x11.clone();
@@ -156,6 +158,20 @@ pub(crate) async fn dispatch(
                     }
                     response
                 }
+            }
+        }
+        ClientMessage::ListDesktops { .. } => {
+            let desktops = state
+                .controller
+                .lock()
+                .await
+                .desktop_states()
+                .into_iter()
+                .filter(|desktop| desktop.kind == DesktopKind::Private)
+                .collect();
+            ServerMessage::Desktops {
+                request_id,
+                desktops,
             }
         }
         ClientMessage::EndDesktop { request, .. } => {

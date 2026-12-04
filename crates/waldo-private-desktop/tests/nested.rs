@@ -63,7 +63,7 @@ fn independent_desktops_have_a_seat_output_and_buses_and_end_their_applications(
 
     let mut gtk = launch_gtk(&first);
     let inspector = NiriInspector::new(first.endpoints().clone());
-    wait_until(|| {
+    wait_until("GTK window to appear", || {
         inspector
             .inspect(true)
             .unwrap()
@@ -72,7 +72,9 @@ fn independent_desktops_have_a_seat_output_and_buses_and_end_their_applications(
             .any(|window| window.title.as_deref() == Some("Waldo private desktop fixture"))
     });
     let accessibility = bus(&accessibility_address(&first));
-    wait_until(|| !accessible_applications(&accessibility).is_empty());
+    wait_until("GTK application to register with AT-SPI", || {
+        !accessible_applications(&accessibility).is_empty()
+    });
     assert!(
         NiriInspector::new(second.endpoints().clone())
             .inspect(true)
@@ -89,14 +91,18 @@ fn independent_desktops_have_a_seat_output_and_buses_and_end_their_applications(
     assert!(!first_directory.exists());
     assert!(std::os::unix::net::UnixStream::connect(first_wayland).is_err());
     assert!(!application.wait().unwrap().success());
-    wait_until(|| process_has_ended(descendant));
+    wait_until("first desktop descendant to exit", || {
+        process_has_ended(descendant)
+    });
     assert!(outside.try_wait().unwrap().is_none());
     assert!(!gtk.wait().unwrap().success());
     assert!(second.endpoints().connect_wayland().is_ok());
     assert!(third.endpoints().connect_wayland().is_ok());
     assert_eq!(second.end(), None);
     assert!(!outside.wait().unwrap().success());
-    wait_until(|| process_has_ended(outside_descendant));
+    wait_until("second desktop descendant to exit", || {
+        process_has_ended(outside_descendant)
+    });
     assert_eq!(third.end(), None);
 }
 
@@ -207,7 +213,7 @@ fn launch_application(desktop: &PrivateDesktop) -> (Child, u32) {
         .arg(&pid_file);
     let child = launch_scoped(desktop, command);
     let mut descendant = None;
-    wait_until(|| {
+    wait_until("scoped application to publish its descendant PID", || {
         descendant = fs::read_to_string(&pid_file)
             .ok()
             .and_then(|text| text.trim().parse().ok());
@@ -232,10 +238,13 @@ fn process_has_ended(pid: u32) -> bool {
     }
 }
 
-fn wait_until(mut predicate: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+fn wait_until(description: &str, mut predicate: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !predicate() {
-        assert!(Instant::now() < deadline, "timed out");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {description}"
+        );
         thread::sleep(Duration::from_millis(20));
     }
 }

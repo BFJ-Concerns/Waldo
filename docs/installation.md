@@ -27,11 +27,12 @@ denied unless your own Claude Code settings (permission rules, hooks or
 permission mode) allow it. It passes only when the transcript shows the
 candidate plugin loaded from the marketplace, its reported version and
 manifest and skill bytes match the candidate, its MCP server connected, and
-an Observe result carries an image. The model's reply must also report
-completion, but is never taken as evidence of loading or image delivery. Nothing is recorded
-as installed without that proof. This turn sends a real screenshot of one of
-your outputs to Claude, so clear anything sensitive from the screen before
-you run the installer.
+an Observe result carries an image from the same live desktop whose profile
+the installer records. The model's reply supplies a completion marker. The
+installer requires the transcript proof before it records the installation
+as available. The turn sends a screenshot of one of your live outputs to
+Claude, so clear anything sensitive from the screen before running the
+installer.
 
 The installed plugin starts `waldo-mcp` by its absolute path, so agent
 sessions need no extra `PATH` setup. To check the controller afterwards with

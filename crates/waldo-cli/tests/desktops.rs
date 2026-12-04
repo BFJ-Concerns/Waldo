@@ -325,6 +325,56 @@ async fn the_operator_lists_works_on_screenshots_and_ends_private_desktops() {
     fs::remove_dir_all(directory).unwrap();
 }
 
+struct HeadlessInspector(Arc<AtomicU64>);
+
+impl SessionInspector for HeadlessInspector {
+    fn inspect(&self, _include_windows: bool) -> Result<NiriSnapshot, waldo_niri::InspectionError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Err(waldo_niri::InspectionError::NiriSocketUnknown)
+    }
+}
+
+#[tokio::test]
+async fn desktop_inventory_does_not_inspect_the_live_desktop() {
+    let directory = scratch("headless");
+    let socket = directory.join("controller").join("controller.sock");
+    let live_inspections = Arc::new(AtomicU64::new(0));
+    let service = ControllerService::bind_with_desktops(
+        &socket,
+        Duration::from_secs(30),
+        DesktopBackends::inspection_only(Arc::new(HeadlessInspector(Arc::clone(
+            &live_inspections,
+        )))),
+        Arc::new(RecordingHost {
+            created: AtomicU64::new(0),
+            ended: Arc::new(Mutex::new(Vec::new())),
+        }),
+    )
+    .unwrap();
+    let startup_inspections = live_inspections.load(Ordering::SeqCst);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(service.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
+
+    let (ok, empty) = waldo(&socket, &["desktops"]).await;
+    assert!(ok, "{empty}");
+    assert!(private_ids(&empty).is_empty());
+    let (ok, opened) = waldo(&socket, &["--desktop", "private", "query"]).await;
+    assert!(ok, "{opened}");
+    let (ok, listed) = waldo(&socket, &["desktops"]).await;
+    assert!(ok, "{listed}");
+    assert_eq!(
+        private_ids(&listed),
+        [opened["result"]["desktop_id"].as_u64().unwrap()]
+    );
+    assert_eq!(live_inspections.load(Ordering::SeqCst), startup_inspections);
+
+    shutdown_tx.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
 #[tokio::test]
 async fn a_desktop_option_that_names_no_desktop_is_refused_before_connecting() {
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_waldo"))
