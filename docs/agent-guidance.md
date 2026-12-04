@@ -191,40 +191,83 @@ skill's JSON examples to the schema.
   in `output.text` as well, which the agent reads where it is present. Text
   types are `text/*` in UTF-8, US-ASCII or ISO-8859-1, with UTF-8 assumed
   where the type names no charset, and the aliases `UTF8_STRING`, `TEXT` and
-  `STRING`. A receipt with no `text` is still a successful read: the type
-  was not text, named another encoding, or carried bytes not valid in its
-  encoding, and the bytes remain in `data_base64`.
+  `STRING`. A receipt with no `text` is still a successful read, with every
+  byte in `data_base64`: the type was not text, named another encoding or
+  carried bytes not valid in its encoding, or the string was left out
+  because it would take more than 16 MiB written as a JSON string. Only a
+  large value gets there, by quotes, backslashes, line breaks and other
+  control characters, which take two to six bytes each written that way, or
+  by ISO-8859-1 characters above ASCII, which take two, and its bytes are
+  still text in the charset the type names.
 - **Pasted text.** The `clipboard_paste` text route offers the text on the
   desktop's clipboard, sends the focused application the paste chord, and
   puts back what the clipboard held before, whether or not the paste
-  arrived. Its receipt is `executed` only when Waldo read the focused field
-  back and found the text where the paste should have put it. Where Waldo
-  could not establish that, the receipt is `indeterminate`: the text may be
-  in the field or not, the batch stops there, and the `automatic` route does
-  not go on to type the text. Readback goes through accessibility alone.
-  Waldo has to know which element has focus, from the agent's latest
-  observation taken with `include_accessibility` or from an accessibility
-  `focus` operation earlier in the batch, and that element has to be an
-  editable field that lets its text be read. A terminal, a canvas, a
-  password field, a field whose text would pass 512 characters and a window
-  whose elements were not read all yield `indeterminate` however the paste
-  went, and the receipt's error says what was missing. On the live desktop a
-  clipboard manager, or anything else that reads the clipboard at each
-  change, can take a copy of the text while it is on offer.
-- **Checking the destination before pasting again.** A paste repeated into
-  a field that took the first leaves the text there twice, so the agent does
-  not repeat an indeterminate paste on the receipt alone. It reads what the
-  field holds from the field's `text` or `value` in an accessibility
-  observation, from the frame, or from something the application keeps off
-  the screen. Where the text is there once, it sends the actions that were
-  to follow the paste in a new batch. Where it is not there, it pastes
-  again, or uses the `virtual_keyboard` route where the receipt's error says
-  nothing took the text from the clipboard, since the application then
-  probably does not paste on the chord the operator's installation sends.
-  Where the destination hides its text, as a password field does, the frame
-  usually still shows whether the field is empty and how many characters it
-  holds. Where nothing settles it, the agent selects the field's whole
-  contents and pastes over them, so the text cannot be there twice.
+  arrived. On the live desktop a clipboard manager, or anything else that
+  reads the clipboard at each change, can take a copy of the text while it
+  is on offer. The receipt says how far the paste got. It is `executed` only
+  when Waldo read the focused field back and found the text where the paste
+  should have put it. It is `failed` when Waldo stopped before sending the
+  chord, as it does where the desktop has no clipboard or keyboard to paste
+  with or the clipboard's contents could not be kept to put back: nothing
+  reached the application, the field is as it was, and the text can be sent
+  again without checking the destination, as it can where the whole Act was
+  refused with an error. Under `automatic` such a refusal moves on to the
+  keyboard. It is `indeterminate` when the chord may have reached the
+  application and Waldo could not establish that the text arrived: the text
+  may be in the field or not, the batch stops there, and the `automatic`
+  route does not go on to type the text.
+- **What an unconfirmed paste establishes.** Readback goes through
+  accessibility alone. Waldo has to know which element has focus, from the
+  agent's latest observation taken with `include_accessibility` or from an
+  accessibility `focus` operation earlier in the batch, and that element has
+  to be an editable field that lets its text be read. A terminal, a canvas,
+  a password field, a field whose text would pass 512 characters and a
+  window whose elements were not read all yield `indeterminate` however the
+  paste went. The receipt's error says which evidence was missing. That
+  nothing took the text from the clipboard means the application did not
+  paste before the deadline; where a clipboard manager reads every change,
+  it takes the text whatever the application does, so the message does not
+  come and its absence shows nothing. That the focused text could not be
+  read back means something took the text and Waldo had no field it could
+  read. That the expected text was not confirmed means Waldo read the field
+  before the paste, worked out the value the paste should leave, and did not
+  find exactly that value there before the deadline. It does not show that
+  the field holds something else, nor that Waldo read the field after the
+  paste: moved focus, a field that stopped being readable or passed 512
+  characters, an application that changed the text as it took it, and a
+  paste that never arrived all produce it.
+- **Checking the destination before sending the text again.** A paste puts
+  its text at the caret or in place of the selection and leaves the rest of
+  the field alone, and repeated into a field that took the first it leaves
+  the text there twice. So the agent does not repeat an indeterminate paste
+  on the receipt alone. It reads what the field holds from the field's
+  `text` or `value` in an accessibility observation, from the frame, or from
+  something the application keeps off the screen, and compares that with
+  what the field held before. Where the text is there once, where the edit
+  belonged, it sends the actions that were to follow the paste in a new
+  batch. Where the field is as it was, it pastes again once the caret or
+  selection is where the edit belongs, or uses the `virtual_keyboard` route
+  where the receipt's error says nothing took the text from the clipboard,
+  since the application then probably does not paste on the chord the
+  operator's installation sends. Where the field changed to something else,
+  the paste arrived altered or misplaced, and the agent corrects that as an
+  edit of its own.
+- **Where the destination cannot be read.** A password field hides its
+  text. Whether it is empty and how many marks it shows are clues and not
+  proof: a count that matches the text's length fits any text of that
+  length, and some fields show a fixed number of marks or none. Where
+  nothing settles whether the paste arrived, the agent sends the text again
+  only in a form that can neither double it nor disturb the rest of the
+  field. Selecting the field's whole contents and pasting over them is that
+  form only where the edit was to set the whole field, because the field
+  was empty before the paste or the operator asked for it to hold exactly
+  this text. Where the edit added to text that has to stay, replacing
+  everything would erase text the request did not cover: the agent leaves
+  the field as it is and tells the operator what it sent, what the receipt
+  said and what it could not read. A replacement into an unreadable field is
+  `indeterminate` too, so the agent does it once, reports what is still
+  unconfirmed, and asks the operator before a step that a wrong value would
+  make costly.
 - **Grounding goes stale.** An observation belongs to one connection. Changed
   layout, geometry or focus, or a wait, invalidates coordinates planned before
   it. Tiled windows report direct capture unavailable and Observe refuses
