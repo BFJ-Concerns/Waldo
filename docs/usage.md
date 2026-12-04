@@ -73,7 +73,9 @@ no arguments, as a stdio server. It reaches the controller on the socket
 governs each tool call.
 
 The server speaks MCP 2026-07-28 and, beside it, the earlier revisions
-2024-11-05, 2025-03-26, 2025-06-18 and 2025-11-25:
+2024-11-05, 2025-06-18 and 2025-11-25. It does not speak 2025-03-26, which
+requires a server to take JSON-RPC batches: a client asking for it is
+answered with 2025-11-25, and an array sent as a request is refused.
 
 - A 2026-07-28 request carries `io.modelcontextprotocol/protocolVersion` and
   `io.modelcontextprotocol/clientCapabilities` in `params._meta`, and needs

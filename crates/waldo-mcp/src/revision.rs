@@ -18,8 +18,10 @@ use crate::{
 /// The revision that carries version and capabilities on every request.
 pub(crate) const MODERN_PROTOCOL_VERSION: &str = "2026-07-28";
 /// The earlier revisions, each opened by `initialize`, oldest first.
-const HANDSHAKE_PROTOCOL_VERSIONS: &[&str] =
-    &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+/// 2025-03-26 is not among them: it requires a server to take JSON-RPC
+/// batches, which this server refuses, so a client asking for it is offered
+/// the latest of these instead.
+const HANDSHAKE_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-06-18", "2025-11-25"];
 const LATEST_HANDSHAKE_PROTOCOL_VERSION: &str = "2025-11-25";
 
 const PROTOCOL_VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
@@ -357,6 +359,24 @@ mod tests {
         );
         handshake.confirm();
         assert!(handshake.is_established());
+    }
+
+    #[test]
+    fn a_client_asking_for_2025_03_26_is_offered_a_revision_without_batches() {
+        for (requested, offered) in [
+            ("2024-11-05", "2024-11-05"),
+            ("2025-03-26", "2025-11-25"),
+            ("2025-06-18", "2025-06-18"),
+        ] {
+            let mut handshake = Handshake::default();
+            let params = json!({
+                "protocolVersion": requested,
+                "capabilities": {},
+                "clientInfo": {"name": "c", "version": "1"}
+            });
+            let answered = handshake.initialize(Some(&params)).unwrap();
+            assert_eq!(answered["protocolVersion"], offered, "{requested}");
+        }
     }
 
     #[test]
