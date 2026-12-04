@@ -1603,8 +1603,8 @@ async fn under_2026_07_28_each_observe_naming_private_or_no_desktop_starts_one_o
     .await;
     let named_id = named["structuredContent"]["observation"]["desktop_id"].clone();
     let unnamed_id = unnamed["structuredContent"]["observation"]["desktop_id"].clone();
-    assert!(named_id.is_u64(), "{named}");
-    assert!(unnamed_id.is_u64(), "{unnamed}");
+    assert!(named_id.is_string(), "{named}");
+    assert!(unnamed_id.is_string(), "{unnamed}");
     assert_ne!(named_id, unnamed_id, "each observe is a caller of its own");
 
     let listed = call(
