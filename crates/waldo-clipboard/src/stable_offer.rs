@@ -1,6 +1,7 @@
 use std::{
     io::Write,
     io::{ErrorKind, Read},
+    net::Shutdown,
     os::fd::{AsFd, OwnedFd},
     os::unix::net::UnixStream,
     sync::{
@@ -118,6 +119,28 @@ impl Discovered {
             operation,
             cancellation,
         )
+    }
+
+    fn acknowledge_selection(
+        &mut self,
+        deadline: Instant,
+        operation: &str,
+    ) -> Result<(), ProtocolError> {
+        #[cfg(test)]
+        if self.state.lose_selection_acknowledgement {
+            self.queue.flush().map_err(|error| {
+                ProtocolError::backend_failure(
+                    format!("{operation}: flush selection: {error}"),
+                    true,
+                )
+            })?;
+            return Err(ProtocolError::backend_failure(
+                format!("{operation}: lost selection acknowledgement"),
+                true,
+            ));
+        }
+        self.roundtrip(deadline, operation, None)?;
+        self.require_live_device(operation)
     }
 
     fn has_data_control(&self) -> bool {
@@ -271,6 +294,10 @@ fn clear_if(
     let deadline = Instant::now() + SNAPSHOT_TIMEOUT;
     let (mut discovered, device) =
         open_device(seat, deadline, "open clipboard to clear it", cancellation)?;
+    #[cfg(test)]
+    {
+        discovered.state.lose_selection_acknowledgement = LOSE_SELECTION_ACKNOWLEDGEMENT.take();
+    }
     if !before_claim(deadline)? {
         return Ok(());
     }
@@ -278,8 +305,7 @@ fn clear_if(
         DataControlDevice::Ext(device) => device.set_selection(None),
         DataControlDevice::Wlr(device) => device.set_selection(None),
     }
-    discovered.roundtrip(deadline, "clear the clipboard", None)?;
-    discovered.require_live_device("clear the clipboard")
+    discovered.acknowledge_selection(deadline, "clear the clipboard")
 }
 
 pub(crate) fn selection_is_empty(seat: &Seat) -> Result<bool, ProtocolError> {
@@ -551,14 +577,17 @@ fn publish_offer(
         transferred: Arc::new(AtomicBool::new(false)),
         selection_lost: Arc::new(AtomicBool::new(false)),
         worker_ended: Arc::new(AtomicBool::new(false)),
-        scope: temporary.then(|| Arc::new(())),
+        scope: temporary.then(Arc::default),
         probe: temporary.then_some(probe_tx),
     };
     let scope = publication.scope.as_ref().map(Arc::downgrade);
+    let prepare_scope = scope.clone();
     let failure = Arc::clone(&publication.failure);
     let transferred = Arc::clone(&publication.transferred);
     let selection_lost = Arc::clone(&publication.selection_lost);
     let worker_ended = Arc::clone(&publication.worker_ended);
+    #[cfg(test)]
+    let lose_selection_acknowledgement = LOSE_SELECTION_ACKNOWLEDGEMENT.take();
     let claimed = coordinate_publication(
         SNAPSHOT_TIMEOUT,
         move |deadline| {
@@ -568,10 +597,12 @@ fn publish_offer(
                     publication: representations,
                     transferred: Some(transferred),
                     selection_lost: Some(selection_lost),
+                    #[cfg(test)]
+                    lose_selection_acknowledgement,
                     ..OfferState::default()
                 },
                 deadline,
-                temporary,
+                prepare_scope.as_ref(),
                 cancellation.as_ref(),
                 before_claim,
             )
@@ -583,6 +614,13 @@ fn publish_offer(
                 *failure
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
+            }
+            drop(discovered);
+            if let Some(scope) = scope.as_ref().and_then(Weak::upgrade) {
+                scope
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
             }
             worker_ended.store(true, Ordering::Release);
         },
@@ -664,7 +702,9 @@ where
 pub(crate) struct Publication {
     failure: Arc<Mutex<Option<ProtocolError>>>,
     transferred: Arc<AtomicBool>,
-    scope: Option<Arc<()>>,
+    // Temporary sources live while a handle holds this scope. The socket
+    // lets cleanup disconnect the source without waiting for its worker.
+    scope: Option<Arc<Mutex<Option<UnixStream>>>>,
     selection_lost: Arc<AtomicBool>,
     probe: Option<Sender<OwnershipProbe>>,
     worker_ended: Arc<AtomicBool>,
@@ -772,8 +812,36 @@ impl Publication {
         Ok(())
     }
 
+    /// Disconnects only this temporary source, even while its worker is
+    /// waiting on Wayland. Another program's selection is unaffected.
+    pub(crate) fn withdraw_temporary(&self) -> Result<(), ProtocolError> {
+        if let Some(scope) = &self.scope
+            && let Some(socket) = scope
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+        {
+            match socket.shutdown(Shutdown::Both) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::NotConnected => {}
+                Err(error) => {
+                    return Err(ProtocolError::backend_failure(
+                        format!("withdraw the temporary clipboard offer: {error}"),
+                        false,
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn is_temporary(&self) -> bool {
         self.scope.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refuse_ownership_probes_for_test(&mut self) {
+        self.probe = None;
     }
 
     #[cfg(test)]
@@ -781,7 +849,7 @@ impl Publication {
         Self {
             failure: Arc::default(),
             transferred: Arc::default(),
-            scope: Some(Arc::new(())),
+            scope: Some(Arc::default()),
             selection_lost: Arc::new(AtomicBool::new(true)),
             probe: None,
             worker_ended: Arc::new(AtomicBool::new(true)),
@@ -807,7 +875,7 @@ fn offer_replaced() -> ProtocolError {
 
 fn serve_owned_publication(
     discovered: &mut Discovered,
-    scope: Option<&Weak<()>>,
+    scope: Option<&Weak<Mutex<Option<UnixStream>>>>,
     probes: &Receiver<OwnershipProbe>,
     failure: &Mutex<Option<ProtocolError>>,
 ) -> Result<(), ProtocolError> {
@@ -913,7 +981,7 @@ fn prepare_publication(
     seat: &Seat,
     state: OfferState,
     deadline: Instant,
-    temporary: bool,
+    scope: Option<&Weak<Mutex<Option<UnixStream>>>>,
     cancellation: Option<&ExecutionToken>,
     before_claim: impl FnOnce(Instant) -> Result<bool, ProtocolError>,
 ) -> Result<Option<Discovered>, ProtocolError> {
@@ -924,6 +992,21 @@ fn prepare_publication(
         "for clipboard publication",
         cancellation,
     )?;
+    if let Some(scope) = scope.and_then(Weak::upgrade) {
+        let socket = discovered
+            .connection
+            .as_fd()
+            .try_clone_to_owned()
+            .map_err(|error| {
+                ProtocolError::backend_failure(
+                    format!("retain the temporary clipboard connection: {error}"),
+                    true,
+                )
+            })?;
+        *scope
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(UnixStream::from(socket));
+    }
     let seat_name = &seat.name;
     let seat = discovered.seat(seat_name).ok_or_else(|| {
         ProtocolError::unsupported_capability(format!(
@@ -964,11 +1047,12 @@ fn prepare_publication(
             ));
         }
     }
-    discovered.roundtrip(deadline, "acknowledge ordered clipboard publication", None)?;
-    discovered.require_live_device("acknowledge ordered clipboard publication")?;
+    discovered.acknowledge_selection(deadline, "acknowledge ordered clipboard publication")?;
     // A temporary source stays available for guarded restoration even if
     // an early consumer failed. Its worker reports that failure before dispatch.
-    if !temporary && let Some(error) = discovered.state.publication_failure.take() {
+    if scope.is_none()
+        && let Some(error) = discovered.state.publication_failure.take()
+    {
         return Err(error);
     }
     Ok(Some(discovered))
@@ -1008,8 +1092,15 @@ enum Transfer {
     Abandoned,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LOSE_SELECTION_ACKNOWLEDGEMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[derive(Default)]
 struct OfferState {
+    #[cfg(test)]
+    lose_selection_acknowledgement: bool,
     globals: Vec<GlobalRecord>,
     seats: Vec<SeatRecord>,
     offers: Vec<Offer>,
@@ -1580,7 +1671,7 @@ mod tests {
         let publication = super::Publication {
             failure: Arc::default(),
             transferred: Arc::default(),
-            scope: Some(Arc::new(())),
+            scope: Some(Arc::default()),
             selection_lost: Arc::default(),
             probe: Some(probe),
             worker_ended: Arc::default(),

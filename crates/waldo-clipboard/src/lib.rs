@@ -304,7 +304,11 @@ impl ClipboardExecutor {
                     return Ok(());
                 }
                 Err((error, attempted)) => {
-                    if attempted || owner.ownership_unrecoverable() {
+                    if attempted || owner.ownership_unrecoverable() || cancellation.is_none() {
+                        let mut error = error;
+                        if let Err(withdrawal) = owner.withdraw_temporary() {
+                            error.message.push_str(&format!(". {}", withdrawal.message));
+                        }
                         pending.owner = Err(error);
                     } else {
                         state.pending_paste_restore = Some(pending);
@@ -315,9 +319,9 @@ impl ClipboardExecutor {
             }
         }
 
-        // Ownership cannot be established again. Keep the exact bytes and
-        // report the failure at lease cleanup without overwriting an unknown
-        // selection or permanently blocking future writes.
+        // Keep the failure for lease cleanup when the action gives up.
+        // At lease end discard snapshots that can no longer be restored
+        // safely and unblock clipboard writes for the next lease.
         state.publication = None;
         state.published_restore = None;
         let cause = pending.owner.as_ref().unwrap_err();
@@ -328,6 +332,7 @@ impl ClipboardExecutor {
         if cancellation.is_some() {
             state.pending_paste_restore = Some(pending);
         } else {
+            message.push_str(". The saved clipboard was discarded");
             // These snapshots have no ownership proof either. Retire them
             // before another lease can restore them over a newer selection.
             if state.guard.take().is_some() {
@@ -1047,8 +1052,8 @@ mod tests {
     use waldo_endpoints::DesktopEndpoints;
     use waldo_private_desktop::{DesktopSpec, PrivateDesktop};
     use waldo_protocol::{
-        Action, ClipboardPreservationId, ClipboardRepresentation, ConnectionId, DrivingSessionId,
-        ErrorCode, ProtocolError,
+        Action, ActionOutput, ClipboardPreservationId, ClipboardRepresentation, ConnectionId,
+        DrivingSessionId, ErrorCode, ProtocolError,
     };
 
     use super::{
@@ -1278,6 +1283,198 @@ mod tests {
         executor
             .cleanup_with(|_| panic!("a later cleanup must never publish the discarded fallback"))
             .unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires Niri, Xvfb, AT-SPI and a systemd user manager"]
+    fn a_selection_request_without_acknowledgement_is_indeterminate() {
+        use super::stable_offer::LOSE_SELECTION_ACKNOWLEDGEMENT;
+
+        let root = super::desktop_directory::DesktopDirectory::new();
+        let desktop =
+            PrivateDesktop::start(&DesktopSpec::in_directory(root.desktop_path())).unwrap();
+        let executor = ClipboardExecutor::initialise(desktop.endpoints()).unwrap();
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let connection = controller.connect();
+        let authority = controller
+            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
+            .unwrap();
+        let cancellation = authority.cancellation();
+        let write = Action::ClipboardWrite {
+            mime_type: "text/plain".into(),
+            data_base64: "cHJpb3I=".into(),
+        };
+
+        let mut snapshot = executor.snapshot_for_paste(cancellation).unwrap();
+        LOSE_SELECTION_ACKNOWLEDGEMENT.set(true);
+        let failure = executor
+            .offer_paste_text("temporary", &mut snapshot, cancellation)
+            .unwrap_err();
+        assert!(matches!(
+            failure,
+            ActionExecutionFailure::Indeterminate { .. }
+        ));
+        assert!(
+            failure
+                .error()
+                .message
+                .contains("lost selection acknowledgement")
+        );
+        executor.restore_paste(snapshot, cancellation).unwrap_err();
+        assert!(
+            executor
+                .release_all()
+                .unwrap()
+                .contains("lost selection acknowledgement")
+        );
+
+        for original_is_empty in [true, false] {
+            if original_is_empty {
+                super::stable_offer::clear(&executor.seat).unwrap();
+            } else {
+                executor.execute(&write, cancellation).unwrap();
+            }
+            let mut snapshot = executor.snapshot_for_paste(cancellation).unwrap();
+            executor
+                .offer_paste_text("temporary", &mut snapshot, cancellation)
+                .unwrap();
+            LOSE_SELECTION_ACKNOWLEDGEMENT.set(true);
+            let failure = executor.restore_paste(snapshot, cancellation).unwrap_err();
+            assert!(failure.message.contains("lost selection acknowledgement"));
+            let state = executor.preservation.lock().unwrap();
+            assert!(state.pending_paste_restore.as_ref().unwrap().owner.is_err());
+            drop(state);
+            assert!(
+                executor
+                    .release_all()
+                    .unwrap()
+                    .contains("lost selection acknowledgement")
+            );
+        }
+        assert_eq!(desktop.end(), None);
+    }
+
+    #[test]
+    #[ignore = "requires Niri, Xvfb, AT-SPI and a systemd user manager"]
+    fn stop_restores_or_withdraws_the_temporary_offer_before_the_next_lease() {
+        let root = super::desktop_directory::DesktopDirectory::new();
+        let desktop =
+            PrivateDesktop::start(&DesktopSpec::in_directory(root.desktop_path())).unwrap();
+        let executor = ClipboardExecutor::initialise(desktop.endpoints()).unwrap();
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let session = controller.live_desktop();
+        let write = Action::ClipboardWrite {
+            mime_type: "text/plain".into(),
+            data_base64: "cHJpb3I=".into(),
+        };
+        let read = Action::ClipboardRead {
+            mime_type: "text/plain".into(),
+        };
+
+        for probe_unavailable in [false, true] {
+            let connection = controller.connect();
+            let authority = controller
+                .begin_execution(session, connection, Duration::ZERO)
+                .unwrap();
+            let cancellation = authority.cancellation();
+            executor.execute(&write, cancellation).unwrap();
+            if probe_unavailable {
+                executor
+                    .execute(&Action::ClipboardPreserve {}, cancellation)
+                    .unwrap();
+            }
+            let mut snapshot = executor.snapshot_for_paste(cancellation).unwrap();
+            executor
+                .offer_paste_text("temporary", &mut snapshot, cancellation)
+                .unwrap();
+            executor
+                .confirm_paste_offer(&snapshot, cancellation)
+                .unwrap();
+            if probe_unavailable {
+                snapshot
+                    .publication
+                    .as_mut()
+                    .unwrap()
+                    .as_mut()
+                    .unwrap()
+                    .refuse_ownership_probes_for_test();
+            }
+            cancellation.cancel();
+            assert_eq!(
+                executor
+                    .restore_paste(snapshot, cancellation)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::Cancelled
+            );
+            controller.finish_execution(connection);
+            let cleanup = controller
+                .begin_session_cleanup(session, connection)
+                .unwrap();
+            let limitation = executor.release_all();
+            controller.end_lease(cleanup);
+            if probe_unavailable {
+                let limitation = limitation.unwrap();
+                assert!(limitation.contains("ownership check"));
+                assert!(limitation.contains("saved clipboard was discarded"));
+                assert!(limitation.contains("preservation guard"));
+                assert!(super::stable_offer::selection_is_empty(&executor.seat).unwrap());
+            } else {
+                assert_eq!(limitation, None);
+            }
+
+            let next = controller.connect();
+            let authority = controller
+                .begin_execution(session, next, Duration::ZERO)
+                .unwrap();
+            if !probe_unavailable {
+                let outcome = executor.execute(&read, authority.cancellation()).unwrap();
+                let Some(ActionOutput::Clipboard { data_base64, .. }) = outcome.output else {
+                    panic!("the prior selection should be restored");
+                };
+                assert_eq!(data_base64, "cHJpb3I=");
+            }
+            executor.execute(&write, authority.cancellation()).unwrap();
+            controller.finish_execution(next);
+            let cleanup = controller.begin_session_cleanup(session, next).unwrap();
+            assert_eq!(executor.release_all(), None);
+            controller.end_lease(cleanup);
+        }
+        assert_eq!(desktop.end(), None);
+    }
+
+    #[test]
+    #[ignore = "requires Niri, Xvfb, AT-SPI and a systemd user manager"]
+    fn a_temporary_worker_records_its_exit() {
+        let root = super::desktop_directory::DesktopDirectory::new();
+        let desktop =
+            PrivateDesktop::start(&DesktopSpec::in_directory(root.desktop_path())).unwrap();
+        let executor = ClipboardExecutor::initialise(desktop.endpoints()).unwrap();
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let connection = controller.connect();
+        let authority = controller
+            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
+            .unwrap();
+        let cancellation = authority.cancellation();
+        let mut snapshot = executor.snapshot_for_paste(cancellation).unwrap();
+        executor
+            .offer_paste_text("temporary", &mut snapshot, cancellation)
+            .unwrap();
+        let publication = snapshot.publication.as_ref().unwrap().as_ref().unwrap();
+        assert!(!publication.ownership_unrecoverable());
+        publication.withdraw_temporary().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !publication.ownership_unrecoverable() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the temporary worker did not report its exit"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        executor.restore_paste(snapshot, cancellation).unwrap_err();
+        assert!(executor.release_all().unwrap().contains("worker ended"));
+        assert!(executor.ensure_mutation_allowed().is_ok());
+        assert_eq!(desktop.end(), None);
     }
 
     #[test]
