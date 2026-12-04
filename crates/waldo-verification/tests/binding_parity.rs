@@ -96,6 +96,7 @@ impl ActionExecutor for RecordingExecutor {
         let output = match action {
             Action::ClipboardRead { mime_type } => Some(ActionOutput::Clipboard {
                 mime_type: mime_type.clone(),
+                text: Some("parity".into()),
                 data_base64: "cGFyaXR5".into(),
             }),
             Action::ClipboardPreserve {} => Some(ActionOutput::ClipboardPreservation {

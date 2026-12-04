@@ -1,5 +1,9 @@
 //! Focused-window AT-SPI observation and deterministic element actions.
 
+mod paste;
+
+pub use paste::FocusedPaste;
+
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::Mutex,

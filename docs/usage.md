@@ -302,6 +302,21 @@ supports; an inconclusive result can accompany a dispatched action. Batches
 stop at a failed or unverifiable execution boundary and do not roll back
 earlier actions. An indeterminate receipt means an action may have executed.
 
+A `clipboard_read` receipt returns the requested MIME type and its original
+bytes in `data_base64`. Supported text representations also provide a
+decoded `text` string. Waldo supports UTF-8, US-ASCII and ISO-8859-1 for
+`text/*`, assumes UTF-8 if no charset is given, and decodes the Wayland and
+X11 text aliases `UTF8_STRING`, `TEXT` and `STRING`. The string is omitted
+when the encoding is unsupported, the bytes do not decode, or the JSON
+string's contents would exceed 16 MiB after escaping.
+
+The clipboard-paste route offers the text until the paste is confirmed or
+its deadline expires. Other clipboard readers can take a copy during that
+time. Waldo restores the prior clipboard and reports an indeterminate paste
+if it cannot read the expected value back from the focused field. Readback
+uses the focused element from an accessibility observation and requires a
+readable selection or caret. It checks values up to 512 characters.
+
 ## Schema majors
 
 A client names the protocol's schema major in the `hello` it opens its
