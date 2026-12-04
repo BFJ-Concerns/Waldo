@@ -15,6 +15,7 @@ from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
 
 
 CONTENT = Path(__file__).with_suffix(".json")
+CLIPBOARD_STARTUP_SECONDS = 10
 TOOLBAR_ICONS = {
     "new_note": "document-new-symbolic",
     "pin_note": "view-pin-symbolic",
@@ -72,15 +73,18 @@ class FieldNotes(Gtk.ApplicationWindow):
         body.append(controls)
         self.status = Gtk.Label(xalign=0)
         body.append(self.status)
+        self.startup_timeout = GLib.timeout_add(
+            CLIPBOARD_STARTUP_SECONDS * 1000, self.clipboard_timed_out,
+        )
         self.connect("map", self.queue_clipboard)
         self.connect("notify::is-active", self.queue_clipboard)
 
     def queue_clipboard(self, _window, _property=None):
-        if not self.clipboard_published:
+        if not (self.clipboard_published or self.clipboard_failed):
             GLib.idle_add(self.publish_clipboard)
 
     def publish_clipboard(self):
-        if self.clipboard_published or not self.get_mapped():
+        if self.clipboard_published or self.clipboard_failed or not self.get_mapped():
             return GLib.SOURCE_REMOVE
         # Niri can ignore an offer made before the first keyboard focus.
         # A Wayland window can map before it is active.
@@ -94,11 +98,22 @@ class FieldNotes(Gtk.ApplicationWindow):
             self.clipboard_published = True
             self.log("clipboard_published", mime_type=clipboard["mime_type"])
         else:
-            self.clipboard_failed = True
-            self.log("clipboard_publication_failed", mime_type=clipboard["mime_type"])
-            print("GTK could not publish the fixture clipboard", file=sys.stderr)
-            self.get_application().quit()
+            self.fail_clipboard("gtk_rejected_offer")
+        if self.startup_timeout is not None:
+            GLib.source_remove(self.startup_timeout)
+            self.startup_timeout = None
         return GLib.SOURCE_REMOVE
+
+    def clipboard_timed_out(self):
+        self.startup_timeout = None
+        reason = "window_never_became_active" if self.get_mapped() else "window_never_mapped"
+        self.fail_clipboard(reason)
+        return GLib.SOURCE_REMOVE
+
+    def fail_clipboard(self, reason):
+        self.clipboard_failed = True
+        record_clipboard_failure(self.record, self.content["clipboard"]["mime_type"], reason)
+        self.get_application().quit()
 
     def toolbar_clicked(self, _button, control):
         self.log("toolbar_clicked", control=control)
@@ -125,6 +140,15 @@ class FieldNotes(Gtk.ApplicationWindow):
         print(json.dumps({"event": event, **fields}), file=self.record, flush=True)
 
 
+def record_clipboard_failure(record, mime_type, reason):
+    print(json.dumps({
+        "event": "clipboard_publication_failed",
+        "mime_type": mime_type,
+        "reason": reason,
+    }), file=record, flush=True)
+    print(f"Fixture clipboard could not be published: {reason}", file=sys.stderr)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--record", type=Path, required=True, help="New JSON Lines evidence file")
@@ -149,7 +173,13 @@ def main():
 
         app.connect("activate", activate)
         status = app.run([])
-        return 1 if window is not None and window.clipboard_failed else status
+        if window is None or not window.clipboard_published:
+            if window is None or not window.clipboard_failed:
+                record_clipboard_failure(
+                    record, content["clipboard"]["mime_type"], "application_exited_before_publication",
+                )
+            return status or 1
+        return status
 
 
 if __name__ == "__main__":
