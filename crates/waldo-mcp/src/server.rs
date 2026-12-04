@@ -443,7 +443,7 @@ impl McpServer {
             ClientMessage::Observe { request, .. } => &mut request.desktop,
             _ => return Ok(None),
         };
-        if !matches!(selector, None | Some(DesktopSelector::Private)) {
+        if !matches!(selector, None | Some(DesktopSelector::Private {})) {
             return Ok(None);
         }
         let start = ClientMessage::StartDesktop {

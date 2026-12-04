@@ -163,8 +163,12 @@ An observation and its identifier belong to the controller connection that
 requested it, so separate `waldo` invocations do not share one. `waldo act`
 therefore takes an observe document as well as the act document: it captures
 fresh grounding on its own connection and substitutes that observation's
-identifier before dispatch. For example, to click on a private desktop
-that `waldo desktops` lists as `DESKTOP_ID`, write `observe.json`:
+identifier before dispatch. A `frame_changed` wait or verification predicate
+that cites the batch's grounding uses the same fresh observation. References
+to a separate earlier frame cannot be replayed with a single observe document.
+
+To click on a private desktop that `waldo desktops` lists as `DESKTOP_ID`,
+write `observe.json`:
 
 ```json
 {"source":{"type":"output","output_id":"OUTPUT_NAME"},"include_accessibility":false}
@@ -178,9 +182,9 @@ and `act.json`:
 
 `OUTPUT_NAME` is an output identifier from `waldo --desktop DESKTOP_ID query`,
 and the click position, in desktop-logical coordinates, must lie within that
-output. Write `0` as the `observation_id`, which must be an unsigned
-integer: `waldo act` replaces it with the identifier of the observation it
-takes. Then run:
+output. For a new batch, you can use `0` as the grounding ID in the batch
+and in any frame predicates that cite it. For a saved batch, keep the original
+IDs so `waldo act` can recognise references to its grounding. Then run:
 
 ```sh
 waldo --desktop DESKTOP_ID act act.json --observe observe.json
@@ -192,6 +196,17 @@ or handing it over happens within the same invocation: `waldo act
 `--handover-to CONNECTION` transfers the lease once the batch completes.
 Handover is available through the CLI only; MCP clients finish their driving
 session with Stop.
+
+The controller checks each action's request shape before running the batch.
+Pointer drags, pointer paths and waits accept durations up to 60,000
+milliseconds. Inputs that depend on desktop state are checked during
+execution against the current desktop.
+
+Act's completion evidence uses the batch's grounding as its baseline. If
+the final capture uses another source, the evidence reports no established
+frame change (`unchanged`). An explicit frame-change verification predicate
+still compares the resulting capture with the earlier observation it cites
+of that same source.
 
 ### Launching onto a private desktop
 
@@ -299,6 +314,11 @@ A request document you kept under an earlier major may need changing before
 the CLI replays it as it first ran. Each major says here what it changed and
 what to do:
 
+- **Major 4** limits pointer path durations and wait timeouts to 60,000
+  milliseconds, matching the existing drag limit. For a longer path, divide
+  it into successive actions of at most 60,000 milliseconds. For a longer
+  wait, use successive batches grounded on fresh observations. Remove
+  fields that the selected request variant does not take.
 - **Major 3** names desktops on the wire. Observe and Query results say
   which desktop they describe, Query lists every desktop the controller
   serves, and Observe, Query and Handover requests can name one. EndDesktop

@@ -323,9 +323,9 @@ async fn query_reports_live_inspection_and_the_private_desktops_recorded_x11() {
     let service = Served::start();
     let mut client = service.connect().await;
 
-    let live = query(&mut client, Some(DesktopSelector::Live)).await;
+    let live = query(&mut client, Some(DesktopSelector::Live {})).await;
     assert!(live.capabilities.x11.available);
-    let private = query(&mut client, Some(DesktopSelector::Private)).await;
+    let private = query(&mut client, Some(DesktopSelector::Private {})).await;
     assert_eq!(
         private.capabilities.x11,
         BackendCapability::unavailable("this private desktop has no X11 display")
@@ -410,15 +410,15 @@ async fn each_session_drives_a_private_desktop_of_its_own() {
     let mut first = served.connect().await;
     let mut second = served.connect().await;
 
-    let first_seen = observe(&mut first, "PRIVATE-1", Some(DesktopSelector::Private))
+    let first_seen = observe(&mut first, "PRIVATE-1", Some(DesktopSelector::Private {}))
         .await
         .unwrap();
-    let second_seen = observe(&mut second, "PRIVATE-2", Some(DesktopSelector::Private))
+    let second_seen = observe(&mut second, "PRIVATE-2", Some(DesktopSelector::Private {}))
         .await
         .unwrap();
     assert_ne!(first_seen.desktop_id, second_seen.desktop_id);
     // Selecting it again finds the same desktop, never a second one.
-    let again = observe(&mut first, "PRIVATE-1", Some(DesktopSelector::Private))
+    let again = observe(&mut first, "PRIVATE-1", Some(DesktopSelector::Private {}))
         .await
         .unwrap();
     assert_eq!(again.desktop_id, first_seen.desktop_id);
@@ -475,7 +475,7 @@ async fn each_session_drives_a_private_desktop_of_its_own() {
 async fn a_private_desktop_stays_until_it_is_ended_and_ends_with_the_controller() {
     let served = Served::start();
     let mut owner = served.connect().await;
-    let seen = observe(&mut owner, "PRIVATE-1", Some(DesktopSelector::Private))
+    let seen = observe(&mut owner, "PRIVATE-1", Some(DesktopSelector::Private {}))
         .await
         .unwrap();
     assert!(matches!(
@@ -519,7 +519,7 @@ async fn a_private_desktop_stays_until_it_is_ended_and_ends_with_the_controller(
     // So does its owner's connection closing.
     drop(owner);
     let mut operator = served.connect().await;
-    let own = query(&mut operator, Some(DesktopSelector::Private)).await;
+    let own = query(&mut operator, Some(DesktopSelector::Private {})).await;
     assert_ne!(own.desktop_id, seen.desktop_id);
     assert!(
         own.desktops
@@ -594,7 +594,7 @@ async fn a_launch_is_given_its_desktops_environment_and_recorded_there() {
     );
 
     // The live desktop has no launch environment to hand out.
-    let live = query(&mut launcher, Some(DesktopSelector::Live))
+    let live = query(&mut launcher, Some(DesktopSelector::Live {}))
         .await
         .desktop_id;
     let ServerMessage::Error { error, .. } = launcher.request(&prepare(live)).await.unwrap() else {
@@ -612,7 +612,7 @@ async fn a_request_naming_the_live_desktop_never_stands_a_private_one_up() {
     let served = Served::start();
     let mut client = served.connect().await;
 
-    let seen = observe(&mut client, "LIVE-1", Some(DesktopSelector::Live))
+    let seen = observe(&mut client, "LIVE-1", Some(DesktopSelector::Live {}))
         .await
         .unwrap();
     assert!(matches!(
@@ -622,7 +622,7 @@ async fn a_request_naming_the_live_desktop_never_stands_a_private_one_up() {
 
     assert_eq!(*served.live_executor.actions.lock().unwrap(), [chord("a")]);
     assert!(served.record.desktops.lock().unwrap().is_empty());
-    let listed = query(&mut client, Some(DesktopSelector::Live)).await;
+    let listed = query(&mut client, Some(DesktopSelector::Live {})).await;
     assert_eq!(listed.desktops.len(), 1);
     assert_eq!(listed.desktops[0].kind, DesktopKind::Live);
     assert_eq!(listed.desktops[0].owner, None);
@@ -649,7 +649,7 @@ async fn a_request_naming_no_desktop_is_about_the_callers_private_desktop() {
     // finds it again: one private desktop for the session, never a second.
     let seen = observe(&mut client, "PRIVATE-1", None).await.unwrap();
     assert_eq!(seen.desktop_id, listed.desktop_id);
-    let named = observe(&mut client, "PRIVATE-1", Some(DesktopSelector::Private))
+    let named = observe(&mut client, "PRIVATE-1", Some(DesktopSelector::Private {}))
         .await
         .unwrap();
     assert_eq!(named.desktop_id, listed.desktop_id);
@@ -675,7 +675,7 @@ async fn stop_reports_every_session_it_released() {
     let served = Served::start();
     let mut client = served.connect().await;
     let private = observe(&mut client, "PRIVATE-1", None).await.unwrap();
-    let live = observe(&mut client, "LIVE-1", Some(DesktopSelector::Live))
+    let live = observe(&mut client, "LIVE-1", Some(DesktopSelector::Live {}))
         .await
         .unwrap();
     for observation in [&private, &live] {
@@ -832,11 +832,11 @@ async fn an_unqualified_handover_transfers_only_a_sole_lease() {
     assert_eq!(transferred.driving_session, Some(result.driving_session));
     assert_eq!(transferred.driving_connection, Some(target_id));
 
-    let live_ground = observe(&mut target, "LIVE-1", Some(DesktopSelector::Live))
+    let live_ground = observe(&mut target, "LIVE-1", Some(DesktopSelector::Live {}))
         .await
         .unwrap();
     assert_act(act(&mut target, &live_ground).await, &live_ground);
-    let live = query(&mut target, Some(DesktopSelector::Live)).await;
+    let live = query(&mut target, Some(DesktopSelector::Live {})).await;
     let response = target.request(&handover(owner_id)).await.unwrap();
     assert!(matches!(response, ServerMessage::Error { error, .. }
         if error.code == ErrorCode::InvalidRequest && error.message.contains("several desktops")));
@@ -852,7 +852,7 @@ async fn an_unqualified_handover_transfers_only_a_sole_lease() {
 async fn start_desktop_stands_up_another_private_desktop_for_the_same_caller() {
     let served = Served::start();
     let mut client = served.connect().await;
-    let own = query(&mut client, Some(DesktopSelector::Private)).await;
+    let own = query(&mut client, Some(DesktopSelector::Private {})).await;
 
     let mut started = Vec::new();
     for request_id in [20, 21] {
@@ -891,7 +891,7 @@ async fn start_desktop_stands_up_another_private_desktop_for_the_same_caller() {
         );
     }
     assert_eq!(
-        query(&mut client, Some(DesktopSelector::Private))
+        query(&mut client, Some(DesktopSelector::Private {}))
             .await
             .desktop_id,
         own.desktop_id

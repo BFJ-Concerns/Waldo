@@ -55,7 +55,7 @@ fn atomic_clipboard_offer_is_additive_to_the_single_representation_action() {
 #[test]
 fn clipboard_keep_is_additive_to_the_preservation_actions() {
     let actions = [
-        Action::ClipboardPreserve,
+        Action::ClipboardPreserve {},
         Action::ClipboardRestore {
             preservation_id: ClipboardPreservationId::new(7),
         },
@@ -128,6 +128,38 @@ fn unsupported_fields_inside_requests_are_refused() {
             "accepted {refused}"
         );
     }
+}
+
+#[test]
+fn fieldless_request_variants_reject_extra_fields_in_decoding_and_schema() {
+    fn check<T: serde::de::DeserializeOwned + schemars::JsonSchema>(variant: &str) {
+        let valid = serde_json::json!({ "type": variant });
+        assert!(serde_json::from_value::<T>(valid).is_ok());
+        let invalid = serde_json::json!({ "type": variant, "extra": 4 });
+        assert!(serde_json::from_value::<T>(invalid).is_err());
+
+        let schema = serde_json::to_value(schemars::schema_for!(T)).unwrap();
+        let variant_schema = schema["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|schema| schema["properties"]["type"]["const"] == variant)
+            .expect("schema includes the variant");
+        assert_eq!(variant_schema["additionalProperties"], false);
+    }
+
+    use waldo_protocol::{
+        AccessibilityOperation, DesktopSelector, WindowOperation, WorkspaceOperation,
+    };
+
+    check::<DesktopSelector>("live");
+    check::<DesktopSelector>("private");
+    check::<AccessibilityOperation>("focus");
+    check::<AccessibilityOperation>("select");
+    check::<WindowOperation>("focus");
+    check::<WindowOperation>("close");
+    check::<WorkspaceOperation>("focus");
+    check::<Action>("clipboard_preserve");
 }
 
 #[test]

@@ -326,6 +326,46 @@ Every action variant is a `type` tag with its own fields. There is no
 operation, no action that launches a program, and no `target`, `handle`,
 `condition`, `desktop` or `include_accessibility` field on an action.
 
+### Gestures and waits longer than a minute
+
+A drag's or path's `duration_ms` and a wait's `timeout_ms` are each at most
+60000. A batch holding a larger value is refused whole with
+`invalid_request` before any of its actions runs, so none of it has
+happened: send it again within the limit.
+
+**A longer gesture** is one batch of successive actions, each within the
+limit. A path continues as further `pointer_path` actions, each beginning at
+the point where the one before ended. A drag becomes a button held around
+such paths, because successive `pointer_drag` actions would release the
+button between them. Keep the whole gesture in one batch: a button still
+held when a batch ends is released if the driving lease lapses before the
+next one, which takes only a short time without an Act. A ninety-second drag
+is
+
+```json
+{"observation_id":55,"actions":[
+  {"type":"pointer_move_absolute","position":{"x":300,"y":400}},
+  {"type":"pointer_button","button":"primary","state":"pressed"},
+  {"type":"pointer_path","points":[{"x":300,"y":400},{"x":520,"y":400}],"duration_ms":60000},
+  {"type":"pointer_path","points":[{"x":520,"y":400},{"x":630,"y":400}],"duration_ms":30000},
+  {"type":"pointer_button","button":"primary","state":"released"}
+],"verification":[]}
+```
+
+**A longer wait** is repeated across batches. When a wait's timeout passes
+with its predicate still false, its receipt is `failed` with `wait_failed`
+and no later action in the batch runs. Ground a new batch in fresh evidence
+as after any other: the result's own observation where it is present,
+otherwise a new Observe. Where that observation does not already show what
+you were waiting for, the new batch holds the wait again and whatever was to
+follow it, and never the actions that came before the wait, which have
+already run. A `frame_changed` wait keeps the `from` it had, the frame the
+change is measured against, whichever observation the new batch cites:
+`{"observation_id":61,"actions":[{"type":"wait","predicate":{"type":"frame_changed","from":55},"timeout_ms":60000}],"verification":[]}`.
+Once the condition has stayed false for longer than the task could
+reasonably take, stop repeating the wait and tell the operator what you were
+waiting for.
+
 ## Grounding rules
 
 - Use window and workspace actions for positively identified compositor state;

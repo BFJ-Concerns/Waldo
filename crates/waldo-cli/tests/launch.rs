@@ -124,7 +124,7 @@ async fn launch_becomes_the_program_on_the_named_private_desktop() {
         request_id: RequestId::new(1),
         request: QueryRequest {
             include_windows: false,
-            desktop: Some(DesktopSelector::Private),
+            desktop: Some(DesktopSelector::Private {}),
         },
     };
     let ServerMessage::Queried {

@@ -404,7 +404,7 @@ async fn stop_overtakes_and_quiesces_an_active_mcp_act() {
                     "observation_id": observation_id,
                     "actions": [{
                         "type": "key_chord",
-                        "keys": ["test"]
+                        "keys": ["Return"]
                     }],
                     "verification": []
                 }
@@ -1026,7 +1026,7 @@ async fn running_act() -> RunningAct {
     let observed = receive(&mut reader).await;
     let observation_id = observed["result"]["structuredContent"]["observation"]["id"].clone();
     send(&mut writer, json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
-        "name":"act","arguments":{"observation_id":observation_id,"actions":[{"type":"key_chord","keys":["test"]}],"verification":[]}
+        "name":"act","arguments":{"observation_id":observation_id,"actions":[{"type":"key_chord","keys":["Return"]}],"verification":[]}
     }}))
     .await;
     let started = tokio::task::spawn_blocking(move || {
@@ -1135,7 +1135,7 @@ async fn an_act_cancelled_while_another_runs_never_runs_and_leaves_the_other_run
     } = running_act().await;
 
     send(&mut writer, json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{
-        "name":"act","arguments":{"observation_id":observation_id,"actions":[{"type":"key_chord","keys":["test"]}],"verification":[]}
+        "name":"act","arguments":{"observation_id":observation_id,"actions":[{"type":"key_chord","keys":["Return"]}],"verification":[]}
     }}))
     .await;
     tokio::time::sleep(Duration::from_millis(200)).await;

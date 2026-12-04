@@ -87,7 +87,7 @@ impl ActionExecutor for RecordingExecutor {
             Action::ClipboardRead { .. }
             | Action::ClipboardWrite { .. }
             | Action::ClipboardWriteOffer { .. }
-            | Action::ClipboardPreserve
+            | Action::ClipboardPreserve {}
             | Action::ClipboardRestore { .. }
             | Action::ClipboardKeep { .. } => ActionRoute::Clipboard,
             Action::Window { .. } | Action::Workspace { .. } => ActionRoute::NiriIpc,
@@ -98,7 +98,7 @@ impl ActionExecutor for RecordingExecutor {
                 mime_type: mime_type.clone(),
                 data_base64: "cGFyaXR5".into(),
             }),
-            Action::ClipboardPreserve => Some(ActionOutput::ClipboardPreservation {
+            Action::ClipboardPreserve {} => Some(ActionOutput::ClipboardPreservation {
                 preservation_id: ClipboardPreservationId::new(1),
             }),
             _ => None,
