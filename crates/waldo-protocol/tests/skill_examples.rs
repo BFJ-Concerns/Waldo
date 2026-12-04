@@ -5,8 +5,17 @@
 //! The skill is what a stock agent reads before its first Act, so an example
 //! that the schema rejects, or a variant the skill never shows, is a defect
 //! this test catches at the contract rather than in an agent's turn.
+//!
+//! The skill is its whole directory: `SKILL.md`, the body every session
+//! loads, and the files under `references/` that the body sends the agent to
+//! at the moment each applies. An example counts wherever in the directory
+//! it is shown.
 
-use std::{collections::BTreeSet, env, fs};
+use std::{
+    collections::BTreeSet,
+    env, fs,
+    path::{Path, PathBuf},
+};
 
 use serde_json::Value;
 use waldo_protocol::{
@@ -14,16 +23,62 @@ use waldo_protocol::{
     published_schema,
 };
 
-fn skill_text() -> String {
+/// The directory the plugin ships the skill in.
+fn skill_directory() -> PathBuf {
     // Cargo runs integration tests from the package directory.
-    let path = env::current_dir()
+    env::current_dir()
         .expect("the test has a working directory")
-        .join("../../plugins/waldo/skills/desktop-control/SKILL.md");
-    fs::read_to_string(&path)
-        .unwrap_or_else(|error| panic!("the plugin ships the skill at {}: {error}", path.display()))
+        .join("../../plugins/waldo/skills/desktop-control")
 }
 
-/// Every JSON object the skill shows: an inline backtick span, or a fenced
+/// Every file of the skill, as its path from the skill's directory (the
+/// path the body names it by) and its text, in path order.
+fn skill_files() -> Vec<(String, String)> {
+    fn collect(root: &Path, directory: &Path, files: &mut Vec<(String, String)>) {
+        let entries = fs::read_dir(directory)
+            .unwrap_or_else(|error| panic!("{} is readable: {error}", directory.display()));
+        for entry in entries {
+            let path = entry.expect("a directory entry is readable").path();
+            if path.is_dir() {
+                collect(root, &path, files);
+                continue;
+            }
+            let name = path
+                .strip_prefix(root)
+                .expect("a skill file lies under the skill's directory")
+                .to_str()
+                .expect("a skill file's path is UTF-8")
+                .to_owned();
+            let text = fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("{} is UTF-8 text: {error}", path.display()));
+            files.push((name, text));
+        }
+    }
+    let root = skill_directory();
+    let mut files = Vec::new();
+    collect(&root, &root, &mut files);
+    files.sort();
+    assert!(
+        files.iter().any(|(name, _)| name == "SKILL.md"),
+        "the plugin ships the skill's body at {}",
+        root.join("SKILL.md").display()
+    );
+    files
+}
+
+/// Every JSON object the skill shows, with the file and line it starts on.
+fn skill_examples() -> Vec<(String, String)> {
+    skill_files()
+        .iter()
+        .flat_map(|(name, text)| {
+            json_examples(text)
+                .into_iter()
+                .map(move |(line, example)| (format!("{name}:{line}"), example))
+        })
+        .collect()
+}
+
+/// Every JSON object a text shows: an inline backtick span, or a fenced
 /// `json` block, each with the line it starts on.
 fn json_examples(text: &str) -> Vec<(usize, String)> {
     let mut examples = Vec::new();
@@ -84,11 +139,11 @@ fn every_json_example_in_the_skill_decodes_as_a_wire_type() {
     let predicates = variant_tags("Predicate");
     let desktops = variant_tags("DesktopSelector");
     let mut failures = Vec::new();
-    for (line, example) in json_examples(&skill_text()) {
+    for (place, example) in skill_examples() {
         let value: Value = match serde_json::from_str(&example) {
             Ok(value) => value,
             Err(error) => {
-                failures.push(format!("line {line}: not JSON ({error}): {example}"));
+                failures.push(format!("{place}: not JSON ({error}): {example}"));
                 continue;
             }
         };
@@ -130,7 +185,7 @@ fn every_json_example_in_the_skill_decodes_as_a_wire_type() {
             None => Err("no type tag and not a recognised request shape".to_owned()),
         };
         if let Err(reason) = result {
-            failures.push(format!("line {line}: {reason}: {example}"));
+            failures.push(format!("{place}: {reason}: {example}"));
         }
     }
     assert!(
@@ -162,7 +217,7 @@ fn tags_shown_in_the_skill() -> BTreeSet<String> {
         }
     }
     let mut shown = BTreeSet::new();
-    for (_, example) in json_examples(&skill_text()) {
+    for (_, example) in skill_examples() {
         if let Ok(value) = serde_json::from_str::<Value>(&example) {
             collect_tags(&value, &mut shown);
         }
@@ -198,5 +253,82 @@ fn every_way_to_name_a_desktop_has_a_literal_example_in_the_skill() {
     assert!(
         missing.is_empty(),
         "desktop selectors the schema accepts but the skill never shows: {missing:?}"
+    );
+}
+
+/// The most of a skill's body, the text after its front matter, that the
+/// Antigravity CLI loads; it drops the rest without telling the agent.
+const ANTIGRAVITY_SKILL_BODY_BYTES: usize = 24_000;
+
+#[test]
+fn the_skill_body_fits_what_every_supported_agent_loads() {
+    let files = skill_files();
+    let (_, text) = files
+        .iter()
+        .find(|(name, _)| name == "SKILL.md")
+        .expect("the skill has a body");
+    let body = text
+        .strip_prefix("---\n")
+        .and_then(|rest| rest.split_once("\n---\n"))
+        .map(|(_, body)| body)
+        .expect("SKILL.md opens with front matter");
+    assert!(
+        body.len() <= ANTIGRAVITY_SKILL_BODY_BYTES,
+        "the skill's body is {} bytes, and the Antigravity CLI loads only the first {}: \
+         move guidance only some moments need into a file under references/",
+        body.len(),
+        ANTIGRAVITY_SKILL_BODY_BYTES
+    );
+}
+
+/// The `references/...` paths a text names in backticks.
+fn named_references(text: &str) -> BTreeSet<String> {
+    let mut named = BTreeSet::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("`references/") {
+        let after = &rest[start + 1..];
+        let Some(length) = after.find('`') else {
+            break;
+        };
+        named.insert(after[..length].to_owned());
+        rest = &after[length + 1..];
+    }
+    named
+}
+
+#[test]
+fn every_reference_the_skill_names_is_shipped_and_the_body_names_every_shipped_one() {
+    let files = skill_files();
+    let shipped: BTreeSet<&str> = files
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .filter(|name| *name != "SKILL.md")
+        .collect();
+    let named_anywhere: BTreeSet<String> = files
+        .iter()
+        .flat_map(|(_, text)| named_references(text))
+        .collect();
+    let missing: Vec<_> = named_anywhere
+        .iter()
+        .filter(|name| !shipped.contains(name.as_str()))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "files the skill names but the plugin does not ship: {missing:?}"
+    );
+    // An agent reads the body and nothing else unless the body sends it on,
+    // so a file named only in another reference may never be reached.
+    let (_, body) = files
+        .iter()
+        .find(|(name, _)| name == "SKILL.md")
+        .expect("the skill has a body");
+    let named_by_body = named_references(body);
+    let unnamed: Vec<_> = shipped
+        .iter()
+        .filter(|name| !named_by_body.contains(**name))
+        .collect();
+    assert!(
+        unnamed.is_empty(),
+        "files the plugin ships but SKILL.md does not name, so no agent is sent to them: {unnamed:?}"
     );
 }

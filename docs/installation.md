@@ -1,47 +1,66 @@
 ---
-description: What ./install-local does, how it proves the installation, rehearsal installs and Codex
+description: What ./install-local does, how it proves the installation in each supported agent, and rehearsal installs
 ---
 
 # Installing Waldo
 
 Run `./install-local` from a terminal inside your Niri session; the
-[README](../README.md#requirements) lists what it needs.
+[README](../README.md#requirements) lists what it needs. It takes no
+arguments: `./install-local --help` or `-h` alone prints how it is used, and
+any other argument is refused, in both cases before anything is built or
+changed.
+Its settings are environment variables, listed under
+[Installer settings](configuration.md#installer-settings).
 
 Before you run it, clear anything sensitive from your screen. The
-installer's proof turn sends a screenshot of one of your live outputs to
-Claude, and where Codex is installed, its proof turn sends one to OpenAI.
+installer proves the installation in each supported agent with a turn that
+sends a screenshot of one of your live outputs to that agent's service:
+Claude Code's to Anthropic, the Codex CLI's to OpenAI and the Antigravity
+CLI's to Google.
 
 The installer:
 
-1. builds and installs `waldod`, `waldo` and `waldo-mcp` with `cargo install`
+1. checks that at least one supported agent is on `PATH` — `claude`
+   (Claude Code), `codex` (the Codex CLI) or `agy` (the Antigravity CLI) —
+   and that each present agent's marketplace manifest, where it has one, is
+   readable JSON;
+2. builds and installs `waldod`, `waldo` and `waldo-mcp` with `cargo install`
    (into `~/.cargo/bin` by default);
-2. installs and starts the `waldod` user service;
-3. copies the plugin to `~/.local/share/waldo/plugins/waldo` and registers it
-   with Claude Code through a directory marketplace there;
-4. proves the installation with one real headless Claude Code turn; and
-5. records what it found — outputs, scale, transforms, keyboard layout and
+3. installs and starts the `waldod` user service;
+4. copies the plugin to `~/.local/share/waldo/plugins/waldo`;
+5. for each supported agent on `PATH`, installs the plugin in that agent and
+   proves it with one real headless turn; and
+6. records what it found — outputs, scale, transforms, keyboard layout and
    capabilities — in
    `${XDG_STATE_HOME:-$HOME/.local/state}/waldo/environment.json`.
 
-A failed required metadata probe stops the install and records the
-installation as unavailable. An available profile requires the binary
-checksum, Claude Code version and source revision and working-tree status
-to have been obtained successfully.
+Every agent on `PATH` is installed and proved, even after another has
+failed, and the installation fails if any of them fails, naming each one
+and what went wrong.
 
-The proof turn runs Claude Code from an empty private directory with its
-built-in tools removed, Waldo's read-only `query` and `observe` tools
-pre-approved and permission prompts turned off, so any other tool call is
-denied unless your own Claude Code settings (permission rules, hooks or
-permission mode) allow it. The turn is asked to Query and then Observe
-your live desktop, naming it in both requests: that is the desktop whose
-outputs and capabilities the installer records, and a request naming no
-desktop would start a private desktop instead. It passes only when the
-transcript shows the candidate plugin loaded from the marketplace, its
-reported version and manifest and skill bytes match the candidate, its MCP
-server connected, and exactly one Observe call, whose result carries an
-image of the live desktop, with no Act or Stop call. The model's reply
-supplies a completion marker. The installer requires the transcript proof
-before it records the installation as available.
+A successful installation records every supported agent under
+`installation.agents` in the environment file: an agent that is not on
+`PATH` as `{"present": false}`, and each proved agent with its version and
+the summary of its proof turn. It also requires the binary checksum, the
+source revision and working-tree status to have been obtained. Once
+building has begun, a failure at any later step, a failed proof or a failed
+metadata probe included, replaces the file with one that records the
+installation as unavailable and names the step that failed; that file holds
+no agent records. A refusal before building — an argument, no supported
+agent on `PATH`, no Niri session, an unsuitable setting or an unreadable
+marketplace manifest — leaves the file as it was.
+
+## The proof turn
+
+Each agent's turn runs from an empty private directory, is given the same
+request, and is judged from its transcript, never from the model's reply.
+The turn is asked to Query and then Observe your live desktop, naming it in
+both requests: that is the desktop whose outputs and capabilities the
+installer records, and a request naming no desktop would start a private
+desktop instead. It passes only when the transcript shows exactly one
+Observe call, whose result carries an image of the live desktop, and no Act
+or Stop call; the model's reply supplies a completion marker that shows
+the turn ran to its end.
 
 The installed plugin starts `waldo-mcp` by its absolute path, so agent
 sessions need no extra `PATH` setup. To check the controller afterwards with
@@ -52,22 +71,69 @@ unless you configured another; add it to your `PATH` or use the full path):
 waldo --desktop live query --include-windows
 ```
 
-Run `./install-local` again to upgrade after pulling new changes. An existing
-Claude Code marketplace manifest must be readable JSON or the install stops
-with a diagnostic; an unreadable Codex manifest fails only the best-effort
-Codex registration. Marketplace updates preserve other plugins' entries and replace
-the manifest atomically.
+Run `./install-local` again to upgrade after pulling new changes.
+Marketplace updates preserve other plugins' entries and replace the manifest
+atomically.
+
+## Supported agents
+
+### Claude Code
+
+The installer registers the plugin with Claude Code through a directory
+marketplace whose root is the plugin copy's parent,
+`~/.local/share/waldo/plugins`, then installs and updates `waldo` from it.
+The proof turn runs with Claude Code's built-in tools removed, Waldo's
+read-only `query` and `observe` tools pre-approved and permission prompts
+turned off, so any other tool call is denied unless your own Claude Code
+settings (permission rules, hooks or permission mode) allow it. The turn
+passes only when its transcript shows the plugin loaded from the
+marketplace, its reported version, its manifest and MCP configuration
+matching the candidate byte for byte, every file of its skills matching the
+candidate's, and its MCP server connected.
+
+### Codex CLI
+
+The installer registers the plugin in Codex's personal marketplace,
+`~/.agents/plugins/marketplace.json`, and adds `waldo` from it. The plugin
+Codex installs must have the candidate's exact version, matching plugin and
+MCP manifest bytes, and the candidate's skill files. The proof turn runs `codex exec` in a read-only
+sandbox.
+
+### Antigravity CLI
+
+The installer installs the plugin with `agy plugin install`, which copies it
+to `~/.gemini/config/plugins/waldo`, replacing an earlier copy. `agy plugin
+list` must then show the candidate's exact version enabled, and the
+installed manifest, MCP configuration and every skill file must match the
+candidate.
+The proof turn runs `agy -p` with its terminal sandboxed, Waldo's `query`
+and `observe` tools allowed and `act` and `stop` denied; any other tool
+asks for approval, which a headless turn cannot obtain. The CLI gives the
+model a tool result's image in the turn, and its transcript records the
+image only as a file saved beside the conversation. The turn passes only
+where the Observe result names such a file and the file holds a PNG, and
+the recorded summary counts these as `saved_png_images`.
+That screenshot stays with the conversation, as any Antigravity CLI
+session's images do.
 
 ## Rehearsal installs
 
 Set `WALDO_INSTALL_ROOT` to a disposable directory to rehearse an installation
 without touching your real one. A rehearsal installs into that tree, uses its
-own controller socket, leaves the canonical service and your Claude Code
-configuration alone, loads the candidate plugin for the proof turn only (with
-`claude --plugin-dir`), and removes its temporary controller on exit. The
+own controller socket, leaves the canonical service and your agents'
+configuration alone, and removes its temporary controller on exit. The
 private socket is used only when `WALDO_SOCKET_PATH` is not already set: a
 value inherited from your environment is used as given, so unset it first if
 it names your live controller's socket.
+
+Each agent is proved without changing its real configuration. Claude Code
+runs as you and loads the candidate plugin for the proof turn only, with
+`claude --plugin-dir`. The Codex CLI and the Antigravity CLI run with the
+rehearsal's own home directory (and, for Codex, its own Codex home), where
+the plugin is installed and proved; your existing login for each is linked
+in from `WALDO_CODEX_AUTH_SOURCE` and `WALDO_ANTIGRAVITY_AUTH_SOURCE` and the
+links are removed on exit. A relative login path is resolved from the
+installer's invocation directory.
 
 Existing runtime and socket-parent directories that are separate from the
 binary and plugin installation destinations keep their permissions. They
@@ -76,20 +142,3 @@ before the service file is written. A directory shared with a binary
 installation destination is made private by the binary installation stage,
 so keep these paths separate. Cleanup removes only directories the
 rehearsal created.
-
-## Codex
-
-Codex support is best-effort. When `codex` is on `PATH`, the installer also
-registers the plugin in Codex's marketplace and proves it with its own turn,
-given the same request as Claude Code's: `codex exec` in a read-only sandbox
-must make exactly one Observe call, whose result carries an image of the
-live desktop, and no Act or Stop call. The installed plugin must have the
-candidate's exact version and matching plugin and MCP manifest bytes. A Codex failure is reported and
-recorded under `installation.agents.codex` in the environment file but never fails the
-installation; when Codex is absent, it is recorded as `{"present": false}`. A
-rehearsal links your existing Codex login into a private Codex home. A relative
-`WALDO_CODEX_AUTH_SOURCE` is resolved from the installer's invocation directory
-to an absolute path before linking.
-
-The installer's own settings are listed under
-[Installer settings](configuration.md#installer-settings).
