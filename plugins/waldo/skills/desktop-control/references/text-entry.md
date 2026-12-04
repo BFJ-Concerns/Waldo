@@ -104,16 +104,18 @@ window, and `automatic` types with only the window checked where it found
 no field, as in a terminal.
 
 A paste checks the field and the window twice: before it replaces the
-clipboard, and again once its text is on offer. Its last checks come in
-this order: it reads the field's caret and selection, asks whether the
-clipboard still holds its offer, and then reads the keyboard layout, the
-field and the window a last time just before it sends the paste chord. A
-refusal at the second check comes after the text was on offer, so on the
-live desktop whatever reads the clipboard at each change may have taken a
-copy. Waldo then puts the earlier clipboard back where the clipboard still
-holds its offer, and leaves it to a program that took it in the meantime;
-where putting it back fails, the receipt is `indeterminate` with the same
-code, and `references/clipboard-paste.md` covers it.
+clipboard, and again once its text is on offer. With the text on offer its
+checks come in this order: it reads the field's caret and selection, asks
+the compositor whether the clipboard still holds its offer, reads the
+field and the window a last time, and reads the keyboard layout and the
+keymap. Last, just before it sends the paste chord, it looks at whether
+the compositor has told it since that the offer was replaced. That look
+asks the compositor nothing, so it catches only a replacement Waldo has
+already been told of. A refusal at any of these checks, the layout's among
+them, comes after the text was on offer: `references/clipboard-paste.md`
+says who may have a copy of it by then and what the clipboard holds
+afterwards. Where the earlier clipboard could not be put back, the receipt
+is `indeterminate` and keeps the refusal's code.
 
 None of the text arrived, so sending it again cannot enter it twice: after
 either of the first two, observe again, put focus where the text belongs,
@@ -131,16 +133,28 @@ chord alike, and for `key` and `key_chord` actions too:
   `accessibility` route where the field takes it; otherwise tell the
   operator what the message says.
 - `backend_failure`, marked retryable, saying the keyboard layout changed
-  before key dispatch: the layout or the keymap changed between Waldo
-  planning the keys and sending them, and nothing was sent. Send the action
-  again; it is planned on the layout active then.
+  before key dispatch: Waldo plans the keys on the layout active as the
+  action begins, and reads the layout and the keymap again once it has
+  checked the window and any field it found, after which only a paste has
+  a check left to make. The refusal means one of them had changed since
+  the keys were planned, and none of the action's keys were sent. Send the
+  action again; it is planned on the layout active then.
 - `backend_failure`, marked retryable, saying the active layout is outside
   the layouts of the keymap in use: before planning anything, Waldo read
   the compositor's active layout and found the keymap it holds lacks it,
-  and nothing was sent. They agree again once the compositor sends a
-  keymap that holds the active layout, and until it does, the action meets
-  the same refusal however often it is sent. Send it again after a moment;
-  where the refusal comes back, tell the operator what the message says.
+  and none of the action's keys were sent. They agree again once the
+  compositor sends a keymap that holds the active layout, and until it
+  does, the action meets the same refusal however often it is sent. Send
+  it again after a moment; where the refusal comes back, tell the operator
+  what the message says.
+
+Those two refusals say that the refused action's own keys were not sent.
+They do not say that Waldo sent nothing. Before it takes up a keymap the
+compositor has newly sent, Waldo releases every key an earlier `key`
+action left `pressed`, and it takes one up as a keyboard action begins and
+when it reads the keymap again. So after either refusal such a key
+may be up: where the action you send again needs it down, press it again
+in the same batch.
 
 **`indeterminate`** means the text may be in the field. The batch stops
 there, and `automatic` tries no other route. By the `accessibility` route
