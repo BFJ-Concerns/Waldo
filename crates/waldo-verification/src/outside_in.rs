@@ -481,7 +481,15 @@ impl McpClient {
             deferred: BTreeMap::new(),
             next_id: 1,
         };
-        client.call("initialize", json!({"protocolVersion": "2025-06-18"}))?;
+        client.call(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "waldo-verification", "version": env!("CARGO_PKG_VERSION")}
+            }),
+        )?;
+        client.notify("notifications/initialized")?;
         Ok(client)
     }
 
@@ -521,6 +529,16 @@ impl McpClient {
         self.input.flush()?;
 
         Ok(id)
+    }
+
+    fn notify(&mut self, method: &str) -> Result<(), Box<dyn std::error::Error>> {
+        serde_json::to_writer(
+            &mut self.input,
+            &json!({"jsonrpc": "2.0", "method": method}),
+        )?;
+        self.input.write_all(b"\n")?;
+        self.input.flush()?;
+        Ok(())
     }
 
     pub(crate) fn receive(
