@@ -13,7 +13,7 @@ use nix::sys::stat::{Mode, SFlag, mknod};
 use serde_json::json;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::oneshot,
+    sync::{mpsc as async_mpsc, oneshot},
 };
 use waldo_action::{ActionExecution, ActionExecutionFailure, ActionExecutor};
 use waldo_controller::ExecutionToken;
@@ -22,8 +22,8 @@ use waldo_protocol::{
     ActResult, Action, ActionRoute, ApplicationFrameState, ApplicationOutcome, ClientId,
     ClientMessage, DesktopSelector, ErrorCode, EvidenceAgreement, HandoverRequest, LogicalPoint,
     LogicalRect, ObserveRequest, OutputId, OutputState, OutputTransform, Predicate, ProtocolError,
-    QueryRequest, RequestId, SCHEMA_MAJOR_VERSION, ServerMessage, SourceSelector, StopReason,
-    StopRequest, WindowId,
+    QueryRequest, ReceiptStatus, RequestId, SCHEMA_MAJOR_VERSION, ServerMessage, SourceSelector,
+    StopReason, StopRequest, WindowId,
 };
 use waldo_screencopy::{Capture, CaptureError, ScreenCapturer};
 use waldo_service::ControllerService;
@@ -590,6 +590,19 @@ async fn connect_and_start_blocking_act(
     path: &PathBuf,
     client_name: &str,
 ) -> tokio::net::UnixStream {
+    start_act(path, client_name, |_| {
+        vec![Action::KeyChord {
+            keys: vec!["Return".into()],
+        }]
+    })
+    .await
+}
+
+async fn start_act(
+    path: &PathBuf,
+    client_name: &str,
+    actions: impl FnOnce(waldo_protocol::ObservationId) -> Vec<Action>,
+) -> tokio::net::UnixStream {
     let mut stream = tokio::net::UnixStream::connect(path).await.unwrap();
     write_message(
         &mut stream,
@@ -628,9 +641,7 @@ async fn connect_and_start_blocking_act(
             request_id: RequestId::new(3),
             request: waldo_protocol::ActRequest {
                 observation_id: observation.id,
-                actions: vec![Action::KeyChord {
-                    keys: vec!["Return".into()],
-                }],
+                actions: actions(observation.id),
                 verification: Vec::new(),
             },
         },
@@ -2018,17 +2029,19 @@ async fn stop_response_waits_for_an_active_executor_to_quiesce() {
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }
 
-struct SamplingCancellationProbe {
+struct CaptureStopProbe {
     token: Mutex<Option<ExecutionToken>>,
-    sample_started: Mutex<Option<oneshot::Sender<ExecutionToken>>>,
-    resume_sample: Mutex<mpsc::Receiver<()>>,
+    capture_started: Mutex<Option<oneshot::Sender<ExecutionToken>>>,
+    resume_capture: Mutex<mpsc::Receiver<()>>,
+    cleanup_started: Mutex<Option<oneshot::Sender<()>>>,
+    resume_cleanup: Mutex<mpsc::Receiver<()>>,
     captures: AtomicUsize,
-    sample_returned: AtomicBool,
-    fail_sample: bool,
-    released: AtomicBool,
+    blocked_capture: usize,
+    capture_returning: AtomicBool,
+    fail_capture: bool,
 }
 
-impl ActionExecutor for SamplingCancellationProbe {
+impl ActionExecutor for CaptureStopProbe {
     fn execute(
         &self,
         action: &Action,
@@ -2039,41 +2052,56 @@ impl ActionExecutor for SamplingCancellationProbe {
     }
 
     fn release_all(&self) -> Option<String> {
-        assert!(self.sample_returned.load(Ordering::SeqCst));
-        assert_eq!(self.captures.load(Ordering::SeqCst), 5);
-        self.released.store(true, Ordering::SeqCst);
+        assert!(self.capture_returning.load(Ordering::SeqCst));
+        assert_eq!(
+            self.captures.load(Ordering::SeqCst),
+            self.blocked_capture + 1
+        );
+        self.cleanup_started
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .send(())
+            .unwrap();
+        self.resume_cleanup
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
         None
     }
 }
 
-impl ScreenCapturer for SamplingCancellationProbe {
+impl ScreenCapturer for CaptureStopProbe {
     fn available(&self) -> bool {
         true
     }
 
     fn capture_output(&self, output_name: &str) -> Result<Capture, CaptureError> {
-        // Observe and the first sample each take two captures. Stop during
-        // the second sample, before its cursor-free capture has started.
-        if self.captures.fetch_add(1, Ordering::SeqCst) == 4 {
+        let mut capture = FixedCapturer.capture_output(output_name)?;
+        if self.captures.fetch_add(1, Ordering::SeqCst) == self.blocked_capture {
             let token = self.token.lock().unwrap().take().unwrap();
-            self.sample_started
+            self.capture_started
                 .lock()
                 .unwrap()
                 .take()
                 .unwrap()
                 .send(token)
                 .unwrap();
-            self.resume_sample
+            self.resume_capture
                 .lock()
                 .unwrap()
                 .recv_timeout(Duration::from_secs(5))
                 .unwrap();
-            self.sample_returned.store(true, Ordering::SeqCst);
-            if self.fail_sample {
+            self.capture_returning.store(true, Ordering::SeqCst);
+            if self.fail_capture {
                 return Err(CaptureError::CompositorFailed);
             }
+            // A frame_changed wait would succeed if it used these pixels.
+            capture.png = b"application-changed".to_vec();
         }
-        FixedCapturer.capture_output(output_name)
+        Ok(capture)
     }
 
     fn capture_region(
@@ -2088,54 +2116,117 @@ impl ScreenCapturer for SamplingCancellationProbe {
     }
 }
 
-#[tokio::test]
+enum StopDuringCapture {
+    Sampling { fail: bool },
+    FrameWait,
+    CaptureAction,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_during_sampling_waits_for_the_in_flight_capture_then_releases_input() {
-    let result = stop_during_sampling(false).await;
+    let result = stop_during_capture(StopDuringCapture::Sampling { fail: false }).await;
     assert!(result.completion_error.is_none());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_during_sampling_preserves_an_in_flight_backend_failure() {
-    let result = stop_during_sampling(true).await;
+    let result = stop_during_capture(StopDuringCapture::Sampling { fail: true }).await;
     assert_eq!(
         result.completion_error.unwrap().code,
         ErrorCode::BackendFailure
     );
 }
 
-async fn stop_during_sampling(fail_sample: bool) -> ActResult {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_during_frame_changed_wait_discards_the_in_flight_frame() {
+    let result = stop_during_capture(StopDuringCapture::FrameWait).await;
+    assert_cancelled_capture_action(result);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_during_capture_action_discards_the_in_flight_frame() {
+    let result = stop_during_capture(StopDuringCapture::CaptureAction).await;
+    assert_cancelled_capture_action(result);
+}
+
+fn assert_cancelled_capture_action(result: ActResult) {
+    assert_eq!(result.receipts[0].status, ReceiptStatus::Executed);
+    assert_eq!(result.first_not_executed, Some(1));
+    let receipt = &result.receipts[1];
+    assert_eq!(receipt.status, ReceiptStatus::Failed);
+    assert_eq!(receipt.error.as_ref().unwrap().code, ErrorCode::Cancelled);
+    assert_eq!(receipt.predicate_result, None);
+    assert!(result.observation.is_none());
+}
+
+async fn stop_during_capture(during: StopDuringCapture) -> ActResult {
     let path = test_socket();
     let (started_tx, started_rx) = oneshot::channel();
     let (resume_tx, resume_rx) = mpsc::channel();
-    let probe = Arc::new(SamplingCancellationProbe {
+    let (cleanup_tx, cleanup_rx) = oneshot::channel();
+    let (resume_cleanup_tx, resume_cleanup_rx) = mpsc::channel();
+    let sampling = matches!(during, StopDuringCapture::Sampling { .. });
+    let probe = Arc::new(CaptureStopProbe {
         token: Mutex::new(None),
-        sample_started: Mutex::new(Some(started_tx)),
-        resume_sample: Mutex::new(resume_rx),
+        capture_started: Mutex::new(Some(started_tx)),
+        resume_capture: Mutex::new(resume_rx),
+        cleanup_started: Mutex::new(Some(cleanup_tx)),
+        resume_cleanup: Mutex::new(resume_cleanup_rx),
         captures: AtomicUsize::new(0),
-        sample_returned: AtomicBool::new(false),
-        fail_sample,
-        released: AtomicBool::new(false),
+        // Observe takes two reads. Block the first read of the second
+        // post-action sample, or the last read of the controller-owned action.
+        blocked_capture: if sampling { 4 } else { 3 },
+        capture_returning: AtomicBool::new(false),
+        fail_capture: matches!(during, StopDuringCapture::Sampling { fail: true }),
     });
     let service = ControllerService::bind_with_all_backends(
         &path,
         Duration::from_secs(30),
         Arc::new(FixedInspector),
         probe.clone(),
-        probe.clone(),
+        probe,
     )
     .unwrap();
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let task = tokio::spawn(service.run_until(async {
         let _ = shutdown_rx.await;
     }));
-    let mut stream = connect_and_start_blocking_act(&path, "stop-sampling-test").await;
+    let stream = start_act(&path, "stop-capture-test", |observation_id| {
+        let mut actions = vec![Action::KeyChord {
+            keys: vec!["Return".into()],
+        }];
+        actions.extend(match during {
+            StopDuringCapture::Sampling { .. } => None,
+            StopDuringCapture::FrameWait => Some(Action::Wait {
+                predicate: Predicate::FrameChanged {
+                    from: observation_id,
+                },
+                timeout_ms: 0,
+            }),
+            StopDuringCapture::CaptureAction => Some(Action::Capture {
+                source: SourceSelector::Output {
+                    output_id: OutputId("DP-1".into()),
+                },
+            }),
+        });
+        actions
+    })
+    .await;
     let cancellation = tokio::time::timeout(Duration::from_secs(5), started_rx)
         .await
-        .expect("Act must start a second sample")
+        .expect("Act must reach the blocked capture")
         .unwrap();
 
+    let (mut reader, mut writer) = stream.into_split();
+    let (responses_tx, mut responses) = async_mpsc::channel(2);
+    let reader_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let response = read_message::<_, ServerMessage>(&mut reader).await.unwrap();
+            responses_tx.send(response).await.unwrap();
+        }
+    });
     write_message(
-        &mut stream,
+        &mut writer,
         &ClientMessage::Stop {
             request_id: RequestId::new(4),
             request: StopRequest::default(),
@@ -2145,40 +2236,67 @@ async fn stop_during_sampling(fail_sample: bool) -> ActResult {
     .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         while !cancellation.is_cancelled() {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
     .await
     .expect("Stop must cancel Act while its capture is blocked");
-    assert!(!probe.released.load(Ordering::SeqCst));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), responses.recv())
+            .await
+            .is_err(),
+        "a reply arrived before the capture could return"
+    );
     resume_tx.send(()).unwrap();
 
-    let mut stopped = false;
-    let mut acted = None;
-    for _ in 0..2 {
-        let response = tokio::time::timeout(
-            Duration::from_secs(5),
-            read_message::<_, ServerMessage>(&mut stream),
-        )
+    tokio::time::timeout(Duration::from_secs(5), cleanup_rx)
         .await
-        .expect("Stop and Act must answer")
+        .expect("Stop must start cleanup after the capture returns")
         .unwrap();
+    let mut acted = None;
+    let before_cleanup = tokio::time::timeout(Duration::from_millis(50), async {
+        loop {
+            match responses.recv().await.expect("response reader closed") {
+                ServerMessage::Acted { result, .. } if acted.is_none() => acted = Some(result),
+                other => return other,
+            }
+        }
+    })
+    .await;
+    assert!(
+        before_cleanup.is_err(),
+        "reply before cleanup finished: {before_cleanup:?}"
+    );
+    resume_cleanup_tx.send(()).unwrap();
+
+    let mut stopped = false;
+    for _ in 0..(if acted.is_some() { 1 } else { 2 }) {
+        let response = tokio::time::timeout(Duration::from_secs(5), responses.recv())
+            .await
+            .expect("Stop and Act must answer")
+            .unwrap();
         match response {
-            ServerMessage::Stopped { .. } => stopped = true,
+            ServerMessage::Stopped { result, .. } => {
+                assert_eq!(result.released_sessions.len(), 1);
+                stopped = true;
+            }
             ServerMessage::Acted { result, .. } => acted = Some(result),
             other => panic!("unexpected response: {other:?}"),
         }
     }
     let result = acted.expect("Act must return the receipts it collected");
     assert!(stopped);
-    assert!(probe.released.load(Ordering::SeqCst));
     assert_eq!(result.stop_reason, StopReason::Cancelled);
     assert_eq!(result.application_outcome, ApplicationOutcome::Inconclusive);
-    assert_eq!(result.completion_evidence.frames_compared, Some(1));
+    assert_eq!(
+        result.completion_evidence.frames_compared,
+        Some(u32::from(sampling))
+    );
     assert!(!result.completion_evidence.settle_deadline_reached);
-    assert!(result.observation.is_some());
+    assert_eq!(result.observation.is_some(), sampling);
 
-    drop(stream);
+    reader_task.await.unwrap();
+    drop(writer);
     shutdown_tx.send(()).unwrap();
     task.await.unwrap().unwrap();
     let _ = fs::remove_dir_all(path.parent().unwrap());
@@ -2357,7 +2475,6 @@ async fn wait_and_capture_actions_return_predicate_and_selected_frame_evidence()
         result.completion_evidence.frame_state,
         ApplicationFrameState::Unchanged
     );
-    assert!(result.completion_evidence.frames_compared.unwrap() > 0);
     assert!(result.completion_evidence.settle_deadline_reached);
     assert_eq!(result.receipts[1].route, Some(ActionRoute::ControllerWait));
     assert_eq!(result.receipts[1].predicate_result, Some(true));
@@ -2387,14 +2504,15 @@ async fn wait_and_capture_batch(
     verification: Vec<Predicate>,
 ) -> ActResult {
     let path = test_socket();
+    let capturer = Arc::new(DifferentCropCapturer {
+        crops: AtomicUsize::new(0),
+        slow_final_sample,
+    });
     let service = ControllerService::bind_with_all_backends(
         &path,
         Duration::from_secs(30),
         Arc::new(FixedInspector),
-        Arc::new(DifferentCropCapturer {
-            crops: AtomicUsize::new(0),
-            slow_final_sample,
-        }),
+        capturer.clone(),
         Arc::new(SuccessfulExecutor),
     )
     .unwrap();
@@ -2457,8 +2575,18 @@ async fn wait_and_capture_batch(
     };
 
     let captured = result.observation.as_ref().unwrap();
-    // Capture took the first crop, then Act sampled the crop again.
-    assert!(captured.captured_at_unix_ms >= 2);
+    // One pair of reads belongs to the Capture action. Of the later pairs,
+    // the first gives this source its baseline and each subsequent pair counts.
+    let crop_reads = capturer.crops.load(Ordering::SeqCst);
+    let sampled_frames = crop_reads / 2 - 1;
+    if !slow_final_sample {
+        assert!(sampled_frames >= 3, "expected several post-action samples");
+    }
+    assert_eq!(
+        result.completion_evidence.frames_compared,
+        Some(u32::try_from(sampled_frames - 1).unwrap())
+    );
+    assert_eq!(captured.captured_at_unix_ms, (crop_reads - 2) as u64);
     assert_eq!(
         captured.source,
         SourceSelector::Region {
@@ -2475,7 +2603,7 @@ async fn wait_and_capture_batch(
 }
 
 #[tokio::test]
-async fn final_wait_without_verification_reports_what_its_predicate_established() {
+async fn final_wait_reports_its_receipt_and_explicit_verification_still_runs() {
     let path = test_socket();
     let service = ControllerService::bind_with_all_backends(
         &path,
@@ -2561,6 +2689,41 @@ async fn final_wait_without_verification_reports_what_its_predicate_established(
     assert_eq!(result.application_outcome, ApplicationOutcome::Completed);
     assert_eq!(result.completion_evidence.frames_compared, Some(0));
     assert!(!result.completion_evidence.settle_deadline_reached);
+
+    let acted = client
+        .request(&ClientMessage::Act {
+            request_id: RequestId::new(5),
+            request: waldo_protocol::ActRequest {
+                observation_id: observation.id,
+                actions: vec![Action::Wait {
+                    predicate: Predicate::FocusedWindow {
+                        window_id: WindowId("41".into()),
+                    },
+                    timeout_ms: 0,
+                }],
+                verification: vec![Predicate::WindowExists {
+                    window_id: WindowId("missing-window".into()),
+                }],
+            },
+        })
+        .await
+        .unwrap();
+    let ServerMessage::Acted { result, .. } = acted else {
+        panic!("wait with verification did not return an Act result")
+    };
+    assert_eq!(result.receipts[0].status, ReceiptStatus::Executed);
+    assert_eq!(result.receipts[0].predicate_result, Some(true));
+    assert_eq!(result.verification, vec![false]);
+    assert_eq!(result.stop_reason, StopReason::VerificationFailed);
+    assert_eq!(result.application_outcome, ApplicationOutcome::Failed);
+    assert_eq!(
+        result.completion_error.unwrap().code,
+        ErrorCode::VerificationFailed
+    );
+    assert_eq!(
+        result.completion_evidence.verification_agreement,
+        EvidenceAgreement::Agreed
+    );
 
     drop(client);
     shutdown_tx.send(()).unwrap();
@@ -3710,13 +3873,14 @@ async fn cursor_only_damage_cannot_satisfy_application_frame_change() {
 #[tokio::test]
 async fn application_frame_change_satisfies_wait_at_the_final_consumer() {
     let path = test_socket();
+    let capturer = Arc::new(ApplicationChangeCapturer {
+        application_calls: AtomicUsize::new(0),
+    });
     let service = ControllerService::bind_with_all_backends(
         &path,
         Duration::from_secs(30),
         Arc::new(FixedInspector),
-        Arc::new(ApplicationChangeCapturer {
-            application_calls: AtomicUsize::new(0),
-        }),
+        capturer.clone(),
         Arc::new(SuccessfulExecutor),
     )
     .unwrap();
@@ -3773,7 +3937,13 @@ async fn application_frame_change_satisfies_wait_at_the_final_consumer() {
     };
     assert_eq!(result.stop_reason, StopReason::Completed);
     assert_eq!(result.application_outcome, ApplicationOutcome::Completed);
-    assert!(result.completion_evidence.frames_compared.unwrap() > 0);
+    // Observe and the successful wait each consumed one application frame.
+    let sampled_frames = capturer.application_calls.load(Ordering::SeqCst) - 2;
+    assert!(sampled_frames >= 2, "settling needs more than one sample");
+    assert_eq!(
+        result.completion_evidence.frames_compared,
+        Some(u32::try_from(sampled_frames).unwrap())
+    );
     assert_eq!(
         result.receipts[0].status,
         waldo_protocol::ReceiptStatus::Executed
@@ -3856,6 +4026,12 @@ async fn continuous_repaint_is_changing_at_an_explicit_settle_deadline() {
                 source: source.clone(),
             });
         }
+        actions.push(Action::Wait {
+            predicate: Predicate::FocusedWindow {
+                window_id: WindowId("41".into()),
+            },
+            timeout_ms: 0,
+        });
         let acted = client
             .request(&ClientMessage::Act {
                 request_id: RequestId::new(3),
@@ -3876,6 +4052,9 @@ async fn continuous_repaint_is_changing_at_an_explicit_settle_deadline() {
             result.receipts[0].status,
             waldo_protocol::ReceiptStatus::Executed
         );
+        let wait = result.receipts.last().unwrap();
+        assert_eq!(wait.status, ReceiptStatus::Executed);
+        assert_eq!(wait.predicate_result, Some(true));
         assert_eq!(result.application_outcome, ApplicationOutcome::Inconclusive);
         assert_eq!(
             result.completion_evidence.frame_state,
