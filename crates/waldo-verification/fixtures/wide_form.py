@@ -38,15 +38,10 @@ class WideForm(Gtk.ApplicationWindow):
 
         self.entry.connect("changed", self.entry_changed)
         self.submit.connect("clicked", self.submit_review)
-        self.connect("realize", self.watch_surface)
 
-    def watch_surface(self, _window):
-        surface = self.get_surface()
-        surface.connect("notify::mapped", self.width_changed)
-        surface.connect("notify::width", self.width_changed)
-
-    def width_changed(self, surface, _property):
-        width = surface.get_width() if surface.get_mapped() else 0
+    def do_size_allocate(self, width, height, baseline):
+        Gtk.ApplicationWindow.do_size_allocate(self, width, height, baseline)
+        # GTK's allocation excludes the shadow pixels in its Wayland buffer.
         if width == self.width:
             return
         self.width = width
