@@ -486,7 +486,7 @@ fn run_fixture_segment(
     let directory = harness
         .evidence()
         .create_directory(format!("toolkits/{}", spec.name))?;
-    let (window_id, workspace_id, _) = fixture_window(&initial.descriptor.title)?;
+    let (window_id, workspace_id) = fixture_window(&initial.descriptor.title)?;
     make_window_floating(window_id)?;
     let (observation, targets) = observe_targets(
         harness,
@@ -647,7 +647,7 @@ fn run_coherent_act(
     let initial = wait_for_fixture_state(&paths.state, |state| state.ready)?;
     focus_niri_window(&initial.descriptor.title)?;
     let directory = harness.evidence().create_directory("coherent-act")?;
-    let (window_id, _, _) = fixture_window(&initial.descriptor.title)?;
+    let (window_id, _) = fixture_window(&initial.descriptor.title)?;
     make_window_floating(window_id)?;
     let (observation, targets) = observe_targets(
         harness,
@@ -989,7 +989,8 @@ fn point(value: (f64, f64)) -> Value {
     json!({"x": value.0, "y": value.1})
 }
 
-fn fixture_window(title: &str) -> Result<(u64, u64, String), Box<dyn std::error::Error>> {
+/// The Niri window and workspace ids of the one window titled `title`.
+fn fixture_window(title: &str) -> Result<(u64, u64), Box<dyn std::error::Error>> {
     let mut socket = Socket::connect()?;
     let Response::Windows(windows) = socket.send(Request::Windows)?? else {
         return Err("Niri returned an unexpected response to Windows".into());
@@ -1004,16 +1005,7 @@ fn fixture_window(title: &str) -> Result<(u64, u64, String), Box<dyn std::error:
     let workspace_id = window
         .workspace_id
         .ok_or("fixture window has no Niri workspace id")?;
-    let mut socket = Socket::connect()?;
-    let Response::Workspaces(workspaces) = socket.send(Request::Workspaces)?? else {
-        return Err("Niri returned an unexpected response to Workspaces".into());
-    };
-    let output_id = workspaces
-        .into_iter()
-        .find(|workspace| workspace.id == workspace_id)
-        .and_then(|workspace| workspace.output)
-        .ok_or("fixture workspace has no Niri output")?;
-    Ok((window.id, workspace_id, output_id))
+    Ok((window.id, workspace_id))
 }
 
 fn final_compositor_state(
