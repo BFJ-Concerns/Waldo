@@ -385,8 +385,9 @@ clipboard fails. After a restoration that failed, clipboard writes,
 `clipboard_preserve` and pastes are refused until the driving lease ends,
 when Waldo tries the restoration again; where that attempt also fails for
 a passing reason, they stay refused until one succeeds, as the clipboard's
-`limitation` in Query says. Where Waldo cannot show at the end of the lease that the
-clipboard still holds the paste's offer, it leaves the clipboard as it is,
+`limitation` in Query says. Where Waldo can tell at the end of the lease neither that the
+clipboard still holds the paste's offer nor that another program has taken
+it, it leaves the clipboard as it is,
 gives up the contents it saved and any clipboard a `clipboard_preserve` was
 holding, and reports that in the Stop's `cleanup_limitation`; the next lease
 can write and preserve again. Readback needs an editable field that is not a password

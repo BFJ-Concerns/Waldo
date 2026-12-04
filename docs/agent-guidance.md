@@ -456,9 +456,9 @@ to the schema.
   attempt fails for a passing reason too, the refusals last until one
   succeeds, and the clipboard's `limitation` in Query says so. A Stop that
   interrupts a paste leaves the restoration to the end of the lease the
-  Stop releases. Where Waldo cannot show at the end of the lease that the
-  clipboard still holds the paste's offer, it leaves the clipboard as it
-  is, gives up the contents it saved and any clipboard a
+  Stop releases. Where Waldo can then tell neither that the clipboard
+  still holds the paste's offer nor that another program has taken it, it
+  leaves the clipboard as it is, gives up the contents it saved and any clipboard a
   `clipboard_preserve` was holding, and says so in the Stop's
   `cleanup_limitation`; the next lease can write and preserve again. Waldo
   serves what it put back from `waldod`, so it lasts only while `waldod`
