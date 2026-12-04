@@ -175,7 +175,7 @@ unavailable one, its `limitation`.
 
 - A private desktop runs Niri on an off-screen Xvfb display, with its own
   Wayland output, input seat, D-Bus session bus and accessibility bus. It
-  requires Niri, Xvfb, Python 3, D-Bus with the AT-SPI bus service installed, and a
+  requires Niri, Xvfb, D-Bus with the AT-SPI bus service installed, and a
   running systemd user manager to contain the desktop's processes. Query's
   `private_desktop` capability reports missing executables, an unreachable
   user manager or an AT-SPI registry that fails to answer on a private bus.

@@ -79,7 +79,7 @@ holds an exclusive driving lease until it stops, disconnects or goes idle.
 - [Claude Code](https://docs.anthropic.com/en/docs/claude-code) 2.1.259 or
   later, installed as `claude` and logged in.
 - Git, jq, realpath, rsync, sha256sum and systemctl on `PATH`.
-- For private desktops: Xvfb, Python 3, dbus-daemon with the AT-SPI bus service,
+- For private desktops: Xvfb, dbus-daemon with the AT-SPI bus service,
   `systemd-run` and `busctl`. Without them Waldo still serves your live
   desktop, and Query's `private_desktop` capability says what is missing.
   X11 applications in a private desktop also need Xwayland and

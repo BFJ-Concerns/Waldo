@@ -190,10 +190,10 @@ PYTHON
 }
 
 test_private_desktops() {
-    local niri compositor bus gtk runtime gtk_runtime x11 python
+    local niri compositor bus gtk runtime gtk_runtime x11
     niri=$(missing_programs niri)
     compositor=$(missing_programs niri Xvfb)
-    bus=$(missing_programs python3 dbus-daemon systemd-run systemctl busctl)
+    bus=$(missing_programs dbus-daemon systemd-run systemctl busctl)
     if [[ -z "$bus" ]]; then
         bus=$(private_desktop_bus_prerequisites) || return 1
     fi
@@ -203,13 +203,6 @@ test_private_desktops() {
         gtk=$(private_desktop_gtk_prerequisites) || return 1
     fi
     gtk_runtime="${runtime:-$gtk}"
-
-    python=$(missing_programs python3)
-    if [[ -n "$python" ]]; then
-        printf 'Omitted private desktop supervisor tests (%s)\n' "$python"
-    else
-        stage "private desktop supervisor tests" python3 -I crates/waldo-private-desktop/tests/supervision.py
-    fi
 
     x11=$(missing_programs Xwayland xwayland-satellite)
     if [[ -z "$runtime" && -z "$x11" ]] &&

@@ -53,9 +53,9 @@ GTK 4.
 
 The gate runs the private desktop tests that use fakes with the workspace
 suite. It also runs tests that Cargo ignores by default. The configuration
-test needs Niri. The accessibility check needs Python 3, D-Bus, AT-SPI and
-a running systemd user manager. The remaining tests need those services plus
-Niri and Xvfb. The GTK fixture tests also need PyGObject and GTK 4.
+test needs Niri. The accessibility check needs D-Bus, AT-SPI and a running
+systemd user manager. The remaining tests need those services plus Niri and
+Xvfb. The GTK fixture tests also need Python 3 with PyGObject and GTK 4.
 The X11 window test needs Xwayland and xwayland-satellite with on-demand
 activation support.
 

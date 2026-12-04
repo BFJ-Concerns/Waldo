@@ -12,6 +12,7 @@ description = "Stands up and ends the private desktops Waldo runs beside the liv
 path = "src/lib.rs"
 
 [dependencies]
+nix = { workspace = true, features = ["process", "signal"] }
 niri-ipc.workspace = true
 serde_json.workspace = true
 x11rb.workspace = true
@@ -20,5 +21,4 @@ waldo-protocol = { path = "../waldo-protocol" }
 zbus.workspace = true
 
 [dev-dependencies]
-nix.workspace = true
 waldo-niri = { path = "../waldo-niri" }
