@@ -366,7 +366,12 @@ mod tests {
 
     #[test]
     fn a_malformed_code_is_refused_with_the_shape_a_code_takes() {
-        for value in ["5397876606190503", "rampant_badger", "rampant-badger-hill", "rampant-"] {
+        for value in [
+            "5397876606190503",
+            "rampant_badger",
+            "rampant-badger-hill",
+            "rampant-",
+        ] {
             let message = value.parse::<DesktopId>().unwrap_err().to_string();
             assert!(
                 message.contains("two words joined by a hyphen, such as rampant-badger"),
