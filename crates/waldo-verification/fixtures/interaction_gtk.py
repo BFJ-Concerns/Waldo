@@ -9,7 +9,11 @@ gi.require_version("Gdk", "4.0")
 gi.require_version("Gtk", "4.0")
 from gi.repository import Gdk, GLib, Gtk  # noqa: E402
 
-from interaction_common import InteractionOracle, probe_json  # noqa: E402
+from interaction_common import InteractionOracle, probe_json, target_rect  # noqa: E402
+
+# draw_surface strokes a white boundary 5 pixels wide centred 4 pixels in,
+# so the seeded colour begins this far inside the drawing area.
+BOUNDARY_INSET = 6.5
 
 
 def arguments():
@@ -43,6 +47,7 @@ class GtkInteractionFixture(Gtk.Application):
         display = Gdk.Display.get_default()
         self.oracle.runtime_backend = type(display).__name__ if display is not None else "unknown"
         window = Gtk.ApplicationWindow(application=self)
+        self.window = window
         window.set_title(self.title)
         window.set_default_size(920, 700)
         content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
@@ -61,6 +66,10 @@ class GtkInteractionFixture(Gtk.Application):
         surface.set_hexpand(True)
         surface.set_vexpand(True)
         surface.set_draw_func(self.draw_surface)
+        self.surface = surface
+        # The entry is allocated after the surface, so the geometry is
+        # published once the whole layout pass has finished.
+        surface.connect("resize", lambda *_: GLib.idle_add(self.publish_geometry))
         motion = Gtk.EventControllerMotion()
         motion.connect("motion", self.pointer_move)
         surface.add_controller(motion)
@@ -83,9 +92,12 @@ class GtkInteractionFixture(Gtk.Application):
         keys.connect("key-pressed", self.key_pressed)
         keys.connect("key-released", self.key_released)
         entry.add_controller(keys)
+        # The entry's own text gesture claims the pointer sequence, which
+        # denies this gesture before it would report the release, so a click
+        # that reaches the entry is counted at its press.
         entry_clicks = Gtk.GestureClick()
         entry_clicks.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
-        entry_clicks.connect("released", self.entry_clicked)
+        entry_clicks.connect("pressed", self.entry_clicked)
         entry.add_controller(entry_clicks)
         content.append(entry)
 
@@ -100,6 +112,7 @@ class GtkInteractionFixture(Gtk.Application):
 
         window.set_child(content)
         window.present()
+        self.oracle.target_geometry = self.target_geometry
         GLib.timeout_add(50, self.poll_control)
         GLib.idle_add(self.mark_ready)
 
@@ -115,6 +128,25 @@ class GtkInteractionFixture(Gtk.Application):
         context.set_line_width(5)
         context.rectangle(4, 4, width - 8, height - 8)
         context.stroke()
+
+    def target_geometry(self):
+        surface_known, surface = self.surface.compute_bounds(self.window)
+        entry_known, entry = self.entry.compute_bounds(self.window)
+        if not (surface_known and entry_known) or surface.get_width() <= 2 * BOUNDARY_INSET:
+            return None
+        return {
+            "surface": target_rect(
+                surface.get_x() + BOUNDARY_INSET,
+                surface.get_y() + BOUNDARY_INSET,
+                surface.get_width() - 2 * BOUNDARY_INSET,
+                surface.get_height() - 2 * BOUNDARY_INSET,
+            ),
+            "entry": target_rect(entry.get_x(), entry.get_y(), entry.get_width(), entry.get_height()),
+        }
+
+    def publish_geometry(self):
+        self.oracle.write_state()
+        return GLib.SOURCE_REMOVE
 
     def mark_ready(self):
         self.oracle.set_ready()
@@ -199,7 +231,7 @@ class GtkInteractionFixture(Gtk.Application):
 
     def entry_clicked(self, _gesture, _count, _x, _y):
         self.oracle.count("entry_clicks")
-        self.oracle.record("pointer_released", "text-entry")
+        self.oracle.record("pointer_pressed", "text-entry")
 
     def text_changed(self, entry):
         self.oracle.update_text(entry.get_text())

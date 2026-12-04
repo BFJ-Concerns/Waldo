@@ -1315,6 +1315,15 @@ fn dbus_error_name(error: &zbus::Error) -> Option<String> {
     }
 }
 
+/// The message a failed call carries, when it carries one.
+fn dbus_error_message(error: &zbus::Error) -> Option<String> {
+    match error {
+        zbus::Error::MethodError(_, message, _) => message.clone(),
+        zbus::Error::FDO(error) => Some(zbus::DBusError::description(error.as_ref())?.to_owned()),
+        _ => None,
+    }
+}
+
 fn object_gone(error: &zbus::Error) -> bool {
     matches!(
         dbus_error_name(error).as_deref(),
@@ -1323,20 +1332,30 @@ fn object_gone(error: &zbus::Error) -> bool {
                 | "org.freedesktop.DBus.Error.UnknownObject"
                 | "org.freedesktop.DBus.Error.NameHasNoOwner"
         )
-    )
+    ) || path_unregistered(error)
+}
+
+/// GLib's D-Bus answers a call on an object path nothing is registered at,
+/// as a GTK application's removed widget is, with `UnknownMethod` and this
+/// message, where other implementations answer `UnknownObject`.
+fn path_unregistered(error: &zbus::Error) -> bool {
+    dbus_error_name(error).as_deref() == Some("org.freedesktop.DBus.Error.UnknownMethod")
+        && dbus_error_message(error)
+            .is_some_and(|message| message.starts_with("Object does not exist at path"))
 }
 
 /// The object exists but does not offer the method asked for.
 fn not_offered(error: &zbus::Error) -> bool {
-    is_not_supported(error)
-        || matches!(
-            dbus_error_name(error).as_deref(),
-            Some(
-                "org.freedesktop.DBus.Error.UnknownMethod"
-                    | "org.freedesktop.DBus.Error.UnknownInterface"
-                    | "org.freedesktop.DBus.Error.UnknownProperty"
-            )
-        )
+    !path_unregistered(error)
+        && (is_not_supported(error)
+            || matches!(
+                dbus_error_name(error).as_deref(),
+                Some(
+                    "org.freedesktop.DBus.Error.UnknownMethod"
+                        | "org.freedesktop.DBus.Error.UnknownInterface"
+                        | "org.freedesktop.DBus.Error.UnknownProperty"
+                )
+            ))
 }
 
 /// The object exists but does not offer the property asked for. GLib's
@@ -1978,6 +1997,48 @@ mod tests {
         assert!(!complete);
         assert_eq!(visited, super::MAX_NODES);
         assert_eq!(reads, super::MAX_NODES - 1);
+    }
+
+    #[test]
+    fn an_object_glib_no_longer_registers_is_gone_not_lacking_a_method() {
+        let unregistered = zbus::Error::FDO(Box::new(zbus::fdo::Error::UnknownMethod(
+            "Object does not exist at path \u{201c}/org/a11y/atspi/accessible/7\u{201d}".into(),
+        )));
+        let lacking = zbus::Error::FDO(Box::new(zbus::fdo::Error::UnknownMethod(
+            "No such method \u{201c}GetRoleName\u{201d}".into(),
+        )));
+
+        assert!(super::object_gone(&unregistered));
+        assert!(!super::not_offered(&unregistered));
+        assert!(matches!(
+            super::optional::<String>(Err(unregistered), "read accessibility text"),
+            Err(super::ReadError::Gone)
+        ));
+        assert!(!super::object_gone(&lacking));
+        assert!(super::not_offered(&lacking));
+    }
+
+    #[test]
+    fn an_unregistered_object_reported_as_a_method_error_is_gone_too() {
+        // A D-Bus error reply reaches Waldo as zbus's generic method error
+        // or as its FDO error, depending on the call, with the same name
+        // and message.
+        let reply = zbus::message::Message::method_call("/", "GetRoleName")
+            .unwrap()
+            .build(&())
+            .unwrap();
+        let unregistered = zbus::Error::MethodError(
+            "org.freedesktop.DBus.Error.UnknownMethod"
+                .try_into()
+                .unwrap(),
+            Some(
+                "Object does not exist at path \u{201c}/org/a11y/atspi/accessible/7\u{201d}".into(),
+            ),
+            reply,
+        );
+
+        assert!(super::object_gone(&unregistered));
+        assert!(!super::not_offered(&unregistered));
     }
 
     #[test]

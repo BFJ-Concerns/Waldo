@@ -1,8 +1,70 @@
 # Conformance fixtures on a headless builder
 
-Install the fixture runtimes on an up-to-date Arch Linux or CachyOS
-builder. Run the checks as an ordinary user with a running systemd user
-manager and a valid `XDG_RUNTIME_DIR`.
+The conformance campaign drives GTK, Qt, Electron and X11 fixture
+applications in a disposable Niri session and judges Waldo by what each
+application received. A build machine needs none of those runtimes: one
+command runs the campaign in a container that brings them.
+
+## One command, in a container
+
+The host needs Docker, Git, Python 3 and the Rust toolchain with the
+native build prerequisites described in [Development](development.md).
+As the user who owns the checkout, not as root, run from the root of a
+clean, committed Git checkout:
+
+```sh
+scripts/conformance-container/conformance-container /path/to/evidence
+```
+
+The script builds Waldo on the host, then builds the `waldo-conformance`
+image: Arch Linux with what `scripts/install-conformance-fixtures`
+installs. It boots the image with systemd and runs `final-campaign` there,
+as you, against this checkout.
+
+The checkout and Waldo's binaries are mounted read-only, and the only
+writable host directory is a fresh one beside the evidence directory,
+which the script renames to the evidence directory when the campaign
+ends. The container gets no device of the host's. Its root gets
+`SYS_ADMIN`, which systemd needs to manage the container's cgroups; that
+also lets root in the container remount the checkout writable, so the
+read-only mounts hold the campaign, which runs as you, and not the
+image's own root processes: systemd and the Arch packages it starts.
+
+The evidence directory must not exist yet; the campaign creates it. Keep
+it outside the checkout: the campaign fails when the checkout has
+uncommitted changes, and evidence written inside it would be one. The
+script exits 0 only when `final-campaign` does, and non-zero when the
+campaign fails or cannot be run. Options after `--` go to
+`final-campaign`, for example `-- --seed 7`; `--skip-legacy` makes a
+diagnostic run, which always exits non-zero. `--refresh` rebuilds the
+image from a freshly pulled base.
+
+The binaries are built against the host's C library. The image is a
+current Arch Linux, which is at least as new as most hosts'.
+
+## Reading the evidence
+
+Read the outcomes and reasons in `summary.json`, including any topology
+or lifecycle prerequisites missing from the disposable session, which has
+one output and one keyboard layout. Keep the full command output with the
+evidence directory for the conformance record.
+
+`admission/toolkits/<toolkit>/result.json` records each fixture's preflight.
+A toolkit is admitted only where its display route was seen from outside
+the fixture. A native Wayland fixture is admitted only when Niri names
+the fixture's own process as the window's client
+(`window_owned_by_fixture`). The XWayland fixture is admitted only when
+Niri names a process outside the fixture's own, which XWayland's bridge is,
+and the X server's client list shows the window (`x11_root_window_seen`).
+`runtime_backend` is what the fixture reports. GTK and Qt read theirs from the connection they made
+(`GdkWaylandDisplay`, `wayland`, `xcb`). Electron's `ozone-wayland` is the
+platform it was asked for.
+
+## With the runtimes installed
+
+To run the campaign without a container, install the fixture runtimes on
+an up-to-date Arch Linux or CachyOS builder. The installer refreshes the
+package databases and upgrades the system as it installs.
 
 ```sh
 sudo scripts/install-conformance-fixtures
@@ -18,14 +80,11 @@ Niri, Mesa, Xvfb, a D-Bus session daemon and AT-SPI. The clipboard circuit
 uses `wl-copy` and `wl-paste`. The transformed-output check also uses
 wxPython, Pillow and Grim.
 
-## Toolkit fixture check
-
-Build with the Rust toolchain and native build prerequisites described
-in [Development](development.md). Run from the root of a Git checkout
-with `git` on `PATH`. The verifier uses the same disposable Niri
-runtime as the gate, with its own display, session bus and AT-SPI bus.
-Use a short temporary path to leave room for the Unix sockets created
-inside it. Keep `XDG_RUNTIME_DIR` set for the systemd user manager.
+Run the checks as an ordinary user with a running systemd user manager
+and a valid `XDG_RUNTIME_DIR`, from the root of a Git checkout with `git`
+on `PATH`. The verifier uses the same disposable Niri runtime as the gate,
+with its own display, session bus and AT-SPI bus. Use a short temporary
+path to leave room for the Unix sockets created inside it.
 
 The examples use Arch's system Python and the default `electron` on
 `PATH`. Both verifier commands accept `--python` for a different
@@ -43,20 +102,8 @@ target/debug/examples/gate-session "$run/desktop" \
     --python /usr/bin/python3
 ```
 
-In `preflight/summary.json`, read the toolkit outcomes and any reasons
-under `matrix_admission.cells`. The raw `toolkits` entries record
-consumer readiness, event log validity and whether Niri found the
-window. GTK and native Qt report `GdkWaylandDisplay` and `wayland`.
-Electron's `ozone-wayland` label records the requested route. For
-XWayland, check for `xcb` and confirm `x11_root_window_seen` separately
-from the admission outcome.
-
-## Outside-in campaign and wxWidgets
-
-Use the same build to run the action campaign from a clean Git worktree.
-Keep the full command output and the evidence directory for the conformance record. Review the
-outcomes and reasons in `campaign/summary.json`, including any topology
-or lifecycle prerequisites missing from the disposable session.
+`toolkit-preflight` checks the fixtures alone; its `summary.json` records
+the admission described above. The campaign itself runs the same way:
 
 ```sh
 target/debug/examples/gate-session "$run/desktop" \
@@ -68,6 +115,8 @@ target/debug/examples/gate-session "$run/desktop" \
     --plugin-manifest plugins/waldo/.claude-plugin/plugin.json \
     --python /usr/bin/python3
 ```
+
+## wxWidgets
 
 The wxWidgets fixture belongs to the separate transformed-output check.
 The check starts its own Xvfb and Niri processes and requires the

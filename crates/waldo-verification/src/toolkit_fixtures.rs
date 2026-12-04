@@ -56,8 +56,10 @@ pub(crate) const SPECS: [FixtureSpec; 4] = [
     },
 ];
 
-/// The backend a fixture reports when it really runs on its display route:
-/// GTK's display class, Qt's platform name, and Electron's Ozone platform.
+/// The backend a fixture reports when it runs on its display route: GTK's
+/// display class and Qt's platform name, which each toolkit reads from the
+/// connection it made, and for Electron the Ozone platform it was asked
+/// for, which its JavaScript cannot read back.
 pub(crate) fn expected_backend(toolkit: FixtureToolkit, route: DisplayRoute) -> &'static str {
     match (toolkit, route) {
         (_, DisplayRoute::Xwayland) => "xcb",
@@ -107,13 +109,25 @@ impl FixtureSpec {
 
 impl ToolkitPreflight {
     /// Whether this fixture reached every oracle on its requested route,
-    /// which admits it to the scenarios and the final campaign alike.
+    /// which admits it to the scenarios and the final campaign alike. The
+    /// route must be seen from outside the fixture as well as reported by
+    /// it: a native Wayland window must be the fixture's own client in
+    /// Niri, and an X11 window must be the bridge's there and listed by the
+    /// X server.
     pub(crate) fn admitted(&self) -> bool {
+        let route_seen = match self.display_route {
+            DisplayRoute::NativeWayland => self.window_owned_by_fixture == Some(true),
+            DisplayRoute::Xwayland => {
+                self.window_owned_by_fixture == Some(false)
+                    && self.x11_root_window_seen == Some(true)
+            }
+        };
         self.descriptor_valid
             && self.final_consumer_ready
             && self.event_log_valid
             && self.compositor_window_seen
             && self.cleanup_complete
+            && route_seen
             && self.runtime_backend.as_deref()
                 == Some(expected_backend(self.toolkit, self.display_route))
     }
@@ -140,6 +154,7 @@ mod tests {
             event_count: 1,
             event_log_sha256: None,
             compositor_window_seen: true,
+            window_owned_by_fixture: Some(true),
             x11_root_window_seen: None,
             cleanup_complete: true,
             limitation: None,
@@ -166,6 +181,27 @@ mod tests {
                 OsStr::new("fixtures/interaction_electron.js"),
             ],
         );
+    }
+
+    #[test]
+    fn a_route_is_admitted_only_where_it_was_seen_from_outside_the_fixture() {
+        let mut electron = preflight(FixtureToolkit::Electron, "ozone-wayland");
+        assert!(electron.admitted());
+        electron.window_owned_by_fixture = Some(false);
+        assert!(!electron.admitted());
+        electron.window_owned_by_fixture = None;
+        assert!(!electron.admitted());
+
+        let mut xwayland = preflight(FixtureToolkit::Xwayland, "xcb");
+        xwayland.display_route = DisplayRoute::Xwayland;
+        xwayland.window_owned_by_fixture = Some(false);
+        xwayland.x11_root_window_seen = Some(true);
+        assert!(xwayland.admitted());
+        xwayland.x11_root_window_seen = Some(false);
+        assert!(!xwayland.admitted());
+        xwayland.x11_root_window_seen = Some(true);
+        xwayland.window_owned_by_fixture = Some(true);
+        assert!(!xwayland.admitted());
     }
 
     #[test]

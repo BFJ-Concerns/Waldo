@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""Run the conformance campaign in a container that brings its own runtimes.
+
+The campaign's fixtures need GTK, Qt, Electron, wxWidgets and an X11
+bridge; a build machine need not have any of them. This builds Waldo on the
+host, builds an Arch Linux image holding what install-conformance-fixtures
+installs, boots it with systemd, and runs final-campaign there in a
+disposable Niri session, as the calling user, against this checkout. The
+evidence is written to the directory named, which must not exist yet.
+
+Needs Docker, Git, Python 3 and the Rust toolchain on the host, and runs
+as the user who owns the checkout. The container's root gets SYS_ADMIN,
+which systemd needs to manage the container's cgroups, and no device of
+the host's.
+"""
+
+import argparse
+import os
+from pathlib import Path
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+HERE = Path(__file__).resolve().parent
+REPOSITORY = HERE.parents[1]
+# Pinned, so a CARGO_TARGET_DIR elsewhere cannot leave the campaign running
+# binaries other than the ones just built.
+TARGET = REPOSITORY / "target"
+IMAGE_TAG = "waldo-conformance"
+BINARIES = ("waldod", "waldo-mcp", "waldo", "waldo-verification")
+CONTAINER_TMP = "/tmp/w"
+# A private staging directory beside the evidence directory is mounted
+# here, rather than the evidence directory's parent at its own path: the
+# parent may be the caller's home, and its own path may be /tmp, the
+# checkout or another path the container already mounts.
+EVIDENCE_MOUNT = Path("/evidence")
+USER = "conformance"
+
+
+class Refusal(Exception):
+    """A request this tool will not carry out, with the reason to print."""
+
+
+class Interrupted(Exception):
+    """SIGTERM or SIGINT arrived; raised so the container is still removed."""
+
+    def __init__(self, signum):
+        super().__init__(signum)
+        self.signum = signum
+
+
+def interrupt(signum, _frame):
+    raise Interrupted(signum)
+
+
+def parse_options(argv):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("evidence", type=Path,
+                        help="directory the campaign writes its evidence to; must not exist")
+    parser.add_argument("--refresh", action="store_true",
+                        help="rebuild the image from a freshly pulled base")
+    parser.add_argument("campaign_args", nargs="*", metavar="-- CAMPAIGN-OPTION",
+                        help="further final-campaign options, after --")
+    return parser.parse_args(argv)
+
+
+def git_directories():
+    """The checkout's Git directories, which a linked worktree keeps
+    outside it and the campaign reads to record the source commit."""
+    output = subprocess.run(
+        ["git", "-C", str(REPOSITORY), "rev-parse", "--absolute-git-dir", "--git-common-dir"],
+        check=True, capture_output=True, text=True).stdout.splitlines()
+    return [Path(REPOSITORY, path).resolve() for path in output]
+
+
+def read_only_mounts():
+    """The checkout and its Git directories, each mounted at its own path."""
+    read_only = {REPOSITORY}
+    for directory in git_directories():
+        if REPOSITORY not in directory.parents:
+            read_only.add(directory)
+    return sorted(read_only)
+
+
+def container_command(name, read_only, staging):
+    command = [
+        "docker", "run", "--detach", "--name", name,
+        "--cgroupns=private", "--cap-add", "SYS_ADMIN",
+        "--tmpfs", "/run", "--tmpfs", "/run/lock", "--tmpfs", "/tmp:exec",
+        "--shm-size", "1g", "--env", "container=docker",
+    ]
+    for path in read_only:
+        command += ["--volume", f"{path}:{path}:ro"]
+    command += ["--volume", f"{staging}:{EVIDENCE_MOUNT}"]
+    # Docker mounts the cgroup tree read-only; in the container's own
+    # namespace systemd may write it once remounted.
+    return command + [IMAGE_TAG, "sh", "-c",
+                      "mount -o remount,rw /sys/fs/cgroup && exec /usr/lib/systemd/systemd"]
+
+
+def campaign_command(evidence, campaign_args):
+    target = TARGET / "debug"
+    return [
+        str(target / "examples" / "gate-session"), f"{CONTAINER_TMP}/desktop",
+        str(target / "waldo-verification"), "final-campaign", str(evidence),
+        "--waldod", str(target / "waldod"),
+        "--mcp", str(target / "waldo-mcp"),
+        "--cli", str(target / "waldo"),
+        "--fixture-directory", str(REPOSITORY / "crates/waldo-verification/fixtures"),
+        "--corpus-directory", str(REPOSITORY / "crates/waldo-verification/corpus/v5"),
+        "--plugin-manifest", str(REPOSITORY / "plugins/waldo/.claude-plugin/plugin.json"),
+        "--python", "/usr/bin/python3",
+        *campaign_args,
+    ]
+
+
+def user_environment(uid):
+    runtime = f"/run/user/{uid}"
+    return {
+        "HOME": f"/home/{USER}",
+        "XDG_RUNTIME_DIR": runtime,
+        "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus",
+        "TMPDIR": CONTAINER_TMP,
+    }
+
+
+# Two builds: a target filter such as --example narrows every package named
+# beside it to that target, so one command would leave the binaries unbuilt.
+BUILD_COMMANDS = (
+    ["cargo", "build", "--locked", "--target-dir", str(TARGET),
+     "-p", "waldo-private-desktop", "--example", "gate-session"],
+    ["cargo", "build", "--locked", "--target-dir", str(TARGET),
+     "-p", "waldo-verification", "-p", "waldo-service", "-p", "waldo-mcp", "-p", "waldo-cli"],
+)
+
+
+def build_waldo():
+    for command in BUILD_COMMANDS:
+        subprocess.run(command, cwd=REPOSITORY, check=True)
+
+
+def build_image(refresh):
+    cache = ["--pull", "--no-cache"] if refresh else []
+    subprocess.run(["docker", "build", *cache, "-t", IMAGE_TAG, "-f", str(HERE / "Dockerfile"),
+                    str(REPOSITORY / "scripts")], check=True)
+
+
+def as_root(name, script, check=True, timeout=None):
+    return subprocess.run(["docker", "exec", name, "sh", "-c", script], check=check,
+                          timeout=timeout)
+
+
+def wait_until(name, script, what, timeout=60):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            if as_root(name, script, check=False, timeout=10).returncode == 0:
+                return
+        except subprocess.TimeoutExpired:
+            pass
+        time.sleep(1)
+    raise Refusal(f"the container's {what} was not ready within {timeout} seconds")
+
+
+def prepare_user(name, uid, gid):
+    """Adds the calling user's uid and gid to the container and starts its
+    systemd user manager, which the disposable desktop's scope needs."""
+    as_root(name, " && ".join([
+        f"(getent group {gid} >/dev/null || groupadd -g {gid} {USER})",
+        f"useradd -m -u {uid} -g {gid} {USER}",
+        f"loginctl enable-linger {USER}",
+    ]))
+    wait_until(name, f"test -S /run/user/{uid}/bus", "user manager")
+    as_root(name, f"install -d -m 700 -o {uid} -g {gid} {CONTAINER_TMP}")
+
+
+def run(options):
+    uid, gid = os.getuid(), os.getgid()
+    if uid == 0:
+        raise Refusal("run as the user who owns the checkout, not as root")
+    evidence = options.evidence.absolute()
+    if evidence.exists():
+        raise Refusal(f"{evidence} exists; name a directory the campaign can create")
+    evidence.parent.mkdir(parents=True, exist_ok=True)
+    build_waldo()
+    build_image(options.refresh)
+    staging = Path(tempfile.mkdtemp(prefix=f".{evidence.name}.", dir=evidence.parent))
+    try:
+        return run_container(options, staging / evidence.name, uid, gid)
+    finally:
+        collect_evidence(staging, evidence)
+
+
+def collect_evidence(staging, evidence):
+    """Moves what the campaign wrote out of its staging directory to the
+    directory the caller named, and removes the staging directory."""
+    written = staging / evidence.name
+    try:
+        if written.exists():
+            written.rename(evidence)
+        staging.rmdir()
+    except OSError as error:
+        print(f"conformance-container: the evidence was left in {staging}: {error}",
+              file=sys.stderr)
+
+
+def run_container(options, staged_evidence, uid, gid):
+    name = f"waldo-conformance-{uuid.uuid4().hex[:12]}"
+    try:
+        subprocess.run(container_command(name, read_only_mounts(), staged_evidence.parent),
+                       check=True, stdout=subprocess.DEVNULL)
+        wait_until(name, "systemctl is-system-running 2>/dev/null | grep -qE 'running|degraded'",
+                   "system manager")
+        prepare_user(name, uid, gid)
+        environment = []
+        for key, value in user_environment(uid).items():
+            environment += ["--env", f"{key}={value}"]
+        return subprocess.run(
+            ["docker", "exec", "--user", f"{uid}:{gid}", "--workdir", str(REPOSITORY),
+             *environment, name,
+             *campaign_command(EVIDENCE_MOUNT / staged_evidence.name, options.campaign_args)],
+        ).returncode
+    finally:
+        remove_container(name)
+
+
+def remove_container(name):
+    # A signal arriving during removal waits until the removal has finished.
+    blocked = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
+    try:
+        removal = subprocess.run(["docker", "rm", "--force", name], stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.PIPE, text=True)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
+    if removal.returncode and "No such container" not in removal.stderr:
+        print(f"conformance-container: container {name} was not removed: "
+              f"{removal.stderr.strip()}; remove it with docker rm --force {name}",
+              file=sys.stderr)
+
+
+def main(argv=None):
+    options = parse_options(sys.argv[1:] if argv is None else argv)
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(signum, interrupt)
+    try:
+        status = run(options)
+    except Interrupted as interruption:
+        print(f"conformance-container: stopped by {signal.Signals(interruption.signum).name}",
+              file=sys.stderr)
+        return 128 + interruption.signum
+    except Refusal as refusal:
+        print(f"conformance-container: {refusal}", file=sys.stderr)
+        return 2
+    except subprocess.CalledProcessError as error:
+        print(f"conformance-container: {shlex.join(map(str, error.cmd))} exited {error.returncode}",
+              file=sys.stderr)
+        return 1
+    print(f"Campaign evidence: {options.evidence.absolute()}", file=sys.stderr)
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())

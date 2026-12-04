@@ -41,7 +41,6 @@
     let selection = "Alpha";
     let pointerOrigin = null;
     let dragged = false;
-    let inputOrigin = { x: null, y: null };
 
     function atomicJson(target, value) {
       const temporary = `${target}.tmp`;
@@ -56,6 +55,14 @@
         const bounds = element.getBoundingClientRect();
         return { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height };
       };
+      // Inside the white border: the area painted in the seeded colour.
+      const paintedRect = element => {
+        const bounds = element.getBoundingClientRect();
+        return {
+          x: bounds.x + element.clientLeft, y: bounds.y + element.clientTop,
+          width: element.clientWidth, height: element.clientHeight,
+        };
+      };
       atomicJson(statePath, {
         descriptor,
         runtime_backend: "ozone-wayland",
@@ -69,9 +76,7 @@
         selection,
         counters,
         target_geometry: {
-          screen_x: inputOrigin.x,
-          screen_y: inputOrigin.y,
-          surface: targetRect(surface),
+          surface: paintedRect(surface),
           entry: targetRect(entry),
         },
       });
@@ -130,11 +135,7 @@
       }
       record("pointer_moved", "interaction-surface", { x: event.offsetX, y: event.offsetY });
     });
-    document.addEventListener("pointermove", event => {
-      inputOrigin.x = event.screenX - event.clientX;
-      inputOrigin.y = event.screenY - event.clientY;
-      writeState();
-    }, { capture: true });
+    new ResizeObserver(() => writeState()).observe(document.body);
     surface.addEventListener("pointerdown", event => {
       pointerOrigin = { x: event.clientX, y: event.clientY };
       dragged = false;

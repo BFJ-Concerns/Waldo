@@ -301,6 +301,30 @@ pub(crate) struct ToolObservation {
     pub(crate) accessibility: Vec<Value>,
 }
 
+#[cfg(test)]
+impl ToolObservation {
+    /// An observation delivering `image` as its model image, covering the
+    /// desktop's logical rectangle at `origin` of `size`.
+    pub(crate) fn of_image(image: image::RgbaImage, origin: (f64, f64), size: (f64, f64)) -> Self {
+        let (width, height) = image.dimensions();
+        Self {
+            id: 1,
+            source: Value::Null,
+            source_pixels: PixelSize { width, height },
+            model_pixels: PixelSize { width, height },
+            logical_origin: FloatPoint {
+                x: origin.0,
+                y: origin.1,
+            },
+            logical_width: size.0,
+            logical_height: size.1,
+            image: DynamicImage::ImageRgba8(image),
+            image_digest: String::new(),
+            accessibility: Vec::new(),
+        }
+    }
+}
+
 impl ToolObservation {
     pub(crate) fn model_dimensions(&self) -> (u32, u32) {
         (self.model_pixels.width, self.model_pixels.height)
@@ -309,13 +333,6 @@ impl ToolObservation {
     pub(crate) fn model_to_logical_point(&self, x: u32, y: u32) -> (f64, f64) {
         let point = model_to_logical(self, x, y);
         (point.x, point.y)
-    }
-
-    pub(crate) fn logical_centre(&self) -> (f64, f64) {
-        (
-            self.logical_origin.x + self.logical_width / 2.0,
-            self.logical_origin.y + self.logical_height / 2.0,
-        )
     }
 
     pub(crate) fn largest_colour_region(
