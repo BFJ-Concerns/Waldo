@@ -361,8 +361,7 @@ fn run_recoverable(
         vec![clipboard_offer(&[("", b"invalid")])],
         Vec::new(),
     )?;
-    let invalid_refused =
-        first_status(&invalid) == "failed" && clipboard_inventory(&seat)? == atomic_inventory;
+    let invalid_refused = refused(&invalid) && clipboard_inventory(&seat)? == atomic_inventory;
     write_stage(&options.evidence_directory, "invalid_offer_refused")?;
 
     let utf8 = format!("Grüße £ {:x}", options.seed);
@@ -407,7 +406,7 @@ fn run_recoverable(
         )],
         Vec::new(),
     )?;
-    let over_refused = first_status(&over) == "failed"
+    let over_refused = refused(&over)
         && read_digest(
             &mut harness.mcp,
             &mut clipboard_observation_id,
@@ -1013,15 +1012,25 @@ impl CleanupContext<'_> {
                     .ok_or("successful cleanup Stop exceeded verifier deadline")?;
             }
             CleanupExit::StopAfterFailure => {
+                // A well-formed action that fails once dispatched: a value
+                // the request's validation can reject never runs at all.
                 let failed = act_chained(
                     &mut harness.mcp,
                     &mut observation_id,
-                    vec![clipboard_write("", b"invalid")],
+                    vec![json!({
+                        "type": "clipboard_read",
+                        "mime_type": format!("application/x-waldo-cleanup-absent-{label}"),
+                    })],
                     Vec::new(),
                 )?;
-                if first_status(&failed) != "failed"
-                    || clipboard_inventory(self.seat)? != provisional
-                {
+                if first_status(&failed) != "failed" {
+                    return Err(format!(
+                        "reading a MIME type the clipboard does not offer was not a failed action: {}",
+                        first_status(&failed)
+                    )
+                    .into());
+                }
+                if clipboard_inventory(self.seat)? != provisional {
                     return Err("failed guarded action changed the provisional clipboard".into());
                 }
                 harness
@@ -1369,6 +1378,14 @@ fn result(response: &Value) -> &Value {
     &response["result"]["structuredContent"]["result"]
 }
 
+/// Whether an Act carrying one invalid value was refused: as a request,
+/// before anything was dispatched, or as an action that failed.
+fn refused(response: &Value) -> bool {
+    let refused_before_dispatch = response["result"]["isError"] == true
+        && response["result"]["structuredContent"]["error"]["code"] == "invalid_request";
+    refused_before_dispatch || first_status(response) == "failed"
+}
+
 fn first_status(response: &Value) -> &str {
     result(response)["receipts"][0]["status"]
         .as_str()
@@ -1520,6 +1537,23 @@ fn path_text(path: &Path) -> Result<&str, Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    #[test]
+    fn an_invalid_value_is_refused_before_dispatch_or_as_a_failed_action() {
+        let request = json!({"result": {"isError": true, "structuredContent": {
+            "type": "error", "error": {"code": "invalid_request"}}}});
+        let action = json!({"result": {"structuredContent": {"result": {
+            "receipts": [{"index": 0, "status": "failed"}]}}}});
+        let other_error = json!({"result": {"isError": true, "structuredContent": {
+            "type": "error", "error": {"code": "backend_failure"}}}});
+        let executed = json!({"result": {"structuredContent": {"result": {
+            "receipts": [{"index": 0, "status": "executed"}]}}}});
+
+        assert!(super::refused(&request));
+        assert!(super::refused(&action));
+        assert!(!super::refused(&other_error));
+        assert!(!super::refused(&executed));
+    }
 
     use super::{
         accepted_application_outcome, is_pre_dispatch_focus_changed, masked_paste_delivered,
