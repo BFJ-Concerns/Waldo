@@ -65,8 +65,9 @@ skill's JSON examples to the schema.
   on the live one, and acts there only on their word, as where no private
   desktop starts. Where it is not, or that Query fails, the agent reports
   what Waldo said of each desktop and neither offers the live desktop nor
-  moves there on a word given in advance, because the program would exit
-  at start there as well. The same check comes before the live desktop
+  moves there on a word given in advance, because nothing shows the
+  program would run there: where the live desktop has no X11 it would exit
+  at start, and a failed Query shows nothing either way. The same check comes before the live desktop
   where no private desktop started and the task needs such a program.
 - **Where a private desktop ends.** A private desktop can end while a task
   still needs it: its compositor stops, the operator ends it, or it goes
