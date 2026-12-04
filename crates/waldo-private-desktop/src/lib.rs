@@ -32,7 +32,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-mod compositor;
 mod display;
 mod runtime;
 
@@ -53,6 +52,10 @@ pub struct Prerequisite {
 /// windowed backend on an X display that exists only in memory, so that the
 /// nested session has an output without drawing on a real one.
 pub const PREREQUISITES: &[Prerequisite] = &[
+    Prerequisite {
+        program: "python3",
+        purpose: "supervising the desktop even if its controller exits",
+    },
     Prerequisite {
         program: "niri",
         purpose: "the private desktop's compositor",

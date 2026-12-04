@@ -12,6 +12,7 @@ use std::{
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::Rgb;
+use waldo_endpoints::DesktopEndpoints;
 use waldo_private_desktop::{DesktopSpec, PREREQUISITES, PrivateDesktop};
 use waldo_protocol::{
     ActRequest, ActResult, Action, ActionOutput, ClientId, ClientMessage, DesktopId,
@@ -20,6 +21,10 @@ use waldo_protocol::{
     SCHEMA_MAJOR_VERSION, ServerMessage, SourceSelector, WorkspaceOperation,
 };
 use waldo_socket::{ControllerClient, read_message, write_message};
+
+#[path = "common/x11_files.rs"]
+mod x11_files;
+use x11_files::X11File;
 
 const PROBE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -776,6 +781,29 @@ async fn real_backends_address_three_nested_desktops_independently() {
     assert!(app_a.0.try_wait().unwrap().is_none());
     assert!(app_c.0.try_wait().unwrap().is_none());
 
+    let desktop_root = root.0.join("desktops");
+    let remaining: Vec<_> = fs::read_dir(&desktop_root)
+        .unwrap()
+        .map(|entry| {
+            let ipc = fs::read_dir(entry.unwrap().path())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| {
+                    path.file_name()
+                        .unwrap()
+                        .as_encoded_bytes()
+                        .starts_with(b"niri.")
+                        && path
+                            .extension()
+                            .is_some_and(|extension| extension == "sock")
+                })
+                .expect("nested Niri IPC socket");
+            X11File::for_desktop(&DesktopEndpoints::new(PathBuf::new(), ipc, String::new()))
+        })
+        .collect();
+    assert_eq!(remaining.len(), 2);
+    let ambient_x11 = X11File::for_desktop(ambient.endpoints());
+
     // A SIGKILL bypasses the daemon's orderly shutdown. The runtime
     // supervisor still has to close its remaining private desktops.
     daemon.0.kill().unwrap();
@@ -785,14 +813,17 @@ async fn real_backends_address_three_nested_desktops_independently() {
     eventually(
         "private runtime directories and detached applications to go",
         || {
-            let root_is_empty = fs::read_dir(root.0.join("desktops"))
-                .unwrap()
-                .next()
-                .is_none();
+            let root_is_empty = fs::read_dir(&desktop_root).unwrap().next().is_none();
             (root_is_empty && process_gone(pid_a) && process_gone(pid_c)).then_some(())
         },
     )
     .await;
+    for file in remaining.iter().flatten() {
+        assert!(!file.remains(), "left {}", file.path.display());
+    }
+    for file in ambient_x11 {
+        assert!(file.remains(), "removed {}", file.path.display());
+    }
     assert!(ambient_app.0.try_wait().unwrap().is_none());
     assert!(ambient.endpoints().connect_wayland().is_ok());
     assert_eq!(ambient.end(), None);

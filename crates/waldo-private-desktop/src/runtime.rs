@@ -11,8 +11,7 @@ use std::{
 };
 
 use crate::{
-    DesktopSpec, FOREIGN_DESKTOP_VARIABLES, StartError, USER_DIRECTORY_OVERRIDES,
-    compositor::Compositor, display,
+    DesktopSpec, FOREIGN_DESKTOP_VARIABLES, StartError, USER_DIRECTORY_OVERRIDES, display,
 };
 use niri_ipc::{Reply, Response};
 use waldo_endpoints::DesktopEndpoints;
@@ -41,7 +40,6 @@ static NEXT_SCOPE: AtomicU64 = AtomicU64::new(1);
 pub(super) struct Runtime {
     directory: PathBuf,
     scope: String,
-    compositor: Option<Compositor>,
     bus: Option<Child>,
     supervisor: Option<(Child, ChildStdin)>,
 }
@@ -57,7 +55,6 @@ impl Runtime {
         Self {
             directory,
             scope: format!("waldo-desktop-{}.scope", runtime_identifier()),
-            compositor: None,
             bus: None,
             supervisor: None,
         }
@@ -76,13 +73,15 @@ impl Runtime {
                 "--quiet",
                 "--unit",
                 &self.scope.replace(".scope", "-supervisor.scope"),
-                "sh",
+                "python3",
+                "-I",
                 "-c",
-                include_str!("supervise.sh"),
-                "waldo-desktop-supervisor",
+                include_str!("supervise.py"),
             ])
             .arg(&self.directory)
             .arg(&self.scope)
+            .args(USER_DIRECTORY_OVERRIDES)
+            .arg("--")
             .arg(program)
             .args(arguments);
         // systemd-run needs the user's runtime directory to reach its
@@ -117,15 +116,19 @@ impl Runtime {
     }
 
     fn start_scope_process(&mut self) -> Result<(), StartError> {
+        self.send_to_supervisor(b"start\n")?;
+        self.wait_for("desktop supervisor", |runtime| {
+            runtime.directory.join("scope-ready").exists().then_some(())
+        })
+    }
+
+    fn send_to_supervisor(&mut self, message: &[u8]) -> Result<(), StartError> {
         self.supervisor
             .as_mut()
             .unwrap()
             .1
-            .write_all(b"start\n")
-            .map_err(|error| process_error("desktop supervisor", error))?;
-        self.wait_for("desktop supervisor", |runtime| {
-            runtime.directory.join("scope-ready").exists().then_some(())
-        })
+            .write_all(message)
+            .map_err(|error| process_error("desktop supervisor", error))
     }
 
     fn start_processes(&mut self, spec: &DesktopSpec) -> Result<DesktopEndpoints, StartError> {
@@ -162,19 +165,7 @@ impl Runtime {
 
         let config = self.directory.join("niri.kdl");
         fs::write(&config, NIRI_CONFIG).map_err(|error| process_error("niri", error))?;
-        // Compare lock timestamps with a filesystem timestamp taken before
-        // starting Niri. Filesystem clocks can have coarser precision.
-        let started = fs::metadata(&config)
-            .and_then(|info| info.modified())
-            .map_err(|error| process_error("niri", error))?;
-        let mut niri = self.scoped_command("niri");
-        niri.arg("--config")
-            .arg(config)
-            .env("DISPLAY", format!(":{display}"))
-            .env("XAUTHORITY", authority)
-            .env("WINIT_UNIX_BACKEND", "x11")
-            .env("WINIT_X11_SCALE_FACTOR", "1");
-        self.compositor = Some(Compositor::new(self.spawn_scoped(niri, "niri")?, started));
+        self.send_to_supervisor(format!("{display}\n").as_bytes())?;
         let (wayland, ipc) = self.wait_for("niri", |runtime| {
             let wayland = runtime.socket("wayland-", "")?;
             let ipc = runtime.socket("niri.", ".sock")?;
@@ -230,9 +221,11 @@ impl Runtime {
     }
 
     pub(super) fn is_running(&mut self) -> bool {
-        self.compositor
-            .as_ref()
-            .is_none_or(|compositor| matches!(compositor.exit_status(), Ok(None)))
+        !self.directory.join("niri-exit").exists()
+            && self
+                .supervisor
+                .as_mut()
+                .is_some_and(|(supervisor, _)| matches!(supervisor.try_wait(), Ok(None)))
             && self
                 .bus
                 .as_mut()
@@ -346,10 +339,8 @@ impl Runtime {
                     format!("desktop supervisor exited with {status}"),
                 ));
             }
-            if let Some(compositor) = &self.compositor
-                && let Some(status) = compositor
-                    .exit_status()
-                    .map_err(|error| process_error("niri", error))?
+            if let Ok(status) = fs::read_to_string(self.directory.join("niri-exit"))
+                && !status.is_empty()
             {
                 return Err(process_error("niri", status));
             }
@@ -401,12 +392,9 @@ impl Runtime {
 
     fn close(&mut self) -> Option<String> {
         let (mut supervisor, keep_open) = self.supervisor.take()?;
-        if let Some(compositor) = &self.compositor {
-            compositor.request_stop();
-        }
         drop(keep_open);
         let stopped = supervisor.wait();
-        let mut limitation = match stopped {
+        let limitation = match stopped {
             Ok(status) if status.success() => None,
             Ok(status) => Some(format!(
                 "the private desktop's supervisor exited with {status}"
@@ -415,18 +403,6 @@ impl Runtime {
                 "could not wait for the private desktop's supervisor: {error}"
             )),
         };
-        if let Some(mut compositor) = self.compositor.take() {
-            if limitation.is_some() {
-                compositor.kill();
-            }
-            if let Err(error) = compositor.finish(limitation.is_none()) {
-                let detail = format!("could not finish the private desktop's compositor: {error}");
-                limitation = Some(match limitation {
-                    Some(earlier) => format!("{earlier}; {detail}"),
-                    None => detail,
-                });
-            }
-        }
         if let Some(mut bus) = self.bus.take() {
             if limitation.is_some() {
                 let _ = bus.kill();
