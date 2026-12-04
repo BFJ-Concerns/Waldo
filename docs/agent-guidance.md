@@ -269,34 +269,49 @@ to the schema.
   attempts to restore the previous offer when it finishes, including after
   a failed paste. The receipt reports a restoration failure. On the live
   desktop a clipboard manager or another clipboard watcher can copy the
-  text while it is on offer. An `executed` receipt means Waldo found the
-  expected value in the focused field and restored the previous offer.
-  A `failed` paste receipt means Waldo stopped before sending the chord.
-  The text can be sent again once the cause is gone, as it can after a
-  pre-dispatch Act error. With `automatic`, a refusal from the paste route
-  before it acted lets Waldo try typing with the keyboard. An `indeterminate` receipt
-  means the paste or the clipboard restoration could not be confirmed.
-  The text may already be in the field. The batch stops there, and
-  `automatic` does not go on to type the text.
+  text while it is on offer. `automatic` can paste too, so the agent reads
+  a text action sent by either route this way. `automatic` first tries
+  accessibility text entry; where that could not run, it pastes if it could
+  read the focused field, and so can check the paste afterwards, and
+  otherwise types with the keyboard, trying the other of the two only where
+  the first refused before sending anything. An `executed` receipt means
+  Waldo found the expected value in the focused field and restored the
+  previous offer. A `failed` paste receipt means Waldo stopped before
+  sending the chord. The text can be sent again once the cause is gone, as
+  it can after a pre-dispatch Act error. A `failed` receipt whose error
+  code is `focus_changed` means focus moved while the action ran, to
+  another window or off the field Waldo had read, before the clipboard was
+  replaced: nothing was sent, `automatic` tries no other route, and the
+  agent observes again and puts focus back where the text belongs before
+  sending it again. An `indeterminate` receipt means the paste or the
+  clipboard restoration could not be confirmed. The text may already be in
+  the field. The batch stops there, and `automatic` does not go on to type
+  the text.
 - **What an unconfirmed paste establishes.** Readback goes through
-  accessibility alone. Waldo has to know which element has focus, from the
-  agent's latest observation taken with `include_accessibility` or from an
-  accessibility `focus` operation earlier in the batch, and that element has
-  to be an editable field that lets its text be read. A terminal, a canvas,
-  a password field, a field whose text would pass 512 characters and a
-  window whose elements were not read all yield `indeterminate` however the
-  paste went. When the paste times out, the receipt’s error describes the
+  accessibility alone. Waldo finds the element that has focus as the action
+  runs, however focus got there, so the agent need not observe with
+  `include_accessibility` first; that element has to be an editable field
+  that lets its text be read. A terminal, a canvas, a password field, a
+  field whose text would pass 512 characters and a window with no
+  accessibility tree all yield `indeterminate` from `clipboard_paste`
+  however the paste went. `automatic` types into them rather than paste,
+  and pastes with nothing to read back only where the keyboard cannot type
+  the text. When the paste times out, the receipt’s error describes the
   missing evidence. A message that nothing took the text from the clipboard
   means the application did not
   paste before the deadline; where a clipboard manager reads every change,
   it takes the text whatever the application does, so the message does not
   come and its absence shows nothing. That the focused text could not be
   read back means something took the text and Waldo had no field it could
-  read. That the expected text was not confirmed means Waldo read the field
+  read; the message ends with the reason. Where the reason is that the text
+  equals the selection it replaces, the field holds the intended text
+  whether or not the paste arrived, and the agent sends nothing again. That
+  the expected text was not confirmed means Waldo read the field
   before the paste, worked out the value the paste should leave, and did not
   find exactly that value there before the deadline. It does not show that
   the field holds something else, nor that Waldo read the field after the
-  paste: moved focus, a field that stopped being readable or passed 512
+  paste: focus that moved once the chord was sent, a field that stopped
+  being readable or passed 512
   characters, an application that changed the text as it took it, and a
   paste that never arrived all produce it.
 - **Checking the destination before sending the text again.** A paste puts
@@ -306,7 +321,11 @@ to the schema.
   on the receipt alone. It reads what the field holds from the field's
   `text` or `value` in an accessibility observation, from the frame, or from
   something the application keeps off the screen, and compares that with
-  what the field held before. Where the text is there once, where the edit
+  what the field held before. An observation carries only the first 512
+  characters of a field's text, so an edit beyond them, such as text added
+  at the end of a longer field, leaves that text reading as it did: the
+  agent takes a field as unchanged only on evidence that reaches the place
+  of the edit. Where the text is there once, where the edit
   belonged, it sends the actions that were to follow the paste in a new
   batch. Where the field is as it was, it pastes again once the caret or
   selection is where the edit belongs, or uses the `virtual_keyboard` route

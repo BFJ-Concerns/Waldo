@@ -1,0 +1,83 @@
+"""Two labelled fields and a key sink, recording what each holds or was typed.
+
+Field A has focus when the window opens. Every change rewrites the record,
+a JSON object at the path given, so a test reads where text arrived.
+"""
+
+import json
+from pathlib import Path
+import sys
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, Gtk
+
+
+record = Path(sys.argv[1])
+state = {"a": "alpha", "b": "", "activated": "", "typed": ""}
+
+
+def save():
+    record.write_text(json.dumps(state))
+
+
+def labelled(widget, label):
+    widget.update_property([Gtk.AccessibleProperty.LABEL], [label])
+    return widget
+
+
+def activate(app):
+    window = Gtk.ApplicationWindow(application=app, title="Waldo text entry probe")
+    window.set_default_size(420, 320)
+    column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=24)
+    column.set_margin_top(24)
+    column.set_margin_start(24)
+    column.set_margin_end(24)
+
+    first = labelled(Gtk.Entry(text=state["a"]), "Waldo field A")
+    second = labelled(Gtk.Entry(), "Waldo field B")
+    for key, entry in (("a", first), ("b", second)):
+
+        def changed(entry, key=key):
+            state[key] = entry.get_text()
+            save()
+
+        entry.connect("changed", changed)
+
+    def activated(entry):
+        state["activated"] = entry.get_text()
+        save()
+
+    second.connect("activate", activated)
+
+    sink = labelled(Gtk.DrawingArea(), "Waldo key sink")
+    sink.set_content_height(60)
+    sink.set_focusable(True)
+    click = Gtk.GestureClick()
+    click.connect("pressed", lambda *_: sink.grab_focus())
+    sink.add_controller(click)
+    keys = Gtk.EventControllerKey()
+
+    def key_pressed(_controller, keyval, _keycode, _modifiers):
+        code = Gdk.keyval_to_unicode(keyval)
+        if code:
+            state["typed"] += chr(code)
+            save()
+        return True
+
+    keys.connect("key-pressed", key_pressed)
+    sink.add_controller(keys)
+
+    for widget in (first, second, sink):
+        column.append(widget)
+    window.set_child(column)
+    window.present()
+    first.grab_focus()
+    save()
+
+
+app = Gtk.Application(application_id="org.example.WaldoTextEntryProbe")
+app.connect("activate", activate)
+app.run([])

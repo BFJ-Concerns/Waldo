@@ -84,6 +84,7 @@ impl DesktopBackends {
         });
         let executor: Arc<dyn ActionExecutor> = Arc::new(DesktopActionExecutor::initialise(
             endpoints,
+            Arc::clone(&inspector),
             accessibility.as_ref().map(Arc::clone),
             active_layout,
             settings,
