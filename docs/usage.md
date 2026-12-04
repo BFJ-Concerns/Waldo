@@ -63,6 +63,41 @@ MCP `tools/list` gives each tool's input schema. `waldo schema` prints the
 complete versioned protocol schema without connecting to a controller, and is
 the authority on every action and predicate variant.
 
+### Other MCP clients
+
+An MCP client without a Waldo plugin connects by launching `waldo-mcp`, with
+no arguments, as a stdio server. It reaches the controller on the socket
+`WALDO_SOCKET_PATH` names, or the default one (see
+[Configuration](configuration.md)), and the client's own approval policy
+governs each tool call.
+
+The server speaks MCP 2026-07-28 and, beside it, the earlier revisions
+2024-11-05, 2025-03-26, 2025-06-18 and 2025-11-25:
+
+- A 2026-07-28 request carries `io.modelcontextprotocol/protocolVersion` and
+  `io.modelcontextprotocol/clientCapabilities` in `params._meta`, and needs
+  no handshake. `server/discover` returns the supported version, the
+  server's capabilities and the driving guidance as `instructions`. A
+  request naming another version is refused with `-32022` and the supported
+  list.
+- A request without that metadata is served under an earlier revision once
+  the client has sent `initialize`, with its `protocolVersion`,
+  `capabilities` and `clientInfo`, and then `notifications/initialized`.
+  Until then every request but `initialize` and `ping` is refused with
+  `-32602`. The `initialize` result carries the same instructions.
+
+The instructions are the driving guidance a client without the plugin gets:
+which desktop to work on, how to launch programs onto a private desktop and
+what to do when one ends. They name the `desktop-control` skill, which
+carries the rest; [Guidance for driving agents](agent-guidance.md) gives the
+same facts for a reader.
+
+`notifications/cancelled` naming a running `act` stops its batch as `stop`
+does, releasing the session's driving lease, and that `act` is never
+answered; a cancelled `observe` or `query` is not answered either. When the
+client closes the server's standard input, the server answers nothing more
+and closes its controller connection, which ends any batch still running.
+
 ## Command-line client
 
 `waldo` speaks the same protocol as the MCP server. Run
