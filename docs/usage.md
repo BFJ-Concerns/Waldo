@@ -35,9 +35,15 @@ A completed batch with an inconclusive application outcome is successful.
   [Other MCP clients](#other-mcp-clients), where under 2026-07-28 each
   request is a caller of its own and so starts a new desktop. An agent sends
   `private` once and names the desktop by its `desktop_id` from then on.
-- `{"type":"existing","desktop_id":N}` is a desktop Query listed, by its
-  identifier. It never starts a desktop; an identifier the controller no
-  longer serves is refused with `unknown_desktop`.
+- `{"type":"existing","desktop_id":"rampant-badger"}` is a desktop Query
+  listed, by its identifier. It never starts a desktop; an identifier the
+  controller no longer serves is refused with `unknown_desktop`.
+
+A desktop identifier is a code of two words joined by a hyphen, an adjective
+then a noun, such as `rampant-badger`, so that an agent can give it back
+exactly and an operator can type it without copying. The controller writes
+it in lower case and reads it in any letter case; anything that is not two
+words from its lists is refused as an invalid request.
 
 A request that names none is about the caller's own private desktop, as
 `{"type":"private"}` is, so a session works on a private desktop of its own
@@ -47,9 +53,12 @@ desktop its observation was taken on.
 Every Query result and observation carries the `desktop_id` it describes,
 and Query's `desktops` lists every desktop the controller serves, the live
 one included, each with its `kind`, its `owner` connection and the
-connection driving it. Each run of the controller numbers its desktops
-from a randomly drawn starting point, so in practice an identifier kept from
-an earlier run names no desktop. A private desktop outlasts a Stop and the end of its owner's
+connection driving it, in the order the desktops were opened. Each run of
+the controller draws its desktops' codes at random and never gives two of
+its desktops the same one. An identifier kept from an earlier run names a
+desktop of a later run only by chance: about one in 270,000 for each
+desktop that run serves, and otherwise it is refused with
+`unknown_desktop`. A private desktop outlasts a Stop and the end of its owner's
 connection, so its `desktop_id` keeps naming it until it ends. The MCP
 server keeps one connection to the controller and, if that connection
 fails, opens a new one at the next tool call.
@@ -355,6 +364,11 @@ A request document you kept under an earlier major may need changing before
 the CLI replays it as it first ran. Each major says here what it changed and
 what to do:
 
+- **Major 5** makes a desktop identifier a code of two words, such as
+  `rampant-badger`, where major 4 took a number. A kept document that names
+  a desktop by number named one of a controller run that has since ended,
+  so no number has a code to replace it with: Query again and use the
+  `desktop_id` the result gives.
 - **Major 4** limits pointer path durations and wait timeouts to 60,000
   milliseconds, matching the existing drag limit. For a longer path, divide
   it into successive actions of at most 60,000 milliseconds. For a longer

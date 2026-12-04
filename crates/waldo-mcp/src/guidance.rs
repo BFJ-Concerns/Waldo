@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 pub(crate) const SERVER_INSTRUCTIONS: &str = concat!(
     "Waldo observes and operates applications on a Niri machine: on a private desktop it runs for you, drawing nothing on the operator's screen, or on their live desktop. ",
     "Before driving, load the desktop-control skill; if you have none, read the MCP resource `skill://desktop-control/SKILL.md` from this server, or have the operator attach it. ",
-    r#"Name the desktop in every query and observe: {"type":"private"} once, in your first query, to start your private desktop; then {"type":"existing","desktop_id":N} with the `desktop_id` returned, as `private` again can start another, empty one; {"type":"live"} only for what the operator already has open there. "#,
+    r#"Name the desktop in every query and observe: {"type":"private"} once, in your first query, to start your private desktop; then {"type":"existing","desktop_id":"ID"} with the `desktop_id` returned, as `private` again can start another, empty one; {"type":"live"} only for what the operator already has open there. "#,
     "`capabilities.x11` in a Query answers only for the desktop queried: where yours lacks X11 that a program needs, Query the live desktop and offer it only if that shows X11 available. ",
     "Yours starts empty: launch each application into it from the shell with `waldo launch <desktop_id> -- <command>`, and close all you opened when the task is done. ",
     "The program's `HOME` is the desktop's own, empty, deleted with it and without the operator's settings or logins: reach their files by full path and save what must last outside it. ",
@@ -250,7 +250,7 @@ mod tests {
             // Where the rest of the guidance is.
             "read the MCP resource `skill://desktop-control/SKILL.md` from this server",
             // A private desktop is started once and named by its identifier.
-            r#"then {"type":"existing","desktop_id":N} with the `desktop_id` returned"#,
+            r#"then {"type":"existing","desktop_id":"ID"} with the `desktop_id` returned"#,
             "`private` again can start another, empty one",
             "answers only for the desktop queried",
             "The program's `HOME` is the desktop's own, empty, deleted with it and without the operator's settings or logins: reach their files by full path and save what must last outside it.",

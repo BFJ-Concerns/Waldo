@@ -702,7 +702,7 @@ fn unclaimed_desktop_end_report(
     desktop_id: DesktopId,
     ended: Result<ServerMessage, TransportError>,
 ) -> Option<String> {
-    let desktop = desktop_id.get();
+    let desktop = &desktop_id;
     match ended {
         Ok(ServerMessage::DesktopEnded { result, .. }) => {
             result.cleanup_limitation.map(|limitation| {
@@ -797,7 +797,7 @@ mod tests {
 
     #[test]
     fn an_unclaimed_desktop_end_is_reported_as_far_as_it_is_known() {
-        let desktop_id = DesktopId::new(7);
+        let desktop_id = DesktopId::from_index(7).unwrap();
         let ended = |cleanup_limitation: Option<&str>| {
             Ok(ServerMessage::DesktopEnded {
                 request_id: RequestId::new(2),

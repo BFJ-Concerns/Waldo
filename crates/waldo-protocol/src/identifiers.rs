@@ -1,7 +1,9 @@
-use std::{error::Error, fmt};
+use std::{borrow::Cow, error::Error, fmt, str::FromStr};
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::desktop_code_words::{ADJECTIVES, NOUNS};
 
 /// Reserved client-supplied value retained for wire compatibility.
 ///
@@ -98,13 +100,6 @@ numeric_identifier!(
     DrivingSessionId
 );
 numeric_identifier!(
-    /// Identity for one desktop the controller serves — the live desktop or
-    /// a private one — assigned by the controller and never reused while it
-    /// runs. Which desktop is the live one is a fact Query reports, never a
-    /// property of the number.
-    DesktopId
-);
-numeric_identifier!(
     /// Session-local identity for one captured desktop observation, assigned
     /// by the controller.
     ObservationId
@@ -118,6 +113,132 @@ numeric_identifier!(
     /// Stable Niri identity for one workspace during the compositor session.
     WorkspaceId
 );
+
+/// Identity for one desktop the controller serves — the live desktop or a
+/// private one — assigned by the controller and never reused while it runs.
+///
+/// On the wire it is a code of two words joined by a hyphen, an adjective
+/// then a noun, such as `rampant-badger`: short enough for an agent to give
+/// back exactly and for an operator to type from sight. A code is read in
+/// any letter case and always written in lower case. Which desktop is the
+/// live one is a fact Query reports, never a property of the code.
+#[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct DesktopId(u32);
+
+impl DesktopId {
+    /// How many distinct desktop codes there are.
+    pub const CODES: u32 = (ADJECTIVES.len() * NOUNS.len()) as u32;
+
+    /// The code numbered `index`, counting from zero below [`Self::CODES`];
+    /// `None` past the last.
+    pub const fn from_index(index: u32) -> Option<Self> {
+        if index < Self::CODES {
+            Some(Self(index))
+        } else {
+            None
+        }
+    }
+
+    /// This code's number, below [`Self::CODES`].
+    pub const fn index(self) -> u32 {
+        self.0
+    }
+
+    fn words(self) -> (&'static str, &'static str) {
+        let nouns = NOUNS.len() as u32;
+        (
+            ADJECTIVES[(self.0 / nouns) as usize],
+            NOUNS[(self.0 % nouns) as usize],
+        )
+    }
+}
+
+impl fmt::Display for DesktopId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (adjective, noun) = self.words();
+        write!(formatter, "{adjective}-{noun}")
+    }
+}
+
+impl fmt::Debug for DesktopId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "DesktopId({self})")
+    }
+}
+
+impl FromStr for DesktopId {
+    type Err = InvalidDesktopId;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let invalid = || InvalidDesktopId(value.to_owned());
+        let (adjective, noun) = value.split_once('-').ok_or_else(invalid)?;
+        let position = |list: &[&str], word: &str| {
+            list.iter()
+                .position(|candidate| candidate.eq_ignore_ascii_case(word))
+        };
+        let adjective = position(&ADJECTIVES, adjective).ok_or_else(invalid)?;
+        let noun = position(&NOUNS, noun).ok_or_else(invalid)?;
+        Ok(Self((adjective * NOUNS.len() + noun) as u32))
+    }
+}
+
+impl Serialize for DesktopId {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for DesktopId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Cow::<str>::deserialize(deserializer)?;
+        value.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+impl JsonSchema for DesktopId {
+    fn schema_name() -> Cow<'static, str> {
+        "DesktopId".into()
+    }
+
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "pattern": DESKTOP_CODE_PATTERN,
+            "examples": ["rampant-badger"],
+        })
+    }
+}
+
+/// The shape every desktop code has; the words themselves are checked
+/// against the controller's lists when the code is read.
+const DESKTOP_CODE_PATTERN: &str = "^[A-Za-z]+-[A-Za-z]+$";
+
+/// A desktop identifier was not two words of the desktop code lists joined
+/// by a hyphen.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InvalidDesktopId(String);
+
+impl fmt::Display for InvalidDesktopId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{:?} is not a desktop identifier, which is two words joined by a hyphen, such as rampant-badger",
+            self.0
+        )
+    }
+}
+
+impl Error for InvalidDesktopId {}
 
 macro_rules! text_identifier {
     ($(#[$meta:meta])* $name:ident) => {
@@ -146,7 +267,7 @@ text_identifier!(
 
 #[cfg(test)]
 mod tests {
-    use super::ClientId;
+    use super::{ClientId, DesktopId};
 
     #[test]
     fn the_published_client_identifier_schema_states_the_decoding_rule() {
@@ -166,5 +287,68 @@ mod tests {
     #[test]
     fn deserialisation_applies_client_identifier_validation() {
         assert!(serde_json::from_str::<ClientId>(r#"" ""#).is_err());
+    }
+
+    #[test]
+    fn every_desktop_code_reads_back_as_itself() {
+        for index in 0..DesktopId::CODES {
+            let code = DesktopId::from_index(index).unwrap();
+            assert_eq!(code.to_string().parse::<DesktopId>(), Ok(code));
+        }
+        assert_eq!(DesktopId::from_index(DesktopId::CODES), None);
+    }
+
+    #[test]
+    fn a_desktop_code_is_the_same_code_in_any_letter_case() {
+        let code: DesktopId = "rampant-badger".parse().unwrap();
+
+        assert_eq!("Rampant-BADGER".parse(), Ok(code));
+        assert_eq!(code.to_string(), "rampant-badger");
+        assert_eq!(serde_json::to_value(code).unwrap(), "rampant-badger");
+        assert_eq!(
+            serde_json::from_str::<DesktopId>(r#""RAMPANT-badger""#).unwrap(),
+            code
+        );
+    }
+
+    #[test]
+    fn anything_but_two_listed_words_is_no_desktop_code() {
+        for value in [
+            "",
+            "rampant",
+            "rampant-badger-hill",
+            "rampant badger",
+            "rampant_badger",
+            " rampant-badger",
+            "badger-rampant",
+            "rampant-badgr",
+            "5397876606190503",
+        ] {
+            assert!(value.parse::<DesktopId>().is_err(), "{value:?}");
+        }
+        assert!(serde_json::from_str::<DesktopId>("4").is_err());
+    }
+
+    #[test]
+    fn the_desktop_code_lists_hold_distinct_lower_case_words() {
+        use crate::desktop_code_words::{ADJECTIVES, NOUNS};
+
+        let mut seen = std::collections::BTreeSet::new();
+        for word in ADJECTIVES.iter().chain(NOUNS.iter()) {
+            assert!(
+                !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_lowercase()),
+                "{word:?}"
+            );
+            assert!(seen.insert(*word), "{word:?} appears twice");
+        }
+    }
+
+    #[test]
+    fn the_published_desktop_identifier_schema_states_its_shape() {
+        let schema = serde_json::to_value(schemars::schema_for!(DesktopId)).unwrap();
+
+        assert_eq!(schema["type"], "string");
+        let pattern = schema["pattern"].as_str().unwrap();
+        assert_eq!(pattern, super::DESKTOP_CODE_PATTERN);
     }
 }
