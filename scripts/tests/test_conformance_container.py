@@ -1,0 +1,60 @@
+"""Exercise the conformance container launcher's command assembly without Docker."""
+from importlib.machinery import SourceFileLoader
+import importlib.util
+from pathlib import Path
+import tempfile
+import unittest
+
+SCRIPT = Path(__file__).resolve().parents[1] / "conformance-container" / "conformance-container"
+
+
+def load_tool():
+    loader = SourceFileLoader("conformance_container", str(SCRIPT))
+    spec = importlib.util.spec_from_loader("conformance_container", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+tool = load_tool()
+
+
+class Container(unittest.TestCase):
+    def test_the_container_gets_no_host_device_and_no_privileged_mode(self):
+        command = tool.container_command("c", [Path("/src")], [Path("/out")])
+        self.assertNotIn("--privileged", command)
+        self.assertFalse(any(argument.startswith("--device") for argument in command))
+        self.assertIn("--cgroupns=private", command)
+
+    def test_the_checkout_is_read_only_and_only_the_evidence_parent_writable(self):
+        command = tool.container_command("c", [Path("/src"), Path("/git")], [Path("/out")])
+        volumes = [command[index + 1] for index, argument in enumerate(command)
+                   if argument == "--volume"]
+        self.assertEqual(volumes, ["/src:/src:ro", "/git:/git:ro", "/out:/out"])
+
+    def test_options_after_the_separator_reach_the_campaign(self):
+        options = tool.parse_options(["out", "--", "--skip-legacy", "--seed", "7"])
+        command = tool.campaign_command(Path("/out/e"), options.campaign_args)
+        self.assertEqual(command[-3:], ["--skip-legacy", "--seed", "7"])
+        self.assertEqual(command[2:5],
+                         [str(tool.REPOSITORY / "target/debug/waldo-verification"),
+                          "final-campaign", "/out/e"])
+
+
+class Refusals(unittest.TestCase):
+    def test_an_existing_evidence_directory_is_refused_before_anything_is_built(self):
+        with tempfile.TemporaryDirectory() as existing:
+            options = tool.parse_options([existing])
+            built = []
+            original = tool.build_waldo
+            tool.build_waldo = lambda: built.append(True)
+            try:
+                with self.assertRaises(tool.Refusal):
+                    tool.run(options)
+            finally:
+                tool.build_waldo = original
+            self.assertEqual(built, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

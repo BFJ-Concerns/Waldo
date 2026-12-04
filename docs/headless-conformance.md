@@ -1,8 +1,57 @@
 # Conformance fixtures on a headless builder
 
-Install the fixture runtimes on an up-to-date Arch Linux or CachyOS
-builder. Run the checks as an ordinary user with a running systemd user
-manager and a valid `XDG_RUNTIME_DIR`.
+The conformance campaign drives GTK, Qt, Electron and X11 fixture
+applications in a disposable Niri session and judges Waldo by what each
+application received. A build machine needs none of those runtimes: one
+command runs the campaign in a container that brings them.
+
+## One command, in a container
+
+The host needs Docker, Git and the Rust toolchain with the native build
+prerequisites described in [Development](development.md). From the root of
+a Git checkout, run:
+
+```sh
+scripts/conformance-container/conformance-container /path/to/evidence
+```
+
+The script builds Waldo on the host, then builds the `waldo-conformance`
+image: Arch Linux with what `scripts/install-conformance-fixtures`
+installs. It boots the image with systemd and runs `final-campaign` there,
+as you, against this checkout. Waldo's binaries and the checkout are
+mounted read-only. The container gets no device of the host's, and gets
+`SYS_ADMIN` only in its own cgroup namespace, which systemd needs. The
+evidence directory must not exist yet; the campaign creates it, and its
+exit status is the script's. Options after `--` go to `final-campaign`,
+for example `-- --skip-legacy`. `--refresh` rebuilds the image from a
+freshly pulled base.
+
+The binaries are built against the host's C library. The image is a
+current Arch Linux, which is at least as new as most hosts'.
+
+## Reading the evidence
+
+Read the outcomes and reasons in `summary.json`, including any topology
+or lifecycle prerequisites missing from the disposable session, which has
+one output and one keyboard layout. Keep the full command output with the
+evidence directory for the conformance record.
+
+`admission/toolkits/<toolkit>/result.json` records each fixture's preflight.
+A toolkit is admitted only where its display route was seen from outside
+the fixture. A native Wayland fixture is admitted only when Niri names
+the fixture's own process as the window's client
+(`window_owned_by_fixture`). The XWayland fixture is admitted only when
+Niri names another process, the X11 bridge, and the X server's client list
+shows the window (`x11_root_window_seen`). `runtime_backend` is what
+the fixture reports. GTK and Qt read theirs from the connection they made
+(`GdkWaylandDisplay`, `wayland`, `xcb`). Electron's `ozone-wayland` is the
+platform it was asked for.
+
+## With the runtimes installed
+
+To run the campaign without a container, install the fixture runtimes on
+an up-to-date Arch Linux or CachyOS builder. The installer refreshes the
+package databases and upgrades the system as it installs.
 
 ```sh
 sudo scripts/install-conformance-fixtures
@@ -18,14 +67,11 @@ Niri, Mesa, Xvfb, a D-Bus session daemon and AT-SPI. The clipboard circuit
 uses `wl-copy` and `wl-paste`. The transformed-output check also uses
 wxPython, Pillow and Grim.
 
-## Toolkit fixture check
-
-Build with the Rust toolchain and native build prerequisites described
-in [Development](development.md). Run from the root of a Git checkout
-with `git` on `PATH`. The verifier uses the same disposable Niri
-runtime as the gate, with its own display, session bus and AT-SPI bus.
-Use a short temporary path to leave room for the Unix sockets created
-inside it. Keep `XDG_RUNTIME_DIR` set for the systemd user manager.
+Run the checks as an ordinary user with a running systemd user manager
+and a valid `XDG_RUNTIME_DIR`, from the root of a Git checkout with `git`
+on `PATH`. The verifier uses the same disposable Niri runtime as the gate,
+with its own display, session bus and AT-SPI bus. Use a short temporary
+path to leave room for the Unix sockets created inside it.
 
 The examples use Arch's system Python and the default `electron` on
 `PATH`. Both verifier commands accept `--python` for a different
@@ -43,20 +89,8 @@ target/debug/examples/gate-session "$run/desktop" \
     --python /usr/bin/python3
 ```
 
-In `preflight/summary.json`, read the toolkit outcomes and any reasons
-under `matrix_admission.cells`. The raw `toolkits` entries record
-consumer readiness, event log validity and whether Niri found the
-window. GTK and native Qt report `GdkWaylandDisplay` and `wayland`.
-Electron's `ozone-wayland` label records the requested route. For
-XWayland, check for `xcb` and confirm `x11_root_window_seen` separately
-from the admission outcome.
-
-## Outside-in campaign and wxWidgets
-
-Use the same build to run the action campaign from a clean Git worktree.
-Keep the full command output and the evidence directory for the conformance record. Review the
-outcomes and reasons in `campaign/summary.json`, including any topology
-or lifecycle prerequisites missing from the disposable session.
+`toolkit-preflight` checks the fixtures alone; its `summary.json` records
+the admission described above. The campaign itself runs the same way:
 
 ```sh
 target/debug/examples/gate-session "$run/desktop" \
@@ -68,6 +102,8 @@ target/debug/examples/gate-session "$run/desktop" \
     --plugin-manifest plugins/waldo/.claude-plugin/plugin.json \
     --python /usr/bin/python3
 ```
+
+## wxWidgets
 
 The wxWidgets fixture belongs to the separate transformed-output check.
 The check starts its own Xvfb and Niri processes and requires the
