@@ -191,31 +191,24 @@ skill's JSON examples to the schema.
   in `output.text` as well, which the agent reads where it is present. Text
   types are `text/*` in UTF-8, US-ASCII or ISO-8859-1, with UTF-8 assumed
   where the type names no charset, and the aliases `UTF8_STRING`, `TEXT` and
-  `STRING`. A receipt with no `text` is still a successful read, with every
-  byte in `data_base64`: the type was not text, named another encoding or
-  carried bytes not valid in its encoding, or the string was left out
-  because it would take more than 16 MiB written as a JSON string. Only a
-  large value gets there, by quotes, backslashes, line breaks and other
-  control characters, which take two to six bytes each written that way, or
-  by ISO-8859-1 characters above ASCII, which take two, and its bytes are
-  still text in the charset the type names.
+  `STRING`. A successful read always carries its original bytes in
+  `data_base64`. The `text` field is omitted for binary data, unsupported
+  encodings, invalid text, or strings that exceed 16 MiB after JSON
+  escaping.
 - **Pasted text.** The `clipboard_paste` text route offers the text on the
   desktop's clipboard, sends the focused application the paste chord, and
-  puts back what the clipboard held before, whether or not the paste
-  arrived. On the live desktop a clipboard manager, or anything else that
-  reads the clipboard at each change, can take a copy of the text while it
-  is on offer. The receipt says how far the paste got. It is `executed` only
-  when Waldo read the focused field back and found the text where the paste
-  should have put it. It is `failed` when Waldo stopped before sending the
-  chord, as it does where the desktop has no clipboard or keyboard to paste
-  with or the clipboard's contents could not be kept to put back: nothing
-  reached the application, the field is as it was, and the text can be sent
-  again without checking the destination, as it can where the whole Act was
-  refused with an error. Under `automatic` such a refusal moves on to the
-  keyboard. It is `indeterminate` when the chord may have reached the
-  application and Waldo could not establish that the text arrived: the text
-  may be in the field or not, the batch stops there, and the `automatic`
-  route does not go on to type the text.
+  attempts to restore the previous offer when it finishes, including after
+  a failed paste. The receipt reports a restoration failure. On the live
+  desktop a clipboard manager or another clipboard watcher can copy the
+  text while it is on offer. An `executed` receipt means Waldo found the
+  expected value in the focused field and restored the previous offer.
+  A `failed` paste receipt means Waldo stopped before sending the chord.
+  The text can be sent again once the cause is gone, as it can after a
+  pre-dispatch Act error. With `automatic`, a refusal from the paste route
+  before it acted lets Waldo try typing with the keyboard. An `indeterminate` receipt
+  means the paste or the clipboard restoration could not be confirmed.
+  The text may already be in the field. The batch stops there, and
+  `automatic` does not go on to type the text.
 - **What an unconfirmed paste establishes.** Readback goes through
   accessibility alone. Waldo has to know which element has focus, from the
   agent's latest observation taken with `include_accessibility` or from an
@@ -223,8 +216,9 @@ skill's JSON examples to the schema.
   to be an editable field that lets its text be read. A terminal, a canvas,
   a password field, a field whose text would pass 512 characters and a
   window whose elements were not read all yield `indeterminate` however the
-  paste went. The receipt's error says which evidence was missing. That
-  nothing took the text from the clipboard means the application did not
+  paste went. When the paste times out, the receipt’s error describes the
+  missing evidence. A message that nothing took the text from the clipboard
+  means the application did not
   paste before the deadline; where a clipboard manager reads every change,
   it takes the text whatever the application does, so the message does not
   come and its absence shows nothing. That the focused text could not be
@@ -250,8 +244,7 @@ skill's JSON examples to the schema.
   where the receipt's error says nothing took the text from the clipboard,
   since the application then probably does not paste on the chord the
   operator's installation sends. Where the field changed to something else,
-  the paste arrived altered or misplaced, and the agent corrects that as an
-  edit of its own.
+  the agent plans a correction from what the field now holds.
 - **Where the destination cannot be read.** A password field hides its
   text. Whether it is empty and how many marks it shows are clues and not
   proof: a count that matches the text's length fits any text of that

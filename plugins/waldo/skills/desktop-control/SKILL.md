@@ -303,15 +303,10 @@ action:
   text type the decoded string in `output.text` as well, which is the one to
   read. Text types are `text/*` in UTF-8, US-ASCII or ISO-8859-1 (UTF-8
   where the type names no charset) and the aliases `UTF8_STRING`, `TEXT` and
-  `STRING`. A receipt with no `text` is still a successful read, with every
-  byte in `data_base64`. Either the type was not text, named another
-  encoding, or carried bytes not valid in its encoding; or the string was
-  left out for its size, as it is when it would take more than 16 MiB
-  written as a JSON string. A clipboard value is itself at most 16 MiB, so
-  only a large one gets there, by its quotes, backslashes, line breaks and
-  other control characters, which take two to six bytes each written that
-  way, or by ISO-8859-1 characters above ASCII, which take two. Its bytes
-  are still text in the charset the type names;
+  `STRING`. A successful read always carries its original bytes in
+  `data_base64`. The `text` field is omitted for binary data, unsupported
+  encodings, invalid text, or strings that exceed 16 MiB after JSON
+  escaping;
 - temporary clipboard use brackets its writes with a preservation guard, which
   is how the operator's clipboard survives work on the live desktop:
   `{"type":"clipboard_preserve"}` snapshots the desktop's current offer
@@ -386,30 +381,27 @@ waiting for.
 
 `{"type":"text","text":"Waldo 42!","route":"clipboard_paste"}` offers the
 text on the desktop's clipboard, sends the focused application the paste
-chord, and then puts back what the clipboard held before, whether or not the
-paste arrived, so it needs no preservation guard. `automatic` takes this
-route where accessibility text entry is unavailable, and a receipt's `route`
-names the route that carried the text. On the live desktop, anything of the
+chord, and attempts to restore the previous clipboard offer when it
+finishes, including after a failed paste. The receipt reports a restoration
+failure. `automatic` tries this route when accessibility text entry could
+not run. The receipt’s `route` identifies the route used. On the live desktop, anything of the
 operator's that reads the clipboard at each change, such as a clipboard
 manager, can take a copy of the text while it is on offer.
 
 A paste's receipt says how far the paste got:
 
-- `executed` means Waldo read the focused field back and found the text
-  where the paste should have put it.
+- `executed` means Waldo found the expected value in the focused field and
+  restored the previous clipboard offer.
 - `failed` means Waldo stopped before it sent the chord, and the receipt's
   error says why: the desktop has no clipboard or keyboard to paste with,
   for instance, or what the clipboard held could not be kept to put back.
-  Nothing reached the application and the field is as it was, so the text
-  can be sent again without the checks below, by this route once the cause
-  is gone or by another. The same holds where the whole Act was refused with
-  an error and returned no receipts. Under `automatic` Waldo does not stop
-  at such a refusal: it goes on to type the text with the keyboard.
-- `indeterminate` means the chord may have reached the application and Waldo
-  could not establish that the text arrived. The text may be in the field or
-  not: the receipt reports missing evidence, not a failed paste. The batch
-  stops at it, so no action after the paste has run, and `automatic` does
-  not go on to type the text.
+  Waldo did not paste the text, so it can be sent again once the cause is
+  gone. The same holds when a pre-dispatch error refused the whole Act.
+  With `automatic`, a refusal before the paste route acted lets Waldo try
+  typing with the keyboard.
+- `indeterminate` means the paste or the clipboard restoration could not be
+  confirmed. The text may already be in the field. The batch stops there,
+  and `automatic` does not go on to type the text.
 
 Waldo reads a field back through accessibility alone, so many pastes that
 arrive are still `indeterminate`. It has to know which element has focus,
@@ -422,7 +414,8 @@ does a window whose elements were not read. Where you want a paste
 confirmed, give the field focus, observe with `include_accessibility` true,
 and then paste.
 
-An indeterminate receipt's `error.message` says which evidence was missing:
+When the paste times out, the receipt’s `error.message` describes the
+missing evidence.
 
 - **Nothing took the text from the clipboard before the deadline.** The
   application did not paste in that time. Where something else reads the
@@ -452,16 +445,14 @@ know it. Then:
 
 - **The text is there once, where the edit belonged.** The paste arrived.
   Send the actions that were to follow it in a new batch, without the paste.
-- **The field is as it was before the paste.** The paste did not arrive and
-  can be sent again, once the caret or selection is where the edit belongs:
-  focus may have moved since. Where the receipt said nothing took the text
+- **The field is as it was before the paste.** The intended edit is absent.
+  Send it again once the caret or selection is where the edit belongs. Where the receipt said nothing took the text
   from the clipboard, the application probably does not paste on the chord
   Waldo sent, which is the operator's setting and often not the one a
   terminal pastes on: the `virtual_keyboard` route types the text instead.
 - **The field changed, but not to what the edit should have left.** The
-  paste arrived, and the application altered the text or put it somewhere
-  else. Pasting again would add to that: correct what is wrong as an edit of
-  its own, planned from what the field now holds.
+  field now needs its own correction. Plan that edit from what the field
+  holds.
 - **Nothing you can read settles it**, as in a password field, which does
   not show its text. What such a field does show is a clue and not proof. A
   field that was empty and now shows as many marks as the text has
