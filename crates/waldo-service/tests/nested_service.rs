@@ -16,9 +16,10 @@ use waldo_endpoints::DesktopEndpoints;
 use waldo_private_desktop::{DesktopSpec, PREREQUISITES, PrivateDesktop};
 use waldo_protocol::{
     ActRequest, ActResult, Action, ActionOutput, ClientId, ClientMessage, DesktopId,
-    DesktopSelector, EndDesktopRequest, ErrorCode, InputState, LogicalPoint, Observation,
-    ObserveRequest, PointerButton, Predicate, QueryRequest, QueryResult, ReceiptStatus, RequestId,
-    SCHEMA_MAJOR_VERSION, ServerMessage, SourceSelector, WorkspaceOperation,
+    DesktopSelector, EndDesktopRequest, ErrorCode, InputState, LogicalPoint,
+    MAX_ACTION_DURATION_MS, Observation, ObserveRequest, PointerButton, Predicate, QueryRequest,
+    QueryResult, ReceiptStatus, RequestId, SCHEMA_MAJOR_VERSION, ServerMessage, SourceSelector,
+    WorkspaceOperation,
 };
 use waldo_socket::{ControllerClient, read_message, write_message};
 
@@ -33,7 +34,6 @@ const PROBE: &str = concat!(
 const FIXTURE_DEADLINE: Duration = Duration::from_secs(30);
 // A held process can span input on all three desktops and the first two
 // replies. Keep the request deadline beyond the predicate deadline.
-const PROCESS_GATE_TIMEOUT_MS: u32 = 120_000;
 const REQUEST_DEADLINE: Duration = Duration::from_secs(150);
 const CLIPBOARD_MIME: &str = "text/plain;charset=utf-8";
 
@@ -332,7 +332,7 @@ impl Probe {
             },
             Action::Wait {
                 predicate: Predicate::ProcessExited { pid: gate },
-                timeout_ms: PROCESS_GATE_TIMEOUT_MS,
+                timeout_ms: MAX_ACTION_DURATION_MS,
             },
         ]
     }
