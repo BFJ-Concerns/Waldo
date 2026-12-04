@@ -10,6 +10,6 @@ what it needs and how to install it.
 - **[Guidance for driving agents](agent-guidance.md)** — What an agent driving Waldo needs to be told, for anyone adapting Waldo to another agent
 - **[Configuration](configuration.md)** — Every runtime and installer setting, with its default and effect, and how the keyboard layout is found
 - **[Development](development.md)** — Building Waldo, running the gate, and the live, private desktop and outside-in tests
-- **[Installing Waldo](installation.md)** — What ./install-local does, how it proves the installation, rehearsal installs and Codex
+- **[Installing Waldo](installation.md)** — What ./install-local does, how it proves the installation in each supported agent, and rehearsal installs
 - **[Using Waldo](usage.md)** — Reference for the MCP tools, the waldo command, desktops, image coordinates, results and schema majors
 <!-- doc-index:end -->

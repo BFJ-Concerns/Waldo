@@ -3,10 +3,11 @@
 [![CI](https://github.com/BFJ-Concerns/Waldo/actions/workflows/ci.yml/badge.svg)](https://github.com/BFJ-Concerns/Waldo/actions/workflows/ci.yml)
 
 Waldo lets a coding agent see and use graphical applications on a Niri
-Wayland machine. With Waldo installed, a Claude Code session works on a
-private desktop of its own beside your session, launching the applications
-its task needs there, or on your live desktop when you ask for that or the
-task needs something you already have open there. On either it can take
+Wayland machine. With Waldo installed, a Claude Code, Codex CLI or
+Antigravity CLI session works on a private desktop of its own beside your
+session, launching the applications its task needs there, or on your live
+desktop when you ask for that or the task needs something you already have
+open there. On either it can take
 screenshots of outputs and windows, read an application's accessibility
 tree, and drive the pointer, keyboard, clipboard, windows and workspaces —
 then check what actually happened before it carries on.
@@ -86,16 +87,16 @@ another drives the live one.
   systemd user manager (`systemctl --user` must work), which runs `waldod`.
 - A Rust toolchain with Cargo (Rust 1.88 or later) and the libxkbcommon
   development headers.
-- [Claude Code](https://docs.anthropic.com/en/docs/claude-code) 2.1.259 or
-  later, installed as `claude` and logged in.
+- At least one supported agent, installed and logged in:
+  [Claude Code](https://docs.anthropic.com/en/docs/claude-code) 2.1.259 or
+  later as `claude`, the OpenAI Codex CLI as `codex`, or the Antigravity CLI
+  as `agy`. The installer installs Waldo in every one of them on `PATH`.
 - Git, jq, realpath, rsync, sha256sum and systemctl on `PATH`.
 - For private desktops: Xvfb, dbus-daemon with the AT-SPI bus service,
   `systemd-run` and `busctl`. Without them Waldo still serves your live
   desktop, and Query's `private_desktop` capability says what is missing.
   X11 applications in a private desktop also need Xwayland and
   xwayland-satellite with on-demand activation support.
-
-The OpenAI Codex CLI is optional; see [Codex](docs/installation.md#codex).
 
 ## Installation
 
@@ -108,22 +109,24 @@ cd Waldo
 ```
 
 The installer builds and installs `waldod`, `waldo` and `waldo-mcp` with
-`cargo install`, starts the `waldod` user service, and registers the Waldo
-plugin with Claude Code. It then proves the installation with one real
-headless Claude Code turn that observes your live desktop, the desktop whose
-outputs and capabilities the installer records. That turn sends a screenshot
-of one of your outputs to Claude, and the Codex proof, where Codex is
-installed, sends one to OpenAI, so clear anything sensitive from the screen
-first.
+`cargo install`, starts the `waldod` user service, and installs the Waldo
+plugin in each supported agent on your `PATH`. It then proves each agent with
+one real headless turn that observes your live desktop, the desktop whose
+outputs and capabilities the installer records, and the installation fails
+if any agent's proof fails. Each turn sends a screenshot of one of your
+outputs to that agent's service (Anthropic, OpenAI or Google), so clear
+anything sensitive from the screen first.
 
-Run `./install-local` again to upgrade after pulling new changes.
-[Installing Waldo](docs/installation.md) describes every step, rehearsal
-installs into a disposable directory, and Codex support.
+Run `./install-local` again to upgrade after pulling new changes. It takes
+no arguments; `./install-local --help` prints how it is used and changes
+nothing. [Installing Waldo](docs/installation.md) describes every step,
+rehearsal installs into a disposable directory, and how each agent is
+installed.
 
 ## Usage
 
-Start Claude Code and ask for something that needs a desktop application, for
-example:
+Start Claude Code, the Codex CLI or the Antigravity CLI and ask for
+something that needs a desktop application, for example:
 
 ```text
 Open a calculator, work out 17 × 23 with its buttons, and tell me what it shows.
@@ -136,7 +139,7 @@ agent works on your live desktop when you ask for the work to be done
 there, or when the task needs something you already have open there, such
 as a signed-in application or a document in progress. Where its private
 desktop cannot do the work, it tells you what Waldo reported and moves to
-your live desktop only if you say so. Your usual Claude Code permission
+your live desktop only if you say so. Your agent's usual permission
 prompts apply to Waldo's tools.
 
 Applications on a private desktop start with a home directory of their own,
@@ -209,9 +212,8 @@ installer's.
 ## Limitations
 
 - Niri is the only supported compositor so far (see [Roadmap](#roadmap)).
-  The installer requires Claude Code and proves the plugin in it; it also
-  installs and proves the plugin in Codex where Codex is present, and a
-  Codex failure does not fail the installation.
+  The installer installs and proves the plugin in each supported agent on
+  `PATH`, and any agent's failure fails the installation.
 - On each desktop Waldo drives the foreground, with one driver at a time.
   It cannot send input to an application in the background, and on your
   live desktop that foreground is yours. Query reports whether the

@@ -85,6 +85,7 @@ child so they cannot connect to the live controller.
 | `WALDO_MARKETPLACE` | `~/.agents/plugins/marketplace.json` | The Codex marketplace file the plugin is registered in; other plugins it lists are kept. |
 | `WALDO_SERVICE_FILE` | `$XDG_CONFIG_HOME/systemd/user/waldod.service` where `XDG_CONFIG_HOME` is an absolute path, else `~/.config/systemd/user/waldod.service` | Where the user service file is written. It must be named `waldod.service`, since the installer enables and restarts the unit by that name, and be the file the user manager resolves that name to; the installer checks both and stops otherwise. |
 | `WALDO_PROFILE_FILE` | `${XDG_STATE_HOME:-~/.local/state}/waldo/environment.json` | Where the recorded installation environment is written. |
-| `WALDO_CODEX_HOME` | `<install root>/codex` | Rehearsal installs with `codex` present only: the Codex home used for the best-effort Codex proof. |
+| `WALDO_CODEX_HOME` | `<install root>/codex` | Rehearsal installs with `codex` present only: the Codex home the plugin is installed and proved in. |
 | `WALDO_CODEX_AUTH_SOURCE` | `${CODEX_HOME:-~/.codex}/auth.json` | Rehearsal installs with `codex` present only: the existing Codex login linked into that home. |
+| `WALDO_ANTIGRAVITY_AUTH_SOURCE` | `~/.gemini/antigravity-cli/antigravity-oauth-token` | Rehearsal installs with `agy` present only: the existing Antigravity CLI login linked into `<install root>/home/.gemini/antigravity-cli`, where the plugin is installed and proved. |
 | `WALDO_RUNTIME_DIR` | `$XDG_RUNTIME_DIR/waldo-install-<hash>` | Rehearsal installs only: the runtime directory holding the temporary controller socket. |
