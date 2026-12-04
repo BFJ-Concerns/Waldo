@@ -806,9 +806,12 @@ fn wait_for_fixture_state(
 }
 
 /// Observes the fixture's window until two observations in a row find its
-/// surface in the same place, then plans the journey's targets in the last.
-/// A window Niri is still moving into its floating place shows a clipped or
-/// shifted surface, and targets planned on it land beside the controls.
+/// surface at the same place on the desktop, then plans the journey's
+/// targets in the last. A window Niri is still moving into its floating
+/// place shows a clipped or shifted surface, or cannot be captured at all
+/// while it lies partly outside the output, and targets planned on it
+/// land beside the controls; such an observation is taken again until the
+/// wait ends.
 fn observe_targets(
     harness: &mut RuntimeHarness,
     window_id: u64,
@@ -822,33 +825,47 @@ fn observe_targets(
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut previous = None;
     loop {
-        let observation = observe_window_without_accessibility(
+        let found = observe_window_without_accessibility(
             &mut harness.mcp,
             &window_id.to_string(),
             title,
             directory,
             "initial",
-        )?;
-        let region = surface_region(&observation, seed);
-        if let Ok(region) = &region
-            && previous == Some(*region)
+        )
+        .and_then(|observation| {
+            let region = surface_region(&observation, seed)?;
+            Ok((observation, region))
+        });
+        // The region is compared where it lies on the desktop, since a
+        // window crop moves with the window and keeps the surface at the
+        // same place in its own image.
+        let placed = found.as_ref().ok().map(|(observation, region)| {
+            let (min_x, min_y, max_x, max_y) = *region;
+            (
+                observation.model_to_logical_point(min_x, min_y),
+                observation.model_to_logical_point(max_x, max_y),
+            )
+        });
+        if let Ok((observation, region)) = &found
+            && placed.is_some()
+            && previous == placed
         {
             let state =
                 wait_for_fixture_state(&paths.state, |state| state.target_geometry.is_some())?;
             let geometry = state
                 .target_geometry
                 .ok_or("the fixture published no target geometry")?;
-            let targets = targets(&observation, *region, &geometry)?;
-            return Ok((observation, targets));
+            let targets = targets(observation, *region, &geometry)?;
+            return found.map(|(observation, _)| (observation, targets));
         }
         if Instant::now() >= deadline {
-            let region = region?;
+            let (_, region) = found?;
             return Err(format!(
-                "the fixture surface was still moving after 20 seconds: found at {previous:?}, then at {region:?}"
+                "the fixture surface was still moving after 20 seconds: found at {previous:?}, then at {placed:?} (model region {region:?})"
             )
             .into());
         }
-        previous = region.ok();
+        previous = placed;
     }
 }
 
