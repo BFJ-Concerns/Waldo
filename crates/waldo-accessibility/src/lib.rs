@@ -13,7 +13,7 @@ use waldo_controller::ExecutionToken;
 use waldo_endpoints::DesktopEndpoints;
 use waldo_protocol::{
     AccessibilityNode, AccessibilityOperation, Action, ActionRoute, ElementHandle, ErrorCode,
-    LogicalPoint, LogicalRect, ProtocolError, WindowId,
+    LogicalPoint, LogicalRect, ProtocolError, WindowState,
 };
 use zbus::blocking::{Connection, Proxy, connection::Builder as ConnectionBuilder};
 
@@ -31,10 +31,22 @@ const VALUE: &str = "org.a11y.atspi.Value";
 pub struct AccessibilitySnapshot {
     pub nodes: Vec<AccessibilityNode>,
     pub focused: Option<ElementHandle>,
-    /// False when the walk stopped at the node budget, so an element absent
-    /// from `nodes` may still exist and `focused` may be unknown.
+    /// False when the walk stopped at the node budget or the window's tree
+    /// was not found, so an element absent from `nodes` may still exist and
+    /// `focused` may be unknown.
     pub complete: bool,
+    /// Sentences telling the agent what the snapshot could not establish:
+    /// a tree cut short, a window whose tree was not found, element bounds
+    /// that could not be placed on the screen.
+    pub limitations: Vec<String>,
 }
+
+/// Tells the agent that elements missing from a cut-short tree may exist.
+pub const INCOMPLETE_TREE_LIMITATION: &str = "the accessibility tree was too large to read whole; elements and focus beyond the nodes listed were not inspected";
+
+/// Tells the agent why element bounds are absent: the application's
+/// coordinates could not be related to the window's place on the screen.
+pub const UNANCHORED_BOUNDS_LIMITATION: &str = "the application's accessibility coordinates could not be anchored to the window's place on the screen, so elements below the window carry no bounds; locate them in the frame instead";
 
 /// Shared AT-SPI authority whose handles remain opaque outside the process.
 pub struct AccessibilityBackend {
@@ -68,6 +80,7 @@ struct ObservedElement {
     accessible_id: Option<String>,
 }
 
+#[derive(Debug)]
 struct RawNode {
     accessible_id: Option<String>,
     role: String,
@@ -119,14 +132,19 @@ impl AccessibilityBackend {
         })
     }
 
-    /// Returns semantics only for the Niri window whose process owns the frame.
+    /// Returns the semantics of `window`, the focused Niri window, keeping
+    /// the elements that fall within `observed_region`, the logical area the
+    /// observation's frame shows.
+    ///
+    /// The window's accessible tree is found among the AT-SPI applications
+    /// whose bus connection belongs to the window's process. A window served
+    /// through another process, as an X11 window is by the process that
+    /// serves X11 for the desktop, has no such application; its tree is then
+    /// the one accessible window, from any application, carrying its title.
     pub fn snapshot(
         &self,
-        pid: u32,
-        window_id: WindowId,
-        application_id: Option<String>,
-        window_title: Option<String>,
-        visible_bounds: LogicalRect,
+        window: &WindowState,
+        observed_region: LogicalRect,
     ) -> Result<AccessibilitySnapshot, ProtocolError> {
         let mut state = self.state.lock().map_err(|_| {
             ProtocolError::backend_failure(
@@ -138,83 +156,104 @@ impl AccessibilityBackend {
         // finishes, no earlier window's element stands in for it.
         state.focused = None;
         let connection = state.connection.clone();
-        let mut application_roots = Vec::new();
+        let mut owned_roots = Vec::new();
+        let mut other_roots = Vec::new();
         for reference in registry_children(&connection)? {
             let Some(key) = object_key(&reference) else {
                 continue;
             };
-            if peer_pid(&connection, &key.name)? == pid {
-                application_roots.push(key);
+            // An application that left the bus since it was listed has no
+            // window to offer.
+            match peer_pid(&connection, &key.name)? {
+                Some(pid) if Some(pid) == window.pid => owned_roots.push(key),
+                Some(_) => other_roots.push(key),
+                None => {}
             }
-        }
-        if application_roots.is_empty() {
-            return Ok(AccessibilitySnapshot {
-                nodes: Vec::new(),
-                focused: None,
-                complete: true,
-            });
         }
 
-        let mut top_levels = Vec::new();
-        for application_root in application_roots {
-            let Some(application) = read_node(&connection, &application_root).or_gone()? else {
-                continue;
-            };
-            for child in application.children {
-                if let Some(raw) = read_node(&connection, &child).or_gone()? {
-                    top_levels.push((child, raw));
-                }
+        let title = window.title.as_deref();
+        let selected = if owned_roots.is_empty() {
+            let candidates = top_levels(&connection, other_roots)?;
+            select_window_by_title(candidates, title, window.logical_bounds)
+        } else {
+            let candidates = top_levels(&connection, owned_roots)?;
+            select_window_root(candidates, title, window.logical_bounds)?
+                .ok_or(WindowNotFound::NoneMatches)
+        };
+        let (root, root_node) = match selected {
+            Ok(selected) => selected,
+            Err(not_found) => {
+                return Ok(AccessibilitySnapshot {
+                    nodes: Vec::new(),
+                    focused: None,
+                    complete: false,
+                    limitations: vec![not_found.limitation(window)],
+                });
             }
+        };
+
+        let anchoring = window
+            .logical_bounds
+            .and_then(|bounds| screen_offset(root_node.bounds, bounds));
+        let mut limitations = Vec::new();
+        if anchoring.is_none() {
+            limitations.push(UNANCHORED_BOUNDS_LIMITATION.to_owned());
         }
-        let (root, root_node) =
-            match select_window_root(top_levels, window_title.as_deref(), visible_bounds)? {
-                Some(selected) => selected,
-                None => {
-                    return Ok(AccessibilitySnapshot {
-                        nodes: Vec::new(),
-                        focused: None,
-                        complete: true,
-                    });
-                }
-            };
-        let screen_coordinates = root_node
-            .bounds
-            .is_some_and(|bounds| points_near(bounds.origin, visible_bounds.origin, 8.0));
-        let application = application_id.unwrap_or_else(|| "accessible application".into());
+        let window_bounds = window
+            .logical_bounds
+            .filter(|bounds| rectangles_intersect(*bounds, observed_region));
+        let application = window
+            .application_id
+            .clone()
+            .unwrap_or_else(|| "accessible application".into());
         let window_root = root.clone();
-        let mut nodes = Vec::new();
-        let mut focused = None;
+        let mut visited = Vec::new();
         let complete = bounded_walk(
             root,
             root_node,
             MAX_NODES,
             |key| read_node(&connection, key).or_gone(),
             |raw| &raw.children,
-            |key, raw, is_root| {
-                let handle =
-                    state
-                        .registry
-                        .handle_for(key, window_root.clone(), raw.accessible_id.clone());
-                let children = raw
-                    .children
-                    .into_iter()
-                    .map(|child| state.registry.handle_for(child, window_root.clone(), None))
-                    .collect();
+            |key, raw, is_root| visited.push((key, raw, is_root)),
+        )?;
+        if !complete {
+            limitations.push(INCOMPLETE_TREE_LIMITATION.to_owned());
+        }
+
+        // Handles are issued only for elements the walk read: a child
+        // reference beyond the node budget names nothing inspected.
+        let handles: BTreeMap<ObjectKey, ElementHandle> = visited
+            .iter()
+            .map(|(key, raw, _)| {
+                let handle = state.registry.handle_for(
+                    key.clone(),
+                    window_root.clone(),
+                    raw.accessible_id.clone(),
+                );
+                (key.clone(), handle)
+            })
+            .collect();
+        let mut focused = None;
+        let nodes = visited
+            .into_iter()
+            .map(|(key, raw, is_root)| {
+                let handle = handles[&key].clone();
                 if raw.focused {
                     focused = Some(handle.clone());
                 }
                 let bounds = if is_root {
-                    Some(visible_bounds)
-                } else if screen_coordinates {
-                    raw.bounds
-                        .filter(|bounds| rectangles_intersect(*bounds, visible_bounds))
+                    window_bounds
                 } else {
-                    None
+                    anchoring.and_then(|offset| {
+                        raw.bounds
+                            .map(|bounds| translated(bounds, offset))
+                            .filter(|bounds| rectangles_intersect(*bounds, observed_region))
+                    })
                 };
-                nodes.push(AccessibilityNode {
+                AccessibilityNode {
                     handle,
                     application: application.clone(),
-                    window_id: Some(window_id.clone()),
+                    window_id: Some(window.id.clone()),
                     role: raw.role,
                     name: raw.name,
                     value: raw.value,
@@ -222,16 +261,21 @@ impl AccessibilityBackend {
                     states: raw.states,
                     bounds,
                     actions: raw.actions,
-                    children,
-                });
-            },
-        )?;
+                    children: raw
+                        .children
+                        .iter()
+                        .filter_map(|child| handles.get(child).cloned())
+                        .collect(),
+                }
+            })
+            .collect();
 
         state.focused = focused.clone();
         Ok(AccessibilitySnapshot {
             nodes,
             focused,
             complete,
+            limitations,
         })
     }
 
@@ -719,10 +763,128 @@ impl ActionExecutor for AccessibilityBackend {
     }
 }
 
+/// The top-level windows of the given AT-SPI applications, as read now.
+fn top_levels(
+    connection: &Connection,
+    application_roots: Vec<ObjectKey>,
+) -> Result<Vec<(ObjectKey, RawNode)>, ProtocolError> {
+    let mut top_levels = Vec::new();
+    for application_root in application_roots {
+        let Some(application) = read_node(connection, &application_root).or_gone()? else {
+            continue;
+        };
+        for child in application.children {
+            if let Some(raw) = read_node(connection, &child).or_gone()? {
+                top_levels.push((child, raw));
+            }
+        }
+    }
+    Ok(top_levels)
+}
+
+/// Why a snapshot found no accessible tree for the window.
+#[derive(Debug, PartialEq)]
+enum WindowNotFound {
+    /// The window's process has accessible applications, but none of their
+    /// windows is this one.
+    NoneMatches,
+    /// No accessible application belongs to the window's process, and the
+    /// window has no title to find it by elsewhere.
+    Untitled,
+    /// No accessible application belongs to the window's process, and no
+    /// accessible window elsewhere carries its title.
+    TitleNotFound,
+    /// No accessible application belongs to the window's process, and
+    /// several accessible windows elsewhere carry its title.
+    TitleShared,
+}
+
+impl WindowNotFound {
+    fn limitation(&self, window: &WindowState) -> String {
+        let process = window
+            .pid
+            .map_or_else(|| "its process".to_owned(), |pid| format!("process {pid}"));
+        match self {
+            Self::NoneMatches => format!(
+                "none of the accessible windows of {process} is the observed window, so its semantics were not read"
+            ),
+            Self::Untitled => format!(
+                "no accessible application belongs to {process}, which serves the window, and the window has no title to find its application by, so its semantics were not read"
+            ),
+            Self::TitleNotFound => format!(
+                "no accessible application belongs to {process}, which serves the window, and no accessible window of its size carries its title, so the application exposes no semantics that could be found"
+            ),
+            Self::TitleShared => format!(
+                "no accessible application belongs to {process}, which serves the window, and several accessible windows carry its title, so its semantics were not read"
+            ),
+        }
+    }
+}
+
+/// Finds a window served through a process other than its application's,
+/// such as an X11 window, among every application's top-level windows: the
+/// one window whose name is the window's title and whose size, where both
+/// are known, is the window's. Nothing when no title or more than one
+/// window says which: another application's window that merely shares the
+/// title must not stand in for this one.
+fn select_window_by_title(
+    mut candidates: Vec<(ObjectKey, RawNode)>,
+    window_title: Option<&str>,
+    window_bounds: Option<LogicalRect>,
+) -> Result<(ObjectKey, RawNode), WindowNotFound> {
+    let title = window_title.ok_or(WindowNotFound::Untitled)?;
+    let matches: Vec<_> = candidates
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (_, node))| {
+            let size_contradicts = node
+                .bounds
+                .zip(window_bounds)
+                .is_some_and(|(bounds, window)| !sizes_near(bounds, window, 8.0));
+            (node.name.as_deref() == Some(title) && !size_contradicts).then_some(index)
+        })
+        .collect();
+    match matches.as_slice() {
+        [index] => Ok(candidates.swap_remove(*index)),
+        [] => Err(WindowNotFound::TitleNotFound),
+        _ => Err(WindowNotFound::TitleShared),
+    }
+}
+
+/// How far an application's window-relative accessibility coordinates
+/// must move to land on the screen, given the window root's extents and
+/// the window's logical bounds on the screen; `None` when the two cannot be
+/// related.
+///
+/// Extents are read relative to the window, because a Wayland client
+/// cannot know where its window is: GTK 4 answers a request for screen
+/// coordinates with every element at the origin. A root whose size is the
+/// window's is the window, so the offset between their origins carries
+/// every element onto the screen. A root of another size, such as a
+/// surface that includes its shadow, gives no point known to coincide with
+/// the window's, so nothing is anchored.
+fn screen_offset(root: Option<LogicalRect>, window: LogicalRect) -> Option<LogicalPoint> {
+    let root = root?;
+    sizes_near(root, window, 8.0).then_some(LogicalPoint {
+        x: window.origin.x - root.origin.x,
+        y: window.origin.y - root.origin.y,
+    })
+}
+
+fn translated(bounds: LogicalRect, offset: LogicalPoint) -> LogicalRect {
+    LogicalRect {
+        origin: LogicalPoint {
+            x: bounds.origin.x + offset.x,
+            y: bounds.origin.y + offset.y,
+        },
+        ..bounds
+    }
+}
+
 fn select_window_root(
     mut candidates: Vec<(ObjectKey, RawNode)>,
     window_title: Option<&str>,
-    visible_bounds: LogicalRect,
+    window_bounds: Option<LogicalRect>,
 ) -> Result<Option<(ObjectKey, RawNode)>, ProtocolError> {
     if let Some(title) = window_title {
         let title_matches: Vec<_> = candidates
@@ -745,7 +907,8 @@ fn select_window_root(
         .enumerate()
         .filter_map(|(index, (_, node))| {
             node.bounds
-                .is_some_and(|bounds| sizes_near(bounds, visible_bounds, 8.0))
+                .zip(window_bounds)
+                .is_some_and(|(bounds, window)| sizes_near(bounds, window, 8.0))
                 .then_some(index)
         })
         .collect();
@@ -777,10 +940,6 @@ fn select_window_root(
     }
 }
 
-fn points_near(left: LogicalPoint, right: LogicalPoint, tolerance: f64) -> bool {
-    (left.x - right.x).abs() <= tolerance && (left.y - right.y).abs() <= tolerance
-}
-
 fn sizes_near(left: LogicalRect, right: LogicalRect, tolerance: f64) -> bool {
     (left.width - right.width).abs() <= tolerance && (left.height - right.height).abs() <= tolerance
 }
@@ -800,20 +959,23 @@ fn registry_children(connection: &Connection) -> Result<Vec<ObjectRefOwned>, Pro
     })
 }
 
-fn peer_pid(connection: &Connection, name: &str) -> Result<u32, ProtocolError> {
-    Proxy::new(
-        connection,
-        "org.freedesktop.DBus",
-        "/org/freedesktop/DBus",
-        "org.freedesktop.DBus",
+/// The process behind an AT-SPI application's bus connection; `None` when
+/// the connection has gone.
+fn peer_pid(connection: &Connection, name: &str) -> Result<Option<u32>, ProtocolError> {
+    required(
+        Proxy::new(
+            connection,
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+        )
+        .map_err(|error| {
+            ProtocolError::backend_failure(format!("open AT-SPI D-Bus proxy: {error}"), false)
+        })?
+        .call("GetConnectionUnixProcessID", &(name)),
+        "resolve AT-SPI peer process",
     )
-    .map_err(|error| {
-        ProtocolError::backend_failure(format!("open AT-SPI D-Bus proxy: {error}"), false)
-    })?
-    .call("GetConnectionUnixProcessID", &(name))
-    .map_err(|error| {
-        ProtocolError::backend_failure(format!("resolve AT-SPI peer process: {error}"), true)
-    })
+    .or_gone()
 }
 
 /// Why reading an AT-SPI object failed.
@@ -860,7 +1022,7 @@ fn object_gone(error: &zbus::Error) -> bool {
     )
 }
 
-/// The object exists but does not offer the method or property asked for.
+/// The object exists but does not offer the method asked for.
 fn not_offered(error: &zbus::Error) -> bool {
     is_not_supported(error)
         || matches!(
@@ -869,9 +1031,17 @@ fn not_offered(error: &zbus::Error) -> bool {
                 "org.freedesktop.DBus.Error.UnknownMethod"
                     | "org.freedesktop.DBus.Error.UnknownInterface"
                     | "org.freedesktop.DBus.Error.UnknownProperty"
-                    | "org.freedesktop.DBus.Error.InvalidArgs"
             )
         )
+}
+
+/// The object exists but does not offer the property asked for. GLib's
+/// D-Bus answers a read of a property it does not have with `InvalidArgs`,
+/// so here, and only here, that error means absence rather than a call the
+/// object refused.
+fn property_not_offered(error: &zbus::Error) -> bool {
+    not_offered(error)
+        || dbus_error_name(error).as_deref() == Some("org.freedesktop.DBus.Error.InvalidArgs")
 }
 
 /// A value the object must provide.
@@ -894,6 +1064,17 @@ fn optional<T>(result: Result<T, zbus::Error>, operation: &str) -> Result<Option
         Ok(value) => Ok(Some(value)),
         Err(error) if not_offered(&error) => Ok(None),
         Err(error) => required(Err(error), operation),
+    }
+}
+
+/// A property the object may not have: absent then, rather than an error.
+fn optional_property<T>(
+    result: Result<T, zbus::Error>,
+    operation: &str,
+) -> Result<Option<T>, ReadError> {
+    match result {
+        Err(error) if property_not_offered(&error) => Ok(None),
+        result => optional(result, operation),
     }
 }
 
@@ -949,9 +1130,9 @@ fn read_node(connection: &Connection, key: &ObjectKey) -> Result<RawNode, ReadEr
         "read accessibility role",
     )?
     .unwrap_or_else(|| "unknown".into());
-    let name =
-        optional(accessible.get_property("Name"), "read accessibility name")?.and_then(non_empty);
-    let accessible_id = optional(
+    let name = optional_property(accessible.get_property("Name"), "read accessibility name")?
+        .and_then(non_empty);
+    let accessible_id = optional_property(
         accessible.get_property("AccessibleId"),
         "read accessibility identity",
     )?
@@ -959,7 +1140,7 @@ fn read_node(connection: &Connection, key: &ObjectKey) -> Result<RawNode, ReadEr
     let bounds = if interfaces.contains(Interface::Component) {
         optional(
             proxy(connection, key, COMPONENT)?
-                .call::<_, _, (i32, i32, i32, i32)>("GetExtents", &CoordType::Screen),
+                .call::<_, _, (i32, i32, i32, i32)>("GetExtents", &CoordType::Window),
             "read accessibility bounds",
         )?
     } else {
@@ -977,16 +1158,19 @@ fn read_node(connection: &Connection, key: &ObjectKey) -> Result<RawNode, ReadEr
     });
     let text = if interfaces.contains(Interface::Text) {
         optional(
-            proxy(connection, key, TEXT)?.call::<_, _, String>("GetText", &(0_i32, -1_i32)),
+            proxy(connection, key, TEXT)?
+                .call::<_, _, String>("GetText", &(0_i32, MAX_TEXT_CHARACTERS as i32)),
             "read accessibility text",
         )?
     } else {
         None
     }
     .and_then(non_empty)
+    // Only the opening characters are asked for, but an application that
+    // answers with more is cut to the same limit.
     .map(|text| text.chars().take(MAX_TEXT_CHARACTERS).collect());
     let value = if interfaces.contains(Interface::Value) {
-        optional(
+        optional_property(
             proxy(connection, key, VALUE)?.get_property::<f64>("CurrentValue"),
             "read accessibility value",
         )?
@@ -1040,7 +1224,7 @@ fn object_matches_observed_identity(
     let Some(expected) = accessible_id else {
         return Ok(true);
     };
-    let actual = match optional(
+    let actual = match optional_property(
         accessible.get_property::<String>("AccessibleId"),
         "read accessibility identity",
     )
@@ -1053,10 +1237,11 @@ fn object_matches_observed_identity(
 }
 
 /// Visits a tree breadth-first from its prefetched root, reading each later
-/// node with `read`, and stops once `limit` nodes have been visited.
-/// Returns whether every reachable node was visited. A node `read` reports
-/// gone is skipped: an element that vanished mid-walk is simply no longer
-/// there. Any other read failure ends the walk as an error.
+/// node with `read`, and admits at most `limit` nodes, the root included,
+/// so neither the visits nor the queue of nodes waiting to be read grows
+/// past it. Returns whether every reachable node was visited. A node `read`
+/// reports gone is skipped: an element that vanished mid-walk is simply no
+/// longer there. Any other read failure ends the walk as an error.
 fn bounded_walk<K: Clone, N>(
     root: K,
     root_node: N,
@@ -1065,12 +1250,13 @@ fn bounded_walk<K: Clone, N>(
     children: impl Fn(&N) -> &[K],
     mut visit: impl FnMut(K, N, bool),
 ) -> Result<bool, ProtocolError> {
+    if limit == 0 {
+        return Ok(false);
+    }
     let mut queue = VecDeque::from([(root, Some(root_node), true)]);
-    let mut visited = 0;
+    let mut admitted = 1;
+    let mut complete = true;
     while let Some((key, prefetched, is_root)) = queue.pop_front() {
-        if visited >= limit {
-            return Ok(false);
-        }
         let node = match prefetched {
             Some(node) => node,
             None => match read(&key)? {
@@ -1078,16 +1264,22 @@ fn bounded_walk<K: Clone, N>(
                 None => continue,
             },
         };
+        let waiting = children(&node);
+        let room = limit - admitted;
+        if waiting.len() > room {
+            complete = false;
+        }
+        let taken = waiting.len().min(room);
         queue.extend(
-            children(&node)
+            waiting[..taken]
                 .iter()
                 .cloned()
                 .map(|child| (child, None, false)),
         );
+        admitted += taken;
         visit(key, node, is_root);
-        visited += 1;
     }
-    Ok(true)
+    Ok(complete)
 }
 
 /// The one element below `window_root` carrying `accessible_id`, or `None`
@@ -1102,15 +1294,10 @@ fn find_unique_accessible_id(
     let mut matched = None;
     let mut visited = 0;
     while let Some(key) = queue.pop_front() {
-        if visited >= MAX_NODES {
-            // A bounded, incomplete walk cannot prove that an identity is
-            // unique. Refuse refresh if any candidate remains uninspected.
-            return Ok(None);
-        }
         visited += 1;
         let accessible = proxy(connection, &key, ACCESSIBLE)?;
         // An element that vanished during the walk holds no identity.
-        let Some(candidate) = optional(
+        let Some(candidate) = optional_property(
             accessible.get_property::<String>("AccessibleId"),
             "read accessibility identity",
         )
@@ -1133,6 +1320,11 @@ fn find_unique_accessible_id(
             continue;
         };
         queue.extend(children.unwrap_or_default().iter().filter_map(object_key));
+        if visited + queue.len() > MAX_NODES {
+            // More elements wait than the budget can inspect: the walk
+            // cannot complete, so the identity cannot be proved unique.
+            return Ok(None);
+        }
     }
     Ok(matched)
 }
@@ -1334,13 +1526,13 @@ mod tests {
         let contradicted = select_window_root(
             vec![candidate("/2", "Preferences", other)],
             Some("Editor"),
-            frame,
+            Some(frame),
         )
         .unwrap();
         let unconfirmed = select_window_root(
             vec![candidate("/2", "Preferences", frame)],
             Some("Editor"),
-            frame,
+            Some(frame),
         )
         .unwrap();
 
@@ -1361,8 +1553,9 @@ mod tests {
             vec![(key, node)]
         };
 
-        let contradicted = select_window_root(unsized_window(), Some("Editor"), frame).unwrap();
-        let untitled_request = select_window_root(unsized_window(), None, frame).unwrap();
+        let contradicted =
+            select_window_root(unsized_window(), Some("Editor"), Some(frame)).unwrap();
+        let untitled_request = select_window_root(unsized_window(), None, Some(frame)).unwrap();
 
         assert!(contradicted.is_none());
         assert!(untitled_request.is_some());
@@ -1468,13 +1661,13 @@ mod tests {
                 candidate("/second", "Target window", bounds),
             ],
             Some("Target window"),
-            LogicalRect {
+            Some(LogicalRect {
                 origin: LogicalPoint {
                     x: 1000.0,
                     y: 200.0,
                 },
                 ..bounds
-            },
+            }),
         )
         .expect("window selection should not be ambiguous")
         .expect("title should identify one top-level window");
@@ -1495,7 +1688,7 @@ mod tests {
                 candidate("/second", "Repeated", bounds),
             ],
             Some("Repeated"),
-            bounds,
+            Some(bounds),
         );
         let Err(error) = result else {
             panic!("duplicate titles must not select by similarity");
@@ -1503,6 +1696,159 @@ mod tests {
 
         assert_eq!(error.code, waldo_protocol::ErrorCode::AmbiguousTarget);
         assert!(error.retryable);
+    }
+
+    fn rect(x: f64, y: f64, width: f64, height: f64) -> LogicalRect {
+        LogicalRect {
+            origin: LogicalPoint { x, y },
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn window_relative_extents_are_carried_onto_the_window_on_screen() {
+        // A tiled window on the right half of a 2560-wide output.
+        let tiled = rect(1280.0, 0.0, 1280.0, 1440.0);
+        let offset = super::screen_offset(Some(rect(0.0, 0.0, 1280.0, 1440.0)), tiled)
+            .expect("a root the window's size is the window");
+        let open_button = super::translated(rect(1214.0, 1380.0, 60.0, 30.0), offset);
+        assert_eq!(
+            open_button.origin,
+            LogicalPoint {
+                x: 2494.0,
+                y: 1380.0
+            }
+        );
+
+        // A floating window, as GTK 4 reports it relative to itself: the
+        // centred button lands on the window's centre on the screen.
+        let floating = rect(500.0, 200.0, 600.0, 400.0);
+        let offset = super::screen_offset(Some(rect(0.0, 0.0, 600.0, 400.0)), floating).unwrap();
+        let button = super::translated(rect(200.0, 150.0, 200.0, 100.0), offset);
+        assert_eq!(button.origin, LogicalPoint { x: 700.0, y: 350.0 });
+    }
+
+    #[test]
+    fn extents_that_cannot_be_related_to_the_window_are_not_anchored() {
+        let window = rect(1280.0, 0.0, 1280.0, 1440.0);
+
+        // A root of another size gives no point known to be the window's,
+        // even where its origin happens to sit on the window's.
+        assert_eq!(
+            super::screen_offset(Some(rect(0.0, 0.0, 1320.0, 1480.0)), window),
+            None
+        );
+        assert_eq!(
+            super::screen_offset(Some(rect(1280.0, 0.0, 1320.0, 1480.0)), window),
+            None
+        );
+        assert_eq!(super::screen_offset(None, window), None);
+    }
+
+    #[test]
+    fn a_window_served_by_another_process_is_found_by_its_unique_title() {
+        let bounds = rect(0.0, 0.0, 300.0, 200.0);
+        let found = super::select_window_by_title(
+            vec![
+                candidate("/terminal", "Terminal", bounds),
+                candidate("/eyes", "xeyes", bounds),
+            ],
+            Some("xeyes"),
+            Some(bounds),
+        )
+        .unwrap();
+        assert_eq!(found.0.path, "/eyes");
+
+        let missing = super::select_window_by_title(
+            vec![candidate("/a", "Terminal", bounds)],
+            Some("xeyes"),
+            None,
+        );
+        let shared = super::select_window_by_title(
+            vec![
+                candidate("/a", "xeyes", bounds),
+                candidate("/b", "xeyes", bounds),
+            ],
+            Some("xeyes"),
+            None,
+        );
+        let resized = super::select_window_by_title(
+            vec![candidate("/a", "xeyes", bounds)],
+            Some("xeyes"),
+            Some(rect(0.0, 0.0, 600.0, 400.0)),
+        );
+        let untitled =
+            super::select_window_by_title(vec![candidate("/a", "xeyes", bounds)], None, None);
+
+        assert_eq!(missing.unwrap_err(), super::WindowNotFound::TitleNotFound);
+        assert_eq!(shared.unwrap_err(), super::WindowNotFound::TitleShared);
+        assert_eq!(resized.unwrap_err(), super::WindowNotFound::TitleNotFound);
+        assert_eq!(untitled.unwrap_err(), super::WindowNotFound::Untitled);
+    }
+
+    #[test]
+    fn a_window_of_unknown_size_is_chosen_by_title_alone() {
+        let bounds = rect(0.0, 0.0, 300.0, 200.0);
+        let selected = select_window_root(
+            vec![
+                candidate("/a", "First", bounds),
+                candidate("/b", "Second", bounds),
+            ],
+            Some("Second"),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(selected.0.path, "/b");
+
+        let unidentified = select_window_root(
+            vec![
+                candidate("/a", "First", bounds),
+                candidate("/b", "Second", bounds),
+            ],
+            None,
+            None,
+        );
+        assert!(unidentified.is_err());
+    }
+
+    #[test]
+    fn the_node_budget_bounds_the_children_waiting_to_be_read() {
+        let mut reads = 0;
+        let mut visited = 0;
+        // Every node has a thousand children.
+        let complete = super::bounded_walk(
+            0_usize,
+            (1..=1000).collect::<Vec<_>>(),
+            super::MAX_NODES,
+            |key| {
+                reads += 1;
+                Ok(Some((key * 1000 + 1..=key * 1000 + 1000).collect()))
+            },
+            |children: &Vec<usize>| children.as_slice(),
+            |_, _, _| visited += 1,
+        )
+        .unwrap();
+
+        assert!(!complete);
+        assert_eq!(visited, super::MAX_NODES);
+        assert_eq!(reads, super::MAX_NODES - 1);
+    }
+
+    #[test]
+    fn invalid_arguments_mean_absence_only_for_a_property_read() {
+        let invalid = zbus::Error::FDO(Box::new(zbus::fdo::Error::InvalidArgs(
+            "No such property \"AccessibleId\"".into(),
+        )));
+
+        assert!(super::property_not_offered(&invalid));
+        assert!(!super::not_offered(&invalid));
+        let refused: Result<String, _> = Err(invalid);
+        assert!(matches!(
+            super::optional(refused, "read accessibility text"),
+            Err(super::ReadError::Failed(_))
+        ));
     }
 
     fn candidate(path: &str, name: &str, bounds: LogicalRect) -> (ObjectKey, RawNode) {

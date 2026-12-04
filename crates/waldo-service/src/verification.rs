@@ -55,6 +55,14 @@ impl VerificationPlan {
                             "element verification needs accessibility evidence; act on an observation made with include_accessibility",
                         ));
                     }
+                    // Refused before anything runs: the batch's resulting
+                    // observation could carry no semantics to measure.
+                    if desktop.accessibility.is_none() {
+                        return Err(ProtocolError::unsupported_capability(format!(
+                            "element verification needs accessibility evidence, which this desktop cannot give: {}",
+                            crate::observe::no_backend_limitation(desktop)
+                        )));
+                    }
                 }
                 Predicate::ProcessExited { .. }
                 | Predicate::WindowExists { .. }

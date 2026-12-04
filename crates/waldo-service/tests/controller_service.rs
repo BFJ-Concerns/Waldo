@@ -2966,6 +2966,80 @@ async fn act_refuses_invalid_actions_and_unmeasurable_verification_before_dispat
 }
 
 #[tokio::test]
+async fn element_verification_on_a_desktop_without_accessibility_is_refused_before_any_action() {
+    let path = test_socket();
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let service = ControllerService::bind_with_all_backends(
+        &path,
+        Duration::from_secs(30),
+        Arc::new(FixedInspector),
+        Arc::new(FixedCapturer),
+        Arc::new(SideEffectTrackingExecutor {
+            dispatches: Arc::clone(&dispatches),
+            releases: Arc::new(AtomicUsize::new(0)),
+        }),
+    )
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(service.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
+    let mut client =
+        ControllerClient::connect(&path, ClientId::new("no-accessibility-test").unwrap())
+            .await
+            .unwrap();
+    let observed = client
+        .request(&ClientMessage::Observe {
+            request_id: RequestId::new(2),
+            request: ObserveRequest {
+                source: SourceSelector::Output {
+                    output_id: OutputId("DP-1".into()),
+                },
+                continue_from: None,
+                include_accessibility: true,
+                desktop: Some(DesktopSelector::Live),
+            },
+        })
+        .await
+        .unwrap();
+    let ServerMessage::Observed { observation, .. } = observed else {
+        panic!("test observation failed")
+    };
+    assert!(!observation.accessibility_available);
+    assert!(
+        observation.accessibility_limitation.is_some(),
+        "requested semantics that cannot be given must say why"
+    );
+
+    let acted = client
+        .request(&ClientMessage::Act {
+            request_id: RequestId::new(3),
+            request: waldo_protocol::ActRequest {
+                observation_id: observation.id,
+                actions: vec![Action::Window {
+                    window_id: WindowId("41".into()),
+                    operation: waldo_protocol::WindowOperation::Focus,
+                }],
+                verification: vec![Predicate::ElementExists {
+                    element: waldo_protocol::ElementHandle("element-1".into()),
+                }],
+            },
+        })
+        .await
+        .unwrap();
+    let ServerMessage::Error { error, .. } = acted else {
+        panic!("element verification must be refused before the batch runs: {acted:?}")
+    };
+    assert_eq!(error.code, ErrorCode::UnsupportedCapability);
+    assert_eq!(dispatches.load(Ordering::SeqCst), 0);
+
+    drop(client);
+    shutdown_tx.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[tokio::test]
 async fn a_pointer_path_waits_for_and_verifies_its_resulting_frame() {
     let path = test_socket();
     let service = ControllerService::bind_with_all_backends(

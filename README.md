@@ -240,11 +240,11 @@ cargo build --workspace
 scripts/gate
 ```
 
-`scripts/gate` runs the formatting, lint and test checks CI runs. Most tests
-that need a live desktop pass without exercising anything outside a Niri session,
-so run the gate inside one. [Development](docs/development.md) covers the
-live tests and verification fixtures, and [`AGENTS.md`](AGENTS.md) the crate
-layout. [Guidance for driving agents](docs/agent-guidance.md) lists what any
+`scripts/gate` runs the formatting, lint and test checks CI runs. It names
+the live-session tests it omits and their missing session variables. Run the
+gate inside a Niri session to exercise them. [Development](docs/development.md)
+covers the live tests and verification fixtures, and [`AGENTS.md`](AGENTS.md)
+the crate layout. [Guidance for driving agents](docs/agent-guidance.md) lists what any
 agent driving Waldo needs to be told.
 
 ## Reporting problems
