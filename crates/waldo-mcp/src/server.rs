@@ -6,12 +6,13 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter},
-    sync::Mutex,
+    sync::{Mutex, mpsc},
     task::{AbortHandle, JoinSet},
 };
 use waldo_protocol::{ClientId, ClientMessage, RequestId, ServerMessage, StopRequest};
@@ -87,9 +88,12 @@ impl McpServer {
     /// Everything but a tool call is answered in input order, so the
     /// `initialize` handshake advances exactly as the client sent it. Tool
     /// calls run alongside later input, so a Stop or a cancellation can
-    /// overtake an Act. Once stdin closes the server answers nothing more:
+    /// overtake an Act. Responses are written apart from reading, so a client
+    /// that stops reading stdout still has its input, its end of input
+    /// included, acted on. Once stdin closes the server answers nothing more:
     /// calls still running are dropped and the controller connection is
-    /// closed, which ends any batch it was running.
+    /// closed, which ends any batch it was running; responses already made
+    /// are then written for at most [`SHUTDOWN_DRAIN`].
     pub async fn run<R, W>(&self, reader: R, writer: W) -> Result<(), McpError>
     where
         R: AsyncRead + Unpin,
@@ -97,6 +101,9 @@ impl McpServer {
     {
         let mut lines = BufReader::new(reader).lines();
         let mut writer = BufWriter::new(writer);
+        let (responses, outgoing) = mpsc::unbounded_channel();
+        let output = write_responses(&mut writer, outgoing);
+        tokio::pin!(output);
         let mut handshake = Handshake::default();
         let mut tasks: JoinSet<Completion> = JoinSet::new();
         let mut in_flight = HashMap::new();
@@ -108,7 +115,7 @@ impl McpServer {
                         if let Some(response) =
                             self.receive(&line, &mut handshake, &mut tasks, &mut in_flight)
                         {
-                            write_response(&mut writer, &response).await?;
+                            queue(&responses, response);
                         }
                     }
                     None => break,
@@ -118,19 +125,30 @@ impl McpServer {
                     // in-flight table, and its response is never sent.
                     Ok(Some((key, response))) => {
                         if in_flight.remove(&key).is_some() {
-                            write_response(&mut writer, &response).await?;
+                            queue(&responses, response);
                         }
                     }
                     Ok(None) => {}
                     Err(error) if error.is_cancelled() => {}
                     Err(error) => return Err(std::io::Error::other(error).into()),
                 },
+                // The writer ends only by failing while a sender is held.
+                Err(error) = &mut output => return Err(error),
             }
         }
 
         tasks.shutdown().await;
         self.controller.lock().await.take();
-        Ok(())
+        drop(responses);
+        match tokio::time::timeout(SHUTDOWN_DRAIN, output).await {
+            Ok(written) => written,
+            Err(_) => {
+                eprintln!(
+                    "waldo-mcp: stdin closed and stdout took no output for {SHUTDOWN_DRAIN:?}; unwritten responses were dropped"
+                );
+                Ok(())
+            }
+        }
     }
 
     fn receive(
@@ -357,13 +375,31 @@ fn decode_tool_arguments<T: serde::de::DeserializeOwned>(
     })
 }
 
-async fn write_response<W>(writer: &mut BufWriter<W>, response: &Value) -> Result<(), McpError>
+/// How long responses made before stdin closed may take to reach a client
+/// that has stopped reading, before the server exits without them.
+const SHUTDOWN_DRAIN: Duration = Duration::from_secs(2);
+
+/// Hands a response to the writer. The writer outlives every sender, so a
+/// response is lost here only once the writer has failed, which the run
+/// loop reports.
+fn queue(responses: &mpsc::UnboundedSender<Value>, response: Value) {
+    let _ = responses.send(response);
+}
+
+/// Writes each response as one line, in the order they were queued, until
+/// every sender is gone.
+async fn write_responses<W>(
+    writer: &mut BufWriter<W>,
+    mut responses: mpsc::UnboundedReceiver<Value>,
+) -> Result<(), McpError>
 where
     W: AsyncWrite + Unpin,
 {
-    writer.write_all(&serde_json::to_vec(response)?).await?;
-    writer.write_all(b"\n").await?;
-    writer.flush().await?;
+    while let Some(response) = responses.recv().await {
+        writer.write_all(&serde_json::to_vec(&response)?).await?;
+        writer.write_all(b"\n").await?;
+        writer.flush().await?;
+    }
     Ok(())
 }
 

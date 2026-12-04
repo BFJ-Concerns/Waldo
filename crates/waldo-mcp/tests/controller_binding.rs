@@ -1229,3 +1229,38 @@ async fn a_2026_07_28_client_drives_the_four_tools_without_a_handshake() {
     service_task.await.unwrap().unwrap();
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }
+
+#[tokio::test]
+async fn closing_stdin_ends_a_running_act_while_stdout_is_not_read() {
+    let RunningAct {
+        path,
+        finished,
+        mut writer,
+        reader,
+        mcp_task,
+        shutdown_tx,
+        service_task,
+    } = running_act().await;
+
+    // Far more listings than the unread output pipe holds, so the server's
+    // writes block for as long as nobody reads.
+    for id in 100..400 {
+        send(
+            &mut writer,
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/list"}),
+        )
+        .await;
+    }
+    drop(writer);
+    wait_until(&finished).await;
+    tokio::time::timeout(Duration::from_secs(10), mcp_task)
+        .await
+        .expect("the server exits though its output is never read")
+        .unwrap()
+        .unwrap();
+
+    drop(reader);
+    shutdown_tx.send(()).unwrap();
+    service_task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
