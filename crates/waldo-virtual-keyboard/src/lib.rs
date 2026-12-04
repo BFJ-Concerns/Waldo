@@ -199,15 +199,15 @@ impl VirtualKeyboardExecutor {
 }
 
 impl VirtualKeyboardExecutor {
-    /// Plans keys, prepares input dependencies, and then checks the target
-    /// followed by the layout. The final callback checks already observed state without
-    /// waiting for another backend.
+    /// Plans keys and checks the target on either side of the layout and
+    /// keymap refresh. The final callback checks already observed state
+    /// without waiting for another backend.
     pub fn execute_after_refresh(
         &self,
         action: &Action,
         cancellation: &ExecutionToken,
         prepare: impl FnOnce() -> Result<(), ActionExecutionFailure>,
-        check_target: impl FnOnce() -> Result<(), ActionExecutionFailure>,
+        check_target: impl Fn() -> Result<(), ActionExecutionFailure>,
         confirm: impl FnOnce() -> Result<(), ActionExecutionFailure>,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
         if cancellation.is_cancelled() {
@@ -252,6 +252,10 @@ impl VirtualKeyboardExecutor {
                         true,
                     ),
                 ));
+            }
+            check_target()?;
+            if cancellation.is_cancelled() {
+                return Err(ActionExecutionFailure::not_executed(cancelled()));
             }
             confirm()?;
             if cancellation.is_cancelled() {

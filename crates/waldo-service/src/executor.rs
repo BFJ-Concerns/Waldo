@@ -90,7 +90,7 @@ pub(crate) trait PasteKeyboard: ActionExecutor + Sized {
         action: &Action,
         cancellation: &ExecutionToken,
         prepare: impl FnOnce() -> Result<(), ActionExecutionFailure>,
-        check: impl FnOnce() -> Result<(), ActionExecutionFailure>,
+        check: impl Fn() -> Result<(), ActionExecutionFailure>,
         confirm: impl FnOnce() -> Result<(), ActionExecutionFailure>,
     ) -> Result<ActionExecution, ActionExecutionFailure>;
 }
@@ -108,7 +108,7 @@ impl PasteKeyboard for VirtualKeyboardExecutor {
         action: &Action,
         cancellation: &ExecutionToken,
         prepare: impl FnOnce() -> Result<(), ActionExecutionFailure>,
-        check: impl FnOnce() -> Result<(), ActionExecutionFailure>,
+        check: impl Fn() -> Result<(), ActionExecutionFailure>,
         confirm: impl FnOnce() -> Result<(), ActionExecutionFailure>,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
         self.execute_after_refresh(action, cancellation, prepare, check, confirm)
@@ -207,7 +207,7 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
         action: &Action,
         cancellation: &ExecutionToken,
         prepare: impl FnOnce() -> Result<(), ActionExecutionFailure>,
-        check: impl FnOnce() -> Result<(), ActionExecutionFailure>,
+        check: impl Fn() -> Result<(), ActionExecutionFailure>,
         confirm: impl FnOnce() -> Result<(), ActionExecutionFailure>,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
         self.with_keyboard(|keyboard| {
@@ -342,7 +342,7 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
         &self,
         text: &str,
         cancellation: &ExecutionToken,
-        check: impl FnOnce() -> Result<(), ActionExecutionFailure>,
+        check: impl Fn() -> Result<(), ActionExecutionFailure>,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
         let action = Action::Text {
             text: text.to_owned(),
@@ -904,7 +904,6 @@ mod tests {
     }
 
     struct TestKeyboard {
-        before_target: Option<Box<dyn Fn() + Send + Sync>>,
         observed: std::sync::Arc<std::sync::Mutex<Vec<waldo_protocol::Action>>>,
         refusal: Option<ActionExecutionFailure>,
         release_limitation: Option<String>,
@@ -939,7 +938,6 @@ mod tests {
                 error,
             })?;
             Ok(Self {
-                before_target: None,
                 observed: Default::default(),
                 refusal: None,
                 release_limitation: None,
@@ -951,13 +949,11 @@ mod tests {
             action: &waldo_protocol::Action,
             cancellation: &waldo_controller::ExecutionToken,
             prepare: impl FnOnce() -> Result<(), ActionExecutionFailure>,
-            check: impl FnOnce() -> Result<(), ActionExecutionFailure>,
+            check: impl Fn() -> Result<(), ActionExecutionFailure>,
             confirm: impl FnOnce() -> Result<(), ActionExecutionFailure>,
         ) -> Result<ActionExecution, ActionExecutionFailure> {
             prepare()?;
-            if let Some(before_target) = &self.before_target {
-                before_target();
-            }
+            check()?;
             check()?;
             confirm()?;
             waldo_action::ActionExecutor::execute(self, action, cancellation)
@@ -1001,7 +997,6 @@ mod tests {
                     false,
                 )),
                 Ok(TestKeyboard {
-                    before_target: None,
                     observed: observed.clone(),
                     refusal: failure.clone(),
                     release_limitation: None,
@@ -1163,7 +1158,6 @@ mod tests {
                 false,
             )),
             Ok(TestKeyboard {
-                before_target: None,
                 observed: Default::default(),
                 refusal: Some(ActionExecutionFailure::not_executed(
                     ProtocolError::unsupported_capability(
@@ -1220,7 +1214,6 @@ mod tests {
                     false,
                 )),
                 Ok(TestKeyboard {
-                    before_target: None,
                     observed: Default::default(),
                     refusal: None,
                     release_limitation: keyboard.map(str::to_owned),
@@ -1317,7 +1310,6 @@ mod tests {
             &settings,
             Err(ProtocolError::internal("this test needs no pointer")),
             Ok(TestKeyboard {
-                before_target: None,
                 observed: observed.clone(),
                 refusal: None,
                 release_limitation: None,
@@ -1391,7 +1383,6 @@ mod tests {
                     false,
                 )),
                 Ok(TestKeyboard {
-                    before_target: None,
                     observed: observed.clone(),
                     // Typing is refused, so `automatic` reaches the paste.
                     refusal: Some(ActionExecutionFailure::not_executed(
@@ -1470,7 +1461,6 @@ mod tests {
                     &settings,
                     Err(ProtocolError::internal("this test needs no pointer")),
                     Ok(TestKeyboard {
-                        before_target: None,
                         observed: observed.clone(),
                         refusal: None,
                         release_limitation: None,
@@ -1624,6 +1614,7 @@ mod tests {
     fn text_dispatch_refuses_when_focus_moves_within_the_window() {
         use std::{
             process::Command,
+            sync::atomic::AtomicUsize,
             time::{Duration, Instant},
         };
         use waldo_accessibility::AccessibilityBackend;
@@ -1632,7 +1623,7 @@ mod tests {
         use waldo_niri::NiriInspector;
         use waldo_private_desktop::{DesktopSpec, PrivateDesktop};
         use waldo_protocol::{Action, TextRoutePreference};
-        use waldo_virtual_keyboard::{ActiveLayout, VirtualKeyboardExecutor};
+        use waldo_virtual_keyboard::{ActiveLayout, ActiveLayoutSource, VirtualKeyboardExecutor};
 
         let directory = TestDirectory::new();
         let desktop =
@@ -1772,23 +1763,30 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let move_focus = move_focus.clone();
-            let keyboard = TestKeyboard {
-                before_target: Some(Box::new(move || {
-                    if route == TextRoutePreference::Automatic {
-                        move_focus(&original, &["shift", "Tab"]);
-                    } else {
-                        move_focus(&original, &["Tab"]);
+            let reads = Arc::new(AtomicUsize::new(0));
+            let layout: ActiveLayoutSource = Arc::new({
+                let reads = Arc::clone(&reads);
+                move || {
+                    // Initialisation and planning each read once. Move focus
+                    // during the final read, after the first target check.
+                    if reads.fetch_add(1, Ordering::Relaxed) == 2 {
+                        if route == TextRoutePreference::Automatic {
+                            move_focus(&original, &["shift", "Tab"]);
+                        } else {
+                            move_focus(&original, &["Tab"]);
+                        }
                     }
-                })),
-                observed: Default::default(),
-                refusal: None,
-                release_limitation: None,
-            };
+                    read_layout()
+                }
+            });
+            let keyboard =
+                VirtualKeyboardExecutor::initialise(endpoints.clone(), Arc::clone(&layout))
+                    .unwrap();
             let executor = super::DesktopActionExecutor::with_backends(
                 endpoints.clone(),
                 inspector.clone(),
                 Some(accessibility.clone()),
-                Arc::new(|| panic!("the injected keyboard needs no layout discovery")),
+                layout,
                 &settings,
                 Err(ProtocolError::internal("this test needs no pointer")),
                 Ok(keyboard),
@@ -1812,6 +1810,7 @@ mod tests {
                 "{failure:?}"
             );
             assert_eq!(failure.error().code, ErrorCode::FocusChanged, "{failure:?}");
+            assert_eq!(reads.load(Ordering::Relaxed), 3);
             assert_eq!(
                 inspector.inspect(false).unwrap().focused_window,
                 Some(window.id.clone())
@@ -1821,6 +1820,7 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
         assert_eq!(fields["a"], "alpha");
         assert_eq!(fields["b"], "");
+        assert_eq!(fields["typed"], "");
         assert_eq!(desktop.end(), None);
         let deadline = Instant::now() + Duration::from_secs(2);
         while application.0.try_wait().unwrap().is_none() {
