@@ -494,6 +494,65 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_answered_after_the_deadline_is_not_taken() {
+        use waldo_endpoints::scripted_compositor::{ScriptedCompositor, push_string};
+
+        let (connection, mut compositor) =
+            ScriptedCompositor::pair(Duration::from_secs(5)).unwrap();
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(1);
+        let peer = thread::spawn(move || {
+            let registry = compositor.read_until_sync().unwrap();
+            let id = registry.registry().unwrap();
+            compositor.global(id, 1, "wl_shm", 1).unwrap();
+            compositor
+                .global(id, 2, "zwlr_screencopy_manager_v1", 3)
+                .unwrap();
+            compositor.global(id, 3, "wl_output", 4).unwrap();
+            compositor.done(&registry).unwrap();
+
+            let outputs = compositor.read_until_sync().unwrap();
+            let manager = outputs.bound("zwlr_screencopy_manager_v1").unwrap();
+            let output = outputs.bound("wl_output").unwrap();
+            let mut geometry = Vec::new();
+            for word in [0i32, 0, 0, 0, 0] {
+                geometry.extend_from_slice(&word.to_ne_bytes());
+            }
+            push_string(&mut geometry, "make");
+            push_string(&mut geometry, "model");
+            geometry.extend_from_slice(&0i32.to_ne_bytes());
+            compositor.event(output, 0, &geometry).unwrap();
+            let mut name = Vec::new();
+            push_string(&mut name, "test");
+            compositor.event(output, 4, &name).unwrap();
+            // Late, so that the frame's wait given a deadline of its own
+            // would still be open when the frame is answered.
+            thread::sleep(Duration::from_millis(700));
+            compositor.done(&outputs).unwrap();
+
+            let frame = loop {
+                let request = compositor.read_request().unwrap();
+                if request.object == manager && request.opcode == 0 {
+                    break request.word(0);
+                }
+            };
+            thread::sleep(
+                (deadline + Duration::from_millis(40)).saturating_duration_since(Instant::now()),
+            );
+            // A frame that failed. Taken, it would be CompositorFailed.
+            compositor.event(frame, 3, &[]).unwrap();
+        });
+        let result = Screencopy::capture_on(&connection, "test", None, false, deadline);
+        let took = started.elapsed();
+        peer.join().unwrap();
+        assert!(
+            matches!(result, Err(CaptureError::TimedOut)),
+            "expected the frame's wait to time out"
+        );
+        assert!(took < Duration::from_millis(1400), "took {took:?}");
+    }
+
+    #[test]
     fn capture_times_out_before_a_silent_registry_can_block_it() {
         let (client, _server) = UnixStream::pair().unwrap();
         let connection = Connection::from_socket(client).unwrap();
