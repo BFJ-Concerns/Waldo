@@ -7,9 +7,10 @@ command runs the campaign in a container that brings them.
 
 ## One command, in a container
 
-The host needs Docker, Git and the Rust toolchain with the native build
-prerequisites described in [Development](development.md). From the root of
-a clean, committed Git checkout, run:
+The host needs Docker, Git, Python 3 and the Rust toolchain with the
+native build prerequisites described in [Development](development.md).
+As the user who owns the checkout, not as root, run from the root of a
+clean, committed Git checkout:
 
 ```sh
 scripts/conformance-container/conformance-container /path/to/evidence
@@ -18,16 +19,25 @@ scripts/conformance-container/conformance-container /path/to/evidence
 The script builds Waldo on the host, then builds the `waldo-conformance`
 image: Arch Linux with what `scripts/install-conformance-fixtures`
 installs. It boots the image with systemd and runs `final-campaign` there,
-as you, against this checkout. Waldo's binaries and the checkout are
-mounted read-only. The container gets no device of the host's, and gets
-`SYS_ADMIN` only in its own cgroup namespace, which systemd needs. The
-evidence directory must not exist yet; the campaign creates it. Keep it
-outside the checkout: the campaign fails when the checkout has uncommitted
-changes, and evidence written inside it would be one. The script exits
-with the campaign's status, which is non-zero when the campaign fails, and
-non-zero of its own when the campaign cannot be run. Options after `--` go
-to `final-campaign`, for example `-- --skip-legacy`. `--refresh` rebuilds the image from a
-freshly pulled base.
+as you, against this checkout.
+
+The checkout and Waldo's binaries are mounted read-only, and the only
+writable host directory is a fresh one beside the evidence directory,
+which the script renames to the evidence directory when the campaign
+ends. The container gets no device of the host's. Its root gets
+`SYS_ADMIN`, which systemd needs to manage the container's cgroups; that
+also lets root in the container remount the checkout writable, so the
+read-only mounts hold the campaign, which runs as you, and not the
+image's own root processes: systemd and the Arch packages it starts.
+
+The evidence directory must not exist yet; the campaign creates it. Keep
+it outside the checkout: the campaign fails when the checkout has
+uncommitted changes, and evidence written inside it would be one. The
+script exits 0 only when `final-campaign` does, and non-zero when the
+campaign fails or cannot be run. Options after `--` go to
+`final-campaign`, for example `-- --seed 7`; `--skip-legacy` makes a
+diagnostic run, which always exits non-zero. `--refresh` rebuilds the
+image from a freshly pulled base.
 
 The binaries are built against the host's C library. The image is a
 current Arch Linux, which is at least as new as most hosts'.
