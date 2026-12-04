@@ -37,7 +37,16 @@ pub(super) fn resize_compositor_window(
     deadline: Instant,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let path = format!("/tmp/.X11-unix/X{display}");
-    let stream = connect_local_socket(Path::new(&path), deadline)?;
+    resize_on_socket(Path::new(&path), cookie, spec, deadline)
+}
+
+fn resize_on_socket(
+    path: &Path,
+    cookie: [u8; 16],
+    spec: &DesktopSpec,
+    deadline: Instant,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let stream = connect_local_socket(path, deadline)?;
     let (stream, _) = DefaultStream::from_unix_stream(stream)?;
     let connection = RustConnection::connect_to_stream_with_auth_info(
         X11DeadlineStream::new(stream, deadline),
@@ -67,4 +76,48 @@ pub(super) fn resize_compositor_window(
         }
     }
     Err(io::Error::other("the compositor did not map an X window").into())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::Read,
+        os::unix::net::UnixListener,
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use super::resize_on_socket;
+    use crate::DesktopSpec;
+
+    #[test]
+    fn a_display_that_stalls_its_setup_reply_fails_at_the_deadline() {
+        let directory =
+            nix::unistd::mkdtemp(&std::env::temp_dir().join("waldo-x11-stall-XXXXXX")).unwrap();
+        let path = directory.join("X0");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (finished, hold_open) = mpsc::channel::<()>();
+        let peer = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // Read the client's setup request and never answer it.
+            let mut setup = [0; 12];
+            stream.read_exact(&mut setup).unwrap();
+            let _ = hold_open.recv_timeout(Duration::from_secs(5));
+        });
+        let started = Instant::now();
+        let result = resize_on_socket(
+            &path,
+            [0; 16],
+            &DesktopSpec::in_directory(&directory),
+            started + Duration::from_millis(200),
+        );
+        let took = started.elapsed();
+        drop(finished);
+        peer.join().unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("deadline elapsed"), "{error}");
+        assert!(took < Duration::from_secs(1), "took {took:?}");
+    }
 }
