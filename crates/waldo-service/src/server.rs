@@ -488,18 +488,22 @@ async fn handle_connection(
         }
     };
 
+    let capabilities = state.connected_capabilities(&state.desktops.live()).await;
     let connection_id = state.controller.lock().await.connect();
-    write_message(
+    let connected = write_message(
         &mut stream,
         &ServerMessage::Connected {
             request_id,
             connection_id,
-            capabilities: state.connected_capabilities(&state.desktops.live()).await,
+            capabilities,
         },
     )
-    .await?;
+    .await;
 
-    let result = connection_loop(stream, Arc::clone(&state), connection_id, peer_process).await;
+    let result = match connected {
+        Ok(()) => connection_loop(stream, Arc::clone(&state), connection_id, peer_process).await,
+        Err(error) => Err(error.into()),
+    };
     let _ = state.controller.lock().await.disconnect(connection_id);
     result
 }
@@ -866,6 +870,50 @@ mod tests {
         assert_eq!(
             capabilities.clipboard.limitation.as_deref(),
             Some("Clipboard initialisation failed: compositor went away")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unread_connected_reply_leaves_no_connection_registered() {
+        use std::{sync::Arc, time::Duration};
+
+        use tokio::net::UnixStream;
+        use waldo_niri::UnavailableInspector;
+        use waldo_protocol::{
+            ClientId, ClientMessage, ConnectionId, RequestId, SCHEMA_MAJOR_VERSION,
+        };
+
+        let state = Arc::new(super::ServiceState::new(
+            Duration::from_secs(30),
+            super::DesktopBackends::inspection_only(Arc::new(UnavailableInspector::new(
+                "test only",
+            ))),
+            Arc::new(super::NoPrivateDesktops::new("test only")),
+        ));
+        let (mut client, server) = UnixStream::pair().unwrap();
+        super::write_message(
+            &mut client,
+            &ClientMessage::Hello {
+                request_id: RequestId::new(1),
+                client_id: ClientId::new("disconnected-client").unwrap(),
+                schema_major: SCHEMA_MAJOR_VERSION,
+            },
+        )
+        .await
+        .unwrap();
+        drop(client);
+
+        assert!(
+            super::handle_connection(server, Arc::clone(&state))
+                .await
+                .is_err()
+        );
+        assert!(
+            !state
+                .controller
+                .lock()
+                .await
+                .is_connected(ConnectionId::new(1))
         );
     }
 
