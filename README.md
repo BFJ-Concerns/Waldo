@@ -140,8 +140,8 @@ your live desktop only if you say so. Your usual Claude Code permission
 prompts apply to Waldo's tools.
 
 Applications on a private desktop start with a home directory of their own,
-so they have none of your settings or logins, and anything saved in that
-home is removed when the desktop ends. They still see your files by their
+so they start without your settings or logins unless a launch points them
+at yours, and anything saved in that home is removed when the desktop ends. They still see your files by their
 full paths, so ask for results to be saved somewhere you choose.
 [Launching onto a private desktop](docs/usage.md#launching-onto-a-private-desktop)
 lists the environment such an application runs in.

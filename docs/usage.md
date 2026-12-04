@@ -166,11 +166,13 @@ runs in the desktop's environment:
 
 Only the environment changes: the program sees the same files as the shell
 that launched it. An application that keeps one instance per profile, as
-browsers do, can still find an instance already running on another desktop
-through something outside its environment, such as a profile directory
-named on its command line, hand the launch to that instance and open
-nothing on the private desktop. Give such an application a profile
-directory created for the task.
+browsers do, finds its profile under the desktop's home and its session bus
+as the desktop's own, so it does not find an instance running on the live
+desktop: it starts one of its own on the private desktop, and a second
+launch into the same desktop joins it. Given your home or profile directory
+on its command line, it hands the launch to your running instance instead,
+which opens it on the live desktop, and opens nothing on the private
+desktop.
 
 When the controller refuses the launch, nothing is run: the refusal is
 printed and the exit status is 1. The live desktop's identifier is refused,
@@ -191,9 +193,10 @@ begins, and a repeated command for that identifier returns
 `unknown_desktop`, even while the ending is still under way. The live
 desktop cannot be ended.
 
-`waldo screenshot DESKTOP_ID PATH` captures one output of any desktop Query
-lists, the live one included: the output named by `--output OUTPUT_ID`, or
-else the desktop's focused output, or its first where none is focused. It
+`waldo screenshot DESKTOP_ID PATH` captures one output of a desktop,
+private or live. `waldo desktops` lists a private desktop's identifier, and
+`waldo --desktop live query` reports the live desktop's. It captures the
+output named by `--output OUTPUT_ID`, or else the desktop's focused output, or its first where none is focused. It
 writes the image to `PATH` as a PNG readable by its owner alone. When the
 controller refuses, it prints the refusal and writes nothing.
 

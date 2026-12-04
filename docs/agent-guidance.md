@@ -39,9 +39,18 @@ skill's JSON examples to the schema.
   program, and anything it starts in turn, runs in the private desktop's
   environment; a program the agent starts from its own shell, which has the
   live desktop's environment, opens on the live desktop. An application
-  that keeps one instance per profile, as browsers do, may hand the launch
-  to an instance already running and open nothing of its own, so the agent
-  gives it a profile directory created for the task.
+  that keeps one instance per profile, as browsers do, launched this way
+  finds its profile under the desktop's home and its session bus as the
+  desktop's own, so it starts an instance of its own on the private desktop
+  and needs no profile directory made for it; a second launch into the same
+  desktop joins the first. Given the operator's home or profile directory,
+  it hands the launch to the operator's instance, which opens it on the
+  live desktop. A launch that exits at once reporting success with no
+  window of it on the private desktop was most likely taken by an instance
+  elsewhere, which is not the agent's; one that exits at once with a
+  failure did not start. On the live desktop the agent gives such an
+  application a profile directory created for the task, so the launch does
+  not land in the operator's running instance.
 - **The home of a launched program.** A program launched onto a private
   desktop has a `HOME` made for that desktop: empty when the desktop
   starts, and removed with everything in it when the desktop ends. The
