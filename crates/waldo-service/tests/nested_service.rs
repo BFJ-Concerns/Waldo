@@ -424,6 +424,8 @@ fn daemon_command(socket: &Path, ambient: &PrivateDesktop) -> Command {
         .env_remove("WAYLAND_SOCKET")
         .env_remove("DISPLAY")
         .env_remove("AT_SPI_BUS_ADDRESS")
+        // The paste chord is the default one, whatever runs the test.
+        .env_remove("WALDO_CLIPBOARD_PASTE_CHORD")
         .stdin(Stdio::null());
     daemon
 }
@@ -788,6 +790,57 @@ async fn text_entry_finds_the_focus_input_gave_without_observing_it() {
     })
     .await;
     assert_eq!(recorded()["b"], "paste-λ");
+
+    // Text entered into a field that holds text goes in at the caret, and
+    // the next entry follows it, by the semantic route as by the others.
+    let text = |text: &str| Action::Text {
+        text: text.into(),
+        route: waldo_protocol::TextRoutePreference::Automatic,
+    };
+    let chord = |keys: [&str; 2]| Action::KeyChord {
+        keys: keys.map(str::to_owned).to_vec(),
+    };
+    let mut actions = vec![chord(["shift", "Tab"])];
+    actions.extend(press("End"));
+    actions.extend([text(" end"), text("!")]);
+    let appended = act(&mut client, &typed.observation.unwrap(), actions).await;
+    for receipt in &appended.receipts[3..] {
+        assert_eq!(
+            receipt.route,
+            Some(waldo_protocol::ActionRoute::Accessibility),
+            "{receipt:?}"
+        );
+    }
+    eventually("text appended to field B", || {
+        (recorded()["b"] == "paste-λ end!").then_some(())
+    })
+    .await;
+
+    // In place of a selection, it replaces the selection and nothing else.
+    // Text beyond ASCII, which the semantic route does not take, is pasted
+    // at the caret the entry before it left.
+    let mut actions = press("Home").to_vec();
+    actions.extend((0.."paste".len()).map(|_| chord(["shift", "Right"])));
+    actions.extend([text("copy"), text("λ")]);
+    let replaced = act(&mut client, &appended.observation.unwrap(), actions).await;
+    let routes: Vec<_> = replaced.receipts[replaced.receipts.len() - 2..]
+        .iter()
+        .map(|receipt| receipt.route)
+        .collect();
+    assert_eq!(
+        routes,
+        [
+            Some(waldo_protocol::ActionRoute::Accessibility),
+            Some(waldo_protocol::ActionRoute::ClipboardPaste)
+        ],
+        "{:?}",
+        replaced.receipts
+    );
+    eventually("the selection in field B replaced", || {
+        (recorded()["b"] == "copyλ-λ end!").then_some(())
+    })
+    .await;
+    assert_eq!(recorded()["a"], "alpha");
 }
 
 #[tokio::test]

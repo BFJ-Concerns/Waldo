@@ -1,6 +1,8 @@
 //! Focused-window AT-SPI observation and deterministic element actions.
 
+mod focused_field;
 mod paste;
+mod text_entry;
 
 pub use paste::{FocusedPaste, PasteReadback};
 
@@ -8,6 +10,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     ops::ControlFlow,
     sync::Mutex,
+    time::{Duration, Instant},
 };
 
 use atspi_common::{
@@ -210,11 +213,14 @@ impl AccessibilityBackend {
     /// The element of `window`, the focused Niri window, that has focus now,
     /// read from the accessibility bus at the call rather than taken from any
     /// earlier observation. It is searched for in the window's tree as a
-    /// snapshot reads it, within the same node budget; otherwise the inner
-    /// error says why none was found. Only a failure of the bus is an error.
+    /// snapshot reads it, within the same node budget and for no longer than
+    /// [`FOCUS_SEARCH_DEADLINE`]; otherwise the inner error says why none was
+    /// found. A failure of the bus is an error, and so is `cancellation`
+    /// being cancelled, which ends the search at the next element read.
     pub fn focused_element(
         &self,
         window: &WindowState,
+        cancellation: &ExecutionToken,
     ) -> Result<Result<ElementHandle, String>, ProtocolError> {
         let mut state = self.state.lock().map_err(|_| {
             ProtocolError::backend_failure(
@@ -227,7 +233,13 @@ impl AccessibilityBackend {
             connection: &connection,
             endpoints: &self.endpoints,
         };
-        find_focus(&source, &mut state.registry, window)
+        find_focus(
+            &source,
+            &mut state.registry,
+            window,
+            Instant::now() + FOCUS_SEARCH_DEADLINE,
+            &|| cancellation.is_cancelled(),
+        )
     }
 
     /// Checks whether a previously issued opaque handle still resolves to
@@ -280,71 +292,6 @@ impl AccessibilityBackend {
             object_matches_observed_identity(&connection, &observed.key, &observed.accessible_id)?
                 .then_some((connection, observed.key)),
         )
-    }
-
-    /// Sets text on `element`, the element [`Self::focused_element`] found
-    /// with focus. An element that has lost focus by now refuses the entry
-    /// as a changed focus, so the text never lands where focus merely was;
-    /// one whose window AT-SPI no longer reports active is refused as stale,
-    /// leaving the input routes to enter the text where Niri's focus is.
-    pub fn set_focused_text(
-        &self,
-        element: &ElementHandle,
-        text: &str,
-        cancellation: &ExecutionToken,
-    ) -> Result<ActionExecution, ActionExecutionFailure> {
-        if cancellation.is_cancelled() {
-            return Err(ActionExecutionFailure::not_executed(
-                ProtocolError::cancelled("text entry was cancelled before AT-SPI dispatch"),
-            ));
-        }
-        if !self
-            .element_state(element, "focused")
-            .map_err(ActionExecutionFailure::not_executed)?
-            .unwrap_or(false)
-        {
-            return Err(ActionExecutionFailure::not_executed(
-                ProtocolError::focus_changed(
-                    "the focused element lost focus before its text was set; no text was entered",
-                ),
-            ));
-        }
-        if !self
-            .window_active(element)
-            .map_err(ActionExecutionFailure::not_executed)?
-        {
-            return Err(ActionExecutionFailure::not_executed(stale_target(
-                "the focused element's window is not active; no text was entered",
-            )));
-        }
-        self.execute_accessibility(
-            element,
-            &AccessibilityOperation::SetText {
-                text: text.to_owned(),
-            },
-        )
-    }
-
-    /// Whether AT-SPI reports the window `element` was found in active; a
-    /// window that has gone is not.
-    fn window_active(&self, element: &ElementHandle) -> Result<bool, ProtocolError> {
-        let (connection, window_root) = {
-            let state = self.state.lock().map_err(|_| {
-                ProtocolError::backend_failure(
-                    "accessibility handle registry is poisoned".to_owned(),
-                    false,
-                )
-            })?;
-            let observed = state
-                .registry
-                .handles
-                .get(element)
-                .ok_or_else(|| stale_target("the focused accessibility element was retired"))?;
-            (state.connection.clone(), observed.window_root.clone())
-        };
-        Ok(read_states(&proxy(&connection, &window_root, ACCESSIBLE)?)
-            .or_gone()?
-            .is_some_and(|states| states.contains(atspi_common::State::Active)))
     }
 
     fn execute_accessibility(
@@ -865,24 +812,44 @@ impl From<RawNode> for FocusNode {
     }
 }
 
+/// How long text entry searches the focused window's tree for the element
+/// that has focus before entering the text without it.
+pub const FOCUS_SEARCH_DEADLINE: Duration = Duration::from_secs(1);
+
 /// The element of `window` that has focus, searched for breadth-first in
 /// the window's tree as a snapshot reads it and within the same node
 /// budget, issuing its handle from `registry`; otherwise why none was found.
+/// The search ends unfinished at `deadline`, and with a cancellation error
+/// once `cancelled` says so.
 fn find_focus(
     source: &dyn AccessibilitySource,
     registry: &mut HandleRegistry,
     window: &WindowState,
+    deadline: Instant,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<Result<ElementHandle, String>, ProtocolError> {
     let (root, root_node) = match find_window_tree(source, window)? {
         Ok(found) => found,
         Err(not_found) => return Ok(Err(format!("{TREE_NOT_FOUND}: {not_found}"))),
     };
     let mut focused = None;
-    let complete = bounded_walk(
+    let mut out_of_time = false;
+    let walked = bounded_walk(
         root.clone(),
         FocusNode::from(root_node),
         MAX_NODES,
-        |key| source.read_focus(key).or_gone(),
+        |key| {
+            if cancelled() {
+                return Err(ProtocolError::cancelled(
+                    "the search for the focused element was cancelled; no text was entered",
+                ));
+            }
+            if Instant::now() >= deadline {
+                out_of_time = true;
+                return Err(ProtocolError::backend_failure("out of time", true));
+            }
+            source.read_focus(key).or_gone()
+        },
         |node| &node.children,
         |key, node, _| {
             if node.focused {
@@ -892,7 +859,14 @@ fn find_focus(
                 ControlFlow::Continue(())
             }
         },
-    )?;
+    );
+    if out_of_time {
+        return Ok(Err(format!(
+            "the focused window's accessibility tree was not searched whole within {} ms",
+            FOCUS_SEARCH_DEADLINE.as_millis()
+        )));
+    }
+    let complete = walked?;
     Ok(match focused {
         Some((key, accessible_id)) => Ok(registry.handle_for(key, root, accessible_id)),
         None if complete => Err("no element of the focused window has focus".to_owned()),
@@ -1888,6 +1862,11 @@ mod tests {
         ));
     }
 
+    /// A deadline no focus search in these tests reaches.
+    fn far() -> std::time::Instant {
+        std::time::Instant::now() + std::time::Duration::from_secs(3600)
+    }
+
     fn rect(x: f64, y: f64, width: f64, height: f64) -> LogicalRect {
         LogicalRect {
             origin: LogicalPoint { x, y },
@@ -2178,7 +2157,7 @@ mod tests {
         let mut registry = HandleRegistry::new();
 
         assert_eq!(
-            super::find_focus(&desktop, &mut registry, &window).unwrap(),
+            super::find_focus(&desktop, &mut registry, &window, far(), &|| false).unwrap(),
             Err("no element of the focused window has focus".to_owned())
         );
 
@@ -2187,7 +2166,7 @@ mod tests {
         };
         node.focused = true;
         node.accessible_id = Some("save".into());
-        let handle = super::find_focus(&desktop, &mut registry, &window)
+        let handle = super::find_focus(&desktop, &mut registry, &window, far(), &|| false)
             .unwrap()
             .expect("the focused button is found");
         assert_eq!(registry.handles[&handle].key, button);
@@ -2201,13 +2180,32 @@ mod tests {
         assert_eq!(snapshot.focused, Some(handle));
 
         let elsewhere = observed(8, Some("Editor"), Some(bounds));
-        let not_found = super::find_focus(&desktop, &mut registry, &elsewhere)
+        let not_found = super::find_focus(&desktop, &mut registry, &elsewhere, far(), &|| false)
             .unwrap()
             .unwrap_err();
         assert!(
             not_found.starts_with("the window's accessibility tree was not found: "),
             "{not_found}"
         );
+    }
+
+    #[test]
+    fn a_focus_search_ends_at_its_deadline_or_a_cancellation() {
+        let bounds = rect(0.0, 0.0, 300.0, 200.0);
+        let mut desktop = FakeDesktop::new();
+        desktop.application(":1.1", Some(7), &[("Editor", bounds)]);
+        let window = observed(7, Some("Editor"), Some(bounds));
+        let mut registry = HandleRegistry::new();
+
+        let past = std::time::Instant::now();
+        let out_of_time = super::find_focus(&desktop, &mut registry, &window, past, &|| false)
+            .unwrap()
+            .unwrap_err();
+        assert!(out_of_time.contains("not searched whole"), "{out_of_time}");
+
+        let cancelled =
+            super::find_focus(&desktop, &mut registry, &window, far(), &|| true).unwrap_err();
+        assert_eq!(cancelled.code, waldo_protocol::ErrorCode::Cancelled);
     }
 
     #[test]

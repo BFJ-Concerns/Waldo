@@ -173,15 +173,15 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
         match route {
             TextRoutePreference::VirtualKeyboard => self.virtual_keyboard_text(text, cancellation),
             TextRoutePreference::Accessibility => {
-                self.accessibility_text(&self.text_focus()?, text, cancellation)
+                self.accessibility_text(&self.text_focus(cancellation)?, text, cancellation)
             }
             TextRoutePreference::ClipboardPaste => {
-                let focus = self.text_focus()?;
-                let readback = self.paste_readback(&focus, text);
+                let focus = self.text_focus(cancellation)?;
+                let readback = self.paste_readback(&focus, text)?;
                 self.clipboard_paste(text, &focus, readback, cancellation)
             }
             TextRoutePreference::Automatic => {
-                let focus = self.text_focus()?;
+                let focus = self.text_focus(cancellation)?;
                 automatic_text(
                     || self.accessibility_text(&focus, text, cancellation),
                     || self.paste_readback(&focus, text),
@@ -209,20 +209,29 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
         }))
     }
 
-    /// Where text entry lands, read as the action runs.
-    fn text_focus(&self) -> Result<TextFocus, ActionExecutionFailure> {
+    /// Where text entry lands, read as the action runs. A cancellation
+    /// during the search for the focused element ends the action with
+    /// nothing entered.
+    fn text_focus(
+        &self,
+        cancellation: &ExecutionToken,
+    ) -> Result<TextFocus, ActionExecutionFailure> {
         let window = self.focused_window()?;
         let element = match (&self.accessibility, &window) {
             (None, _) => Err("this desktop has no accessibility backend".to_owned()),
             (Some(_), None) => Err("no window has focus".to_owned()),
-            (Some(accessibility), Some(window)) => accessibility
-                .focused_element(window)
-                .unwrap_or_else(|error| {
-                    Err(format!(
+            (Some(accessibility), Some(window)) => {
+                match accessibility.focused_element(window, cancellation) {
+                    Ok(found) => found,
+                    Err(error) if error.code == ErrorCode::Cancelled => {
+                        return Err(ActionExecutionFailure::not_executed(error));
+                    }
+                    Err(error) => Err(format!(
                         "the focused element could not be found: {}",
                         error.message
-                    ))
-                }),
+                    )),
+                }
+            }
         };
         Ok(TextFocus { window, element })
     }
@@ -244,7 +253,12 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
                 ..ProtocolError::unsupported_capability(reason.clone())
             })
         })?;
-        accessibility.set_focused_text(element, text, cancellation)
+        if cancellation.is_cancelled() {
+            return Err(ActionExecutionFailure::not_executed(
+                ProtocolError::cancelled("text entry was cancelled before AT-SPI dispatch"),
+            ));
+        }
+        tokio::runtime::Handle::current().block_on(accessibility.enter_focused_text(element, text))
     }
 
     fn virtual_keyboard_text(
@@ -261,13 +275,20 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
         )
     }
 
-    /// What reading the focused field back can show of a paste of `text`.
-    fn paste_readback(&self, focus: &TextFocus, text: &str) -> PasteReadback {
+    /// What reading the focused field back can show of a paste of `text`;
+    /// a refusal, with nothing sent, where focus is seen to have left the
+    /// field, or where the field found does not answer in time to show that
+    /// it still has focus.
+    fn paste_readback(
+        &self,
+        focus: &TextFocus,
+        text: &str,
+    ) -> Result<PasteReadback, ActionExecutionFailure> {
         let (Some(accessibility), Ok(element)) = (&self.accessibility, &focus.element) else {
             let reason = focus.element.as_ref().err().cloned();
-            return PasteReadback::Unavailable(
-                reason.unwrap_or_else(|| "this desktop has no accessibility backend".to_owned()),
-            );
+            return Ok(PasteReadback::Unavailable(reason.unwrap_or_else(|| {
+                "this desktop has no accessibility backend".to_owned()
+            })));
         };
         tokio::runtime::Handle::current()
             .block_on(async {
@@ -278,15 +299,19 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
                 .await
             })
             .unwrap_or_else(|_| {
-                PasteReadback::Unavailable(
-                    "the focused field did not answer in time to be read".to_owned(),
-                )
+                Err(ProtocolError {
+                    code: ErrorCode::StaleAccessibilityTarget,
+                    message: "the focused field did not answer in time to show it still had focus; nothing was pasted".to_owned(),
+                    retryable: true,
+                })
             })
+            .map_err(ActionExecutionFailure::not_executed)
     }
 
     /// Refuses the paste before the clipboard is replaced where focus is
-    /// seen to have moved since `focus` was read: to another window, or off
-    /// the field the readback was prepared for.
+    /// seen to have moved since `focus` was read, to another window or off
+    /// the field the readback was prepared for, and where whether that
+    /// field still has focus can no longer be read.
     fn require_focus_held(
         &self,
         focus: &TextFocus,
@@ -307,12 +332,22 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
                     .ok()
                     .flatten()
             });
-            if held == Some(false) {
-                return Err(ActionExecutionFailure::not_executed(
-                    ProtocolError::focus_changed(
-                        "the focused field lost focus before the paste; nothing was pasted",
-                    ),
-                ));
+            match held {
+                Some(true) => {}
+                Some(false) => {
+                    return Err(ActionExecutionFailure::not_executed(
+                        ProtocolError::focus_changed(
+                            "the focused field lost focus before the paste; nothing was pasted",
+                        ),
+                    ));
+                }
+                None => {
+                    return Err(ActionExecutionFailure::not_executed(ProtocolError {
+                        code: ErrorCode::StaleAccessibilityTarget,
+                        message: "whether the focused field still had focus could not be read before the paste; nothing was pasted".to_owned(),
+                        retryable: true,
+                    }));
+                }
             }
         }
         Ok(())
@@ -338,12 +373,14 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
         let snapshot = clipboard
             .snapshot()
             .map_err(ActionExecutionFailure::not_executed)?;
+        self.require_focus_held(focus, &readback)?;
+        // Checked after the focus check, which can take a while, so a Stop
+        // during it leaves the clipboard as it was.
         if cancellation.is_cancelled() {
             return Err(ActionExecutionFailure::not_executed(
                 ProtocolError::cancelled("clipboard paste was cancelled before publication"),
             ));
         }
-        self.require_focus_held(focus, &readback)?;
         if let Err(failure) = clipboard.offer_paste_text(text) {
             return restore_after_failure(clipboard, snapshot, failure);
         }
@@ -425,10 +462,11 @@ fn wait_for_paste(
 /// Enters text by the semantic route where the focused element takes it.
 /// Otherwise it pastes where reading the field back can show the paste
 /// arriving, and types with the keyboard where it cannot, each falling back
-/// to the other only on a refusal that lets it.
+/// to the other only on a refusal that lets it. A paste refused while its
+/// readback is prepared ends the action there.
 fn automatic_text<R>(
     accessibility: impl FnOnce() -> Result<ActionExecution, ActionExecutionFailure>,
-    paste_readback: impl FnOnce() -> R,
+    paste_readback: impl FnOnce() -> Result<R, ActionExecutionFailure>,
     confirmable: impl FnOnce(&R) -> bool,
     clipboard: impl FnOnce(R) -> Result<ActionExecution, ActionExecutionFailure>,
     virtual_keyboard: impl FnOnce() -> Result<ActionExecution, ActionExecutionFailure>,
@@ -437,7 +475,7 @@ fn automatic_text<R>(
         Err(failure) if may_fall_through(&failure) => {}
         result => return result,
     }
-    let readback = paste_readback();
+    let readback = paste_readback()?;
     if confirmable(&readback) {
         match clipboard(readback) {
             Err(failure) if may_fall_through(&failure) => virtual_keyboard(),
@@ -452,11 +490,17 @@ fn automatic_text<R>(
 }
 
 /// Whether `automatic` may try another route after this one failed: only
-/// where the route sent nothing and focus stayed where the text was to go.
+/// where the route sent nothing because it could not run. A route that
+/// refused because focus moved, its target went stale or focus could not
+/// be checked, or because the batch was cancelled, leaves the next route
+/// no better placed, so the refusal is the answer.
 fn may_fall_through(failure: &ActionExecutionFailure) -> bool {
     matches!(
         failure,
-        ActionExecutionFailure::NotExecuted { error } if error.code != ErrorCode::FocusChanged
+        ActionExecutionFailure::NotExecuted { error } if !matches!(
+            error.code,
+            ErrorCode::FocusChanged | ErrorCode::StaleAccessibilityTarget | ErrorCode::Cancelled
+        )
     )
 }
 
@@ -1035,7 +1079,7 @@ mod tests {
         let pasted = Cell::new(false);
         let result = automatic_text(
             not_executed,
-            || false,
+            || Ok(false),
             |confirmable| *confirmable,
             |_| {
                 pasted.set(true);
@@ -1051,7 +1095,7 @@ mod tests {
         // Where the keyboard cannot type the text, the paste is still tried.
         let result = automatic_text(
             not_executed,
-            || false,
+            || Ok(false),
             |confirmable| *confirmable,
             |_| executed(ActionRoute::ClipboardPaste),
             not_executed,
@@ -1065,7 +1109,7 @@ mod tests {
         let typed = Cell::new(false);
         let result = automatic_text(
             not_executed,
-            || true,
+            || Ok(true),
             |confirmable| *confirmable,
             |_| executed(ActionRoute::ClipboardPaste),
             || {
@@ -1080,7 +1124,7 @@ mod tests {
 
         let result = automatic_text(
             not_executed,
-            || true,
+            || Ok(true),
             |confirmable| *confirmable,
             |_| not_executed(),
             || executed(ActionRoute::VirtualKeyboard),
@@ -1095,7 +1139,7 @@ mod tests {
             let later_route_attempted = Cell::new(false);
             let result = automatic_text(
                 || indeterminate(ActionRoute::Accessibility),
-                || confirmable,
+                || Ok(confirmable),
                 |confirmable| *confirmable,
                 |_| {
                     later_route_attempted.set(true);
@@ -1119,7 +1163,7 @@ mod tests {
         let keyboard_attempted = Cell::new(false);
         let result = automatic_text(
             not_executed,
-            || true,
+            || Ok(true),
             |confirmable| *confirmable,
             |_| indeterminate(ActionRoute::ClipboardPaste),
             || {
@@ -1139,7 +1183,7 @@ mod tests {
         let pasted = Cell::new(false);
         let result = automatic_text(
             not_executed,
-            || false,
+            || Ok(false),
             |confirmable| *confirmable,
             |_| {
                 pasted.set(true);
@@ -1162,7 +1206,7 @@ mod tests {
         let later_route_attempted = Cell::new(false);
         let result = automatic_text(
             focus_changed,
-            || false,
+            || Ok(false),
             |confirmable| *confirmable,
             |_| {
                 later_route_attempted.set(true);
@@ -1179,7 +1223,7 @@ mod tests {
         let typed = Cell::new(false);
         let result = automatic_text(
             not_executed,
-            || true,
+            || Ok(true),
             |confirmable| *confirmable,
             |_| focus_changed(),
             || {
@@ -1196,7 +1240,7 @@ mod tests {
         for confirmable in [true, false] {
             let result = automatic_text(
                 not_executed,
-                || confirmable,
+                || Ok(confirmable),
                 |confirmable| *confirmable,
                 |_| not_executed(),
                 not_executed,
@@ -1206,6 +1250,51 @@ mod tests {
                 Err(ActionExecutionFailure::NotExecuted { .. })
             ));
         }
+    }
+
+    #[test]
+    fn automatic_stops_where_its_target_went_stale_or_was_cancelled() {
+        for refusal in [
+            ProtocolError {
+                code: ErrorCode::StaleAccessibilityTarget,
+                message: "focus could not be checked".into(),
+                retryable: true,
+            },
+            ProtocolError::cancelled("stopped"),
+        ] {
+            let code = refusal.code;
+            let later_route_attempted = Cell::new(false);
+            let result = automatic_text(
+                || Err(ActionExecutionFailure::not_executed(refusal.clone())),
+                || Ok(true),
+                |confirmable| *confirmable,
+                |_| {
+                    later_route_attempted.set(true);
+                    executed(ActionRoute::ClipboardPaste)
+                },
+                || {
+                    later_route_attempted.set(true);
+                    executed(ActionRoute::VirtualKeyboard)
+                },
+            );
+            assert_eq!(result.unwrap_err().error().code, code);
+            assert!(!later_route_attempted.get());
+        }
+
+        // A paste refused while its readback is prepared is not typed.
+        let typed = Cell::new(false);
+        let result = automatic_text(
+            not_executed,
+            || focus_changed().map(|_| true),
+            |confirmable| *confirmable,
+            |_| executed(ActionRoute::ClipboardPaste),
+            || {
+                typed.set(true);
+                executed(ActionRoute::VirtualKeyboard)
+            },
+        );
+        assert_eq!(result.unwrap_err().error().code, ErrorCode::FocusChanged);
+        assert!(!typed.get());
     }
 
     fn focus_changed() -> Result<ActionExecution, ActionExecutionFailure> {

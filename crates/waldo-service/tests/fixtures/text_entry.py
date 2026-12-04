@@ -61,6 +61,8 @@ def activate(app):
     keys = Gtk.EventControllerKey()
 
     def key_pressed(_controller, keyval, _keycode, _modifiers):
+        if keyval in (Gdk.KEY_Tab, Gdk.KEY_ISO_Left_Tab):
+            return False  # focus moves on from the sink as from any widget
         code = Gdk.keyval_to_unicode(keyval)
         if code:
             state["typed"] += chr(code)
