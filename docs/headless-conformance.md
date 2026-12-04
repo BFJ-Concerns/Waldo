@@ -1,3 +1,7 @@
+---
+description: Running the conformance campaign on a build machine, in one command through a container or with the toolkit runtimes installed
+---
+
 # Conformance fixtures on a headless builder
 
 The conformance campaign drives GTK, Qt, Electron and X11 fixture
