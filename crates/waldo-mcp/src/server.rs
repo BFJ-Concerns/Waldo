@@ -244,6 +244,7 @@ mod tests {
         assert!(instructions.contains("answers only for the desktop queried"));
         assert!(instructions.contains("on the new, empty desktop launch again"));
         assert!(instructions.contains("try the old one as `existing`"));
+        assert!(instructions.contains("that answers `unknown_desktop`, it ended"));
         assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 4);
         task.await.unwrap().unwrap();
     }
