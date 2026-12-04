@@ -257,6 +257,8 @@ test_private_desktops() {
         "$runtime" -p waldo-private-desktop --test nested
     private_desktop_cleanup_test real_backends_address_three_nested_desktops_independently \
         "$gtk_runtime" "$x11" -p waldo-service --test nested_service
+    test_with_prerequisites paste_keeps_serving_after_a_clipboard_watcher_reads_it \
+        "$gtk_runtime" -p waldo-service --test nested_service
     test_with_prerequisites missing_x11_programs_leave_a_usable_wayland_desktop \
         "$gtk_runtime" -p waldo-service --test nested_service
     test_with_prerequisites daemon_idle_override_closes_the_desktop_and_its_application \

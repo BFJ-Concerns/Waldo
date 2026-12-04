@@ -391,10 +391,14 @@ async fn assert_clipboard(client: &mut ControllerClient, desktop: &Observation, 
         }],
     )
     .await;
-    let Some(ActionOutput::Clipboard { data_base64, .. }) = &result.receipts[0].output else {
+    let Some(ActionOutput::Clipboard {
+        data_base64, text, ..
+    }) = &result.receipts[0].output
+    else {
         panic!("missing clipboard payload: {:?}", result.receipts);
     };
     assert_eq!(STANDARD.decode(data_base64).unwrap(), probe.name.as_bytes());
+    assert_eq!(text.as_deref(), Some(probe.name));
 }
 
 fn process_gone(pid: u32) -> bool {
@@ -547,6 +551,125 @@ async fn missing_programs_are_explained_and_prevent_private_startup() {
         "{reason}"
     );
     assert!(error.message.contains("Xvfb"), "{error:?}");
+}
+
+#[tokio::test]
+#[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
+async fn paste_keeps_serving_after_a_clipboard_watcher_reads_it() {
+    let root = TestDirectory::new("wdpaste");
+    let ambient =
+        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+    let socket = root.0.join("controller.sock");
+    let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
+    let mut client = connect_daemon(&socket, "clipboard-watcher").await;
+    let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
+
+    for blocked in [false, true] {
+        let log = root.0.join(if blocked { "blocked" } else { "allowed" });
+        if blocked {
+            fs::write(log.with_extension("block"), "").unwrap();
+        }
+        let environment = ambient.launch_environment();
+        let mut command = Command::new("python3");
+        command
+            .args(["-c", include_str!("fixtures/clipboard_paste.py")])
+            .arg(&log);
+        for name in environment.unset {
+            command.env_remove(name);
+        }
+        command.envs(environment.set);
+        let mut app = Process(command.spawn().unwrap());
+        let probe = test_probe(&root, "Waldo paste probe");
+        wait_for_window(&mut client, &desktop, &probe, &mut app).await;
+        let deadline = Instant::now() + FIXTURE_DEADLINE;
+        let before = loop {
+            let frame = observe(&mut client, &desktop).await;
+            if frame.accessibility.iter().any(|node| {
+                node.text.as_deref() == Some("before café after")
+                    && node.states.iter().any(|state| state == "focused")
+            }) {
+                break frame;
+            }
+            assert!(app.0.try_wait().unwrap().is_none());
+            assert!(
+                Instant::now() < deadline,
+                "focused editable field missing: {:?}",
+                frame.accessibility_limitation
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        };
+        let payload = "paste-λ";
+        act(
+            &mut client,
+            &before,
+            vec![Action::ClipboardWrite {
+                mime_type: CLIPBOARD_MIME.into(),
+                data_base64: STANDARD.encode("previous selection"),
+            }],
+        )
+        .await;
+        let observation = observe(&mut client, &desktop).await;
+        let reply = request(
+            &mut client,
+            ClientMessage::Act {
+                request_id: RequestId::new(4),
+                request: ActRequest {
+                    observation_id: observation.id,
+                    actions: vec![Action::Text {
+                        text: payload.into(),
+                        route: waldo_protocol::TextRoutePreference::ClipboardPaste,
+                    }],
+                    verification: vec![],
+                },
+            },
+        )
+        .await;
+        let ServerMessage::Acted { result, .. } = reply else {
+            panic!("paste failed: {reply:?}");
+        };
+        assert_eq!(
+            fs::read_to_string(log.with_extension("watched")).unwrap(),
+            payload
+        );
+        let receipt = &result.receipts[0];
+        if blocked {
+            assert_eq!(fs::read_to_string(&log).unwrap(), "before café after");
+            assert_eq!(receipt.status, ReceiptStatus::Indeterminate, "{receipt:?}");
+            let error = receipt.error.as_ref().unwrap();
+            assert!(
+                error
+                    .message
+                    .contains("could not confirm the expected text"),
+                "{receipt:?}"
+            );
+            assert!(!error.retryable);
+        } else {
+            assert_eq!(
+                fs::read_to_string(&log).unwrap(),
+                format!("before {payload} after")
+            );
+            assert_eq!(receipt.status, ReceiptStatus::Executed, "{receipt:?}");
+        }
+        let restored = act(
+            &mut client,
+            &result.observation.unwrap(),
+            vec![Action::ClipboardRead {
+                mime_type: CLIPBOARD_MIME.into(),
+            }],
+        )
+        .await;
+        let Some(ActionOutput::Clipboard {
+            data_base64, text, ..
+        }) = &restored.receipts[0].output
+        else {
+            panic!(
+                "missing restored clipboard payload: {:?}",
+                restored.receipts
+            );
+        };
+        assert_eq!(STANDARD.decode(data_base64).unwrap(), b"previous selection");
+        assert_eq!(text.as_deref(), Some("previous selection"));
+    }
 }
 
 #[tokio::test]

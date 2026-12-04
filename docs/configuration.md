@@ -50,11 +50,11 @@ unavailable and says why.
 
 Waldo presses the dead key and then the base key; the character arrives
 only where the receiving application composes dead keys, which not every
-application does. Where exact text matters and composition is uncertain, use the clipboard-paste route, which delivers
-the string exactly. The automatic route tries accessibility text
-replacement on the focused element first, then clipboard paste, then the
-keyboard, moving on when a route is unavailable, so its receipt names the
-route that actually carried the text.
+application does. Clipboard paste offers the requested string directly and
+checks the resulting field value where it can read it back. The automatic
+route tries accessibility text replacement on the focused element first,
+then clipboard paste, then the keyboard. It moves on when a route is
+unavailable and stops if a route may have entered the text.
 
 ## Installer settings
 
