@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "waldo": {
+      "command": "waldo-mcp"
+    }
+  }
+}

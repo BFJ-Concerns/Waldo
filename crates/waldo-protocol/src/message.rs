@@ -212,8 +212,8 @@ pub enum ApplicationOutcome {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApplicationFrameState {
-    /// No frame change established. This includes batches whose grounding
-    /// and resulting observation capture different sources.
+    /// No frame change established. Sampling may have found identical
+    /// frames or used a single capture when no visual change was expected.
     Unchanged,
     CursorOnly,
     Settled,

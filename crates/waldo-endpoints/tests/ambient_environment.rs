@@ -61,9 +61,7 @@ fn shipped(text: &str) -> &str {
 
 #[test]
 fn only_the_listed_sources_reach_a_desktop_through_the_process_environment() {
-    let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("this crate lives in crates/");
+    let crates = Path::new("..");
     let mut ambient = BTreeSet::new();
     for entry in fs::read_dir(crates).expect("crates/ is readable") {
         let crate_directory = entry.expect("crate entry").path();

@@ -283,7 +283,7 @@ else
         stage "cargo test" cargo test --workspace
         stage "live-session tests" test_live_session
         stage "private desktop tests" test_private_desktops
-        stage "Python launcher tests" python3 -m unittest discover -s scripts/tests -v
+        stage "Python launcher tests" "${WALDO_GATE_PYTHON:-python3}" -m unittest discover -s scripts/tests -v
     fi
 fi
 

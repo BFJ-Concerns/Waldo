@@ -98,10 +98,12 @@ connection, and `stop` releases it on every desktop the server drives.
 The instructions are the driving guidance a client without the plugin gets
 before its first tool call: which desktop to work on, how to launch
 programs onto a private desktop and what to do when one ends. They name the
-`desktop-control` skill, which carries the rest, and the server serves the
-skill itself as the resource `skill://desktop-control/SKILL.md`
-(`resources/list` and `resources/read`, under both revisions), so a client
-without the plugin can read the whole of it.
+`desktop-control` skill, which carries the rest, and the server serves every
+file of the skill as a resource at its path under `skill://desktop-control/`:
+the body at `skill://desktop-control/SKILL.md` and each file it names, such as
+`skill://desktop-control/references/action-shapes.md` (`resources/list` and
+`resources/read`, under both revisions), so a client without the plugin can
+read the whole of it.
 [Guidance for driving agents](agent-guidance.md) gives the same facts for a
 reader.
 
@@ -202,11 +204,12 @@ Pointer drags, pointer paths and waits accept durations up to 60,000
 milliseconds. Inputs that depend on desktop state are checked during
 execution against the current desktop.
 
-Act's completion evidence uses the batch's grounding as its baseline. If
-the final capture uses another source, the evidence reports no established
-frame change (`unchanged`). An explicit frame-change verification predicate
-still compares the resulting capture with the earlier observation it cites
-of that same source.
+When an action may change the screen, Act samples the returned source for
+changes. It uses the grounding frame as its baseline when it shows that
+source, and the first sample otherwise. `unchanged` means Act established
+no frame change. The batch may have needed only one capture.
+An explicit frame-change verification predicate compares the returned
+frame with the earlier observation it cites of the same source.
 
 ### Launching onto a private desktop
 
@@ -400,8 +403,8 @@ reports which backends are available and, for each unavailable one, its
   application input and an independent seat on the live desktop are not
   supported.
 - Niri is the only supported compositor. The installer installs and proves
-  the plugin in Claude Code, which it requires, and in Codex where Codex is
-  present. A Codex failure does not fail the installation, and the result
-  for each agent is recorded in the environment file.
+  the plugin in each of Claude Code, the Codex CLI and the Antigravity CLI
+  that is on `PATH`, needs at least one, and fails if any of their proofs
+  fails. The environment file records the result for each agent.
 - Waldo is a development tool for your own machine, not for a shared
   workstation, and no packaged releases exist.

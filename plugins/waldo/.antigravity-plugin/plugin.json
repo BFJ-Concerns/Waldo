@@ -1,0 +1,14 @@
+{
+  "name": "waldo",
+  "displayName": "Waldo",
+  "version": "0.1.0",
+  "description": "Observe and control graphical applications on a private desktop beside your Niri session, or on your live desktop, from the Antigravity CLI.",
+  "author": {
+    "name": "BFJ Concerns"
+  },
+  "license": "AGPL-3.0-or-later",
+  "suggestedPrompts": [
+    "Use Waldo to complete this task in a desktop application.",
+    "Observe the application I have open on my live desktop and help me with it."
+  ]
+}

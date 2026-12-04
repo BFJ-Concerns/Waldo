@@ -27,10 +27,6 @@ use waldo_socket::{ControllerClient, read_message, write_message};
 mod x11_files;
 use x11_files::X11File;
 
-const PROBE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/desktop_probe.py"
-);
 const FIXTURE_DEADLINE: Duration = Duration::from_secs(30);
 // A held process can span input on all three desktops and the first two
 // replies. Keep the request deadline beyond the predicate deadline.
@@ -193,11 +189,15 @@ impl Probe {
         for name in &environment.unset {
             command.env_remove(name);
         }
+        let probe = Path::new("tests/fixtures/desktop_probe.py")
+            .canonicalize()
+            .expect("the nested desktop probe fixture is readable");
         command
             .envs(environment.set)
             .env("GDK_BACKEND", "wayland")
             .env("GTK_A11Y", "atspi")
-            .args([PROBE, mode]);
+            .arg(probe)
+            .arg(mode);
         command
     }
 
