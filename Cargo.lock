@@ -1176,6 +1176,7 @@ name = "waldo-accessibility"
 version = "0.1.0"
 dependencies = [
  "atspi-common",
+ "nix",
  "tokio",
  "waldo-action",
  "waldo-controller",
@@ -1273,7 +1274,6 @@ dependencies = [
  "waldo-controller",
  "waldo-endpoints",
  "waldo-protocol",
- "wayland-client",
 ]
 
 [[package]]
