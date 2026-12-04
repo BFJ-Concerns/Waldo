@@ -136,6 +136,13 @@ agent works on your live desktop only when you tell it to, in your request
 or in an instruction you have given it. Your usual Claude Code permission
 prompts apply to Waldo's tools.
 
+Applications on a private desktop start with a home directory of their own,
+so they have none of your settings or logins, and anything saved in that
+home is removed when the desktop ends. They still see your files by their
+full paths, so ask for results to be saved somewhere you choose.
+[Launching onto a private desktop](docs/usage.md#launching-onto-a-private-desktop)
+lists the environment such an application runs in.
+
 To check the controller yourself, use the command-line client from Cargo's
 bin directory (`~/.cargo/bin` by default):
 
