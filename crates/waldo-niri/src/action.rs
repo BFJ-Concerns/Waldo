@@ -38,8 +38,19 @@ impl ActionExecutor for NiriActionExecutor {
         cancellation: &ExecutionToken,
         revalidate: &dyn Fn() -> Result<(), ActionExecutionFailure>,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
+        // A translated resize changes its own grounding once the width is
+        // applied. Keep its IPC connection so the height has no second
+        // accept-queue wait against the original observation.
+        let mut connection = None;
         execute_with(action, cancellation, |request, cancellation| {
-            send_to_niri(&self.endpoints, request, cancellation, revalidate)
+            let (stream, waited) = match &mut connection {
+                Some(stream) => (stream, false),
+                empty => {
+                    let (stream, waited) = connect_to_niri(&self.endpoints, cancellation)?;
+                    (empty.insert(stream), waited)
+                }
+            };
+            dispatch(stream, request, cancellation, waited, revalidate)
         })
     }
 
@@ -125,12 +136,10 @@ fn partial_execution(failure: ActionExecutionFailure) -> ActionExecutionFailure 
     )
 }
 
-fn send_to_niri(
+fn connect_to_niri(
     endpoints: &DesktopEndpoints,
-    request: Request,
     cancellation: &ExecutionToken,
-    revalidate: &dyn Fn() -> Result<(), ActionExecutionFailure>,
-) -> Result<Reply, ActionExecutionFailure> {
+) -> Result<(UnixStream, bool), ActionExecutionFailure> {
     let path = endpoints.niri_socket().map_err(|error| {
         ActionExecutionFailure::not_executed(ProtocolError::backend_failure(
             error.to_string(),
@@ -150,11 +159,11 @@ fn send_to_niri(
                 transport_failure("connect to Niri", error)
             })
         })?;
-    dispatch(stream, request, cancellation, waited, revalidate)
+    Ok((stream, waited))
 }
 
 fn dispatch(
-    mut stream: UnixStream,
+    stream: &mut UnixStream,
     request: Request,
     cancellation: &ExecutionToken,
     waited: bool,
@@ -193,7 +202,7 @@ fn dispatch(
 }
 
 fn read_dispatched_reply(
-    mut stream: UnixStream,
+    stream: &mut UnixStream,
     timeout: Duration,
 ) -> Result<Reply, ActionExecutionFailure> {
     const POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -575,20 +584,84 @@ mod tests {
     }
 
     #[test]
+    fn resize_uses_the_same_niri_connection_for_both_dimensions() {
+        use std::{
+            fs,
+            io::{BufRead, BufReader, Write},
+            os::unix::net::UnixListener,
+            thread,
+            time::Duration,
+        };
+
+        use waldo_action::ActionExecutor;
+
+        let path = std::env::temp_dir().join(format!("waldo-resize-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let executor = super::NiriActionExecutor::new(super::DesktopEndpoints::new(
+            Default::default(),
+            path.clone(),
+            String::new(),
+        ));
+        let peer = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            // Once the width changes, the existing connection is the only
+            // route to Niri. A second connect would fail before setting height.
+            drop(listener);
+            fs::remove_file(path).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut stream = BufReader::new(stream);
+            for expected in [
+                NiriAction::SetWindowWidth {
+                    id: Some(42),
+                    change: SizeChange::SetFixed(800),
+                },
+                NiriAction::SetWindowHeight {
+                    id: Some(42),
+                    change: SizeChange::SetFixed(600),
+                },
+            ] {
+                let mut line = String::new();
+                stream.read_line(&mut line).unwrap();
+                assert_eq!(
+                    line.trim(),
+                    serde_json::to_string(&Request::Action(expected)).unwrap()
+                );
+                stream
+                    .get_mut()
+                    .write_all(b"{\"Ok\":\"Handled\"}\n")
+                    .unwrap();
+            }
+        });
+
+        let result = executor.execute(
+            &window(WindowOperation::SetSize {
+                width: 800,
+                height: 600,
+            }),
+            &test_token(),
+        );
+        peer.join().unwrap();
+        assert_eq!(result, Ok(ActionRoute::NiriIpc.into()));
+    }
+
+    #[test]
     fn a_connection_that_waited_sends_nothing_if_grounding_changed() {
         use std::{io::Read, os::unix::net::UnixStream};
 
-        let (client, mut server) = UnixStream::pair().unwrap();
+        let (mut client, mut server) = UnixStream::pair().unwrap();
         let failure = ActionExecutionFailure::not_executed(
             waldo_protocol::ProtocolError::backend_failure("grounding changed", false),
         );
         let result = super::dispatch(
-            client,
+            &mut client,
             Request::Action(NiriAction::FocusWindow { id: 42 }),
             &test_token(),
             true,
             &|| Err(failure.clone()),
         );
+        drop(client);
         let mut bytes = Vec::new();
         server.read_to_end(&mut bytes).unwrap();
         assert_eq!(result.unwrap_err(), failure);
@@ -597,10 +670,11 @@ mod tests {
 
     #[test]
     fn a_stalled_post_dispatch_reply_becomes_indeterminate() {
-        let (client, _server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (mut client, _server) = std::os::unix::net::UnixStream::pair().unwrap();
 
         let failure =
-            super::read_dispatched_reply(client, std::time::Duration::from_millis(75)).unwrap_err();
+            super::read_dispatched_reply(&mut client, std::time::Duration::from_millis(75))
+                .unwrap_err();
         assert!(matches!(
             failure,
             ActionExecutionFailure::Indeterminate {
@@ -613,14 +687,16 @@ mod tests {
     #[test]
     #[ignore = "requires a live Niri IPC socket"]
     fn live_niri_transport_round_trips_a_read_only_request() {
+        let token = test_token();
+        let endpoints = super::DesktopEndpoints::from_process_environment();
+        let (mut stream, waited) = super::connect_to_niri(&endpoints, &token).unwrap();
         assert!(matches!(
-            super::send_to_niri(
-                &super::DesktopEndpoints::from_process_environment(),
-                Request::Version,
-                &test_token(),
-                &|| Ok(()),
-            ),
+            super::dispatch(&mut stream, Request::Version, &token, waited, &|| Ok(())),
             Ok(Ok(Response::Version(_)))
+        ));
+        assert!(matches!(
+            super::dispatch(&mut stream, Request::Outputs, &token, false, &|| Ok(())),
+            Ok(Ok(Response::Outputs(_)))
         ));
     }
 
