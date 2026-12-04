@@ -908,7 +908,10 @@ fn surface_region(
 /// Plans the journey's targets inside the surface's observed `region`, and
 /// the entry at the offset `geometry` gives it from the surface's bottom
 /// centre: every fixture stacks the entry under the surface, so that offset
-/// holds whatever size the window is given.
+/// holds whatever size the window is given. The offset is in the fixture's
+/// own pixels, so it is scaled by the size the surface is observed at
+/// against the size the fixture published, which differ where the fixture
+/// renders at another scale than the desktop's logical one.
 fn targets(
     observation: &ToolObservation,
     region: (u32, u32, u32, u32),
@@ -920,9 +923,16 @@ fn targets(
     let logical = |x, y| observation.model_to_logical_point(x, y);
     let (surface, entry) = (geometry.surface, geometry.entry);
     let bottom_centre = logical(min_x + width / 2, max_y + 1);
+    let (observed_left, observed_top) = logical(min_x, min_y);
+    let (observed_right, observed_bottom) = logical(max_x + 1, max_y + 1);
+    let scale = (
+        (observed_right - observed_left) / surface.width,
+        (observed_bottom - observed_top) / surface.height,
+    );
     let entry_target = (
-        bottom_centre.0 + (entry.x + entry.width / 2.0) - (surface.x + surface.width / 2.0),
-        bottom_centre.1 + (entry.y + entry.height / 2.0) - (surface.y + surface.height),
+        bottom_centre.0
+            + scale.0 * ((entry.x + entry.width / 2.0) - (surface.x + surface.width / 2.0)),
+        bottom_centre.1 + scale.1 * ((entry.y + entry.height / 2.0) - (surface.y + surface.height)),
     );
     let (origin_x, origin_y) = logical(0, 0);
     let (end_x, end_y) = {
@@ -1306,6 +1316,69 @@ fn wait_command() -> Command {
 #[cfg(test)]
 #[path = "tests/sleep_defaults.rs"]
 mod sleep_defaults;
+
+#[cfg(test)]
+mod targeting_tests {
+    use image::{Rgba, RgbaImage};
+
+    use waldo_verification::{FixtureTargetGeometry, FixtureTargetRect};
+
+    use super::{surface_region, targets};
+    use crate::outside_in::ToolObservation;
+
+    fn rect(x: f64, y: f64, width: f64, height: f64) -> FixtureTargetRect {
+        FixtureTargetRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// A 300 by 200 model image of a window at (1000, 500) on the desktop,
+    /// two logical pixels to each model pixel, with seed 0's surface colour
+    /// painted over model columns 50 to 249 and rows 20 to 119.
+    fn observed_window() -> ToolObservation {
+        let mut image = RgbaImage::new(300, 200);
+        for x in 50..250 {
+            for y in 20..120 {
+                image.put_pixel(x, y, Rgba([32, 32, 32, 255]));
+            }
+        }
+        ToolObservation::of_image(image, (1000.0, 500.0), (600.0, 400.0))
+    }
+
+    #[test]
+    fn the_entry_is_placed_from_the_observed_surface_at_the_fixture_s_scale() {
+        let observation = observed_window();
+        let region = surface_region(&observation, 0).unwrap();
+        // The fixture publishes a 200 by 100 surface that the desktop shows
+        // 400 by 200 logical pixels wide, so its entry, 25 of its pixels
+        // below the surface, lies 50 logical pixels below it.
+        let geometry = FixtureTargetGeometry {
+            surface: rect(10.0, 10.0, 200.0, 100.0),
+            entry: rect(10.0, 120.0, 200.0, 30.0),
+        };
+
+        let planned = targets(&observation, region, &geometry).unwrap();
+
+        assert_eq!(region, (50, 20, 249, 119));
+        assert_eq!(planned.entry, (1298.0, 790.0));
+        assert_eq!(planned.centre, (1298.0, 638.0));
+    }
+
+    #[test]
+    fn an_entry_beyond_the_observed_window_is_refused() {
+        let observation = observed_window();
+        let region = surface_region(&observation, 0).unwrap();
+        let geometry = FixtureTargetGeometry {
+            surface: rect(0.0, 0.0, 200.0, 100.0),
+            entry: rect(0.0, 200.0, 200.0, 30.0),
+        };
+
+        assert!(targets(&observation, region, &geometry).is_err());
+    }
+}
 
 #[cfg(test)]
 mod receipt_tests {
