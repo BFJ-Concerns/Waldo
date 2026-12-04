@@ -6,11 +6,11 @@ use std::{
 
 use tokio::sync::oneshot;
 use waldo_action::{execute_batch, validate_grounding};
-use waldo_controller::ObservationGrounding;
+use waldo_controller::{ExecutionToken, ObservationGrounding};
 use waldo_protocol::{
     ActRequest, ActResult, Action, ApplicationFrameState, ApplicationOutcome, CompletionEvidence,
     ConnectionId, ErrorCode, EvidenceAgreement, MAX_ACTION_DURATION_MS, ProtocolError, RequestId,
-    ServerMessage, SourceSelector,
+    ServerMessage, SourceSelector, StopReason,
 };
 
 use crate::{
@@ -200,8 +200,9 @@ pub(crate) async fn act(
         grounding.clone(),
         referenced_frames,
     );
+    let execution_token = cancellation.clone();
     let execution = tokio::task::spawn_blocking(move || {
-        execute_batch(&batch_executor, &actions, &cancellation)
+        execute_batch(&batch_executor, &actions, &execution_token)
     })
     .await;
     let execution = match execution {
@@ -211,67 +212,65 @@ pub(crate) async fn act(
             return error_response(request_id, ErrorCode::Internal, &error.to_string(), true);
         }
     };
-    let (observation, frame_state, settle_deadline_reached, mut completion_error, mut stop_reason) =
-        match capture_post_action_observation(
-            result_source,
-            &grounding,
-            expect_visual_change,
-            state,
-            &desktop,
-            connection_id,
-        )
-        .await
-        {
-            Ok(post_action) => (
-                Some(post_action.captured),
-                post_action.frame_state,
-                post_action.settle_deadline_reached,
-                None,
-                execution.stop_reason,
-            ),
-            Err(error) => (
-                None,
-                ApplicationFrameState::Unchanged,
-                false,
-                Some(error),
-                if execution.stop_reason == waldo_protocol::StopReason::Completed {
-                    waldo_protocol::StopReason::ExecutionFailed
-                } else {
-                    execution.stop_reason
-                },
-            ),
-        };
-    let verification_results = if let Some(captured) = &observation {
+    let PostActionObservation {
+        captured,
+        frame_state,
+        frames_compared,
+        settle_deadline_reached,
+        mut completion_error,
+    } = capture_post_action_observation(
+        result_source,
+        &grounding,
+        expect_visual_change,
+        state,
+        &desktop,
+        connection_id,
+        &cancellation,
+    )
+    .await;
+    let mut stop_reason = execution.stop_reason;
+    if completion_error.is_some() && stop_reason == StopReason::Completed {
+        stop_reason = StopReason::ExecutionFailed;
+    }
+    let mut verification_results = Vec::new();
+    if let Some(captured) = &captured
+        && !cancellation.is_cancelled()
+    {
         match verification.evaluate(captured, &desktop).await {
-            Ok(results) => results,
+            Ok(results) => verification_results = results,
             Err(error) => {
                 // A batch that already stopped keeps its own stop reason, but
                 // the verification failure is still reported beside it.
-                if stop_reason == waldo_protocol::StopReason::Completed {
-                    stop_reason = waldo_protocol::StopReason::VerificationFailed;
+                if stop_reason == StopReason::Completed {
+                    stop_reason = StopReason::VerificationFailed;
                 }
                 completion_error = Some(error);
-                Vec::new()
             }
         }
-    } else {
-        Vec::new()
-    };
-    let observation = observation.map(|captured| captured.observation);
-    let verification_agreement = evidence_agreement(&verification_results);
+    }
+
+    // Stop can mark this token until the controller removes the active batch.
+    // Finish only after all backend calls have returned, then read its final state.
+    state.finish_execution(connection_id).await;
+    if cancellation.is_cancelled() {
+        stop_reason = StopReason::Cancelled;
+    }
+    let final_wait_held = execution
+        .receipts
+        .last()
+        .is_some_and(|receipt| receipt.predicate_result == Some(true));
+    let insufficient_frame_evidence = frame_state == ApplicationFrameState::Changing
+        || (expect_visual_change && frames_compared == 0);
     let application_outcome = application_outcome(
         stop_reason,
-        frame_state,
-        settle_deadline_reached,
+        insufficient_frame_evidence,
+        final_wait_held,
         &verification_results,
     );
-    if application_outcome == ApplicationOutcome::Failed
-        && stop_reason == waldo_protocol::StopReason::Completed
-    {
-        stop_reason = waldo_protocol::StopReason::VerificationFailed;
+    if application_outcome == ApplicationOutcome::Failed {
+        stop_reason = StopReason::VerificationFailed;
         completion_error = Some(failed_verification());
     }
-    state.finish_execution(connection_id).await;
 
     ServerMessage::Acted {
         request_id,
@@ -280,23 +279,25 @@ pub(crate) async fn act(
             receipts: execution.receipts,
             first_not_executed: execution.first_not_executed,
             stop_reason,
-            observation,
+            observation: captured.map(|captured| captured.observation),
             completion_error,
-            verification: verification_results,
             application_outcome,
             completion_evidence: CompletionEvidence {
                 frame_state,
+                frames_compared: Some(frames_compared),
                 settle_deadline_reached,
-                verification_agreement,
+                verification_agreement: evidence_agreement(&verification_results),
             },
+            verification: verification_results,
         },
     }
 }
 
 /// Observes `source` after a batch, sampling until the application's frame
 /// settles when a visual change is expected. Only frames of the returned
-/// source can serve as its baseline. The grounding determines whether to
-/// read accessibility state.
+/// source can serve as its baseline, and `frames_compared` counts the frames
+/// that had one. The grounding determines whether to read accessibility
+/// state.
 async fn capture_post_action_observation(
     source: waldo_protocol::SourceSelector,
     grounding: &ObservationGrounding,
@@ -304,73 +305,86 @@ async fn capture_post_action_observation(
     state: &ServiceState,
     desktop: &Desktop,
     connection_id: ConnectionId,
-) -> Result<PostActionObservation, ProtocolError> {
-    let include_accessibility = grounding.include_accessibility;
+    cancellation: &ExecutionToken,
+) -> PostActionObservation {
     let mut previous = (source == grounding.source).then_some((
         grounding.frame_fingerprint,
         grounding.application_frame_fingerprint,
     ));
     let deadline = Instant::now() + POST_ACTION_FRAME_TIMEOUT;
     let mut last_change = Instant::now();
-    let mut composite_changed = false;
-    let mut application_changed = false;
-    loop {
-        let captured = capture_observation(
+    let mut result = PostActionObservation {
+        captured: None,
+        frame_state: ApplicationFrameState::Unchanged,
+        frames_compared: 0,
+        settle_deadline_reached: false,
+        completion_error: None,
+    };
+    while !cancellation.is_cancelled() {
+        let capture = capture_observation(
             source.clone(),
-            include_accessibility,
+            grounding.include_accessibility,
             state,
             desktop,
             connection_id,
+            Some(cancellation),
         )
-        .await?;
-        if !expect_visual_change {
-            return Ok(PostActionObservation {
-                captured,
-                frame_state: ApplicationFrameState::Unchanged,
-                settle_deadline_reached: false,
-            });
-        }
+        .await;
+        let cancelled = cancellation.is_cancelled();
+        let captured = match capture {
+            Ok(captured) if !cancelled => captured,
+            Ok(_) => break,
+            Err(error) => {
+                if !cancelled {
+                    result.captured = None;
+                }
+                if error.code != ErrorCode::Cancelled {
+                    result.completion_error = Some(error);
+                }
+                break;
+            }
+        };
         let now = Instant::now();
         let frame = captured.frame_fingerprint;
         let application_frame = captured.application_frame_fingerprint;
+        result.captured = Some(captured);
+        if !expect_visual_change {
+            break;
+        }
         if let Some((previous_frame, previous_application_frame)) =
             previous.replace((frame, application_frame))
         {
-            composite_changed |= frame != previous_frame;
+            result.frames_compared += 1;
             if application_frame != previous_application_frame {
                 last_change = now;
-                application_changed = true;
+                result.frame_state = ApplicationFrameState::Changing;
+            } else if result.frame_state == ApplicationFrameState::Unchanged
+                && frame != previous_frame
+            {
+                result.frame_state = ApplicationFrameState::CursorOnly;
             }
         }
-        if application_changed && now.duration_since(last_change) >= POST_ACTION_FRAME_QUIET_PERIOD
+        if result.frame_state == ApplicationFrameState::Changing
+            && now.duration_since(last_change) >= POST_ACTION_FRAME_QUIET_PERIOD
         {
-            return Ok(PostActionObservation {
-                captured,
-                frame_state: ApplicationFrameState::Settled,
-                settle_deadline_reached: false,
-            });
+            result.frame_state = ApplicationFrameState::Settled;
+            break;
         }
         if now >= deadline {
-            return Ok(PostActionObservation {
-                captured,
-                frame_state: if application_changed {
-                    ApplicationFrameState::Changing
-                } else if composite_changed {
-                    ApplicationFrameState::CursorOnly
-                } else {
-                    ApplicationFrameState::Unchanged
-                },
-                settle_deadline_reached: true,
-            });
+            result.settle_deadline_reached = true;
+            break;
         }
         tokio::time::sleep(POST_ACTION_FRAME_POLL_INTERVAL).await;
     }
+    result
 }
 
 struct PostActionObservation {
-    captured: CapturedObservation,
+    captured: Option<CapturedObservation>,
     frame_state: ApplicationFrameState,
+    frames_compared: u32,
     settle_deadline_reached: bool,
+    completion_error: Option<ProtocolError>,
 }
 
 fn evidence_agreement(results: &[bool]) -> EvidenceAgreement {
@@ -382,18 +396,16 @@ fn evidence_agreement(results: &[bool]) -> EvidenceAgreement {
 }
 
 fn application_outcome(
-    stop_reason: waldo_protocol::StopReason,
-    frame_state: ApplicationFrameState,
-    settle_deadline_reached: bool,
+    stop_reason: StopReason,
+    insufficient_frame_evidence: bool,
+    final_wait_held: bool,
     verification: &[bool],
 ) -> ApplicationOutcome {
-    if stop_reason != waldo_protocol::StopReason::Completed {
-        return ApplicationOutcome::Inconclusive;
-    }
-    if settle_deadline_reached && frame_state == ApplicationFrameState::Changing {
+    if stop_reason != StopReason::Completed || insufficient_frame_evidence {
         return ApplicationOutcome::Inconclusive;
     }
     match verification.first() {
+        None if final_wait_held => ApplicationOutcome::Completed,
         None => ApplicationOutcome::Inconclusive,
         Some(true) if verification.iter().all(|result| *result) => ApplicationOutcome::Completed,
         Some(false) if verification.iter().all(|result| !*result) => ApplicationOutcome::Failed,
@@ -510,39 +522,35 @@ fn validate_action_order(actions: &[waldo_protocol::Action]) -> Result<(), Proto
 #[cfg(test)]
 mod tests {
     use waldo_protocol::{
-        Action, ApplicationFrameState, ApplicationOutcome, LogicalPoint, Predicate, StopReason,
-        WindowId,
+        Action, ApplicationOutcome, LogicalPoint, Predicate, StopReason, WindowId,
     };
 
     use super::{actions_expect_visual_change, application_outcome, validate_action_order};
 
     #[test]
-    fn a_changing_application_at_the_settle_deadline_is_inconclusive() {
+    fn insufficient_frame_evidence_is_inconclusive() {
         assert_eq!(
-            application_outcome(
-                StopReason::Completed,
-                ApplicationFrameState::Changing,
-                true,
-                &[true, true]
-            ),
+            application_outcome(StopReason::Completed, true, false, &[true, true]),
             ApplicationOutcome::Inconclusive
         );
         assert_eq!(
-            application_outcome(
-                StopReason::Completed,
-                ApplicationFrameState::Changing,
-                true,
-                &[false, false]
-            ),
+            application_outcome(StopReason::Completed, true, false, &[false, false]),
             ApplicationOutcome::Inconclusive
         );
         assert_eq!(
-            application_outcome(
-                StopReason::Completed,
-                ApplicationFrameState::Changing,
-                true,
-                &[]
-            ),
+            application_outcome(StopReason::Completed, true, false, &[]),
+            ApplicationOutcome::Inconclusive
+        );
+    }
+
+    #[test]
+    fn explicit_verification_takes_precedence_over_a_successful_wait() {
+        assert_eq!(
+            application_outcome(StopReason::Completed, false, true, &[false]),
+            ApplicationOutcome::Failed
+        );
+        assert_eq!(
+            application_outcome(StopReason::Completed, false, true, &[true, false]),
             ApplicationOutcome::Inconclusive
         );
     }

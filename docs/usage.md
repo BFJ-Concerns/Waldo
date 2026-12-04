@@ -225,8 +225,11 @@ execution against the current desktop.
 
 When an action may change the screen, Act samples the returned source for
 changes. It uses the grounding frame as its baseline when it shows that
-source, and the first sample otherwise. `unchanged` means Act established
-no frame change. The batch may have needed only one capture.
+source, and the first sample otherwise.
+`completion_evidence.frames_compared` counts the frames it compared with
+one before, and `frame_state` describes those comparisons alone: `unchanged`
+means none of them found a change, and beside a count of 0, as after a
+batch that needed only one capture, it means nothing was compared.
 An explicit frame-change verification predicate compares the returned
 frame with the earlier observation it cites of the same source.
 
@@ -317,7 +320,13 @@ stale.
 
 An `executed` receipt confirms dispatch, not application completion.
 `application_outcome` and `completion_evidence` report what post-action evidence
-supports; an inconclusive result can accompany a dispatched action. Batches
+supports. The outcome is `inconclusive` for a batch that stopped before its
+end, for one whose screen was still changing when sampling ended, and for
+one that declared no condition. Otherwise it is `completed` when every
+verification predicate held or, in a batch that declares none, when its last
+action is a wait whose predicate held; `failed` when every verification
+predicate was false; and `inconclusive` when they disagreed.
+Batches
 stop at a failed or unverifiable execution boundary and do not roll back
 earlier actions. An indeterminate receipt means an action may have executed.
 

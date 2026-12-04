@@ -294,10 +294,11 @@ async fn cli_act_can_transfer_its_owned_lease_to_a_connected_controller_client()
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }
 
-/// Capture succeeds for grounding; a cancelled execution then makes the
-/// independent post-action capture unavailable.
+/// Capture succeeds for grounding and records any capture attempted after
+/// the executor observes cancellation.
 struct CompletionCapturer {
     cancelled: Arc<std::sync::atomic::AtomicBool>,
+    captures_after_cancellation: Arc<AtomicU64>,
 }
 
 impl ScreenCapturer for CompletionCapturer {
@@ -306,6 +307,8 @@ impl ScreenCapturer for CompletionCapturer {
     }
     fn capture_output(&self, output: &str) -> Result<Capture, CaptureError> {
         if self.cancelled.load(Ordering::Acquire) {
+            self.captures_after_cancellation
+                .fetch_add(1, Ordering::Relaxed);
             Err(CaptureError::CompositorFailed)
         } else {
             FixedCapturer.capture_output(output)
@@ -347,7 +350,7 @@ impl waldo_action::ActionExecutor for CancellableExecutor {
 }
 
 #[tokio::test]
-async fn binary_cancellation_with_failed_completion_exits_unsuccessfully() {
+async fn binary_stop_during_execution_skips_post_action_capture_and_exits_successfully() {
     let path = test_socket();
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
@@ -360,12 +363,14 @@ async fn binary_cancellation_with_failed_completion_exits_unsuccessfully() {
     .unwrap();
     fs::write(&act, r#"{"observation_id":0,"actions":[{"type":"key_chord","keys":["Return"]}],"verification":[]}"#).unwrap();
     let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let captures_after_cancellation = Arc::new(AtomicU64::new(0));
     let service = ControllerService::bind_with_all_backends(
         &path,
         Duration::from_secs(30),
         Arc::new(FixedInspector),
         Arc::new(CompletionCapturer {
             cancelled: cancelled.clone(),
+            captures_after_cancellation: captures_after_cancellation.clone(),
         }),
         Arc::new(CancellableExecutor { cancelled }),
     )
@@ -390,16 +395,22 @@ async fn binary_cancellation_with_failed_completion_exits_unsuccessfully() {
         value["act"]["result"]["stop_reason"], "cancelled",
         "{value}"
     );
-    assert_eq!(
-        value["act"]["result"]["completion_error"]["code"], "backend_failure",
+    assert!(
+        value["act"]["result"]["completion_error"].is_null(),
         "{value}"
     );
+    assert!(value["act"]["result"]["observation"].is_null(), "{value}");
+    assert_eq!(
+        value["act"]["result"]["completion_evidence"]["frames_compared"],
+        0
+    );
+    assert_eq!(captures_after_cancellation.load(Ordering::Relaxed), 0);
     shutdown_tx.send(()).unwrap();
     task.await.unwrap().unwrap();
     fs::remove_dir_all(path.parent().unwrap()).unwrap();
     assert!(
-        !output.status.success(),
-        "CLI reported success over a failed capture: {value}"
+        output.status.success(),
+        "CLI reported failure for the requested Stop: {value}"
     );
 }
 
