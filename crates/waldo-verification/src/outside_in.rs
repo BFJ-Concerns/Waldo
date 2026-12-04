@@ -101,7 +101,7 @@ pub struct AccessibilitySummary {
     set_value_identity_refresh_reached_application: bool,
     selection_reached_application: bool,
     stale_replacement_refused: bool,
-    ambiguity_propagated: bool,
+    shared_title_limited_accessibility: bool,
     controller_socket_removed: bool,
     privacy_scan: PrivacyScan,
     sensitive_payloads_retained: bool,
@@ -129,7 +129,10 @@ impl AccessibilitySummary {
                 "selection reached the application",
             ),
             (self.stale_replacement_refused, "stale replacement refused"),
-            (self.ambiguity_propagated, "ambiguity propagated"),
+            (
+                self.shared_title_limited_accessibility,
+                "shared title leaves accessibility unavailable",
+            ),
             (self.controller_socket_removed, "controller socket removed"),
             (
                 !self.sensitive_payloads_retained,
@@ -923,14 +926,23 @@ pub fn run_accessibility(
         }
     });
     let ambiguous_response = harness.mcp.call("tools/call", ambiguous_request)?;
-    write_json(
-        directory.join("ambiguity-response.json"),
-        &ambiguous_response,
-    )?;
-    let ambiguity_propagated = ambiguous_response["result"]["isError"] == true
-        && ambiguous_response["result"]["content"][0]["text"]
-            .as_str()
-            .is_some_and(|text| text.starts_with("ambiguous_target:"));
+    let response_path = directory.join("ambiguity-response.json");
+    let shared_title_limited_accessibility = if tool_succeeded(&ambiguous_response, "observed") {
+        let observation = parse_observation(&ambiguous_response, &directory, "ambiguity")?;
+        write_redacted_response(response_path, &ambiguous_response, &observation)?;
+        let structured = &ambiguous_response["result"]["structuredContent"]["observation"];
+        observation.accessibility.is_empty()
+            && structured["accessibility_available"] == false
+            && structured["accessibility_limitation"]
+                .as_str()
+                .is_some_and(|reason| {
+                    reason.contains("several accessible windows of process")
+                        && reason.contains("carry the window's title")
+                })
+    } else {
+        write_json(response_path, &ambiguous_response)?;
+        false
+    };
 
     require_stop(&mut harness.mcp)?;
     fixture.terminate_checked()?;
@@ -959,7 +971,8 @@ pub fn run_accessibility(
             && (valued.spin_value - 37.0).abs() < f64::EPSILON,
         selection_reached_application: selected.selected_label.as_deref() == Some("Beta selection"),
         stale_replacement_refused,
-        ambiguity_propagated: duplicate.control_sequence == 3 && ambiguity_propagated,
+        shared_title_limited_accessibility: duplicate.control_sequence == 3
+            && shared_title_limited_accessibility,
         controller_socket_removed,
         sensitive_payloads_retained: !privacy_scan.leaks.is_empty(),
         privacy_scan: privacy_scan.clone(),

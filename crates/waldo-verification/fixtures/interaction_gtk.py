@@ -71,6 +71,7 @@ class GtkInteractionFixture(Gtk.Application):
         # published once the whole layout pass has finished.
         surface.connect("resize", lambda *_: GLib.idle_add(self.publish_geometry))
         motion = Gtk.EventControllerMotion()
+        motion.connect("enter", self.pointer_enter)
         motion.connect("motion", self.pointer_move)
         surface.add_controller(motion)
         click = Gtk.GestureClick()
@@ -151,6 +152,9 @@ class GtkInteractionFixture(Gtk.Application):
     def mark_ready(self):
         self.oracle.set_ready()
         return GLib.SOURCE_REMOVE
+
+    def pointer_enter(self, _controller, x, y):
+        self.oracle.record("pointer_entered", "interaction-surface", x=x, y=y)
 
     def pointer_move(self, _controller, x, y):
         self.oracle.count("pointer_moves")

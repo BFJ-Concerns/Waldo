@@ -25,10 +25,13 @@ image: Arch Linux with what `scripts/install-conformance-fixtures`
 installs. It boots the image with systemd and runs `final-campaign` there,
 as you, against this checkout.
 
-The checkout and Waldo's binaries are mounted read-only, and the only
-writable host directory is a fresh one beside the evidence directory,
-which the script renames to the evidence directory when the campaign
-ends. The container gets no device of the host's. Its root gets
+The checkout and Waldo's binaries are mounted read-only. For a linked
+worktree, the script also mounts its Git directories outside the checkout
+read-only, so the campaign can record the source commit. The only writable
+host directory is a fresh staging directory beside the requested evidence
+directory. When the campaign ends, the script moves the campaign's evidence
+directory out of staging to the requested path. The container gets no host
+devices. Its root gets
 `SYS_ADMIN`, which systemd needs to manage the container's cgroups; that
 also lets root in the container remount the checkout writable, so the
 read-only mounts hold the campaign, which runs as you, and not the
@@ -43,8 +46,9 @@ campaign fails or cannot be run. Options after `--` go to
 diagnostic run, which always exits non-zero. `--refresh` rebuilds the
 image from a freshly pulled base.
 
-The binaries are built against the host's C library. The image is a
-current Arch Linux, which is at least as new as most hosts'.
+The Arch Linux image must be able to run the host-built binaries. It needs
+a compatible CPU architecture and ELF loader, and a C library that provides
+the versions those binaries require.
 
 ## Reading the evidence
 
@@ -56,10 +60,10 @@ evidence directory for the conformance record.
 `admission/toolkits/<toolkit>/result.json` records each fixture's preflight.
 A toolkit is admitted only where its display route was seen from outside
 the fixture. A native Wayland fixture is admitted only when Niri names
-the fixture's own process as the window's client
+the fixture's process or one of its descendants as the window's client
 (`window_owned_by_fixture`). The XWayland fixture is admitted only when
-Niri names a process outside the fixture's own, which XWayland's bridge is,
-and the X server's client list shows the window (`x11_root_window_seen`).
+Niri names a client outside that process tree and the X server's client
+list shows the window (`x11_root_window_seen`).
 `runtime_backend` is what the fixture reports. GTK and Qt read theirs from the connection they made
 (`GdkWaylandDisplay`, `wayland`, `xcb`). Electron's `ozone-wayland` is the
 platform it was asked for.

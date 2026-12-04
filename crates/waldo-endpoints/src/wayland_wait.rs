@@ -1,16 +1,25 @@
 //! Deadline-bound Wayland discovery and dispatch on a dedicated connection.
 
-use std::{io, os::fd::AsFd, time::Instant};
+use std::{
+    io,
+    ops::RangeInclusive,
+    os::fd::{AsFd, OwnedFd},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
 
 use nix::{
     errno::Errno,
     poll::{PollFd, PollFlags, poll},
 };
 use wayland_client::{
-    Connection, Dispatch, EventQueue, QueueHandle,
-    backend::WaylandError,
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle,
+    backend::{Backend, ObjectData, ObjectId, WaylandError, protocol::Message},
     globals::Global,
-    protocol::{wl_callback, wl_registry},
+    protocol::{wl_display, wl_registry},
 };
 
 /// Read the initial registry, including the compositor's acknowledgement
@@ -22,10 +31,98 @@ pub fn read_registry(
     let mut queue = connection.new_event_queue::<Registry>();
     let handle = queue.handle();
     let registry = connection.display().get_registry(&handle, ());
-    connection.display().sync(&handle, ());
     let mut state = Registry::default();
-    dispatch_until(&mut queue, &mut state, deadline, |state| state.synced)?;
+    roundtrip(connection, &mut queue, &mut state, deadline)?;
     Ok((registry, state.globals))
+}
+
+/// Wait for the compositor to process requests already sent on this connection.
+pub fn roundtrip<State>(
+    connection: &Connection,
+    queue: &mut EventQueue<State>,
+    state: &mut State,
+    deadline: Instant,
+) -> io::Result<()> {
+    let acknowledged = Arc::new(SyncReply::default());
+    connection
+        .send_request(
+            &connection.display(),
+            wl_display::Request::Sync {},
+            Some(acknowledged.clone()),
+        )
+        .map_err(io::Error::other)?;
+    dispatch_until(queue, state, deadline, |_| {
+        acknowledged.0.load(Ordering::Relaxed)
+    })
+}
+
+#[derive(Default)]
+struct SyncReply(AtomicBool);
+
+impl ObjectData for SyncReply {
+    fn event(
+        self: Arc<Self>,
+        _: &Backend,
+        _: Message<ObjectId, OwnedFd>,
+    ) -> Option<Arc<dyn ObjectData>> {
+        self.0.store(true, Ordering::Relaxed);
+        None
+    }
+
+    fn destroyed(&self, _: ObjectId) {}
+}
+
+/// Keep the current registry advertisements in message order.
+pub fn update_globals(globals: &mut Vec<Global>, event: wl_registry::Event) {
+    match event {
+        wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } => {
+            globals.push(Global {
+                name,
+                interface,
+                version,
+            });
+        }
+        wl_registry::Event::GlobalRemove { name } => {
+            globals.retain(|global| global.name != name);
+        }
+        _ => {}
+    }
+}
+
+/// Bind the first advertisement for an interface within the supported range.
+pub fn bind_global<I, State>(
+    registry: &wl_registry::WlRegistry,
+    globals: &[Global],
+    queue: &QueueHandle<State>,
+    versions: RangeInclusive<u32>,
+) -> io::Result<I>
+where
+    I: Proxy + 'static,
+    State: Dispatch<I, ()> + 'static,
+{
+    let interface = I::interface();
+    let global = globals
+        .iter()
+        .find(|global| global.interface == interface.name)
+        .ok_or_else(|| {
+            io::Error::other(format!(
+                "the compositor did not advertise {}",
+                interface.name
+            ))
+        })?;
+    if global.version < *versions.start() {
+        return Err(io::Error::other(format!(
+            "{} version {} is below the required version {}",
+            interface.name,
+            global.version,
+            versions.start()
+        )));
+    }
+    Ok(registry.bind(global.name, global.version.min(*versions.end()), queue, ()))
 }
 
 /// Wait for an event-driven condition on a connection used by one caller.
@@ -92,7 +189,6 @@ fn deadline_elapsed() -> io::Error {
 #[derive(Default)]
 struct Registry {
     globals: Vec<Global>,
-    synced: bool,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for Registry {
@@ -104,35 +200,6 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Registry {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        match event {
-            wl_registry::Event::Global {
-                name,
-                interface,
-                version,
-            } => {
-                state.globals.push(Global {
-                    name,
-                    interface,
-                    version,
-                });
-            }
-            wl_registry::Event::GlobalRemove { name } => {
-                state.globals.retain(|global| global.name != name);
-            }
-            _ => {}
-        }
-    }
-}
-
-impl Dispatch<wl_callback::WlCallback, ()> for Registry {
-    fn event(
-        state: &mut Self,
-        _: &wl_callback::WlCallback,
-        _: wl_callback::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        state.synced = true;
+        update_globals(&mut state.globals, event);
     }
 }

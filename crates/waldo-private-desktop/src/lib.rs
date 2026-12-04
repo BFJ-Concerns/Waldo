@@ -74,6 +74,10 @@ pub const PREREQUISITES: &[Prerequisite] = &[
         purpose: "ending the desktop's scope",
     },
     Prerequisite {
+        program: "timeout",
+        purpose: "bounding the wait when ending the desktop's scope",
+    },
+    Prerequisite {
         program: "busctl",
         purpose: "placing launched applications in the desktop's scope",
     },

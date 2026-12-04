@@ -6,15 +6,15 @@ chord, and when it finishes, failed or not, puts back what the clipboard
 held before. It puts it back only while the clipboard still holds the
 paste's own offer: where another program took the clipboard in the
 meantime, that program's contents stay, and the receipt says nothing of
-it. A restoration that fails makes the receipt `indeterminate`. On the live
-desktop, anything of the operator's that reads the clipboard at each change,
-such as a clipboard manager, can take a copy of the text while it is on
-offer.
+it. So a clipboard that was empty before the paste is emptied again only
+where the paste's offer is still there. A restoration that fails makes the
+receipt `indeterminate`. On the live desktop, anything of the operator's
+that reads the clipboard at each change, such as a clipboard manager, can
+take a copy of the text while it is on offer.
 
 What Waldo puts back it serves itself, from `waldod`, so it lasts only while
 `waldod` runs: once the service stops or restarts, as it does on an upgrade,
-the clipboard holds nothing unless a clipboard manager kept a copy. A
-clipboard that was empty before the paste is left empty.
+the clipboard holds nothing unless a clipboard manager kept a copy.
 
 `automatic` can paste too, so this file covers a paste sent by either
 route. `references/text-entry.md` says when `automatic` pastes, how Waldo
@@ -33,7 +33,9 @@ A paste's receipt says how far the paste got:
   took it before the chord keeps it, and the error is `backend_failure`,
   marked retryable. Waldo did not paste the text, so it can be sent again
   once the cause is gone. The same holds when a pre-dispatch error refused
-  the whole Act.
+  the whole Act. Text entered with `automatic` does not stop at such a
+  refusal: it goes on to the virtual keyboard, and the receipt is that
+  route's.
 - `failed` with the error code `focus_changed` or
   `stale_accessibility_target` is a refusal over where focus was: Waldo
   sent no chord. `references/text-entry.md` says what each code means,
@@ -41,6 +43,26 @@ A paste's receipt says how far the paste got:
   on offer, and what to do next.
 - `indeterminate` means the paste or the clipboard restoration could not be
   confirmed. The text may already be in the field. The batch stops there.
+
+**When the clipboard is not put back during the paste.** A Stop that
+interrupts a paste once its text is on offer leaves putting the
+clipboard back to the end of the lease, which the Stop brings on, and the
+paste's receipt is `indeterminate`. As the lease ends Waldo puts the earlier
+clipboard back while the paste's offer is still there, and leaves it to a
+program that took it.
+
+Where Waldo cannot then show that the clipboard is still its own, it
+leaves the clipboard as it is, discards what it had saved to put back, and
+discards as well any clipboard a `clipboard_preserve` was keeping for the
+lease. The Stop's `cleanup_limitation` says so; tell the operator, since the
+clipboard may still hold the pasted text and what it held before is gone.
+The next lease can write to the clipboard and preserve it again.
+
+A restoration during the paste that failed for a cause that can pass is
+tried again as the lease ends. Until a try succeeds, or Waldo leaves the
+clipboard as above, clipboard writes and pastes are refused with
+`unsupported_capability` (`automatic` types instead), and a Query shows
+`capabilities.clipboard` unavailable, with the reason in its `limitation`.
 
 Waldo reads a field back through accessibility alone, in the element it
 found with focus as the action ran. That element has to be an editable
