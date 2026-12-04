@@ -241,6 +241,8 @@ mod tests {
         assert_eq!(initialized["result"]["protocolVersion"], "2025-06-18");
         let instructions = initialized["result"]["instructions"].as_str().unwrap();
         assert!(instructions.contains("act on the live desktop only on their word"));
+        assert!(instructions.contains("answers only for the desktop queried"));
+        assert!(instructions.contains("is a new, empty desktop"));
         assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 4);
         task.await.unwrap().unwrap();
     }
