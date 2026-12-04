@@ -364,11 +364,10 @@ action:
 - capture accepts only its source:
   `{"type":"capture","source":{"type":"window","window_id":"16"}}`.
 
-Predicates go in `verification` or inside a `wait`, never in `actions`:
-frame-change verification names the observation it compares against, the
-same identifier supplied as `observation_id` unless a `capture` in the batch
-changes the source the result shows (*What the frame evidence says*) —
-`{"type":"frame_changed","from":55}`; the others are
+Predicates go in `verification` or inside a `wait`, never in `actions`.
+Frame-change verification names a retained observation of the source the
+result will show (*What the frame evidence says*):
+`{"type":"frame_changed","from":55}`. The other predicates are
 `{"type":"element_exists","element":"element-17"}`,
 `{"type":"window_exists","window_id":"16"}`,
 `{"type":"focused_window","window_id":"16"}` and
