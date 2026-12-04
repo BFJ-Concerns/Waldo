@@ -15,9 +15,9 @@ use crate::{ConnectionId, DesktopId, DrivingSessionId};
 pub enum DesktopSelector {
     /// The caller's own private desktop. The first request that selects it
     /// stands it up, and later ones find it as it was left.
-    Private,
+    Private {},
     /// The operator's live desktop.
-    Live,
+    Live {},
     /// A desktop Query listed, by the identifier it was listed under. Never
     /// stands a desktop up: an identifier the controller no longer serves
     /// is refused as `unknown_desktop`.
@@ -71,8 +71,8 @@ mod tests {
     #[test]
     fn selectors_use_the_tagged_shape_of_every_other_selector() {
         let cases = [
-            (r#"{"type":"private"}"#, DesktopSelector::Private),
-            (r#"{"type":"live"}"#, DesktopSelector::Live),
+            (r#"{"type":"private"}"#, DesktopSelector::Private {}),
+            (r#"{"type":"live"}"#, DesktopSelector::Live {}),
             (
                 r#"{"type":"existing","desktop_id":4}"#,
                 DesktopSelector::Existing {

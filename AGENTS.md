@@ -92,16 +92,36 @@ stay internal.
 
 ## The desktop-control skill
 
-`plugins/waldo/skills/desktop-control/SKILL.md` is the driving guidance the
-plugin ships and the MCP server's instructions tell the model to load. Its
-literal examples and stated facts change with the runtime, in the same
-change: a new action variant, a changed result field, a new way to name a
-desktop, a grounding rule learnt from an agent going wrong.
+`plugins/waldo/skills/desktop-control/` is the driving guidance the plugin
+ships and the MCP server's instructions tell the model to load. The skill is
+that whole directory, in two kinds of file:
+
+- `SKILL.md` is the body an agent loads whole, and holds what bears on every
+  session: the two desktops, untrusted content, the control loop, the
+  everyday action shapes, the grounding rules, and launching and cleaning up.
+  Keep it well under 24,000 bytes, because the Antigravity CLI loads no more
+  of a skill's body than that.
+- `references/<subject>.md` holds what an agent needs only at one moment: a
+  refusal to recover from, a rarer action, a kind of program. The body names
+  the file where the agent needs it, in backticks, by its path from the
+  skill's directory (`references/action-shapes.md`), and says when to read
+  it. The body keeps the rule an agent would otherwise break without
+  noticing, and the file carries the rest.
+
+New guidance goes in a reference file unless every session needs it, and a
+fact is stated in one file only. A file refers to another by the same path
+from the skill's directory, wherever the reference is written, since that
+path is also what resolves against the skill's URI when the skill is read as
+an MCP resource.
+
+The skill's literal examples and stated facts change with the runtime, in
+the same change: a new action variant, a changed result field, a new way to
+name a desktop, a grounding rule learnt from an agent going wrong.
 `docs/agent-guidance.md` gives the same facts to anyone adapting Waldo to
 another agent and changes with them. The protocol tests decode every JSON
-example in the skill through the protocol crate's wire types and require
-every action, predicate and desktop selector variant to have one, so a
-runtime change that outgrows the skill fails the gate until the skill
+example in the skill's directory through the protocol crate's wire types and
+require every action, predicate and desktop selector variant to have one, so
+a runtime change that outgrows the skill fails the gate until the skill
 catches up.
 
 Defects in Waldo are reported on the public issue tracker named in the

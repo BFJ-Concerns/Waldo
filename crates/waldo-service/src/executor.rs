@@ -313,7 +313,7 @@ impl<C: PasteClipboard, K: PasteKeyboard> ActionExecutor for DesktopActionExecut
             Action::ClipboardRead { .. }
             | Action::ClipboardWrite { .. }
             | Action::ClipboardWriteOffer { .. }
-            | Action::ClipboardPreserve
+            | Action::ClipboardPreserve {}
             | Action::ClipboardRestore { .. }
             | Action::ClipboardKeep { .. } => self
                 .clipboard

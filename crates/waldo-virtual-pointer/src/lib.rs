@@ -7,7 +7,8 @@ use waldo_controller::ExecutionToken;
 use waldo_endpoints::DesktopEndpoints;
 use waldo_niri::NiriInspector;
 use waldo_protocol::{
-    Action, ActionRoute, InputState, LogicalPoint, OutputTransform, PointerButton, ProtocolError,
+    Action, ActionRoute, InputState, LogicalPoint, MAX_ACTION_DURATION_MS, OutputTransform,
+    PointerButton, ProtocolError,
 };
 use wayland_client::{
     Connection, Dispatch, EventQueue, QueueHandle,
@@ -29,9 +30,6 @@ const BTN_MIDDLE: u32 = 0x112;
 const BTN_SIDE: u32 = 0x113;
 const BTN_EXTRA: u32 = 0x114;
 const PATH_STEP: Duration = Duration::from_millis(8);
-/// Longest drag accepted. A drag's path is prepared before dispatch, one
-/// point per step, so the bound keeps a long duration from exhausting memory.
-const MAX_DRAG_DURATION_MS: u32 = 60_000;
 /// Conservative supported magnitude for Wayland signed 24.8 arguments.
 const MAX_FIXED_MAGNITUDE: f64 = 8_388_607.0;
 /// The first wl_output version that reports output names, which every
@@ -432,21 +430,46 @@ enum PreparedAction {
     },
 }
 
+/// Checks pointer arguments that are invalid on any desktop layout.
+pub fn validate_action_shape(action: &Action) -> Result<(), ProtocolError> {
+    match action {
+        Action::PointerClick { count: 0, .. } => Err(ProtocolError::invalid_request(
+            "pointer click count must be greater than zero",
+        )),
+        Action::PointerPath { points, .. } if points.is_empty() => Err(
+            ProtocolError::invalid_request("pointer path must contain at least one point"),
+        ),
+        Action::PointerDrag { duration_ms, .. } | Action::PointerPath { duration_ms, .. }
+            if *duration_ms > MAX_ACTION_DURATION_MS =>
+        {
+            Err(ProtocolError::invalid_request(format!(
+                "pointer action duration must be at most {MAX_ACTION_DURATION_MS} milliseconds"
+            )))
+        }
+        Action::PointerMoveRelative { delta } => {
+            wire_fixed(delta.x, "relative pointer x")?;
+            wire_fixed(delta.y, "relative pointer y")
+        }
+        Action::Scroll { delta } => {
+            wire_fixed(delta.x, "horizontal scroll")?;
+            wire_fixed(delta.y, "vertical scroll")
+        }
+        _ => Ok(()),
+    }
+}
+
 impl PreparedAction {
     fn from_action(action: &Action, endpoints: &DesktopEndpoints) -> Result<Self, ProtocolError> {
+        validate_action_shape(action)?;
         match action {
             Action::PointerMoveAbsolute { position } => {
                 let point = PreparedPoint::new(*position, &DesktopGeometry::inspect(endpoints)?)?;
                 Ok(Self::MoveAbsolute(point))
             }
-            Action::PointerMoveRelative { delta } => {
-                wire_fixed(delta.x, "relative pointer x")?;
-                wire_fixed(delta.y, "relative pointer y")?;
-                Ok(Self::MoveRelative {
-                    x: delta.x,
-                    y: delta.y,
-                })
-            }
+            Action::PointerMoveRelative { delta } => Ok(Self::MoveRelative {
+                x: delta.x,
+                y: delta.y,
+            }),
             Action::PointerButton { button, state } => Ok(Self::Button {
                 button: *button,
                 state: *state,
@@ -456,11 +479,6 @@ impl PreparedAction {
                 button,
                 count,
             } => {
-                if *count == 0 {
-                    return Err(ProtocolError::invalid_request(
-                        "pointer click count must be greater than zero",
-                    ));
-                }
                 let point = PreparedPoint::new(*position, &DesktopGeometry::inspect(endpoints)?)?;
                 Ok(Self::Click {
                     point,
@@ -474,11 +492,6 @@ impl PreparedAction {
                 button,
                 duration_ms,
             } => {
-                if *duration_ms > MAX_DRAG_DURATION_MS {
-                    return Err(ProtocolError::invalid_request(
-                        "pointer drag duration must be at most 60000 milliseconds",
-                    ));
-                }
                 let geometry = DesktopGeometry::inspect(endpoints)?;
                 let steps = (u64::from(*duration_ms).div_ceil(PATH_STEP.as_millis() as u64)).max(1)
                     as usize;
@@ -503,11 +516,6 @@ impl PreparedAction {
                 points,
                 duration_ms,
             } => {
-                if points.is_empty() {
-                    return Err(ProtocolError::invalid_request(
-                        "pointer path must contain at least one point",
-                    ));
-                }
                 let geometry = DesktopGeometry::inspect(endpoints)?;
                 let points = points
                     .iter()
@@ -519,14 +527,10 @@ impl PreparedAction {
                     delay: Duration::from_millis(u64::from(*duration_ms)) / segments,
                 })
             }
-            Action::Scroll { delta } => {
-                wire_fixed(delta.x, "horizontal scroll")?;
-                wire_fixed(delta.y, "vertical scroll")?;
-                Ok(Self::Scroll {
-                    x: delta.x,
-                    y: delta.y,
-                })
-            }
+            Action::Scroll { delta } => Ok(Self::Scroll {
+                x: delta.x,
+                y: delta.y,
+            }),
             _ => Err(ProtocolError::unsupported_capability(
                 "this action has no virtual-pointer route",
             )),

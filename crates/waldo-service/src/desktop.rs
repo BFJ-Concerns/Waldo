@@ -595,8 +595,8 @@ impl ServiceState {
             // A session works on a private desktop of its own unless it asks
             // for the live one, so a request naming no desktop is the
             // caller's private desktop.
-            None | Some(DesktopSelector::Private) => self.own_private_desktop(connection).await,
-            Some(DesktopSelector::Live) => Ok(DesktopUse(self.desktops.live())),
+            None | Some(DesktopSelector::Private {}) => self.own_private_desktop(connection).await,
+            Some(DesktopSelector::Live {}) => Ok(DesktopUse(self.desktops.live())),
             Some(DesktopSelector::Existing { desktop_id }) => self.served_desktop(desktop_id),
         }
     }
