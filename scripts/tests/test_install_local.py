@@ -262,6 +262,11 @@ class InstallerTests(unittest.TestCase):
         queried = {"type": "queried", "result": {
             "desktop_id": LIVE_DESKTOP_ID, "outputs": [{"name": "fixture"}],
             "desktops": [{"id": LIVE_DESKTOP_ID, "kind": "live"}],
+            "capabilities": {
+                name: {"available": True, "version": "1", "limitation": None}
+                for name in ("niri_ipc", "screencopy", "virtual_pointer", "virtual_keyboard",
+                             "clipboard", "accessibility", "x11", "private_desktop")
+            } | {"driving_indicator": {"available": False, "version": None, "limitation": "not implemented"}},
         }}
         query.write_text("#!/bin/sh\nprintf '%s\\n' " + shlex.quote(json.dumps(queried)) + "\n")
         query.chmod(0o755)
@@ -373,6 +378,17 @@ class InstallerTests(unittest.TestCase):
                 else:
                     self.assertFalse((self.root / "entry/runtime").exists())
                 shutil.rmtree(self.root / "entry")
+
+    def test_profile_reports_availability_only_for_exercised_capabilities(self):
+        result, profile, _ = self.rehearsal_entry()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        capabilities = profile["capabilities"]
+        self.assertEqual({name for name, entry in capabilities.items() if entry["available"]},
+                         {"niri_ipc", "screencopy"})
+        for name in ("virtual_pointer", "virtual_keyboard", "clipboard", "accessibility", "x11", "private_desktop"):
+            self.assertEqual(capabilities[name], {
+                "available": False, "version": None, "limitation": "not exercised by the installation proof"})
+        self.assertEqual(capabilities["driving_indicator"]["limitation"], "not implemented")
 
     def test_required_metadata_failure_records_unavailable_at_recording_stage(self):
         for probe in ("checksum", "git-status", "git-head"):

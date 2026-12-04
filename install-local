@@ -1154,7 +1154,13 @@ jq \
             agents: $agents
         },
         profile: .result.profile,
-        capabilities: .result.capabilities,
+        # Query exercises Niri IPC and the image proof exercises screencopy.
+        # Other positive availability reports describe controller discovery.
+        capabilities: (.result.capabilities | with_entries(
+            if .key == "niri_ipc" or .key == "screencopy" or .value.available != true then .
+            else .value = {available: false, version: null, limitation: "not exercised by the installation proof"}
+            end
+        )),
         outputs: .result.outputs,
         keyboard_layouts: .result.keyboard_layouts,
         active_keyboard_layout: .result.active_keyboard_layout

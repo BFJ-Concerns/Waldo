@@ -55,9 +55,11 @@ marketplace manifest — leaves the file as it was.
 Each agent's turn runs from an empty private directory, is given the same
 request, and is judged from its transcript, never from the model's reply.
 The turn is asked to Query and then Observe your live desktop, naming it in
-both requests: that is the desktop whose outputs and capabilities the
-installer records, and a request naming no desktop would start a private
-desktop instead. It passes only when the transcript shows exactly one
+both requests. The profile records the live desktop's outputs and keyboard
+layout as environment facts. It reports availability for the Niri IPC and
+screencopy capabilities exercised by Query and Observe. Other capabilities
+that Query reports as available are marked as unexercised in the profile.
+Use Query to see what the controller currently offers. It passes only when the transcript shows exactly one
 Observe call, whose result carries an image of the live desktop, and no Act
 or Stop call; the model's reply supplies a completion marker that shows
 the turn ran to its end.
