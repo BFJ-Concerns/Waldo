@@ -858,7 +858,8 @@ mod tests {
         };
 
         use super::super::{
-            DesktopBackends, NoPrivateDesktops, PrivateDesktopHost, ServiceState, dispatch,
+            DesktopBackends, NoPrivateDesktops, PRIVATE_DESKTOP_IDLE_TIMEOUT, PrivateDesktopHost,
+            ServiceState, dispatch,
         };
         use crate::desktop::{RunningPrivateDesktop, StoodUpDesktop};
 

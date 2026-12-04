@@ -12,7 +12,7 @@ behaviour they describe.
 
 `scripts/gate` is the repository's quality gate: formatting, `cargo check`,
 Clippy with warnings denied, `systemd-analyze --user verify` on the service
-file, `cargo test --workspace`, seven private desktop tests when their
+file, `cargo test --workspace`, ten private desktop tests when their
 prerequisites are available, and the Python launcher tests under
 `scripts/tests`. CI runs it as `scripts/gate --all`, which runs every stage
 and reports every failure rather than stopping at the first, on every push
