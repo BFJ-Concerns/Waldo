@@ -32,8 +32,9 @@ A completed batch with an inconclusive application outcome is successful.
   that names it starts it, and later requests from the same caller find it
   as it was left. Over the controller socket a caller is a connection; how
   MCP requests map onto callers is under
-  [Other MCP clients](#other-mcp-clients). An agent sends `private` once and
-  names the desktop by its `desktop_id` from then on.
+  [Other MCP clients](#other-mcp-clients), where under 2026-07-28 each
+  request is a caller of its own and so starts a new desktop. An agent sends
+  `private` once and names the desktop by its `desktop_id` from then on.
 - `{"type":"existing","desktop_id":N}` is a desktop Query listed, by its
   identifier. It never starts a desktop; an identifier the controller no
   longer serves is refused with `unknown_desktop`.
@@ -85,12 +86,13 @@ answered with 2025-11-25, and an array sent as a request is refused.
   list. Each such request is a caller of its own: a Query or Observe naming
   `private`, or no desktop, starts a new private desktop, and later
   requests name it by the `desktop_id` in the result. A desktop started for
-  a request that then fails is ended.
+  a request that then fails, or is cancelled, is ended; one the controller
+  will not end is left to its idle timeout.
 - A request without that metadata is served under an earlier revision once
   the client has sent `initialize`, with its `protocolVersion`,
   `capabilities` and `clientInfo`, and then `notifications/initialized`.
-  Until then every request but `initialize` and `ping` is refused with
-  `-32602`. The `initialize` result carries the same instructions. The
+  Until then a tool or resource request is refused with `-32602`, and a
+  method the server does not have with `-32601`, as at any time. The `initialize` result carries the same instructions. The
   process is then one session and one caller: every `private` reaches its
   one private desktop.
 
