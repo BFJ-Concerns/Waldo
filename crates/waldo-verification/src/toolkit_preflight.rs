@@ -1002,13 +1002,9 @@ fn identity_evidence(options: &Options) -> Result<PreflightIdentity, Box<dyn std
         Command::new(&options.python).args(["-c", "import sys; print(sys.executable)"]),
     )?;
     let current_exe = std::env::current_exe()?;
-    let paths = [
+    let mut paths = vec![
         ("waldo-verification", current_exe),
         ("python", PathBuf::from(python_path)),
-        (
-            "electron",
-            program_path(&options.electron, std::env::var_os("PATH").as_deref())?,
-        ),
         (
             "interaction-common",
             options.fixture_directory.join("interaction_common.py"),
@@ -1030,6 +1026,9 @@ fn identity_evidence(options: &Options) -> Result<PreflightIdentity, Box<dyn std
             options.fixture_directory.join("interaction_electron.html"),
         ),
     ];
+    if let Some(electron) = program_path(&options.electron, std::env::var_os("PATH").as_deref())? {
+        paths.push(("electron", electron));
+    }
     let files = paths
         .into_iter()
         .map(|(name, path)| {
@@ -1066,24 +1065,29 @@ fn command_text(command: &mut Command) -> Result<String, Box<dyn std::error::Err
 }
 
 /// The file a program name runs, found the way `Command` finds it: a name
-/// containing a slash is used as given, and a bare name is searched for as an
-/// executable file in each `PATH` directory in turn.
+/// containing a slash names a file directly, and a bare name is searched for
+/// as an executable file in each `PATH` directory in turn. An absent runtime
+/// has no file identity. The fixture probe records its launch error.
 fn program_path(
     program: &Path,
     search_path: Option<&std::ffi::OsStr>,
-) -> Result<PathBuf, Box<dyn std::error::Error>> {
+) -> std::io::Result<Option<PathBuf>> {
     use std::os::unix::fs::PermissionsExt;
-    if program.components().count() > 1 {
-        return Ok(program.to_owned());
+    if program.as_os_str().as_encoded_bytes().contains(&b'/') {
+        return match fs::metadata(program) {
+            Ok(metadata) if metadata.is_file() => Ok(Some(program.to_owned())),
+            Ok(_) => Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        };
     }
-    std::env::split_paths(search_path.unwrap_or_default())
+    Ok(std::env::split_paths(search_path.unwrap_or_default())
         .map(|directory| directory.join(program))
         .find(|candidate| {
             fs::metadata(candidate).is_ok_and(|metadata| {
                 metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
             })
-        })
-        .ok_or_else(|| format!("{} was not found on PATH", program.display()).into())
+        }))
 }
 
 fn declared_available(name: &str) -> bool {
@@ -1141,18 +1145,15 @@ mod tests {
         let search = std::env::join_paths([&empty, &bin]).unwrap();
 
         let found = program_path(Path::new("electron"), Some(&search));
-        let explicit = program_path(Path::new("/opt/electron39/electron"), Some(&search));
+        let explicit = program_path(&electron, Some(empty.as_os_str()));
         let missing = program_path(Path::new("electron"), Some(empty.as_os_str()));
+        let missing_explicit = program_path(&bin.join("missing-electron"), Some(&search));
         fs::remove_dir_all(&root).unwrap();
 
-        assert_eq!(found.unwrap(), electron);
-        assert_eq!(explicit.unwrap(), Path::new("/opt/electron39/electron"));
-        assert!(
-            missing
-                .unwrap_err()
-                .to_string()
-                .contains("electron was not found on PATH")
-        );
+        assert_eq!(found.unwrap(), Some(electron.clone()));
+        assert_eq!(explicit.unwrap(), Some(electron));
+        assert_eq!(missing.unwrap(), None);
+        assert_eq!(missing_explicit.unwrap(), None);
     }
 
     #[test]
