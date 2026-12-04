@@ -3,11 +3,8 @@ use waldo_niri::NiriInspector;
 use waldo_protocol::WindowId;
 
 #[test]
+#[ignore = "requires a live Niri session"]
 fn active_niri_session_advertises_the_required_protocols() {
-    if std::env::var_os("NIRI_SOCKET").is_none() || std::env::var_os("WAYLAND_DISPLAY").is_none() {
-        return;
-    }
-
     let focused = niri_ipc::socket::Socket::connect()
         .unwrap()
         .send(niri_ipc::Request::FocusedWindow)

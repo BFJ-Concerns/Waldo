@@ -24,6 +24,7 @@ This needs Rust 1.88 or later and the libxkbcommon development headers.
 - Clippy with warnings denied
 - `systemd-analyze --user verify` on the service file
 - `cargo test --workspace`
+- live-session tests with available prerequisites
 - private desktop tests with available prerequisites
 - the Python tests under `scripts/tests`
 
@@ -33,11 +34,13 @@ at the first.
 
 ## Tests that need a live desktop
 
-Most tests that need a live desktop check for the session variables they use
-— `NIRI_SOCKET`, `WAYLAND_DISPLAY` or the D-Bus session bus — and return
-early, counting as passed, when those are missing. A run without them, such
-as CI's, has not exercised those tests, so run the gate inside a Niri
-session.
+Cargo reports the live-session tests as ignored in the workspace suite.
+The gate runs them in a separate stage. The Niri IPC round-trip test
+needs only `NIRI_SOCKET`. The other tests also need `WAYLAND_DISPLAY`,
+and the AT-SPI test needs `DBUS_SESSION_BUS_ADDRESS` as well. The gate
+names each omitted test and its missing variables. Run the gate inside
+a Niri session to exercise these tests, or run individual targets with
+`--ignored` after Cargo's `--`.
 
 Seven clipboard tests are ignored by default. Run them inside the Niri
 session with an empty clipboard:
@@ -49,9 +52,9 @@ cargo test -p waldo-service --test live_clipboard -- --ignored
 
 These include reads against test owners that temporarily take the clipboard.
 Some publish to the clipboard and replace its owner. The
-ordered-publication test returns early, and passes, unless the clipboard is
-empty, and one launches a GTK fixture that needs Python 3 with PyGObject and
-GTK 4.
+ordered-publication test requires an empty clipboard and checks this
+before publishing. One test launches a GTK fixture that needs Python 3
+with PyGObject and GTK 4.
 
 ## Private desktop tests
 
