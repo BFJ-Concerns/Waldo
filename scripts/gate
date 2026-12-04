@@ -318,6 +318,8 @@ test_private_desktops() {
 
     test_with_prerequisites x11_launch_opens_a_window_only_on_its_private_desktop \
         "${gtk_runtime:-$x11}" -p waldo-service --test nested_service
+    test_with_prerequisites an_x11_window_takes_its_accessibility_tree_from_the_process_its_x_server_names \
+        "${gtk_runtime:-$x11}" -p waldo-service --test nested_service
     test_with_prerequisites server::tests::idle_reaper_ends_the_desktop_and_its_application \
         "$runtime" -p waldo-service --lib
     private_desktop_cleanup_test a_desktop_whose_compositor_died_is_closed_and_its_owner_given_a_new_one \

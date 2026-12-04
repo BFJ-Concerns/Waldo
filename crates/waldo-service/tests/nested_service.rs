@@ -1130,6 +1130,92 @@ async fn x11_launch_opens_a_window_only_on_its_private_desktop() {
 }
 
 #[tokio::test]
+#[ignore = "requires the private desktop runtime, GTK 4 PyGObject and Niri X11 support"]
+async fn an_x11_window_takes_its_accessibility_tree_from_the_process_its_x_server_names() {
+    let root = TestDirectory::new("wdo");
+    let ambient =
+        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+    let socket = root.0.join("controller.sock");
+    let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
+    let mut client = connect_daemon(&socket, "x11-tree").await;
+    let desktop = query(&mut client, Some(DesktopSelector::Private {})).await;
+    assert!(
+        desktop.capabilities.x11.available,
+        "{:?}",
+        desktop.capabilities.x11
+    );
+
+    // Niri lists both windows under the X11 bridge's process, so only the
+    // X server's record of who created each tells their trees apart. The
+    // decoy holds other accessible content, so the tree read shows which
+    // process was named.
+    let decoy = Probe {
+        log: root.0.join("decoy"),
+        ..test_probe(&root, "Waldo probe X11 decoy")
+    };
+    let mut decoy_app = decoy.launch(&ambient, &socket, &desktop, "x11");
+    wait_for_window(&mut client, &desktop, &decoy, &mut decoy_app).await;
+    let probe = test_probe(&root, "Waldo probe X11 owner");
+    let mut app = probe.launch(&ambient, &socket, &desktop, "x11");
+    wait_for_window(&mut client, &desktop, &probe, &mut app).await;
+
+    let deadline = Instant::now() + FIXTURE_DEADLINE;
+    let frame = loop {
+        let frame = observe(&mut client, &desktop).await;
+        let labels: Vec<String> = frame
+            .accessibility
+            .iter()
+            .filter_map(|node| node.name.clone())
+            .filter(|name| name.starts_with("Waldo probe "))
+            .collect();
+        if labels.iter().any(|label| label == probe.name) {
+            break frame;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no accessible tree of {} (labels {labels:?}, limitation {:?})",
+            probe.name,
+            frame.accessibility_limitation
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    };
+    let current = query(
+        &mut client,
+        Some(DesktopSelector::Existing {
+            desktop_id: desktop.desktop_id,
+        }),
+    )
+    .await;
+    let focused = current
+        .windows
+        .iter()
+        .find(|window| window.focused)
+        .expect("the observed window is focused");
+    assert_eq!(focused.title.as_deref(), Some(probe.name));
+    let served_by = fs::read_link(format!("/proc/{}/exe", focused.pid.unwrap())).unwrap();
+    assert!(
+        served_by.ends_with("xwayland-satellite"),
+        "Niri names the X11 bridge as the window's process, not {}",
+        served_by.display()
+    );
+    assert!(frame.accessibility_available);
+    assert!(
+        frame
+            .accessibility
+            .iter()
+            .filter_map(|node| node.name.as_deref())
+            .filter(|name| name.starts_with("Waldo probe "))
+            .all(|name| name == probe.name),
+        "{:?}",
+        frame.accessibility
+    );
+
+    end_desktop(&mut client, desktop.desktop_id).await;
+    assert!(!app.wait().await.success());
+    assert!(!decoy_app.wait().await.success());
+}
+
+#[tokio::test]
 #[ignore = "requires the private desktop runtime and GTK 4 PyGObject"]
 async fn missing_x11_programs_leave_a_usable_wayland_desktop() {
     let root = TestDirectory::new("wdw");
