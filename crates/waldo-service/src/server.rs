@@ -608,6 +608,17 @@ async fn connection_loop(
             message = next_message(&mut incoming) => {
                 match message {
                     Ok(IncomingMessage::Valid(message @ (ClientMessage::Stop { .. } | ClientMessage::Handover { .. }))) => {
+                        // A Stop withdraws every Act queued behind the one
+                        // it overtakes, which would otherwise run after the
+                        // Stop had returned.
+                        if matches!(message, ClientMessage::Stop { .. }) {
+                            for response in withdraw_queued_acts(&mut queued) {
+                                if let Err(error) = write_message(&mut *writer.lock().await, &response).await {
+                                    quiesce_connection(&state, connection_id, &mut active_act).await;
+                                    return Err(error.into());
+                                }
+                            }
+                        }
                         // Authority-ending operations may overtake an Act to
                         // cancel it, but cannot respond until it has quiesced.
                         let response =
@@ -636,6 +647,26 @@ async fn connection_loop(
             }
         }
     }
+}
+
+/// Takes every Act out of a connection's queue, leaving its other requests
+/// in order, and returns the answer to each: cancelled, with none of its
+/// actions run.
+fn withdraw_queued_acts(queued: &mut VecDeque<ClientMessage>) -> Vec<ServerMessage> {
+    let mut withdrawn = Vec::new();
+    queued.retain(|message| match message {
+        ClientMessage::Act { request_id, .. } => {
+            withdrawn.push(ServerMessage::Error {
+                request_id: Some(*request_id),
+                error: ProtocolError::cancelled(
+                    "a stop sent after this act withdrew it before it ran; none of its actions ran",
+                ),
+            });
+            false
+        }
+        _ => true,
+    });
+    withdrawn
 }
 
 /// Reads client messages until the stream fails or closes, ending with the
