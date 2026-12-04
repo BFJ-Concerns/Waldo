@@ -46,4 +46,5 @@ jobs:
       - name: Run the gate
         env:
           WALDO_GATE_PYTHON: /usr/bin/python3
+          WALDO_GATE_REQUIRE_FIXTURE_WINDOWS: "1"
         run: scripts/gate --all

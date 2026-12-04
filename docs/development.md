@@ -35,7 +35,10 @@ at the first.
 The hosted gate installs Xvfb, xauth and GTK 4 with PyGObject for the
 fixture window tests. It sets `WALDO_GATE_PYTHON` to the system interpreter
 so the Python test suite can import the installed GTK bindings. The
-Python test suite uses `python3` by default.
+Python test suite uses `python3` by default and names each skipped fixture
+window test with its missing prerequisite. The hosted gate sets
+`WALDO_GATE_REQUIRE_FIXTURE_WINDOWS=1` so missing prerequisites fail those
+tests.
 
 ## Tests that need a live desktop
 
