@@ -371,8 +371,11 @@ The elements were read but are partial where:
 
 - the tree was too large to read whole and was cut short, so an element
   missing from the list is not thereby absent;
-- element bounds could not be placed on the screen, so the elements carry
-  no `bounds` while their other fields still hold.
+- the application's coordinates could not be anchored to the window's
+  place on the screen, so the elements below the window carry no `bounds`
+  while their other fields still hold; the window's own element still
+  carries the window's bounds where Niri reports them within the observed
+  area.
 
 Where both apply, the limitation gives each, separated by a semicolon.
 
