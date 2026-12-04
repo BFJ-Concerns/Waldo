@@ -2,6 +2,9 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+// Each cell produces an allocated target ID and a JSON entry.
+const MAX_GRID_TARGETS: u32 = 4096;
+
 /// A reproducible pseudo-random sequence for fixture layout and payload choices.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SeededSequence {
@@ -61,6 +64,7 @@ pub enum TargetGridError {
     EmptyBounds,
     EmptyGrid,
     GridExceedsBounds,
+    TooManyTargets,
     CoordinateOverflow,
 }
 
@@ -70,6 +74,12 @@ impl fmt::Display for TargetGridError {
             Self::EmptyBounds => "fixture bounds must have non-zero dimensions",
             Self::EmptyGrid => "target grid must have at least one row and column",
             Self::GridExceedsBounds => "target grid cells cannot be smaller than one pixel",
+            Self::TooManyTargets => {
+                return write!(
+                    formatter,
+                    "target grid cannot contain more than {MAX_GRID_TARGETS} targets"
+                );
+            }
             Self::CoordinateOverflow => "fixture bounds exceed the coordinate range",
         };
         formatter.write_str(message)
@@ -95,10 +105,10 @@ impl TargetGrid {
 
         let target_count = columns
             .checked_mul(rows)
-            .and_then(|count| usize::try_from(count).ok())
-            .ok_or(TargetGridError::CoordinateOverflow)?;
+            .filter(|count| *count <= MAX_GRID_TARGETS)
+            .ok_or(TargetGridError::TooManyTargets)?;
         let mut sequence = SeededSequence::new(seed);
-        let mut targets = Vec::with_capacity(target_count);
+        let mut targets = Vec::with_capacity(target_count as usize);
         for row in 0..rows {
             let start_y = partition_start(bounds.y, bounds.height, row, rows)?;
             let end_y = partition_start(bounds.y, bounds.height, row + 1, rows)?;
