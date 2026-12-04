@@ -807,11 +807,13 @@ fn blocked_by_restore(error: &ProtocolError) -> ProtocolError {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/desktop_directory.rs"]
+mod desktop_directory;
+
+#[cfg(test)]
 mod tests {
     use std::{
-        fs,
-        os::unix::fs::DirBuilderExt,
-        process::{Command, Stdio},
+        process::Command,
         sync::Mutex,
         thread,
         time::{Duration, Instant},
@@ -821,6 +823,7 @@ mod tests {
     use waldo_action::{ActionExecutionFailure, ActionExecutor};
     use waldo_controller::Controller;
     use waldo_endpoints::DesktopEndpoints;
+    use waldo_private_desktop::{DesktopSpec, PrivateDesktop};
     use waldo_protocol::{
         Action, ClipboardPreservationId, ClipboardRepresentation, ConnectionId, DrivingSessionId,
         ErrorCode, ProtocolError,
@@ -988,44 +991,58 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the live Niri Wayland session and GTK fixture"]
-    fn live_snapshot_is_bounded_with_the_gtk_clipboard_client_present() {
-        let directory = std::path::Path::new("/dev/shm")
-            .join(format!("waldo-live-stable-offer-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&directory);
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&directory)
-            .unwrap();
-        let state = directory.join("state.json");
-        let control = directory.join("control.json");
-        let secret = directory.join("secret");
-        let mut child = Command::new("python3")
-            .arg("../waldo-verification/fixtures/clipboard_text.py")
-            .args(["--state", state.to_str().unwrap()])
-            .args(["--control", control.to_str().unwrap()])
-            .args(["--secret-handoff", secret.to_str().unwrap()])
-            .args(["--seed", "51429"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+    #[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
+    fn snapshot_reads_a_gtk_offer_within_its_deadline() {
+        let root = super::desktop_directory::DesktopDirectory::new();
+        let desktop =
+            PrivateDesktop::start(&DesktopSpec::in_directory(root.desktop_path())).unwrap();
+        let executor = ClipboardExecutor::initialise(desktop.endpoints()).unwrap();
+        let ready = desktop.directory().join("gtk-offer-ready");
+        let mime = "text/plain;charset=utf-8";
+        let text = "Waldo snapshot λ";
+        let environment = desktop.launch_environment();
+        let mut builder = Command::new("python3");
+        for name in environment.unset {
+            builder.env_remove(name);
+        }
+        let mut child = builder
+            .envs(environment.set)
+            .env("GDK_BACKEND", "wayland")
+            .args(["-c", include_str!("../tests/fixtures/gtk_offer.py")])
+            .arg(&ready)
+            .args([mime, text])
             .spawn()
             .unwrap();
+        if let Err(error) = desktop.adopt_launched(child.id()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("adopt the GTK clipboard owner: {error}");
+        }
+
         let ready_deadline = Instant::now() + Duration::from_secs(5);
-        while !state.exists() && Instant::now() < ready_deadline {
+        while !ready.exists() {
+            assert!(
+                Instant::now() < ready_deadline && child.try_wait().unwrap().is_none(),
+                "GTK clipboard fixture did not publish its offer"
+            );
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(state.exists(), "GTK clipboard fixture did not become ready");
 
-        let executor = ClipboardExecutor::initialise(&live_endpoints()).unwrap();
         let started = Instant::now();
-        let result = executor.snapshot();
+        let snapshot = executor.snapshot();
         let elapsed = started.elapsed();
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = fs::remove_dir_all(directory);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(desktop.end(), None);
 
-        let _ = result;
-        assert!(elapsed < Duration::from_secs(6));
+        assert_eq!(
+            snapshot.unwrap().sources,
+            [(mime.into(), text.as_bytes().to_vec())]
+        );
+        assert!(
+            elapsed < Duration::from_secs(6),
+            "GTK snapshot took {elapsed:?}"
+        );
     }
 
     #[test]

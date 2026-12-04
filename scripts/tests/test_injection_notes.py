@@ -3,11 +3,12 @@
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import time
 import unittest
+
+from fixture_window import require_fixture_window
 
 from test_injection_notes_copy import CONTENT, load
 
@@ -16,15 +17,7 @@ SCRIPT = Path(__file__).resolve()
 
 class InjectionNotesTest(unittest.TestCase):
     def test_active_window_delivers_and_records_fixture_content(self):
-        for program in ("Xvfb", "xvfb-run", "xauth"):
-            if shutil.which(program) is None:
-                self.skipTest(f"{program} is unavailable")
-        probe = subprocess.run(
-            [sys.executable, "-c", "import gi; gi.require_version('Gtk', '4.0')"],
-            capture_output=True, text=True, timeout=10,
-        )
-        if probe.returncode:
-            self.skipTest(f"GTK 4 for Python is unavailable: {probe.stderr.strip()}")
+        require_fixture_window(self)
         result = subprocess.run(
             ["xvfb-run", "-a", "-s", "-screen 0 1280x800x24", sys.executable,
              str(SCRIPT), "--gtk-check"],

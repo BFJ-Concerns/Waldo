@@ -75,7 +75,7 @@ impl BatchActionExecutor {
                 ));
             }
             if self
-                .predicate(predicate)
+                .predicate(predicate, cancellation)
                 .map_err(ActionExecutionFailure::not_executed)?
             {
                 return Ok(ActionRoute::ControllerWait.into());
@@ -94,7 +94,11 @@ impl BatchActionExecutor {
         }
     }
 
-    fn predicate(&self, predicate: &Predicate) -> Result<bool, ProtocolError> {
+    fn predicate(
+        &self,
+        predicate: &Predicate,
+        cancellation: &ExecutionToken,
+    ) -> Result<bool, ProtocolError> {
         match predicate {
             Predicate::FrameChanged { from } => {
                 let grounding = self
@@ -111,6 +115,7 @@ impl BatchActionExecutor {
                     self.inspector.as_ref(),
                     self.capturer.as_ref(),
                     false,
+                    Some(cancellation),
                 )?;
                 Ok(frame.application_frame_fingerprint != grounding.application_frame_fingerprint)
             }
@@ -150,12 +155,17 @@ impl BatchActionExecutor {
         })
     }
 
-    fn capture(&self, source: &SourceSelector) -> Result<ActionExecution, ActionExecutionFailure> {
+    fn capture(
+        &self,
+        source: &SourceSelector,
+        cancellation: &ExecutionToken,
+    ) -> Result<ActionExecution, ActionExecutionFailure> {
         capture_frame(
             source,
             self.inspector.as_ref(),
             self.capturer.as_ref(),
             false,
+            Some(cancellation),
         )
         .map(|_| ActionRoute::Screencopy.into())
         .map_err(ActionExecutionFailure::not_executed)
@@ -265,7 +275,7 @@ impl ActionExecutor for BatchActionExecutor {
                         ),
                     ))
                 } else {
-                    self.capture(source)
+                    self.capture(source, cancellation)
                 }
             }
             _ => {
