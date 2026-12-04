@@ -91,10 +91,11 @@ another drives the live one.
   systemd user manager (`systemctl --user` must work), which runs `waldod`.
 - A Rust toolchain with Cargo (Rust 1.88 or later) and the libxkbcommon
   development headers.
-- At least one supported agent, installed and logged in:
+- At least one supported agent on `PATH`:
   [Claude Code](https://docs.anthropic.com/en/docs/claude-code) 2.1.259 or
   later as `claude`, the OpenAI Codex CLI as `codex`, or the Antigravity CLI
-  as `agy`. The installer installs Waldo in every one of them on `PATH`.
+  as `agy`. Sign in to every supported agent on `PATH` before installing.
+  The installer installs and proves Waldo in each one.
 - Git, jq, realpath, rsync, sha256sum and systemctl on `PATH`.
 - For private desktops: Xvfb, dbus-daemon with the AT-SPI bus service,
   `systemd-run` and `busctl`. Without them Waldo still serves your live
