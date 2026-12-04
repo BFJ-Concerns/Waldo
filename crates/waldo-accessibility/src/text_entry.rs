@@ -92,7 +92,7 @@ impl AccessibilityBackend {
                 "the text was entered but could not be read back: {reason}"
             ))),
             Err(_) => Err(indeterminate(
-                "the text was entered but the field did not show it before the deadline",
+                "the text was entered but the field did not show it, with the caret after it, before the deadline",
             )),
         }
     }
@@ -183,6 +183,7 @@ async fn dispatch(
     // and a paste leave it after the text, so the next entry follows it.
     if let Some(caret) = text_proxy(connection, &element.key, TEXT).await {
         let after = place.start + text.chars().count() as i32;
+        // The readback confirms where the caret ended, whatever this answers.
         let _: Result<bool, _> = caret.call("SetCaretOffset", &(after,)).await;
     }
     Ok(())
@@ -247,7 +248,8 @@ async fn read_back(
 
 /// Whether the field now holds the edit: the whole value where it was read
 /// whole, otherwise the text at its place and a length that says nothing
-/// else was removed or added.
+/// else was removed or added; and the caret after the text, where the next
+/// entry goes.
 async fn holds_edit(
     field: &Proxy<'_>,
     place: &FieldPlace,
@@ -267,10 +269,15 @@ async fn holds_edit(
         .as_deref()
         .ok()
         .and_then(|before| edited_value(before, place.start, place.end, text).ok());
-    Ok(match whole {
+    let text_held = match whole {
         Some(whole) => read_range(field, 0, count).await? == whole,
         None => read_range(field, place.start, place.start + inserted).await? == text,
-    })
+    };
+    let caret: i32 = field
+        .get_property("CaretOffset")
+        .await
+        .map_err(|_| "the field's caret could not be read")?;
+    Ok(text_held && caret == place.start + inserted)
 }
 
 #[cfg(test)]
