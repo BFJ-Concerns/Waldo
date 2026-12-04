@@ -211,8 +211,14 @@ elif args[:2] == ["plugin", "add"]:
     shutil.rmtree(cached, ignore_errors=True)
     shutil.copytree(source, cached)
 elif args[0] == "exec":
-    if probe == "codex-timeout":
+    if probe in ("codex-timeout", "codex-path-timeout"):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.pause()
+    if probe == "codex-exit-124":
+        print("timeout: sending signal TERM to command fixture", file=sys.stderr)
+        sys.exit(124)
+    if probe == "codex-killed":
+        subprocess.Popen(["/bin/sh", "-c", 'kill -KILL "$1"', "_", str(os.getpid())])
         signal.pause()
     if ("WALDO_SOCKET_PATH" in os.environ or "WALDO_MODEL_IMAGE_MAX_EDGE" in os.environ
             or probe == "codex-turn" or "--json" not in args or args[args.index("--sandbox") + 1] != "read-only"):
@@ -324,10 +330,18 @@ class InstallerTests(unittest.TestCase):
         real_timeout = shlex.quote(shutil.which("timeout"))
         scripts = {
             "timeout": '#!/bin/bash\n'
-                       'if [[ "$FAIL_PROBE" == codex-timeout && "$3 $4" == "codex exec" ]]; then\n'
-                       '  [[ "$1 $2" == "--kill-after=5s 300" ]] || exit 68\n'
-                       '  shift 2\n'
-                       f'  exec {real_timeout} --kill-after=0.1s 0.5s "$@"\n'
+                       'if [[ "$FAIL_PROBE" == codex-*timeout && " $* " == *" codex exec "* ]]; then\n'
+                       '  [[ "$1 $2 $3" == "--verbose --kill-after=5s 300" ]] || exit 68\n'
+                       '  shift 3\n'
+                       '  if [[ "$FAIL_PROBE" == codex-path-timeout ]]; then\n'
+                       f'    {{ {real_timeout} --verbose --kill-after=0.1s 0.5s "$@"; status=$?; }} 2>"$ENTRY/timeout-diagnostic"\n'
+                       '    while IFS= read -r line; do\n'
+                       '      if [[ "$line" == timeout:* ]]; then line="/usr/bin/$line"; fi\n'
+                       '      printf "%s\\n" "$line" >&2\n'
+                       '    done < "$ENTRY/timeout-diagnostic"\n'
+                       '    exit "$status"\n'
+                       '  fi\n'
+                       f'  exec {real_timeout} --verbose --kill-after=0.1s 0.5s "$@"\n'
                        'fi\n'
                        f'exec {real_timeout} "$@"\n',
             "systemctl": '#!/bin/bash\n'
@@ -485,12 +499,27 @@ class InstallerTests(unittest.TestCase):
         unit = Path(self.env["HOME"]) / ".config/systemd/user/waldod.service"
         unit.parent.mkdir(parents=True)
         unit.symlink_to("/dev/null")
-        result, profile, _ = self.rehearsal_entry(canonical=True)
+        result, profile, _ = self.rehearsal_entry(canonical=True, managed_unit=unit)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("systemctl --user unmask waldod.service", result.stderr)
         self.assertIsNone(profile)
         self.assertEqual(unit.readlink(), Path("/dev/null"))
         self.assertFalse((self.root / "entry/builds").exists())
+
+    def test_configured_mask_outside_the_manager_names_the_file(self):
+        requested = self.root / "requested/waldod.service"
+        requested.parent.mkdir()
+        requested.symlink_to("/dev/null")
+        for canonical in (False, True):
+            with self.subTest(canonical=canonical):
+                result, profile, _ = self.rehearsal_entry(canonical=canonical, service_file=requested)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(str(requested), result.stderr)
+                self.assertIn("Set WALDO_SERVICE_FILE", result.stderr)
+                self.assertNotIn("systemctl --user unmask", result.stderr)
+                self.assertEqual(requested.readlink(), Path("/dev/null"))
+                self.assertFalse((self.root / "entry/builds").exists())
+                self.assertIsNone(profile)
 
     def test_canonical_install_refuses_a_competing_managed_unit_before_building(self):
         managed = self.root / "managed/waldod.service"
@@ -516,12 +545,28 @@ class InstallerTests(unittest.TestCase):
             failure="codex-timeout", agents=("codex", "agy"))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Codex CLI: proof timed out after 300s (codex exec)", result.stderr)
+        self.assertNotIn("Killed", result.stderr)
         self.assertLess(self.calls().index("codex exec"), self.calls().index("agy -p"))
         self.assertFalse(profile["installation"]["available"])
         self.assertIn("plugin installation and proof in Codex CLI", profile["installation"]["diagnostic"])
         self.assertFalse((install_root / "codex/auth.json").exists())
         self.assertFalse((install_root / "home/.gemini/antigravity-cli/antigravity-oauth-token").exists())
         self.assertFalse((self.root / "entry/runtime").exists())
+
+    def test_timed_out_proof_accepts_a_path_qualified_monitor_diagnostic(self):
+        result, _, _ = self.rehearsal_entry(failure="codex-path-timeout", agents=("codex",))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Codex CLI: proof timed out after 300s (codex exec)", result.stderr)
+
+    def test_agent_failure_before_the_deadline_is_reported_by_status(self):
+        for failure, status in (("codex-exit-124", 124), ("codex-killed", 137)):
+            with self.subTest(failure=failure):
+                result, _, _ = self.rehearsal_entry(failure=failure, agents=("codex",))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"Codex CLI: codex exec failed (exit {status})", result.stderr)
+                self.assertNotIn("proof timed out", result.stderr)
+                if status == 124:
+                    self.assertIn("timeout: sending signal TERM to command fixture", result.stderr)
 
     def test_profile_reports_availability_only_for_exercised_capabilities(self):
         result, profile, _ = self.rehearsal_entry()
@@ -1315,6 +1360,17 @@ class InstallerTests(unittest.TestCase):
         absent = self.steps('resolve_installation\npresent_agents=(agy)\n'
                             'if check_agent_marketplaces; then echo accepted; else echo refused; fi', **settings)
         self.assertEqual(absent.stdout.strip(), "accepted", absent.stderr)
+
+    def test_existing_marketplace_requires_a_name_made_entirely_of_allowed_characters(self):
+        manifest = self.root / "marketplace.json"
+        for name in ("team.tools", "team\n"):
+            with self.subTest(name=name):
+                original = json.dumps({"name": name, "plugins": []})
+                manifest.write_text(original)
+                result = self.steps(f'existing_marketplace_name {shlex.quote(str(manifest))}')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Restore a valid manifest or move it aside", result.stderr)
+                self.assertEqual(manifest.read_text(), original)
 
     def test_empty_marketplace_is_left_untouched_and_names_a_recovery(self):
         manifest = Path(self.env["HOME"]) / ".agents/plugins/marketplace.json"

@@ -23,7 +23,9 @@ The installer:
 1. checks that at least one supported agent is on `PATH` — `claude`
    (Claude Code), `codex` (the Codex CLI) or `agy` (the Antigravity CLI) —
    and that each present agent's marketplace manifest, where it has one, is
-   a readable, non-empty JSON manifest;
+   a readable JSON manifest with a valid name. New and existing marketplace
+   names must consist of one or more ASCII letters, digits, underscores or
+   hyphens;
 2. builds and installs `waldod`, `waldo` and `waldo-mcp` with `cargo install`
    (into `~/.cargo/bin` by default);
 3. installs and starts the `waldod` user service;
@@ -61,13 +63,15 @@ the completion marker `MCP_IMAGE_PROOF_OK`.
 If an agent's proof is still running after five minutes, the installer
 terminates the turn, allowing up to five seconds for it to shut down.
 The installer names the agent that timed out and continues with the
-remaining agents.
+remaining agents. If an agent command fails before the deadline, the
+installer reports its exit status.
 
 The profile records the live desktop's outputs and keyboard layout as
 environment facts. It marks the Niri IPC and screencopy capabilities that
-Query and Observe exercise as available. It marks other capabilities that
-Query discovers as unexercised. Use Query to see what the controller
-currently offers.
+Query and Observe exercise as available. Other capabilities that Query
+reports as available are marked as unexercised. Capabilities that Query
+reports as unavailable keep the limitation Query returned. Use Query to
+see what the controller currently offers.
 
 A new agent session starts the plugin's `waldo-mcp` by absolute path with
 the installation's runtime overrides. To query the controller from a

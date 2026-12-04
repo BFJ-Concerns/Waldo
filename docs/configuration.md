@@ -52,12 +52,14 @@ Waldo presses the dead key and then the base key; the character arrives
 only where the receiving application composes dead keys, which not every
 application does. Clipboard paste offers the requested string directly and
 checks the resulting field value where it can read it back. The automatic
-route first tries accessibility text replacement on the element that has
-focus when the action runs. Where that is unavailable, it pastes if it can
-read the field back to confirm the paste, and otherwise types with the
-keyboard, trying the other of the two if the first is unavailable. It stops
-if a route may have entered the text, or if focus moved while the text
-action ran.
+route first tries accessibility text entry on the element that has focus
+when the action runs; every route puts the text at the caret or in place of
+the selection. Where accessibility is unavailable, it pastes if it can read
+the field back to confirm the paste, and otherwise types with the keyboard,
+trying the other of the two if the first is unavailable. It stops if a
+route may have entered the text, and when a route refuses because focus
+moved, because whether the field still had focus could not be read, or
+because the batch was stopped.
 
 ## Installer settings
 
@@ -83,11 +85,11 @@ beneath `WALDO_RUNTIME_DIR`.
 | --- | --- | --- |
 | `WALDO_INSTALL_ROOT` | unset | Names a disposable installation tree for a rehearsal install that leaves the canonical service alone; the settings below default beneath it. |
 | `WALDO_CARGO_INSTALL_ROOT` | `${CARGO_INSTALL_ROOT:-${CARGO_HOME:-~/.cargo}}` | Cargo install root; binaries land in `<root>/bin`. Rehearsal default: `<install root>/cargo`. Relative paths are resolved from the invocation directory. |
-| `WALDO_MARKETPLACE_NAME` | `waldo` | Name given to a marketplace manifest the installer creates. An existing manifest keeps its own name and owner, and the plugin is registered under that name. If Claude Code already uses the name at a different root, choose that root's plugin directory, or set a new plugin parent and unused marketplace name. |
+| `WALDO_MARKETPLACE_NAME` | `waldo` | Name given to a marketplace manifest the installer creates. New and existing marketplace names must match `^[A-Za-z0-9_-]+$`. An existing manifest keeps its own name and owner, and the plugin is registered under that name. If Claude Code already uses the name at a different root, choose that root's plugin directory, or set a new plugin parent and unused marketplace name. |
 | `WALDO_MARKETPLACE_OWNER` | your login name | Owner name given to a marketplace manifest the installer creates. |
 | `WALDO_PLUGIN_HOME` | `${XDG_DATA_HOME:-~/.local/share}/waldo/plugins/waldo` | Where the plugin source is copied for the agents' marketplaces. Each install replaces the directory's contents, so it must be absent, empty or an earlier Waldo plugin copy, and outside the checkout. Its parent directory is the Claude Code marketplace, whose manifest `<parent>/.claude-plugin/marketplace.json` keeps any other plugins it lists. |
 | `WALDO_MARKETPLACE` | `~/.agents/plugins/marketplace.json` | The Codex marketplace manifest. For a custom marketplace, use `<marketplace root>/.agents/plugins/marketplace.json`. The installer registers the root with Codex. If the plugin directory lives outside the root, the marketplace uses a link beneath it. Other plugin entries are kept. |
-| `WALDO_SERVICE_FILE` | `$XDG_CONFIG_HOME/systemd/user/waldod.service` where `XDG_CONFIG_HOME` is an absolute path, else `~/.config/systemd/user/waldod.service` | Where the user service file is written. Use the name `waldod.service`. If the user manager already loads a writable unit from a different path, use that path. For a read-only unit, choose a writable path earlier in the user manager's search order (`systemctl --user show -p UnitPath`). For a masked unit, run `systemctl --user unmask waldod.service` before retrying. When no unit already takes precedence, systemd can link the configured file into its search path. The file must be accessible whenever the user manager starts. |
+| `WALDO_SERVICE_FILE` | `$XDG_CONFIG_HOME/systemd/user/waldod.service` where `XDG_CONFIG_HOME` is an absolute path, else `~/.config/systemd/user/waldod.service` | Where the user service file is written. Use the name `waldod.service`. If the user manager already loads a writable unit from a different path, use that path. For a read-only unit, choose a writable path earlier in the user manager's search order (`systemctl --user show -p UnitPath`). If the user manager reports a mask, run `systemctl --user unmask waldod.service` before retrying. If only the configured file resolves to `/dev/null`, choose a writable, unmasked path. When no unit already takes precedence, systemd can link the configured file into its search path. The file must be accessible whenever the user manager starts. |
 | `WALDO_PROFILE_FILE` | `${XDG_STATE_HOME:-~/.local/state}/waldo/environment.json` | Where the recorded installation environment is written. |
 | `WALDO_CODEX_HOME` | `<install root>/codex` | Rehearsal installs with `codex` present only: the Codex home the plugin is installed and proved in. |
 | `WALDO_CODEX_AUTH_SOURCE` | `${CODEX_HOME:-~/.codex}/auth.json` | Rehearsal installs with `codex` present only: the existing Codex login linked into that home. |

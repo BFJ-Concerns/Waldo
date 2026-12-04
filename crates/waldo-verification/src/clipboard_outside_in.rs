@@ -1,10 +1,7 @@
 use std::{
     fs,
-    io::{Read, Write},
-    os::{
-        fd::OwnedFd,
-        unix::{fs::DirBuilderExt, net::UnixStream, process::ExitStatusExt},
-    },
+    io::Write,
+    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
@@ -361,7 +358,8 @@ fn run_recoverable(
         vec![clipboard_offer(&[("", b"invalid")])],
         Vec::new(),
     )?;
-    let invalid_refused = refused(&invalid) && clipboard_inventory(&seat)? == atomic_inventory;
+    let invalid_refused =
+        is_invalid_request(&invalid) && clipboard_inventory(&seat)? == atomic_inventory;
     write_stage(&options.evidence_directory, "invalid_offer_refused")?;
 
     let utf8 = format!("Grüße £ {:x}", options.seed);
@@ -406,7 +404,7 @@ fn run_recoverable(
         )],
         Vec::new(),
     )?;
-    let over_refused = refused(&over)
+    let over_refused = is_invalid_request(&over)
         && read_digest(
             &mut harness.mcp,
             &mut clipboard_observation_id,
@@ -1012,23 +1010,25 @@ impl CleanupContext<'_> {
                     .ok_or("successful cleanup Stop exceeded verifier deadline")?;
             }
             CleanupExit::StopAfterFailure => {
-                // A well-formed action that fails once dispatched: a value
-                // the request's validation can reject never runs at all.
                 let failed = act_chained(
                     &mut harness.mcp,
                     &mut observation_id,
+                    // The request is valid but the provisional offer has no
+                    // such representation, so this fails during execution.
                     vec![json!({
                         "type": "clipboard_read",
-                        "mime_type": format!("application/x-waldo-cleanup-absent-{label}"),
+                        "mime_type": "application/x-waldo-absent"
                     })],
                     Vec::new(),
                 )?;
-                if first_status(&failed) != "failed" {
-                    return Err(format!(
-                        "reading a MIME type the clipboard does not offer was not a failed action: {}",
-                        first_status(&failed)
-                    )
-                    .into());
+                // MCP marks an execution failure as a tool error but
+                // still carries the Act result with its receipt.
+                let failure = result(&failed);
+                if first_status(&failed) != "failed"
+                    || failure["stop_reason"] != "execution_failed"
+                    || failure["receipts"][0]["error"]["code"] != "backend_failure"
+                {
+                    return Err("guarded read did not fail during clipboard execution".into());
                 }
                 if clipboard_inventory(self.seat)? != provisional {
                     return Err("failed guarded action changed the provisional clipboard".into());
@@ -1112,6 +1112,12 @@ fn act_chained_retry_focus_once(
     )?;
     *observation_id = observation.id;
     act_chained(mcp, observation_id, actions, verification)
+}
+
+fn is_invalid_request(response: &Value) -> bool {
+    response["result"]["isError"] == true
+        && response["result"]["structuredContent"]["error"]["code"] == "invalid_request"
+        && result(response)["receipts"].is_null()
 }
 
 fn is_pre_dispatch_focus_changed(response: &Value) -> bool {
@@ -1219,14 +1225,23 @@ fn read_representations(
 fn clipboard_inventory(
     seat: &str,
 ) -> Result<Vec<RepresentationEvidence>, Box<dyn std::error::Error>> {
-    clipboard_inventory_with(Path::new("wl-paste"), seat)
+    clipboard_inventory_with(Path::new("wl-paste"), seat, || {
+        waldo_clipboard::regular_clipboard_is_empty(
+            &DesktopEndpoints::from_process_environment(),
+            seat,
+        )
+        .map_err(|error| format!("inspect regular clipboard selection: {}", error.message).into())
+    })
 }
 
 fn clipboard_inventory_with(
     wl_paste: &Path,
     seat: &str,
+    selection_is_empty: impl FnOnce() -> Result<bool, Box<dyn std::error::Error>>,
 ) -> Result<Vec<RepresentationEvidence>, Box<dyn std::error::Error>> {
-    if clipboard_selection_is_empty(wl_paste, seat)? {
+    // wl-paste --watch requests a transfer even when its callback ignores
+    // stdin. Determine emptiness through selection metadata instead.
+    if selection_is_empty()? {
         return Ok(Vec::new());
     }
     let listed = Command::new(wl_paste)
@@ -1251,96 +1266,6 @@ fn clipboard_inventory_with(
         });
     }
     Ok(evidence)
-}
-
-fn clipboard_selection_is_empty(
-    wl_paste: &Path,
-    seat: &str,
-) -> Result<bool, Box<dyn std::error::Error>> {
-    // The callback reports only wl-paste's machine-readable selection state;
-    // it never reads or retains the representation delivered on stdin.
-    let (mut reader, writer) =
-        UnixStream::pair().map_err(|error| format!("wl-paste --watch state channel: {error}"))?;
-    reader
-        .set_nonblocking(true)
-        .map_err(|error| format!("wl-paste --watch state channel: {error}"))?;
-    let mut watcher = Command::new(wl_paste)
-        .args([
-            "--seat",
-            seat,
-            "--watch",
-            "sh",
-            "-c",
-            "printf '%s\\n' \"$CLIPBOARD_STATE\"",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(OwnedFd::from(writer)))
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| format!("wl-paste --watch spawn: {error}"))?;
-
-    let state = (|| -> Result<bool, Box<dyn std::error::Error>> {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut report = Vec::new();
-        loop {
-            if let Some(status) = watcher
-                .try_wait()
-                .map_err(|error| format!("wl-paste --watch status: {error}"))?
-            {
-                return Err(
-                    format!("wl-paste --watch exited before a state report: {status}").into(),
-                );
-            }
-            if Instant::now() >= deadline {
-                return Err("wl-paste --watch timed out waiting for CLIPBOARD_STATE".into());
-            }
-            let mut byte = [0];
-            match reader.read(&mut byte) {
-                Ok(0) => return Err("wl-paste --watch closed its state channel".into()),
-                Ok(_) if byte[0] == b'\n' => {
-                    return match report.as_slice() {
-                        b"nil" | b"clear" => Ok(true),
-                        b"data" | b"sensitive" => Ok(false),
-                        _ => Err(format!(
-                            "wl-paste --watch unrecognised CLIPBOARD_STATE: {:?}",
-                            String::from_utf8_lossy(&report)
-                        )
-                        .into()),
-                    };
-                }
-                Ok(_) => {
-                    report.push(byte[0]);
-                    if report.len() > 64 {
-                        return Err(
-                            "wl-paste --watch CLIPBOARD_STATE report exceeds 64 bytes".into()
-                        );
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(format!("wl-paste --watch state read: {error}").into()),
-            }
-        }
-    })();
-
-    // Kill and reap on every outcome, including invalid state and timeout.
-    // A watcher that exits by itself is a failure, even with exit status zero.
-    let termination = watcher.kill();
-    let reaped = watcher.wait();
-    let cleanup = match (termination, reaped) {
-        (Ok(()), Ok(status)) if status.signal() == Some(9) => Ok(()),
-        (kill, wait) => Err(format!(
-            "wl-paste --watch termination failed: kill={kill:?}, wait={wait:?}"
-        )),
-    };
-    match (state, cleanup) {
-        (Ok(empty), Ok(())) => Ok(empty),
-        (Err(error), Ok(())) => Err(error),
-        (Ok(_), Err(cleanup)) => Err(cleanup.into()),
-        (Err(error), Err(cleanup)) => Err(format!("{error}; {cleanup}").into()),
-    }
 }
 
 fn wait_for_clipboard(
@@ -1376,14 +1301,6 @@ fn evidence_for(
 
 fn result(response: &Value) -> &Value {
     &response["result"]["structuredContent"]["result"]
-}
-
-/// Whether an Act carrying one invalid value was refused: as a request,
-/// before anything was dispatched, or as an action that failed.
-fn refused(response: &Value) -> bool {
-    let refused_before_dispatch = response["result"]["isError"] == true
-        && response["result"]["structuredContent"]["error"]["code"] == "invalid_request";
-    refused_before_dispatch || first_status(response) == "failed"
 }
 
 fn first_status(response: &Value) -> &str {
@@ -1537,23 +1454,6 @@ fn path_text(path: &Path) -> Result<&str, Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-
-    #[test]
-    fn an_invalid_value_is_refused_before_dispatch_or_as_a_failed_action() {
-        let request = json!({"result": {"isError": true, "structuredContent": {
-            "type": "error", "error": {"code": "invalid_request"}}}});
-        let action = json!({"result": {"structuredContent": {"result": {
-            "receipts": [{"index": 0, "status": "failed"}]}}}});
-        let other_error = json!({"result": {"isError": true, "structuredContent": {
-            "type": "error", "error": {"code": "backend_failure"}}}});
-        let executed = json!({"result": {"structuredContent": {"result": {
-            "receipts": [{"index": 0, "status": "executed"}]}}}});
-
-        assert!(super::refused(&request));
-        assert!(super::refused(&action));
-        assert!(!super::refused(&other_error));
-        assert!(!super::refused(&executed));
-    }
 
     use super::{
         accepted_application_outcome, is_pre_dispatch_focus_changed, masked_paste_delivered,

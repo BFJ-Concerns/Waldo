@@ -36,6 +36,18 @@ pub fn regular_clipboard_seat(endpoints: &DesktopEndpoints) -> Result<String, Pr
     stable_offer::probe(endpoints).map(|seat| seat.name)
 }
 
+/// Checks for a regular selection on the named seat without requesting any
+/// MIME representation from its owner.
+pub fn regular_clipboard_is_empty(
+    endpoints: &DesktopEndpoints,
+    seat: &str,
+) -> Result<bool, ProtocolError> {
+    stable_offer::selection_is_empty(&stable_offer::Seat {
+        endpoints: endpoints.clone(),
+        name: seat.to_owned(),
+    })
+}
+
 /// Reads and owns the regular Wayland clipboard through data-control.
 #[derive(Debug)]
 pub struct ClipboardExecutor {
@@ -1028,20 +1040,21 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
 
-        let started = Instant::now();
-        let snapshot = executor.snapshot();
-        let elapsed = started.elapsed();
+        let (answer, snapshot) = std::sync::mpsc::sync_channel(1);
+        thread::spawn(move || {
+            let _ = answer.send(executor.snapshot());
+        });
+        let snapshot = snapshot.recv_timeout(Duration::from_secs(6));
         child.kill().unwrap();
         child.wait().unwrap();
         assert_eq!(desktop.end(), None);
 
         assert_eq!(
-            snapshot.unwrap().sources,
+            snapshot
+                .expect("GTK clipboard snapshot did not return within six seconds")
+                .unwrap()
+                .sources,
             [(mime.into(), text.as_bytes().to_vec())]
-        );
-        assert!(
-            elapsed < Duration::from_secs(6),
-            "GTK snapshot took {elapsed:?}"
         );
     }
 

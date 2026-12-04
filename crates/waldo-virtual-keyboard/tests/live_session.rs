@@ -43,7 +43,10 @@ fn an_active_layout_outside_the_keymap_is_a_distinct_mismatch_report() {
         Ok(_) => panic!("a group the keymap lacks is reported, not clamped"),
         Err(unavailable) => unavailable,
     };
-    assert_eq!(unavailable.error.code, ErrorCode::UnsupportedCapability);
+    // The keymap may not have caught up with the compositor yet, so a
+    // later attempt can succeed.
+    assert_eq!(unavailable.error.code, ErrorCode::BackendFailure);
+    assert!(unavailable.error.retryable);
     assert!(
         unavailable.limitation.contains("Imaginary"),
         "{}",

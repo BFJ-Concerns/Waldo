@@ -14,18 +14,38 @@ if ! printf 'ready\n' || ! read -r start; then
 fi
 
 # The inner shell writes its marker only after systemd has registered the
-# scope. If the controller dies during startup, wait for the marker or
-# for systemd-run to fail before stopping the scope.
+# scope. Give a pending registration a bounded interval to finish, and
+# cancel it sooner if its runtime directory disappears.
 (
+    runner=
+    trap 'if [ -n "$runner" ]; then
+        kill -KILL "$runner" 2>/dev/null
+        wait "$runner" 2>/dev/null
+    fi
+    exit 1' TERM
     systemd-run --user --scope --quiet --property=Delegate=yes \
         --property=TimeoutStopSec=5s --unit "$scope" \
         sh -c 'marker=$1; shift; : > "$marker" || exit 1; exec "$@"' \
         _ "$directory/scope-ready" "$@" \
-        </dev/null >"$directory/scope-output" 2>"$directory/scope.log"
-    echo "$?" >"$directory/scope-exit"
+        </dev/null >"$directory/scope-output" 2>"$directory/scope.log" &
+    runner=$!
+    wait "$runner"
+    status=$?
+    if [ -d "$directory" ]; then
+        printf '%s\n' "$status" >"$directory/scope-exit"
+    fi
 ) </dev/null &
 scope_process=$!
+startup_failed=false
+tries=400
 while [ ! -f "$directory/scope-ready" ] && [ ! -f "$directory/scope-exit" ]; do
+    if [ "$tries" -eq 0 ] || [ ! -d "$directory" ]; then
+        printf 'Desktop scope failed to register in its runtime directory.\n' >&2
+        kill -TERM "$scope_process" 2>/dev/null
+        startup_failed=true
+        break
+    fi
+    tries=$((tries - 1))
     sleep 0.025
 done
 
@@ -36,11 +56,17 @@ done
 # systemd-run substitutes environment variables written with braces in
 # its arguments, so this script writes no parameter expansion that way.
 compositor=
-while read -r message value; do
-    case $message in
-    niri) compositor=$value ;;
-    esac
-done
+if [ "$startup_failed" = false ]; then
+    while read -r message value; do
+        case $message in
+        niri) compositor=$value ;;
+        esac
+    done
+else
+    # Reap a cancelled registration before asking the manager to stop the
+    # scope. A registration that completed concurrently may have created it.
+    wait "$scope_process" 2>/dev/null
+fi
 
 in_scope() {
     { while read -r line; do
@@ -129,3 +155,8 @@ EOF
     done
 fi
 rm -rf -- "$directory"
+status=$?
+if [ "$startup_failed" = true ]; then
+    exit 1
+fi
+exit "$status"

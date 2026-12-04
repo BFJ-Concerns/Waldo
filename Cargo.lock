@@ -1176,6 +1176,7 @@ name = "waldo-accessibility"
 version = "0.1.0"
 dependencies = [
  "atspi-common",
+ "tokio",
  "waldo-action",
  "waldo-controller",
  "waldo-endpoints",

@@ -250,6 +250,11 @@ action:
 Read `references/action-shapes.md` for relative pointer movement, held
 buttons and keys, drags, paths, window moves, workspaces, accessibility
 operations, captures and clipboard actions.
+By every route a text action puts its text at the caret, or in place of the
+selection, and keeps the rest of the field. Read `references/text-entry.md`
+before a task's first text action: it says how to replace what a field
+holds, where text sent straight after a click can land, and what each
+route's receipt shows.
 `automatic` text may paste. Read `references/clipboard-paste.md` before
 using the paste route or resending text that was not `executed`: a resend
 can double it.

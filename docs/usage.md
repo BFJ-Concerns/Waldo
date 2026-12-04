@@ -343,18 +343,39 @@ when the encoding is unsupported, the bytes do not decode, or the JSON
 string's contents would exceed 16 MiB after escaping.
 
 Text entry finds the element that has focus when the action runs, in the
-window Niri has focused, so it needs no earlier accessibility observation;
-focus moved by a click or a key earlier in the same batch counts. The
-clipboard-paste route offers the text until the paste is confirmed or its
-deadline expires. Other clipboard readers can take a copy during that time.
-A paste is refused before the clipboard is replaced, with nothing pasted,
-when focus has moved to another window or off the field since the action
-began. Where the paste did replace the clipboard, Waldo restores the prior
+window Niri has focused, so it needs no earlier accessibility observation.
+Focus moved by a click or a key earlier in the same batch counts once the
+application has acted on it; a click it has not yet handled leaves the
+earlier field found.
+
+Every text route makes the same edit: the text goes in at the caret, or in
+place of the selection, and the rest of the field stays as it was. The
+accessibility route sets that edit through the field's editable-text
+interface and leaves the caret after the text, as a paste or typing would;
+it enters ASCII text only, since toolkits count the length of other text
+differently, and is unavailable for text holding any other character. It reads the field back
+and receipts the entry `indeterminate` when it cannot: in a password field,
+or when the field does not show the text before the deadline. Setting a
+whole field is the accessibility action's `set_text` operation instead.
+
+The clipboard-paste route offers the text until the paste is confirmed or
+its deadline expires. Other clipboard readers can take a copy during that
+time. Where the paste replaced the clipboard, Waldo restores the prior
 clipboard afterwards. It reports the paste indeterminate when it cannot read
 the expected value back from the focused field, or when restoring the
 clipboard fails. Readback needs an editable field that is not a password
 field, with a readable selection or caret, and checks values up to 512
 characters; the receipt says why readback was unavailable.
+
+The accessibility and clipboard-paste routes refuse text with
+`focus_changed`, entering nothing, when they see focus leave the field or
+its window after the action found it, and with
+`stale_accessibility_target` when they can no longer read whether the field
+has focus. A paste makes these checks before the clipboard is replaced.
+The virtual-keyboard route, named in the action, makes none: it types into
+whatever has focus. A
+Stop during the search for the focused element, or during those checks,
+ends the action with nothing entered and the clipboard untouched.
 
 ## Schema majors
 
