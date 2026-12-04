@@ -1,9 +1,9 @@
 use std::{
     ffi::OsStr,
     fs::{self, File},
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, Read, Write},
     os::fd::AsFd,
-    os::unix::{fs::FileTypeExt, net::UnixStream},
+    os::unix::fs::{DirBuilderExt, FileTypeExt},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio},
     sync::atomic::{AtomicU64, Ordering},
@@ -15,12 +15,12 @@ use crate::{
     DesktopSpec, FOREIGN_DESKTOP_VARIABLES, StartError, USER_DIRECTORY_OVERRIDES,
     compositor::Compositor, display,
 };
-use niri_ipc::{Reply, Response};
 use nix::{
     errno::Errno,
     poll::{PollFd, PollFlags, poll},
 };
 use waldo_endpoints::DesktopEndpoints;
+use waldo_niri::read_output_geometry;
 use zbus::blocking::{Proxy, connection::Builder as BusBuilder};
 
 /// The nested compositor's configuration: no hotkey overlay over the first
@@ -98,7 +98,11 @@ impl Runtime {
         {
             supervisor.env_remove(name);
         }
-        self.supervisor = Some(spawn_ready_supervisor(&mut supervisor, START_TIMEOUT)?);
+        self.supervisor = Some(spawn_ready_supervisor(
+            &mut supervisor,
+            &self.directory,
+            START_TIMEOUT,
+        )?);
         fs::create_dir(self.directory.join("home"))
             .map_err(|error| process_error("runtime directory", error))?;
         Ok(())
@@ -106,7 +110,7 @@ impl Runtime {
 
     fn start_scope_process(&mut self) -> Result<(), StartError> {
         self.tell_supervisor("start\n")?;
-        self.wait_for("desktop supervisor", |runtime| {
+        self.wait_for("desktop supervisor", |runtime, _| {
             runtime.directory.join("scope-ready").exists().then_some(())
         })
     }
@@ -147,7 +151,7 @@ impl Runtime {
             display::write_authority(&authority).map_err(|error| process_error("Xvfb", error))?;
         self.start_scope_process()?;
 
-        let display = self.wait_for("Xvfb", |_| {
+        let display = self.wait_for("Xvfb", |_, _| {
             fs::read_to_string(&display_file)
                 .ok()?
                 .strip_suffix('\n')?
@@ -173,15 +177,16 @@ impl Runtime {
             self.spawn_scoped(niri, "niri", true)?,
             started,
         ));
-        let (wayland, ipc) = self.wait_for("niri", |runtime| {
+        let (wayland, ipc) = self.wait_for("niri", |runtime, deadline| {
             let wayland = runtime.socket("wayland-", "")?;
             let ipc = runtime.socket("niri.", ".sock")?;
-            output_geometry(&ipc).map(|_| (wayland, ipc))
+            output_geometry(&ipc, deadline).map(|_| (wayland, ipc))
         })?;
-        display::resize_compositor_window(display, cookie, spec)
+        display::resize_compositor_window(display, cookie, spec, Instant::now() + START_TIMEOUT)
             .map_err(|error| process_error("niri", error))?;
-        self.wait_for("niri", |_| {
-            (output_geometry(&ipc)? == (spec.output_width, spec.output_height, 1.0)).then_some(())
+        self.wait_for("niri", |_, deadline| {
+            (output_geometry(&ipc, deadline)? == (spec.output_width, spec.output_height, 1.0))
+                .then_some(())
         })?;
 
         let bus = self.start_session_bus(Some((&wayland, &ipc)), None)?;
@@ -216,7 +221,7 @@ impl Runtime {
             bus.env("WAYLAND_DISPLAY", wayland).env("NIRI_SOCKET", ipc);
         }
         self.bus = Some(self.spawn_scoped(bus, "dbus-daemon", false)?);
-        let bus = self.wait_for("dbus-daemon", |_| {
+        let bus = self.wait_for("dbus-daemon", |_, _| {
             let address = fs::read_to_string(&address_file).ok()?;
             address
                 .strip_suffix('\n')
@@ -344,7 +349,7 @@ impl Runtime {
     fn wait_for<T>(
         &mut self,
         program: &'static str,
-        mut probe: impl FnMut(&Self) -> Option<T>,
+        mut probe: impl FnMut(&Self, Instant) -> Option<T>,
     ) -> Result<T, StartError> {
         let deadline = Instant::now() + START_TIMEOUT;
         loop {
@@ -375,7 +380,7 @@ impl Runtime {
                     format!("process exited with {status}"),
                 ));
             }
-            if let Some(value) = probe(self) {
+            if let Some(value) = probe(self, deadline) {
                 return Ok(value);
             }
             if self.directory.join("scope-exit").exists() {
@@ -388,7 +393,11 @@ impl Runtime {
             if Instant::now() >= deadline {
                 return Err(self.readiness_timeout(program));
             }
-            thread::sleep(Duration::from_millis(25));
+            thread::sleep(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(25)),
+            );
         }
     }
 
@@ -448,19 +457,25 @@ impl Runtime {
 
 fn spawn_ready_supervisor(
     command: &mut Command,
+    directory: &Path,
     timeout: Duration,
 ) -> Result<(Child, ChildStdin), StartError> {
+    // Own the directory before starting the supervisor. It takes over
+    // cleanup at readiness, and may be killed before it can clean up itself.
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(directory)
+        .map_err(|error| process_error("runtime directory", error))?;
     let deadline = Instant::now() + timeout;
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|error| process_error("desktop supervisor", error))?;
+    let mut child = match command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() {
+        Ok(child) => child,
+        Err(error) => return Err(supervisor_start_error(directory, error)),
+    };
     let keep_open = child.stdin.take().expect("spawned with piped stdin");
     let mut stdout = child.stdout.take().expect("spawned with piped stdout");
     if let Err(error) = read_supervisor_ready(&mut stdout, deadline) {
-        // EOF lets a supervisor that reached its handshake remove any directory
-        // it created. A systemd-run still waiting on the manager has no reader.
+        // EOF lets a supervisor that reached its handshake remove the
+        // directory. A systemd-run still waiting on the manager has no reader.
         drop(keep_open);
         let grace = Instant::now() + Duration::from_millis(250);
         loop {
@@ -474,9 +489,22 @@ fn spawn_ready_supervisor(
                 }
             }
         }
-        return Err(process_error("desktop supervisor", error));
+        return Err(supervisor_start_error(directory, error));
     }
     Ok((child, keep_open))
+}
+
+fn supervisor_start_error(directory: &Path, error: io::Error) -> StartError {
+    match fs::remove_dir_all(directory) {
+        Ok(()) => process_error("desktop supervisor", error),
+        Err(cleanup) if cleanup.kind() == io::ErrorKind::NotFound => {
+            process_error("desktop supervisor", error)
+        }
+        Err(cleanup) => process_error(
+            "desktop supervisor",
+            format!("{error}. Could not remove the runtime directory: {cleanup}"),
+        ),
+    }
 }
 
 fn read_supervisor_ready(stdout: &mut ChildStdout, deadline: Instant) -> io::Result<()> {
@@ -610,19 +638,9 @@ fn process_error(program: &'static str, error: impl std::fmt::Display) -> StartE
     }
 }
 
-fn output_geometry(ipc: &Path) -> Option<(u32, u32, f64)> {
-    let mut stream = UnixStream::connect(ipc).ok()?;
-    let timeout = Some(Duration::from_millis(250));
-    stream.set_read_timeout(timeout).ok()?;
-    stream.set_write_timeout(timeout).ok()?;
-    stream.write_all(b"\"Outputs\"\n").ok()?;
-    let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line).ok()?;
-    let Ok(Response::Outputs(outputs)) = serde_json::from_str::<Reply>(&line).ok()? else {
-        return None;
-    };
-    let logical = outputs.values().find_map(|output| output.logical)?;
-    Some((logical.width, logical.height, logical.scale))
+fn output_geometry(ipc: &Path, deadline: Instant) -> Option<(u32, u32, f64)> {
+    let probe_deadline = deadline.min(Instant::now() + Duration::from_millis(250));
+    read_output_geometry(ipc, probe_deadline).ok().flatten()
 }
 
 fn check_accessibility(session_address: &str) -> zbus::Result<()> {
@@ -729,17 +747,55 @@ mod tests {
 
     #[test]
     fn supervisor_that_stalls_after_partial_readiness_is_stopped() {
+        let root =
+            nix::unistd::mkdtemp(&std::env::temp_dir().join("waldo-supervisor-XXXXXX")).unwrap();
+        let directory = root.join("desktop");
+        let pid_file = root.join("pid");
         let mut command = Command::new("sh");
-        command.args(["-c", "printf rea; exec sleep 5"]);
+        command
+            .args([
+                "-c",
+                r#"printf '%s' "$$" > "$1"; printf rea; exec sleep 20"#,
+                "_",
+            ])
+            .arg(&pid_file);
         let start = Instant::now();
-        let error = spawn_ready_supervisor(&mut command, Duration::from_millis(30)).unwrap_err();
+        let error = spawn_ready_supervisor(&mut command, &directory, Duration::from_millis(250))
+            .unwrap_err();
 
         assert!(
             error
                 .to_string()
                 .contains("timed out waiting for readiness")
         );
-        assert!(start.elapsed() < Duration::from_secs(3));
+        let pid = fs::read_to_string(pid_file)
+            .unwrap()
+            .parse::<i32>()
+            .unwrap();
+        assert_eq!(
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
+            Err(nix::errno::Errno::ESRCH),
+        );
+        assert!(!directory.exists());
+        assert!(start.elapsed() < Duration::from_secs(5));
+
+        // On a retry the real supervisor can take the same directory and
+        // clean it up on EOF during its readiness handshake.
+        let mut retry = Command::new("sh");
+        let script = format!(
+            "printf() {{ command printf rea; }}\n{}",
+            include_str!("supervise.sh").replacen("    exit $?", "    : > \"$1\"\n    exit $?", 1,)
+        );
+        retry
+            .args(["-c", &script, "_"])
+            .arg(&directory)
+            .arg("unused.scope")
+            .arg(root.join("cleaned-on-eof"));
+        let _ =
+            spawn_ready_supervisor(&mut retry, &directory, Duration::from_millis(250)).unwrap_err();
+        assert!(!directory.exists());
+        assert!(root.join("cleaned-on-eof").exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

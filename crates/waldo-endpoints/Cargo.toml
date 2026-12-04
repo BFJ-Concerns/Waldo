@@ -14,3 +14,4 @@ path = "src/lib.rs"
 [dependencies]
 nix.workspace = true
 wayland-client.workspace = true
+x11rb.workspace = true

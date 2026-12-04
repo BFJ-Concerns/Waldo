@@ -439,9 +439,7 @@ mod tests {
             Ok(_) => panic!("an unresponsive X server should time out"),
         };
         assert!(
-            error
-                .to_string()
-                .contains("X11 ownership reply deadline elapsed"),
+            error.to_string().contains("X11 reply deadline elapsed"),
             "{error}"
         );
     }

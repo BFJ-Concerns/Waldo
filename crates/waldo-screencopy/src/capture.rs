@@ -83,7 +83,7 @@ impl Screencopy {
         let deadline = Instant::now() + CAPTURE_TIMEOUT;
         let connection = self
             .endpoints
-            .connect_wayland()
+            .connect_wayland_until(deadline)
             .map_err(|error| CaptureError::Wayland(error.to_string()))?;
         Self::capture_on(&connection, output_name, region, overlay_cursor, deadline)
     }

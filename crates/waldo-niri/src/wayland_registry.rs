@@ -10,7 +10,7 @@ pub(crate) fn advertised_protocols(
     deadline: Instant,
 ) -> Result<Vec<ProtocolAdvertisement>, InspectionError> {
     let connection = endpoints
-        .connect_wayland()
+        .connect_wayland_until(deadline)
         .map_err(|error| InspectionError::WaylandConnect(error.to_string()))?;
     let (_, globals) = read_registry(&connection, deadline)
         .map_err(|error| InspectionError::WaylandRegistry(error.to_string()))?;

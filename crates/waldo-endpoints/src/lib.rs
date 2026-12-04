@@ -20,6 +20,8 @@ use std::{
     fmt, io,
     os::{fd::AsRawFd, unix::net::UnixStream},
     path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
 };
 
 use nix::sys::socket::{AddressFamily, SockFlag, SockType, UnixAddr, connect, socket};
@@ -27,6 +29,9 @@ use wayland_client::Connection;
 
 pub mod wayland_wait;
 mod x11;
+mod x11_deadline;
+
+pub use x11_deadline::X11DeadlineStream;
 
 /// The addresses of one desktop's compositor, Niri IPC and session bus.
 ///
@@ -162,20 +167,31 @@ impl DesktopEndpoints {
 
     /// Opens a client connection to this desktop's compositor.
     pub fn connect_wayland(&self) -> Result<Connection, WaylandConnectError> {
+        self.connect_wayland_until(Instant::now() + LOCAL_CONNECT_TIMEOUT)
+    }
+
+    /// Opens a compositor connection within the caller's exchange deadline.
+    pub fn connect_wayland_until(
+        &self,
+        deadline: Instant,
+    ) -> Result<Connection, WaylandConnectError> {
         let path = self
             .wayland_socket()
             .map_err(WaylandConnectError::Missing)?;
-        let stream = connect_local_socket(path).map_err(|error| WaylandConnectError::Socket {
-            path: path.to_owned(),
-            error,
-        })?;
+        let stream =
+            connect_local_socket(path, deadline).map_err(|error| WaylandConnectError::Socket {
+                path: path.to_owned(),
+                error,
+            })?;
         Connection::from_socket(stream).map_err(WaylandConnectError::Handshake)
     }
 }
 
-/// Open a local stream without waiting for space in the server's accept
-/// queue. The caller controls how to wait for replies once connected.
-pub fn connect_local_socket(path: &Path) -> io::Result<UnixStream> {
+const LOCAL_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Retry a full local accept queue until the caller's deadline. The
+/// returned stream is blocking so callers can choose how to read replies.
+pub fn connect_local_socket(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
     let address = UnixAddr::new(path)?;
     let fd = socket(
         AddressFamily::Unix,
@@ -183,7 +199,23 @@ pub fn connect_local_socket(path: &Path) -> io::Result<UnixStream> {
         SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK,
         None,
     )?;
-    connect(fd.as_raw_fd(), &address)?;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "local socket connect deadline elapsed",
+            ));
+        }
+        match connect(fd.as_raw_fd(), &address) {
+            Ok(()) => break,
+            Err(nix::errno::Errno::EAGAIN) => {
+                thread::sleep(remaining.min(Duration::from_millis(5)))
+            }
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
     let stream = UnixStream::from(fd);
     stream.set_nonblocking(false)?;
     Ok(stream)
@@ -191,23 +223,41 @@ pub fn connect_local_socket(path: &Path) -> io::Result<UnixStream> {
 
 #[cfg(test)]
 mod tests {
-    use std::{env, ffi::OsString, fs, os::unix::net::UnixListener, path::Path};
+    use std::{
+        env,
+        ffi::OsString,
+        fs,
+        os::unix::net::UnixListener,
+        path::Path,
+        thread,
+        time::{Duration, Instant},
+    };
 
     use nix::sys::socket::{Backlog, listen};
 
     use super::{DesktopEndpoints, MissingEndpoint, connect_local_socket};
 
     #[test]
-    fn connecting_returns_when_the_compositor_accept_queue_is_full() {
+    fn connecting_retries_a_full_accept_queue_until_the_deadline() {
         let root = nix::unistd::mkdtemp(&env::temp_dir().join("waldo-queue-XXXXXX")).unwrap();
         let path = root.join("desktop.sock");
         let listener = UnixListener::bind(&path).unwrap();
         listen(&listener, Backlog::new(0).unwrap()).unwrap();
-        let _waiting = connect_local_socket(&path).unwrap();
-        let error = connect_local_socket(&path).unwrap_err();
+        let _waiting =
+            connect_local_socket(&path, Instant::now() + Duration::from_secs(1)).unwrap();
+        let error =
+            connect_local_socket(&path, Instant::now() + Duration::from_millis(20)).unwrap_err();
+        let accept = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(25));
+            listener.accept().unwrap();
+            listener
+        });
+        let connected = connect_local_socket(&path, Instant::now() + Duration::from_secs(2));
+        let _listener = accept.join().unwrap();
         fs::remove_dir_all(root).unwrap();
 
-        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        connected.unwrap();
     }
 
     fn endpoints(variables: &[(&str, &str)]) -> DesktopEndpoints {
