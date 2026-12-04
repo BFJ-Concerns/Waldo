@@ -106,14 +106,15 @@ no field, as in a terminal.
 A paste checks the field and the window twice: before it replaces the
 clipboard, and again once its text is on offer. Its last checks come in
 this order: it reads the field's caret and selection, asks whether the
-clipboard still holds its offer, and then reads the keyboard layout, the
-field and the window a last time just before it sends the paste chord. A
-refusal at the second check comes after the text was on offer, so on the
-live desktop whatever reads the clipboard at each change may have taken a
-copy. Waldo then puts the earlier clipboard back where the clipboard still
-holds its offer, and leaves it to a program that took it in the meantime;
-where putting it back fails, the receipt is `indeterminate` with the same
-code, and `references/clipboard-paste.md` covers it.
+clipboard still holds its offer, reads the field and the window a last
+time, and only then reads the keyboard layout, just before it sends the
+paste chord. A refusal at any of these last checks, the layout's among
+them, comes after the text was on offer, so on the live desktop whatever
+reads the clipboard at each change may have taken a copy. Waldo then puts
+the earlier clipboard back where the clipboard still holds its offer, and
+leaves it to a program that took it in the meantime; where putting it back
+fails, the receipt is `indeterminate` with the same code, and
+`references/clipboard-paste.md` covers it.
 
 None of the text arrived, so sending it again cannot enter it twice: after
 either of the first two, observe again, put focus where the text belongs,
@@ -131,9 +132,12 @@ chord alike, and for `key` and `key_chord` actions too:
   `accessibility` route where the field takes it; otherwise tell the
   operator what the message says.
 - `backend_failure`, marked retryable, saying the keyboard layout changed
-  before key dispatch: the layout or the keymap changed between Waldo
-  planning the keys and sending them, and nothing was sent. Send the action
-  again; it is planned on the layout active then.
+  before key dispatch: Waldo plans the keys on the layout active as the
+  action begins, and reads the layout and the keymap again as the last of
+  its checks, after it has checked the window and any field it found.
+  The refusal means one of them had changed since the keys were planned,
+  and nothing was sent. Send the action again; it is planned on the layout
+  active then.
 - `backend_failure`, marked retryable, saying the active layout is outside
   the layouts of the keymap in use: before planning anything, Waldo read
   the compositor's active layout and found the keymap it holds lacks it,
