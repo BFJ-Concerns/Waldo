@@ -1,10 +1,11 @@
 use std::{
     fs::File,
     io::{self, Read, Write},
-    os::unix::net::UnixStream,
     path::Path,
+    time::Instant,
 };
 
+use waldo_endpoints::{X11DeadlineStream, connect_local_socket};
 use x11rb::{
     connection::Connection,
     protocol::xproto::{ConfigureWindowAux, ConnectionExt, MapState, WindowClass},
@@ -33,11 +34,13 @@ pub(super) fn resize_compositor_window(
     display: u32,
     cookie: [u8; 16],
     spec: &DesktopSpec,
+    deadline: Instant,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let stream = UnixStream::connect(format!("/tmp/.X11-unix/X{display}"))?;
+    let path = format!("/tmp/.X11-unix/X{display}");
+    let stream = connect_local_socket(Path::new(&path), deadline)?;
     let (stream, _) = DefaultStream::from_unix_stream(stream)?;
     let connection = RustConnection::connect_to_stream_with_auth_info(
-        stream,
+        X11DeadlineStream::new(stream, deadline),
         0,
         X_AUTH_PROTOCOL.to_vec(),
         cookie.to_vec(),

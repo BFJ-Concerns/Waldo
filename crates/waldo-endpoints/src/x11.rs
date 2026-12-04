@@ -3,6 +3,7 @@ use std::{
     io::{self, Read},
     os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
     path::Path,
+    time::Instant,
 };
 
 use nix::{
@@ -10,14 +11,14 @@ use nix::{
     sys::socket::{getsockopt, sockopt::PeerCredentials},
 };
 
-use crate::{DesktopEndpoints, connect_local_socket};
+use crate::{DesktopEndpoints, LOCAL_CONNECT_TIMEOUT, connect_local_socket};
 
 impl DesktopEndpoints {
     /// Finds the XWayland listener Niri opened for this desktop. This does
     /// not connect to X11, which would activate Niri's on-demand satellite.
     pub fn niri_x11_display(&self) -> io::Result<Option<String>> {
         let path = self.niri_socket().map_err(io::Error::other)?;
-        let ipc = connect_local_socket(path)?;
+        let ipc = connect_local_socket(path, Instant::now() + LOCAL_CONNECT_TIMEOUT)?;
         let peer = getsockopt(&ipc, PeerCredentials)?;
         Ok(display_owned_by(Path::new("/tmp"), peer.pid(), peer.uid()))
     }

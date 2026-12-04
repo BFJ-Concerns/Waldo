@@ -83,7 +83,7 @@ impl Screencopy {
         let deadline = Instant::now() + CAPTURE_TIMEOUT;
         let connection = self
             .endpoints
-            .connect_wayland()
+            .connect_wayland_until(deadline)
             .map_err(|error| CaptureError::Wayland(error.to_string()))?;
         Self::capture_on(&connection, output_name, region, overlay_cursor, deadline)
     }
@@ -415,9 +415,77 @@ impl Dispatch<wl_buffer::WlBuffer, ()> for State {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::net::UnixStream;
+    use std::{
+        io::{self, Read, Write},
+        os::unix::net::UnixStream,
+        thread,
+    };
 
     use super::*;
+
+    /// Sends a native-endian Wayland message on the test compositor's socket.
+    fn send_event(socket: &mut UnixStream, id: u32, opcode: u16, words: &[u8]) -> io::Result<()> {
+        let size = u32::try_from(8 + words.len()).unwrap();
+        socket.write_all(&id.to_ne_bytes())?;
+        socket.write_all(&((size << 16) | u32::from(opcode)).to_ne_bytes())?;
+        socket.write_all(words)
+    }
+
+    fn announce_global(socket: &mut UnixStream, registry: u32, name: u32, interface: &str) {
+        let mut words = name.to_ne_bytes().to_vec();
+        words.extend_from_slice(&u32::try_from(interface.len() + 1).unwrap().to_ne_bytes());
+        words.extend_from_slice(interface.as_bytes());
+        words.push(0);
+        words.resize(words.len().next_multiple_of(4), 0);
+        words.extend_from_slice(&1u32.to_ne_bytes());
+        send_event(socket, registry, 0, &words).unwrap();
+    }
+
+    #[test]
+    fn output_discovery_shares_the_registry_deadline() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(800);
+        let peer = thread::spawn(move || {
+            // Each wl_display request has a header and a new object ID.
+            let mut requests = [0; 24];
+            server.read_exact(&mut requests).unwrap();
+            let registry = u32::from_ne_bytes(requests[8..12].try_into().unwrap());
+            let sync = u32::from_ne_bytes(requests[20..24].try_into().unwrap());
+            announce_global(&mut server, registry, 1, "wl_shm");
+            announce_global(&mut server, registry, 2, "zwlr_screencopy_manager_v1");
+            thread::sleep(Duration::from_millis(350));
+            send_event(&mut server, sync, 0, &0u32.to_ne_bytes()).unwrap();
+
+            // Read bindings and the next sync, then send its reply just
+            // after the overall deadline. There are no wl_output globals,
+            // so accepting this reply would report OutputMissing.
+            let output_sync = loop {
+                let mut header = [0; 8];
+                server.read_exact(&mut header).unwrap();
+                let object = u32::from_ne_bytes(header[..4].try_into().unwrap());
+                let kind = u32::from_ne_bytes(header[4..].try_into().unwrap());
+                let mut body = vec![0; (kind >> 16) as usize - 8];
+                server.read_exact(&mut body).unwrap();
+                if object == 1 && kind as u16 == 0 {
+                    break u32::from_ne_bytes(body.try_into().unwrap());
+                }
+            };
+            thread::sleep(
+                (deadline + Duration::from_millis(40)).saturating_duration_since(Instant::now()),
+            );
+            send_event(&mut server, output_sync, 0, &0u32.to_ne_bytes()).unwrap();
+        });
+        let result = Screencopy::capture_on(&connection, "test", None, false, deadline);
+        peer.join().unwrap();
+        assert!(
+            matches!(result, Err(CaptureError::TimedOut)),
+            "expected capture to time out during output discovery"
+        );
+    }
 
     #[test]
     fn capture_times_out_before_a_silent_registry_can_block_it() {

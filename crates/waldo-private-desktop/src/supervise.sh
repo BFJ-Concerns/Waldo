@@ -7,7 +7,6 @@ scope=$2
 shift 2
 
 umask 077
-mkdir -- "$directory" || exit 1
 if ! printf 'ready\n' || ! read -r start; then
     rm -rf -- "$directory"
     exit $?

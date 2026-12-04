@@ -1242,6 +1242,7 @@ version = "0.1.0"
 dependencies = [
  "nix",
  "wayland-client",
+ "x11rb",
 ]
 
 [[package]]
@@ -1280,9 +1281,7 @@ dependencies = [
 name = "waldo-private-desktop"
 version = "0.1.0"
 dependencies = [
- "niri-ipc",
  "nix",
- "serde_json",
  "waldo-endpoints",
  "waldo-niri",
  "waldo-protocol",

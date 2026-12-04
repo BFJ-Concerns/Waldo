@@ -127,9 +127,10 @@ fn send_to_niri(
             true,
         ))
     })?;
-    let mut stream = connect_local_socket(path).map_err(|error| {
-        ActionExecutionFailure::not_executed(transport_failure("connect to Niri", error))
-    })?;
+    let mut stream =
+        connect_local_socket(path, Instant::now() + Duration::from_secs(1)).map_err(|error| {
+            ActionExecutionFailure::not_executed(transport_failure("connect to Niri", error))
+        })?;
     stream
         .set_write_timeout(Some(Duration::from_secs(1)))
         .map_err(|error| {
