@@ -1,5 +1,6 @@
 [Unit]
 Description=Run the walkthrough's agent in the Niri session
+ConditionPathExists=/run/walkthrough-seed-ready
 ConditionPathExists=/var/lib/walkthrough/seed/prompt
 
 [Service]

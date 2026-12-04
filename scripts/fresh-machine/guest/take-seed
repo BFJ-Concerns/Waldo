@@ -6,15 +6,14 @@ set -euo pipefail
 
 seed=/run/walkthrough-seed
 record=/var/lib/walkthrough
+: >"$record/seed-failed"
 mkdir -p "$seed"
 mount -o ro /dev/vdb "$seed"
 trap 'umount "$seed"' EXIT
 
 install -d -o user -g user -m 0700 "$record/seed"
 for name in prompt claude-args; do
-    if [[ -f "$seed/$name" ]]; then
-        install -o user -g user -m 0600 "$seed/$name" "$record/seed/$name"
-    fi
+    install -o user -g user -m 0600 "$seed/$name" "$record/seed/$name"
 done
 if [[ -f "$seed/env" ]]; then
     install -o user -g user -m 0600 "$seed/env" "$record/seed/env"
@@ -24,9 +23,18 @@ if [[ -f "$seed/claude-credentials.json" ]]; then
     install -o user -g user -m 0600 "$seed/claude-credentials.json" \
         /home/user/.claude/.credentials.json
 fi
-if [[ -d "$seed/repository.git" && -f "$seed/repository-url" ]]; then
+if [[ -e "$seed/repository.git" || -e "$seed/repository-url" ]]; then
+    if [[ ! -d "$seed/repository.git" || ! -s "$seed/repository-url" ]]; then
+        echo "The seed must contain both the revision repository and its clone URL" >&2
+        exit 1
+    fi
     cp -a "$seed/repository.git" "$record/repository.git"
     chown -R user:user "$record/repository.git"
     git config --system "url.file://$record/repository.git.insteadOf" \
         "$(<"$seed/repository-url")"
 fi
+
+umount "$seed"
+trap - EXIT
+touch /run/walkthrough-seed-ready
+rm "$record/seed-failed"
