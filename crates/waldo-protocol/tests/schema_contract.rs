@@ -1,6 +1,6 @@
 use waldo_protocol::{
     ActRequest, Action, ClientMessage, ClipboardPreservationId, ClipboardRepresentation,
-    LogicalPoint, ObservationId, PointerButton, RequestId, ServerMessage, StopResult,
+    LogicalPoint, LogicalSize, ObservationId, PointerButton, RequestId, ServerMessage, StopResult,
     published_schema,
 };
 
@@ -185,6 +185,22 @@ fn additive_result_fields_are_ignored_by_older_readers() {
             },
         }
     );
+}
+
+#[test]
+fn a_window_size_ignores_fields_its_reader_does_not_know() {
+    let decoded: LogicalSize =
+        serde_json::from_str(r#"{"width": 640.0, "height": 480.0, "future_field": 1}"#).unwrap();
+
+    assert_eq!(
+        decoded,
+        LogicalSize {
+            width: 640.0,
+            height: 480.0,
+        }
+    );
+    let schema = serde_json::to_value(schemars::schema_for!(LogicalSize)).unwrap();
+    assert_ne!(schema["additionalProperties"], false);
 }
 
 /// The `type` of each message a published message schema allows, in order.
