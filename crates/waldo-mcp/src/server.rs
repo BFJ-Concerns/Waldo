@@ -15,7 +15,10 @@ use tokio::{
     sync::{Mutex, mpsc},
     task::{AbortHandle, JoinSet},
 };
-use waldo_protocol::{ClientId, ClientMessage, RequestId, ServerMessage, StopRequest};
+use waldo_protocol::{
+    ClientId, ClientMessage, DesktopId, DesktopSelector, EndDesktopRequest, ProtocolError,
+    RequestId, ServerMessage, StopRequest,
+};
 use waldo_socket::{PipelinedControllerClient, TransportError};
 
 use crate::{
@@ -192,7 +195,7 @@ impl McpServer {
                 let tool = call.tool;
                 let answers = key.clone();
                 let task = tasks.spawn(async move {
-                    let result = era.complete(server.call_tool(call).await);
+                    let result = era.complete(server.call_tool(call, era).await);
                     Some((
                         answers,
                         json!({ "jsonrpc": "2.0", "id": id, "result": result }),
@@ -307,9 +310,13 @@ impl McpServer {
         }
     }
 
-    async fn call_tool(&self, call: ToolCall) -> Value {
+    /// Serves one tool call. Under 2026-07-28, which has no session, a Query
+    /// or Observe naming `private` or no desktop is its own caller and is
+    /// served on a private desktop stood up for it alone; the result's
+    /// `desktop_id` is how later requests name that desktop.
+    async fn call_tool(&self, call: ToolCall, era: Era) -> Value {
         let request_id = self.next_controller_request_id();
-        let message = match call.tool {
+        let mut message = match call.tool {
             Tool::Observe => ClientMessage::Observe {
                 request_id,
                 request: match decode_tool_arguments(call.arguments, "ObserveRequest") {
@@ -340,15 +347,98 @@ impl McpServer {
             },
         };
 
-        let response = match self.controller().await {
-            Ok(controller) => controller.request(message).await,
+        let controller = match self.controller().await {
+            Ok(controller) => controller,
             Err(error) => return crate::result::transport_failure(error),
         };
+        let started = match era {
+            Era::Modern => match self
+                .name_a_new_private_desktop(&controller, &mut message)
+                .await
+            {
+                Ok(started) => started,
+                Err(failure) => return failure,
+            },
+            Era::Handshake => None,
+        };
+        let response = controller.request(message).await;
+        let failed = matches!(response, Ok(ServerMessage::Error { .. }) | Err(_));
+        if response.is_err() {
+            *self.controller.lock().await = None;
+        }
+        // A desktop stood up for a request that failed is one nobody was
+        // told of, so nothing would ever name it again.
+        if failed && let Some(desktop_id) = started {
+            self.end_unclaimed_desktop(desktop_id).await;
+        }
         match response {
             Ok(response) => tool_response(response, self.model_image_max_edge),
+            Err(error) => crate::result::transport_failure(error),
+        }
+    }
+
+    /// Where a Query or Observe names `private` or no desktop, stands a new
+    /// private desktop up and names it instead. Returns the desktop stood
+    /// up, or the tool result to answer with when none could be.
+    async fn name_a_new_private_desktop(
+        &self,
+        controller: &PipelinedControllerClient,
+        message: &mut ClientMessage,
+    ) -> Result<Option<DesktopId>, Value> {
+        let selector = match message {
+            ClientMessage::Query { request, .. } => &mut request.desktop,
+            ClientMessage::Observe { request, .. } => &mut request.desktop,
+            _ => return Ok(None),
+        };
+        if !matches!(selector, None | Some(DesktopSelector::Private)) {
+            return Ok(None);
+        }
+        let start = ClientMessage::StartDesktop {
+            request_id: self.next_controller_request_id(),
+        };
+        match controller.request(start).await {
+            Ok(ServerMessage::DesktopStarted { result, .. }) => {
+                *selector = Some(DesktopSelector::Existing {
+                    desktop_id: result.desktop_id,
+                });
+                Ok(Some(result.desktop_id))
+            }
+            Ok(ServerMessage::Error { error, .. }) => Err(tool_failure(error)),
+            Ok(other) => Err(tool_failure(ProtocolError::internal(format!(
+                "the controller answered a private desktop's start with {other:?}"
+            )))),
             Err(error) => {
                 *self.controller.lock().await = None;
-                crate::result::transport_failure(error)
+                Err(crate::result::transport_failure(error))
+            }
+        }
+    }
+
+    /// Ends a private desktop stood up for a request that then failed. A
+    /// desktop this cannot end is left to the controller's idle timeout.
+    async fn end_unclaimed_desktop(&self, desktop_id: DesktopId) {
+        let end = ClientMessage::EndDesktop {
+            request_id: self.next_controller_request_id(),
+            request: EndDesktopRequest { desktop_id },
+        };
+        let ended = match self.controller().await {
+            Ok(controller) => controller.request(end).await,
+            Err(error) => Err(error),
+        };
+        match ended {
+            Ok(ServerMessage::DesktopEnded { .. }) => {}
+            Ok(ServerMessage::Error { error, .. }) => eprintln!(
+                "waldo-mcp: private desktop {} was left running: {}",
+                desktop_id.get(),
+                error.message
+            ),
+            Ok(_) => {}
+            Err(error) => {
+                *self.controller.lock().await = None;
+                eprintln!(
+                    "waldo-mcp: private desktop {} was left running: {error}",
+                    desktop_id.get()
+                );
             }
         }
     }

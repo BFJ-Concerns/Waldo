@@ -1264,3 +1264,102 @@ async fn closing_stdin_ends_a_running_act_while_stdout_is_not_read() {
     service_task.await.unwrap().unwrap();
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }
+
+/// A 2026-07-28 `tools/call`, which carries its revision and needs no
+/// handshake.
+fn modern_call(id: u64, name: &str, arguments: Value) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+        "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {}
+        },
+        "name": name,
+        "arguments": arguments
+    }})
+}
+
+fn private_desktop_ids(result: &Value) -> Vec<Value> {
+    result["structuredContent"]["result"]["desktops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|desktop| desktop["kind"] == "private")
+        .map(|desktop| desktop["id"].clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn under_2026_07_28_each_private_request_starts_a_desktop_named_by_its_id_afterwards() {
+    let path = test_socket();
+    let service = ControllerService::bind_with_desktops(
+        &path,
+        Duration::from_secs(30),
+        fixed_backends(),
+        Arc::new(FakeDesktops),
+    )
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let service_task = tokio::spawn(service.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
+    let (mut writer, server_reader) = tokio::io::duplex(64 * 1024);
+    let (server_writer, reader) = tokio::io::duplex(512 * 1024);
+    let server = McpServer::new(path.clone());
+    let mcp_task = tokio::spawn(async move { server.run(server_reader, server_writer).await });
+    let mut reader = BufReader::new(reader).lines();
+    let mut call = async |id: u64, name: &str, arguments: Value| {
+        send(&mut writer, modern_call(id, name, arguments)).await;
+        let response = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+            .await
+            .unwrap();
+        assert_eq!(response["id"], id);
+        response["result"].clone()
+    };
+
+    let first = call(
+        1,
+        "query",
+        json!({"include_windows": false, "desktop": {"type": "private"}}),
+    )
+    .await;
+    let second = call(2, "query", json!({"include_windows": false})).await;
+    let first_id = first["structuredContent"]["result"]["desktop_id"].clone();
+    let second_id = second["structuredContent"]["result"]["desktop_id"].clone();
+    assert!(first_id.is_u64(), "{first}");
+    assert_ne!(first_id, second_id, "each request is a caller of its own");
+    assert_eq!(private_desktop_ids(&second), [first_id.clone(), second_id]);
+
+    // Named by its identifier, the first desktop is found again.
+    let observed = call(
+        3,
+        "observe",
+        json!({"source": {"type": "output", "output_id": "DP-1"}, "include_accessibility": false, "desktop": {"type": "existing", "desktop_id": first_id}}),
+    )
+    .await;
+    assert_eq!(
+        observed["structuredContent"]["observation"]["desktop_id"],
+        first_id
+    );
+
+    // A request that fails on the desktop stood up for it leaves none behind.
+    let failed = call(
+        4,
+        "observe",
+        json!({"source": {"type": "output", "output_id": "MISSING"}, "include_accessibility": false, "desktop": {"type": "private"}}),
+    )
+    .await;
+    assert_eq!(failed["isError"], true, "{failed}");
+    let after = call(
+        5,
+        "query",
+        json!({"include_windows": false, "desktop": {"type": "existing", "desktop_id": first_id}}),
+    )
+    .await;
+    assert_eq!(private_desktop_ids(&after), private_desktop_ids(&second));
+
+    drop(writer);
+    mcp_task.await.unwrap().unwrap();
+    shutdown_tx.send(()).unwrap();
+    service_task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
