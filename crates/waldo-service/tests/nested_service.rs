@@ -554,7 +554,13 @@ async fn paste_keeps_serving_after_a_clipboard_watcher_reads_it() {
     let ambient =
         PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
     let socket = root.0.join("controller.sock");
-    let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
+    // The fixture handles Control+V explicitly.
+    let _daemon = Process(
+        daemon_command(&socket, &ambient)
+            .env(waldo_settings::CLIPBOARD_PASTE_CHORD.name, "ctrl+v")
+            .spawn()
+            .unwrap(),
+    );
     let mut client = connect_daemon(&socket, "clipboard-watcher").await;
     let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
 

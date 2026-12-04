@@ -1219,6 +1219,7 @@ dependencies = [
  "waldo-action",
  "waldo-controller",
  "waldo-endpoints",
+ "waldo-private-desktop",
  "waldo-protocol",
  "wayland-client",
  "wayland-protocols",

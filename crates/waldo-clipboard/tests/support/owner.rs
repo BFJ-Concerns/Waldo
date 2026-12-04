@@ -12,6 +12,7 @@ use std::{
     thread::{self, JoinHandle},
     time::Duration,
 };
+use waldo_endpoints::DesktopEndpoints;
 use wayland_client::{
     Connection, Dispatch, QueueHandle,
     globals::{GlobalListContents, registry_queue_init},
@@ -32,20 +33,19 @@ pub struct Owner {
 
 impl Owner {
     pub fn start(payload: Option<Vec<u8>>) -> Self {
-        Self::serve(payload, false)
+        Self::serve(Connection::connect_to_env().unwrap(), payload, false)
     }
 
-    pub fn once(payload: Vec<u8>) -> Self {
-        Self::serve(Some(payload), true)
+    pub fn once(endpoints: &DesktopEndpoints, payload: Vec<u8>) -> Self {
+        Self::serve(endpoints.connect_wayland().unwrap(), Some(payload), true)
     }
 
-    fn serve(payload: Option<Vec<u8>>, withdraw: bool) -> Self {
+    fn serve(connection: Connection, payload: Option<Vec<u8>>, withdraw: bool) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = Arc::clone(&stop);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (transfer_tx, transfers) = mpsc::channel();
         let worker = thread::spawn(move || {
-            let connection = Connection::connect_to_env().unwrap();
             let (globals, mut queue) = registry_queue_init::<State>(&connection).unwrap();
             let qh = queue.handle();
             let manager: ZwlrDataControlManagerV1 = globals.bind(&qh, 1..=2, ()).unwrap();

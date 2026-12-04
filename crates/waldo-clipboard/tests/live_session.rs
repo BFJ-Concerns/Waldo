@@ -1,4 +1,6 @@
-//! Live clipboard read proofs; a green headless run exercises none of these.
+//! Clipboard read proofs using real Wayland data-control owners.
+#[path = "support/desktop_directory.rs"]
+mod desktop_directory;
 #[path = "support/owner.rs"]
 mod owner;
 
@@ -12,6 +14,7 @@ use waldo_action::ActionExecutor;
 use waldo_clipboard::{ClipboardExecutor, ClipboardSnapshot};
 use waldo_controller::{Controller, ExecutionToken};
 use waldo_endpoints::DesktopEndpoints;
+use waldo_private_desktop::{DesktopSpec, PrivateDesktop};
 use waldo_protocol::{Action, ActionOutput, ErrorCode};
 
 static CLIPBOARD: Mutex<()> = Mutex::new(());
@@ -173,32 +176,37 @@ fn a_completed_read_returns_the_owners_exact_bytes() {
 }
 
 #[test]
-#[ignore = "requires an empty live clipboard and temporarily takes ownership"]
+#[ignore = "requires Niri, Xvfb, AT-SPI and a systemd user manager"]
 fn a_read_keeps_completed_bytes_when_the_offer_is_withdrawn() {
-    assert!(live_session(), "requires a live Niri session");
-    let _serial = CLIPBOARD.lock().unwrap();
-    let restore = Restore::new();
+    let root = desktop_directory::DesktopDirectory::new();
+    let desktop = PrivateDesktop::start(&DesktopSpec::in_directory(root.desktop_path())).unwrap();
+    let executor = ClipboardExecutor::initialise(desktop.endpoints()).unwrap();
     let expected = b"one transfer";
-    let _owner = owner::Owner::once(expected.to_vec());
-    let result = restore
-        .executor
-        .execute(
-            &Action::ClipboardRead {
-                mime_type: owner::MIME.into(),
-            },
-            &token(),
-        )
-        .unwrap();
-    let Some(ActionOutput::Clipboard { data_base64, .. }) = result.output else {
-        panic!("read must return clipboard bytes");
-    };
-    assert_eq!(BASE64.decode(data_base64).unwrap(), expected);
+
+    {
+        let _owner = owner::Owner::once(desktop.endpoints(), expected.to_vec());
+        let result = executor
+            .execute(
+                &Action::ClipboardRead {
+                    mime_type: owner::MIME.into(),
+                },
+                &token(),
+            )
+            .unwrap();
+        let Some(ActionOutput::Clipboard { data_base64, .. }) = result.output else {
+            panic!("read must return clipboard bytes");
+        };
+        assert_eq!(BASE64.decode(data_base64).unwrap(), expected);
+    }
 
     // Preservation must still refuse an offer that changes during a read.
-    let _owner = owner::Owner::once(expected.to_vec());
-    let error = restore.executor.snapshot().unwrap_err();
-    assert!(
-        error.message.contains("clipboard ownership changed"),
-        "{error:?}"
-    );
+    {
+        let _owner = owner::Owner::once(desktop.endpoints(), expected.to_vec());
+        let error = executor.snapshot().unwrap_err();
+        assert!(
+            error.message.contains("clipboard ownership changed"),
+            "{error:?}"
+        );
+    }
+    assert_eq!(desktop.end(), None);
 }
