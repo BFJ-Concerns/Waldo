@@ -48,6 +48,15 @@ impl DesktopCodes {
             return None;
         }
         let drawn = getrandom::u32().expect("the operating system's random source is unavailable");
+        self.issue_from(drawn)
+    }
+
+    /// Issues the code `drawn` lands on, or the next free one after it,
+    /// or `None` once every code has been issued.
+    fn issue_from(&mut self, drawn: u32) -> Option<DesktopId> {
+        if self.count == DesktopId::CODES {
+            return None;
+        }
         let mut index = drawn % DesktopId::CODES;
         while self.is_issued(index) {
             index = (index + 1) % DesktopId::CODES;
@@ -1048,30 +1057,16 @@ mod tests {
     }
 
     #[test]
-    fn desktop_identifiers_from_an_earlier_run_name_no_desktop() {
-        // Runs started back to back, as a clock set back or held still
-        // would leave them, still draw unrelated codes. Two runs' codes
-        // meet by a chance of one in 268,785 for each pair, so a run of
-        // this test fails spuriously about once in sixty thousand.
-        let mut earlier = Controller::new(IDLE_TIMEOUT);
-        let owner = earlier.connect();
-        let mut issued = vec![earlier.live_desktop()];
-        for _ in 0..3 {
-            issued.push(earlier.open_private_desktop(owner).unwrap());
-        }
+    fn a_draw_issues_the_code_it_lands_on_or_the_next_free_one() {
+        let code = |index| DesktopId::from_index(index).unwrap();
+        let last = DesktopId::CODES - 1;
+        let mut codes = DesktopCodes::new();
 
-        let mut later = Controller::new(IDLE_TIMEOUT);
-        let owner = later.connect();
-        later.open_private_desktop(owner).unwrap();
-
-        for desktop in &issued {
-            assert!(
-                !later
-                    .desktop_states()
-                    .iter()
-                    .any(|state| state.id == *desktop)
-            );
-        }
+        assert_eq!(codes.issue_from(7), Some(code(7)));
+        assert_eq!(codes.issue_from(7), Some(code(8)));
+        assert_eq!(codes.issue_from(7 + DesktopId::CODES), Some(code(9)));
+        assert_eq!(codes.issue_from(last), Some(code(last)));
+        assert_eq!(codes.issue_from(last), Some(code(0)));
     }
 
     #[test]
@@ -1112,6 +1107,7 @@ mod tests {
             assert!(seen.insert(codes.draw().unwrap()));
         }
         assert_eq!(codes.draw(), None);
+        assert_eq!(codes.issue_from(0), None);
     }
 
     #[test]
