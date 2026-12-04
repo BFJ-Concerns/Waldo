@@ -684,13 +684,14 @@ async fn stop_reports_every_session_it_released() {
             ServerMessage::Acted { .. }
         ));
     }
-    let driven: Vec<_> = query(&mut client, None)
+    let mut driven: Vec<_> = query(&mut client, None)
         .await
         .desktops
         .into_iter()
         .filter_map(|desktop| Some((desktop.id, desktop.driving_session?)))
         .collect();
     assert_eq!(driven.len(), 2);
+    driven.sort();
 
     let ServerMessage::Stopped { result, .. } = client
         .request(&ClientMessage::Stop {

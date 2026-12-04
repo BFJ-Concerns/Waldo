@@ -343,8 +343,7 @@ impl Desktop {
             .map(|snapshot| snapshot.capabilities)
             .unwrap_or_else(|error| {
                 eprintln!(
-                    "Waldo controller could not inspect desktop {} as it was connected: {error}",
-                    id.get()
+                    "Waldo controller could not inspect desktop {id} as it was connected: {error}"
                 );
                 Capabilities::unavailable_because(format!(
                     "desktop inspection failed at start-up: {error}"
@@ -402,8 +401,8 @@ impl Desktop {
         if cleanup.desktop() != self.id {
             return Some(format!(
                 "held input on desktop {} was not released: the cleanup was granted for desktop {}",
-                self.id.get(),
-                cleanup.desktop().get()
+                self.id,
+                cleanup.desktop()
             ));
         }
         self.executor.release_all()
@@ -414,7 +413,7 @@ impl Desktop {
         let Some(running) = running.as_ref() else {
             return Err(ProtocolError {
                 code: ErrorCode::UnknownDesktop,
-                message: format!("private desktop {} has ended", self.id.get()),
+                message: format!("private desktop {} has ended", self.id),
                 retryable: false,
             });
         };
@@ -620,7 +619,7 @@ impl ServiceState {
         if let Some(id) = existing {
             return self.desktops.use_desktop(id).ok_or_else(|| ProtocolError {
                 code: ErrorCode::UnknownDesktop,
-                message: format!("your private desktop {} has ended", id.get()),
+                message: format!("your private desktop {id} has ended"),
                 retryable: true,
             });
         }
@@ -825,8 +824,8 @@ mod tests {
         let backends = || {
             DesktopBackends::inspection_only(Arc::new(UnavailableInspector::new("test desktop")))
         };
-        let live = DesktopId::new(1);
-        let private = DesktopId::new(2);
+        let live = DesktopId::from_index(1).unwrap();
+        let private = DesktopId::from_index(2).unwrap();
         let desktops = Desktops::new(
             live,
             backends(),
@@ -858,8 +857,8 @@ mod tests {
 
     #[test]
     fn launch_refuses_a_private_desktop_taken_down_after_lookup() {
-        let live = DesktopId::new(1);
-        let private = DesktopId::new(2);
+        let live = DesktopId::from_index(1).unwrap();
+        let private = DesktopId::from_index(2).unwrap();
         let backends = || {
             DesktopBackends::inspection_only(Arc::new(UnavailableInspector::new("test desktop")))
         };
@@ -879,7 +878,10 @@ mod tests {
         drop(ended.running().take());
         let error = resolved.prepare_launch(1).unwrap_err();
         assert_eq!(error.code, ErrorCode::UnknownDesktop);
-        assert_eq!(error.message, "private desktop 2 has ended");
+        assert_eq!(
+            error.message,
+            format!("private desktop {private} has ended")
+        );
     }
 
     #[test]
@@ -887,8 +889,8 @@ mod tests {
         let backends = || {
             DesktopBackends::inspection_only(Arc::new(UnavailableInspector::new("test desktop")))
         };
-        let live = DesktopId::new(1);
-        let private = DesktopId::new(2);
+        let live = DesktopId::from_index(1).unwrap();
+        let private = DesktopId::from_index(2).unwrap();
         let desktops = Desktops::new(
             live,
             backends(),

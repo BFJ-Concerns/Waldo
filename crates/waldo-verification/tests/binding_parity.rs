@@ -352,7 +352,10 @@ async fn saved_corpus_has_stable_cli_mcp_semantics_and_final_consumers() {
         })
         .await
         .unwrap();
-        let cli_desktop = cli_observed["observation"]["desktop_id"].as_u64().unwrap();
+        let cli_desktop = cli_observed["observation"]["desktop_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         let cli_result = execute(Arguments {
             desktop: None,
             socket: Some(cli_harness.path.clone()),
@@ -379,7 +382,7 @@ async fn saved_corpus_has_stable_cli_mcp_semantics_and_final_consumers() {
             )
             .await;
         let observation = &observed["result"]["structuredContent"]["observation"];
-        let mcp_desktop = observation["desktop_id"].as_u64().unwrap();
+        let mcp_desktop = observation["desktop_id"].as_str().unwrap().to_owned();
         let observation_id = observation["id"].clone();
         let mut request: Value =
             serde_json::from_slice(&fs::read(root.join(&document.file)).unwrap()).unwrap();
@@ -422,16 +425,16 @@ async fn saved_corpus_has_stable_cli_mcp_semantics_and_final_consumers() {
             cli_result.clone()
         };
         let mut mcp_act = mcp_act["result"]["structuredContent"].clone();
-        normalise(&mut cli_act, cli_desktop);
-        normalise(&mut mcp_act, mcp_desktop);
+        normalise(&mut cli_act, &cli_desktop);
+        normalise(&mut mcp_act, &mcp_desktop);
         assert_eq!(cli_act, mcp_act, "{} result semantics", document.name);
         assert_eq!(cli_actions, mcp_actions, "{} final consumer", document.name);
 
         if let Some(mut mcp_stop) = mcp_stop {
             let mut cli_stop = cli_result["stop"].clone();
             mcp_stop = mcp_stop["result"]["structuredContent"].clone();
-            normalise(&mut cli_stop, cli_desktop);
-            normalise(&mut mcp_stop, mcp_desktop);
+            normalise(&mut cli_stop, &cli_desktop);
+            normalise(&mut mcp_stop, &mcp_desktop);
             assert_eq!(cli_stop, mcp_stop, "{} Stop semantics", document.name);
             assert!(cli_actions.is_empty(), "stopped tail reached CLI consumer");
         }
@@ -442,7 +445,7 @@ async fn saved_corpus_has_stable_cli_mcp_semantics_and_final_consumers() {
     }
 }
 
-fn normalise(value: &mut Value, observed_desktop: u64) {
+fn normalise(value: &mut Value, observed_desktop: &str) {
     match value {
         Value::Array(values) => values
             .iter_mut()
@@ -464,7 +467,7 @@ fn normalise(value: &mut Value, observed_desktop: u64) {
             // against this run's observation before comparing the bindings.
             if let Some(value) = object.get_mut("desktop_id") {
                 assert_eq!(
-                    value.as_u64(),
+                    value.as_str(),
                     Some(observed_desktop),
                     "wrong desktop in binding result"
                 );

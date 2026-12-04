@@ -300,7 +300,7 @@ mod tests {
         };
         CapturedObservation {
             observation: Observation {
-                desktop_id: waldo_protocol::DesktopId::new(1),
+                desktop_id: waldo_protocol::DesktopId::from_index(1).unwrap(),
                 id: ObservationId::new(1),
                 captured_at_unix_ms: 0,
                 source: SourceSelector::Output {
