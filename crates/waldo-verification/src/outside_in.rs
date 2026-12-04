@@ -311,13 +311,6 @@ impl ToolObservation {
         (point.x, point.y)
     }
 
-    pub(crate) fn logical_centre(&self) -> (f64, f64) {
-        (
-            self.logical_origin.x + self.logical_width / 2.0,
-            self.logical_origin.y + self.logical_height / 2.0,
-        )
-    }
-
     pub(crate) fn largest_colour_region(
         &self,
         expected: [u8; 3],

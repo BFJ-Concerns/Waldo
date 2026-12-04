@@ -27,7 +27,7 @@ TOOLKIT = "xwayland" if OPTIONS.display_route == "xwayland" else "qt"
 # must not run the native cell through XWayland or the reverse.
 os.environ["QT_QPA_PLATFORM"] = "xcb" if OPTIONS.display_route == "xwayland" else "wayland"
 
-from PySide6.QtCore import QEvent, QObject, QPointF, Qt, QTimer  # noqa: E402
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, Qt, QTimer  # noqa: E402
 from PySide6.QtGui import QColor, QKeyEvent, QMouseEvent, QPalette, QWheelEvent  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication,
@@ -40,7 +40,7 @@ from PySide6.QtWidgets import (  # noqa: E402
     QWidget,
 )
 
-from interaction_common import InteractionOracle, probe_json  # noqa: E402
+from interaction_common import InteractionOracle, probe_json, target_rect  # noqa: E402
 
 
 class ConsumerFilter(QObject):
@@ -49,6 +49,9 @@ class ConsumerFilter(QObject):
         self.fixture = fixture
 
     def eventFilter(self, watched, event):
+        if event.type() in (QEvent.Type.Move, QEvent.Type.Resize):
+            # Published after the layout pass, when both widgets have moved.
+            QTimer.singleShot(0, self.fixture.oracle.write_state)
         if watched is self.fixture.surface:
             if event.type() == QEvent.Type.MouseMove:
                 self.fixture.pointer_move(event)
@@ -132,6 +135,7 @@ class QtInteractionFixture:
         self.consumer_filter = ConsumerFilter(self)
         self.surface.installEventFilter(self.consumer_filter)
         self.entry.installEventFilter(self.consumer_filter)
+        self.oracle.target_geometry = self.target_geometry
         self.control_timer = QTimer()
         self.control_timer.setInterval(50)
         self.control_timer.timeout.connect(self.poll_control)
@@ -140,6 +144,15 @@ class QtInteractionFixture:
         self.window.show()
         self.control_timer.start()
         QTimer.singleShot(0, self.oracle.set_ready)
+
+    def target_geometry(self):
+        if not self.window.isVisible():
+            return None
+        rectangles = {}
+        for name, widget in (("surface", self.surface), ("entry", self.entry)):
+            origin = widget.mapTo(self.window, QPoint(0, 0))
+            rectangles[name] = target_rect(origin.x(), origin.y(), widget.width(), widget.height())
+        return rectangles
 
     def pointer_move(self, event: QMouseEvent):
         position = event.position()
