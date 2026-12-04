@@ -82,11 +82,17 @@ to the schema.
   identity, for `process_exited` and for clean-up, and the process a window
   reports is never signalled in its place.
 - **When a new window can be acted on.** A new window takes the keyboard
-  focus a moment after it opens. An observation taken before then records
-  the earlier focus, and an Act citing it that holds a pointer, key, text,
-  accessibility or clipboard action is refused `focus_changed` before
-  anything runs. The agent observes once Query shows the window focused,
-  and after that refusal observes again and plans from the new observation.
+  focus a moment after it opens, and until then keys and text go to the
+  window focused before it. Waldo checks the focused window against the
+  one the cited observation recorded, so a batch planned from an
+  observation taken after the window opened and before focus moved runs,
+  and its keys and text reach the earlier window. The agent therefore
+  waits until Query shows the new window focused before it observes and
+  acts. Where focus moves to another window after the agent observed, a
+  pointer, key, text, accessibility or clipboard action is refused
+  `focus_changed`: the whole Act before anything runs where the move came
+  first, or that action's receipt where it came while the batch ran. The
+  agent observes again and plans from the new observation.
 - **Where a new window opens.** On a private desktop a new window fills the
   output, and each further one does the same beside the last, so the output
   shows one at a time: the newest when it opens, then whichever was focused
@@ -282,8 +288,10 @@ to the schema.
   held still, `changing` one still under way when sampling stopped,
   `cursor_only` a change in the pointer's image alone, and `unchanged` no
   difference between any two frames compared. Sampling stops when its time
-  runs out, which `settle_deadline_reached` reports, and sooner where a
-  Stop or a failed capture ends it. Where `frames_compared` is 0,
+  runs out, which `settle_deadline_reached` reports; sooner, as usually
+  happens, once a frame that changed has held still for a short quiet
+  period, which `settled` reports; and sooner still where a Stop or a
+  failed capture ends it. Where `frames_compared` is 0,
   `unchanged` reports that nothing was compared: a batch of only waits,
   clipboard actions and captures is given one frame, a result may carry no
   observation, and the first frame of a newly captured source can take all
@@ -374,20 +382,25 @@ to the schema.
   the field or its window after the action found it;
   `stale_accessibility_target`, where it could no longer read whether the
   field still had focus; and `cancelled`, where the batch was stopped while
-  the action looked for the field or checked its focus. The focused window
-  is checked before a text action by any route, `virtual_keyboard`
-  included, as before a pointer or key action. The field is checked only by
-  the accessibility and clipboard-paste routes, and by `automatic` as it
-  tries them: `virtual_keyboard` named in the action types into whatever
-  has focus within that window, and `automatic` types unchecked as well
-  where it found no field to check, as in a terminal. A
-  paste makes its checks before it replaces the clipboard. None of the
-  text arrived, so after either of the first two the agent observes again,
-  puts focus where the text belongs and sends the text again without risk
-  of doubling it.
-  `automatic` also tries no other route once a route is `indeterminate`:
-  the text may be in the field, and the agent checks the destination, as
-  for a paste below, before sending anything again.
+  the action looked for the field or checked its focus. Every route checks
+  the focused window, `virtual_keyboard` included: it has to be the one
+  the cited observation recorded, as before a pointer or key action, and
+  it is read again just before the route sends anything. The field, found
+  as the action began, is checked by every route that found one: the
+  accessibility and clipboard-paste routes, and `automatic` whichever of
+  the three it takes. `virtual_keyboard` named in the action looks for no
+  field and types into whatever has focus within that window, and
+  `automatic` types with only the window checked where it found no field,
+  as in a terminal. A paste checks before it replaces the clipboard and
+  again just before it sends the chord; a refusal at the second check
+  comes after the text was on offer, so a clipboard watcher may have a
+  copy; Waldo then restores the clipboard, and a restoration that fails
+  makes the receipt `indeterminate`. None of the text arrived, so after
+  either of the first two the agent observes again, puts focus where the
+  text belongs and sends the text again without risk of doubling it.
+  `automatic` also tries no other route once a route is `indeterminate`: the
+  text may be in the field, and the agent checks the destination, as for a
+  paste below, before sending anything again.
 - **Pasted text.** The `clipboard_paste` text route offers the text on the
   desktop's clipboard, sends the focused application the paste chord, and
   attempts to restore the previous offer when it finishes, including after
@@ -395,7 +408,8 @@ to the schema.
   desktop a clipboard manager or another clipboard watcher can copy the
   text while it is on offer. `automatic` can paste too, so the agent reads
   a paste sent by either route this way. A `failed` paste receipt means
-  Waldo stopped before sending the chord. The text can be sent again once
+  Waldo stopped before sending the chord, at times after the text was on
+  offer. The text can be sent again once
   the cause is gone, as it can after a pre-dispatch Act error. An
   `indeterminate` receipt means the paste or the clipboard restoration
   could not be confirmed. The text may already be in the field, and the
