@@ -28,7 +28,8 @@ Waldo is a small controller with two clients:
 - `waldod` is the controller. It runs as a systemd user service inside your
   Niri session and serves a private Unix socket.
 - `waldo-mcp` is an MCP server that the Waldo plugin starts for the agent. It
-  exposes four tools: `query`, `observe`, `act` and `stop`.
+  exposes four tools: `query`, `observe`, `act` and `stop`, and any other MCP
+  client can launch it as well ([Other MCP clients](docs/usage.md#other-mcp-clients)).
 - `waldo` is a command-line client for the same protocol. The agent uses it
   to launch programs onto its private desktop, and you can use it to list,
   capture and end private desktops, to reproduce what an agent did and to

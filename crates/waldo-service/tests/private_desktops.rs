@@ -847,3 +847,56 @@ async fn an_unqualified_handover_transfers_only_a_sole_lease() {
     }
     served.stop().await;
 }
+
+#[tokio::test]
+async fn start_desktop_stands_up_another_private_desktop_for_the_same_caller() {
+    let served = Served::start();
+    let mut client = served.connect().await;
+    let own = query(&mut client, Some(DesktopSelector::Private {})).await;
+
+    let mut started = Vec::new();
+    for request_id in [20, 21] {
+        let response = client
+            .request(&ClientMessage::StartDesktop {
+                request_id: RequestId::new(request_id),
+            })
+            .await
+            .unwrap();
+        let ServerMessage::DesktopStarted { result, .. } = response else {
+            panic!("no desktop was started: {response:?}");
+        };
+        started.push(result.desktop_id);
+    }
+    assert_eq!(served.record.desktops.lock().unwrap().len(), 3);
+    assert_ne!(started[0], started[1]);
+    assert!(!started.contains(&own.desktop_id));
+
+    // Each is served by its identifier, owned by the caller, and the caller's
+    // `private` still means the desktop it had first.
+    let listed = query(&mut client, existing(started[1])).await;
+    assert_eq!(listed.desktop_id, started[1]);
+    for desktop in started {
+        let state = listed
+            .desktops
+            .iter()
+            .find(|state| state.id == desktop)
+            .unwrap();
+        assert_eq!(state.kind, DesktopKind::Private);
+        assert_eq!(
+            Some(state.owner),
+            own.desktops
+                .iter()
+                .find(|s| s.id == own.desktop_id)
+                .map(|s| s.owner)
+        );
+    }
+    assert_eq!(
+        query(&mut client, Some(DesktopSelector::Private {}))
+            .await
+            .desktop_id,
+        own.desktop_id
+    );
+
+    drop(client);
+    served.stop().await;
+}

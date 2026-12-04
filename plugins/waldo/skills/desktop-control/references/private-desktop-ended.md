@@ -4,49 +4,39 @@ A private desktop can end while the task still needs it: its compositor can
 stop, the operator can end it, or Waldo ends it after a long time unused.
 Everything launched in it ends with it.
 
-For your requests it has ended from the moment Waldo begins closing it, not
-from the moment the closing is finished. From then no request reaches it,
-Query's `desktops` no longer lists it, and the next request naming `private`
-starts a new desktop, which can be answering while Waldo is still releasing
-the old one's lease and ending its processes. You find out in one of two
-ways.
+You find out from a refusal. From the moment the desktop stops, or Waldo
+begins closing it, a request naming it by its `desktop_id` answers
+`unknown_desktop`, and Query's `desktops` no longer lists it. A request sent
+just as the compositor stops may fail with a retryable `backend_failure`
+first: repeat it. An Act names no desktop, so it fails as ordinary staleness
+does, with `stale_observation`; when the Observe you send next answers
+`unknown_desktop`, the desktop has ended rather than changed.
 
-- **A refusal.** A desktop whose compositor has stopped is not closed at
-  once: Waldo looks for stopped desktops about every half minute and begins
-  closing each one it finds. Until that begins, a request naming `private`
-  fails with `unknown_desktop`, marked retryable, saying "your private
-  desktop N has ended"; one sent just as the compositor stops may fail with
-  a retryable `backend_failure` instead. Repeat the request every several
-  seconds. The refusal stops as soon as the closing has begun, so it seldom
-  lasts longer than that half minute, and a closing that is slow to finish
-  does not prolong it. A refusal that has lasted a couple of minutes means
-  the closing has not begun: tell the operator what Waldo reported. They
-  can begin it from their shell with `waldo end-desktop <desktop_id>`. That
-  command answers `unknown_desktop` for a desktop whose closing has already
-  begun, by Waldo's own check or by an earlier command, so that answer
-  means the desktop has ended, not that ending it failed: repeat your
-  request.
-- **A different `desktop_id`, and no refusal.** A desktop whose closing
-  began between two of your requests is not announced. The next request
-  naming `private` starts a new, empty desktop and succeeds, and an Act
-  citing an observation of the old desktop fails with `stale_observation`,
-  as ordinary staleness does. The `desktop_id` is the only sign, so keep
-  the one you are working on and compare it with the `desktop_id` of every
-  Query result and observation of `private`. When it differs, look for the
-  old one in Query's `desktops`. Listed, it is still there and it was your
-  connection that was replaced: *Naming the desktop* in `SKILL.md` says how
-  to return to it. Absent, it has ended.
+Then start a new private desktop with a Query naming `private`, the one time
+`private` is sent again, and keep the new `desktop_id` to name the new desktop
+by. That Query can itself be refused for a short while. Waldo looks for
+stopped desktops about every half minute and begins closing each one it
+finds, and until it has begun closing yours, `private` may fail with
+`unknown_desktop`, marked retryable, saying "your private desktop N has
+ended". Repeat the Query every several seconds. The refusal stops as soon as
+the closing has begun, so it seldom lasts longer than that half minute, and a
+closing that is slow to finish does not prolong it. A refusal that has lasted
+a couple of minutes means the closing has not begun: tell the operator what
+Waldo reported. They can begin it from their shell with
+`waldo end-desktop <desktop_id>`. That command answers `unknown_desktop` for a
+desktop whose closing has already begun, by Waldo's own check or by an
+earlier command, so that answer means the desktop has ended, not that ending
+it failed: repeat your Query.
 
-Once the old desktop has ended, the desktop that answers `private` is a new,
-empty one, and nothing carries over. The applications, windows and unsaved
-input of the old desktop are gone, with every file saved under its home
-(`references/launched-applications.md`), and its observations and
-identifiers mean nothing on the new one. Waldo ends every process launched
-in a desktop it closes, so drop those processes from your launch record and do not signal
-them, now or at clean-up: a process identifier you recorded may by then
-belong to another program. The files and directories you recorded are still
-yours to delete. Query the new desktop, launch the applications again with
-its `desktop_id`, and redo the work that existed only in the old one.
+The new desktop is empty, and nothing carries over. The applications, windows
+and unsaved input of the old desktop are gone, with every file saved under
+its home (`references/launched-applications.md`), and its observations and
+identifiers mean nothing on the new one. Waldo ends every process launched in
+a desktop it closes, so drop those processes from your launch record and do
+not signal them, now or at clean-up: a process identifier you recorded may by
+then belong to another program. The files and directories you recorded are
+still yours to delete. Launch the applications again with the new
+`desktop_id`, and redo the work that existed only in the old desktop.
 
 Because the new desktop can answer before Waldo has finished ending the old
 one's processes, one of them may for a short while still hold something that

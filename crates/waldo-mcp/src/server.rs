@@ -1,25 +1,38 @@
 use std::{
+    collections::HashMap,
     num::NonZeroU32,
     path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter},
-    sync::Mutex,
+    sync::{Mutex, mpsc, watch},
     task::JoinSet,
 };
-use waldo_protocol::{ClientId, ClientMessage, RequestId};
+use waldo_protocol::{
+    ClientId, ClientMessage, DesktopId, DesktopSelector, EndDesktopRequest, ProtocolError,
+    RequestId, ServerMessage, StopRequest,
+};
 use waldo_socket::{PipelinedControllerClient, TransportError};
 
 use crate::{
     McpError,
+    jsonrpc::{
+        INVALID_REQUEST, JsonRpcMessage, METHOD_NOT_FOUND, RpcFailure, parse_message, rpc_error,
+    },
+    resources,
     result::{tool_failure, tool_response},
-    tools::{CallToolParams, JsonRpcMessage, decode, initialize, parse_message, rpc_error, tools},
+    revision::{
+        Era, Handshake, check_modern_request, discover, discovery_needs_metadata,
+        no_revision_established,
+    },
+    tools::{Tool, ToolCall, tools},
 };
 
 /// One MCP process and its persistent connection to the session controller.
@@ -30,6 +43,50 @@ pub struct McpServer {
     client_id: ClientId,
     controller: Arc<Mutex<Option<PipelinedControllerClient>>>,
     next_request_id: Arc<AtomicU64>,
+    /// Held by an Act from before it is sent until it is answered or
+    /// stopped. The controller runs one Act per connection and queues the
+    /// rest, where a Stop does not reach them, so an Act waits its turn
+    /// here, where cancelling it withdraws it unsent.
+    act_turn: Arc<Mutex<()>>,
+}
+
+/// A `tools/call` still being served, by the JSON text of its request id.
+struct InFlight {
+    cancel: watch::Sender<bool>,
+}
+
+/// How a tool call learns that it was cancelled.
+struct Cancellation(watch::Receiver<bool>);
+
+impl Cancellation {
+    /// Resolves once the call is cancelled, and never if it is not.
+    async fn requested(&mut self) {
+        if self.0.wait_for(|cancelled| *cancelled).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// A tool call's result, and the private desktop stood up for it, which
+/// nothing but this result names.
+type ToolOutcome = (Value, Option<DesktopId>);
+
+/// What a served task hands back, or nothing for work that answers no
+/// request.
+type Completion = Option<Served>;
+
+/// A tool call's response, by the JSON text of the request id it answers.
+struct Served {
+    key: String,
+    response: Value,
+    started: Option<DesktopId>,
+}
+
+/// How a request is answered: at once, in input order, or by a tool call
+/// served alongside later input.
+enum Answer {
+    Now(Result<Value, RpcFailure>),
+    Call(ToolCall),
 }
 
 impl McpServer {
@@ -54,10 +111,21 @@ impl McpServer {
             client_id,
             controller: Arc::new(Mutex::new(None)),
             next_request_id: Arc::new(AtomicU64::new(2)),
+            act_turn: Arc::new(Mutex::new(())),
         }
     }
 
     /// Serves newline-delimited JSON-RPC until the client closes stdin.
+    ///
+    /// Everything but a tool call is answered in input order, so the
+    /// `initialize` handshake advances exactly as the client sent it. Tool
+    /// calls run alongside later input, so a Stop or a cancellation can
+    /// overtake an Act. Responses are written apart from reading, so a client
+    /// that stops reading stdout still has its input, its end of input
+    /// included, acted on. Once stdin closes the server answers nothing more:
+    /// calls still running are dropped and the controller connection is
+    /// closed, which ends any batch it was running; responses already made
+    /// are then written for at most [`SHUTDOWN_DRAIN`].
     pub async fn run<R, W>(&self, reader: R, writer: W) -> Result<(), McpError>
     where
         R: AsyncRead + Unpin,
@@ -65,93 +133,365 @@ impl McpServer {
     {
         let mut lines = BufReader::new(reader).lines();
         let mut writer = BufWriter::new(writer);
-        let mut requests = JoinSet::new();
-        let mut input_open = true;
+        let (responses, outgoing) = mpsc::unbounded_channel();
+        let output = write_responses(&mut writer, outgoing);
+        tokio::pin!(output);
+        let mut handshake = Handshake::default();
+        let mut tasks: JoinSet<Completion> = JoinSet::new();
+        let mut in_flight = HashMap::new();
 
-        while input_open || !requests.is_empty() {
+        loop {
             tokio::select! {
-                line = lines.next_line(), if input_open => match line? {
-                    Some(line) => match parse_message(&line) {
-                        Ok(message) => {
-                            let server = self.clone();
-                            requests.spawn(async move { server.handle(message).await });
+                line = lines.next_line() => match line? {
+                    Some(line) => {
+                        if let Some(response) =
+                            self.receive(&line, &mut handshake, &mut tasks, &mut in_flight)
+                        {
+                            queue(&responses, response);
                         }
-                        Err(response) => write_response(&mut writer, &response).await?,
-                    },
-                    None => input_open = false,
-                },
-                completed = requests.join_next(), if !requests.is_empty() => {
-                    if let Some(response) = completed.expect("request set was not empty")
-                        .map_err(std::io::Error::other)?
-                    {
-                        write_response(&mut writer, &response).await?;
                     }
-                }
+                    None => break,
+                },
+                Some(completed) = tasks.join_next(), if !tasks.is_empty() => match completed {
+                    // A call cancelled after it finished has left the
+                    // in-flight table, and its response is never sent, so a
+                    // desktop stood up for it would never be named.
+                    Ok(Some(served)) => {
+                        if in_flight.remove(&served.key).is_some() {
+                            queue(&responses, served.response);
+                        } else if let Some(desktop_id) = served.started {
+                            let server = self.clone();
+                            tasks.spawn(async move {
+                                server.end_unclaimed_desktop(desktop_id).await;
+                                None
+                            });
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) if error.is_cancelled() => {}
+                    Err(error) => return Err(std::io::Error::other(error).into()),
+                },
+                // The writer ends only by failing while a sender is held.
+                Err(error) = &mut output => return Err(error),
             }
         }
-        Ok(())
+
+        tasks.shutdown().await;
+        self.controller.lock().await.take();
+        drop(responses);
+        match tokio::time::timeout(SHUTDOWN_DRAIN, output).await {
+            Ok(written) => written,
+            Err(_) => {
+                eprintln!(
+                    "waldo-mcp: stdin closed and stdout took no output for {SHUTDOWN_DRAIN:?}; unwritten responses were dropped"
+                );
+                Ok(())
+            }
+        }
     }
 
-    async fn handle(&self, message: JsonRpcMessage) -> Option<Value> {
-        let id = message.id?;
-        let result = match message.method.as_str() {
-            "initialize" => initialize(message.params),
-            "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": tools() })),
-            "tools/call" => self.call_tool(message.params).await,
-            _ => return Some(rpc_error(id, -32601, "method not found")),
+    fn receive(
+        &self,
+        line: &str,
+        handshake: &mut Handshake,
+        tasks: &mut JoinSet<Completion>,
+        in_flight: &mut HashMap<String, InFlight>,
+    ) -> Option<Value> {
+        let message = match parse_message(line) {
+            Ok(message) => message,
+            Err(response) => return Some(response),
+        };
+        let JsonRpcMessage { id, method, params } = message;
+        let Some(id) = id else {
+            // A notification's params, where present, are an object in every
+            // revision. One that is malformed is ignored, as notifications
+            // are never answered: it cannot complete the handshake.
+            if params.as_ref().is_some_and(|params| !params.is_object()) {
+                return None;
+            }
+            match method.as_str() {
+                "notifications/initialized" => handshake.confirm(),
+                "notifications/cancelled" => cancel(params.as_ref(), in_flight),
+                _ => {}
+            }
+            return None;
         };
 
-        Some(match result {
-            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-            Err(error) => rpc_error(id, -32602, error),
+        let era = Era::of(params.as_ref());
+        match self.answer(era, &method, params.as_ref(), handshake) {
+            Answer::Now(Ok(result)) => {
+                Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+            }
+            Answer::Now(Err(failure)) => Some(failure.into_response(id)),
+            Answer::Call(call) => {
+                let key = id.to_string();
+                if in_flight.contains_key(&key) {
+                    return Some(rpc_error(
+                        id,
+                        INVALID_REQUEST,
+                        "this id belongs to a request that is still being served",
+                    ));
+                }
+                let server = self.clone();
+                let answers = key.clone();
+                let (cancel, cancelled) = watch::channel(false);
+                tasks.spawn(async move {
+                    let (result, started) =
+                        server.call_tool(call, era, Cancellation(cancelled)).await?;
+                    let result = era.complete(result);
+                    Some(Served {
+                        key: answers,
+                        response: json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                        started,
+                    })
+                });
+                in_flight.insert(key, InFlight { cancel });
+                None
+            }
+        }
+    }
+
+    fn answer(
+        &self,
+        era: Era,
+        method: &str,
+        params: Option<&Value>,
+        handshake: &mut Handshake,
+    ) -> Answer {
+        if era == Era::Modern {
+            if let Err(failure) = check_modern_request(params) {
+                return Answer::Now(Err(failure));
+            }
+        } else {
+            match method {
+                "initialize" => return Answer::Now(handshake.initialize(params)),
+                "ping" => return Answer::Now(Ok(json!({}))),
+                "server/discover" => return Answer::Now(Err(discovery_needs_metadata())),
+                "tools/list"
+                | "tools/call"
+                | "resources/list"
+                | "resources/templates/list"
+                | "resources/read"
+                    if !handshake.is_established() =>
+                {
+                    return Answer::Now(Err(no_revision_established()));
+                }
+                _ => {}
+            }
+        }
+        match method {
+            "server/discover" => Answer::Now(Ok(discover())),
+            "tools/list" => Answer::Now(
+                check_list_params(params)
+                    .map(|()| era.complete(era.cacheable(json!({ "tools": tools() })))),
+            ),
+            "resources/list" => {
+                Answer::Now(check_list_params(params).map(|()| resources::list(era)))
+            }
+            "resources/templates/list" => {
+                Answer::Now(check_list_params(params).map(|()| resources::templates(era)))
+            }
+            "resources/read" => Answer::Now(resources::read(era, params)),
+            "tools/call" => match ToolCall::from_params(params) {
+                Ok(call) => Answer::Call(call),
+                Err(failure) => Answer::Now(Err(failure)),
+            },
+            _ => Answer::Now(Err(RpcFailure::new(METHOD_NOT_FOUND, "method not found"))),
+        }
+    }
+
+    /// Stops the batch a cancelled Act started. An Act that never reached
+    /// the controller leaves no connection to stop on.
+    async fn stop_cancelled_act(&self) {
+        let Some(controller) = self.controller.lock().await.clone() else {
+            return;
+        };
+        let stop = ClientMessage::Stop {
+            request_id: self.next_controller_request_id(),
+            request: StopRequest {},
+        };
+        match controller.request(stop).await {
+            Ok(ServerMessage::Error { error, .. }) => {
+                eprintln!(
+                    "waldo-mcp: stopping a cancelled act was refused: {}",
+                    error.message
+                );
+            }
+            Ok(_) => {}
+            Err(error) => {
+                *self.controller.lock().await = None;
+                eprintln!("waldo-mcp: stopping a cancelled act failed: {error}");
+            }
+        }
+    }
+
+    /// Serves one tool call. Under 2026-07-28, which has no session, a Query
+    /// or Observe naming `private` or no desktop is its own caller and is
+    /// served on a private desktop stood up for it alone; the result's
+    /// `desktop_id` is how later requests name that desktop.
+    ///
+    /// A cancelled call is answered with nothing, and undoes what it began:
+    /// a cancelled Act is stopped at the controller as the `stop` tool would
+    /// stop it, before the next Act takes its turn, and a desktop stood up
+    /// for a cancelled call is ended.
+    async fn call_tool(
+        &self,
+        call: ToolCall,
+        era: Era,
+        mut cancel: Cancellation,
+    ) -> Option<ToolOutcome> {
+        let mut message = match self.tool_message(call) {
+            Ok(message) => message,
+            Err(failure) => return Some((failure, None)),
+        };
+        let act = matches!(message, ClientMessage::Act { .. });
+        let _turn = if act {
+            tokio::select! {
+                biased;
+                () = cancel.requested() => return None,
+                turn = self.act_turn.lock() => Some(turn),
+            }
+        } else {
+            None
+        };
+
+        let controller = match self.controller().await {
+            Ok(controller) => controller,
+            Err(error) => return Some((crate::result::transport_failure(error), None)),
+        };
+        let started = match era {
+            Era::Modern => match self
+                .name_a_new_private_desktop(&controller, &mut message)
+                .await
+            {
+                Ok(started) => started,
+                Err(failure) => return Some((failure, None)),
+            },
+            Era::Handshake => None,
+        };
+        let response = tokio::select! {
+            biased;
+            () = cancel.requested() => {
+                if act {
+                    self.stop_cancelled_act().await;
+                }
+                if let Some(desktop_id) = started {
+                    self.end_unclaimed_desktop(desktop_id).await;
+                }
+                return None;
+            }
+            response = controller.request(message) => response,
+        };
+        let failed = matches!(response, Ok(ServerMessage::Error { .. }) | Err(_));
+        if response.is_err() {
+            *self.controller.lock().await = None;
+        }
+        // A desktop stood up for a request that failed is one nobody was
+        // told of, so nothing would ever name it again.
+        let started = match started {
+            Some(desktop_id) if failed => {
+                self.end_unclaimed_desktop(desktop_id).await;
+                None
+            }
+            started => started,
+        };
+        let result = match response {
+            Ok(response) => tool_response(response, self.model_image_max_edge),
+            Err(error) => crate::result::transport_failure(error),
+        };
+        Some((result, started))
+    }
+
+    /// The controller request a tool call makes, or the tool result to
+    /// answer with when its arguments do not decode.
+    fn tool_message(&self, call: ToolCall) -> Result<ClientMessage, Value> {
+        let request_id = self.next_controller_request_id();
+        Ok(match call.tool {
+            Tool::Observe => ClientMessage::Observe {
+                request_id,
+                request: decode_tool_arguments(call.arguments, "ObserveRequest")
+                    .map_err(tool_failure)?,
+            },
+            Tool::Act => ClientMessage::Act {
+                request_id,
+                request: decode_tool_arguments(call.arguments, "ActRequest")
+                    .map_err(tool_failure)?,
+            },
+            Tool::Query => ClientMessage::Query {
+                request_id,
+                request: decode_tool_arguments(call.arguments, "QueryRequest")
+                    .map_err(tool_failure)?,
+            },
+            Tool::Stop => ClientMessage::Stop {
+                request_id,
+                request: decode_tool_arguments(call.arguments, "StopRequest")
+                    .map_err(tool_failure)?,
+            },
         })
     }
 
-    async fn call_tool(&self, params: Value) -> Result<Value, String> {
-        let call: CallToolParams = decode(params)?;
-        let request_id = self.next_controller_request_id();
-        let message = match call.name.as_str() {
-            "observe" => ClientMessage::Observe {
-                request_id,
-                request: match decode_tool_arguments(call.arguments, "ObserveRequest") {
-                    Ok(request) => request,
-                    Err(error) => return Ok(tool_failure(error)),
-                },
-            },
-            "act" => ClientMessage::Act {
-                request_id,
-                request: match decode_tool_arguments(call.arguments, "ActRequest") {
-                    Ok(request) => request,
-                    Err(error) => return Ok(tool_failure(error)),
-                },
-            },
-            "query" => ClientMessage::Query {
-                request_id,
-                request: match decode_tool_arguments(call.arguments, "QueryRequest") {
-                    Ok(request) => request,
-                    Err(error) => return Ok(tool_failure(error)),
-                },
-            },
-            "stop" => ClientMessage::Stop {
-                request_id,
-                request: match decode_tool_arguments(call.arguments, "StopRequest") {
-                    Ok(request) => request,
-                    Err(error) => return Ok(tool_failure(error)),
-                },
-            },
-            _ => return Err(format!("unknown Waldo tool: {}", call.name)),
+    /// Where a Query or Observe names `private` or no desktop, stands a new
+    /// private desktop up and names it instead. Returns the desktop stood
+    /// up, or the tool result to answer with when none could be.
+    async fn name_a_new_private_desktop(
+        &self,
+        controller: &PipelinedControllerClient,
+        message: &mut ClientMessage,
+    ) -> Result<Option<DesktopId>, Value> {
+        let selector = match message {
+            ClientMessage::Query { request, .. } => &mut request.desktop,
+            ClientMessage::Observe { request, .. } => &mut request.desktop,
+            _ => return Ok(None),
         };
-
-        let response = match self.controller().await {
-            Ok(controller) => controller.request(message).await,
-            Err(error) => return Ok(crate::result::transport_failure(error)),
+        if !matches!(selector, None | Some(DesktopSelector::Private {})) {
+            return Ok(None);
+        }
+        let start = ClientMessage::StartDesktop {
+            request_id: self.next_controller_request_id(),
         };
-        match response {
-            Ok(response) => Ok(tool_response(response, self.model_image_max_edge)),
+        match controller.request(start).await {
+            Ok(ServerMessage::DesktopStarted { result, .. }) => {
+                *selector = Some(DesktopSelector::Existing {
+                    desktop_id: result.desktop_id,
+                });
+                Ok(Some(result.desktop_id))
+            }
+            Ok(ServerMessage::Error { error, .. }) => Err(tool_failure(error)),
+            Ok(other) => Err(tool_failure(ProtocolError::internal(format!(
+                "the controller answered a private desktop's start with {other:?}"
+            )))),
             Err(error) => {
                 *self.controller.lock().await = None;
-                Ok(crate::result::transport_failure(error))
+                Err(crate::result::transport_failure(error))
+            }
+        }
+    }
+
+    /// Ends a private desktop stood up for a request that then failed. A
+    /// desktop this cannot end is left to the controller's idle timeout.
+    async fn end_unclaimed_desktop(&self, desktop_id: DesktopId) {
+        let end = ClientMessage::EndDesktop {
+            request_id: self.next_controller_request_id(),
+            request: EndDesktopRequest { desktop_id },
+        };
+        let ended = match self.controller().await {
+            Ok(controller) => controller.request(end).await,
+            Err(error) => Err(error),
+        };
+        match ended {
+            Ok(ServerMessage::DesktopEnded { .. }) => {}
+            Ok(ServerMessage::Error { error, .. }) => eprintln!(
+                "waldo-mcp: private desktop {} was left running: {}",
+                desktop_id.get(),
+                error.message
+            ),
+            Ok(_) => {}
+            Err(error) => {
+                *self.controller.lock().await = None;
+                eprintln!(
+                    "waldo-mcp: private desktop {} was left running: {error}",
+                    desktop_id.get()
+                );
             }
         }
     }
@@ -178,6 +518,22 @@ impl McpServer {
     }
 }
 
+/// Honours `notifications/cancelled` for a call still being served: the
+/// call is told, and its response is never sent. A cancellation naming no
+/// such call is ignored, as the protocol directs.
+fn cancel(params: Option<&Value>, in_flight: &mut HashMap<String, InFlight>) {
+    let Some(request_id) = params.and_then(|params| params.get("requestId")) else {
+        return;
+    };
+    if !(request_id.is_string() || request_id.is_i64() || request_id.is_u64()) {
+        return;
+    }
+    if let Some(cancelled) = in_flight.remove(&request_id.to_string()) {
+        // A call that has finished has no receiver left to tell.
+        let _ = cancelled.cancel.send(true);
+    }
+}
+
 fn decode_tool_arguments<T: serde::de::DeserializeOwned>(
     value: Value,
     schema: &str,
@@ -192,69 +548,234 @@ fn decode_tool_arguments<T: serde::de::DeserializeOwned>(
     })
 }
 
-async fn write_response<W>(writer: &mut BufWriter<W>, response: &Value) -> Result<(), McpError>
+/// Checks a listing's parameters. Every listing is served whole in one
+/// page, so the server never issues a cursor and none it is sent is valid.
+fn check_list_params(params: Option<&Value>) -> Result<(), RpcFailure> {
+    match params {
+        None => Ok(()),
+        Some(Value::Object(params)) if params.contains_key("cursor") => Err(
+            RpcFailure::invalid_params("every listing is served whole, so no cursor is valid"),
+        ),
+        Some(Value::Object(_)) => Ok(()),
+        Some(_) => Err(RpcFailure::invalid_params("params must be an object")),
+    }
+}
+
+/// How long responses made before stdin closed may take to reach a client
+/// that has stopped reading, before the server exits without them.
+const SHUTDOWN_DRAIN: Duration = Duration::from_secs(2);
+
+/// Hands a response to the writer. The writer outlives every sender, so a
+/// response is lost here only once the writer has failed, which the run
+/// loop reports.
+fn queue(responses: &mpsc::UnboundedSender<Value>, response: Value) {
+    let _ = responses.send(response);
+}
+
+/// Writes each response as one line, in the order they were queued, until
+/// every sender is gone.
+async fn write_responses<W>(
+    writer: &mut BufWriter<W>,
+    mut responses: mpsc::UnboundedReceiver<Value>,
+) -> Result<(), McpError>
 where
     W: AsyncWrite + Unpin,
 {
-    writer.write_all(&serde_json::to_vec(response)?).await?;
-    writer.write_all(b"\n").await?;
-    writer.flush().await?;
+    while let Some(response) = responses.recv().await {
+        writer.write_all(&serde_json::to_vec(&response)?).await?;
+        writer.write_all(b"\n").await?;
+        writer.flush().await?;
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::Value;
+    use serde_json::{Value, json};
 
     use super::McpServer;
 
-    #[tokio::test]
-    async fn stdio_negotiates_and_lists_tools_without_a_controller() {
-        let (mut client_write, server_read) = tokio::io::duplex(16 * 1024);
-        let (server_write, mut client_read) = tokio::io::duplex(128 * 1024);
+    /// Sends each line, closes stdin, and returns every response the server
+    /// wrote, in order.
+    async fn exchange(lines: &[Value]) -> Vec<Value> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (mut client_write, server_read) = tokio::io::duplex(64 * 1024);
+        let (server_write, mut client_read) = tokio::io::duplex(256 * 1024);
         let server = McpServer::new("/controller-is-not-needed");
         let task = tokio::spawn(async move { server.run(server_read, server_write).await });
-
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        client_write
-            .write_all(
-                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n",
-            )
-            .await
-            .unwrap();
+        for line in lines {
+            client_write
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .unwrap();
+        }
         drop(client_write);
+        task.await.unwrap().unwrap();
 
-        let mut lines = BufReader::new(&mut client_read).lines();
-        let first: Value =
-            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-        let second: Value =
-            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-        let initialized = [&first, &second]
-            .into_iter()
-            .find(|response| response["id"] == 1)
-            .unwrap();
-        let listed = [&first, &second]
-            .into_iter()
-            .find(|response| response["id"] == 2)
-            .unwrap();
+        let mut responses = Vec::new();
+        let mut reader = BufReader::new(&mut client_read).lines();
+        while let Some(line) = reader.next_line().await.unwrap() {
+            responses.push(serde_json::from_str(&line).unwrap());
+        }
+        responses
+    }
+
+    fn modern_meta() -> Value {
+        json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1"}
+        })
+    }
+
+    fn initialize(id: u64) -> Value {
+        json!({"jsonrpc": "2.0", "id": id, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "1"}
+        }})
+    }
+
+    fn initialized() -> Value {
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    }
+
+    #[tokio::test]
+    async fn stdio_negotiates_and_lists_tools_without_a_controller() {
+        let responses = exchange(&[
+            initialize(1),
+            initialized(),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        ])
+        .await;
+        let [initialized, listed] = responses.as_slice() else {
+            panic!("{responses:?}");
+        };
 
         assert_eq!(initialized["result"]["protocolVersion"], "2025-06-18");
         let instructions = initialized["result"]["instructions"].as_str().unwrap();
-        assert!(instructions.contains("answers only for the desktop queried"));
-        // These two sentences are held whole: each clause is a fact a
-        // plugin-less client has from nowhere else, and the text has little
-        // room left, so a cut for room must not take one unnoticed.
-        assert!(instructions.contains(
-            "The program's `HOME` is the desktop's own, empty, deleted with it and without the operator's settings or logins: reach their files by full path and save what must last outside it."
-        ));
-        assert!(instructions.contains(
-            "Where your private desktop cannot serve the task — its request fails with the reason, it lacks X11, or the task needs those settings or logins — tell the operator what Waldo reported, and act on the live desktop only on their word, because input there takes over their pointer, keyboard focus and clipboard."
-        ));
-        assert!(instructions.contains("on the new, empty desktop launch again"));
-        assert!(instructions.contains("try the old one as `existing`"));
-        assert!(instructions.contains("that answers `unknown_desktop`, it ended"));
+        assert!(instructions.contains("load the desktop-control skill"));
         assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 4);
-        task.await.unwrap().unwrap();
+        assert!(listed["result"].get("resultType").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_modern_client_discovers_lists_and_calls_without_a_handshake() {
+        let responses = exchange(&[
+            json!({"jsonrpc": "2.0", "id": "d", "method": "server/discover", "params": {"_meta": modern_meta()}}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {"_meta": modern_meta()}}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "ping", "params": {"_meta": modern_meta()}}),
+        ])
+        .await;
+        let [discovered, listed, pinged] = responses.as_slice() else {
+            panic!("{responses:?}");
+        };
+
+        assert_eq!(discovered["id"], "d");
+        assert_eq!(
+            discovered["result"]["supportedVersions"],
+            json!(["2026-07-28"])
+        );
+        let instructions = discovered["result"]["instructions"].as_str().unwrap();
+        assert!(instructions.contains("load the desktop-control skill"));
+        assert_eq!(listed["result"]["resultType"], "complete");
+        assert_eq!(listed["result"]["cacheScope"], "public");
+        assert!(listed["result"]["ttlMs"].as_u64().is_some());
+        assert_eq!(
+            listed["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            "waldo"
+        );
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 4);
+        // 2026-07-28 has no ping.
+        assert_eq!(pinged["error"]["code"], -32601);
+    }
+
+    #[tokio::test]
+    async fn a_modern_request_must_carry_a_spoken_version_and_capabilities() {
+        let mut no_capabilities = modern_meta();
+        no_capabilities
+            .as_object_mut()
+            .unwrap()
+            .remove("io.modelcontextprotocol/clientCapabilities");
+        let mut older = modern_meta();
+        older["io.modelcontextprotocol/protocolVersion"] = json!("2025-11-25");
+        let responses = exchange(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {}}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "server/discover", "params": {"_meta": no_capabilities}}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {"_meta": older}}),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"_meta": modern_meta(), "name": "click"}}),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"_meta": modern_meta(), "name": "stop", "arguments": []}}),
+        ])
+        .await;
+        let codes: Vec<_> = responses
+            .iter()
+            .map(|response| response["error"]["code"].as_i64().unwrap())
+            .collect();
+
+        assert_eq!(codes, [-32602, -32602, -32022, -32602, -32602]);
+        assert_eq!(
+            responses[2]["error"]["data"],
+            json!({"supported": ["2026-07-28"], "requested": "2025-11-25"})
+        );
+    }
+
+    #[tokio::test]
+    async fn earlier_revisions_serve_tools_only_once_the_handshake_completes() {
+        let responses = exchange(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "stop"}}),
+            json!({"jsonrpc": "2.0", "id": 10, "method": "resources/list"}),
+            initialize(4),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "tools/list"}),
+            initialized(),
+            initialize(6),
+            json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}),
+            json!({"jsonrpc": "2.0", "id": 8, "method": "prompts/list"}),
+            json!({"jsonrpc": "2.0", "id": 9, "method": "resources/read", "params": {"uri": "skill://desktop-control/SKILL.md"}}),
+        ])
+        .await;
+        let outcome = |id: u64| {
+            let response = responses
+                .iter()
+                .find(|response| response["id"] == id)
+                .unwrap_or_else(|| panic!("no response to {id}: {responses:?}"));
+            response["error"]["code"].as_i64().unwrap_or(0)
+        };
+
+        assert_eq!(outcome(1), 0);
+        assert_eq!(outcome(2), -32602);
+        assert_eq!(outcome(3), -32602);
+        assert_eq!(outcome(10), -32602);
+        assert_eq!(outcome(4), 0);
+        assert_eq!(outcome(5), -32602);
+        assert_eq!(outcome(6), -32600);
+        assert_eq!(outcome(7), 0);
+        assert_eq!(outcome(8), -32601);
+        assert_eq!(outcome(9), 0);
+        assert_eq!(responses.len(), 10, "{responses:?}");
+    }
+
+    #[tokio::test]
+    async fn parameters_that_are_not_structured_are_refused_not_ignored() {
+        let responses = exchange(&[
+            initialize(1),
+            initialized(),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "ping", "params": true}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": "invalid"}),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": []}),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {"cursor": "next"}}),
+            json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": 7}),
+            json!({"jsonrpc": "2.0", "id": 6, "method": "tools/list"}),
+        ])
+        .await;
+        let codes: Vec<_> = responses[1..]
+            .iter()
+            .map(|response| response["error"]["code"].as_i64().unwrap_or(0))
+            .collect();
+
+        assert_eq!(codes, [-32600, -32600, -32602, -32602, 0]);
     }
 
     #[tokio::test]
@@ -308,5 +829,37 @@ mod tests {
         assert_eq!(response["error"]["code"], -32600);
         assert!(response.get("result").is_none());
         task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_listing_takes_no_cursor_and_object_params_only() {
+        assert!(super::check_list_params(None).is_ok());
+        assert!(super::check_list_params(Some(&json!({"_meta": {}}))).is_ok());
+        for params in [json!({"cursor": "next"}), json!("invalid"), json!([1])] {
+            assert_eq!(
+                super::check_list_params(Some(&params)).unwrap_err().code,
+                -32602
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_malformed_initialized_notification_leaves_the_handshake_open() {
+        let responses = exchange(&[
+            initialize(1),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": 7}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
+        ])
+        .await;
+        let [_, refused, listed] = responses.as_slice() else {
+            panic!("{responses:?}");
+        };
+
+        assert_eq!(refused["id"], 2);
+        assert_eq!(refused["error"]["code"], -32602);
+        assert_eq!(listed["id"], 3);
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 4);
     }
 }

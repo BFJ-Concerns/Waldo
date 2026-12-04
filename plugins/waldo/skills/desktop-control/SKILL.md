@@ -40,18 +40,21 @@ its path in place of `SKILL.md` in this skill's URI.
 ## Naming the desktop
 
 Query and Observe say which desktop they mean in a `desktop` field. Name it in
-every one, so that which desktop a request reaches never rests on a default:
+every one, so that which desktop a request reaches never rests on a default: a
+request with no `desktop` is taken as `private`, and can start a desktop.
 
-- `{"type":"private"}` is your private desktop. The first request that names
-  it starts the desktop; later ones find it as you left it, unless it has
-  ended (*When your private desktop ends*).
+- `{"type":"private"}` starts your private desktop. Send it once, in the Query
+  that opens the task, and keep the `desktop_id` in its result: that number is
+  how you name the desktop from then on. Do not send `private` again while
+  that desktop serves you. Depending on how your client connects to Waldo, a
+  second `private` reaches the same desktop or starts another, empty one, and
+  nothing in the request lets you choose which.
+- `{"type":"existing","desktop_id":7}` is a desktop by its `desktop_id`: your
+  private desktop in every request after the one that started it, and a
+  desktop the operator points you to. It never starts one, and
+  `unknown_desktop` means that desktop has ended (*When your private desktop
+  ends*).
 - `{"type":"live"}` is the operator's live desktop.
-- `{"type":"existing","desktop_id":7}` is a desktop by the `desktop_id` a
-  Query reported. It never starts one, and `unknown_desktop` means that
-  desktop has ended. A private desktop belongs to the connection that started
-  it, so if your connection to Waldo was replaced mid-task, `private` would
-  start a second, empty desktop: find the first in Query's `desktops` and
-  return to it this way. It also reads a desktop the operator points you to.
 
 Act names no desktop: a batch runs on the desktop its observation was taken
 on. Every Query result and observation carries the `desktop_id` it describes.
@@ -81,29 +84,31 @@ A private desktop can end while the task still needs it: its compositor can
 stop, the operator can end it, or Waldo ends it after a long time unused.
 Everything launched in it ends with it. You find out in one of two ways:
 
-- **A refusal.** A request naming `private` fails with `unknown_desktop`, or
-  with a retryable `backend_failure`.
-- **A different `desktop_id`, and no refusal.** A request naming `private`
-  has started a new, empty desktop and succeeded, and an Act citing an
-  observation of the old desktop fails with `stale_observation`.
+- **A refusal.** A request naming the desktop by its `desktop_id` answers
+  `unknown_desktop`, or one sent just as the compositor stops fails with a
+  retryable `backend_failure`: repeat that one.
+- **A stale Act.** An Act names no desktop, so it fails as ordinary
+  staleness does, with `stale_observation`; when the Observe you send next
+  answers `unknown_desktop`, the desktop has ended rather than changed.
 
-So keep the `desktop_id` you are working on, and compare it with the
-`desktop_id` of every Query result and observation of `private`. On either
-sign, read `references/private-desktop-ended.md` before your next request:
-it says how long to repeat a refused request, how to tell an ended desktop
-from a replaced connection, and how to carry on on a new desktop. Whatever
-it leads to, two things hold. The task does not move to the live desktop.
-And an act that would happen a second time if repeated — a form submitted, a
-message sent, an order placed — is not sent again on a guess when the
-desktop ended before anything showed whether it took effect.
+On either sign, read `references/private-desktop-ended.md` before your next
+request: it says how to start a new private desktop, how long to repeat a
+refused Query, and how to carry on there. Whatever it leads to, two things
+hold. The task does not move to the live desktop. And an act that would
+happen a second time if repeated — a form submitted, a message sent, an
+order placed — is not sent again on a guess when the desktop ended before
+anything showed whether it took effect.
 
 ## Control loop
 
 1. Query the desktop for its outputs, windows, focus, capability limits and
-   lease state: `{"include_windows":true,"desktop":{"type":"private"}}`
-   returns the `desktop_id`, the output identifiers, and the window
-   identifiers and per-window `capture` availability the later steps rely on;
-   for the live desktop it is
+   lease state. `{"include_windows":true,"desktop":{"type":"private"}}`
+   starts your private desktop and returns its `desktop_id`, the output
+   identifiers, and the window identifiers and per-window `capture`
+   availability the later steps rely on. A later Query of that desktop names
+   it by the `desktop_id`,
+   `{"include_windows":true,"desktop":{"type":"existing","desktop_id":7}}`,
+   and for the live desktop it is
    `{"include_windows":true,"desktop":{"type":"live"}}`. When the private
    Query fails, *When your private desktop cannot serve the task* says what
    follows. Every tool takes its request as this bare JSON object; there is
@@ -113,9 +118,9 @@ desktop ended before anything showed whether it took effect.
 2. On a private desktop, launch the applications the task needs (below): it
    starts empty.
 3. Observe the relevant output, visible foreground window or region:
-   `{"source":{"type":"output","output_id":"DP-1"},"include_accessibility":true,"desktop":{"type":"private"}}`.
+   `{"source":{"type":"output","output_id":"DP-1"},"include_accessibility":true,"desktop":{"type":"existing","desktop_id":7}}`.
    A region of an output is
-   `{"source":{"type":"region","output_id":"DP-1","region":{"origin":{"x":0,"y":0},"width":800,"height":600}},"include_accessibility":false,"desktop":{"type":"private"}}`,
+   `{"source":{"type":"region","output_id":"DP-1","region":{"origin":{"x":0,"y":0},"width":800,"height":600}},"include_accessibility":false,"desktop":{"type":"existing","desktop_id":7}}`,
    and a visible foreground window whose Query `capture` is available is
    `{"source":{"type":"window","window_id":"16"},"include_accessibility":true,"desktop":{"type":"live"}}`.
    Accessibility element handles exist only in an observation taken with

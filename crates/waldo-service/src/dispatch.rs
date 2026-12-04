@@ -1,7 +1,8 @@
 use waldo_controller::LeaseError;
 use waldo_protocol::{
     ClientMessage, ConnectionId, DesktopKind, EndDesktopResult, ErrorCode, HandoverResult,
-    ProtocolError, QueryResult, ReleasedSession, RequestId, ServerMessage, StopResult,
+    ProtocolError, QueryResult, ReleasedSession, RequestId, ServerMessage, StartDesktopResult,
+    StopResult,
 };
 
 use crate::{
@@ -172,6 +173,17 @@ pub(crate) async fn dispatch(
             ServerMessage::Desktops {
                 request_id,
                 desktops,
+            }
+        }
+        ClientMessage::StartDesktop { .. } => {
+            match state.start_private_desktop(connection_id).await {
+                Ok(desktop) => ServerMessage::DesktopStarted {
+                    request_id,
+                    result: StartDesktopResult {
+                        desktop_id: desktop.id,
+                    },
+                },
+                Err(error) => error_response(request_id, error),
             }
         }
         ClientMessage::EndDesktop { request, .. } => {
