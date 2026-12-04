@@ -11,6 +11,10 @@ description = "Where one desktop's Wayland, Niri and D-Bus services are reached.
 [lib]
 path = "src/lib.rs"
 
+[features]
+# A compositor tests script by hand, for clients' set-up waits.
+scripted-compositor = []
+
 [dependencies]
 nix.workspace = true
 wayland-client.workspace = true

@@ -27,6 +27,8 @@ use std::{
 use nix::sys::socket::{AddressFamily, SockFlag, SockType, UnixAddr, connect, socket};
 use wayland_client::Connection;
 
+#[cfg(feature = "scripted-compositor")]
+pub mod scripted_compositor;
 pub mod wayland_wait;
 mod x11;
 mod x11_deadline;
