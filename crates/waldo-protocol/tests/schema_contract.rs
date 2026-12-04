@@ -186,6 +186,7 @@ fn published_schema_names_every_top_level_operation() {
             "stop",
             "handover",
             "list_desktops",
+            "start_desktop",
             "end_desktop",
             "prepare_launch",
         ]
@@ -200,6 +201,7 @@ fn published_schema_names_every_top_level_operation() {
             "stopped",
             "handed_over",
             "desktops",
+            "desktop_started",
             "desktop_ended",
             "launch_prepared",
             "error",

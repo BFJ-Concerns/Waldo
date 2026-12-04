@@ -110,6 +110,11 @@ pub enum ClientMessage {
     ListDesktops {
         request_id: RequestId,
     },
+    /// Stands up a new private desktop for the caller, whatever private
+    /// desktops it already has.
+    StartDesktop {
+        request_id: RequestId,
+    },
     EndDesktop {
         request_id: RequestId,
         request: EndDesktopRequest,
@@ -131,6 +136,7 @@ impl ClientMessage {
             | Self::Stop { request_id, .. }
             | Self::Handover { request_id, .. }
             | Self::ListDesktops { request_id }
+            | Self::StartDesktop { request_id }
             | Self::EndDesktop { request_id, .. }
             | Self::PrepareLaunch { request_id, .. } => *request_id,
         }
@@ -313,6 +319,12 @@ pub struct HandoverResult {
     pub cleanup_limitation: Option<String>,
 }
 
+/// Result of standing up a private desktop.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+pub struct StartDesktopResult {
+    pub desktop_id: DesktopId,
+}
+
 /// Result of ending a private desktop.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 pub struct EndDesktopResult {
@@ -359,6 +371,10 @@ pub enum ServerMessage {
         request_id: RequestId,
         desktops: Vec<DesktopState>,
     },
+    DesktopStarted {
+        request_id: RequestId,
+        result: StartDesktopResult,
+    },
     DesktopEnded {
         request_id: RequestId,
         result: EndDesktopResult,
@@ -384,6 +400,7 @@ impl ServerMessage {
             | Self::Stopped { request_id, .. }
             | Self::HandedOver { request_id, .. }
             | Self::Desktops { request_id, .. }
+            | Self::DesktopStarted { request_id, .. }
             | Self::DesktopEnded { request_id, .. }
             | Self::LaunchPrepared { request_id, .. } => Some(*request_id),
             Self::Error { request_id, .. } => *request_id,
