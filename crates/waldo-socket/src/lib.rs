@@ -654,8 +654,10 @@ mod tests {
             let mut byte = [0];
             assert_eq!(stream.read(&mut byte).await.unwrap(), 0);
         });
+        // A minute is the most a client may be held by a controller that
+        // stopped part-way through its reply.
         let result = tokio::time::timeout(
-            super::HELLO_TIMEOUT + std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(60),
             super::PipelinedControllerClient::connect(&path, ClientId::new("silent-test").unwrap()),
         )
         .await;
@@ -680,7 +682,11 @@ mod tests {
         let peer = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let hello: ClientMessage = read_message(&mut stream).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(2_200)).await;
+            // A cold check starts a scope and a session bus within ten
+            // seconds each, then makes two D-Bus calls it allows five
+            // seconds each. The clock runs on its own from here.
+            tokio::time::pause();
+            tokio::time::sleep(Duration::from_secs(30)).await;
             write_message(
                 &mut stream,
                 &ServerMessage::Connected {

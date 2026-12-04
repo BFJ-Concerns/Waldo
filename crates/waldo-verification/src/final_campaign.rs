@@ -131,6 +131,7 @@ struct CorpusDocument {
 struct LogicalTargets {
     boundary_a: (f64, f64),
     boundary_b: (f64, f64),
+    surface_origin: (f64, f64),
     surface_scale: (f64, f64),
     drag_from: (f64, f64),
     drag_to: (f64, f64),
@@ -171,8 +172,12 @@ pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error:
         .map(admission_cell)
         .collect::<Vec<_>>();
 
+    let gtk = admission
+        .toolkits
+        .iter()
+        .find(|toolkit| toolkit.toolkit == FixtureToolkit::Gtk);
     if !options.skip_legacy {
-        run_legacy_circuits(&options, &evidence, &mut cells)?;
+        run_legacy_circuits(&options, &evidence, &mut cells, gtk)?;
     }
 
     let runtime_options = outside_in::Options {
@@ -192,15 +197,9 @@ pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error:
             .toolkits
             .iter()
             .find(|toolkit| toolkit.toolkit == spec.toolkit);
-        if !preflight.is_some_and(|toolkit| toolkit.admitted()) {
-            cells.push(CampaignCell {
-                id: format!("toolkit-{}-journey", spec.name),
-                action_families: toolkit_families(spec),
-                outcome: CampaignOutcome::Unavailable,
-                reason: Some(preflight_reason(preflight)),
-                final_consumers: toolkit_consumers(spec.name),
-                evidence: vec![format!("admission/toolkits/{}/result.json", spec.name)],
-            });
+        let mut cell = toolkit_journey_cell(spec, preflight);
+        if cell.reason.is_some() {
+            cells.push(cell);
             continue;
         }
 
@@ -231,43 +230,33 @@ pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error:
                     format!("toolkits/{}/window-focus-response.json", spec.name),
                     format!("toolkits/{}/workspace-focus-response.json", spec.name),
                 ];
-                cells.push(CampaignCell {
-                    id: format!("toolkit-{}-journey", spec.name),
-                    action_families: toolkit_families(spec),
-                    outcome: if passed {
-                        CampaignOutcome::Passed
-                    } else {
-                        CampaignOutcome::Failed
-                    },
-                    reason: (!passed).then(|| {
-                        "one or more action families lacked distinctive application/compositor evidence"
-                            .to_owned()
-                    }),
-                    final_consumers: toolkit_consumers(spec.name),
-                    evidence: evidence_paths,
+                cell.outcome = if passed {
+                    CampaignOutcome::Passed
+                } else {
+                    CampaignOutcome::Failed
+                };
+                cell.reason = (!passed).then(|| {
+                    "one or more action families lacked distinctive application/compositor evidence"
+                        .to_owned()
                 });
+                cell.evidence = evidence_paths;
             }
             Err(error) => {
                 let failure = format!("failures/toolkit-{}.json", spec.name);
                 harness
                     .evidence()
                     .write_json(&failure, &json!({"error": error.to_string()}))?;
-                cells.push(CampaignCell {
-                    id: format!("toolkit-{}-journey", spec.name),
-                    action_families: toolkit_families(spec),
-                    outcome: CampaignOutcome::Failed,
-                    reason: Some(error.to_string()),
-                    final_consumers: toolkit_consumers(spec.name),
-                    evidence: vec![failure],
-                });
+                cell.outcome = CampaignOutcome::Failed;
+                cell.reason = Some(error.to_string());
+                cell.evidence = vec![failure];
             }
         }
+        cells.push(cell);
     }
 
-    let (coherent_cell, coherent_act) = coherent_act_cell(&options, &mut harness, &admission)?;
-    if let Some(evidence) = &coherent_act {
-        fixture_processes_removed &= evidence.fixture_process_removed;
-    }
+    let (coherent_cell, coherent_act, coherent_fixture_removed) =
+        coherent_act_cell(&options, &mut harness, gtk)?;
+    fixture_processes_removed &= coherent_fixture_removed;
     cells.push(coherent_cell);
 
     let (runtime_identity, controller_runtime_removed) = harness.shutdown()?;
@@ -331,6 +320,7 @@ fn run_legacy_circuits(
     options: &Options,
     evidence: &PrivateRoot,
     cells: &mut Vec<CampaignCell>,
+    gtk: Option<&toolkit_preflight::ToolkitPreflight>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let circuits = [
         (
@@ -353,6 +343,18 @@ fn run_legacy_circuits(
         ),
     ];
     for (name, fixture, seed, clipboard) in circuits {
+        let mut cell = CampaignCell {
+            id: format!("legacy-{name}"),
+            action_families: vec![name.to_owned()],
+            outcome: CampaignOutcome::Unavailable,
+            reason: None,
+            final_consumers: vec!["independent outside-in application oracle".to_owned()],
+            evidence: Vec::new(),
+        };
+        if mark_unavailable(&mut cell, gtk, "gtk") {
+            cells.push(cell);
+            continue;
+        }
         let relative = format!("legacy/{name}");
         let run_options = outside_in::Options {
             evidence_directory: options.evidence_directory.join(&relative),
@@ -372,35 +374,24 @@ fn run_legacy_circuits(
             outside_in::run(run_options).map(|summary| summary.failures())
         };
         match result {
-            Ok(failures) if failures.is_empty() => cells.push(CampaignCell {
-                id: format!("legacy-{name}"),
-                action_families: vec![name.to_owned()],
-                outcome: CampaignOutcome::Passed,
-                reason: None,
-                final_consumers: vec!["independent outside-in application oracle".to_owned()],
-                evidence: vec![format!("{relative}/summary.json")],
-            }),
-            Ok(failures) => cells.push(CampaignCell {
-                id: format!("legacy-{name}"),
-                action_families: vec![name.to_owned()],
-                outcome: CampaignOutcome::Failed,
-                reason: Some(format!("checks not passed: {}", failures.join("; "))),
-                final_consumers: vec!["independent outside-in application oracle".to_owned()],
-                evidence: vec![format!("{relative}/summary.json")],
-            }),
+            Ok(failures) => {
+                cell.evidence.push(format!("{relative}/summary.json"));
+                if failures.is_empty() {
+                    cell.outcome = CampaignOutcome::Passed;
+                } else {
+                    cell.outcome = CampaignOutcome::Failed;
+                    cell.reason = Some(format!("checks not passed: {}", failures.join("; ")));
+                }
+            }
             Err(error) => {
                 let failure = format!("failures/legacy-{name}.json");
                 evidence.write_json(&failure, &json!({"error": error.to_string()}))?;
-                cells.push(CampaignCell {
-                    id: format!("legacy-{name}"),
-                    action_families: vec![name.to_owned()],
-                    outcome: CampaignOutcome::Failed,
-                    reason: Some(error.to_string()),
-                    final_consumers: vec!["independent outside-in application oracle".to_owned()],
-                    evidence: vec![failure],
-                });
+                cell.outcome = CampaignOutcome::Failed;
+                cell.reason = Some(error.to_string());
+                cell.evidence.push(failure);
             }
         }
+        cells.push(cell);
     }
     Ok(())
 }
@@ -569,25 +560,53 @@ fn run_compositor_actions(
     Ok((window_response, workspace_response))
 }
 
-fn preflight_reason(preflight: Option<&toolkit_preflight::ToolkitPreflight>) -> String {
-    preflight
-        .and_then(|toolkit| toolkit.limitation.clone())
-        .unwrap_or_else(|| "fixture did not pass exact-candidate admission".to_owned())
+fn mark_unavailable(
+    cell: &mut CampaignCell,
+    preflight: Option<&toolkit_preflight::ToolkitPreflight>,
+    name: &str,
+) -> bool {
+    if preflight.is_some_and(|toolkit| toolkit.admitted()) {
+        return false;
+    }
+    cell.outcome = CampaignOutcome::Unavailable;
+    cell.reason = Some(
+        preflight
+            .and_then(|toolkit| toolkit.limitation.clone())
+            .unwrap_or_else(|| "fixture did not pass exact-candidate admission".to_owned()),
+    );
+    cell.evidence = vec![format!("admission/toolkits/{name}/result.json")];
+    true
 }
 
-fn coherent_act_cell(
-    options: &Options,
-    harness: &mut RuntimeHarness,
-    admission: &toolkit_preflight::PreflightSummary,
-) -> Result<(CampaignCell, Option<CoherentActEvidence>), Box<dyn std::error::Error>> {
-    let spec = SPECS
-        .into_iter()
-        .find(|spec| spec.toolkit == FixtureToolkit::Gtk)
-        .expect("the coherent Act has a GTK fixture");
-    let preflight = admission
-        .toolkits
-        .iter()
-        .find(|toolkit| toolkit.toolkit == spec.toolkit);
+pub(crate) fn toolkit_journey_cell(
+    spec: FixtureSpec,
+    preflight: Option<&toolkit_preflight::ToolkitPreflight>,
+) -> CampaignCell {
+    let mut cell = CampaignCell {
+        id: format!("toolkit-{}-journey", spec.name),
+        action_families: toolkit_families(spec),
+        outcome: CampaignOutcome::Unavailable,
+        reason: None,
+        final_consumers: toolkit_consumers(spec.name),
+        evidence: Vec::new(),
+    };
+    mark_unavailable(&mut cell, preflight, spec.name);
+    cell
+}
+
+fn coherent_act_verdict(evidence: &CoherentActEvidence) -> bool {
+    evidence.pointer_move_distinctive
+        && evidence.drag_distinctive
+        && evidence.click_distinctive
+        && evidence.text_distinctive
+        && evidence.wait_process_exited
+        && evidence.capture_returned
+        && evidence.screenshot_changed
+        && evidence.ordered_receipts
+        && evidence.fixture_process_removed
+}
+
+fn coherent_act_candidate(gtk: Option<&toolkit_preflight::ToolkitPreflight>) -> CampaignCell {
     let mut cell = CampaignCell {
         id: "coherent-act".to_owned(),
         action_families: [
@@ -609,31 +628,59 @@ fn coherent_act_cell(
         ]
         .map(str::to_owned)
         .to_vec(),
-        evidence: vec![format!("admission/toolkits/{}/result.json", spec.name)],
+        evidence: Vec::new(),
     };
-    if !preflight.is_some_and(|toolkit| toolkit.admitted()) {
-        cell.reason = Some(preflight_reason(preflight));
-        return Ok((cell, None));
+    mark_unavailable(&mut cell, gtk, "gtk");
+    cell
+}
+
+fn coherent_act_cell(
+    options: &Options,
+    harness: &mut RuntimeHarness,
+    gtk: Option<&toolkit_preflight::ToolkitPreflight>,
+) -> Result<(CampaignCell, Option<CoherentActEvidence>, bool), Box<dyn std::error::Error>> {
+    let mut cell = coherent_act_candidate(gtk);
+    if cell.reason.is_some() {
+        return Ok((cell, None, true));
     }
 
-    match run_coherent_act(options, harness, spec) {
+    let spec = SPECS
+        .into_iter()
+        .find(|spec| spec.toolkit == FixtureToolkit::Gtk)
+        .expect("the coherent Act has a GTK fixture");
+    let seed = options.seed.wrapping_add(0x2000);
+    let paths = fixture_paths(harness.scratch(), "coherent", spec.name)?;
+    let mut fixture_removed = true;
+    let result = launch_fixture(options, spec, seed, &paths).and_then(|mut fixture| {
+        let pid = fixture.0.id();
+        let mut result = run_coherent_act(options, harness, seed, &paths);
+        let termination = fixture.terminate_checked();
+        fixture_removed = termination.is_ok() && !Path::new("/proc").join(pid.to_string()).exists();
+        if let Ok(evidence) = &mut result {
+            evidence.fixture_process_removed = fixture_removed;
+        }
+        if let Err(error) = termination {
+            let error = match result {
+                Ok(_) => format!("could not terminate the coherent Act fixture: {error}"),
+                Err(run) => format!("{run}; could not terminate the coherent Act fixture: {error}"),
+            };
+            return Err(error.into());
+        }
+        result
+    });
+    match result {
         Ok(evidence) => {
-            let passed = evidence.pointer_move_distinctive
-                && evidence.drag_distinctive
-                && evidence.click_distinctive
-                && evidence.text_distinctive
-                && evidence.wait_process_exited
-                && evidence.capture_returned
-                && evidence.screenshot_changed
-                && evidence.ordered_receipts;
+            harness
+                .evidence()
+                .write_json("coherent-act/result.json", &evidence)?;
+            let passed = coherent_act_verdict(&evidence);
             cell.outcome = if passed {
                 CampaignOutcome::Passed
             } else {
                 CampaignOutcome::Failed
             };
             cell.reason = (!passed).then(|| {
-                "the coherent Act lacked at least one distinctive final-consumer discriminator"
-                    .to_owned()
+                "the coherent Act lacked final-consumer or fixture-cleanup evidence".to_owned()
             });
             cell.evidence.extend([
                 evidence.saved_document.clone(),
@@ -642,17 +689,24 @@ fn coherent_act_cell(
                 "coherent-act/act-response.json".to_owned(),
                 "coherent-act/result.json".to_owned(),
             ]);
-            Ok((cell, Some(evidence)))
+            Ok((cell, Some(evidence), fixture_removed))
         }
         Err(error) => {
-            let failure = "failures/coherent-act.json";
-            harness
-                .evidence()
-                .write_json(failure, &json!({"error": error.to_string()}))?;
+            let reason = error.to_string();
+            retain_failed_fixture_oracle(harness.evidence(), "coherent-act", &paths, &reason)?;
             cell.outcome = CampaignOutcome::Failed;
-            cell.reason = Some(error.to_string());
-            cell.evidence.push(failure.to_owned());
-            Ok((cell, None))
+            cell.reason = Some(reason);
+            cell.evidence
+                .push("failures/coherent-act-oracle.json".to_owned());
+            if options
+                .evidence_directory
+                .join("coherent-act/final-state.json")
+                .is_file()
+            {
+                cell.evidence
+                    .push("coherent-act/final-state.json".to_owned());
+            }
+            Ok((cell, None, fixture_removed))
         }
     }
 }
@@ -660,12 +714,9 @@ fn coherent_act_cell(
 fn run_coherent_act(
     options: &Options,
     harness: &mut RuntimeHarness,
-    spec: FixtureSpec,
+    seed: u64,
+    paths: &FixturePaths,
 ) -> Result<CoherentActEvidence, Box<dyn std::error::Error>> {
-    let seed = options.seed.wrapping_add(0x2000);
-    let paths = fixture_paths(harness.scratch(), "coherent", spec.name)?;
-    let mut fixture = launch_fixture(options, spec, seed, &paths)?;
-    let fixture_pid = fixture.0.id();
     let initial = wait_for_fixture_state(&paths.state, |state| state.ready)?;
     focus_niri_window(&initial.descriptor.title)?;
     let directory = harness.evidence().create_directory("coherent-act")?;
@@ -677,7 +728,7 @@ fn run_coherent_act(
         &initial.descriptor.title,
         &directory,
         seed,
-        &paths,
+        paths,
     )?;
 
     let mut wait_process = wait_command().spawn()?;
@@ -730,28 +781,17 @@ fn run_coherent_act(
         state.text_sha256.as_deref() == Some(text_digest.as_str())
             && state.counters.drags >= 1
             && state.counters.entry_clicks >= 1
-    })
-    .or_else(|error| {
-        retain_failed_fixture_oracle(
-            harness.evidence(),
-            "coherent-act",
-            &paths,
-            &error.to_string(),
-        )?;
-        Err(error)
     })?;
+    harness
+        .evidence()
+        .write_json("coherent-act/final-state.json", &state)?;
     let (events, pointer_move_distinctive) =
         wait_for_coherent_move(&paths.events, prior_events, targets)?;
     harness
         .evidence()
-        .write_json("coherent-act/final-state.json", &state)?;
-    harness
-        .evidence()
         .write_json("coherent-act/events.json", &events)?;
-    fixture.terminate_checked()?;
-    let fixture_process_removed = !Path::new("/proc").join(fixture_pid.to_string()).exists();
 
-    let evidence = CoherentActEvidence {
+    Ok(CoherentActEvidence {
         saved_document,
         saved_document_sha256,
         pointer_move_distinctive,
@@ -770,12 +810,8 @@ fn run_coherent_act(
         ordered_receipts: receipts_executed_in_order(&response, 6),
         application_event_count: events.len(),
         final_image_sha256: final_observation.image_digest().to_owned(),
-        fixture_process_removed,
-    };
-    harness
-        .evidence()
-        .write_json("coherent-act/result.json", &evidence)?;
-    Ok(evidence)
+        fixture_process_removed: false,
+    })
 }
 
 fn wait_for_coherent_move(
@@ -797,31 +833,27 @@ fn wait_for_coherent_move(
     }
 }
 
-/// GTK reports surface-local coordinates. Use the drag press as the origin
-/// for the expected offset to the standalone move, in fixture pixels.
+/// GTK's journal uses the painted region as its origin, as do the
+/// target coordinates after conversion from desktop logical pixels.
 fn standalone_move_seen(events: &[FixtureEvent], targets: LogicalTargets) -> bool {
-    let mut events = events.iter();
-    let Some((press_x, press_y)) = events
-        .find(|event| event.control == "interaction-surface" && event.kind == "pointer_pressed")
-        .and_then(|press| press.x.zip(press.y))
-    else {
-        return false;
+    let near = |event: &FixtureEvent, point: (f64, f64)| {
+        let x = (point.0 - targets.surface_origin.0) / targets.surface_scale.0;
+        let y = (point.1 - targets.surface_origin.1) / targets.surface_scale.1;
+        event.x.zip(event.y).is_some_and(|(actual_x, actual_y)| {
+            (actual_x - x).abs() <= 3.0 && (actual_y - y).abs() <= 3.0
+        })
     };
-    if !events.any(|event| event.control == "text-entry" && event.kind == "pointer_pressed") {
-        return false;
-    }
-    let expected_x =
-        press_x + (targets.boundary_a.0 - targets.drag_from.0) / targets.surface_scale.0;
-    let expected_y =
-        press_y + (targets.boundary_a.1 - targets.drag_from.1) / targets.surface_scale.1;
-    // Allow for compositor and fixture rounding at the two positions.
-    events.any(|event| {
-        event.control == "interaction-surface"
-            && matches!(event.kind.as_str(), "pointer_entered" | "pointer_moved")
-            && event.x.zip(event.y).is_some_and(|(x, y)| {
-                (x - expected_x).abs() <= 3.0 && (y - expected_y).abs() <= 3.0
-            })
-    })
+    let mut events = events.iter();
+    let drag_started_at_target = events
+        .find(|event| event.control == "interaction-surface" && event.kind == "pointer_pressed")
+        .is_some_and(|press| near(press, targets.drag_from));
+    drag_started_at_target
+        && events.any(|event| event.control == "text-entry" && event.kind == "pointer_pressed")
+        && events.any(|event| {
+            event.control == "interaction-surface"
+                && matches!(event.kind.as_str(), "pointer_entered" | "pointer_moved")
+                && near(event, targets.boundary_a)
+        })
 }
 
 struct FixturePaths {
@@ -1021,6 +1053,7 @@ fn targets(
     Ok(LogicalTargets {
         boundary_a: logical(min_x + 5, min_y + 5),
         boundary_b: logical(max_x - 5, max_y - 5),
+        surface_origin: (observed_left, observed_top),
         surface_scale: scale,
         drag_from: logical(min_x + width / 3, min_y + height / 2),
         drag_to: logical(min_x + width * 2 / 3, min_y + height / 2 + height / 8),
@@ -1391,7 +1424,10 @@ mod targeting_tests {
         FixtureTargetRect, FixtureToolkit,
     };
 
-    use super::{standalone_move_seen, surface_region, targets};
+    use super::{
+        CoherentActEvidence, coherent_act_candidate, coherent_act_verdict, standalone_move_seen,
+        surface_region, targets,
+    };
     use crate::outside_in::ToolObservation;
 
     fn rect(x: f64, y: f64, width: f64, height: f64) -> FixtureTargetRect {
@@ -1479,6 +1515,50 @@ mod targeting_tests {
 
         journal.last_mut().unwrap().kind = "pointer_moved".to_owned();
         assert!(standalone_move_seen(&journal, planned));
+
+        // Missing either axis is enough to reject a move.
+        journal.last_mut().unwrap().x = Some(10.0);
+        assert!(!standalone_move_seen(&journal, planned));
+        journal.last_mut().unwrap().x = Some(5.0);
+        journal.last_mut().unwrap().y = Some(10.0);
+        assert!(!standalone_move_seen(&journal, planned));
+
+        // A common translation of both the drag and the move is still a miss.
+        journal[0].y = Some(54.0);
+        assert!(!standalone_move_seen(&journal, planned));
+    }
+
+    #[test]
+    fn coherent_act_requires_an_admitted_gtk_fixture() {
+        let cell = coherent_act_candidate(None);
+        assert_eq!(
+            cell.outcome,
+            waldo_verification::CampaignOutcome::Unavailable
+        );
+        assert_eq!(cell.evidence, ["admission/toolkits/gtk/result.json"]);
+        assert!(cell.reason.is_some());
+    }
+
+    #[test]
+    fn a_missing_move_alone_fails_the_coherent_act() {
+        let mut evidence = CoherentActEvidence {
+            saved_document: String::new(),
+            saved_document_sha256: String::new(),
+            pointer_move_distinctive: false,
+            drag_distinctive: true,
+            click_distinctive: true,
+            text_distinctive: true,
+            wait_process_exited: true,
+            capture_returned: true,
+            screenshot_changed: true,
+            ordered_receipts: true,
+            application_event_count: 10,
+            final_image_sha256: String::new(),
+            fixture_process_removed: true,
+        };
+        assert!(!coherent_act_verdict(&evidence));
+        evidence.pointer_move_distinctive = true;
+        assert!(coherent_act_verdict(&evidence));
     }
 
     #[test]

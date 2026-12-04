@@ -421,11 +421,27 @@ mod tests {
         let server = XServer::start(&authority);
         let connect =
             || super::deadline::connect(&server.display, super::X11_OWNER_TIMEOUT).unwrap();
+        // A connection without the cookie is refused by the server itself,
+        // within the same deadline as any other exchange.
         let display = server.display.strip_prefix(':').unwrap();
         let raw =
             std::os::unix::net::UnixStream::connect(format!("/tmp/.X11-unix/X{display}")).unwrap();
         let (stream, _) = x11rb::rust_connection::DefaultStream::from_unix_stream(raw).unwrap();
-        assert!(RustConnection::connect_to_stream(stream, 0).is_err());
+        let stream = waldo_endpoints::X11DeadlineStream::new(
+            stream,
+            std::time::Instant::now() + super::X11_OWNER_TIMEOUT,
+        );
+        let refused = RustConnection::connect_to_stream(stream, 0).err();
+        assert!(
+            matches!(
+                refused,
+                Some(
+                    x11rb::errors::ConnectError::SetupFailed(_)
+                        | x11rb::errors::ConnectError::SetupAuthenticate(_)
+                )
+            ),
+            "{refused:?}"
+        );
 
         let bridge = std::process::id();
         let size = |width, height| Some(LogicalSize { width, height });

@@ -35,9 +35,12 @@ case "$1" in
             list-failure)
                 printf 'Verbindung fehlgeschlagen\n' >&2
                 exit 1 ;;
-            english-failure)
+            empty)
                 printf 'Nothing is copied\n' >&2
                 exit 1 ;;
+            other-failure)
+                printf 'Nothing is copied\n' >&2
+                exit 8 ;;
         esac
         printf 'text/plain\napplication/octet-stream\napplication/x-empty\n'
         ;;
@@ -71,7 +74,7 @@ esac
         &self,
         scenario: &str,
     ) -> Result<Vec<RepresentationEvidence>, Box<dyn std::error::Error>> {
-        clipboard_inventory_with(&self.executable, scenario, || Ok(false))
+        clipboard_inventory_with(&self.executable, scenario)
     }
 
     fn calls(&self) -> Vec<String> {
@@ -84,25 +87,22 @@ esac
 }
 
 #[test]
-fn empty_selection_skips_external_paste() {
+fn empty_selection_queries_offer_metadata_without_reading_a_payload() {
     let fake = FakePaste::new();
-    assert!(
-        clipboard_inventory_with(&fake.executable, "empty", || Ok(true))
-            .unwrap()
-            .is_empty()
-    );
-    assert!(!fake.root.path().join("calls").exists());
+    assert!(fake.inventory("empty").unwrap().is_empty());
+    assert_eq!(fake.calls(), ["--list-types"]);
 }
 
 #[test]
-fn failed_selection_probe_is_not_an_empty_clipboard() {
-    let fake = FakePaste::new();
-    let error = clipboard_inventory_with(&fake.executable, "unknown", || {
-        Err("the compositor disconnected".into())
-    })
-    .unwrap_err();
-    assert_eq!(error.to_string(), "the compositor disconnected");
-    assert!(!fake.root.path().join("calls").exists());
+fn a_probe_that_cannot_launch_reports_the_executable() {
+    let root = PrivateRoot::create_scratch("missing-wl-paste").unwrap();
+    let path = root.path().join("missing-wl-paste");
+    let error = clipboard_inventory_with(&path, "unknown").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("could not run {} --list-types", path.display()))
+    );
 }
 
 #[test]
@@ -142,11 +142,11 @@ fn failed_reads_are_errors_regardless_of_diagnostic_wording() {
     for (scenario, context) in [
         (
             "list-failure",
-            "wl-paste --list-types failed: Verbindung fehlgeschlagen",
+            "wl-paste --list-types failed (exit status: 1): Verbindung fehlgeschlagen",
         ),
         (
-            "english-failure",
-            "wl-paste --list-types failed: Nothing is copied",
+            "other-failure",
+            "wl-paste --list-types failed (exit status: 8): Nothing is copied",
         ),
         (
             "mime-failure",
@@ -156,4 +156,45 @@ fn failed_reads_are_errors_regardless_of_diagnostic_wording() {
         let fake = FakePaste::new();
         assert_eq!(fake.inventory(scenario).unwrap_err().to_string(), context);
     }
+}
+
+#[test]
+fn failure_after_recovery_was_discharged_is_returned_unchanged() {
+    let mut pending: Option<()> = None;
+    let error = after_checks::<()>(Err("an invariant failed".into()), "restore", || {
+        restore_pending(&mut pending, |_| {
+            panic!("the clipboard was already restored")
+        })
+    })
+    .unwrap_err();
+    assert_eq!(error.to_string(), "an invariant failed");
+}
+
+#[test]
+fn failed_recovery_leaves_the_snapshot_available_for_another_attempt() {
+    let mut pending = Some("snapshot");
+    let error = restore_pending(&mut pending, |_| Err("restore failed".into())).unwrap_err();
+    assert_eq!(error.to_string(), "restore failed");
+    assert_eq!(pending, Some("snapshot"));
+
+    restore_pending(&mut pending, |snapshot| {
+        assert_eq!(snapshot, "snapshot");
+        Ok(())
+    })
+    .unwrap();
+    assert!(pending.is_none());
+}
+
+#[test]
+fn cleanup_runs_after_a_guarded_check_fails_and_preserves_both_errors() {
+    let error = after_checks::<()>(
+        Err("the provisional clipboard changed".into()),
+        "clipboard session cleanup",
+        || Err("Stop timed out".into()),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "the provisional clipboard changed; clipboard session cleanup also failed: Stop timed out"
+    );
 }
