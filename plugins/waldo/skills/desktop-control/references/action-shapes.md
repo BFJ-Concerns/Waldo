@@ -80,9 +80,9 @@ and when a handle serves better than a pointer position.
   the guard leaving the new contents in place. One guard exists per
   driving session: a second `clipboard_preserve` while one is active is
   refused, and a batch that preserved without restoring or keeping
-  leaves the guard for the next batch to restore or keep. Waldo serves the
-  offer it puts back itself, so it lasts while `waldod` runs, unless a
-  clipboard manager keeps a copy.
+  leaves the guard for the next batch to restore or keep. What Waldo puts
+  back lasts as long as `references/clipboard-paste.md` says a restored
+  clipboard does.
 
 ## Capture
 

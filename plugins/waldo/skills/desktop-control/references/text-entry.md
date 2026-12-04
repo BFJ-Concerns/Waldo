@@ -94,8 +94,8 @@ says why. After three of its codes `automatic` tries no other route:
   or checked its focus.
 
 Every route checks the focused window, `virtual_keyboard` included: it
-has to be the one the cited observation recorded, as before a pointer or
-key action, and it is read again just before the route sends anything.
+has to be the one the cited observation recorded, as it has for a `key` or
+`key_chord` action, and it is read again just before anything is sent.
 The field is checked by every route that found one, as it was found when
 the action began: `accessibility`, `clipboard_paste`, and `automatic`
 whichever of the three it takes. `virtual_keyboard` named in the action
@@ -104,20 +104,23 @@ window, and `automatic` types with only the window checked where it found
 no field, as in a terminal.
 
 A paste checks the field and the window twice: before it replaces the
-clipboard, and again once its text is on offer, just before it sends the
-paste chord, when it also checks that the clipboard still holds its offer.
-A refusal at the second check comes after the text was on offer, so on the
+clipboard, and again once its text is on offer. Its last checks come in
+this order: it reads the field's caret and selection, asks whether the
+clipboard still holds its offer, and then reads the keyboard layout, the
+field and the window a last time just before it sends the paste chord. A
+refusal at the second check comes after the text was on offer, so on the
 live desktop whatever reads the clipboard at each change may have taken a
-copy. Waldo then puts the earlier clipboard back; where that fails as well,
-the receipt is `indeterminate` with the same code, and
-`references/clipboard-paste.md` covers it.
+copy. Waldo then puts the earlier clipboard back where the clipboard still
+holds its offer, and leaves it to a program that took it in the meantime;
+where putting it back fails, the receipt is `indeterminate` with the same
+code, and `references/clipboard-paste.md` covers it.
 
 None of the text arrived, so sending it again cannot enter it twice: after
 either of the first two, observe again, put focus where the text belongs,
 and send it. Any other code says a route could not run. The message gives
 the cause, and where the action named its route another route may serve.
 
-Two refusals come from the keyboard, for typed text and for a paste's
+Three refusals come from the keyboard, for typed text and for a paste's
 chord alike, and for `key` and `key_chord` actions too:
 
 - `unsupported_capability`, saying the compositor's keymap cannot be used:
@@ -128,9 +131,16 @@ chord alike, and for `key` and `key_chord` actions too:
   `accessibility` route where the field takes it; otherwise tell the
   operator what the message says.
 - `backend_failure`, marked retryable, saying the keyboard layout changed
-  or that the active layout lies outside the keymap: the layout or the
-  keymap changed while Waldo planned the keys, and nothing was sent. Send
-  the action again; it is planned on the layout active then.
+  before key dispatch: the layout or the keymap changed between Waldo
+  planning the keys and sending them, and nothing was sent. Send the action
+  again; it is planned on the layout active then.
+- `backend_failure`, marked retryable, saying the active layout is outside
+  the layouts of the keymap in use: before planning anything, Waldo read
+  the compositor's active layout and found the keymap it holds lacks it,
+  and nothing was sent. They agree again once the compositor sends a
+  keymap that holds the active layout, and until it does, the action meets
+  the same refusal however often it is sent. Send it again after a moment;
+  where the refusal comes back, tell the operator what the message says.
 
 **`indeterminate`** means the text may be in the field. The batch stops
 there, and `automatic` tries no other route. By the `accessibility` route

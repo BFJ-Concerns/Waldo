@@ -87,14 +87,18 @@ path. In applying the rules `SKILL.md` gives:
 - **Settings and logins.** The application starts as on a first run, then
   with whatever earlier launches into the desktop left in the home. Waldo
   also gives the program the desktop's own display, compositor and session
-  bus, and removes the variables that would reach another session's. Every
-  other variable your shell exports reaches the program unchanged, so one
-  naming the application's own profile or configuration would point it at
-  the operator's: launch with it removed, as in `waldo launch <desktop_id>
-  -- env -u <variable> <program>`. A task that needs the operator's
-  settings or logins in the application, where nothing on its command line
-  can point it at them, is one your private desktop cannot serve, which
-  `references/private-desktop-cannot-serve.md` covers.
+  bus, removes the variables that would reach another session's, and
+  removes `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME` and
+  `XDG_STATE_HOME`. Every other variable your shell exports reaches the
+  program unchanged. One naming the application's own profile or
+  configuration therefore points it at the operator's: where the task needs
+  the operator's settings or logins, that is a way to give them; where it
+  does not, launch with the variable removed, as in `waldo launch
+  <desktop_id> -- env -u <variable> <program>`. A task that needs the
+  operator's settings or logins in the application, where neither its
+  command line nor a variable can point it at them, is one your private
+  desktop cannot serve, which `references/private-desktop-cannot-serve.md`
+  covers.
 
 ## X11 programs
 
