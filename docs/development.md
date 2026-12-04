@@ -77,7 +77,11 @@ cargo test -p waldo-service --lib idle_reaper_ends -- --ignored
 
 On a machine without X11 support, add
 `--skip x11_launch_opens_a_window_only_on_its_private_desktop` after
-`--ignored` in the `nested_service` command.
+`--ignored` in the `nested_service` command. On a machine with it, set
+`WALDO_TEST_REQUIRE_PRIVATE_X11=1` for the `nested_service` and
+`private_desktop_failure` commands, as the gate does. Without it, a
+nested Niri that opens no X11 display passes the checks that its
+sockets and locks are removed, having compared nothing.
 
 These checks cover Niri configuration, the accessibility check, runtime
 startup and cleanup, routing and overlapping batches through the daemon,
@@ -85,7 +89,9 @@ X11 launch isolation, Wayland launches without X11, idle expiry through the
 daemon argument, and the end of a desktop whose compositor died. On hosts
 where nested Niri serves X11, the compositor-death test checks that both a
 crashed desktop and its explicitly closed replacement release their X11
-sockets and locks.
+sockets and locks, and the three-desktop test checks the same of the
+desktops whose controller it kills, one of them with an X11 client
+connected.
 
 ## Outside-in verification
 
