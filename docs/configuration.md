@@ -52,12 +52,14 @@ Waldo presses the dead key and then the base key; the character arrives
 only where the receiving application composes dead keys, which not every
 application does. Clipboard paste offers the requested string directly and
 checks the resulting field value where it can read it back. The automatic
-route first tries accessibility text replacement on the element that has
-focus when the action runs. Where that is unavailable, it pastes if it can
-read the field back to confirm the paste, and otherwise types with the
-keyboard, trying the other of the two if the first is unavailable. It stops
-if a route may have entered the text, or if focus moved while the text
-action ran.
+route first tries accessibility text entry on the element that has focus
+when the action runs; every route puts the text at the caret or in place of
+the selection. Where accessibility is unavailable, it pastes if it can read
+the field back to confirm the paste, and otherwise types with the keyboard,
+trying the other of the two if the first is unavailable. It stops if a
+route may have entered the text, and when a route refuses because focus
+moved, because whether the field still had focus could not be read, or
+because the batch was stopped.
 
 ## Installer settings
 
