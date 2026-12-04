@@ -1005,10 +1005,10 @@ impl Controller {
 mod tests {
     use std::{collections::BTreeSet, time::Duration};
 
-    use waldo_protocol::{ConnectionId, DesktopId};
+    use waldo_protocol::{ConnectionId, DesktopId, DesktopKind};
 
     use super::{
-        Controller, DesktopCodes, LeaseEnding, LeaseError, MAX_RETAINED_OBSERVATIONS,
+        Controller, DesktopCodes, DesktopSlot, LeaseEnding, LeaseError, MAX_RETAINED_OBSERVATIONS,
         ObservationGrounding, SessionCleanup,
     };
 
@@ -1070,33 +1070,49 @@ mod tests {
     }
 
     #[test]
-    fn desktops_are_listed_in_the_order_they_were_opened() {
+    fn desktop_codes_vary_between_controllers() {
+        let sequence = || {
+            let mut controller = Controller::new(IDLE_TIMEOUT);
+            let owner = controller.connect();
+            [
+                controller.live_desktop(),
+                controller.open_private_desktop(owner).unwrap(),
+                controller.open_private_desktop(owner).unwrap(),
+            ]
+        };
+        // Three matching draws are vanishingly unlikely across independent runs.
+        assert_ne!(sequence(), sequence());
+    }
+
+    #[test]
+    fn desktops_are_listed_in_opening_order_and_the_first_private_one_is_selected() {
         let mut controller = Controller::new(IDLE_TIMEOUT);
         let owner = controller.connect();
-        let mut opened = vec![controller.live_desktop()];
-        for _ in 0..8 {
-            opened.push(controller.open_private_desktop(owner).unwrap());
-        }
-
+        let live = controller.live_desktop();
+        // Install a fixture whose opening order disagrees with its code order.
+        let later = (0..DesktopId::CODES)
+            .map(|n| DesktopId::from_index(n).unwrap())
+            .find(|id| *id != live)
+            .unwrap();
+        let first = (0..DesktopId::CODES)
+            .map(|n| DesktopId::from_index(n).unwrap())
+            .find(|id| *id != live && *id > later)
+            .unwrap();
+        controller.desktops.insert(
+            first,
+            DesktopSlot::new(1, DesktopKind::Private, Some(owner)),
+        );
+        controller.desktops.insert(
+            later,
+            DesktopSlot::new(2, DesktopKind::Private, Some(owner)),
+        );
         let listed: Vec<_> = controller
             .desktop_states()
             .iter()
             .map(|state| state.id)
             .collect();
-        assert_eq!(listed, opened);
-    }
-
-    #[test]
-    fn a_connections_private_desktop_is_the_first_it_was_given() {
-        for _ in 0..32 {
-            let mut controller = Controller::new(IDLE_TIMEOUT);
-            let owner = controller.connect();
-            let first = controller.open_private_desktop(owner).unwrap();
-            for _ in 0..4 {
-                controller.open_private_desktop(owner).unwrap();
-            }
-            assert_eq!(controller.private_desktop_of(owner), Some(first));
-        }
+        assert_eq!(listed, [live, first, later]);
+        assert_eq!(controller.private_desktop_of(owner), Some(first));
     }
 
     #[test]
@@ -1336,6 +1352,7 @@ mod tests {
         );
 
         let granted = controller.begin_stop(driver).unwrap();
+        assert_eq!(granted.len(), 2);
         assert_eq!(
             granted
                 .iter()

@@ -353,14 +353,22 @@ async fn write_requests<W: AsyncWrite + Unpin>(
     connection: SharedConnection,
 ) {
     let mut failed = connection.lock().await.failed.subscribe();
-    while let Some(request) = requests.recv().await {
+    loop {
+        let request = tokio::select! {
+            biased;
+            _ = failed.wait_for(|failed| *failed) => break,
+            request = requests.recv() => match request {
+                Some(request) => request,
+                None => break,
+            },
+        };
         let request_id = request.message.request_id();
         {
             let mut state = connection.lock().await;
             if let Some(reason) = &state.failure {
                 let reason = TransportError::ConnectionFailed(reason.clone());
                 let _ = request.response.send(Err(reason));
-                continue;
+                break;
             }
             match state.pending.entry(request_id) {
                 std::collections::hash_map::Entry::Occupied(_) => {
@@ -408,12 +416,34 @@ async fn write_requests<W: AsyncWrite + Unpin>(
             }));
         }
         state.fail(reason);
+        break;
+    }
+
+    // Drop the write half even while callers keep their handles. The
+    // controller sees EOF and can release the connection's driving lease.
+    drop(writer);
+    requests.close();
+    let reason = {
+        let mut state = connection.lock().await;
+        state.fail("controller request channel closed".into());
+        state.failure.clone().expect("the connection has failed")
+    };
+    while let Some(request) = requests.recv().await {
+        let _ = request
+            .response
+            .send(Err(TransportError::ConnectionFailed(reason.clone())));
     }
 }
 
 async fn read_responses(mut reader: tokio::net::unix::OwnedReadHalf, connection: SharedConnection) {
+    let mut failed = connection.lock().await.failed.subscribe();
     loop {
-        let response = match read_message::<_, ServerMessage>(&mut reader).await {
+        let read = tokio::select! {
+            biased;
+            _ = failed.wait_for(|failed| *failed) => return,
+            read = read_message::<_, ServerMessage>(&mut reader) => read,
+        };
+        let response = match read {
             Ok(response) => response,
             Err(error) => {
                 connection.lock().await.fail(error.to_string());
@@ -556,7 +586,7 @@ mod tests {
     /// reads, and answers with whatever `respond` returns for it.
     async fn scripted_controller(
         respond: impl Fn(&super::ClientMessage) -> Option<super::ServerMessage> + Send + 'static,
-    ) -> std::path::PathBuf {
+    ) -> (std::path::PathBuf, tokio::task::JoinHandle<TransportError>) {
         use waldo_protocol::{Capabilities, ConnectionId, ServerMessage};
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let directory = std::env::temp_dir().join(format!(
@@ -567,7 +597,7 @@ mod tests {
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("controller.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
-        tokio::spawn(async move {
+        let peer = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let hello: super::ClientMessage = read_message(&mut stream).await.unwrap();
             write_message(
@@ -580,13 +610,18 @@ mod tests {
             )
             .await
             .unwrap();
-            while let Ok(request) = read_message::<_, super::ClientMessage>(&mut stream).await {
-                if let Some(response) = respond(&request) {
-                    write_message(&mut stream, &response).await.unwrap();
+            loop {
+                match read_message::<_, super::ClientMessage>(&mut stream).await {
+                    Ok(request) => {
+                        if let Some(response) = respond(&request) {
+                            write_message(&mut stream, &response).await.unwrap();
+                        }
+                    }
+                    Err(error) => return error,
                 }
             }
         });
-        path
+        (path, peer)
     }
 
     fn query(id: u64) -> super::ClientMessage {
@@ -598,7 +633,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_stray_response_fails_waiting_and_later_requests_with_its_reason() {
-        let path = scripted_controller(|_| {
+        let (path, peer) = scripted_controller(|_| {
             Some(waldo_protocol::ServerMessage::Error {
                 request_id: None,
                 error: waldo_protocol::ProtocolError {
@@ -630,13 +665,21 @@ mod tests {
             assert!(reason.contains("lost track of the connection"), "{reason}");
         }
         assert!(client.has_failed());
+        let closed = tokio::time::timeout(deadline, peer)
+            .await
+            .expect("the peer saw EOF while the failed client was still held")
+            .unwrap();
+        assert!(
+            matches!(closed, TransportError::ConnectionClosed),
+            "{closed}"
+        );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[tokio::test]
     async fn a_duplicate_in_flight_request_id_is_refused() {
         // The controller never answers, so the first request stays in flight.
-        let path = scripted_controller(|_| None).await;
+        let (path, _peer) = scripted_controller(|_| None).await;
         let client = super::PipelinedControllerClient::connect(
             &path,
             waldo_protocol::ClientId::new("duplicate-id-test").unwrap(),
@@ -854,10 +897,6 @@ mod tests {
             tokio::task::yield_now().await;
         }
 
-        connection
-            .lock()
-            .await
-            .fail("reader lost the connection".into());
         let (later_tx, later_rx) = tokio::sync::oneshot::channel();
         tx.send(super::PendingRequest {
             message: query(3),
@@ -865,7 +904,10 @@ mod tests {
         })
         .await
         .unwrap();
-        drop(tx);
+        connection
+            .lock()
+            .await
+            .fail("reader lost the connection".into());
         tokio::time::timeout(std::time::Duration::from_secs(5), writer)
             .await
             .expect("the writer must stop writing a frame the failure abandoned")

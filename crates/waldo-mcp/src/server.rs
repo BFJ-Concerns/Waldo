@@ -44,8 +44,8 @@ pub struct McpServer {
     controller: Arc<Mutex<Option<PipelinedControllerClient>>>,
     next_request_id: Arc<AtomicU64>,
     /// How many Stops have been read from the client. An Act read before a
-    /// Stop is withdrawn unsent where that Stop has been read by the time
-    /// the Act would be queued on the controller connection.
+    /// Stop is withdrawn unsent if the Stop has been read at the Act's
+    /// last check before waiting for space in the controller send queue.
     stops_read: Arc<AtomicU64>,
     /// How many of the Stops read have been queued on the controller
     /// connection, or have ended without needing to be. An Act is queued
@@ -53,9 +53,8 @@ pub struct McpServer {
     /// controller after them and is not stopped by them.
     stops_sent: Arc<watch::Sender<u64>>,
     /// Held while a request is queued on the controller connection, so an
-    /// Act's check of [`Self::stops_read`] and its queuing happen together:
-    /// a Stop queued after it reaches the controller after it, and so stops
-    /// it.
+    /// Stop read during an Act's wait for queue space is sent after it
+    /// and cancels it at the controller if it is still pending or running.
     sending: Arc<Mutex<()>>,
 }
 
@@ -79,9 +78,8 @@ impl Drop for StopPlace {
     }
 }
 
-/// An Act's place in line. The controller runs one Act per connection and
-/// queues the rest, where a Stop does not reach them, so the server sends
-/// one Act at a time, in the order their lines were read.
+/// An Act's place in line. The server sends one Act at a time in input
+/// order so a later Stop can withdraw the waiting Acts before dispatch.
 struct ActTurn {
     /// Resolves once the Act read before this one has finished, or at once
     /// for the first.
@@ -436,10 +434,7 @@ impl McpServer {
 
     /// Stops the batch a cancelled Act started. An Act that never reached
     /// the controller leaves no connection to stop on.
-    async fn stop_cancelled_act(&self) {
-        let Some(controller) = self.controller.lock().await.clone() else {
-            return;
-        };
+    async fn stop_cancelled_act(&self, controller: &PipelinedControllerClient) {
         let stop = ClientMessage::Stop {
             request_id: self.next_controller_request_id(),
             request: StopRequest {},
@@ -535,7 +530,7 @@ impl McpServer {
             biased;
             () = cancel.requested() => {
                 if act {
-                    self.stop_cancelled_act().await;
+                    self.stop_cancelled_act(&controller).await;
                 }
                 if let Some(desktop_id) = started {
                     self.end_unclaimed_desktop(desktop_id).await;
@@ -661,6 +656,7 @@ impl McpServer {
             .as_ref()
             .is_none_or(PipelinedControllerClient::has_failed)
         {
+            *controller = None;
             *controller = Some(
                 PipelinedControllerClient::connect(
                     Path::new(self.socket.as_ref()),
@@ -708,6 +704,11 @@ fn unclaimed_desktop_end_report(
             result.cleanup_limitation.map(|limitation| {
                 format!("private desktop {desktop} was ended, but not wholly: {limitation}")
             })
+        }
+        Ok(ServerMessage::Error { error, .. })
+            if error.code == waldo_protocol::ErrorCode::UnknownDesktop =>
+        {
+            None
         }
         Ok(ServerMessage::Error { error, .. }) => Some(format!(
             "private desktop {desktop} was left running: {}",
@@ -815,6 +816,19 @@ mod tests {
         assert!(
             partly.contains("not wholly: a process ignored SIGTERM"),
             "{partly}"
+        );
+
+        let already_ended = Ok(ServerMessage::Error {
+            request_id: Some(RequestId::new(2)),
+            error: ProtocolError {
+                code: waldo_protocol::ErrorCode::UnknownDesktop,
+                message: "the controller no longer serves this desktop".into(),
+                retryable: false,
+            },
+        });
+        assert_eq!(
+            unclaimed_desktop_end_report(desktop_id, already_ended),
+            None
         );
 
         let refused = unclaimed_desktop_end_report(
