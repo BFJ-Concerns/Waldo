@@ -14,20 +14,38 @@ client and the results they return. The
 | `stop` | Empty object | Cancels the client's batch and releases its driving lease and any held input on every desktop it drives, and touches no desktop the client does not drive; `released_sessions` lists each driving session it ended with its `desktop_id`, and `cleanup_limitation` says what cleanup could not restore, such as a preserved clipboard |
 
 A tool result carries `isError` when the controller refuses the request,
-an `act` batch fails to complete, cleanup leaves desktop state unrestored,
-or an observation image fails to render. The result retains any action
+an `act` batch fails to complete, a `stop` leaves desktop state unrestored
+(its result then carries `cleanup_limitation`), or an observation image
+fails to render. The result retains any action
 receipts and `cleanup_limitation`. When presentation fails,
 `presentation_error` gives the reason and the result omits the image.
 A completed batch with an inconclusive application outcome is successful.
 
 `desktop` names the desktop a Query or an Observe is about:
-`{"type":"live"}` for the live desktop, `{"type":"private"}` for the caller's
-own private desktop, which the first request that names it starts, or
-`{"type":"existing","desktop_id":N}` for one that Query listed. A request
-that names none is about the caller's own private desktop, as
+
+- `{"type":"live"}` is the live desktop.
+- `{"type":"private"}` is the private desktop of the caller's connection to
+  the controller. The first request that names it starts it, and later
+  requests on the same connection find it as it was left.
+- `{"type":"existing","desktop_id":N}` is a desktop Query listed, by its
+  identifier. It never starts a desktop; an identifier the controller no
+  longer serves is refused with `unknown_desktop`.
+
+A request that names none is about the caller's own private desktop, as
 `{"type":"private"}` is, so a session works on a private desktop of its own
 unless it asks for the live one. An `act` names no desktop: it runs on the
 desktop its observation was taken on.
+
+Every Query result and observation carries the `desktop_id` it describes,
+and Query's `desktops` lists every desktop the controller serves, the live
+one included, each with its `kind`, its `owner` connection and the
+connection driving it. Each run of the controller numbers its desktops
+from a randomly drawn starting point, so in practice an identifier kept from
+an earlier run names no desktop. A private desktop outlasts a Stop and the end of its owner's
+connection. The MCP server keeps one connection for its session and, if
+that connection fails, opens a new one at the next tool call; `private`
+then starts a new desktop, and the earlier one stays listed in `desktops`
+and is reached as `existing`.
 
 An observation source is a whole output, a window, or a region of an output.
 Actions are tagged by `type`, for example:
@@ -42,14 +60,31 @@ the authority on every action and predicate variant.
 
 ## Command-line client
 
-`waldo` speaks the same protocol as the MCP server, with subcommands `schema`,
-`query`, `observe`, `act`, `send`, `desktops`, `end-desktop`, `screenshot`
-and `launch`; run `waldo <command> --help` for a command's options. Each but
-`launch` prints the controller's JSON response and exits with
-status 1 when the controller refuses the request, a batch fails to
-complete, a reply carries a `cleanup_limitation`, or any part of a composed
-result fails. The expected cancellation from `--stop-after-ms` succeeds
-when Stop succeeds and there is no `completion_error`. `waldod` serves
+`waldo` speaks the same protocol as the MCP server. Run
+`waldo <command> --help` for a command's options.
+
+| Command | Does | Prints |
+| --- | --- | --- |
+| `schema` | Reads the protocol schema, without connecting to a controller | The schema document |
+| `query` | Queries one desktop; `--include-windows` adds its windows | The controller's response |
+| `observe DOCUMENT` | Sends an Observe request document | The controller's response |
+| `act DOCUMENT --observe DOCUMENT` | Observes, then runs the act document grounded on that observation | The controller's response, or with `--stop-after-ms` or `--handover-to` an object holding the Act response under `act` and the Stop or Handover response under `stop` or `handover` |
+| `send DOCUMENT` | Sends any request document but `hello` as written | The controller's response |
+| `desktops` | Lists the private desktops | `{"type":"desktops","desktops":[...]}` |
+| `end-desktop DESKTOP_ID` | Ends a private desktop | The controller's response |
+| `screenshot DESKTOP_ID PATH` | Saves a PNG of one output of a desktop | `{"type":"screenshot_saved",...}` with the desktop, output and path |
+| `launch DESKTOP_ID -- COMMAND [ARGUMENT...]` | Runs a program on a private desktop | The program's own output, or the controller's refusal |
+
+A document argument is a path to a JSON file, or `-` for standard input.
+Every command but `launch` exits with status 1 when what it prints records
+a failure: a refusal (`"type":"error"`), a batch that did not complete or
+carries a `completion_error`, a reply carrying a `cleanup_limitation`, or a
+lost connection within a composed result. The cancellation `--stop-after-ms`
+asks for is not a failure. A document that is not valid JSON or does not
+match the protocol schema is refused in that printed form, and nothing is
+sent. A failure with no response to print, such as a file that cannot be
+read or a controller that cannot be reached, is written to standard error
+as `waldo: ...`, also with status 1. `waldod` serves
 `$XDG_RUNTIME_DIR/waldo/controller.sock` unless the `WALDO_SOCKET_PATH`
 setting names another socket, and both `waldod` and `waldo` accept
 `--socket PATH`.
@@ -88,26 +123,60 @@ or handing it over happens within the same invocation: `waldo act
 Handover is available through the CLI only; MCP clients finish their driving
 session with Stop.
 
+### Launching onto a private desktop
+
 `waldo launch DESKTOP_ID -- COMMAND [ARGUMENT...]` runs a program on a
 private desktop, named by the identifier Query lists it under. The `waldo`
-process becomes the program, in the environment that places it on that
-desktop and gives it no route to another, so the process identifier, exit
-status and output are the program's own, and the controller records the
-process as launched there. When the controller refuses, nothing is run: the
-refusal is printed and the exit status is 1. A program for the live desktop
-is started from the shell as usual.
+process becomes the program, so the process identifier, exit status and
+output are the program's own, and the controller records the process as
+launched there; ending the desktop ends it and its children. The program
+runs in the desktop's environment:
+
+- `WAYLAND_DISPLAY`, `NIRI_SOCKET`, `DBUS_SESSION_BUS_ADDRESS` and
+  `XDG_RUNTIME_DIR` name the private desktop's own display, compositor,
+  session bus and runtime directory.
+- `DISPLAY` names the desktop's own X display where it serves X11, and is
+  removed where it does not.
+- `HOME` is a home directory created for the desktop and removed when it
+  ends, and `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME` and
+  `XDG_STATE_HOME` are removed, so applications start with fresh profiles.
+- The variables that would lead the program to the live desktop are
+  removed: `WAYLAND_SOCKET`, `XAUTHORITY`, `AT_SPI_BUS_ADDRESS`,
+  `DBUS_STARTER_ADDRESS`, `DBUS_STARTER_BUS_TYPE`, `SESSION_MANAGER`,
+  `DESKTOP_STARTUP_ID` and `XDG_ACTIVATION_TOKEN`.
+
+Only the environment changes: the program sees the same files as the shell
+that launched it. An application that keeps one instance per profile, as
+browsers do, can still find an instance already running on another desktop
+through something outside its environment, such as a profile directory
+named on its command line, hand the launch to that instance and open
+nothing on the private desktop. Give such an application a profile
+directory created for the task.
+
+When the controller refuses the launch, nothing is run: the refusal is
+printed and the exit status is 1. The live desktop's identifier is refused,
+because a program for the live desktop is started from your own shell as
+usual, and so is a desktop whose ending has begun.
+
+### Private desktops from the command line
 
 `waldo desktops` lists the private desktops, each with the connection it was
 stood up for (`owner`, which may since have disconnected) and the session and
-connection driving it, if any. The list is available on a headless machine.
-`waldo end-desktop DESKTOP_ID` ends one, with every application launched in
-it, whoever drives it. The desktop leaves the list when its ending
-begins. A repeated command for that ID returns `unknown_desktop`, even
-while cleanup is still in progress.
-`waldo screenshot DESKTOP_ID PATH` captures the desktop's focused output, or
-`--output OUTPUT_ID`, and writes it to `PATH` as a PNG readable by its owner
-alone; it prints the desktop, output and path, or the controller's refusal,
-in which case nothing is written.
+connection driving it, if any. It needs no live desktop, so it also works on
+a machine with no graphical session.
+
+`waldo end-desktop DESKTOP_ID` ends a private desktop, with every
+application launched in it, whoever drives it: its batch is cancelled and
+its lease released first. The desktop leaves the list as soon as its ending
+begins, and a repeated command for that identifier returns
+`unknown_desktop`, even while the ending is still under way. The live
+desktop cannot be ended.
+
+`waldo screenshot DESKTOP_ID PATH` captures one output of any desktop Query
+lists, the live one included: the output named by `--output OUTPUT_ID`, or
+else the desktop's focused output, or its first where none is focused. It
+writes the image to `PATH` as a PNG readable by its owner alone. When the
+controller refuses, it prints the refusal and writes nothing.
 
 ## Image coordinates and results
 
@@ -144,11 +213,11 @@ earlier actions. An indeterminate receipt means an action may have executed.
 
 ## Schema majors
 
-The controller and every client name the protocol's schema major when they
-connect, and `waldo schema` prints it as `schema_major`. The controller
-serves only a client that names its own major; any other gets an
-`incompatible_schema` error that gives both numbers. `./install-local`
-installs both ends together, so that error means one of them is still
+A client names the protocol's schema major in the `hello` it opens its
+connection with, and `waldo schema` prints the major as `schema_major`. The
+controller serves only a client that names the controller's own major; any
+other gets an `incompatible_schema` error that gives both numbers.
+`./install-local` installs both ends together, so that error means one of them is still
 running from an earlier build: start a new agent session, so that it
 launches the installed MCP server, or restart the controller with
 `systemctl --user restart waldod`.
@@ -162,52 +231,68 @@ what to do:
   serves, and Observe, Query and Handover requests can name one. EndDesktop
   and PrepareLaunch also name a desktop. Observe and Query that name no
   desktop select the caller's own private desktop, and the CLI refuses to
-  send one without `--desktop`. A request document kept under major 2 was
-  about the live desktop: add `"desktop":{"type":"live"}` to an Observe or
-  Query document, or give `--desktop live`, to replay it there.
+  send one without `--desktop`. Every request was about the live desktop
+  under major 2: to replay a document major 2 accepted, add
+  `"desktop":{"type":"live"}` to an Observe or Query document, or give
+  `--desktop live`.
+- **Major 2** names a window's workspace by identifier. The window
+  operation `move_to_workspace` takes `workspace_id`, a workspace's
+  identifier from Query, where major 1 took `workspace`, a workspace name.
+  To replay a major-1 document, replace its `workspace` with the
+  `workspace_id` Query gives for that workspace.
 
 ## Scope and limits
 
-Waldo drives the Niri session its environment names: the compositor reached
-through `NIRI_SOCKET` and `WAYLAND_DISPLAY`, and the controller socket under
-`XDG_RUNTIME_DIR`. Query reports which backends are available and, for each
-unavailable one, its `limitation`.
+The live desktop is the Niri session named in `waldod`'s own environment:
+the compositor reached through `NIRI_SOCKET` and `WAYLAND_DISPLAY`, and the
+session bus `DBUS_SESSION_BUS_ADDRESS` names, or else the one in
+`XDG_RUNTIME_DIR`, through which the accessibility bus is found. Query
+reports which backends are available and, for each unavailable one, its
+`limitation`.
 
 - A private desktop runs Niri on an off-screen Xvfb display, with its own
-  Wayland output, input seat, D-Bus session bus and accessibility bus. It
-  requires Niri, Xvfb, D-Bus with the AT-SPI bus service installed, and a
-  running systemd user manager to contain the desktop's processes. Query's
-  `private_desktop` capability reports missing executables, an unreachable
-  user manager or an AT-SPI registry that fails to answer on a private bus.
-  The controller checks the AT-SPI registry when it starts and keeps the
-  answer, checking again in the background once the answer is a minute old
-  and whenever a private desktop starts, so installing or removing the
-  service shows in Query within about a minute.
-  Applications launched through Waldo use a disposable home directory for
-  their profiles, which is removed when the desktop ends.
+  Wayland output of 1920 by 1080 pixels at scale 1, input seat, clipboard,
+  D-Bus session bus and accessibility bus. It requires `niri`, `Xvfb`,
+  `dbus-daemon`, `systemd-run`, `systemctl` and `busctl` on `PATH`, a
+  running systemd user manager to contain the desktop's processes, and an
+  AT-SPI service that answers on a private session bus. Query's
+  `private_desktop` capability reports what is missing. The controller
+  checks the AT-SPI service when it starts and keeps the answer. A Query
+  made once the kept answer is a minute old still reports it and starts a
+  new check in the background, so installing or removing the service shows
+  in a later Query; a private desktop that starts, or fails because its
+  accessibility bus gives no answer, also updates the answer.
 - Query's `capabilities.x11` describes the desktop queried. Private
   desktops use Niri's XWayland integration, which needs Xwayland and
-  xwayland-satellite with on-demand activation support. When X11 is available,
-  `waldo launch` gives applications that desktop's X display. Otherwise
-  Query explains the limitation and Wayland launches still work.
-- By default, a private desktop's two-hour idle timeout starts after its last
-  request or batch finishes. Stop releases the driving lease and leaves the desktop
-  open. The controller checks for stopped compositors about every half
-  minute and begins closing their desktops, cancelling any active batch.
-  Until closing begins, the owner's requests for `private` can return retryable
+  xwayland-satellite with on-demand activation support. When X11 is
+  available, `waldo launch` gives applications that desktop's X display.
+  Otherwise Query explains the limitation and Wayland launches still work.
+  On the live desktop, Query reports X11 available only where Niri itself
+  opened the X11 display; an X server Niri did not open is not reported.
+- A private desktop ends two hours after the last request that used it
+  finished; the two hours are not a setting. A Query, Observe, Act, launch
+  or Handover on the desktop uses it, and so does `waldo screenshot`; Stop
+  and `waldo desktops` do not. A desktop is never ended for idleness while
+  a request or batch on it is under way. Stop releases the driving lease and
+  leaves the desktop open.
+- The controller checks for stopped compositors about every half minute
+  and begins closing their desktops, cancelling any active batch. Until
+  closing begins, the owner's requests for `private` can return retryable
   `unknown_desktop`. Once closing begins, the owner's next request for
-  `private` starts a replacement, even while the old desktop's
-  applications and their child processes are still shutting down. If the
-  controller exits abruptly, a separate supervisor closes the desktop
-  and removes its runtime directory.
+  `private` starts a replacement, even while the old desktop's applications
+  and their child processes are still shutting down.
+- Stopping the controller ends every private desktop. If the controller
+  exits without ending them, a separate supervisor for each desktop stops
+  its processes and removes its runtime directory, the home directory
+  launched applications used included.
 - On each desktop, operation is foreground-only and single-driver. One
   connection holds a desktop's driving lease, and pointer, keyboard and
   clipboard input land on that desktop's foreground; only window and
   workspace operations can target an unfocused window by its ID. Background
   application input and an independent seat on the live desktop are not
   supported.
-- Niri is the only supported compositor, and Claude Code the only fully
-  supported agent.
-- Waldo is a supervised development tool for your own machine. It is not fit
-  for unattended operation or a shared workstation, and no packaged releases
-  exist.
+- Niri is the only supported compositor. The installer installs and proves
+  the plugin in Claude Code, which it requires, and in Codex where it is
+  present.
+- Waldo is a development tool for your own machine, not for a shared
+  workstation, and no packaged releases exist.

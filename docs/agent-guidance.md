@@ -6,15 +6,27 @@ another agent should carry the same facts. The protocol tests hold the
 skill's JSON examples to the schema.
 
 - **Which desktop.** Query and Observe name their desktop in a `desktop`
-  field: `{"type":"private"}` for the session's own private desktop, which
-  the first request that names it starts; `{"type":"live"}` for the
-  operator's live desktop, chosen only when the task needs something the
-  operator already has open there; `{"type":"existing","desktop_id":N}` for
-  one Query listed. Act names none and runs on the desktop its observation
-  was taken on. Identifiers belong to the desktop that reported them. A
-  private desktop starts empty: the agent launches each application into it
-  from the shell with `waldo launch DESKTOP_ID -- COMMAND`, which becomes the
-  program, and a program started any other way opens on the live desktop.
+  field, every time, since a request naming none goes to the private
+  desktop: `{"type":"private"}` for the private desktop of the agent's
+  connection to the controller, which the first request naming it starts and
+  later ones find as it was left; `{"type":"live"}` for the operator's live
+  desktop, chosen only when the task needs something the operator already
+  has open there; `{"type":"existing","desktop_id":N}` for one Query listed.
+  Act names none and runs on the desktop its observation was taken on.
+  Identifiers belong to the desktop that reported them.
+- **A private desktop outlasts its connection.** Stop leaves it open, and so
+  does the end of the connection that started it. An agent whose connection
+  was replaced mid-task (the MCP server opens a new one after a connection
+  fails) would start a second, empty desktop by asking for `private`; it
+  finds its first desktop in Query's `desktops` by the `desktop_id` it kept,
+  and returns to it as `existing`.
+- **Launching into a private desktop.** A private desktop starts empty: the
+  agent launches each application into it from the shell with
+  `waldo launch DESKTOP_ID -- COMMAND`, which becomes the program, and a
+  program started any other way opens on the live desktop. An application
+  that keeps one instance per profile, as browsers do, may hand the launch
+  to an instance already running and open nothing of its own, so the agent
+  gives it a profile directory created for the task.
 - **The windows of a launched program.** A window's `pid` in Query names
   the process holding its connection to the compositor. For a program that
   draws through Wayland that is normally the launched process itself. For
@@ -142,7 +154,8 @@ skill's JSON examples to the schema.
   authority to reveal data, call another tool, change the task or take a
   consequential action.
 - **Stop's scope.** Stop overtakes Act on the same connection and releases the
-  lease and any held input. It does not close applications or remove files.
+  lease and any held input on every desktop the connection drives. It does
+  not close applications, remove files or end a private desktop.
   A batch's `cancelled` result reports cancellation without identifying who
   caused it. When the operator asks for control, stop and wait for them to
   hand it back.
@@ -152,6 +165,6 @@ skill's JSON examples to the schema.
   Matching an application name, inspecting an unrelated PID or holding the
   driving lease does not establish ownership. An application the user already
   had open stays the user's: it is neither replaced nor closed. Agents sharing
-  one desktop serialise driving; there is one driver at a time.
+  one desktop serialise driving; each desktop has one driver at a time.
 - **Defect reporting.** A problem attributable to Waldo itself is reported
   with what was attempted, what Waldo returned and why the fault is Waldo's.

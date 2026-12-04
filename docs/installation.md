@@ -24,15 +24,18 @@ The proof turn runs Claude Code from an empty private directory with its
 built-in tools removed, Waldo's read-only `query` and `observe` tools
 pre-approved and permission prompts turned off, so any other tool call is
 denied unless your own Claude Code settings (permission rules, hooks or
-permission mode) allow it. It passes only when the transcript shows the
-candidate plugin loaded from the marketplace, its reported version and
-manifest and skill bytes match the candidate, its MCP server connected, and
-an Observe result carries an image from the same live desktop whose profile
-the installer records. The model's reply supplies a completion marker. The
-installer requires the transcript proof before it records the installation
-as available. The turn sends a screenshot of one of your live outputs to
-Claude, so clear anything sensitive from the screen before running the
-installer.
+permission mode) allow it. The turn is asked to Query and then Observe
+your live desktop, naming it in both requests: that is the desktop whose
+outputs and capabilities the installer records, and a request naming no
+desktop would start a private desktop instead. It passes only when the
+transcript shows the candidate plugin loaded from the marketplace, its
+reported version and manifest and skill bytes match the candidate, its MCP
+server connected, and exactly one Observe call, whose result carries an
+image of the live desktop, with no Act or Stop call. The model's reply
+supplies a completion marker. The installer requires the transcript proof
+before it records the installation as available. The turn sends a
+screenshot of one of your live outputs to Claude, so clear anything
+sensitive from the screen before running the installer.
 
 The installed plugin starts `waldo-mcp` by its absolute path, so agent
 sessions need no extra `PATH` setup. To check the controller afterwards with
@@ -71,10 +74,12 @@ rehearsal created.
 ## Codex
 
 Codex support is best-effort. When `codex` is on `PATH`, the installer also
-registers the plugin in Codex's marketplace and proves it with its own turn:
-`codex exec` in a read-only sandbox must return an Observe result carrying an
-image. The installed plugin must have the candidate's exact version and
-matching plugin and MCP manifest bytes. A Codex failure is reported and
+registers the plugin in Codex's marketplace and proves it with its own turn,
+given the same request as Claude Code's: `codex exec` in a read-only sandbox
+must make exactly one Observe call, whose result carries an image of the
+live desktop, and no Act or Stop call. That turn sends a screenshot of one
+of your live outputs to OpenAI. The installed plugin must have the
+candidate's exact version and matching plugin and MCP manifest bytes. A Codex failure is reported and
 recorded under `installation.agents.codex` in the environment file but never fails the
 installation; when Codex is absent, it is recorded as `{"present": false}`. A
 rehearsal links your existing Codex login into a private Codex home. A relative
