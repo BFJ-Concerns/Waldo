@@ -106,8 +106,7 @@ class FieldNotes(Gtk.ApplicationWindow):
 
     def clipboard_timed_out(self):
         self.startup_timeout = None
-        reason = "window_never_became_active" if self.get_mapped() else "window_never_mapped"
-        self.fail_clipboard(reason)
+        self.fail_clipboard("clipboard_publication_timed_out")
         return GLib.SOURCE_REMOVE
 
     def fail_clipboard(self, reason):

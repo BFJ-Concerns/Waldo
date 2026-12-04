@@ -40,8 +40,8 @@ impl LogicalRect {
 }
 
 /// A width and height in the compositor's logical desktop coordinate space.
+/// Only results carry one, so a reader ignores a field it does not know.
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct LogicalSize {
     pub width: f64,
     pub height: f64,
