@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use waldo_accessibility::AccessibilityBackend;
+use waldo_accessibility::{AccessibilityBackend, FocusedPaste};
 use waldo_action::{ActionExecution, ActionExecutionFailure, ActionExecutor};
 use waldo_clipboard::ClipboardExecutor;
 use waldo_controller::ExecutionToken;
@@ -17,8 +17,8 @@ use waldo_virtual_pointer::VirtualPointerExecutor;
 pub(crate) trait PasteClipboard: ActionExecutor {
     type Snapshot;
     fn snapshot(&self) -> Result<Self::Snapshot, ProtocolError>;
-    fn offer_text_once(&self, text: &str) -> Result<(), ActionExecutionFailure>;
-    fn temporary_paste_delivered(&self) -> Result<bool, ProtocolError>;
+    fn offer_paste_text(&self, text: &str) -> Result<(), ActionExecutionFailure>;
+    fn temporary_paste_transferred(&self) -> Result<bool, ProtocolError>;
     fn restore_temporary(&self, snapshot: Self::Snapshot) -> Result<(), ProtocolError>;
     fn clipboard_limitation(&self) -> Option<String>;
 }
@@ -31,11 +31,11 @@ impl PasteClipboard for ClipboardExecutor {
     fn snapshot(&self) -> Result<Self::Snapshot, ProtocolError> {
         self.snapshot()
     }
-    fn offer_text_once(&self, text: &str) -> Result<(), ActionExecutionFailure> {
-        self.offer_text_once(text)
+    fn offer_paste_text(&self, text: &str) -> Result<(), ActionExecutionFailure> {
+        self.offer_paste_text(text)
     }
-    fn temporary_paste_delivered(&self) -> Result<bool, ProtocolError> {
-        self.temporary_paste_delivered()
+    fn temporary_paste_transferred(&self) -> Result<bool, ProtocolError> {
+        self.temporary_paste_transferred()
     }
     fn restore_temporary(&self, snapshot: Self::Snapshot) -> Result<(), ProtocolError> {
         self.restore_temporary(snapshot)
@@ -217,10 +217,26 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
                 unavailable.limitation
             )))
         })?;
+        let evidence = self.accessibility.as_ref().and_then(|accessibility| {
+            tokio::runtime::Handle::current().block_on(async {
+                tokio::time::timeout(
+                    PASTE_READBACK_TIMEOUT,
+                    accessibility.prepare_focused_paste(text),
+                )
+                .await
+                .ok()
+                .flatten()
+            })
+        });
         let snapshot = clipboard
             .snapshot()
             .map_err(ActionExecutionFailure::not_executed)?;
-        if let Err(failure) = clipboard.offer_text_once(text) {
+        if cancellation.is_cancelled() {
+            return Err(ActionExecutionFailure::not_executed(
+                ProtocolError::cancelled("clipboard paste was cancelled before publication"),
+            ));
+        }
+        if let Err(failure) = clipboard.offer_paste_text(text) {
             return restore_after_failure(clipboard, snapshot, failure);
         }
         let key_result = self.keyboard_execute(
@@ -233,41 +249,57 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
             return restore_after_failure(clipboard, snapshot, failure);
         }
 
-        let deadline = Instant::now() + Duration::from_secs(1);
-        loop {
-            if cancellation.is_cancelled() {
-                let failure = ActionExecutionFailure::indeterminate(
-                    ActionRoute::ClipboardPaste,
-                    ProtocolError::cancelled("clipboard paste was cancelled after key dispatch"),
-                );
-                return restore_after_failure(clipboard, snapshot, failure);
-            }
-            match clipboard.temporary_paste_delivered() {
-                Ok(true) => break,
-                Ok(false) if Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Ok(false) => {
-                    let failure = ActionExecutionFailure::indeterminate(
-                        ActionRoute::ClipboardPaste,
-                        ProtocolError::backend_failure(
-                            "application did not take the temporary paste text before the paste deadline",
-                            true,
-                        ),
-                    );
-                    return restore_after_failure(clipboard, snapshot, failure);
-                }
-                Err(error) => {
-                    let failure =
-                        ActionExecutionFailure::indeterminate(ActionRoute::ClipboardPaste, error);
-                    return restore_after_failure(clipboard, snapshot, failure);
-                }
-            }
+        if let Err(error) = wait_for_paste(clipboard, evidence.as_ref(), cancellation) {
+            let failure = ActionExecutionFailure::indeterminate(ActionRoute::ClipboardPaste, error);
+            return restore_after_failure(clipboard, snapshot, failure);
         }
         clipboard.restore_temporary(snapshot).map_err(|error| {
             ActionExecutionFailure::indeterminate(ActionRoute::ClipboardPaste, error)
         })?;
         Ok(ActionRoute::ClipboardPaste.into())
+    }
+}
+
+const PASTE_DEADLINE: Duration = Duration::from_secs(1);
+const PASTE_READBACK_TIMEOUT: Duration = Duration::from_millis(200);
+
+fn wait_for_paste(
+    clipboard: &impl PasteClipboard,
+    evidence: Option<&FocusedPaste>,
+    cancellation: &ExecutionToken,
+) -> Result<(), ProtocolError> {
+    let deadline = Instant::now() + PASTE_DEADLINE;
+    loop {
+        if cancellation.is_cancelled() {
+            return Err(ProtocolError::cancelled(
+                "clipboard paste was cancelled after key dispatch",
+            ));
+        }
+        let transferred = clipboard.temporary_paste_transferred()?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let message = match (transferred, evidence.is_some()) {
+                (false, _) => "no consumer received the temporary text before the paste deadline",
+                (true, false) => {
+                    "could not verify clipboard paste because the focused text was unavailable for readback"
+                }
+                (true, true) => {
+                    "could not confirm the expected text in the focused field before the paste deadline"
+                }
+            };
+            return Err(ProtocolError::backend_failure(message, false));
+        }
+        if transferred && let Some(evidence) = evidence {
+            let verified = tokio::runtime::Handle::current().block_on(async {
+                tokio::time::timeout(remaining.min(PASTE_READBACK_TIMEOUT), evidence.confirmed())
+                    .await
+                    .unwrap_or(false)
+            });
+            if verified && !cancellation.is_cancelled() {
+                return Ok(());
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -492,10 +524,10 @@ mod tests {
         fn snapshot(&self) -> Result<(), ProtocolError> {
             Ok(())
         }
-        fn offer_text_once(&self, _: &str) -> Result<(), ActionExecutionFailure> {
+        fn offer_paste_text(&self, _: &str) -> Result<(), ActionExecutionFailure> {
             Ok(())
         }
-        fn temporary_paste_delivered(&self) -> Result<bool, ProtocolError> {
+        fn temporary_paste_transferred(&self) -> Result<bool, ProtocolError> {
             Ok(true)
         }
         fn restore_temporary(&self, _: ()) -> Result<(), ProtocolError> {
@@ -595,13 +627,16 @@ mod tests {
                     keys: vec!["shift".into(), "Insert".into()]
                 }]
             );
-            assert_eq!(
-                result,
-                match failure {
-                    Some(error) => Err(error),
-                    None => Ok(ActionRoute::ClipboardPaste.into()),
-                }
-            );
+            if let Some(error) = failure {
+                assert_eq!(result, Err(error));
+            } else {
+                let Err(ActionExecutionFailure::Indeterminate { route, error }) = result else {
+                    panic!("a transfer without readback cannot verify paste: {result:?}");
+                };
+                assert_eq!(route, ActionRoute::ClipboardPaste);
+                assert!(error.message.contains("unavailable for readback"));
+                assert!(!error.retryable);
+            }
         }
     }
 

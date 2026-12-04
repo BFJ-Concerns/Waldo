@@ -82,6 +82,10 @@ pub(crate) const SKILL_FILES: &[(&str, &str)] = &[
         include_str!("../../../plugins/waldo/skills/desktop-control/references/action-shapes.md"),
     ),
     (
+        "references/clipboard-paste.md",
+        include_str!("../../../plugins/waldo/skills/desktop-control/references/clipboard-paste.md"),
+    ),
+    (
         "references/launched-applications.md",
         include_str!(
             "../../../plugins/waldo/skills/desktop-control/references/launched-applications.md"

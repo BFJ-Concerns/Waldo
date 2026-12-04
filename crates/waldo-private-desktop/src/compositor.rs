@@ -202,7 +202,15 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
 mod tests {
     use std::{os::unix::net::UnixListener, process::Command, time::UNIX_EPOCH};
 
+    use nix::sys::stat::{Mode, SFlag, mknod};
+
     use super::*;
+
+    fn stale_socket(path: &Path) {
+        // A socket node without a listener models a departed X server. A
+        // listener opened here could be inherited by a concurrent fork.
+        mknod(path, SFlag::S_IFSOCK, Mode::S_IRUSR | Mode::S_IWUSR, 0).unwrap();
+    }
 
     #[test]
     fn finishing_a_running_compositor_ends_it_and_releases_its_display() {
@@ -213,7 +221,7 @@ mod tests {
             let lock = root.join(format!(".X{display}-lock"));
             let socket = sockets.join(format!("X{display}"));
             fs::write(&lock, format!("{:>10}\n", compositor.pid().as_raw())).unwrap();
-            drop(UnixListener::bind(&socket).unwrap());
+            stale_socket(&socket);
             [lock, socket]
         };
 
@@ -257,7 +265,7 @@ mod tests {
         let own_lock = root.join(".X2-lock");
         let own_socket = sockets.join("X2");
         fs::write(&own_lock, format!("{:>10}\n", pid.as_raw())).unwrap();
-        drop(UnixListener::bind(&own_socket).unwrap());
+        stale_socket(&own_socket);
 
         let live_lock = root.join(".X3-lock");
         let live_socket = sockets.join("X3");
@@ -267,27 +275,22 @@ mod tests {
         let cutoff = fs::metadata(&own_lock).unwrap().modified().unwrap() + Duration::from_secs(1);
         assert!(!owns_lock(&own_lock, pid, cutoff).unwrap());
 
-        let outcome = remove_x11_files(&root, pid, UNIX_EPOCH);
+        remove_x11_files(&root, pid, UNIX_EPOCH).unwrap();
+        assert!(!own_lock.exists());
+        assert!(!own_socket.exists());
+        assert!(live_lock.exists());
+        assert!(live_socket.exists());
+
         // A different live process can have a listener even if a stale
         // lock elsewhere in the namespace names the compositor's PID.
         fs::write(&own_lock, format!("{:>10}\n", pid.as_raw())).unwrap();
-        let occupied_socket = UnixListener::bind(&own_socket).unwrap();
-        assert!(remove_x11_files(&root, pid, UNIX_EPOCH).is_err());
+        let _occupied_socket = UnixListener::bind(&own_socket).unwrap();
+        let error = remove_x11_files(&root, pid, UNIX_EPOCH).unwrap_err();
+        assert_eq!(error.to_string(), "the private X11 socket is still bound");
         assert!(own_lock.exists());
         assert!(own_socket.exists());
-        drop(occupied_socket);
-        remove_x11_files(&root, pid, UNIX_EPOCH).unwrap();
 
-        let reaped = compositor.child.wait();
-        let remaining = (
-            own_lock.exists(),
-            own_socket.exists(),
-            live_lock.exists(),
-            live_socket.exists(),
-        );
+        compositor.child.wait().unwrap();
         fs::remove_dir_all(root).unwrap();
-        outcome.unwrap();
-        reaped.unwrap();
-        assert_eq!(remaining, (false, false, true, true));
     }
 }

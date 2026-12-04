@@ -161,11 +161,44 @@ fn a_completed_read_returns_the_owners_exact_bytes() {
     let Some(ActionOutput::Clipboard {
         mime_type,
         data_base64,
+        text,
     }) = result.output
     else {
         panic!("read must return clipboard bytes");
     };
     assert_eq!(mime_type, owner::MIME);
+    assert_eq!(text, None);
     assert_eq!(BASE64.decode(data_base64).unwrap(), expected);
     drop(owner);
+}
+
+#[test]
+#[ignore = "requires an empty live clipboard and temporarily takes ownership"]
+fn a_read_keeps_completed_bytes_when_the_offer_is_withdrawn() {
+    assert!(live_session(), "requires a live Niri session");
+    let _serial = CLIPBOARD.lock().unwrap();
+    let restore = Restore::new();
+    let expected = b"one transfer";
+    let _owner = owner::Owner::once(expected.to_vec());
+    let result = restore
+        .executor
+        .execute(
+            &Action::ClipboardRead {
+                mime_type: owner::MIME.into(),
+            },
+            &token(),
+        )
+        .unwrap();
+    let Some(ActionOutput::Clipboard { data_base64, .. }) = result.output else {
+        panic!("read must return clipboard bytes");
+    };
+    assert_eq!(BASE64.decode(data_base64).unwrap(), expected);
+
+    // Preservation must still refuse an offer that changes during a read.
+    let _owner = owner::Owner::once(expected.to_vec());
+    let error = restore.executor.snapshot().unwrap_err();
+    assert!(
+        error.message.contains("clipboard ownership changed"),
+        "{error:?}"
+    );
 }

@@ -45,7 +45,10 @@ second Niri that `waldod` runs on an off-screen display, with its own output,
 input seat, clipboard, session bus and accessibility bus, so nothing the agent
 does there is drawn on your screen or touches your pointer, focus or
 clipboard. The first Query or Observe that names it starts it, and the agent
-launches the applications its task needs into it with `waldo launch`. The
+launches the applications its task needs into it with `waldo launch`. Under
+MCP 2026-07-28, which has no session, every such request starts a desktop of
+its own, so the agent names the one it works on by the `desktop_id` its first
+result carries. The
 desktop outlasts the agent's Stop and its connection to the controller. It
 ends, with every application launched into it, once it has gone unused for
 two hours, when its compositor stops, when you end it with

@@ -32,6 +32,14 @@ pub struct Owner {
 
 impl Owner {
     pub fn start(payload: Option<Vec<u8>>) -> Self {
+        Self::serve(payload, false)
+    }
+
+    pub fn once(payload: Vec<u8>) -> Self {
+        Self::serve(Some(payload), true)
+    }
+
+    fn serve(payload: Option<Vec<u8>>, withdraw: bool) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = Arc::clone(&stop);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
@@ -50,11 +58,20 @@ impl Owner {
                 held: Vec::new(),
                 payload,
                 transfers: transfer_tx,
+                withdraw,
             };
             queue.roundtrip(&mut state).unwrap();
             ready_tx.send(()).unwrap();
             while !stopping.load(Ordering::Acquire) {
                 queue.dispatch_pending(&mut state).unwrap();
+                if withdraw && !state.held.is_empty() {
+                    source.destroy();
+                    // Ensure the compositor has withdrawn the offer by the
+                    // time the reader can see EOF on its transfer.
+                    queue.roundtrip(&mut state).unwrap();
+                    state.held.clear();
+                    return;
+                }
                 connection.flush().unwrap();
                 if let Some(guard) = queue.prepare_read() {
                     let mut descriptors = [PollFd::new(guard.connection_fd(), PollFlags::POLLIN)];
@@ -88,6 +105,7 @@ struct State {
     held: Vec<OwnedFd>,
     payload: Option<Vec<u8>>,
     transfers: mpsc::Sender<()>,
+    withdraw: bool,
 }
 impl Dispatch<zwlr_data_control_source_v1::ZwlrDataControlSourceV1, ()> for State {
     fn event(
@@ -100,7 +118,13 @@ impl Dispatch<zwlr_data_control_source_v1::ZwlrDataControlSourceV1, ()> for Stat
     ) {
         if let zwlr_data_control_source_v1::Event::Send { fd, .. } = event {
             match &state.payload {
-                Some(bytes) => std::fs::File::from(fd).write_all(bytes).unwrap(),
+                Some(bytes) => {
+                    let mut transfer = std::fs::File::from(fd);
+                    transfer.write_all(bytes).unwrap();
+                    if state.withdraw {
+                        state.held.push(transfer.into());
+                    }
+                }
                 None => state.held.push(fd),
             }
             let _ = state.transfers.send(());
