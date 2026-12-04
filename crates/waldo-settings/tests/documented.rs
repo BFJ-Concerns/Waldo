@@ -128,3 +128,20 @@ fn every_waldo_name_the_runtime_or_installer_reads_is_documented() {
         "settings read but absent from docs/configuration.md: {undocumented:#?}"
     );
 }
+
+#[test]
+fn installer_forwards_every_runtime_setting() {
+    let installer = fs::read_to_string(repository_root().join("install-local"))
+        .expect("install-local is readable");
+    let (_, declaration) = installer
+        .split_once("\nruntime_settings=(")
+        .expect("install-local declares runtime_settings");
+    let (list, _) = declaration
+        .split_once(')')
+        .expect("runtime_settings array ends");
+    let mut installer_settings: Vec<_> = list.split_ascii_whitespace().collect();
+    installer_settings.sort_unstable();
+    let mut declared_settings: Vec<_> = waldo_settings::ALL.iter().map(|spec| spec.name).collect();
+    declared_settings.sort_unstable();
+    assert_eq!(installer_settings, declared_settings);
+}
