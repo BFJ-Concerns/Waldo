@@ -258,6 +258,20 @@ impl State {
     }
 }
 
+/// Whether the frame's rows arrive bottom-up. The manager is bound at
+/// version 3 at most, where y-invert is the only flag; a bit beyond it has
+/// no meaning this capture knows, so the image's orientation cannot be
+/// established and the capture is refused rather than guessed.
+fn y_inverted(flags: WEnum<zwlr_screencopy_frame_v1::Flags>) -> Result<bool, CaptureError> {
+    match flags {
+        WEnum::Value(flags) => Ok(flags.contains(zwlr_screencopy_frame_v1::Flags::YInvert)),
+        WEnum::Unknown(bits) => Err(CaptureError::Wayland(format!(
+            "the compositor sent screencopy frame flags {bits:#x}, which include bits \
+             whose effect on the image's orientation is unknown"
+        ))),
+    }
+}
+
 impl Dispatch<wl_callback::WlCallback, ()> for State {
     fn event(
         state: &mut Self,
@@ -354,12 +368,10 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for State {
                 }
             },
             zwlr_screencopy_frame_v1::Event::BufferDone => state.begin_copy(queue),
-            zwlr_screencopy_frame_v1::Event::Flags { flags } => {
-                state.y_inverted = match flags {
-                    WEnum::Value(flags) => flags.contains(zwlr_screencopy_frame_v1::Flags::YInvert),
-                    WEnum::Unknown(_) => false,
-                };
-            }
+            zwlr_screencopy_frame_v1::Event::Flags { flags } => match y_inverted(flags) {
+                Ok(inverted) => state.y_inverted = inverted,
+                Err(error) => state.finish(Err(error)),
+            },
             zwlr_screencopy_frame_v1::Event::Damage { .. } => {
                 // Damage is change metadata, not a crop. The compositor copies into
                 // the complete offered buffer and Ready always encodes that full extent.
@@ -510,7 +522,11 @@ mod tests {
     }
 
     const FRAME_BUFFER: u16 = 0;
+    const FRAME_FLAGS: u16 = 1;
+    const FRAME_READY: u16 = 2;
     const FRAME_BUFFER_DONE: u16 = 6;
+    const FRAME_COPY: u16 = 0;
+    const SHM_XRGB8888: u32 = 1;
     const SHM_ABGR8888: u32 = 0x3432_4241;
 
     /// Runs a capture of output "test" against a compositor that offers
@@ -585,6 +601,36 @@ mod tests {
             }
             other => panic!("expected the offered format to be reported, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn unknown_frame_flags_refuse_the_capture() {
+        let result = capture_against(|server, frame| {
+            let mut events = event(frame, FRAME_BUFFER, &[SHM_XRGB8888, 2, 2, 8]);
+            events.extend(event(frame, FRAME_BUFFER_DONE, &[]));
+            server.write_all(&events).unwrap();
+            read_until(server, frame, FRAME_COPY, |_, _, _| {});
+            // y-invert with a bit no bound version defines, then the frame.
+            let mut events = event(frame, FRAME_FLAGS, &[3]);
+            events.extend(event(frame, FRAME_READY, &[0, 0, 0]));
+            server.write_all(&events).unwrap();
+        });
+
+        match result {
+            Err(CaptureError::Wayland(message)) => {
+                assert!(message.contains("0x3"), "{message}");
+            }
+            other => panic!("expected unknown flags to refuse the capture, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn known_frame_flags_set_the_orientation() {
+        use zwlr_screencopy_frame_v1::Flags;
+
+        assert!(y_inverted(WEnum::Value(Flags::YInvert)).unwrap());
+        assert!(!y_inverted(WEnum::Value(Flags::empty())).unwrap());
+        assert!(y_inverted(WEnum::Unknown(3)).is_err());
     }
 
     #[test]
