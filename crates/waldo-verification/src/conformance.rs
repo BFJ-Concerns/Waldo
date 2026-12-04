@@ -61,7 +61,9 @@ pub struct FixtureCounters {
     pub pointer_releases: u64,
     /// Pointer releases on the interaction surface that did not end a drag.
     pub clicks: u64,
-    /// Pointer releases on the text entry.
+    /// Clicks that reached the text entry. Qt and Electron count the
+    /// release; GTK counts the press, because the entry's own text gesture
+    /// claims the sequence before any other gesture sees the release.
     pub entry_clicks: u64,
     pub drags: u64,
     pub horizontal_scrolls: u64,
@@ -81,11 +83,12 @@ pub struct FixtureTargetRect {
     pub height: f64,
 }
 
+/// Where an interaction fixture's targets lie, in logical pixels of one
+/// frame of the fixture's own window: `surface` is the area painted in the
+/// seeded colour and `entry` the whole text entry.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FixtureTargetGeometry {
-    pub screen_x: Option<f64>,
-    pub screen_y: Option<f64>,
     pub surface: FixtureTargetRect,
     pub entry: FixtureTargetRect,
 }

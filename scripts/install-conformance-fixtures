@@ -15,7 +15,10 @@ if ! command -v pacman >/dev/null; then
     exit 1
 fi
 
-exec pacman -S --needed "$@" \
+# Arch installs only against a current package database and system, so
+# the databases are refreshed and the system upgraded with the install; a
+# new image's databases are empty, and a bare -S finds nothing there.
+exec pacman -Syu --needed "$@" \
     niri mesa libxkbcommon-x11 xorg-server-xvfb xorg-xauth \
     dbus at-spi2-core ttf-dejavu \
     python-gobject python-cairo gtk4 pyside6 qt6-wayland electron python-wxpython \

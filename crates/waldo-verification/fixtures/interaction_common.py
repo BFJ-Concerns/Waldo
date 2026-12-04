@@ -50,6 +50,9 @@ class InteractionOracle:
         self.text_length = 0
         self.text_sha256 = None
         self.selection = None
+        # Returns the surface and entry rectangles in one window-local frame,
+        # or None before the window is laid out; see write_state.
+        self.target_geometry = lambda: None
         self.counters = {
             "pointer_moves": 0,
             "pointer_presses": 0,
@@ -85,6 +88,10 @@ class InteractionOracle:
             "text_sha256": self.text_sha256,
             "selection": self.selection,
             "counters": self.counters,
+            # The surface rectangle is the area painted in the seeded colour
+            # and the entry rectangle the whole entry, in logical pixels of
+            # one frame, so a driver that finds the colour can place the entry.
+            "target_geometry": self.target_geometry(),
         }
         temporary = self.state_path + ".tmp"
         descriptor_fd = os.open(
@@ -184,6 +191,10 @@ class InteractionOracle:
         for name in self.counters:
             self.counters[name] = 0
         self.record("fixture_reset", "fixture")
+
+
+def target_rect(x, y, width, height):
+    return {"x": float(x), "y": float(y), "width": float(width), "height": float(height)}
 
 
 def probe_json(toolkit, display_route, seed, title):

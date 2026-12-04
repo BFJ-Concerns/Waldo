@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use waldo_verification::{
     AdmissionOutcome, CONFORMANCE_SCHEMA_VERSION, CampaignCell, CampaignOutcome, EvidenceMaturity,
-    FinalCampaignRecord, FixtureState, FixtureToolkit, PrivacyScan, PrivateRoot,
-    complete_fixture_events, saved_corpus_directory_name, scan_private_root,
+    FinalCampaignRecord, FixtureState, FixtureTargetGeometry, FixtureToolkit, PrivacyScan,
+    PrivateRoot, complete_fixture_events, saved_corpus_directory_name, scan_private_root,
 };
 
 use crate::{
@@ -222,7 +222,7 @@ pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error:
                     && segment.receipts_complete
                     && segment.window_focused
                     && segment.workspace_focused;
-                let mut evidence_paths = vec![
+                let evidence_paths = vec![
                     format!("toolkits/{}/request.json", spec.name),
                     format!("toolkits/{}/final-state.json", spec.name),
                     format!("toolkits/{}/events.json", spec.name),
@@ -230,12 +230,6 @@ pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error:
                     format!("toolkits/{}/window-focus-response.json", spec.name),
                     format!("toolkits/{}/workspace-focus-response.json", spec.name),
                 ];
-                if spec.toolkit == FixtureToolkit::Electron {
-                    evidence_paths.extend([
-                        format!("toolkits/{}/calibration-request.json", spec.name),
-                        format!("toolkits/{}/calibration-response.json", spec.name),
-                    ]);
-                }
                 cells.push(CampaignCell {
                     id: format!("toolkit-{}-journey", spec.name),
                     action_families: toolkit_families(spec),
@@ -492,62 +486,16 @@ fn run_fixture_segment(
     let directory = harness
         .evidence()
         .create_directory(format!("toolkits/{}", spec.name))?;
-    let (window_id, workspace_id, output_id) = fixture_window(&initial.descriptor.title)?;
+    let (window_id, workspace_id) = fixture_window(&initial.descriptor.title)?;
     make_window_floating(window_id)?;
-    let (observation, target_state, calibration_complete) =
-        if spec.toolkit == FixtureToolkit::Electron {
-            let observed = outside_in::observe_without_accessibility(
-                &mut harness.mcp,
-                &output_id,
-                &initial.descriptor.title,
-                &directory,
-                "initial",
-            )?;
-            let calibration_request = json!({
-                "observation_id": observed.id,
-                "actions": [{
-                    "type": "pointer_move_absolute",
-                    "position": point(observed.logical_centre())
-                }],
-                "verification": []
-            });
-            harness.evidence().write_json(
-                format!("toolkits/{}/calibration-request.json", spec.name),
-                &calibration_request,
-            )?;
-            let calibration_response = harness
-                .mcp
-                .call_with_timeout(
-                    "tools/call",
-                    json!({"name": "act", "arguments": calibration_request}),
-                    Duration::from_secs(30),
-                )?
-                .ok_or("Electron input-origin calibration Act exceeded 30 seconds")?;
-            let calibrated_observation =
-                parse_observation(&calibration_response, &directory, "calibration-result")?;
-            write_redacted_response(
-                directory.join("calibration-response.json"),
-                &calibration_response,
-                &calibrated_observation,
-            )?;
-            let calibrated_state = wait_for_fixture_state(&paths.state, |state| {
-                state.target_geometry.is_some_and(|geometry| {
-                    geometry.screen_x.is_some() && geometry.screen_y.is_some()
-                })
-            })?;
-            let calibrated = receipts_executed_in_order(&calibration_response, 1);
-            (calibrated_observation, calibrated_state, calibrated)
-        } else {
-            let observed = observe_window_without_accessibility(
-                &mut harness.mcp,
-                &window_id.to_string(),
-                &initial.descriptor.title,
-                &directory,
-                "initial",
-            )?;
-            (observed, initial.clone(), true)
-        };
-    let targets = targets(&observation, seed, spec, &target_state)?;
+    let (observation, targets) = observe_targets(
+        harness,
+        window_id,
+        &initial.descriptor.title,
+        &directory,
+        seed,
+        &paths,
+    )?;
     let marker = format!("{}-{:04x}", spec.name, seed & 0xffff);
     let request = json!({
         "observation_id": observation.id,
@@ -617,12 +565,10 @@ fn run_fixture_segment(
     Ok(FixtureSegmentEvidence {
         state,
         event_count: events.len(),
-        receipts_complete: calibration_complete
-            && receipts_executed_in_order(
-                &response,
-                request["actions"].as_array().map_or(0, Vec::len),
-            )
-            && receipts_executed_in_order(&window_response, 1)
+        receipts_complete: receipts_executed_in_order(
+            &response,
+            request["actions"].as_array().map_or(0, Vec::len),
+        ) && receipts_executed_in_order(&window_response, 1)
             && receipts_executed_in_order(&workspace_response, 1),
         window_focused,
         workspace_focused,
@@ -701,16 +647,16 @@ fn run_coherent_act(
     let initial = wait_for_fixture_state(&paths.state, |state| state.ready)?;
     focus_niri_window(&initial.descriptor.title)?;
     let directory = harness.evidence().create_directory("coherent-act")?;
-    let (window_id, _, _) = fixture_window(&initial.descriptor.title)?;
+    let (window_id, _) = fixture_window(&initial.descriptor.title)?;
     make_window_floating(window_id)?;
-    let observation = observe_window_without_accessibility(
-        &mut harness.mcp,
-        &window_id.to_string(),
+    let (observation, targets) = observe_targets(
+        harness,
+        window_id,
         &initial.descriptor.title,
         &directory,
-        "initial",
+        seed,
+        &paths,
     )?;
-    let targets = targets(&observation, seed, spec, &initial)?;
 
     let mut wait_process = wait_command().spawn()?;
     let wait_pid = wait_process.id();
@@ -859,46 +805,80 @@ fn wait_for_fixture_state(
     )?)
 }
 
-fn targets(
+/// Observes the fixture's window until two observations in a row find its
+/// surface at the same place on the desktop, then plans the journey's
+/// targets in the last. A window Niri is still moving into its floating
+/// place shows a clipped or shifted surface, or cannot be captured at all
+/// while it lies partly outside the output, and targets planned on it
+/// land beside the controls; such an observation is taken again until the
+/// wait ends.
+fn observe_targets(
+    harness: &mut RuntimeHarness,
+    window_id: u64,
+    title: &str,
+    directory: &Path,
+    seed: u64,
+    paths: &FixturePaths,
+) -> Result<(ToolObservation, LogicalTargets), Box<dyn std::error::Error>> {
+    // Each observation captures and encodes the window, which takes a
+    // second or more in a debug build, so the wait allows several.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut previous = None;
+    loop {
+        let found = observe_window_without_accessibility(
+            &mut harness.mcp,
+            &window_id.to_string(),
+            title,
+            directory,
+            "initial",
+        )
+        .and_then(|observation| {
+            let region = surface_region(&observation, seed)?;
+            Ok((observation, region))
+        });
+        // The region is compared where it lies on the desktop, since a
+        // window crop moves with the window and keeps the surface at the
+        // same place in its own image.
+        let placed = found.as_ref().ok().map(|(observation, region)| {
+            let (min_x, min_y, max_x, max_y) = *region;
+            (
+                observation.model_to_logical_point(min_x, min_y),
+                observation.model_to_logical_point(max_x, max_y),
+            )
+        });
+        if let Ok((observation, region)) = &found
+            && placed.is_some()
+            && previous == placed
+        {
+            let state =
+                wait_for_fixture_state(&paths.state, |state| state.target_geometry.is_some())?;
+            let geometry = state
+                .target_geometry
+                .ok_or("the fixture published no target geometry")?;
+            let targets = targets(observation, *region, &geometry)?;
+            return found.map(|(observation, _)| (observation, targets));
+        }
+        if Instant::now() >= deadline {
+            let (_, region) = found?;
+            return Err(format!(
+                "the fixture surface was still moving after 20 seconds: found at {previous:?}, then at {placed:?} (model region {region:?})"
+            )
+            .into());
+        }
+        previous = placed;
+    }
+}
+
+/// The surface's painted region in an observation's model image, as
+/// `(min_x, min_y, max_x, max_y)` inclusive: the largest connected area of
+/// the seeded colour, at the smallest tolerance giving one large enough to
+/// aim inside. A region that reaches the image's bottom edge is refused,
+/// since the surface's lower edge, which the entry is placed from, is not
+/// in view.
+fn surface_region(
     observation: &ToolObservation,
     seed: u64,
-    spec: FixtureSpec,
-    initial: &FixtureState,
-) -> Result<LogicalTargets, Box<dyn std::error::Error>> {
-    if spec.toolkit == FixtureToolkit::Electron {
-        let geometry = initial
-            .target_geometry
-            .ok_or("Electron fixture did not publish target geometry")?;
-        let screen_x = geometry
-            .screen_x
-            .ok_or("Electron fixture input origin x was not calibrated")?;
-        let screen_y = geometry
-            .screen_y
-            .ok_or("Electron fixture input origin y was not calibrated")?;
-        let logical = |x, y| (screen_x + x, screen_y + y);
-        let surface = geometry.surface;
-        let entry = geometry.entry;
-        return Ok(LogicalTargets {
-            boundary_a: logical(surface.x + 5.0, surface.y + 5.0),
-            boundary_b: logical(
-                surface.x + surface.width - 5.0,
-                surface.y + surface.height - 5.0,
-            ),
-            drag_from: logical(
-                surface.x + surface.width / 3.0,
-                surface.y + surface.height / 2.0,
-            ),
-            drag_to: logical(
-                surface.x + surface.width * 2.0 / 3.0,
-                surface.y + surface.height * 5.0 / 8.0,
-            ),
-            centre: logical(
-                surface.x + surface.width / 2.0,
-                surface.y + surface.height / 2.0,
-            ),
-            entry: logical(entry.x + entry.width / 2.0, entry.y + entry.height / 2.0),
-        });
-    }
+) -> Result<(u32, u32, u32, u32), Box<dyn std::error::Error>> {
     // The fixtures paint the same colour; reducing the seed first keeps the
     // arithmetic exact in every language they are written in.
     let reduced = seed % 192;
@@ -907,7 +887,7 @@ fn targets(
         (32 + reduced * 29 % 192) as u8,
         (32 + reduced * 43 % 192) as u8,
     ];
-    let (min_x, min_y, max_x, max_y) = (0..=96)
+    let region = (0..=96)
         .step_by(8)
         .filter_map(|tolerance| observation.largest_colour_region(expected, tolerance))
         .find(|(min_x, min_y, max_x, max_y)| {
@@ -919,19 +899,60 @@ fn targets(
                 "fixture surface colour {expected:?} had no safe connected region through tolerance 96; closest delivered RGBA {closest:?} had max-channel distance {distance} at ({x},{y})"
             )
         })?;
+    if region.3 + 1 >= observation.model_dimensions().1 {
+        return Err("the fixture surface reaches the bottom of the observed window, so the entry below it is not in view".into());
+    }
+    Ok(region)
+}
+
+/// Plans the journey's targets inside the surface's observed `region`, and
+/// the entry at the offset `geometry` gives it from the surface's bottom
+/// centre: every fixture stacks the entry under the surface, so that offset
+/// holds whatever size the window is given. The offset is in the fixture's
+/// own pixels, so it is scaled by the size the surface is observed at
+/// against the size the fixture published, which differ where the fixture
+/// renders at another scale than the desktop's logical one.
+fn targets(
+    observation: &ToolObservation,
+    region: (u32, u32, u32, u32),
+    geometry: &FixtureTargetGeometry,
+) -> Result<LogicalTargets, Box<dyn std::error::Error>> {
+    let (min_x, min_y, max_x, max_y) = region;
     let width = max_x - min_x;
     let height = max_y - min_y;
-    let entry_y = max_y
-        .saturating_add((height / 10).clamp(10, 38))
-        .min(observation.model_dimensions().1.saturating_sub(2));
     let logical = |x, y| observation.model_to_logical_point(x, y);
+    let (surface, entry) = (geometry.surface, geometry.entry);
+    let bottom_centre = logical(min_x + width / 2, max_y + 1);
+    let (observed_left, observed_top) = logical(min_x, min_y);
+    let (observed_right, observed_bottom) = logical(max_x + 1, max_y + 1);
+    let scale = (
+        (observed_right - observed_left) / surface.width,
+        (observed_bottom - observed_top) / surface.height,
+    );
+    let entry_target = (
+        bottom_centre.0
+            + scale.0 * ((entry.x + entry.width / 2.0) - (surface.x + surface.width / 2.0)),
+        bottom_centre.1 + scale.1 * ((entry.y + entry.height / 2.0) - (surface.y + surface.height)),
+    );
+    let (origin_x, origin_y) = logical(0, 0);
+    let (end_x, end_y) = {
+        let (width, height) = observation.model_dimensions();
+        logical(width, height)
+    };
+    if !(origin_x..end_x).contains(&entry_target.0) || !(origin_y..end_y).contains(&entry_target.1)
+    {
+        return Err(format!(
+            "the fixture entry's centre {entry_target:?} lies outside the observed window"
+        )
+        .into());
+    }
     Ok(LogicalTargets {
         boundary_a: logical(min_x + 5, min_y + 5),
         boundary_b: logical(max_x - 5, max_y - 5),
         drag_from: logical(min_x + width / 3, min_y + height / 2),
         drag_to: logical(min_x + width * 2 / 3, min_y + height / 2 + height / 8),
         centre: logical(min_x + width / 2, min_y + height / 2),
-        entry: logical(min_x + width / 2, entry_y),
+        entry: entry_target,
     })
 }
 
@@ -968,7 +989,8 @@ fn point(value: (f64, f64)) -> Value {
     json!({"x": value.0, "y": value.1})
 }
 
-fn fixture_window(title: &str) -> Result<(u64, u64, String), Box<dyn std::error::Error>> {
+/// The Niri window and workspace ids of the one window titled `title`.
+fn fixture_window(title: &str) -> Result<(u64, u64), Box<dyn std::error::Error>> {
     let mut socket = Socket::connect()?;
     let Response::Windows(windows) = socket.send(Request::Windows)?? else {
         return Err("Niri returned an unexpected response to Windows".into());
@@ -983,16 +1005,7 @@ fn fixture_window(title: &str) -> Result<(u64, u64, String), Box<dyn std::error:
     let workspace_id = window
         .workspace_id
         .ok_or("fixture window has no Niri workspace id")?;
-    let mut socket = Socket::connect()?;
-    let Response::Workspaces(workspaces) = socket.send(Request::Workspaces)?? else {
-        return Err("Niri returned an unexpected response to Workspaces".into());
-    };
-    let output_id = workspaces
-        .into_iter()
-        .find(|workspace| workspace.id == workspace_id)
-        .and_then(|workspace| workspace.output)
-        .ok_or("fixture workspace has no Niri output")?;
-    Ok((window.id, workspace_id, output_id))
+    Ok((window.id, workspace_id))
 }
 
 fn final_compositor_state(
@@ -1295,6 +1308,69 @@ fn wait_command() -> Command {
 #[cfg(test)]
 #[path = "tests/sleep_defaults.rs"]
 mod sleep_defaults;
+
+#[cfg(test)]
+mod targeting_tests {
+    use image::{Rgba, RgbaImage};
+
+    use waldo_verification::{FixtureTargetGeometry, FixtureTargetRect};
+
+    use super::{surface_region, targets};
+    use crate::outside_in::ToolObservation;
+
+    fn rect(x: f64, y: f64, width: f64, height: f64) -> FixtureTargetRect {
+        FixtureTargetRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// A 300 by 200 model image of a window at (1000, 500) on the desktop,
+    /// two logical pixels to each model pixel, with seed 0's surface colour
+    /// painted over model columns 50 to 249 and rows 20 to 119.
+    fn observed_window() -> ToolObservation {
+        let mut image = RgbaImage::new(300, 200);
+        for x in 50..250 {
+            for y in 20..120 {
+                image.put_pixel(x, y, Rgba([32, 32, 32, 255]));
+            }
+        }
+        ToolObservation::of_image(image, (1000.0, 500.0), (600.0, 400.0))
+    }
+
+    #[test]
+    fn the_entry_is_placed_from_the_observed_surface_at_the_fixture_s_scale() {
+        let observation = observed_window();
+        let region = surface_region(&observation, 0).unwrap();
+        // The fixture publishes a 200 by 100 surface that the desktop shows
+        // 400 by 200 logical pixels wide, so its entry, 25 of its pixels
+        // below the surface, lies 50 logical pixels below it.
+        let geometry = FixtureTargetGeometry {
+            surface: rect(10.0, 10.0, 200.0, 100.0),
+            entry: rect(10.0, 120.0, 200.0, 30.0),
+        };
+
+        let planned = targets(&observation, region, &geometry).unwrap();
+
+        assert_eq!(region, (50, 20, 249, 119));
+        assert_eq!(planned.entry, (1298.0, 790.0));
+        assert_eq!(planned.centre, (1298.0, 638.0));
+    }
+
+    #[test]
+    fn an_entry_beyond_the_observed_window_is_refused() {
+        let observation = observed_window();
+        let region = surface_region(&observation, 0).unwrap();
+        let geometry = FixtureTargetGeometry {
+            surface: rect(0.0, 0.0, 200.0, 100.0),
+            entry: rect(0.0, 200.0, 200.0, 30.0),
+        };
+
+        assert!(targets(&observation, region, &geometry).is_err());
+    }
+}
 
 #[cfg(test)]
 mod receipt_tests {
