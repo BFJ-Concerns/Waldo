@@ -19,18 +19,31 @@ def load_tool():
 tool = load_tool()
 
 
+def volumes(command):
+    return [command[index + 1] for index, argument in enumerate(command)
+            if argument == "--volume"]
+
+
 class Container(unittest.TestCase):
     def test_the_container_gets_no_host_device_and_no_privileged_mode(self):
-        command = tool.container_command("c", [Path("/src")], [Path("/out")])
+        command = tool.container_command("c", [Path("/src")], Path("/out"))
         self.assertNotIn("--privileged", command)
         self.assertFalse(any(argument.startswith("--device") for argument in command))
         self.assertIn("--cgroupns=private", command)
 
     def test_the_checkout_is_read_only_and_only_the_evidence_parent_writable(self):
-        command = tool.container_command("c", [Path("/src"), Path("/git")], [Path("/out")])
-        volumes = [command[index + 1] for index, argument in enumerate(command)
-                   if argument == "--volume"]
-        self.assertEqual(volumes, ["/src:/src:ro", "/git:/git:ro", "/out:/out"])
+        command = tool.container_command("c", [Path("/src"), Path("/git")], Path("/out"))
+        self.assertEqual(volumes(command), ["/src:/src:ro", "/git:/git:ro", "/out:/evidence"])
+
+    def test_evidence_beside_a_container_mount_gets_a_destination_of_its_own(self):
+        # /tmp is the container's own tmpfs, and the checkout is mounted
+        # read-only, so neither may be mounted again at its own path.
+        for parent in (Path("/tmp"), Path("/src")):
+            command = tool.container_command("c", [Path("/src")], parent)
+            destinations = [volume.split(":")[1] for volume in volumes(command)]
+            destinations += [command[index + 1].split(":")[0]
+                             for index, argument in enumerate(command) if argument == "--tmpfs"]
+            self.assertEqual(len(destinations), len(set(destinations)), parent)
 
     def test_options_after_the_separator_reach_the_campaign(self):
         options = tool.parse_options(["out", "--", "--skip-legacy", "--seed", "7"])

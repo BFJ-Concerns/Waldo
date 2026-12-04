@@ -27,6 +27,10 @@ REPOSITORY = HERE.parents[1]
 IMAGE_TAG = "waldo-conformance"
 BINARIES = ("waldod", "waldo-mcp", "waldo", "waldo-verification")
 CONTAINER_TMP = "/tmp/w"
+# The evidence directory's parent is mounted here rather than at its own
+# path, which may be /tmp, the checkout or another path the container
+# already mounts, and Docker refuses two mounts at one destination.
+EVIDENCE_MOUNT = Path("/evidence")
 USER = "conformance"
 
 
@@ -54,16 +58,16 @@ def git_directories():
     return [Path(REPOSITORY, path).resolve() for path in output]
 
 
-def mounts(evidence):
-    """Read-only and writable host paths, each mounted at its own path."""
+def read_only_mounts():
+    """The checkout and its Git directories, each mounted at its own path."""
     read_only = {REPOSITORY}
     for directory in git_directories():
         if REPOSITORY not in directory.parents:
             read_only.add(directory)
-    return sorted(read_only), [evidence.parent]
+    return sorted(read_only)
 
 
-def container_command(name, read_only, writable):
+def container_command(name, read_only, evidence_parent):
     command = [
         "docker", "run", "--detach", "--name", name,
         "--cgroupns=private", "--cap-add", "SYS_ADMIN",
@@ -72,8 +76,7 @@ def container_command(name, read_only, writable):
     ]
     for path in read_only:
         command += ["--volume", f"{path}:{path}:ro"]
-    for path in writable:
-        command += ["--volume", f"{path}:{path}"]
+    command += ["--volume", f"{evidence_parent}:{EVIDENCE_MOUNT}"]
     # Docker mounts the cgroup tree read-only; in the container's own
     # namespace systemd may write it once remounted.
     return command + [IMAGE_TAG, "sh", "-c",
@@ -161,10 +164,9 @@ def run(options):
     uid, gid = os.getuid(), os.getgid()
     if uid == 0:
         raise Refusal("run as the user who owns the checkout, not as root")
-    read_only, writable = mounts(evidence)
     name = f"waldo-conformance-{uuid.uuid4().hex[:12]}"
     try:
-        subprocess.run(container_command(name, read_only, writable), check=True,
+        subprocess.run(container_command(name, read_only_mounts(), evidence.parent), check=True,
                        stdout=subprocess.DEVNULL)
         wait_until(name, "systemctl is-system-running 2>/dev/null | grep -qE 'running|degraded'",
                    "system manager")
@@ -174,7 +176,8 @@ def run(options):
             environment += ["--env", f"{key}={value}"]
         return subprocess.run(
             ["docker", "exec", "--user", f"{uid}:{gid}", "--workdir", str(REPOSITORY),
-             *environment, name, *campaign_command(evidence, options.campaign_args)],
+             *environment, name,
+             *campaign_command(EVIDENCE_MOUNT / evidence.name, options.campaign_args)],
         ).returncode
     finally:
         subprocess.run(["docker", "rm", "--force", name], stdout=subprocess.DEVNULL,
