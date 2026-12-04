@@ -1017,7 +1017,7 @@ impl WindowNotFound {
     fn reason(&self, process: u32) -> String {
         match self {
             Self::TitleShared => format!(
-                "several accessible windows of process {process} carry the window's title, and its size does not tell them apart"
+                "several accessible windows of process {process} carry the window's title, and its size does not tell them apart, either because more than one has it or because a window's size is unknown"
             ),
             Self::SizeShared => format!(
                 "none of the accessible windows of process {process} carries the window's title, and several have its size"
@@ -1067,20 +1067,39 @@ fn translated(bounds: LogicalRect, offset: LogicalPoint) -> LogicalRect {
 }
 
 /// The one window among an application's top-level windows that is the
-/// observed window. Its title identifies it; where several windows carry
-/// the title, or none does, the window's size tells them apart where both
-/// sizes are known. A window nothing else identifies is taken only as the
-/// application's sole window, and not where its title contradicts the
-/// observed window's.
+/// observed window. Its title identifies it. Where several windows carry the
+/// title, or none does, the window's size picks the one that has it, but only
+/// where every other has a known size that is not the window's: one whose
+/// size is unknown may be the observed window. A window nothing else
+/// identifies is taken only as the application's sole window, and not where
+/// its title contradicts the observed window's.
 fn select_window_root(
     mut candidates: Vec<(ObjectKey, RawNode)>,
     window_title: Option<&str>,
     window_size: Option<LogicalSize>,
 ) -> Result<(ObjectKey, RawNode), WindowNotFound> {
+    // Whether a window has the observed window's size; `None` where either
+    // size is unknown.
     let fits = |node: &RawNode| {
         node.bounds
             .zip(window_size)
-            .is_some_and(|(bounds, size)| sizes_near(bounds, size))
+            .map(|(bounds, size)| sizes_near(bounds, size))
+    };
+    // The one window among `indices` that the size shows to be the observed
+    // one: the only one of its size, every other of a known, other size.
+    let only_of_size = |candidates: &[(ObjectKey, RawNode)], indices: &[usize]| {
+        let sized: Vec<_> = indices
+            .iter()
+            .copied()
+            .filter(|index| fits(&candidates[*index].1) == Some(true))
+            .collect();
+        let others_excluded = indices
+            .iter()
+            .all(|index| fits(&candidates[*index].1).is_some());
+        match sized.as_slice() {
+            [index] if others_excluded => Some(*index),
+            _ => None,
+        }
     };
     if let Some(title) = window_title {
         let titled: Vec<_> = candidates
@@ -1092,27 +1111,24 @@ fn select_window_root(
             [index] => return Ok(candidates.swap_remove(*index)),
             [] => {}
             _ => {
-                let sized: Vec<_> = titled
-                    .into_iter()
-                    .filter(|index| fits(&candidates[*index].1))
-                    .collect();
-                return match sized.as_slice() {
-                    [index] => Ok(candidates.swap_remove(*index)),
-                    _ => Err(WindowNotFound::TitleShared),
+                return match only_of_size(&candidates, &titled) {
+                    Some(index) => Ok(candidates.swap_remove(index)),
+                    None => Err(WindowNotFound::TitleShared),
                 };
             }
         }
     }
 
-    let sized: Vec<_> = candidates
+    let all: Vec<_> = (0..candidates.len()).collect();
+    if let Some(index) = only_of_size(&candidates, &all) {
+        return Ok(candidates.swap_remove(index));
+    }
+    let sized = all
         .iter()
-        .enumerate()
-        .filter_map(|(index, (_, node))| fits(node).then_some(index))
-        .collect();
-    match sized.as_slice() {
-        [index] => return Ok(candidates.swap_remove(*index)),
-        [] => {}
-        _ => return Err(WindowNotFound::SizeShared),
+        .filter(|index| fits(&candidates[**index].1) == Some(true))
+        .count();
+    if sized > 1 {
+        return Err(WindowNotFound::SizeShared);
     }
 
     // The process's only accessible window is taken unless its title
@@ -2142,6 +2158,43 @@ mod tests {
             &snapshot_of(&desktop, &other_size),
             "carry the window's title, and its size does not tell them apart",
         );
+    }
+
+    #[test]
+    fn a_window_of_unknown_size_keeps_the_size_from_telling_windows_apart() {
+        let small = rect(0.0, 0.0, 300.0, 200.0);
+        let large = rect(0.0, 0.0, 800.0, 600.0);
+        let window = |title| observed(42, Some(title), Some(large));
+        // The second window, which may be the observed one, reports no extents.
+        let desktop = |titles: [&str; 2]| {
+            let mut desktop = FakeDesktop::new();
+            desktop.application(":1.1", Some(42), &[(titles[0], large), (titles[1], small)]);
+            if let Some(Some(node)) = desktop.objects.get_mut(&ObjectKey {
+                name: ":1.1".into(),
+                path: "/window/1".into(),
+            }) {
+                node.bounds = None;
+            }
+            desktop
+        };
+
+        assert_not_found(
+            &snapshot_of(&desktop(["Document", "Document"]), &window("Document")),
+            "carry the window's title, and its size does not tell them apart",
+        );
+        assert_not_found(
+            &snapshot_of(&desktop(["Editor", "Preferences"]), &window("Document")),
+            "none of the accessible windows of process 42 is shown to be the observed window",
+        );
+
+        // With every size known, the one of the window's size is taken.
+        let mut known = FakeDesktop::new();
+        known.application(
+            ":1.1",
+            Some(42),
+            &[("Editor", large), ("Preferences", small)],
+        );
+        assert_eq!(taken_window(&known, &window("Document")), "/window/0");
     }
 
     #[test]
