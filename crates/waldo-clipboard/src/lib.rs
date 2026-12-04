@@ -321,19 +321,24 @@ impl ClipboardExecutor {
         state.publication = None;
         state.published_restore = None;
         let cause = pending.owner.as_ref().unwrap_err();
-        let error = ProtocolError::backend_failure(
-            format!(
-                "exact clipboard restoration could not be confirmed: {}",
-                cause.message
-            ),
-            false,
+        let mut message = format!(
+            "exact clipboard restoration could not be confirmed: {}",
+            cause.message
         );
         if cancellation.is_some() {
             state.pending_paste_restore = Some(pending);
-            state.failure = Some(error.clone());
         } else {
-            state.failure = None;
+            // These snapshots have no ownership proof either. Retire them
+            // before another lease can restore them over a newer selection.
+            if state.guard.take().is_some() {
+                message.push_str(". The clipboard preservation guard was released without restoring its snapshot");
+            }
+            if state.fallback_restore.take().is_some() {
+                message.push_str(". A deferred clipboard restoration was also discarded");
+            }
         }
+        let error = ProtocolError::backend_failure(message, false);
+        state.failure = cancellation.map(|_| error.clone());
         Err(error)
     }
 
@@ -1154,6 +1159,58 @@ mod tests {
     }
 
     #[test]
+    fn uncertain_paste_cleanup_retires_the_leases_preservation_guard() {
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let desktop = controller.live_desktop();
+        let owner = controller.connect();
+        let authority = controller
+            .begin_execution(desktop, owner, Duration::ZERO)
+            .unwrap();
+        let cancellation = authority.cancellation();
+        let executor = guarded_executor(owner, cancellation.driving_session());
+        let snapshot = super::PasteSnapshot {
+            contents: ClipboardSnapshot {
+                seat: executor.seat.clone(),
+                sources: vec![("text/plain".into(), b"copy before paste".to_vec())],
+            },
+            selection: None,
+            publication: Some(Err(ProtocolError::backend_failure(
+                "paste acknowledgement failed",
+                true,
+            ))),
+        };
+        executor.restore_paste(snapshot, cancellation).unwrap_err();
+
+        controller.finish_execution(owner);
+        let cleanup = controller.begin_session_cleanup(desktop, owner).unwrap();
+        let limitation = executor.release_all().unwrap();
+        controller.end_lease(cleanup);
+        assert!(limitation.contains("paste acknowledgement failed"));
+        assert!(limitation.contains("preservation guard"), "{limitation}");
+        assert!(!limitation.contains("not retained evidence"));
+
+        let next_owner = controller.connect();
+        let next = controller
+            .begin_execution(desktop, next_owner, Duration::ZERO)
+            .unwrap();
+        let failure = executor
+            .execute(&Action::ClipboardPreserve {}, next.cancellation())
+            .unwrap_err();
+        // The test compositor does not exist. The request has passed the
+        // preservation checks and reached the clipboard transport.
+        assert!(failure.error().message.contains("connect to Wayland"));
+        controller.finish_execution(next_owner);
+        let cleanup = controller
+            .begin_session_cleanup(desktop, next_owner)
+            .unwrap();
+        executor
+            .cleanup_with(|_| panic!("a later cleanup must never publish the old guard"))
+            .unwrap();
+        controller.end_lease(cleanup);
+        assert!(executor.ensure_mutation_allowed().is_ok());
+    }
+
+    #[test]
     fn an_unacknowledged_restoration_remains_a_failure_even_after_the_temporary_offer_is_lost() {
         let executor = unused_seat_executor();
         let mut controller = Controller::new(Duration::from_secs(30));
@@ -1210,11 +1267,17 @@ mod tests {
                 ProtocolError::backend_failure("Wayland clipboard worker went away", true),
             ))),
         };
+        executor.preservation.lock().unwrap().fallback_restore = Some(snapshot.contents.clone());
         executor
             .restore_paste(snapshot, authority.cancellation())
             .unwrap_err();
-        assert!(executor.release_all().unwrap().contains("worker ended"));
+        let limitation = executor.release_all().unwrap();
+        assert!(limitation.contains("worker ended"));
+        assert!(limitation.contains("deferred clipboard restoration"));
         assert!(executor.ensure_mutation_allowed().is_ok());
+        executor
+            .cleanup_with(|_| panic!("a later cleanup must never publish the discarded fallback"))
+            .unwrap();
     }
 
     #[test]
