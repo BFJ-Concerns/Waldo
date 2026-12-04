@@ -1,3 +1,7 @@
+---
+description: What an agent driving Waldo needs to be told, for anyone adapting Waldo to another agent
+---
+
 # Guidance for driving agents
 
 The desktop-control skill in `plugins/waldo/skills/desktop-control/` carries

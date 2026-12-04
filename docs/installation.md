@@ -1,3 +1,7 @@
+---
+description: What ./install-local does, how it proves the installation, rehearsal installs and Codex
+---
+
 # Installing Waldo
 
 Run `./install-local` from a terminal inside your Niri session; the

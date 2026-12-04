@@ -1,3 +1,7 @@
+---
+description: Every runtime and installer setting, with its default and effect, and how the keyboard layout is found
+---
+
 # Configuration
 
 Anything that differs between machines or people is a setting; nothing else

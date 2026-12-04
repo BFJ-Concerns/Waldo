@@ -1,3 +1,7 @@
+---
+description: Building Waldo, running the gate, and the live, private desktop and outside-in tests
+---
+
 # Development
 
 [`AGENTS.md`](../AGENTS.md) describes the crate layout and the conventions

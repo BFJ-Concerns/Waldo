@@ -1,3 +1,7 @@
+---
+description: Reference for the MCP tools, the waldo command, desktops, image coordinates, results and schema majors
+---
+
 # Using Waldo
 
 This page is the reference for Waldo's agent tools, its command-line
