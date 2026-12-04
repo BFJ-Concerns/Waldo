@@ -5,6 +5,7 @@ use std::{
     error::Error,
     fmt, io,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use serde::{Serialize, de::DeserializeOwned};
@@ -449,6 +450,12 @@ async fn read_responses(mut reader: tokio::net::unix::OwnedReadHalf, connection:
 
 impl ControllerClient {
     pub async fn connect(path: &Path, client_id: ClientId) -> Result<Self, TransportError> {
+        tokio::time::timeout(Duration::from_secs(2), Self::handshake(path, client_id))
+            .await
+            .map_err(|_| TransportError::Handshake("controller Hello deadline elapsed".into()))?
+    }
+
+    async fn handshake(path: &Path, client_id: ClientId) -> Result<Self, TransportError> {
         let mut stream = UnixStream::connect(path).await?;
         let request_id = RequestId::new(1);
         write_message(
@@ -587,6 +594,38 @@ mod tests {
             }
         });
         path
+    }
+
+    #[tokio::test]
+    async fn a_partial_hello_reply_times_out_and_closes_the_socket() {
+        use tokio::io::AsyncReadExt;
+        use waldo_protocol::{ClientId, ClientMessage};
+
+        let directory =
+            std::env::temp_dir().join(format!("waldo-hello-test-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("controller.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let hello: ClientMessage = read_message(&mut stream).await.unwrap();
+            assert!(matches!(hello, ClientMessage::Hello { .. }));
+            stream.write_u32(20).await.unwrap();
+            stream.write_all(b"{").await.unwrap();
+            let mut byte = [0];
+            assert_eq!(stream.read(&mut byte).await.unwrap(), 0);
+        });
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(6),
+            super::PipelinedControllerClient::connect(&path, ClientId::new("silent-test").unwrap()),
+        )
+        .await;
+        std::fs::remove_dir_all(directory).unwrap();
+        assert!(matches!(
+            result,
+            Ok(Err(TransportError::Handshake(message))) if message.contains("Hello deadline elapsed")
+        ));
+        server.await.unwrap();
     }
 
     fn query(id: u64) -> super::ClientMessage {
