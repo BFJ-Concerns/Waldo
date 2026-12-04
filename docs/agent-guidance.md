@@ -140,6 +140,12 @@ skill's JSON examples to the schema.
   successive `pointer_path` actions, each starting where the last ended. A
   longer drag is a `pointer_button` press and release around such paths,
   since successive `pointer_drag` actions release the button between them.
+  A path sends the pointer to each of its points in turn, at equal
+  intervals over its duration, and does not move it between them, where a
+  `pointer_drag` moves it steadily. A path given only its two ends holds
+  the pointer still for its whole duration and then jumps, so each of
+  those paths carries intermediate points, no farther apart than the
+  application may see the pointer jump.
   Either stays in one batch: a button held when a batch ends is released if
   the driving lease lapses before the next. A longer wait is repeated: a
   wait whose timeout passes fails with `wait_failed` and stops its batch,
@@ -159,6 +165,28 @@ skill's JSON examples to the schema.
   what post-action evidence supports. A trustworthy non-visual check, such as
   a file, process state or accessibility value, belongs beside the screenshot
   when one exists.
+- **What the frame evidence compares.** `completion_evidence.frame_state`
+  describes the source the result's observation shows: the cited
+  observation's source, or the one the batch's last `capture` action named.
+  After a batch holding an action that can change the screen, Act samples
+  that source for a bounded time and compares successive frames: `settled`
+  is a change that then held still, `changing` one still under way when
+  the time ran out, `cursor_only` a change in the pointer's image alone,
+  and `unchanged` no difference between any two frames compared. Where the
+  result shows the cited source, the comparison starts from the cited
+  observation, so `unchanged` means the application's pixels there are as
+  that observation showed them. Where a `capture` made the result show
+  another source, the comparison starts from the first frame taken after
+  the batch: `unchanged` means only that the source held still while Act
+  watched it, `settled` that it was still changing after the batch and has
+  stopped, and neither says what the batch changed there. The agent judges
+  that from the image, from a non-visual check, or from a `frame_changed`
+  verification predicate naming an earlier observation of that same
+  source; one naming an observation of any other source, as the cited
+  observation then is, has the batch refused before anything runs. A batch of only
+  waits, clipboard actions and captures is given one frame, and
+  `unchanged` there reports that nothing was compared. In no case does
+  `unchanged` show that the application finished.
 - **Grounding goes stale.** An observation belongs to one connection. Changed
   layout, geometry or focus, or a wait, invalidates coordinates planned before
   it. Tiled windows report direct capture unavailable and Observe refuses
