@@ -277,7 +277,8 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
 
     /// What reading the focused field back can show of a paste of `text`;
     /// a refusal, with nothing sent, where focus is seen to have left the
-    /// field.
+    /// field, or where the field found does not answer in time to show that
+    /// it still has focus.
     fn paste_readback(
         &self,
         focus: &TextFocus,
@@ -298,9 +299,11 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
                 .await
             })
             .unwrap_or_else(|_| {
-                Ok(PasteReadback::Unavailable(
-                    "the focused field did not answer in time to be read".to_owned(),
-                ))
+                Err(ProtocolError {
+                    code: ErrorCode::StaleAccessibilityTarget,
+                    message: "the focused field did not answer in time to show it still had focus; nothing was pasted".to_owned(),
+                    retryable: true,
+                })
             })
             .map_err(ActionExecutionFailure::not_executed)
     }
