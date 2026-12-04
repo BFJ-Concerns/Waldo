@@ -37,10 +37,14 @@ with its predicate still false, its receipt is `failed` with `wait_failed`
 and no later action in the batch runs. Ground a new batch in fresh evidence
 as after any other: the result's own observation where it is present,
 otherwise a new Observe. Where that observation does not already show what
-you were waiting for, the new batch holds the wait again and whatever was to
+you were waiting for, the new batch holds the wait again and what was to
 follow it, and never the actions that came before the wait, which have
-already run. A `frame_changed` wait keeps the `from` it had, the frame the
-change is measured against, whichever observation the new batch cites:
+already run. A pointer action cannot follow a wait in one batch, which is
+refused with `invalid_request` before anything runs, so a pointer action
+that was to follow goes in a later batch, planned from the observation
+taken once the wait has held. A `frame_changed` wait keeps the `from` it
+had, the frame the change is measured against, whichever observation the
+new batch cites:
 `{"observation_id":61,"actions":[{"type":"wait","predicate":{"type":"frame_changed","from":55},"timeout_ms":60000}],"verification":[]}`.
 Once the condition has stayed false for longer than the task could
 reasonably take, stop repeating the wait and tell the operator what you were

@@ -41,7 +41,9 @@ nothing, plan the step again from that observation.
 
 A batch that declared a condition and whose every action ran is
 `inconclusive` where the evidence does not settle the condition either way.
-It is not a failure, and which of these applies says what to do:
+It does not say the task failed, though with `stop_reason`
+`verification_failed` or `execution_failed` the tool result is marked as an
+error. Which of these applies says what to do:
 
 - **`frame_state` is `changing`.** The screen was still moving when Waldo
   stopped watching, so nothing measured on it is relied on, whether the
@@ -82,9 +84,11 @@ What `unchanged` tells you depends on what was compared:
 
 - **`frames_compared` is 0.** This is the count after a batch holding no
   action that can change the screen, only waits, clipboard actions and
-  captures, for which Waldo takes one frame; in a result that carries no
-  observation; and after a `capture` of another source whose first frame
-  took all the time there was.
+  captures, for which Waldo takes one frame; in a result whose first
+  capture failed, so that it carries no observation; and after a `capture`
+  of another source whose first frame took all the time there was. A
+  capture that fails later also leaves the result with no observation, but
+  keeps the count and the `frame_state` of the frames before it.
 - **The result shows the source the batch cited.** The comparison starts
   from the cited observation, so `unchanged` says that at each sample the
   application's pixels in that source were as that observation showed

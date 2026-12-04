@@ -66,9 +66,12 @@ that route could check:
   they are sent. A character the layout produces only through a dead key,
   as an accented letter often is, is typed as the dead key and then the
   base key, and it arrives only where the application composes dead keys,
-  which not every one does. The receipt is `executed` either way. So after
-  typing text beyond plain ASCII, read in the field that it arrived as
-  sent, or send it by `clipboard_paste`, which offers the string whole.
+  which not every one does. The receipt is `executed` either way. So send
+  text beyond plain ASCII by `clipboard_paste`, which offers the string
+  whole, in place of typing it; and after typing such text, read in the
+  field whether it arrived as sent, and plan any correction from what the
+  field holds. A paste of the same text after typing it enters it a second
+  time.
 - **`automatic`** tries `accessibility` first. Where that is unavailable,
   as it is for all text beyond ASCII, it pastes if it could read the field,
   and so can check the paste afterwards, and otherwise types. Whichever of
@@ -100,18 +103,34 @@ looks for no field, so it types into whatever has focus within that
 window, and `automatic` types with only the window checked where it found
 no field, as in a terminal.
 
-A paste checks twice: before it replaces the clipboard, and again after,
-just before it sends the paste chord. A refusal at the second check comes
-after its text was on offer, so on the live desktop whatever reads the
-clipboard at each change may have taken a copy. Waldo then puts the
-earlier clipboard back; where that fails as well, the receipt is
-`indeterminate` with the same code, and `references/clipboard-paste.md`
-covers it.
+A paste checks the field and the window twice: before it replaces the
+clipboard, and again once its text is on offer, just before it sends the
+paste chord, when it also checks that the clipboard still holds its offer.
+A refusal at the second check comes after the text was on offer, so on the
+live desktop whatever reads the clipboard at each change may have taken a
+copy. Waldo then puts the earlier clipboard back; where that fails as well,
+the receipt is `indeterminate` with the same code, and
+`references/clipboard-paste.md` covers it.
 
 None of the text arrived, so sending it again cannot enter it twice: after
 either of the first two, observe again, put focus where the text belongs,
 and send it. Any other code says a route could not run. The message gives
 the cause, and where the action named its route another route may serve.
+
+Two refusals come from the keyboard, for typed text and for a paste's
+chord alike, and for `key` and `key_chord` actions too:
+
+- `unsupported_capability`, saying the compositor's keymap cannot be used:
+  Waldo could not compile the keymap the compositor sent. No retry mends it,
+  and Waldo does not fall back to the `XKB_DEFAULT_*` settings. Keys come
+  back once the compositor sends a keymap that compiles, as after the
+  operator changes the keyboard configuration. Enter the text by the
+  `accessibility` route where the field takes it; otherwise tell the
+  operator what the message says.
+- `backend_failure`, marked retryable, saying the keyboard layout changed
+  or that the active layout lies outside the keymap: the layout or the
+  keymap changed while Waldo planned the keys, and nothing was sent. Send
+  the action again; it is planned on the layout active then.
 
 **`indeterminate`** means the text may be in the field. The batch stops
 there, and `automatic` tries no other route. By the `accessibility` route

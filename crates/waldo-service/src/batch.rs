@@ -280,8 +280,11 @@ impl ActionExecutor for BatchActionExecutor {
             }
             _ => {
                 self.validate_before_dispatch(action)?;
-                let execution = if matches!(action, Action::Text { .. }) {
-                    self.desktop.execute_grounded_text(
+                let execution = if matches!(
+                    action,
+                    Action::Text { .. } | Action::Key { .. } | Action::KeyChord { .. }
+                ) {
+                    self.desktop.execute_with_focus(
                         action,
                         self.grounding.focused_window.as_ref(),
                         cancellation,

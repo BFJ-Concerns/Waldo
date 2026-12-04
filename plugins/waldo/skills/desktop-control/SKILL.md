@@ -52,8 +52,9 @@ request with no `desktop` is taken as `private`, and can start a desktop.
 - `{"type":"existing","desktop_id":"rampant-badger"}` is a desktop by its
   `desktop_id`: your private desktop in every request after the one that
   started it, and a desktop the operator points you to. It never starts one,
-  and `unknown_desktop` means that desktop has ended (*When your private
-  desktop ends*).
+  and `unknown_desktop` means Waldo serves no desktop of that code: the
+  desktop has ended (*When your private desktop ends*), or the code is not
+  the one it was given.
 - `{"type":"live"}` is the operator's live desktop.
 
 Act names no desktop: a batch runs on the desktop its observation was taken
@@ -66,7 +67,8 @@ desktop that reported them and mean nothing on another.
 A request naming `private` can fail, and its error says why. A private
 desktop that is running can still lack something the task needs: X11, for a
 program that has no Wayland support, or the operator's settings and logins,
-which no application launched into it has.
+which an application launched into it has only where its command line or a
+variable your shell exports points it at them.
 
 In each of these cases the task does not move to the live desktop on your own
 decision: acting there takes over the operator's screen, pointer, keyboard

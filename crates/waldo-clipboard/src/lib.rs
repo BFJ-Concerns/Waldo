@@ -67,7 +67,24 @@ pub struct ClipboardSnapshot {
 pub struct PasteSnapshot {
     contents: ClipboardSnapshot,
     selection: Option<stable_offer::PasteSelection>,
-    publication: Option<stable_offer::Publication>,
+    publication: Option<Result<stable_offer::Publication, ProtocolError>>,
+}
+
+impl PasteSnapshot {
+    fn owner(&self) -> Result<&stable_offer::Publication, ProtocolError> {
+        self.publication
+            .as_ref()
+            .ok_or_else(|| ProtocolError::internal("no temporary paste offer is active"))?
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+}
+
+fn unconfirmed_paste_restore() -> ProtocolError {
+    ProtocolError::backend_failure(
+        "the temporary clipboard worker ended before ownership could be established",
+        false,
+    )
 }
 
 #[derive(Debug, Default)]
@@ -75,7 +92,7 @@ struct PreservationState {
     next_id: u64,
     guard: Option<PreservationGuard>,
     fallback_restore: Option<ClipboardSnapshot>,
-    pending_paste_restore: Option<(ClipboardSnapshot, stable_offer::Publication)>,
+    pending_paste_restore: Option<PendingPasteRestore>,
     published_restore: Option<ClipboardSnapshot>,
     publication: Option<stable_offer::Publication>,
     /// A failed restoration of the operator's clipboard; mutation is blocked
@@ -84,6 +101,12 @@ struct PreservationState {
     /// An ordinary write's offer that stopped being served. It blocks
     /// nothing and is cleared by the next write.
     publication_failure: Option<ProtocolError>,
+}
+
+#[derive(Debug)]
+struct PendingPasteRestore {
+    snapshot: ClipboardSnapshot,
+    owner: Result<stable_offer::Publication, ProtocolError>,
 }
 
 impl PreservationState {
@@ -176,72 +199,147 @@ impl ClipboardExecutor {
                 "the paste snapshot was already used",
             ))
         })?;
-        let publication =
-            stable_offer::publish_temporary(&self.seat, representations, selection, cancellation)
-                .map_err(|(error, attempted)| {
-                if attempted {
-                    ActionExecutionFailure::indeterminate(ActionRoute::Clipboard, error)
-                } else {
-                    ActionExecutionFailure::not_executed(error)
-                }
-            })?;
-        snapshot.publication = Some(publication.clone());
+        let result =
+            stable_offer::publish_temporary(&self.seat, representations, selection, cancellation);
+        self.record_paste_publication(snapshot, result)
+    }
+
+    fn record_paste_publication(
+        &self,
+        snapshot: &mut PasteSnapshot,
+        result: Result<stable_offer::Publication, (ProtocolError, bool)>,
+    ) -> Result<(), ActionExecutionFailure> {
+        let publication = match result {
+            Ok(publication) => publication,
+            Err((error, false)) => return Err(ActionExecutionFailure::not_executed(error)),
+            Err((error, true)) => {
+                snapshot.publication = Some(Err(error.clone()));
+                return Err(ActionExecutionFailure::indeterminate(
+                    ActionRoute::Clipboard,
+                    error,
+                ));
+            }
+        };
+        snapshot.publication = Some(Ok(publication.clone()));
         self.replace_publication(Some(publication), None)
             .map_err(|error| ActionExecutionFailure::indeterminate(ActionRoute::Clipboard, error))
     }
 
     /// Verifies that the compositor still holds this paste's temporary offer.
-    pub fn confirm_paste_offer(&self, snapshot: &PasteSnapshot) -> Result<(), ProtocolError> {
-        snapshot
-            .publication
-            .as_ref()
-            .ok_or_else(|| ProtocolError::internal("no temporary paste offer is active"))?
-            .confirm_temporary()
+    pub fn confirm_paste_offer(
+        &self,
+        snapshot: &PasteSnapshot,
+        cancellation: &ExecutionToken,
+    ) -> Result<(), ProtocolError> {
+        snapshot.owner()?.confirm_temporary(cancellation)
     }
 
-    /// Replaces only the paste's own offer, leaving any newer owner in place.
-    pub fn restore_paste(&self, snapshot: PasteSnapshot) -> Result<(), ProtocolError> {
+    /// Checks for a loss the publication worker has observed since confirmation.
+    pub fn check_paste_offer(&self, snapshot: &PasteSnapshot) -> Result<(), ProtocolError> {
+        snapshot.owner()?.check_temporary()
+    }
+
+    /// Restores only while the paste still owns the clipboard. Stop leaves
+    /// the snapshot for lease cleanup if restoration cannot finish here.
+    pub fn restore_paste(
+        &self,
+        snapshot: PasteSnapshot,
+        cancellation: &ExecutionToken,
+    ) -> Result<(), ProtocolError> {
         if snapshot.contents.seat != self.seat {
             return Err(ProtocolError::invalid_request(
                 "the paste snapshot belongs to another clipboard",
             ));
         }
-        let Some(publication) = snapshot.publication else {
-            // A failed publication did not leave a source whose ownership
-            // we can confirm. The publication's receipt carries the uncertainty.
+        let Some(owner) = snapshot.publication else {
             return Ok(());
         };
         let mut state = self.preservation.lock().map_err(|_| {
             ProtocolError::internal("clipboard preservation state lock is poisoned")
         })?;
-        state.pending_paste_restore = Some((snapshot.contents, publication));
-        Self::restore_pending_paste(&mut state)
+        state.pending_paste_restore = Some(PendingPasteRestore {
+            snapshot: snapshot.contents,
+            owner,
+        });
+        Self::restore_pending_paste(
+            &mut state,
+            Some(cancellation),
+            stable_offer::restore_if_owned,
+        )
     }
 
-    fn restore_pending_paste(state: &mut PreservationState) -> Result<(), ProtocolError> {
-        let Some((snapshot, owner)) = state.pending_paste_restore.take() else {
+    fn restore_pending_paste(
+        state: &mut PreservationState,
+        cancellation: Option<&ExecutionToken>,
+        restore: impl FnOnce(
+            &stable_offer::Seat,
+            &[(String, Vec<u8>)],
+            &stable_offer::Publication,
+            Option<&ExecutionToken>,
+        )
+            -> Result<Option<stable_offer::Publication>, (ProtocolError, bool)>,
+    ) -> Result<(), ProtocolError> {
+        let Some(mut pending) = state.pending_paste_restore.take() else {
             return Ok(());
         };
-        let restored = if snapshot.sources.is_empty() {
-            stable_offer::clear_if(&snapshot.seat, |deadline| owner.owns_selection(deadline))
-                .map(|_| None)
-        } else {
-            stable_offer::publish_if_owned(&snapshot.seat, snapshot.sources.clone(), owner.clone())
-        };
-        match restored {
-            Ok(replacement) => {
-                state.publication = replacement;
-                state.published_restore = state.publication.as_ref().map(|_| snapshot);
-                state.failure = None;
-                state.publication_failure = None;
-                Ok(())
-            }
-            Err(error) => {
-                state.pending_paste_restore = Some((snapshot, owner));
-                state.failure = Some(error.clone());
-                Err(error)
+        if let Ok(owner) = &pending.owner {
+            let restored = if owner.ownership_unrecoverable() {
+                Err((unconfirmed_paste_restore(), true))
+            } else if cancellation.is_some_and(ExecutionToken::is_cancelled) {
+                Err((cancelled(), false))
+            } else {
+                restore(
+                    &pending.snapshot.seat,
+                    &pending.snapshot.sources,
+                    owner,
+                    cancellation,
+                )
+            };
+            match restored {
+                Ok(replacement) => {
+                    state.publication = replacement;
+                    state.published_restore = state.publication.as_ref().map(|_| pending.snapshot);
+                    state.failure = None;
+                    state.publication_failure = None;
+                    return Ok(());
+                }
+                Err((error, attempted)) => {
+                    if attempted || owner.ownership_unrecoverable() {
+                        pending.owner = Err(error);
+                    } else {
+                        state.pending_paste_restore = Some(pending);
+                        state.failure = Some(error.clone());
+                        return Err(error);
+                    }
+                }
             }
         }
+
+        // Ownership cannot be established again. Keep the exact bytes and
+        // report the failure at lease cleanup without overwriting an unknown
+        // selection or permanently blocking future writes.
+        state.publication = None;
+        state.published_restore = None;
+        let cause = pending.owner.as_ref().unwrap_err();
+        let mut message = format!(
+            "exact clipboard restoration could not be confirmed: {}",
+            cause.message
+        );
+        if cancellation.is_some() {
+            state.pending_paste_restore = Some(pending);
+        } else {
+            // These snapshots have no ownership proof either. Retire them
+            // before another lease can restore them over a newer selection.
+            if state.guard.take().is_some() {
+                message.push_str(". The clipboard preservation guard was released without restoring its snapshot");
+            }
+            if state.fallback_restore.take().is_some() {
+                message.push_str(". A deferred clipboard restoration was also discarded");
+            }
+        }
+        let error = ProtocolError::backend_failure(message, false);
+        state.failure = cancellation.map(|_| error.clone());
+        Err(error)
     }
 
     /// Whether any consumer has received the temporary text.
@@ -564,7 +662,7 @@ impl ClipboardExecutor {
         let mut state = self.preservation.lock().map_err(|_| {
             ProtocolError::internal("clipboard preservation state lock is poisoned")
         })?;
-        Self::restore_pending_paste(&mut state)?;
+        Self::restore_pending_paste(&mut state, None, stable_offer::restore_if_owned)?;
         Self::promote_publication_failure(&mut state);
         let snapshot = state
             .guard
@@ -594,9 +692,22 @@ impl ClipboardExecutor {
             Err(poisoned) => (poisoned.into_inner(), true),
         };
         Self::promote_publication_failure(&mut state);
-        state.failure.as_ref().map(restoration_limitation).or_else(|| poisoned.then(||
+        if let Some(error) = &state.failure {
+            if state
+                .pending_paste_restore
+                .as_ref()
+                .is_some_and(|pending| pending.owner.is_err())
+            {
+                return Some(format!(
+                    "clipboard mutation is blocked until the driving lease ends: {}",
+                    error.message,
+                ));
+            }
+            return Some(restoration_limitation(error));
+        }
+        poisoned.then(|| {
             "clipboard preservation state is poisoned; clipboard mutation stays blocked until the controller restarts".to_owned()
-        ))
+        })
     }
 
     /// Returns a payload-free note that the last write's offer stopped being
@@ -719,7 +830,7 @@ impl ActionExecutor for ClipboardExecutor {
     fn release_all(&self) -> Option<String> {
         self.cleanup_preservation()
             .err()
-            .map(|error| restoration_limitation(&error))
+            .map(|error| self.limitation().unwrap_or(error.message))
     }
 }
 
@@ -976,6 +1087,197 @@ mod tests {
             seat: unreachable_seat("waldo-test-seat-that-does-not-exist"),
             preservation: Mutex::new(PreservationState::default()),
         }
+    }
+
+    #[test]
+    fn an_unacknowledged_paste_claim_is_indeterminate_and_reported_at_stop() {
+        let executor = unused_seat_executor();
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let connection = controller.connect();
+        let authority = controller
+            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
+            .unwrap();
+        let cancellation = authority.cancellation();
+        let offer = vec![("text/plain".to_owned(), b"operator copy".to_vec())];
+        let make_snapshot = || super::PasteSnapshot {
+            contents: ClipboardSnapshot {
+                seat: executor.seat.clone(),
+                sources: offer.clone(),
+            },
+            selection: None,
+            publication: None,
+        };
+        for attempted in [false, true] {
+            let mut snapshot = make_snapshot();
+            let failure = executor
+                .record_paste_publication(
+                    &mut snapshot,
+                    Err((
+                        ProtocolError::backend_failure("acknowledgement failed", true),
+                        attempted,
+                    )),
+                )
+                .unwrap_err();
+            assert_eq!(
+                matches!(failure, ActionExecutionFailure::Indeterminate { .. }),
+                attempted
+            );
+            let restoration = executor.restore_paste(snapshot, cancellation);
+            if attempted {
+                assert!(
+                    restoration
+                        .unwrap_err()
+                        .message
+                        .contains("could not be confirmed")
+                );
+                let state = executor.preservation.lock().unwrap();
+                assert_eq!(
+                    state
+                        .pending_paste_restore
+                        .as_ref()
+                        .unwrap()
+                        .snapshot
+                        .sources,
+                    offer
+                );
+                drop(state);
+                assert!(
+                    executor
+                        .limitation()
+                        .unwrap()
+                        .contains("until the driving lease ends")
+                );
+                let limitation = executor.release_all().unwrap();
+                assert!(limitation.contains("acknowledgement failed"));
+                assert!(!limitation.contains("operator copy"));
+            } else {
+                restoration.unwrap();
+                assert_eq!(executor.release_all(), None);
+            }
+            assert!(executor.ensure_mutation_allowed().is_ok());
+        }
+    }
+
+    #[test]
+    fn uncertain_paste_cleanup_retires_the_leases_preservation_guard() {
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let desktop = controller.live_desktop();
+        let owner = controller.connect();
+        let authority = controller
+            .begin_execution(desktop, owner, Duration::ZERO)
+            .unwrap();
+        let cancellation = authority.cancellation();
+        let executor = guarded_executor(owner, cancellation.driving_session());
+        let snapshot = super::PasteSnapshot {
+            contents: ClipboardSnapshot {
+                seat: executor.seat.clone(),
+                sources: vec![("text/plain".into(), b"copy before paste".to_vec())],
+            },
+            selection: None,
+            publication: Some(Err(ProtocolError::backend_failure(
+                "paste acknowledgement failed",
+                true,
+            ))),
+        };
+        executor.restore_paste(snapshot, cancellation).unwrap_err();
+
+        controller.finish_execution(owner);
+        let cleanup = controller.begin_session_cleanup(desktop, owner).unwrap();
+        let limitation = executor.release_all().unwrap();
+        controller.end_lease(cleanup);
+        assert!(limitation.contains("paste acknowledgement failed"));
+        assert!(limitation.contains("preservation guard"), "{limitation}");
+        assert!(!limitation.contains("not retained evidence"));
+
+        let next_owner = controller.connect();
+        let next = controller
+            .begin_execution(desktop, next_owner, Duration::ZERO)
+            .unwrap();
+        let failure = executor
+            .execute(&Action::ClipboardPreserve {}, next.cancellation())
+            .unwrap_err();
+        // The test compositor does not exist. The request has passed the
+        // preservation checks and reached the clipboard transport.
+        assert!(failure.error().message.contains("connect to Wayland"));
+        controller.finish_execution(next_owner);
+        let cleanup = controller
+            .begin_session_cleanup(desktop, next_owner)
+            .unwrap();
+        executor
+            .cleanup_with(|_| panic!("a later cleanup must never publish the old guard"))
+            .unwrap();
+        controller.end_lease(cleanup);
+        assert!(executor.ensure_mutation_allowed().is_ok());
+    }
+
+    #[test]
+    fn an_unacknowledged_restoration_remains_a_failure_even_after_the_temporary_offer_is_lost() {
+        let executor = unused_seat_executor();
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let connection = controller.connect();
+        let authority = controller
+            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
+            .unwrap();
+        let mut state = executor.preservation.lock().unwrap();
+        state.pending_paste_restore = Some(super::PendingPasteRestore {
+            snapshot: ClipboardSnapshot {
+                seat: executor.seat.clone(),
+                sources: vec![("text/plain".into(), b"prior text".to_vec())],
+            },
+            owner: Ok(super::stable_offer::Publication::replaced_for_test()),
+        });
+        let failure = ClipboardExecutor::restore_pending_paste(
+            &mut state,
+            Some(authority.cancellation()),
+            |_, _, _, _| {
+                Err((
+                    ProtocolError::backend_failure("restore acknowledgement failed", true),
+                    true,
+                ))
+            },
+        )
+        .unwrap_err();
+        assert!(failure.message.contains("restore acknowledgement failed"));
+        assert!(state.pending_paste_restore.as_ref().unwrap().owner.is_err());
+        drop(state);
+        assert!(
+            executor
+                .release_all()
+                .unwrap()
+                .contains("restore acknowledgement failed")
+        );
+        assert!(executor.ensure_mutation_allowed().is_ok());
+    }
+
+    #[test]
+    fn a_dead_temporary_worker_reports_the_loss_and_does_not_block_a_new_lease() {
+        let executor = unused_seat_executor();
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let connection = controller.connect();
+        let authority = controller
+            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
+            .unwrap();
+        let snapshot = super::PasteSnapshot {
+            contents: ClipboardSnapshot {
+                seat: executor.seat.clone(),
+                sources: vec![("text/plain".into(), b"previous offer".to_vec())],
+            },
+            selection: None,
+            publication: Some(Ok(super::stable_offer::Publication::failed(
+                ProtocolError::backend_failure("Wayland clipboard worker went away", true),
+            ))),
+        };
+        executor.preservation.lock().unwrap().fallback_restore = Some(snapshot.contents.clone());
+        executor
+            .restore_paste(snapshot, authority.cancellation())
+            .unwrap_err();
+        let limitation = executor.release_all().unwrap();
+        assert!(limitation.contains("worker ended"));
+        assert!(limitation.contains("deferred clipboard restoration"));
+        assert!(executor.ensure_mutation_allowed().is_ok());
+        executor
+            .cleanup_with(|_| panic!("a later cleanup must never publish the discarded fallback"))
+            .unwrap();
     }
 
     #[test]

@@ -248,8 +248,9 @@ pub struct InvalidDesktopId {
 enum InvalidDesktopIdReason {
     /// Not two words of letters joined by a hyphen.
     Malformed,
-    /// Two words of the right shape, at least one of them on neither of
-    /// the controller's lists.
+    /// Two words of the right shape, where the first is not on the
+    /// controller's list of adjectives or the second not on its list of
+    /// nouns.
     UnknownWords,
 }
 

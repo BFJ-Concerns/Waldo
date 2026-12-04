@@ -78,6 +78,44 @@ fn paste_leaves_a_new_clipboard_owner_in_place() {
         )
     };
     let cancellation = token();
+    let mut empty = executor.snapshot_for_paste(&cancellation).unwrap();
+    executor
+        .offer_paste_text("temporary", &mut empty, &cancellation)
+        .unwrap();
+    executor.restore_paste(empty, &cancellation).unwrap();
+    assert!(
+        waldo_clipboard::regular_clipboard_is_empty(
+            desktop.endpoints(),
+            &waldo_clipboard::regular_clipboard_seat(desktop.endpoints()).unwrap(),
+        )
+        .unwrap()
+    );
+
+    let mut empty = executor.snapshot_for_paste(&cancellation).unwrap();
+    executor
+        .offer_paste_text("temporary", &mut empty, &cancellation)
+        .unwrap();
+    {
+        let replacement = start_owner(b"replacement for empty clipboard");
+        executor.restore_paste(empty, &cancellation).unwrap();
+        let read = executor
+            .execute(
+                &Action::ClipboardRead {
+                    mime_type: owner::MIME.into(),
+                },
+                &cancellation,
+            )
+            .unwrap();
+        let Some(ActionOutput::Clipboard { data_base64, .. }) = read.output else {
+            panic!("the new owner must survive restoration to an empty clipboard");
+        };
+        assert_eq!(
+            BASE64.decode(data_base64).unwrap(),
+            b"replacement for empty clipboard"
+        );
+        drop(replacement);
+    }
+
     let previous = start_owner(b"previous");
     let mut oversized_snapshot = executor.snapshot_for_paste(&cancellation).unwrap();
     let failure = executor
@@ -144,8 +182,10 @@ fn paste_leaves_a_new_clipboard_owner_in_place() {
     executor
         .offer_paste_text("temporary", &mut snapshot, &cancellation)
         .unwrap();
-    executor.confirm_paste_offer(&snapshot).unwrap();
-    executor.restore_paste(snapshot).unwrap();
+    executor
+        .confirm_paste_offer(&snapshot, &cancellation)
+        .unwrap();
+    executor.restore_paste(snapshot, &cancellation).unwrap();
 
     let read = executor
         .execute(
