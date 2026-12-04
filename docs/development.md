@@ -1,11 +1,12 @@
 ---
-description: Building Waldo, running the gate, and the live, private desktop and outside-in tests
+description: Building Waldo from source and running the gate, the live, private desktop and outside-in tests that prove a build
 ---
 
-# Development
+# Building and testing Waldo
 
-[`AGENTS.md`](../AGENTS.md) describes the crate layout and the conventions
-contributors follow.
+This page covers building Waldo from source and running the tests that
+prove a build: the gate, the tests that need a live desktop or a private
+desktop, and the outside-in verification.
 
 ## Building
 
@@ -17,7 +18,7 @@ This needs Rust 1.88 or later and the libxkbcommon development headers.
 
 ## The gate
 
-`scripts/gate` runs locally and in CI on every push and pull request. Its stages are
+`scripts/gate` runs these stages in order:
 
 - `cargo fmt --check`
 - `cargo check`
@@ -28,12 +29,12 @@ This needs Rust 1.88 or later and the libxkbcommon development headers.
 - live-session tests on Niri
 - the Python tests under `scripts/tests`
 
-`scripts/gate --check` runs every stage except the tests. CI runs
-`scripts/gate --all`, which continues through stages after a failure and
-names failed stages. Individual ignored test invocations have five minutes,
-including any compilation. The Python suite has ten minutes and the
-disposable session stage has twenty minutes. The hosted job has a
-60-minute limit, including provisioning.
+It stops at the first failure. `scripts/gate --all` continues through
+every stage after a failure and names the stages that failed, and
+`scripts/gate --check` runs every stage except the tests. Individual
+ignored test invocations have five minutes, including any compilation.
+The Python suite has ten minutes and the disposable session stage has
+twenty minutes.
 
 On a machine without a Niri session, run `scripts/gate --all` from the
 repository root. The gate starts a disposable Niri on Xvfb with its own
@@ -47,13 +48,11 @@ keeps temporary test files under a short path so nested desktop sockets
 fit Linux's Unix socket limit. The gate uses `TMPDIR` as the parent when
 it is absolute and at most 22 bytes, and uses `/tmp` otherwise.
 
-The hosted gate provisions these prerequisites plus Xwayland,
-xwayland-satellite, xauth and GTK 4 with PyGObject. It uses the system
-interpreter via `WALDO_GATE_PYTHON`. The Python suite defaults to
-`python3` and names each skipped fixture window test and its missing
-prerequisite. CI sets `WALDO_GATE_REQUIRE_FIXTURE_WINDOWS=1` and
-`WALDO_GATE_REQUIRE_PRIVATE_DESKTOPS=1` so missing fixture window or
-private desktop prerequisites fail the gate.
+The Python suite runs with `python3`, or the interpreter
+`WALDO_GATE_PYTHON` names, and names each skipped fixture window test and
+its missing prerequisite. Set `WALDO_GATE_REQUIRE_FIXTURE_WINDOWS=1` and
+`WALDO_GATE_REQUIRE_PRIVATE_DESKTOPS=1` to make missing fixture window or
+private desktop prerequisites fail the gate instead.
 
 ## Tests that need a live desktop
 
@@ -107,6 +106,7 @@ cargo test -p waldo-clipboard --test private_desktop -- --ignored
 cargo test -p waldo-service --test nested_service -- --ignored
 cargo test -p waldo-service --test private_desktop_failure -- --ignored
 cargo test -p waldo-service --lib idle_reaper_ends -- --ignored
+cargo test -p waldo-service --lib executor::tests -- --ignored
 cargo test -p waldo-accessibility --lib x11_owner -- --ignored
 ```
 
@@ -124,6 +124,8 @@ server's record of which process owns an X11 window, runtime
 startup and cleanup, routing and overlapping batches through the daemon,
 X11 launch isolation, the accessibility tree of an X11 window shown
 through Niri's X11 bridge, clipboard paste while a watcher reads every offer,
+a paste whose clipboard another program takes once its text is on offer,
+text entry refused when focus moves within its window,
 Wayland launches without X11, idle expiry through the
 daemon argument, and the end of a desktop whose compositor died. On hosts
 where nested Niri serves X11, the compositor-death test checks that both a

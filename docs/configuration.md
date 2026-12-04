@@ -64,18 +64,10 @@ meet it again.
 
 Waldo presses the dead key and then the base key; the character arrives
 only where the receiving application composes dead keys, which not every
-application does. Clipboard paste offers the requested string directly and
-checks the resulting field value where it can read it back. The automatic
-route first tries accessibility text entry on the element that has focus
-when the action runs; every route puts the text at the caret or in place of
-the selection. Where accessibility is unavailable, it pastes if it can read
-the field back to confirm the paste, and otherwise types with the keyboard,
-trying the other of the two where the first refused before sending
-anything, as a paste does when another program has taken the clipboard
-before its chord. It stops if a
-route may have entered the text, and when a route refuses because focus
-moved, because whether the field still had focus could not be read, or
-because the batch was stopped.
+application does. The clipboard-paste route offers the string itself, so
+characters the layout cannot type arrive as they are. [Text entry](usage.md#text-entry)
+describes how the automatic route chooses between accessibility, paste and
+typing, and when each refuses.
 
 ## Installer settings
 

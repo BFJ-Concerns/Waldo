@@ -13,8 +13,8 @@ client and the results they return. The
 | Tool | Request | Result |
 | --- | --- | --- |
 | `query` | `include_windows`, optional `desktop` | One desktop's outputs, workspaces, focus, keyboard layout and lease state, with capabilities and the list of every desktop the controller serves |
-| `observe` | `source`, `include_accessibility`, optional `continue_from` and `desktop` | An observation identifier, coordinates, a PNG and any available accessibility state; where requested accessibility state is missing or partial (a tree cut short, a window whose tree was not found because no application was shown to be its own, its application's windows could not be told apart, or the search was left incomplete (an application or window of the owner could not be read or went away during the search, an application's process could not be learnt, or the search stopped at its bound; another observation may get past all but the bound), element bounds that could not be placed on the screen), `accessibility_limitation` says what and why |
-| `act` | `observation_id`, ordered `actions`, `verification` predicates | Per-action receipts, the application outcome and, when available, a resulting observation. Verification runs once the actions finish: a frame-change or element predicate is judged on that resulting observation, a window predicate on a fresh inspection of the desktop's windows, and `process_exited` on whether the process still exists. An element predicate cited against an observation made without `include_accessibility`, or a frame comparison against another source, is refused before any action. An element predicate whose resulting observation has no accessibility state, because it was unavailable, is reported in `completion_error` as not measured; that comes once the batch has ended, however far it got, and the receipts say which actions ran |
+| `observe` | `source`, `include_accessibility`, optional `continue_from` and `desktop` | An observation identifier, coordinates, a PNG and any available accessibility state; where requested accessibility state is missing or partial, `accessibility_limitation` says what and why (see [Accessibility limitations](#accessibility-limitations)) |
+| `act` | `observation_id`, ordered `actions`, `verification` predicates | Per-action receipts, the application outcome and, when available, a resulting observation. Verification runs once the actions finish: a frame-change or element predicate is judged on that resulting observation, a window predicate on a fresh inspection of the desktop's windows, and `process_exited` on whether the process still exists. An element predicate cited against an observation made without `include_accessibility`, or a frame comparison against another source, is refused before any action. An element predicate whose resulting observation has no accessibility state, because it was unavailable, is reported in `completion_error` as not measured; that comes once the batch has ended, however far it got, and the receipts say which actions ran. A batch ended by a Stop or a cancellation skips verification |
 | `stop` | Empty object | Cancels the client's batch, withdraws each `act` sent before it that has not begun, answered `cancelled`, and releases its driving lease and any held input on every desktop it drives, and touches no desktop the client does not drive; `released_sessions` lists each driving session it ended with its `desktop_id`, and `cleanup_limitation` says what cleanup could not restore, such as a preserved clipboard |
 
 A tool result carries `isError` when the controller refuses the request,
@@ -343,6 +343,26 @@ Batches
 stop at a failed or unverifiable execution boundary and do not roll back
 earlier actions. An indeterminate receipt means an action may have executed.
 
+## Accessibility limitations
+
+Where an observation asked for accessibility state and it is missing or
+partial, `accessibility_limitation` says which of these happened:
+
+- The tree was too large to read whole and was cut short, so an element
+  missing from the list is not thereby absent.
+- The window's tree was not found, because no accessible application was
+  shown to be the window's own, because its application was found but
+  none of its windows could be told to be the observed one, or because the
+  search was left incomplete: an application or window of the owner could
+  not be read or went away during the search, an application's process
+  could not be learnt, or the search stopped at its bound. Another
+  observation may get past an incomplete search, but not one that stopped
+  at its bound.
+- Element bounds could not be placed on the screen, so the elements carry
+  no `bounds` while their other fields still hold.
+
+## Clipboard reads
+
 A `clipboard_read` receipt returns the requested MIME type and its original
 bytes in `data_base64`. Supported text representations also provide a
 decoded `text` string. Waldo supports UTF-8, US-ASCII and ISO-8859-1 for
@@ -350,6 +370,8 @@ decoded `text` string. Waldo supports UTF-8, US-ASCII and ISO-8859-1 for
 X11 text aliases `UTF8_STRING`, `TEXT` and `STRING`. The string is omitted
 when the encoding is unsupported, the bytes do not decode, or the JSON
 string's contents would exceed 16 MiB after escaping.
+
+## Text entry
 
 Text entry finds the element that has focus when the action runs, in the
 window Niri has focused, so it needs no earlier accessibility observation.
@@ -367,6 +389,8 @@ and receipts the entry `indeterminate` when it cannot: in a password field,
 or when the field does not show the text before the deadline. Setting a
 whole field is the accessibility action's `set_text` operation instead.
 
+### Clipboard paste
+
 The clipboard-paste route offers the text until the paste is confirmed or
 its deadline expires. Other clipboard readers can take a copy during that
 time. When the paste ends, failed or not, Waldo puts back what the
@@ -382,10 +406,12 @@ does, leaves the clipboard empty unless a clipboard manager kept a copy.
 It reports the paste indeterminate when it cannot read
 the expected value back from the focused field, or when restoring the
 clipboard fails. After a restoration that failed, clipboard writes,
-`clipboard_preserve` and pastes are refused until the driving lease ends,
-when Waldo tries the restoration again; where that attempt also fails for
-a passing reason, they stay refused until one succeeds, as the clipboard's
-`limitation` in Query says. Where Waldo can tell at the end of the lease neither that the
+`clipboard_preserve`, `clipboard_keep` and pastes are refused until the
+driving lease ends, when Waldo tries the restoration again; where that
+attempt also fails for a passing reason, they stay refused until one
+succeeds, as the clipboard's `limitation` in Query says. A
+`clipboard_restore` of a preservation the lease holds still runs, and
+lifts the refusals where it succeeds. Where Waldo can tell at the end of the lease neither that the
 clipboard still holds the paste's offer nor that another program has taken
 it, it leaves the clipboard as it is,
 gives up the contents it saved and any clipboard a `clipboard_preserve` was
@@ -393,6 +419,8 @@ holding, and reports that in the Stop's `cleanup_limitation`; the next lease
 can write and preserve again. Readback needs an editable field that is not a password
 field, with a readable selection or caret, and checks values up to 512
 characters; the receipt says why readback was unavailable.
+
+### When text entry refuses
 
 The accessibility and clipboard-paste routes refuse text with
 `focus_changed`, entering nothing, when they see focus leave the field or
@@ -417,7 +445,9 @@ during the search for the focused element, or during those checks,
 ends the action with nothing entered. Where it comes after a paste's text
 was on offer, the receipt is indeterminate, with the code `cancelled`,
 because the clipboard has not been put back yet: Waldo restores it when
-the Stop ends the lease, as above.
+the Stop ends the lease, as [Clipboard paste](#clipboard-paste) describes.
+
+### Keyboard refusals
 
 The keyboard refuses typed text, a paste's chord and key actions in three
 ways of its own. A compositor keymap that xkbcommon cannot compile is

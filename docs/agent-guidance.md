@@ -9,10 +9,10 @@ what an agent needs to drive Waldo well, and anyone adapting Waldo to
 another agent should carry the same facts. The skill is `SKILL.md`, which an
 agent loads whole, and the files under `references/`, each of which
 `SKILL.md` names, by its path from the skill's directory, at the point an
-agent needs it. `SKILL.md` is short enough for every supported agent to load
-whole; the Antigravity CLI loads only the first 24,000 bytes of a skill's
-body. The protocol tests hold the JSON examples in every file of the skill
+agent needs it. The protocol tests hold the JSON examples in every file of the skill
 to the schema.
+
+## Desktops, launches and windows
 
 - **Which desktop.** Query and Observe name their desktop in a `desktop`
   field, every time, since a request naming none is taken as `private`:
@@ -142,6 +142,8 @@ to the schema.
 - **Where a private desktop ends.** The agent recognises the end, tells an
   ended desktop from a lost connection, and recovers as
   [When a private desktop ends](#when-a-private-desktop-ends) describes.
+## The control loop and actions
+
 - **The control loop.** Query, then Observe, then one coherent Act batch that
   cites the observation it was planned from, then inspect every receipt and
   the returned image, then ground the next batch on fresh evidence — the
@@ -182,16 +184,19 @@ to the schema.
   [Image coordinates and results](usage.md#image-coordinates-and-results), with
   no undeclared display or preview scale and no second rotation or reflection
   on transformed outputs.
+## Accessibility elements
+
 - **Accessibility elements.** An observation taken with
   `include_accessibility` lists the focused window's elements, each with a
   handle, role, states, actions and, where Waldo could place it on the
   screen, `bounds` in logical desktop coordinates, which a pointer position
   uses unconverted. The agent acts on an element, by its handle as much as
-  by a pointer position, only where the frame shows it: Waldo acts only on
-  what is visible, the list holds elements that are scrolled out of view or
-  covered by something else as well as those the frame shows, and an action
-  by handle on one of those is not refused, so its `executed` receipt is no
-  sign that the element was visible. An element carries a name, a value or
+  by a pointer position, only where the frame shows it, because Waldo does
+  not check that for it: the list holds elements that are scrolled out of
+  view or covered by something else as well as those the frame shows, a
+  pointer action lands on whatever the frame shows at its position, and an
+  action by handle on a hidden element is not refused, so its `executed`
+  receipt is no sign that the element was visible. An element carries a name, a value or
   text only where its application gives one, so an element with no name is
   ordinary.
   `accessibility_available` says whether the elements were read, and
@@ -231,11 +236,14 @@ to the schema.
   the batch with another predicate in its place. Where instead a predicate
   in `verification` meets a resulting observation, whatever the cited one
   held, that has no accessibility state or stops short of the element, the
-  result's `completion_error` says the element could not be measured. That
-  is measured once the batch has ended, however far it got, so the error
-  does not say how many actions ran: the receipts do, and the agent reads
-  them and the frame before sending anything again. A wait reads the element itself and needs
+  result's `completion_error` says the element could not be measured.
+  Verification is measured once the batch has ended, however far it got,
+  so the error does not say how many actions ran: the receipts do, and the
+  agent reads them and the frame before sending anything again. A batch
+  ended by a Stop or a cancellation is not verified at all. A wait reads the element itself and needs
   nothing from the resulting observation.
+## Reading results
+
 - **Receipts are not outcomes.** `executed` confirms dispatch; `indeterminate`
   means the action may have executed, so current state must be observed
   before repeating it. `application_outcome` and `completion_evidence` say
@@ -337,6 +345,8 @@ to the schema.
   one, and with `stale_observation` where the controller holds no such
   observation for the connection on the batch's desktop, because it was
   taken on another desktop or is no longer kept.
+## Text entry and the clipboard
+
 - **Clipboard reads.** A `clipboard_read` receipt carries the bytes it read
   as base64 in `output.data_base64` and, for a text type, the decoded string
   in `output.text` as well, which the agent reads where it is present. Text
@@ -451,10 +461,12 @@ to the schema.
   `clipboard_paste` comes back `failed` with a retryable `backend_failure`,
   and `automatic` goes on to type the text with the virtual keyboard. A
   restoration that fails makes the receipt `indeterminate`, and clipboard
-  writes, `clipboard_preserve` and pastes are then refused until the
-  driving lease ends, when Waldo tries the restoration again; where that
-  attempt fails for a passing reason too, the refusals last until one
-  succeeds, and the clipboard's `limitation` in Query says so. A Stop that
+  writes, `clipboard_preserve`, `clipboard_keep` and pastes are then
+  refused until the driving lease ends, when Waldo tries the restoration
+  again; where that attempt fails for a passing reason too, the refusals
+  last until one succeeds, and the clipboard's `limitation` in Query says
+  so. A `clipboard_restore` of a preservation the lease holds still runs,
+  and lifts the refusals where it succeeds. A Stop that
   interrupts a paste leaves the restoration to the end of the lease the
   Stop releases. Where Waldo can then tell neither that the clipboard
   still holds the paste's offer nor that another program has taken it, it
@@ -535,6 +547,8 @@ to the schema.
   `indeterminate` too, so the agent does it once, reports what is still
   unconfirmed, and asks the operator before a step that a wrong value would
   make costly.
+## Safety, Stop and ownership
+
 - **Grounding goes stale.** An observation belongs to one connection. Changed
   layout, geometry or focus, or a wait, invalidates coordinates planned before
   it. Tiled windows report direct capture unavailable and Observe refuses
