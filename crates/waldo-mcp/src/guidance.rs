@@ -72,6 +72,12 @@ const fn char_count(text: &str) -> usize {
 pub(crate) const SKILL_FILES: &[(&str, &str)] = &[
     ("SKILL.md", SKILL),
     (
+        "references/accessibility-elements.md",
+        include_str!(
+            "../../../plugins/waldo/skills/desktop-control/references/accessibility-elements.md"
+        ),
+    ),
+    (
         "references/action-shapes.md",
         include_str!("../../../plugins/waldo/skills/desktop-control/references/action-shapes.md"),
     ),
@@ -299,10 +305,7 @@ mod tests {
             assert_eq!(contents[0]["text"], text);
             assert_eq!(contents[0]["uri"], uri);
         }
-        assert_eq!(
-            resources[1]["title"],
-            "Action shapes beyond the everyday ones"
-        );
+        assert_eq!(resources[1]["title"], "Accessibility elements");
     }
 
     #[test]

@@ -1,0 +1,6 @@
+[Unit]
+Description=Virtual X display the Niri session draws on
+
+[Service]
+ExecStart=/usr/bin/Xvfb :99 -screen 0 1920x1080x24 -nolisten tcp
+ExecStartPost=/bin/sh -c 'until [ -S /tmp/.X11-unix/X99 ]; do sleep 0.1; done'

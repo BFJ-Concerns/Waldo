@@ -1,7 +1,9 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{LogicalRect, OutputId, OutputTransform, PixelSize, WindowId, WorkspaceId};
+use crate::{
+    LogicalRect, LogicalSize, OutputId, OutputTransform, PixelSize, WindowId, WorkspaceId,
+};
 
 /// Availability and limits for one controller backend.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -96,6 +98,12 @@ pub struct WindowState {
     #[serde(default)]
     pub pid: Option<u32>,
     pub logical_bounds: Option<LogicalRect>,
+    /// The size of the window's own geometry, without Niri's borders, where
+    /// Niri reports it. Niri gives it for a tiled window as for a floating
+    /// one, including where `logical_bounds` is absent because the window's
+    /// place on the screen is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_size: Option<LogicalSize>,
     /// Whether Niri currently manages this window outside the scrolling layout.
     #[serde(default)]
     pub is_floating: bool,

@@ -2,8 +2,8 @@ use std::{collections::BTreeMap, fs, io, path::Path, sync::Arc};
 
 use waldo_niri::NiriSnapshot;
 use waldo_protocol::{
-    AccessibilityNode, ConnectionId, ElementHandle, ErrorCode, ObservationId, Predicate,
-    ProtocolError, SourceSelector, WindowId,
+    AccessibilityNode, ConnectionId, ElementHandle, ErrorCode, Observation, ObservationId,
+    Predicate, ProtocolError, SourceSelector, WindowId,
 };
 
 use crate::{desktop::Desktop, observe::CapturedObservation, server::ServiceState};
@@ -57,12 +57,7 @@ impl VerificationPlan {
                     }
                     // Refused before anything runs: the batch's resulting
                     // observation could carry no semantics to measure.
-                    if desktop.accessibility.is_none() {
-                        return Err(ProtocolError::unsupported_capability(format!(
-                            "element verification needs accessibility evidence, which this desktop cannot give: {}",
-                            crate::observe::no_backend_limitation(desktop)
-                        )));
-                    }
+                    require_accessibility_backend(desktop, "element verification")?;
                 }
                 Predicate::ProcessExited { .. }
                 | Predicate::WindowExists { .. }
@@ -84,24 +79,14 @@ impl VerificationPlan {
         if self.predicates.is_empty() {
             return Ok(Vec::new());
         }
-        let observation = &captured.observation;
         let needs_semantics = self.predicates.iter().any(|predicate| {
             matches!(
                 predicate,
                 Predicate::ElementExists { .. } | Predicate::ElementState { .. }
             )
         });
-        if needs_semantics && !observation.accessibility_available {
-            return Err(ProtocolError::backend_failure(
-                format!(
-                    "element verification could not be measured: {}",
-                    observation
-                        .accessibility_limitation
-                        .as_deref()
-                        .unwrap_or("the resulting observation has no accessibility evidence")
-                ),
-                true,
-            ));
+        if needs_semantics {
+            require_semantic_evidence(&captured.observation)?;
         }
         let needs_windows = self.predicates.iter().any(|predicate| {
             matches!(
@@ -149,6 +134,39 @@ impl VerificationPlan {
             })
             .collect()
     }
+}
+
+/// Refuses element predicates, used for `purpose`, on a desktop with no accessibility
+/// backend, which could never measure them.
+pub(crate) fn require_accessibility_backend(
+    desktop: &Desktop,
+    purpose: &str,
+) -> Result<(), ProtocolError> {
+    if desktop.accessibility.is_some() {
+        return Ok(());
+    }
+    Err(ProtocolError::unsupported_capability(format!(
+        "{purpose} needs accessibility evidence, which this desktop cannot give: {}",
+        crate::observe::no_backend_limitation(desktop)
+    )))
+}
+
+/// Refuses to measure element predicates on an observation that carries no
+/// semantics, saying why it carries none.
+fn require_semantic_evidence(observation: &Observation) -> Result<(), ProtocolError> {
+    if observation.accessibility_available {
+        return Ok(());
+    }
+    Err(ProtocolError::backend_failure(
+        format!(
+            "element verification could not be measured: {}",
+            observation
+                .accessibility_limitation
+                .as_deref()
+                .unwrap_or("the resulting observation has no accessibility evidence")
+        ),
+        true,
+    ))
 }
 
 /// The resulting observation's node for `element`; absence counts only when
@@ -250,7 +268,9 @@ mod tests {
         OutputId, OutputTransform, PixelSize, SourceSelector,
     };
 
-    use super::{CapturedObservation, observed_element, process_directory_absent};
+    use super::{
+        CapturedObservation, observed_element, process_directory_absent, require_semantic_evidence,
+    };
 
     fn node(handle: &str) -> AccessibilityNode {
         AccessibilityNode {
@@ -338,6 +358,36 @@ mod tests {
             .unwrap()
             .is_some()
         );
+    }
+
+    #[test]
+    fn a_tree_that_was_not_found_is_no_evidence_rather_than_a_cut_short_tree() {
+        let (nodes, focused, available, complete, limitation) =
+            crate::observe::snapshot_evidence(waldo_accessibility::AccessibilitySnapshot {
+                nodes: Vec::new(),
+                focused: None,
+                coverage: waldo_accessibility::TreeCoverage::NotFound,
+                limitations: vec![
+                    "the window's accessibility tree was not found: no accessible application belongs to process 42, which serves the window".into(),
+                ],
+            });
+        let mut not_found = captured(nodes, complete);
+        not_found.observation.focus.element = focused;
+        not_found.observation.accessibility_available = available;
+        not_found.observation.accessibility_limitation = limitation;
+
+        let error = require_semantic_evidence(&not_found.observation)
+            .expect_err("no tree measures no element");
+        assert_eq!(error.code, ErrorCode::BackendFailure);
+        assert!(
+            error.message.contains("tree was not found"),
+            "{}",
+            error.message
+        );
+        assert!(!error.message.contains("cut short"), "{}", error.message);
+
+        let cut_short = captured(vec![node("present")], false);
+        assert!(require_semantic_evidence(&cut_short.observation).is_ok());
     }
 
     #[test]

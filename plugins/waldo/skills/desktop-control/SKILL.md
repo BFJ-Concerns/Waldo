@@ -124,7 +124,8 @@ anything showed whether it took effect.
    and a visible foreground window whose Query `capture` is available is
    `{"source":{"type":"window","window_id":"16"},"include_accessibility":true,"desktop":{"type":"live"}}`.
    Accessibility element handles exist only in an observation taken with
-   `include_accessibility` true. The returned observation identifier,
+   `include_accessibility` true; `references/accessibility-elements.md` says
+   how to read and use them. The returned observation identifier,
    geometry, focus, target identity and image are one grounding record, and it
    belongs to the connection that requested it.
    - Images are already oriented to the logical desktop: `coordinates.transform`
@@ -234,7 +235,9 @@ same identifier supplied as `observation_id` —
 `{"type":"element_exists","element":"element-17"}`,
 `{"type":"window_exists","window_id":"16"}`,
 `{"type":"focused_window","window_id":"16"}` and
-`{"type":"process_exited","pid":4242}`.
+`{"type":"process_exited","pid":4242}`. The two element predicates have
+requirements of their own: read `references/accessibility-elements.md`
+before you send one.
 Every action variant is a `type` tag with its own fields. There is no
 `focus_window` variant, no generic `pointer` action with a nested
 operation, no action that launches a program, and no `target`, `handle`,
