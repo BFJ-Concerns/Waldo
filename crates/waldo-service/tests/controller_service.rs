@@ -2904,6 +2904,24 @@ async fn act_refuses_invalid_actions_and_unmeasurable_verification_before_dispat
             duration_ms: 60_001,
         },
         Action::KeyChord { keys: Vec::new() },
+        Action::Accessibility {
+            element: waldo_protocol::ElementHandle("element-1".into()),
+            operation: waldo_protocol::AccessibilityOperation::SetValue {
+                value: "1e400".into(),
+            },
+        },
+        Action::Accessibility {
+            element: waldo_protocol::ElementHandle("element-1".into()),
+            operation: waldo_protocol::AccessibilityOperation::SetValue {
+                value: "NaN".into(),
+            },
+        },
+        Action::Accessibility {
+            element: waldo_protocol::ElementHandle("element-1".into()),
+            operation: waldo_protocol::AccessibilityOperation::SetValue {
+                value: "none".into(),
+            },
+        },
         Action::Window {
             window_id: WindowId("41".into()),
             operation: waldo_protocol::WindowOperation::SetSize {
@@ -2957,6 +2975,29 @@ async fn act_refuses_invalid_actions_and_unmeasurable_verification_before_dispat
         };
         assert_eq!(error.code, ErrorCode::InvalidRequest, "{invalid:?}");
     }
+    let response = client
+        .request(&ClientMessage::Act {
+            request_id: RequestId::new(30),
+            request: waldo_protocol::ActRequest {
+                observation_id: observation.id,
+                actions: vec![
+                    window,
+                    Action::Text {
+                        // The text fits alone, but the complete clipboard offer exceeds 16 MiB.
+                        text: "x".repeat(4 * 1024 * 1024),
+                        route: waldo_protocol::TextRoutePreference::ClipboardPaste,
+                    },
+                ],
+                verification: Vec::new(),
+            },
+        })
+        .await
+        .unwrap();
+    let ServerMessage::Error { error, .. } = response else {
+        panic!("oversized paste must be refused before the batch runs: {response:?}");
+    };
+    assert_eq!(error.code, ErrorCode::UnsupportedCapability);
+    assert!(error.message.contains("transfer limit"));
     assert_eq!(dispatches.load(Ordering::SeqCst), 0);
 
     drop(client);

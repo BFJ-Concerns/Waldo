@@ -461,6 +461,7 @@ fn validate_action_shape(action: &Action) -> Result<(), ProtocolError> {
             waldo_virtual_pointer::validate_action_shape(action)?;
             waldo_virtual_keyboard::validate_action_shape(action)?;
             waldo_niri::validate_action_shape(action)?;
+            waldo_accessibility::validate_action_shape(action)?;
             waldo_clipboard::validate_action_shape(action)
         }
     }
