@@ -51,16 +51,20 @@ paste's receipt is `indeterminate`. As the lease ends Waldo puts the earlier
 clipboard back while the paste's offer is still there, and leaves it to a
 program that took it.
 
-Where Waldo cannot then show that the clipboard is still its own, it
-leaves the clipboard as it is, discards what it had saved to put back, and
-discards as well any clipboard a `clipboard_preserve` was keeping for the
-lease. The Stop's `cleanup_limitation` says so; tell the operator, since the
-clipboard may still hold the pasted text and what it held before is gone.
-The next lease can write to the clipboard and preserve it again.
+Where Waldo cannot then show that the clipboard is still its own, it puts
+nothing back, because that could replace what another program has put
+there. It withdraws the paste's offer instead, so the pasted text does not
+stay on the clipboard after the lease: a clipboard that still held the
+offer is left empty, and one another program took keeps that program's
+contents. Waldo discards what it had saved to put back, and discards as
+well any clipboard a `clipboard_preserve` was keeping for the lease. The
+Stop's `cleanup_limitation` says so; tell the operator that what the
+clipboard held before the paste was not put back. The next lease can write
+to the clipboard and preserve it again.
 
 A restoration during the paste that failed for a cause that can pass is
-tried again as the lease ends. Until a try succeeds, or Waldo leaves the
-clipboard as above, clipboard writes and pastes are refused with
+tried again as the lease ends. Until a try succeeds, or Waldo gives the
+restoration up as above, clipboard writes and pastes are refused with
 `unsupported_capability` (`automatic` types instead), and a Query shows
 `capabilities.clipboard` unavailable, with the reason in its `limitation`.
 
