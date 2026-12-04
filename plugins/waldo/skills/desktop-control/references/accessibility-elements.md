@@ -82,19 +82,25 @@ window predicate.
 
 ## Element predicates
 
-`{"type":"element_exists","element":"element-17"}` holds while the handle
-still resolves to the element it was issued for, and `element_state`, whose
-shape `references/text-entry.md` shows in a wait, while that element has or
+`{"type":"element_exists","element":"element-17"}` asks whether the element
+the handle was issued for is there, and `element_state`, whose shape
+`references/text-entry.md` shows in a wait, whether that element has or
 lacks the named state. Both are measured on accessibility evidence, and
-where that evidence comes from differs between `verification` and a `wait`:
+where that evidence comes from, and so what they mean, differs between
+`verification` and a `wait`:
 
 - **In `verification`** they are measured on the batch's resulting
   observation, which is taken after the actions, the way the cited one was.
   So the cited observation is one taken with `include_accessibility` true:
   an element predicate in `verification` that cites any other observation
-  is refused with `invalid_request`.
+  is refused with `invalid_request`. `element_exists` holds where the
+  handle is in that observation's element list, and `element_state` needs
+  the element in that list too, even with `present` false. The list holds
+  what the resulting observation read, so where focus moved to another
+  window, both read false of an element that is still there.
 - **In a `wait`** they are measured on the element itself, afresh at each
-  check, so the batch may cite any observation. The handle comes from an
+  check, so the batch may cite any observation. `element_exists` holds
+  while the handle still resolves to the element it was issued for. The handle comes from an
   earlier observation of that desktop taken with `include_accessibility`
   true.
 - **Either way the desktop has an accessibility backend.**

@@ -16,12 +16,14 @@ request is right.
   may have been. The actions before it ran and are not undone, and those
   after it are `not_executed`. The call is marked as an error, and its
   receipts and observation still stand.
-- **`completion_error`.** The actions ran, and something after them failed.
-  Either the result's observation could not be taken, in which case the
-  result has no `observation` and `stop_reason` is `execution_failed` though
-  every receipt is `executed`: Observe to see what the batch did. Or
-  `verification` could not be measured or was false, which
-  `references/outcome-and-frame-evidence.md` covers.
+- **`completion_error`.** Something after the batch failed: the result's
+  observation could not be taken, or `verification` could not be measured
+  or was false. It comes after a batch that stopped early as well as after
+  one that ran to its end, so the receipts, not this error, say which
+  actions ran. Where the observation could not be taken, the result has no
+  `observation`, and a batch whose every receipt is `executed` has
+  `stop_reason` `execution_failed`: Observe to see what the batch did.
+  `references/outcome-and-frame-evidence.md` covers `verification`.
 
 ## What a code asks of you
 
@@ -33,18 +35,23 @@ request is right.
   places the pointer, neither the cited observation nor a pointer action
   earlier in the batch. Put an absolute pointer movement before it.
 - `unsupported_capability`: the desktop, the source or the route cannot do
-  what was asked, and a limitation in Query gives the same reason. Sending
-  it again cannot help: use another route, or tell the operator. A drag
-  from one output to another is refused this way.
+  what was asked. Where the cause is the desktop's or a backend's, a
+  limitation in Query gives the same reason; where it is the request's own
+  input, as a character the active keyboard layout cannot type, no
+  limitation does, and the message is the only source. Sending it again
+  cannot help: use another route, or tell the operator. A drag from one
+  output to another is refused this way.
 - `focus_changed`, `geometry_changed`, `target_lost`: the desktop is no
   longer as the cited observation recorded it. The focused window is
   another one; the observed window or its output moved or changed size; or
   a window, workspace or output the batch names has gone. Observe again and
-  plan the batch from that observation, with coordinates taken from it. A
-  batch brings these on itself where a pointer, key, text or accessibility
-  action follows a window or workspace action.
-- `stale_observation`: Waldo does not hold the observation the batch cites,
-  or one a `frame_changed` names, for you on that desktop. Observe again.
+  plan the batch from that observation, with coordinates taken from it.
+  `SKILL.md` says how a batch brings these on itself.
+- `stale_observation`: Waldo does not hold an observation the request
+  names for you on that desktop. From an Act, it is the one the batch cites
+  or one a `frame_changed` names: Observe again. From an Observe, it is the
+  one `continue_from` names, and the same Observe is refused again: send it
+  without `continue_from`, or naming an observation Waldo still keeps.
   Where the Observe answers `unknown_desktop`, the desktop has ended, which
   `SKILL.md` covers.
 - `stale_accessibility_target`: an element handle no longer resolves to the
@@ -53,14 +60,14 @@ request is right.
   code means something else, which `references/text-entry.md` gives.
 - `lease_held`: another connection is driving the desktop, or a lease on it
   is still being released. `SKILL.md` says what to do.
-- `cancelled`: as the whole answer to an Act, none of its actions ran. A
-  Stop of yours withdrew it before it began, as the message then says, or
-  Waldo is shutting down. A batch cut short while it ran returns a result
+- `cancelled`: as the whole answer to an Act, none of its actions ran:
+  a Stop of yours withdrew it, which `SKILL.md` covers, or Waldo is
+  shutting down. A batch cut short while it ran returns a result
   instead, with `stop_reason` `cancelled`, which does not say what ended
   it: your own Stop does this, and so does the desktop ending. Its receipts
   say how far it got, so observe before deciding what to send again.
-- `wait_failed`: a wait's timeout passed with its predicate still false.
-  `references/long-gestures-and-waits.md` says how the wait is repeated.
+- `wait_failed`: `references/long-gestures-and-waits.md` says what it
+  means and how the wait is repeated.
 - `backend_failure`: something Waldo drives the desktop through failed.
   `retryable` says whether the same request can succeed if sent again.
 
@@ -86,5 +93,6 @@ not put back. Read the one that applies instead of inferring the cause.
   call is marked as an error for that reason alone: tell the operator what
   it says.
 - **`presentation_error` on an Observe or Act result.** The image could not
-  be delivered. An Act's receipts stand and its actions ran, so send
-  nothing again on that account: Observe for an image.
+  be delivered. It comes on an Act that stopped early as well as on one
+  that ran to its end. Its receipts stand and say which actions ran, so
+  send nothing again on that account: Observe for an image.

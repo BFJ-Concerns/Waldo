@@ -90,13 +90,22 @@ says why. After three of its codes `automatic` tries no other route:
 - `cancelled`: the batch was stopped while the action looked for the field
   or checked its focus.
 
-The two checks of focus reach different routes. The focused window is
-checked against the cited observation before a text action by any route,
-`virtual_keyboard` included, as it is before a pointer or key action. The
-field is checked only by the `accessibility` and `clipboard_paste` routes,
-and by `automatic` as it tries them: `virtual_keyboard` named in the action
-types into whatever has focus within that window, and `automatic` types
-unchecked as well where it found no field to check, as in a terminal.
+Every route checks the focused window, `virtual_keyboard` included: it
+has to be the one the cited observation recorded, as before a pointer or
+key action, and it is read again just before the route sends anything.
+The field is checked by every route that found one, as it was found when
+the action began: `accessibility`, `clipboard_paste`, and `automatic`
+whichever of the three it takes. `virtual_keyboard` named in the action
+looks for no field, so it types into whatever has focus within that
+window, and `automatic` types with only the window checked where it found
+no field, as in a terminal.
+
+A paste checks twice: before it replaces the clipboard, and again after,
+just before it sends the paste chord. A refusal at the second check comes
+after its text was on offer and the clipboard was put back, so whatever
+reads the clipboard at each change may have taken a copy; where putting
+the clipboard back failed as well, the receipt is `indeterminate`, and
+`references/clipboard-paste.md` covers it.
 
 None of the text arrived, so sending it again cannot enter it twice: after
 either of the first two, observe again, put focus where the text belongs,
