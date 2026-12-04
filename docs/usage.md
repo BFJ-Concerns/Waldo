@@ -182,7 +182,8 @@ default: a request naming neither is refused, because the controller would
 take it as that invocation's own private desktop and leave one behind
 unasked. `--desktop private` stands up a private desktop for the
 invocation, which stays after it exits and is listed by `waldo desktops`;
-pass its identifier as `--desktop N` to keep later invocations on it.
+pass its identifier as `--desktop DESKTOP_ID`, such as
+`--desktop rampant-badger`, to keep later invocations on it.
 
 An observation and its identifier belong to the controller connection that
 requested it, so separate `waldo` invocations do not share one. `waldo act`
@@ -324,12 +325,18 @@ stale.
 
 An `executed` receipt confirms dispatch, not application completion.
 `application_outcome` and `completion_evidence` report what post-action evidence
-supports. The outcome is `inconclusive` for a batch that stopped before its
-end, for one whose screen was still changing when sampling ended, and for
-one that declared no condition. Otherwise it is `completed` when every
-verification predicate held or, in a batch that declares none, when its last
-action is a wait whose predicate held; `failed` when every verification
-predicate was false; and `inconclusive` when they disagreed.
+supports. The outcome is `inconclusive` for a batch that did not run to
+its end, whether stopped, failed, or unable to evaluate its verification;
+for one whose application frame was still changing when sampling ended,
+however it ended; and for one with an action that changes the screen (a
+pointer, key, text, accessibility, window or workspace action) where no two
+frames were compared. Otherwise the batch's condition decides: its
+`verification` predicates, or, where it declares none, a final wait. The
+outcome is `completed` when every verification predicate held, or, with
+none declared, when the last action is a wait whose predicate held;
+`failed` when every verification predicate was false; and `inconclusive`
+when they disagreed, or when the batch has neither verification nor a
+final wait that held.
 Batches
 stop at a failed or unverifiable execution boundary and do not roll back
 earlier actions. An indeterminate receipt means an action may have executed.
