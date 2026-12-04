@@ -1986,6 +1986,29 @@ mod tests {
     }
 
     #[test]
+    fn an_unregistered_object_reported_as_a_method_error_is_gone_too() {
+        // A D-Bus error reply reaches Waldo as zbus's generic method error
+        // or as its FDO error, depending on the call, with the same name
+        // and message.
+        let reply = zbus::message::Message::method_call("/", "GetRoleName")
+            .unwrap()
+            .build(&())
+            .unwrap();
+        let unregistered = zbus::Error::MethodError(
+            "org.freedesktop.DBus.Error.UnknownMethod"
+                .try_into()
+                .unwrap(),
+            Some(
+                "Object does not exist at path \u{201c}/org/a11y/atspi/accessible/7\u{201d}".into(),
+            ),
+            reply,
+        );
+
+        assert!(super::object_gone(&unregistered));
+        assert!(!super::not_offered(&unregistered));
+    }
+
+    #[test]
     fn invalid_arguments_mean_absence_only_for_a_property_read() {
         let invalid = zbus::Error::FDO(Box::new(zbus::fdo::Error::InvalidArgs(
             "No such property \"AccessibleId\"".into(),
