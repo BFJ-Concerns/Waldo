@@ -51,20 +51,24 @@ that route could check:
   `executed` means Waldo found the text there, in its place. It is
   unavailable where no element has focus, where the focused element is not
   an editable text field, and in a window with no accessibility tree, as a
-  terminal or a canvas usually is. It enters text holding any character
-  beyond ASCII only into a field it can read whole, one of 512 characters
-  or fewer that is not a password field, and is unavailable for such text
-  anywhere else.
+  terminal or a canvas usually is. It takes ASCII text only. Text holding
+  any other character, an accented letter, a curly quote or an emoji among
+  them, it refuses with `unsupported_capability` in every field, before it
+  reads or changes the field: named in the action, the route comes back
+  `failed` for such text.
 - **`clipboard_paste`** pastes the text, and `executed` means Waldo found
   in the field the value the paste should leave. `references/clipboard-paste.md`
   covers this route.
 - **`virtual_keyboard`** types the text. `executed` means the keys were
   sent: Waldo does not read the field. It refuses text holding a character
-  the active keyboard layout cannot produce.
+  the active keyboard layout cannot produce. Named in the action, it looks
+  for no field and checks no focus: the keys go to whatever has focus as
+  they are sent.
 - **`automatic`** tries `accessibility` first. Where that is unavailable,
-  it pastes if it could read the field, and so can check the paste
-  afterwards, and otherwise types. Whichever of those two it takes first,
-  it tries the other only where the first refused before sending anything.
+  as it is for all text beyond ASCII, it pastes if it could read the field,
+  and so can check the paste afterwards, and otherwise types. Whichever of
+  those two it takes first, it tries the other only where the first refused
+  before sending anything.
 
 ## A receipt that is not `executed`
 
@@ -78,6 +82,12 @@ says why. After three of its codes `automatic` tries no other route:
   field still had focus.
 - `cancelled`: the batch was stopped while the action looked for the field
   or checked its focus.
+
+Only the `accessibility` and `clipboard_paste` routes check focus, and
+`automatic` checks it as it tries them. `virtual_keyboard` named in the
+action never comes back with the first two codes, since it types into
+whatever has focus, and `automatic` types unchecked as well where it found
+no field to check, as in a terminal.
 
 A paste makes these checks before it replaces the clipboard, so the
 clipboard is as it was. None of the text arrived, so sending it again cannot

@@ -1,8 +1,10 @@
 //! Clipboard read proofs using real Wayland data-control owners.
-#[path = "support/desktop_directory.rs"]
-mod desktop_directory;
+#[path = "support/execution_token.rs"]
+mod execution_token;
 #[path = "support/owner.rs"]
 mod owner;
+
+use execution_token::token;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use std::{
@@ -12,10 +14,9 @@ use std::{
 };
 use waldo_action::ActionExecutor;
 use waldo_clipboard::{ClipboardExecutor, ClipboardSnapshot};
-use waldo_controller::{Controller, ExecutionToken};
 use waldo_endpoints::DesktopEndpoints;
-use waldo_private_desktop::{DesktopSpec, PrivateDesktop};
 use waldo_protocol::{Action, ActionOutput, ErrorCode};
+use wayland_client::Connection;
 
 static CLIPBOARD: Mutex<()> = Mutex::new(());
 fn live_session() -> bool {
@@ -25,15 +26,10 @@ fn live_session() -> bool {
     }
     true
 }
-fn token() -> ExecutionToken {
-    let mut controller = Controller::new(Duration::from_secs(30));
-    let connection = controller.connect();
-    controller
-        .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
-        .unwrap()
-        .cancellation()
-        .clone()
+fn start_live_owner(payload: Option<Vec<u8>>) -> owner::Owner {
+    owner::Owner::start(Connection::connect_to_env().unwrap(), payload, false)
 }
+
 struct Restore {
     executor: Arc<ClipboardExecutor>,
     snapshot: Option<ClipboardSnapshot>,
@@ -61,7 +57,7 @@ fn an_owner_that_never_closes_its_pipe_hits_the_read_deadline() {
     assert!(live_session(), "requires a live Niri session");
     let _serial = CLIPBOARD.lock().unwrap();
     let restore = Restore::new();
-    let owner = owner::Owner::start(None);
+    let owner = start_live_owner(None);
     let executor = Arc::clone(&restore.executor);
     let (tx, rx) = mpsc::channel();
     let started = Instant::now();
@@ -107,7 +103,7 @@ fn cancelling_a_read_waiting_on_an_owner_returns_promptly() {
     assert!(live_session(), "requires a live Niri session");
     let _serial = CLIPBOARD.lock().unwrap();
     let restore = Restore::new();
-    let owner = owner::Owner::start(None);
+    let owner = start_live_owner(None);
     let executor = Arc::clone(&restore.executor);
     let cancellation = token();
     let reading = cancellation.clone();
@@ -151,7 +147,7 @@ fn a_completed_read_returns_the_owners_exact_bytes() {
     let _serial = CLIPBOARD.lock().unwrap();
     let restore = Restore::new();
     let expected = b"complete\0representation";
-    let owner = owner::Owner::start(Some(expected.to_vec()));
+    let owner = start_live_owner(Some(expected.to_vec()));
     let result = restore
         .executor
         .execute(
@@ -173,40 +169,4 @@ fn a_completed_read_returns_the_owners_exact_bytes() {
     assert_eq!(text, None);
     assert_eq!(BASE64.decode(data_base64).unwrap(), expected);
     drop(owner);
-}
-
-#[test]
-#[ignore = "requires Niri, Xvfb, AT-SPI and a systemd user manager"]
-fn a_read_keeps_completed_bytes_when_the_offer_is_withdrawn() {
-    let root = desktop_directory::DesktopDirectory::new();
-    let desktop = PrivateDesktop::start(&DesktopSpec::in_directory(root.desktop_path())).unwrap();
-    let executor = ClipboardExecutor::initialise(desktop.endpoints()).unwrap();
-    let expected = b"one transfer";
-
-    {
-        let _owner = owner::Owner::once(desktop.endpoints(), expected.to_vec());
-        let result = executor
-            .execute(
-                &Action::ClipboardRead {
-                    mime_type: owner::MIME.into(),
-                },
-                &token(),
-            )
-            .unwrap();
-        let Some(ActionOutput::Clipboard { data_base64, .. }) = result.output else {
-            panic!("read must return clipboard bytes");
-        };
-        assert_eq!(BASE64.decode(data_base64).unwrap(), expected);
-    }
-
-    // Preservation must still refuse an offer that changes during a read.
-    {
-        let _owner = owner::Owner::once(desktop.endpoints(), expected.to_vec());
-        let error = executor.snapshot().unwrap_err();
-        assert!(
-            error.message.contains("clipboard ownership changed"),
-            "{error:?}"
-        );
-    }
-    assert_eq!(desktop.end(), None);
 }

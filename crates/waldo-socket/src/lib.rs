@@ -11,7 +11,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::UnixStream,
-    sync::{Mutex, mpsc, oneshot},
+    sync::{Mutex, mpsc, oneshot, watch},
 };
 use waldo_protocol::{
     ClientId, ClientMessage, ConnectionId, RequestId, SCHEMA_MAJOR_VERSION, ServerMessage,
@@ -128,54 +128,32 @@ where
     W: AsyncWrite + Unpin,
     T: Serialize,
 {
-    write_message_with_progress(writer, message)
-        .await
-        .map_err(|failure| failure.error)
+    write_message_with_progress(writer, message, &mut false).await
 }
 
-/// Whether the peer could have decoded the frame when writing failed.
-struct FrameWriteFailure {
-    error: TransportError,
-    frame_complete: bool,
-}
-
-impl From<TransportError> for FrameWriteFailure {
-    fn from(error: TransportError) -> Self {
-        Self {
-            error,
-            frame_complete: false,
-        }
-    }
-}
-
-impl From<io::Error> for FrameWriteFailure {
-    fn from(error: io::Error) -> Self {
-        TransportError::Io(error).into()
-    }
-}
-
+/// Writes one frame, setting `frame_complete` once every byte of it has been
+/// written, so a caller that abandons the write part-way knows whether the
+/// peer could decode it.
 async fn write_message_with_progress<W, T>(
     writer: &mut W,
     message: &T,
-) -> Result<(), FrameWriteFailure>
+    frame_complete: &mut bool,
+) -> Result<(), TransportError>
 where
     W: AsyncWrite + Unpin,
     T: Serialize,
 {
-    let payload = serde_json::to_vec(message).map_err(TransportError::Json)?;
+    let payload = serde_json::to_vec(message)?;
     if payload.len() > MAX_FRAME_BYTES {
         return Err(TransportError::FrameTooLarge {
             size: payload.len(),
             maximum: MAX_FRAME_BYTES,
-        }
-        .into());
+        });
     }
     writer.write_u32(payload.len() as u32).await?;
     writer.write_all(&payload).await?;
-    writer.flush().await.map_err(|error| FrameWriteFailure {
-        error: TransportError::Io(error),
-        frame_complete: true,
-    })?;
+    *frame_complete = true;
+    writer.flush().await?;
     Ok(())
 }
 
@@ -235,24 +213,41 @@ struct PendingRequest {
     response: ResponseSender,
 }
 
-/// What both pipelined workers share: the callers awaiting a response, and
-/// the failure that ended the connection, once one has.
+/// What both pipelined workers share: the callers awaiting a response, the
+/// request being written, and the failure that ended the connection, once
+/// one has.
 #[derive(Default)]
 struct ConnectionState {
     pending: HashMap<RequestId, ResponseSender>,
+    /// The request whose frame the writer is writing now. A failure leaves
+    /// it to the writer, which alone knows whether its frame was finished.
+    writing: Option<RequestId>,
     failure: Option<String>,
+    /// Becomes true when `failure` is first recorded, which tells the writer
+    /// to abandon a frame it has not finished.
+    failed: watch::Sender<bool>,
 }
 
 type SharedConnection = std::sync::Arc<Mutex<ConnectionState>>;
 
 impl ConnectionState {
-    /// A reader failure cannot prove any pending request was not dispatched.
+    /// Records the failure that ends the connection. Every request already
+    /// written is answered with an unknown outcome, since a failure cannot
+    /// prove the controller did not act on it; the one being written is
+    /// answered by the writer.
     fn fail(&mut self, reason: String) {
         let reason = self.failure.get_or_insert(reason).clone();
+        self.failed.send_replace(true);
+        let writing = self
+            .writing
+            .and_then(|request_id| Some((request_id, self.pending.remove(&request_id)?)));
         for (_, sender) in self.pending.drain() {
             let _ = sender.send(Err(TransportError::OutcomeUnknown {
                 reason: reason.clone(),
             }));
+        }
+        if let Some((request_id, sender)) = writing {
+            self.pending.insert(request_id, sender);
         }
     }
 }
@@ -261,11 +256,13 @@ impl ConnectionState {
 ///
 /// This is required by bindings whose Stop request must be able to overtake a
 /// long-running Act request on the same lease-owning connection. Once the
-/// connection fails, every queued and later request fails with that reason.
+/// connection fails, it sends nothing more: a request whose frame was not
+/// yet written, and every later one, fails with that reason as unsent.
 #[derive(Clone)]
 pub struct PipelinedControllerClient {
     requests: mpsc::Sender<PendingRequest>,
     connection: SharedConnection,
+    failed: watch::Receiver<bool>,
 }
 
 impl PipelinedControllerClient {
@@ -273,6 +270,7 @@ impl PipelinedControllerClient {
         let ControllerClient { stream, .. } = ControllerClient::connect(path, client_id).await?;
         let (reader, writer) = stream.into_split();
         let connection = SharedConnection::default();
+        let failed = connection.lock().await.failed.subscribe();
         let (request_tx, request_rx) = mpsc::channel(16);
 
         tokio::spawn(write_requests(writer, request_rx, connection.clone()));
@@ -281,7 +279,14 @@ impl PipelinedControllerClient {
         Ok(Self {
             requests: request_tx,
             connection,
+            failed,
         })
+    }
+
+    /// Whether the connection has failed, after which it sends nothing and
+    /// a binding wanting the controller needs a new connection.
+    pub fn has_failed(&self) -> bool {
+        *self.failed.borrow()
     }
 
     pub async fn request(&self, message: ClientMessage) -> Result<ServerMessage, TransportError> {
@@ -293,6 +298,12 @@ impl PipelinedControllerClient {
     /// queued, so a caller that queues one request after another has
     /// returned knows the controller reads them in that order.
     pub async fn send(&self, message: ClientMessage) -> PendingResponse {
+        if self.has_failed() {
+            return PendingResponse {
+                client: self.clone(),
+                response: None,
+            };
+        }
         let (response_tx, response_rx) = oneshot::channel();
         let queued = self
             .requests
@@ -341,6 +352,7 @@ async fn write_requests<W: AsyncWrite + Unpin>(
     mut requests: mpsc::Receiver<PendingRequest>,
     connection: SharedConnection,
 ) {
+    let mut failed = connection.lock().await.failed.subscribe();
     while let Some(request) = requests.recv().await {
         let request_id = request.message.request_id();
         {
@@ -364,17 +376,38 @@ async fn write_requests<W: AsyncWrite + Unpin>(
                     slot.insert(request.response);
                 }
             }
+            state.writing = Some(request_id);
         }
-        if let Err(failure) = write_message_with_progress(&mut writer, &request.message).await {
-            let mut state = connection.lock().await;
-            let reason = failure.error.to_string();
-            if !failure.frame_complete
-                && let Some(sender) = state.pending.remove(&request_id)
-            {
-                let _ = sender.send(Err(TransportError::ConnectionFailed(reason.clone())));
-            }
-            state.fail(reason);
+        // A failure while the frame is unfinished abandons it: the
+        // controller never acts on a frame it cannot decode, so the request
+        // is answered as unsent rather than written late.
+        let mut frame_complete = false;
+        let written = tokio::select! {
+            biased;
+            _ = failed.wait_for(|failed| *failed) => None,
+            written = write_message_with_progress(&mut writer, &request.message, &mut frame_complete) => Some(written),
+        };
+        let mut state = connection.lock().await;
+        state.writing = None;
+        // A frame finished just as the connection failed is answered here
+        // too, since the failure left it to the writer.
+        let failure = match written {
+            Some(Err(error)) => Some(error.to_string()),
+            Some(Ok(())) | None => state.failure.clone(),
+        };
+        let Some(reason) = failure else {
+            continue;
+        };
+        if let Some(sender) = state.pending.remove(&request_id) {
+            let _ = sender.send(Err(if frame_complete {
+                TransportError::OutcomeUnknown {
+                    reason: reason.clone(),
+                }
+            } else {
+                TransportError::ConnectionFailed(reason.clone())
+            }));
         }
+        state.fail(reason);
     }
 }
 
@@ -596,6 +629,7 @@ mod tests {
             };
             assert!(reason.contains("lost track of the connection"), "{reason}");
         }
+        assert!(client.has_failed());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -756,8 +790,103 @@ mod tests {
         );
     }
 
+    /// A byte sink that takes `limit` bytes and then never takes another,
+    /// as a socket whose peer has stopped reading.
+    struct StalledWriter {
+        bytes: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        limit: usize,
+    }
+
+    impl tokio::io::AsyncWrite for StalledWriter {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            bytes: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let mut written = self.bytes.lock().unwrap();
+            let count = bytes.len().min(self.limit.saturating_sub(written.len()));
+            if count == 0 {
+                return std::task::Poll::Pending;
+            }
+            written.extend_from_slice(&bytes[..count]);
+            std::task::Poll::Ready(Ok(count))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
     #[tokio::test]
-    async fn reader_failure_treats_even_unwritten_pending_requests_as_unknown() {
+    async fn a_reader_failure_abandons_an_unfinished_frame_and_sends_nothing_more() {
+        let bytes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let connection = super::SharedConnection::default();
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let writer = tokio::spawn(super::write_requests(
+            StalledWriter {
+                bytes: bytes.clone(),
+                limit: 6,
+            },
+            rx,
+            connection.clone(),
+        ));
+        let (first_tx, first_rx) = tokio::sync::oneshot::channel();
+        tx.send(super::PendingRequest {
+            message: query(2),
+            response: first_tx,
+        })
+        .await
+        .unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while connection.lock().await.writing.is_none() || bytes.lock().unwrap().len() < 6 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the frame was never begun"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        connection
+            .lock()
+            .await
+            .fail("reader lost the connection".into());
+        let (later_tx, later_rx) = tokio::sync::oneshot::channel();
+        tx.send(super::PendingRequest {
+            message: query(3),
+            response: later_tx,
+        })
+        .await
+        .unwrap();
+        drop(tx);
+        tokio::time::timeout(std::time::Duration::from_secs(5), writer)
+            .await
+            .expect("the writer must stop writing a frame the failure abandoned")
+            .unwrap();
+
+        for (id, response) in [(2, first_rx), (3, later_rx)] {
+            let error = response.await.unwrap().unwrap_err();
+            assert!(
+                matches!(&error, TransportError::ConnectionFailed(reason) if reason.contains("reader lost")),
+                "request {id} must be answered as unsent: {error}"
+            );
+        }
+        assert_eq!(
+            bytes.lock().unwrap().len(),
+            6,
+            "nothing more may be written after the failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn reader_failure_answers_every_written_request_as_unknown() {
         let mut state = super::ConnectionState::default();
         let (tx, rx) = tokio::sync::oneshot::channel();
         state.pending.insert(waldo_protocol::RequestId::new(2), tx);

@@ -1138,7 +1138,6 @@ async fn an_act_cancelled_while_another_runs_never_runs_and_leaves_the_other_run
         "name":"act","arguments":{"observation_id":observation_id,"actions":[{"type":"key_chord","keys":["Return"]}],"verification":[]}
     }}))
     .await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
     send(
         &mut writer,
         json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":4}}),
@@ -1670,6 +1669,10 @@ async fn a_stop_withdraws_every_act_read_before_it_that_had_not_reached_the_cont
             withdrawn["structuredContent"]["error"]["code"], "cancelled",
             "{withdrawn}"
         );
+        assert_eq!(
+            withdrawn["structuredContent"]["error"]["retryable"], false,
+            "{withdrawn}"
+        );
     }
     assert!(
         started.try_recv().is_err(),
@@ -1750,39 +1753,13 @@ async fn acts_reach_the_controller_in_the_order_their_lines_arrived() {
 }
 
 #[tokio::test]
-async fn an_act_cancelled_before_it_is_sent_never_runs() {
-    let path = test_socket();
-    let recorded = Arc::new(Mutex::new(Vec::new()));
-    let service = ControllerService::bind_with_all_backends(
-        &path,
-        Duration::from_secs(30),
-        Arc::new(FixedInspector),
-        Arc::new(FixedCapturer),
-        Arc::new(RecordingExecutor {
-            actions: Arc::clone(&recorded),
-        }),
-    )
-    .unwrap();
-    let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let service_task = tokio::spawn(service.run_until(async {
-        let _ = shutdown_rx.await;
-    }));
-    let (mut writer, mut reader, mcp_task) = start_test_mcp(path.clone()).await;
-
-    send(&mut writer, json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
-        "name":"observe","arguments":{"source":{"type":"output","output_id":"DP-1"},"include_accessibility":false,"desktop":{"type":"live"}}
-    }}))
-    .await;
-    let observed = receive(&mut reader).await;
-    let observation_id = observed["result"]["structuredContent"]["observation"]["id"].clone();
+async fn an_act_cancelled_before_it_is_sent_never_reaches_the_controller() {
+    let mut controller = ScriptedController::start(scripted_stop_answer);
+    let (mut writer, mut reader, mcp_task) = start_test_mcp(controller.path.clone()).await;
 
     // One write, so the cancellation is read before the Act's task first
     // runs, and the query after both shows the cancellation was acted on.
-    let act = json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{
-        "name":"act","arguments":{"observation_id":observation_id,"actions":[
-            {"type":"pointer_click","position":{"x":100,"y":100},"button":"primary","count":1}
-        ],"verification":[]}
-    }});
+    let act = act_pressing(4, "a");
     let cancelled =
         json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":4}});
     let query = json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{
@@ -1792,19 +1769,275 @@ async fn an_act_cancelled_before_it_is_sent_never_runs() {
         .write_all(format!("{act}\n{cancelled}\n{query}\n").as_bytes())
         .await
         .unwrap();
-    let next = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
-        .await
-        .unwrap();
+    let next = receive_within(&mut reader).await;
     assert_eq!(next["id"], 5, "the cancelled act was answered: {next}");
 
     drop(writer);
     mcp_task.await.unwrap().unwrap();
     assert!(reader.next_line().await.unwrap().is_none());
+    let received = controller.received(1).await;
     assert!(
-        recorded.lock().unwrap().is_empty(),
-        "the cancelled act reached the controller and ran"
+        matches!(received[..], [waldo_protocol::ClientMessage::Query { .. }]),
+        "the cancelled act reached the controller: {received:?}"
     );
-    shutdown_tx.send(()).unwrap();
-    service_task.await.unwrap().unwrap();
-    let _ = fs::remove_dir_all(path.parent().unwrap());
+    let _ = fs::remove_dir_all(controller.path.parent().unwrap());
+}
+
+/// What a [`ScriptedController`] does with a request it reads.
+enum Reply {
+    Answer(Box<waldo_protocol::ServerMessage>),
+    /// Answers only when the test releases it, oldest first.
+    Hold,
+    /// Closes the connection unanswered; no other connection is accepted.
+    Close,
+}
+
+/// A controller that accepts one connection, completes its handshake,
+/// records every request in the order it reads them, and replies as its
+/// script says. Releasing a held request answers it with a failure.
+struct ScriptedController {
+    path: PathBuf,
+    received: tokio::sync::watch::Receiver<Vec<waldo_protocol::ClientMessage>>,
+    release: tokio::sync::mpsc::UnboundedSender<()>,
+}
+
+impl ScriptedController {
+    fn start(script: impl Fn(&waldo_protocol::ClientMessage) -> Reply + Send + 'static) -> Self {
+        use waldo_protocol::{Capabilities, ClientMessage, ConnectionId, ServerMessage};
+        let path = test_socket();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let (record, received) = tokio::sync::watch::channel(Vec::new());
+        let (release, mut released) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            drop(listener);
+            let (mut reader, mut writer) = stream.into_split();
+            let hello: ClientMessage = waldo_socket::read_message(&mut reader).await.unwrap();
+            waldo_socket::write_message(
+                &mut writer,
+                &ServerMessage::Connected {
+                    request_id: hello.request_id(),
+                    connection_id: ConnectionId::new(1),
+                    capabilities: Capabilities::unavailable(),
+                },
+            )
+            .await
+            .unwrap();
+            // Reading a frame is not cancel-safe, so a task of its own reads.
+            let (requests_tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                while let Ok(request) =
+                    waldo_socket::read_message::<_, ClientMessage>(&mut reader).await
+                {
+                    if requests_tx.send(request).is_err() {
+                        return;
+                    }
+                }
+            });
+            let mut held = std::collections::VecDeque::new();
+            loop {
+                tokio::select! {
+                    request = requests.recv() => {
+                        let Some(request) = request else { return };
+                        let reply = script(&request);
+                        let request_id = request.request_id();
+                        record.send_modify(|received| received.push(request));
+                        match reply {
+                            Reply::Answer(response) => {
+                                waldo_socket::write_message(&mut writer, &*response).await.unwrap();
+                            }
+                            Reply::Hold => held.push_back(request_id),
+                            Reply::Close => return,
+                        }
+                    }
+                    Some(()) = released.recv() => {
+                        let request_id = held.pop_front().expect("a held request to release");
+                        waldo_socket::write_message(
+                            &mut writer,
+                            &ServerMessage::Error {
+                                request_id: Some(request_id),
+                                error: ProtocolError::backend_failure("scripted answer", false),
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    }
+                }
+            }
+        });
+        Self {
+            path,
+            received,
+            release,
+        }
+    }
+
+    /// Waits until the controller has read `count` requests after the
+    /// handshake, and returns them all.
+    async fn received(&mut self, count: usize) -> Vec<waldo_protocol::ClientMessage> {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            self.received.wait_for(|received| received.len() >= count),
+        )
+        .await
+        .expect("the controller read the requests")
+        .unwrap()
+        .clone()
+    }
+}
+
+/// An `act` tool call pressing `key`, so the request that reaches the
+/// controller says which call it came from.
+fn act_pressing(id: u64, key: &str) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+        "name":"act","arguments":{"observation_id":1,"actions":[{"type":"key_chord","keys":[key]}],"verification":[]}
+    }})
+}
+
+fn stop_call(id: u64) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"stop","arguments":{}}})
+}
+
+/// The key each Act that reached the controller pressed, in the order they
+/// arrived, with `stop` for each Stop.
+fn sent_order(received: &[waldo_protocol::ClientMessage]) -> Vec<String> {
+    received
+        .iter()
+        .filter_map(|message| match message {
+            waldo_protocol::ClientMessage::Act { request, .. } => match &request.actions[..] {
+                [Action::KeyChord { keys }] => Some(keys.join("+")),
+                other => panic!("unexpected actions {other:?}"),
+            },
+            waldo_protocol::ClientMessage::Stop { .. } => Some("stop".into()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn scripted_stop_answer(message: &waldo_protocol::ClientMessage) -> Reply {
+    match message {
+        waldo_protocol::ClientMessage::Stop { request_id, .. } => {
+            Reply::Answer(Box::new(waldo_protocol::ServerMessage::Stopped {
+                request_id: *request_id,
+                result: waldo_protocol::StopResult {
+                    released_sessions: Vec::new(),
+                    cleanup_limitation: None,
+                },
+            }))
+        }
+        other => Reply::Answer(Box::new(waldo_protocol::ServerMessage::Error {
+            request_id: Some(other.request_id()),
+            error: ProtocolError::backend_failure("scripted answer", false),
+        })),
+    }
+}
+
+async fn receive_within(
+    reader: &mut tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
+) -> Value {
+    tokio::time::timeout(Duration::from_secs(5), receive(reader))
+        .await
+        .expect("the server answered")
+}
+
+// Several worker threads, so tasks spawned in line order can start in another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_act_sent_straight_after_a_stop_reaches_the_controller_after_it() {
+    let mut controller = ScriptedController::start(scripted_stop_answer);
+    let (mut writer, mut reader, mcp_task) = start_test_mcp(controller.path.clone()).await;
+
+    let rounds = 20;
+    for round in 0..rounds {
+        let stop = stop_call(10 + 2 * round);
+        let act = act_pressing(11 + 2 * round, "a");
+        // One write, so the Act's line is read before the Stop is sent.
+        writer
+            .write_all(format!("{stop}\n{act}\n").as_bytes())
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let answer = receive_within(&mut reader).await;
+            if answer["id"] == 11 + 2 * round {
+                assert_ne!(
+                    answer["result"]["structuredContent"]["error"]["code"], "cancelled",
+                    "an Act sent after a Stop was withdrawn by it: {answer}"
+                );
+            }
+        }
+    }
+    let order = sent_order(&controller.received(2 * rounds as usize).await);
+    assert_eq!(order, ["stop", "a"].repeat(rounds as usize));
+
+    drop(writer);
+    mcp_task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(controller.path.parent().unwrap());
+}
+
+#[tokio::test]
+async fn an_act_a_stop_withdrew_is_cancelled_when_the_controller_connection_is_gone() {
+    let mut controller = ScriptedController::start(|message| match message {
+        waldo_protocol::ClientMessage::Stop { .. } => Reply::Close,
+        _ => Reply::Hold,
+    });
+    let (mut writer, mut reader, mcp_task) = start_test_mcp(controller.path.clone()).await;
+
+    send(&mut writer, act_pressing(3, "a")).await;
+    controller.received(1).await;
+    send(&mut writer, act_pressing(4, "b")).await;
+    send(&mut writer, stop_call(5)).await;
+    let mut answered = std::collections::BTreeMap::new();
+    for _ in 0..3 {
+        let answer = receive_within(&mut reader).await;
+        answered.insert(answer["id"].as_u64().unwrap(), answer);
+    }
+
+    let withdrawn = &answered[&4]["result"]["structuredContent"]["error"];
+    assert_eq!(withdrawn["code"], "cancelled", "{}", answered[&4]);
+    assert_eq!(withdrawn["retryable"], false, "{}", answered[&4]);
+    assert_eq!(
+        sent_order(&controller.received(2).await),
+        ["a", "stop"],
+        "the withdrawn Act reached the controller"
+    );
+
+    drop(writer);
+    mcp_task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(controller.path.parent().unwrap());
+}
+
+#[tokio::test]
+async fn cancelling_the_middle_one_of_three_waiting_acts_withdraws_it_alone() {
+    let mut controller = ScriptedController::start(|_| Reply::Hold);
+    let (mut writer, mut reader, mcp_task) = start_test_mcp(controller.path.clone()).await;
+
+    send(&mut writer, act_pressing(3, "a")).await;
+    controller.received(1).await;
+    send(&mut writer, act_pressing(4, "b")).await;
+    send(&mut writer, act_pressing(5, "c")).await;
+    send(
+        &mut writer,
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":4}}),
+    )
+    .await;
+    // Input is read in order, so the ping is answered after the
+    // cancellation has been taken.
+    send(&mut writer, json!({"jsonrpc":"2.0","id":6,"method":"ping"})).await;
+    assert_eq!(receive_within(&mut reader).await["id"], 6);
+
+    controller.release.send(()).unwrap();
+    assert_eq!(receive_within(&mut reader).await["id"], 3);
+    let received = controller.received(2).await;
+    controller.release.send(()).unwrap();
+    assert_eq!(receive_within(&mut reader).await["id"], 5);
+    assert_eq!(sent_order(&received), ["a", "c"]);
+
+    drop(writer);
+    mcp_task.await.unwrap().unwrap();
+    assert!(
+        reader.next_line().await.unwrap().is_none(),
+        "the cancelled Act was answered"
+    );
+    assert_eq!(sent_order(&controller.received(2).await), ["a", "c"]);
+    let _ = fs::remove_dir_all(controller.path.parent().unwrap());
 }

@@ -26,7 +26,9 @@ A paste's receipt says how far the paste got:
   `stale_accessibility_target` means that, before the clipboard was
   replaced, Waldo saw focus leave the field or its window, or could no
   longer read whether the field had focus. It sent nothing and left the
-  clipboard alone. Every text route refuses this way:
+  clipboard alone. The `accessibility` route refuses this way too, and
+  `automatic` through either of the two. `virtual_keyboard` named in the
+  action makes no such check and types into whatever has focus.
   `references/text-entry.md` says what to do next.
 - `indeterminate` means the paste or the clipboard restoration could not be
   confirmed. The text may already be in the field. The batch stops there.
