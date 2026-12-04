@@ -106,11 +106,18 @@ def user_environment(uid):
     }
 
 
+# Two builds: a target filter such as --example narrows every package named
+# beside it to that target, so one command would leave the binaries unbuilt.
+BUILD_COMMANDS = (
+    ["cargo", "build", "--locked", "-p", "waldo-private-desktop", "--example", "gate-session"],
+    ["cargo", "build", "--locked", "-p", "waldo-verification", "-p", "waldo-service",
+     "-p", "waldo-mcp", "-p", "waldo-cli"],
+)
+
+
 def build_waldo():
-    subprocess.run(
-        ["cargo", "build", "--locked", "-p", "waldo-private-desktop", "--example", "gate-session",
-         "-p", "waldo-verification", "-p", "waldo-service", "-p", "waldo-mcp", "-p", "waldo-cli"],
-        cwd=REPOSITORY, check=True)
+    for command in BUILD_COMMANDS:
+        subprocess.run(command, cwd=REPOSITORY, check=True)
 
 
 def build_image(refresh):

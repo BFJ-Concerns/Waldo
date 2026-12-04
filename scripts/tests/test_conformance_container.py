@@ -41,6 +41,22 @@ class Container(unittest.TestCase):
                           "final-campaign", "/out/e"])
 
 
+class Build(unittest.TestCase):
+    def test_the_example_build_names_no_package_whose_binaries_are_needed(self):
+        example = [command for command in tool.BUILD_COMMANDS if "--example" in command]
+        self.assertEqual(len(example), 1)
+        packages = {example[0][index + 1] for index, argument in enumerate(example[0])
+                    if argument == "-p"}
+        self.assertEqual(packages, {"waldo-private-desktop"})
+
+    def test_every_binary_the_campaign_runs_is_built(self):
+        packages = {command[index + 1] for command in tool.BUILD_COMMANDS
+                    if "--example" not in command
+                    for index, argument in enumerate(command) if argument == "-p"}
+        self.assertLessEqual({"waldo-verification", "waldo-service", "waldo-mcp", "waldo-cli"},
+                             packages)
+
+
 class Refusals(unittest.TestCase):
     def test_an_existing_evidence_directory_is_refused_before_anything_is_built(self):
         with tempfile.TemporaryDirectory() as existing:
