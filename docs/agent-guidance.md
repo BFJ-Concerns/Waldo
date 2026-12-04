@@ -429,10 +429,12 @@ to the schema.
   accessibility route where the field takes it and otherwise tells the
   operator. A retryable `backend_failure` saying the layout changed
   before key dispatch means the final check after the window and any
-  field check found a layout or keymap change. No keys were sent, so the
-  agent sends the action again. The separate retryable refusal for an
-  active layout outside the keymap occurs before planning and can recur
-  until the compositor's active layout and keymap agree.
+  field check found a layout or keymap change. The action's planned keys
+  were withheld, so the agent sends the action again. The separate
+  retryable refusal for an active layout outside the keymap occurs
+  before planning and can recur until the compositor's active layout
+  and keymap agree. Adopting a replacement keymap releases held keys.
+  Include any required presses again in the retrying batch.
 - **Pasted text.** The `clipboard_paste` text route offers the text on the
   desktop's clipboard, sends the focused application the paste chord, and
   when it finishes, failed or not, puts back what the clipboard held
@@ -441,10 +443,12 @@ to the schema.
   took it before the chord, no chord is sent and the receipt is `failed`
   with a retryable `backend_failure`. A restoration that fails makes the
   receipt `indeterminate`. Stop defers restoration to lease cleanup.
-  If Waldo cannot then confirm ownership, it withdraws its temporary
-  offer, leaves any other owner's offer in place, and discards the saved
-  contents and any preservation guard. The Stop reports this in
-  `cleanup_limitation`, and the next lease can write again.
+  If Waldo cannot then confirm ownership, it tries to disconnect only
+  its temporary source and discards the saved contents and any
+  preservation guard. The Stop's `cleanup_limitation` reports what
+  could not be restored without confirming what the clipboard now holds.
+  Tell the operator if withdrawal failed, since the text may still be
+  on offer. The next lease can write again.
   Waldo serves what it put back from `waldod`, so
   it lasts only while `waldod` runs, unless a clipboard manager kept a
   copy. On the live

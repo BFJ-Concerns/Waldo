@@ -405,10 +405,11 @@ field: it types into whatever has focus in that window. A Stop
 during the search for the focused element, or during those checks,
 ends the action with nothing entered; where it comes after a paste's text
 was on offer, Stop defers restoration to the end of the lease. If Waldo
-cannot then confirm ownership, it withdraws its temporary offer, keeps any
-other owner's offer in place, and discards the saved contents and any
-preservation guard. Stop reports this in `cleanup_limitation`. The next
-lease can write to the clipboard again.
+cannot then confirm ownership, it tries to withdraw only its own offer
+by disconnecting the source, and discards the saved contents and any
+preservation guard. Stop reports this in `cleanup_limitation`, which
+does not confirm what the clipboard now holds. A failed withdrawal can
+leave the pasted text on offer. The next lease can write again.
 
 The keyboard refuses typed text, a paste's chord and key actions in three
 ways of its own. A compositor keymap that xkbcommon cannot compile is
@@ -417,8 +418,9 @@ fall back to the `XKB_DEFAULT_*` settings, and keys return once the
 compositor sends a keymap that compiles. Before planning, an active layout
 outside the keymap causes a retryable `backend_failure` until the layout
 and keymap agree. After checking focus, Waldo refuses with a retryable
-`backend_failure` if the layout or keymap has changed since planning. It
-sends no keys in either case.
+`backend_failure` if the layout or keymap has changed since planning.
+Neither refusal sends the action's planned keys. Adopting a replacement
+keymap releases any keys held by earlier actions.
 
 ## Schema majors
 
