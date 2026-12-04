@@ -181,7 +181,8 @@ desktop serves it as the old one did.
    and a visible foreground window whose Query `capture` is available is
    `{"source":{"type":"window","window_id":"16"},"include_accessibility":true,"desktop":{"type":"live"}}`.
    Accessibility element handles exist only in an observation taken with
-   `include_accessibility` true. The returned observation identifier,
+   `include_accessibility` true; *Accessibility elements* says how to read
+   and use them. The returned observation identifier,
    geometry, focus, target identity and image are one grounding record, and it
    belongs to the connection that requested it.
    - Images are already oriented to the logical desktop: `coordinates.transform`
@@ -275,7 +276,8 @@ action:
   `{"type":"text","text":"Waldo 42!","route":"virtual_keyboard"}`;
   automatic text targets the focused element and has no element field:
   `{"type":"text","text":"Waldo 42!","route":"automatic"}` (routes are
-  `automatic`, `accessibility`, `clipboard_paste` and `virtual_keyboard`);
+  `automatic`, `accessibility`, `clipboard_paste` and `virtual_keyboard`;
+  *Text entered by clipboard paste* says what a paste's receipt means);
   a chord is `{"type":"key_chord","keys":["ctrl","a"]}`, and a single key
   held or released on its own is
   `{"type":"key","key":"shift","state":"pressed"}` then
@@ -296,7 +298,14 @@ action:
   and one logical offer with several representations is
   `{"type":"clipboard_write_offer","representations":[{"mime_type":"text/plain","data_base64":"V2FsZG8="},{"mime_type":"text/html","data_base64":"PGI+V2FsZG88L2I+"}]}`.
   They act on the clipboard of the batch's desktop: a private desktop's own,
-  or on the live desktop the operator's;
+  or on the live desktop the operator's. A read's receipt carries what was
+  read in `output`: the bytes as base64 in `output.data_base64`, and for a
+  text type the decoded string in `output.text` as well, which is the one to
+  read. Text types are `text/*` in UTF-8, US-ASCII or ISO-8859-1 (UTF-8
+  where the type names no charset) and the aliases `UTF8_STRING`, `TEXT` and
+  `STRING`. A receipt with no `text` is still a successful read: the type
+  was not text, named another encoding, or carried bytes not valid in its
+  encoding, and the bytes are in `data_base64`;
 - temporary clipboard use brackets its writes with a preservation guard, which
   is how the operator's clipboard survives work on the live desktop:
   `{"type":"clipboard_preserve"}` snapshots the desktop's current offer
@@ -320,7 +329,8 @@ same identifier supplied as `observation_id` —
 `{"type":"element_exists","element":"element-17"}`,
 `{"type":"window_exists","window_id":"16"}`,
 `{"type":"focused_window","window_id":"16"}` and
-`{"type":"process_exited","pid":4242}`.
+`{"type":"process_exited","pid":4242}`. The two element predicates have
+requirements of their own, under *Element predicates*.
 Every action variant is a `type` tag with its own fields. There is no
 `focus_window` variant, no generic `pointer` action with a nested
 operation, no action that launches a program, and no `target`, `handle`,
@@ -365,6 +375,143 @@ change is measured against, whichever observation the new batch cites:
 Once the condition has stayed false for longer than the task could
 reasonably take, stop repeating the wait and tell the operator what you were
 waiting for.
+
+### Text entered by clipboard paste
+
+`{"type":"text","text":"Waldo 42!","route":"clipboard_paste"}` offers the
+text on the desktop's clipboard, sends the focused application the paste
+chord, and then puts back what the clipboard held before, whether or not the
+paste arrived, so it needs no preservation guard. `automatic` takes this
+route where accessibility text entry is unavailable, and a receipt's `route`
+names the route that carried the text. On the live desktop, anything of the
+operator's that reads the clipboard at each change, such as a clipboard
+manager, can take a copy of the text while it is on offer.
+
+A paste's receipt says whether the text reached the field:
+
+- `executed` means Waldo read the focused field back and found the text
+  where the paste should have put it.
+- `indeterminate` means Waldo could not establish that. The text may be in
+  the field or not: the receipt reports missing evidence, not a failed
+  paste. The batch stops at it, so no action after the paste has run, and
+  `automatic` does not go on to type the text.
+
+Waldo reads a field back through accessibility alone, so many pastes that
+arrive are still `indeterminate`. It has to know which element has focus,
+which it learns from your latest observation taken with
+`include_accessibility` true, or from an accessibility `focus` operation
+earlier in the batch, and never from a click. And that element has to be an
+editable field that lets its text be read: a terminal, a canvas, a password
+field and a field whose text would pass 512 characters give it nothing, as
+does a window whose elements were not read. Where you want a paste
+confirmed, give the field focus, observe with `include_accessibility` true,
+and then paste. The receipt's `error.message` says what was missing: nothing
+took the text from the clipboard before the deadline, the field could not be
+read back, or it was read and did not come to hold the expected text.
+
+**Look at the destination before pasting again.** A paste repeated into a
+field that took the first leaves the text there twice. Read what the field
+holds from the best evidence there is: its `text` or `value` in an
+observation taken with `include_accessibility` true, the frame, or something
+the application keeps off the screen, such as a file it saved. Then:
+
+- **The text is there, once.** The paste arrived. Send the actions that were
+  to follow it in a new batch, without the paste.
+- **The text is not there.** The paste did not arrive and can be sent again.
+  Where the receipt said nothing took the text from the clipboard, the
+  application probably does not paste on the chord Waldo sent, which is the
+  operator's setting and often not the one a terminal pastes on: the
+  `virtual_keyboard` route types the text instead.
+- **The destination does not show its text**, as a password field does not.
+  The frame usually still shows whether the field is empty and how many
+  characters it holds, which settles most cases. Where nothing settles it,
+  replace rather than add: select the field's whole contents and paste over
+  them, so the text cannot be there twice.
+
+## Accessibility elements
+
+An observation taken with `include_accessibility` true lists the elements of
+the focused window, and of no other, in `accessibility`. Each has a `handle`,
+a `role`, a `name`, its `states`, the `actions` it offers and, where Waldo
+could place it on the screen, `bounds`. Two fields beside the list say what
+it is worth: `accessibility_available` is whether the window's elements were
+read at all, and `accessibility_limitation` says in sentences what is missing
+and why. Read both before relying on the list. The frame stays the authority
+for what is visible.
+
+`bounds` is a rectangle in logical desktop coordinates, the space pointer
+positions are given in, so a point inside it is used as it stands, with no
+conversion from the image: its centre is `origin.x + width / 2`,
+`origin.y + height / 2`. Confirm in the frame that the element is shown
+there, uncovered, before clicking it.
+
+### Elements with no bounds
+
+Waldo can place an element on the screen only when it knows where the
+element's window is, and for a tiled window, as most are, it usually does
+not. The limitation then says the application's accessibility coordinates
+could not be anchored to the window's place on the screen, and every element
+below the window has no `bounds`. Those elements are still the window's own:
+their handles, names, states and actions hold, and only their positions are
+unknown. Reach one in either of two ways:
+
+- **By its handle**, where its `actions` lists one that does what a click
+  would. A batch that clicks this way carries no coordinates:
+  `{"observation_id":55,"actions":[{"type":"accessibility","element":"element-9","operation":{"type":"invoke","action":"Click"}}],"verification":[{"type":"frame_changed","from":55}]}`.
+  `action` is spelled as the element's `actions` lists it, and the other
+  accessibility operations under *Action shapes* reach the element the same
+  way. Prefer this route where it serves: it needs no position, and it lands
+  on the element the handle names or fails as stale, never on a neighbour.
+- **In the frame**, where no listed action serves. Find the element in the
+  image by the name and role the list gives it, and convert that image point
+  to a pointer position as step 3 of the control loop sets out. Its position
+  comes from the image alone: the order of the list says nothing about where
+  an element is drawn.
+
+A single element with no `bounds`, under no such limitation, lies outside the
+captured frame or was given no extent by its application. Act on it by its
+handle, or find it in a frame that shows it.
+
+### A window whose elements were not read
+
+When `accessibility_available` is false no elements were read, and the empty
+`accessibility` beside it says nothing about the window: not that it has no
+elements, and not that the one you want is absent. `accessibility_limitation`
+gives the cause. Where it says no window has focus, focus the window with a
+window action and observe again. Where it says the window's accessibility
+tree was not found, Waldo could not show that any accessible application is
+that window's own, so there are no handles to act on: work in that window
+from the frame, with pointer and keyboard input, and verify with
+`frame_changed` or a window predicate.
+
+An element predicate has nothing to be measured on there. A batch that
+verifies with one still runs its actions, and its result then carries a
+`completion_error` saying element verification could not be measured. That
+reports missing evidence, not a failed action: the actions ran, so read the
+receipts and the frame for what they did before sending anything again.
+
+### Element predicates
+
+`element_exists` and `element_state` are measured on accessibility evidence,
+in `verification` and in a `wait` alike. Two things follow:
+
+- **The cited observation is one taken with `include_accessibility` true.**
+  The handle comes from there, and the batch's resulting observation, which
+  `verification` is measured on, is taken the way the cited one was. An
+  element predicate in `verification` that cites any other observation is
+  refused with `invalid_request`.
+- **The desktop has an accessibility backend.** `capabilities.accessibility`
+  in a Query of the desktop says whether it has, with the reason where it has
+  not, and an observation of it taken with `include_accessibility` true gives
+  the same reason in `accessibility_limitation`. On a desktop with none, a
+  request carrying an element predicate is refused with
+  `unsupported_capability`.
+
+Both refusals come before anything runs: no action in the batch was
+dispatched, so there is nothing to check or undo, and the same request sent
+again is refused again. Put `frame_changed`, a window predicate or
+`process_exited` in the element predicate's place, and read the outcome in
+the frame.
 
 ## Grounding rules
 

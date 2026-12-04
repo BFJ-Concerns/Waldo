@@ -1,5 +1,6 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use waldo_accessibility::TreeCoverage;
 use waldo_controller::ObservationGrounding;
 use waldo_protocol::{
     CaptureProvenance, CaptureRoute, CoordinateMapping, ErrorCode, FocusState, ImageData,
@@ -190,9 +191,6 @@ pub(crate) async fn capture_observation(
                     .await
                 {
                     Ok(Ok(snapshot)) => snapshot_evidence(snapshot),
-                    Ok(Err(error)) if error.code == ErrorCode::AmbiguousTarget => {
-                        return Err(error);
-                    }
                     Ok(Err(error)) => (
                         Vec::new(),
                         None,
@@ -251,8 +249,10 @@ pub(crate) async fn capture_observation(
 
 /// The observation's accessibility evidence from a snapshot that was taken:
 /// nodes, focus, availability, completeness, and the limitation sentences
-/// that tell the agent what the snapshot could not establish.
-fn snapshot_evidence(
+/// that tell the agent what the snapshot could not establish. A snapshot
+/// that found no tree for the window gives no evidence: its semantics are
+/// unavailable, not a tree with nothing in it.
+pub(crate) fn snapshot_evidence(
     snapshot: waldo_accessibility::AccessibilitySnapshot,
 ) -> (
     Vec<waldo_protocol::AccessibilityNode>,
@@ -265,8 +265,8 @@ fn snapshot_evidence(
     (
         snapshot.nodes,
         snapshot.focused,
-        true,
-        snapshot.complete,
+        snapshot.coverage != TreeCoverage::NotFound,
+        snapshot.coverage == TreeCoverage::Whole,
         limitation,
     )
 }
@@ -567,20 +567,22 @@ mod tests {
         SourceSelector, WindowId, WindowState, WorkspaceId, WorkspaceState,
     };
 
+    use waldo_accessibility::TreeCoverage;
+
     use super::{region_coordinates, resolve_capture_source, snapshot_evidence};
 
     #[test]
     fn what_a_snapshot_could_not_establish_is_explained_to_the_agent() {
         let snapshot =
-            |complete, limitations: &[&str]| waldo_accessibility::AccessibilitySnapshot {
+            |coverage, limitations: &[&str]| waldo_accessibility::AccessibilitySnapshot {
                 nodes: Vec::new(),
                 focused: None,
-                complete,
+                coverage,
                 limitations: limitations.iter().map(|&line| line.to_owned()).collect(),
             };
 
         let (_, _, available, complete, limitation) = snapshot_evidence(snapshot(
-            false,
+            TreeCoverage::CutShort,
             &[
                 waldo_accessibility::UNANCHORED_BOUNDS_LIMITATION,
                 waldo_accessibility::INCOMPLETE_TREE_LIMITATION,
@@ -595,10 +597,21 @@ mod tests {
         );
         assert!(limitation.contains("could not be anchored"), "{limitation}");
 
-        let (_, _, available, complete, limitation) = snapshot_evidence(snapshot(true, &[]));
+        let (_, _, available, complete, limitation) =
+            snapshot_evidence(snapshot(TreeCoverage::Whole, &[]));
         assert!(available);
         assert!(complete);
         assert_eq!(limitation, None);
+
+        let (_, _, available, complete, limitation) = snapshot_evidence(snapshot(
+            TreeCoverage::NotFound,
+            &[
+                "the window's accessibility tree was not found: no accessible application belongs to process 42, which serves the window",
+            ],
+        ));
+        assert!(!available, "a tree that was not found is no evidence");
+        assert!(!complete);
+        assert!(limitation.unwrap().contains("not found"));
     }
 
     const OUTPUT: LogicalRect = LogicalRect {
@@ -684,6 +697,7 @@ mod tests {
             title: None,
             application_id: None,
             pid: None,
+            logical_size: None,
             logical_bounds: Some(LogicalRect {
                 origin: LogicalPoint {
                     x: 3000.0,

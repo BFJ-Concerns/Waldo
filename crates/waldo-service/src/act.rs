@@ -87,6 +87,27 @@ pub(crate) async fn act(
         }
         (desktop, grounding, referenced_frames)
     };
+    // A wait on an element is refused before anything runs where the desktop
+    // could never measure it, rather than after the actions before it.
+    let waits_on_element = actions.iter().any(|action| {
+        matches!(
+            action,
+            waldo_protocol::Action::Wait {
+                predicate: waldo_protocol::Predicate::ElementExists { .. }
+                    | waldo_protocol::Predicate::ElementState { .. },
+                ..
+            }
+        )
+    });
+    if waits_on_element
+        && let Err(error) =
+            crate::verification::require_accessibility_backend(&desktop, "an element wait")
+    {
+        return ServerMessage::Error {
+            request_id: Some(request_id),
+            error,
+        };
+    }
     let result_source = actions
         .iter()
         .rev()

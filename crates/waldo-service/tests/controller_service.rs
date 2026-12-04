@@ -59,6 +59,7 @@ impl SessionInspector for FixedInspector {
                 title: Some("test window".into()),
                 application_id: Some("waldo-test".into()),
                 pid: None,
+                logical_size: None,
                 logical_bounds: None,
                 is_floating: true,
                 capture: waldo_protocol::WindowCaptureCapability {
@@ -3031,6 +3032,37 @@ async fn element_verification_on_a_desktop_without_accessibility_is_refused_befo
         panic!("element verification must be refused before the batch runs: {acted:?}")
     };
     assert_eq!(error.code, ErrorCode::UnsupportedCapability);
+    assert_eq!(dispatches.load(Ordering::SeqCst), 0);
+
+    let waited = client
+        .request(&ClientMessage::Act {
+            request_id: RequestId::new(4),
+            request: waldo_protocol::ActRequest {
+                observation_id: observation.id,
+                actions: vec![
+                    Action::Window {
+                        window_id: WindowId("41".into()),
+                        operation: waldo_protocol::WindowOperation::Focus {},
+                    },
+                    Action::Wait {
+                        predicate: Predicate::ElementState {
+                            element: waldo_protocol::ElementHandle("element-1".into()),
+                            state: "focused".into(),
+                            present: true,
+                        },
+                        timeout_ms: 500,
+                    },
+                ],
+                verification: Vec::new(),
+            },
+        })
+        .await
+        .unwrap();
+    let ServerMessage::Error { error, .. } = waited else {
+        panic!("an element wait must be refused before the batch runs: {waited:?}")
+    };
+    assert_eq!(error.code, ErrorCode::UnsupportedCapability);
+    assert!(error.message.contains("element wait"), "{}", error.message);
     assert_eq!(dispatches.load(Ordering::SeqCst), 0);
 
     drop(client);

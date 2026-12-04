@@ -1180,6 +1180,7 @@ dependencies = [
  "waldo-controller",
  "waldo-endpoints",
  "waldo-protocol",
+ "x11rb",
  "zbus",
 ]
 

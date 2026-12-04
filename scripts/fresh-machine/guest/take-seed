@@ -1,0 +1,32 @@
+#!/bin/bash
+# Copy what the host handed this run on the seed drive into place: the
+# prompt and agent arguments for the walkthrough, the agent's login, and a
+# repository standing in for the public one. Runs as root before autologin.
+set -euo pipefail
+
+seed=/run/walkthrough-seed
+record=/var/lib/walkthrough
+mkdir -p "$seed"
+mount -o ro /dev/vdb "$seed"
+trap 'umount "$seed"' EXIT
+
+install -d -o user -g user -m 0700 "$record/seed"
+for name in prompt claude-args; do
+    if [[ -f "$seed/$name" ]]; then
+        install -o user -g user -m 0600 "$seed/$name" "$record/seed/$name"
+    fi
+done
+if [[ -f "$seed/env" ]]; then
+    install -o user -g user -m 0600 "$seed/env" "$record/seed/env"
+fi
+if [[ -f "$seed/claude-credentials.json" ]]; then
+    install -d -o user -g user -m 0700 /home/user/.claude
+    install -o user -g user -m 0600 "$seed/claude-credentials.json" \
+        /home/user/.claude/.credentials.json
+fi
+if [[ -d "$seed/repository.git" && -f "$seed/repository-url" ]]; then
+    cp -a "$seed/repository.git" "$record/repository.git"
+    chown -R user:user "$record/repository.git"
+    git config --system "url.file://$record/repository.git.insteadOf" \
+        "$(<"$seed/repository-url")"
+fi

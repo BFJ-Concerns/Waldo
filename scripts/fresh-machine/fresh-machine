@@ -1,0 +1,434 @@
+#!/usr/bin/env python3
+"""Build a disposable machine image and walk a newcomer's agent through it.
+
+`build` makes the image: an Arch Linux guest that logs straight into a Niri
+session, with Claude Code and the toolchain the README names installed and
+no login. `run` starts a throwaway machine from it, hands it a prompt and a
+login, lets one headless Claude Code turn work in the Niri session, and
+reads the transcript and the end-state record back once the machine has
+powered off. `read` copies anything else out of a stopped run's disk.
+
+Everything runs through Docker, so a headless build machine needs only
+Docker and /dev/kvm.
+"""
+
+import argparse
+import datetime
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import uuid
+
+HERE = Path(__file__).resolve().parent
+REPOSITORY = HERE.parents[1]
+TOOLS_TAG = "waldo-fresh-machine-tools"
+IMAGE_FILES = ("disk.qcow2", "vmlinuz", "initramfs.img", "manifest.json")
+DEFAULT_AGENT_ARGS = ["--dangerously-skip-permissions"]
+GUEST_RECORD = "/var/lib/walkthrough"
+GUEST_LOGIN_FILES = (
+    "/home/user/.claude/.credentials.json",
+    f"{GUEST_RECORD}/seed/env",
+)
+SETTLE_RAW = "settle.raw"
+END_STATE = "end-state.qcow2"
+KERNEL_ARGS = "root=/dev/vda rw console=ttyS0 systemd.firstboot=off"
+
+
+class Refusal(Exception):
+    """A request this tool will not carry out, with the reason to print."""
+
+
+def default_image_dir():
+    cache = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    return Path(cache) / "waldo-fresh-machine"
+
+
+def parse_options(argv):
+    parser = argparse.ArgumentParser(prog="fresh-machine", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    build = commands.add_parser("build", help="build the machine image")
+    build.add_argument("--image", type=Path, default=default_image_dir(),
+                       help="directory the image is written to (default: %(default)s)")
+    build.add_argument("--claude-code", default="stable", metavar="CHANNEL_OR_VERSION",
+                       help="Claude Code release to install: stable, latest or a version")
+    build.add_argument("--refresh", action="store_true",
+                       help="rebuild every layer, taking current packages and Claude Code")
+
+    run = commands.add_parser(
+        "run", help="start a throwaway machine and run one walkthrough in it",
+        description="Arguments after `--` are passed to `claude -p` in the guest "
+                    "in place of the default --dangerously-skip-permissions.")
+    run.add_argument("--image", type=Path, default=default_image_dir(),
+                     help="directory holding the built image (default: %(default)s)")
+    run.add_argument("--out", type=Path, required=True,
+                     help="new or empty directory for this run's disk and record")
+    run.add_argument("--prompt", type=Path, required=True,
+                     help="file holding the prompt the agent in the machine is given")
+    run.add_argument("--claude-credentials", type=Path,
+                     help="Claude Code credentials file to log the agent in with")
+    run.add_argument("--env", action="append", default=[], metavar="NAME",
+                     help="pass this host environment variable to the agent (repeatable)")
+    run.add_argument("--revision", metavar="REV",
+                     help="serve this revision of the local repository at the clone URL "
+                          "the README gives, in place of the public repository")
+    run.add_argument("--cpus", type=int, default=min(os.cpu_count() or 4, 8))
+    run.add_argument("--memory", default="8G", help="guest memory (default: %(default)s)")
+    run.add_argument("--timeout", type=int, default=120, metavar="MINUTES",
+                     help="stop the machine after this long (default: %(default)s)")
+    run.add_argument("agent_args", nargs="*", metavar="AGENT_ARG")
+
+    read = commands.add_parser("read", help="copy files out of a stopped run's disk")
+    read.add_argument("run_dir", type=Path)
+    read.add_argument("guest_path", nargs="+", help="absolute path inside the machine")
+    read.add_argument("--to", type=Path, required=True, help="directory to copy into")
+
+    options = parser.parse_args(argv)
+    if options.command == "run":
+        if not options.agent_args:
+            options.agent_args = list(DEFAULT_AGENT_ARGS)
+        if options.timeout <= 0:
+            parser.error("--timeout must be a positive number of minutes")
+        for name in options.env:
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+                parser.error(f"--env {name!r} is not an environment variable name")
+    if options.command == "read":
+        for path in options.guest_path:
+            if not path.startswith("/"):
+                parser.error(f"guest path {path!r} must be absolute")
+    return options
+
+
+# --- Docker ---------------------------------------------------------------
+
+def docker_build(args):
+    subprocess.run(["docker", "build", *args, str(HERE)], check=True)
+
+
+def tools_command(command, read_only=(), writable=(), name=None):
+    """A `docker run` of the tools image as the calling user, with each
+    directory mounted at its own host path so qcow2 backing paths agree."""
+    docker = ["docker", "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}"]
+    if name:
+        docker += ["--name", name]
+    if Path("/dev/kvm").exists():
+        docker += ["--device", "/dev/kvm", "--group-add", str(os.stat("/dev/kvm").st_gid)]
+    for path in read_only:
+        docker += ["-v", f"{path}:{path}:ro"]
+    for path in writable:
+        docker += ["-v", f"{path}:{path}"]
+    return docker + [TOOLS_TAG, *command]
+
+
+def ensure_tools():
+    present = subprocess.run(["docker", "image", "inspect", TOOLS_TAG],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if present.returncode != 0:
+        docker_build(["--target", "tools", "-t", TOOLS_TAG])
+
+
+# --- build ----------------------------------------------------------------
+
+def build(options):
+    image = options.image.resolve()
+    check_host_path(image)
+    if "," in str(image):
+        raise Refusal(f"{image} holds a comma, which Docker's --output cannot be given")
+    fresh = image.with_name(image.name + ".new")
+    stale = image.with_name(image.name + ".old")
+    for leftover in (fresh, stale):
+        shutil.rmtree(leftover, ignore_errors=True)
+    cache = ["--no-cache", "--pull"] if options.refresh else []
+    docker_build([*cache, "--target", "tools", "-t", TOOLS_TAG])
+    docker_build([*cache, "--target", "image",
+                  "--build-arg", f"CLAUDE_CODE_CHANNEL={options.claude_code}",
+                  "--output", f"type=local,dest={fresh}"])
+    manifest = {
+        "id": str(uuid.uuid4()),
+        "built_at": now(),
+        "claude_code": options.claude_code,
+    }
+    (fresh / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    if image.exists():
+        image.rename(stale)
+    fresh.rename(image)
+    shutil.rmtree(stale, ignore_errors=True)
+    print(f"Built the fresh-machine image {manifest['id']} in {image}")
+
+
+def load_image(image):
+    image = image.resolve()
+    check_host_path(image)
+    missing = [name for name in IMAGE_FILES if not (image / name).is_file()]
+    if missing:
+        raise Refusal(f"{image} holds no built image (missing {', '.join(missing)}); "
+                      "run `fresh-machine build` first")
+    return image, json.loads((image / "manifest.json").read_text())
+
+
+# --- run ------------------------------------------------------------------
+
+def clone_url(readme):
+    match = re.search(r"^git clone (\S+)", readme.read_text(), re.MULTILINE)
+    if not match:
+        raise Refusal(f"{readme} gives no `git clone` URL to serve --revision at")
+    return match.group(1)
+
+
+def write_seed(options, seed, environ):
+    """Lay out what the guest takes from its seed drive at boot."""
+    seed.mkdir(mode=0o700)
+    shutil.copyfile(options.prompt, seed / "prompt")
+    (seed / "claude-args").write_text("".join(arg + "\n" for arg in options.agent_args))
+    if options.env:
+        lines = []
+        for name in options.env:
+            if name not in environ:
+                raise Refusal(f"--env {name} is not set in this environment")
+            lines.append(f"{name}={shlex.quote(environ[name])}\n")
+        (seed / "env").write_text("".join(lines))
+    if options.claude_credentials:
+        shutil.copyfile(options.claude_credentials, seed / "claude-credentials.json")
+    if options.revision:
+        commit = subprocess.run(
+            ["git", "-C", str(REPOSITORY), "rev-parse", "--verify",
+             f"{options.revision}^{{commit}}"],
+            check=True, capture_output=True, text=True).stdout.strip()
+        bare = seed / "repository.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
+        # A shallow clone, as CI's is, can only push its history to a
+        # repository that takes shallow updates.
+        subprocess.run(["git", "-C", str(bare), "config", "receive.shallowUpdate", "true"],
+                       check=True)
+        subprocess.run(["git", "-C", str(REPOSITORY), "push", "-q", str(bare),
+                        f"{commit}:refs/heads/main"], check=True)
+        (seed / "repository-url").write_text(clone_url(REPOSITORY / "README.md") + "\n")
+        return commit
+    return None
+
+
+def seed_size_kib(seed):
+    used = sum(path.stat().st_size for path in seed.rglob("*") if path.is_file())
+    return max(64 * 1024, used * 2 // 1024 + 32 * 1024)
+
+
+def qemu_command(options, image, run_dir):
+    return [
+        "qemu-system-x86_64",
+        "-machine", "q35,accel=kvm", "-cpu", "host",
+        "-smp", str(options.cpus), "-m", options.memory,
+        "-kernel", str(image / "vmlinuz"), "-initrd", str(image / "initramfs.img"),
+        "-append", KERNEL_ARGS,
+        "-drive", f"file={qemu_option(run_dir / 'disk.qcow2')},if=virtio,format=qcow2,"
+                  "discard=unmap",
+        "-drive", f"file={qemu_option(run_dir / 'seed.img')},if=virtio,format=raw,readonly=on",
+        "-nic", "user,model=virtio-net-pci",
+        "-vga", "std", "-display", "none",
+        "-serial", f"file:{run_dir / 'console.log'}",
+        "-monitor", "none", "-no-reboot",
+    ]
+
+
+def qemu_option(path):
+    """A path as the value of a qemu option, where a comma ends the value
+    unless doubled."""
+    return str(path).replace(",", ",,")
+
+
+def settle_command(image, run_dir):
+    """Copy a stopped machine's disk out of its overlay, scrub the login from
+    the copy and copy the walkthrough's record out of it. Removing a file
+    only frees its blocks, so the check after the removal discards every
+    free block, which in a raw disk file punches a hole that reads as zeros."""
+    work = shlex.quote(str(run_dir / SETTLE_RAW))
+    # A login file the guest already removed is not there to remove.
+    scrub = "\n".join(
+        f"debugfs -w -R {shlex.quote('rm ' + debugfs_argument(path))} {work} "
+        ">/dev/null 2>&1 || true"
+        for path in GUEST_LOGIN_FILES)
+    script = f"""
+set -e
+qemu-img convert -O raw {shlex.quote(str(run_dir / 'disk.qcow2'))} {work}
+e2fsck -fy {work} >/dev/null 2>&1 || [ $? -lt 4 ]
+{scrub}
+e2fsck -fy -E discard {work} >/dev/null 2>&1 || [ $? -lt 4 ]
+{rdump(GUEST_RECORD, run_dir, run_dir / SETTLE_RAW)}
+"""
+    return tools_command(["sh", "-c", script], read_only=[image], writable=[run_dir])
+
+
+def settle(image, run_dir, machine):
+    """Leave the stopped machine's disk as `end-state.qcow2` with no login on it.
+
+    A machine that powered itself off after its runner removed the login
+    keeps its overlay, which holds only what the run changed and reads
+    through the image. Any other keeps the scrubbed copy, whole."""
+    subprocess.run(settle_command(image, run_dir), check=True)
+    work = run_dir / SETTLE_RAW
+    removed_in_guest = (run_dir / "walkthrough" / "login-removed").exists()
+    if machine["stopped"] == "powered-off" and removed_in_guest:
+        (run_dir / "disk.qcow2").rename(run_dir / END_STATE)
+        work.unlink()
+        return "overlay"
+    subprocess.run(tools_command(
+        ["qemu-img", "convert", "-O", "qcow2", str(work), str(run_dir / END_STATE)],
+        writable=[run_dir]), check=True)
+    work.unlink()
+    (run_dir / "disk.qcow2").unlink()
+    return "standalone"
+
+
+def prepare_run_dir(path):
+    run_dir = path.resolve()
+    check_host_path(run_dir)
+    if run_dir.exists() and any(run_dir.iterdir()):
+        raise Refusal(f"{run_dir} is not empty; give each run a new directory")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    return run_dir
+
+
+def run(options):
+    image, manifest = load_image(options.image)
+    run_dir = prepare_run_dir(options.out)
+    ensure_tools()
+    seed = run_dir / "seed"
+    seed_image = run_dir / "seed.img"
+    machine = {"image": manifest["id"], "image_dir": str(image), "started_at": now()}
+    try:
+        machine["revision"] = write_seed(options, seed, os.environ)
+        subprocess.run(tools_command(
+            ["mke2fs", "-q", "-t", "ext4", "-L", "walkseed", "-d", str(seed),
+             str(seed_image), f"{seed_size_kib(seed)}k"], writable=[run_dir]), check=True)
+        shutil.rmtree(seed)
+        subprocess.run(tools_command(
+            ["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2",
+             "-b", str(image / "disk.qcow2"), str(run_dir / "disk.qcow2")],
+            read_only=[image], writable=[run_dir]), check=True)
+        container = f"waldo-fresh-machine-{uuid.uuid4().hex[:12]}"
+        qemu = tools_command(qemu_command(options, image, run_dir),
+                             read_only=[image], writable=[run_dir], name=container)
+        print(f"Started the machine; its console is {run_dir / 'console.log'}", flush=True)
+        try:
+            exit_code = subprocess.run(qemu, timeout=options.timeout * 60).returncode
+            machine["stopped"] = "powered-off" if exit_code == 0 else f"qemu-exit-{exit_code}"
+        except subprocess.TimeoutExpired:
+            machine["stopped"] = "timed-out"
+        finally:
+            subprocess.run(["docker", "kill", container],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    finally:
+        shutil.rmtree(seed, ignore_errors=True)
+        seed_image.unlink(missing_ok=True)
+    machine["stopped_at"] = now()
+    if (run_dir / "disk.qcow2").exists():
+        machine["end_state"] = settle(image, run_dir, machine)
+    (run_dir / "machine.json").write_text(json.dumps(machine, indent=2) + "\n")
+    report_run(run_dir, machine)
+
+
+def report_run(run_dir, machine):
+    record = run_dir / "walkthrough"
+    status = record / "agent-exit-status"
+    print(f"The machine stopped: {machine['stopped']}")
+    if status.exists():
+        print(f"The agent exited with status {status.read_text().strip()}")
+    else:
+        print("The agent left no exit status; it did not finish")
+    print(f"Record: {record}")
+    print(f"Transcript: {record / 'transcript.jsonl'}")
+    print(f"End-state disk: {run_dir / END_STATE} "
+          f"(read with `fresh-machine read {shlex.quote(str(run_dir))} PATH --to DIR`)")
+
+
+# --- read -----------------------------------------------------------------
+
+def read(options):
+    run_dir = options.run_dir.resolve()
+    disk = run_dir / END_STATE
+    if not disk.is_file():
+        raise Refusal(f"{run_dir} holds no stopped machine's disk")
+    machine = json.loads((run_dir / "machine.json").read_text())
+    read_only = []
+    if machine.get("end_state") == "overlay":
+        image, manifest = load_image(Path(machine["image_dir"]))
+        if manifest["id"] != machine["image"]:
+            raise Refusal(f"the image in {image} was rebuilt after this run; its disk "
+                          "can no longer be read")
+        read_only.append(image)
+    destination = options.to.resolve()
+    check_host_path(destination)
+    destination.mkdir(parents=True, exist_ok=True)
+    script = read_script(disk, run_dir / "read.raw", options.guest_path, destination)
+    copied = subprocess.run(tools_command(["sh", "-c", script], read_only=read_only,
+                                          writable=[run_dir, destination]))
+    if copied.returncode != 0:
+        raise Refusal(f"could not copy everything named into {destination}; "
+                      "debugfs's reason is above")
+    print(f"Copied {', '.join(options.guest_path)} into {destination}")
+
+
+def read_script(disk, work, guest_paths, destination):
+    """The shell script copying guest paths out of a qcow2 disk through a raw
+    copy of it, which it removes however it ends."""
+    quoted = shlex.quote(str(work))
+    dumps = "\n".join(rdump(path, destination, work) for path in guest_paths)
+    return (f"set -e\ntrap {shlex.quote(f'rm -f {quoted}')} EXIT\n"
+            f"qemu-img convert -O raw {shlex.quote(str(disk))} {quoted}\n{dumps}")
+
+
+def rdump(guest_path, destination, disk):
+    """A shell line copying a guest path out of a raw ext4 disk, which fails
+    with debugfs's own words when the copy does. debugfs exits 0 whether or
+    not a request succeeded, so its output decides: nothing but its banner,
+    and rdump's note for each file that it cannot keep the owner, which an
+    ordinary user cannot."""
+    request = f"rdump {debugfs_argument(guest_path)} {debugfs_argument(destination)}"
+    return (f"said=$(debugfs -R {shlex.quote(request)} {shlex.quote(str(disk))} 2>&1 "
+            "| grep -v -e 'while changing ownership' -e '^debugfs [0-9]') || true\n"
+            'if [ -n "$said" ]; then printf \'%s\\n\' "$said" >&2; exit 1; fi')
+
+
+def debugfs_argument(path):
+    """A path as one argument of a debugfs request, which splits on spaces
+    outside double quotes and has no way to escape one inside them."""
+    text = str(path)
+    if '"' in text or "\n" in text:
+        raise Refusal(f"{text!r} holds a double quote or a newline, which debugfs "
+                      "cannot be given")
+    return f'"{text}"'
+
+
+def check_host_path(path):
+    """Refuse a host path the tools container cannot mount at its own path:
+    Docker's -v splits on colons, and the disk tools take it through debugfs."""
+    if ":" in str(path):
+        raise Refusal(f"{path} holds a colon, which Docker cannot mount")
+    debugfs_argument(path)
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def main(argv=None):
+    options = parse_options(sys.argv[1:] if argv is None else argv)
+    try:
+        {"build": build, "run": run, "read": read}[options.command](options)
+    except Refusal as refusal:
+        print(f"fresh-machine: {refusal}", file=sys.stderr)
+        return 1
+    except subprocess.CalledProcessError as failure:
+        print(f"fresh-machine: {shlex.join(map(str, failure.cmd))} failed "
+              f"with status {failure.returncode}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
