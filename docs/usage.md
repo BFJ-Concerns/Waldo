@@ -442,6 +442,8 @@ reports which backends are available and, for each unavailable one, its
 - Niri is the only supported compositor. The installer installs and proves
   the plugin in each of Claude Code, the Codex CLI and the Antigravity CLI
   that is on `PATH`, needs at least one, and fails if any of their proofs
-  fails. The environment file records the result for each agent.
+  fails. The environment file lists each supported agent after a successful
+  installation. A failed proof records the installation as unavailable and
+  names the failed stage.
 - Waldo is a development tool for your own machine, not for a shared
   workstation, and no packaged releases exist.

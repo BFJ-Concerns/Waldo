@@ -19,5 +19,8 @@ wayland-client.workspace = true
 wayland-protocols = { workspace = true, features = ["staging"] }
 wayland-protocols-wlr.workspace = true
 
+[dev-dependencies]
+waldo-private-desktop = { path = "../waldo-private-desktop" }
+
 [lib]
 path = "src/lib.rs"

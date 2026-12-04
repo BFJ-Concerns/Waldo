@@ -35,7 +35,10 @@ at the first.
 The hosted gate installs Xvfb, xauth and GTK 4 with PyGObject for the
 fixture window tests. It sets `WALDO_GATE_PYTHON` to the system interpreter
 so the Python test suite can import the installed GTK bindings. The
-Python test suite uses `python3` by default.
+Python test suite uses `python3` by default and names each skipped fixture
+window test with its missing prerequisite. The hosted gate sets
+`WALDO_GATE_REQUIRE_FIXTURE_WINDOWS=1` so missing prerequisites fail those
+tests.
 
 ## Tests that need a live desktop
 
@@ -47,19 +50,20 @@ names each omitted test and its missing variables. Run the gate inside
 a Niri session to exercise these tests, or run individual targets with
 `--ignored` after Cargo's `--`.
 
-Eight clipboard tests are ignored by default. Run them inside the Niri
+The live clipboard tests are ignored by default. Run them inside the Niri
 session with an empty clipboard:
 
 ```sh
-cargo test -p waldo-clipboard -- --ignored
+cargo test -p waldo-clipboard --lib live_ -- --ignored
+cargo test -p waldo-clipboard --test live_session -- \
+  --ignored --skip a_read_keeps_completed_bytes_when_the_offer_is_withdrawn
 cargo test -p waldo-service --test live_clipboard -- --ignored
 ```
 
 These include reads against test owners that temporarily take the clipboard.
 Some publish to the clipboard and replace its owner. The
 ordered-publication test requires an empty clipboard and checks this
-before publishing. One test launches a GTK fixture that needs Python 3
-with PyGObject and GTK 4.
+before publishing.
 
 ## Private desktop tests
 
@@ -67,7 +71,8 @@ The gate runs the private desktop tests that use fakes with the workspace
 suite. It also runs tests that Cargo ignores by default. The configuration
 test needs Niri. The accessibility check needs D-Bus, AT-SPI and a running
 systemd user manager. The remaining tests need those services plus Niri and
-Xvfb. The GTK fixture tests also need Python 3 with PyGObject and GTK 4.
+Xvfb. The GTK fixture tests, including the clipboard snapshot, also need
+Python 3 with PyGObject and GTK 4.
 The X11 window test needs Xwayland and xwayland-satellite with on-demand
 activation support.
 
@@ -82,6 +87,8 @@ without a live Niri session. To run them directly, use these commands.
 ```sh
 cargo test -p waldo-private-desktop --lib -- --ignored
 cargo test -p waldo-private-desktop --test nested -- --ignored
+cargo test -p waldo-clipboard --lib snapshot_reads_a_gtk_offer -- --ignored
+cargo test -p waldo-clipboard --test live_session a_read_keeps_completed_bytes -- --ignored
 cargo test -p waldo-service --test nested_service -- --ignored
 cargo test -p waldo-service --test private_desktop_failure -- --ignored
 cargo test -p waldo-service --lib idle_reaper_ends -- --ignored

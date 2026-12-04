@@ -49,6 +49,7 @@ resolve_installation() {
             config_home="$XDG_CONFIG_HOME"
         fi
         service_file="${WALDO_SERVICE_FILE:-$config_home/systemd/user/waldod.service}"
+        export XDG_CONFIG_HOME="$config_home"
         profile_file="${WALDO_PROFILE_FILE:-${XDG_STATE_HOME:-$operator_home/.local/state}/waldo/environment.json}"
         codex_home="$operator_codex_home"
         redirected_runtime=""
@@ -57,17 +58,17 @@ resolve_installation() {
     # The rehearsal proof runs from its own directory, so a relative plugin
     # home would name a different place there.
     plugin_home="$(realpath -m -- "$plugin_home")"
+    marketplace="$(realpath -ms -- "$marketplace")"
     service_file="$(realpath -m -- "$service_file")"
-    # The installer enables and restarts waldod.service by name, so the file
-    # it writes must be the unit with that name.
+    # The installer restarts the unit by name after enabling the written file.
     if [[ "$(basename -- "$service_file")" != waldod.service ]]; then
-        printf 'WALDO_SERVICE_FILE must name a file called waldod.service: %s\n' "$service_file" >&2
+        printf 'WALDO_SERVICE_FILE must name a file called waldod.service. Unset it to use the default. Received %s.\n' "$service_file" >&2
         return 1
     fi
     # Every Waldo binary refuses a relative socket path, which would resolve
     # differently from the service, the readiness check and an agent.
     if [[ -v WALDO_SOCKET_PATH && "$WALDO_SOCKET_PATH" != /* ]]; then
-        printf 'WALDO_SOCKET_PATH must be an absolute path: %s\n' "$WALDO_SOCKET_PATH" >&2
+        printf 'WALDO_SOCKET_PATH must be an absolute path: %s. Set an absolute path or unset it to use the settings file or the default.\n' "$WALDO_SOCKET_PATH" >&2
         return 1
     fi
     bin_dir="$cargo_root/bin"
@@ -84,11 +85,18 @@ resolve_installation() {
 # plugins are installed under; an unreadable one is refused.
 existing_marketplace_name() {
     local name=""
-    if [[ -f "$1" ]]; then
-        name="$(jq -r '.name | strings' "$1")" || {
-            printf 'Could not read marketplace manifest: %s\n' "$1" >&2
+    if [[ -e "$1" || -L "$1" ]]; then
+        if [[ ! -f "$1" ]] || ! name="$(jq -ers '
+            select(length == 1) | .[0] | objects
+            | select((.plugins // []) | type == "array")
+            | .name | strings | select(test("^[A-Za-z0-9_-]+$"))
+        ' "$1" 2>/dev/null)"; then
+            printf 'Could not read marketplace manifest: %s. Restore a valid manifest or move it aside before retrying.\n' "$1" >&2
             return 1
-        }
+        fi
+    elif [[ ! "$marketplace_name" =~ ^[A-Za-z0-9_-]+$ ]]; then
+        printf 'Set WALDO_MARKETPLACE_NAME to ASCII letters, digits, hyphens or underscores.\n' >&2
+        return 1
     fi
     printf '%s\n' "${name:-$marketplace_name}"
 }
@@ -149,9 +157,67 @@ check_agent_marketplaces() {
     for agent in "${present_agents[@]}"; do
         case "$agent" in
             claude) existing_marketplace_name "$claude_marketplace" >/dev/null || return 1 ;;
-            codex) existing_marketplace_name "$marketplace" >/dev/null || return 1 ;;
+            codex)
+                existing_marketplace_name "$marketplace" >/dev/null || return 1
+                check_codex_marketplace_location || return 1
+                ;;
         esac
     done
+}
+
+# Codex loads a custom local marketplace from its root and requires plugin
+# source paths relative to that root.
+check_codex_marketplace_location() {
+    if [[ "$marketplace" != */.agents/plugins/marketplace.json ]]; then
+        printf 'Set WALDO_MARKETPLACE to <marketplace root>/.agents/plugins/marketplace.json or unset it to use the personal marketplace. Received %s.\n' "$marketplace" >&2
+        return 1
+    fi
+    codex_marketplace_root="${marketplace%/.agents/plugins/marketplace.json}"
+    codex_marketplace_root="$(realpath -m -- "${codex_marketplace_root:-/}")" || return 1
+    if [[ "$(realpath -m -- "$marketplace")" == "$plugin_home"/* ]]; then
+        printf 'Move WALDO_MARKETPLACE outside WALDO_PLUGIN_HOME. Updating the plugin replaces that directory.\n' >&2
+        return 1
+    fi
+    codex_plugin_source="./${plugin_home#"$codex_marketplace_root"/}"
+    codex_plugin_link=""
+    if [[ "$plugin_home" != "$codex_marketplace_root"/* ]]; then
+        codex_plugin_source=./.agents/plugins/waldo-local
+        codex_plugin_link="$codex_marketplace_root/${codex_plugin_source#./}"
+        if [[ -e "$codex_plugin_link" || -L "$codex_plugin_link" ]] &&
+            [[ ! -L "$codex_plugin_link" || "$(realpath -m -- "$codex_plugin_link")" != "$plugin_home" ]]; then
+            printf 'Codex needs a relative source for Waldo, and %s is occupied. Set WALDO_PLUGIN_HOME to a directory for Waldo under %s, or move the existing entry aside if it is obsolete.\n' \
+                "$codex_plugin_link" "$codex_marketplace_root" >&2
+            return 1
+        fi
+    fi
+}
+
+# The service and plugin retain the installation's runtime overrides. The
+# proof launches the host without these WALDO_* overrides so that only the
+# installed manifests can pass them to its MCP server.
+runtime_settings=(WALDO_SOCKET_PATH WALDO_LEASE_IDLE_TIMEOUT_SECONDS
+    WALDO_CLIPBOARD_PASTE_CHORD WALDO_MODEL_IMAGE_MAX_EDGE)
+run_proof() (
+    unset "${runtime_settings[@]}"
+    "$@"
+)
+
+check_managed_unit() {
+    local managed_unit="$1"
+    if [[ -z "$managed_unit" ]]; then
+        printf 'The user manager cannot load %s. Set WALDO_SERVICE_FILE to a writable waldod.service in its unit search path (systemctl --user show -p UnitPath).\n' "$service_file" >&2
+        return 1
+    fi
+    if [[ "$(realpath -m -- "$managed_unit")" != "$service_file" ]]; then
+        if [[ "$managed_unit" -ef /dev/null ]]; then
+            printf 'waldod.service is masked. Run systemctl --user unmask waldod.service before retrying.\n' >&2
+        elif [[ -w "$managed_unit" ]]; then
+            printf 'The user manager already loads %s. Set WALDO_SERVICE_FILE to that path to update the existing service.\n' "$managed_unit" >&2
+        else
+            printf 'The user manager already loads %s. Set WALDO_SERVICE_FILE to a writable waldod.service earlier in its unit search path (systemctl --user show -p UnitPath).\n' "$managed_unit" >&2
+        fi
+        return 1
+    fi
 }
 
 # systemd expands specifiers in these directives. Quote the entire argument
@@ -168,7 +234,7 @@ systemd_argument() {
 }
 
 write_service_file() {
-    local line service_parent
+    local line service_parent setting
     service_parent="$(dirname -- "$service_file")" || return 1
     # Redirected runtime parents have already been created or validated private.
     if [[ "$install_mode" != redirected ]] \
@@ -181,16 +247,15 @@ write_service_file() {
             # The executable path does not undergo environment expansion.
             systemd_argument "$waldod_bin"
             printf '\n'
-            if [[ -v WALDO_SOCKET_PATH ]]; then
-                printf 'Environment='
-                systemd_argument "WALDO_SOCKET_PATH=$WALDO_SOCKET_PATH"
-                printf '\n'
-            fi
-            if [[ -n "${XDG_CONFIG_HOME:-}" ]]; then
-                printf 'Environment='
-                systemd_argument "XDG_CONFIG_HOME=$XDG_CONFIG_HOME"
-                printf '\n'
-            fi
+            for setting in XDG_CONFIG_HOME "${runtime_settings[@]}"; do
+                if [[ -v "$setting" ]]; then
+                    printf 'Environment='
+                    systemd_argument "$setting=${!setting}"
+                    printf '\n'
+                else
+                    printf 'UnsetEnvironment=%s\n' "$setting"
+                fi
+            done
         else
             printf '%s\n' "$line"
         fi
@@ -209,8 +274,9 @@ install_plugin_copy() {
     rsync -a --delete "$repo_root/plugins/waldo/" "$plugin_home/"
     # The service is given the same overrides, so agent sessions launched
     # without them still reach the controller this installation serves.
-    server_env="$(jq -n '$ENV | {WALDO_SOCKET_PATH, XDG_CONFIG_HOME}
-        | with_entries(select(.value != null and .value != ""))')"
+    server_env="$(jq -n --args '
+        $ENV | with_entries(select(.key as $key | $ARGS.positional | index($key) != null))
+    ' XDG_CONFIG_HOME "${runtime_settings[@]}")"
     for manifest in .mcp.json .mcp.claude.json mcp_config.json; do
         manifest_tmp="$(mktemp)"
         jq --arg command "$mcp_bin" --argjson env "$server_env" \
@@ -272,14 +338,14 @@ write_marketplace() {
 # Each writer reads its marketplace's name as it writes, so it registers the
 # plugin under the name the manifest has then.
 write_codex_marketplace() {
-    local marketplace_source entry
+    local entry
     codex_marketplace_name="$(existing_marketplace_name "$marketplace")" || return 1
-    if [[ "$plugin_home" == "$install_home"/* ]]; then
-        marketplace_source="./${plugin_home#"$install_home"/}"
-    else
-        marketplace_source="$plugin_home"
+    check_codex_marketplace_location || return 1
+    if [[ -n "$codex_plugin_link" && ! -L "$codex_plugin_link" ]]; then
+        install -d -m 0755 "$(dirname -- "$codex_plugin_link")" || return 1
+        ln -sT -- "$plugin_home" "$codex_plugin_link" || return 1
     fi
-    entry="$(jq -n --arg source "$marketplace_source" '{
+    entry="$(jq -n --arg source "$codex_plugin_source" '{
         "name": "waldo",
         "source": {"source": "local", "path": $source},
         "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"},
@@ -625,7 +691,12 @@ claude_registration() {
         return 1
     }
     if [[ -n "$registered_root" && "$(realpath -m -- "$registered_root")" != "$claude_marketplace_root" ]]; then
-        agent_diagnostic="Claude Code already has a marketplace named $claude_marketplace_name at $registered_root; set WALDO_MARKETPLACE_NAME to another name or WALDO_PLUGIN_HOME beneath that root"
+        agent_diagnostic="Claude Code already has a marketplace named $claude_marketplace_name at $registered_root. Set WALDO_PLUGIN_HOME to a direct child of that root."
+        if [[ -f "$claude_marketplace" ]]; then
+            agent_diagnostic+=" To keep a separate marketplace, choose a new plugin parent and set WALDO_MARKETPLACE_NAME to an unused name."
+        else
+            agent_diagnostic+=" Or set WALDO_MARKETPLACE_NAME to an unused name."
+        fi
         return 1
     fi
     write_claude_marketplace || {
@@ -671,7 +742,7 @@ claude_registration_and_proof() {
     local transcript="$proof_dir/claude.jsonl"
     (
         cd "$proof_dir/cwd" || exit 1
-        run_claude claude -p "$proof_prompt" \
+        run_proof run_claude claude -p "$proof_prompt" \
             --output-format stream-json \
             --verbose \
             --no-session-persistence \
@@ -704,6 +775,12 @@ codex_registration_and_proof() {
         agent_diagnostic="could not read or write the Codex marketplace $marketplace"
         return 1
     }
+    if [[ "$codex_marketplace_root" != "$(realpath -m -- "$install_home")" ]]; then
+        run_codex codex plugin marketplace add "$codex_marketplace_root" || {
+            agent_diagnostic="codex plugin marketplace add $codex_marketplace_root failed. If Codex already uses that marketplace name, choose a new marketplace root and an unused WALDO_MARKETPLACE_NAME, or point WALDO_MARKETPLACE at the existing marketplace."
+            return 1
+        }
+    fi
     run_codex codex plugin add "waldo@$codex_marketplace_name" || {
         agent_diagnostic="codex plugin add waldo@$codex_marketplace_name failed"
         return 1
@@ -738,7 +815,7 @@ codex_registration_and_proof() {
     agent_detail="$(jq -n --arg path "$installed_manifest" --arg sha256 "$manifest_sha256" \
         '{plugin_manifest: {path: $path, sha256: $sha256}}')" || return 1
     local transcript="$proof_dir/codex.jsonl"
-    run_codex codex exec \
+    run_proof run_codex codex exec \
         --json \
         --ephemeral \
         --sandbox read-only \
@@ -814,7 +891,7 @@ agy_registration_and_proof() {
     local transcript="$proof_dir/agy.jsonl"
     (
         cd "$proof_dir/cwd" || exit 1
-        run_agy agy -p "$proof_prompt" \
+        run_proof run_agy agy -p "$proof_prompt" \
             --output-format stream-json \
             --sandbox \
             --settings "$agy_proof_settings" </dev/null >"$transcript"
@@ -893,6 +970,13 @@ fi
 resolve_installation
 check_plugin_home
 check_agent_marketplaces
+
+if [[ "$install_mode" == canonical ]]; then
+    managed_unit="$(systemctl --user show --property=FragmentPath --value waldod.service)"
+    if [[ -n "$managed_unit" && ( -w "$managed_unit" || "$managed_unit" -ef /dev/null ) ]]; then
+        check_managed_unit "$managed_unit"
+    fi
+fi
 
 controller_pid=""
 auth_links=()
@@ -1060,12 +1144,16 @@ else
     # A unit of the same name elsewhere on the search path would be the one
     # started, leaving the file just written unused.
     managed_unit="$(systemctl --user show --property=FragmentPath --value waldod.service)"
-    if [[ "$(realpath -m -- "$managed_unit")" != "$service_file" ]]; then
-        printf 'The user manager resolves waldod.service to %s, not the unit written to %s; WALDO_SERVICE_FILE must be on its unit search path and no other waldod.service may precede it.\n' \
-            "${managed_unit:-nothing}" "$service_file" >&2
-        exit 1
+    if [[ -n "$managed_unit" ]]; then
+        check_managed_unit "$managed_unit"
     fi
-    systemctl --user enable waldod.service
+    # An absolute path lets systemd link an external unit into its search path.
+    systemctl --user enable "$service_file" || {
+        printf 'Could not enable %s. Set WALDO_SERVICE_FILE to a writable waldod.service in the user manager unit search path (systemctl --user show -p UnitPath).\n' "$service_file" >&2
+        exit 1
+    }
+    managed_unit="$(systemctl --user show --property=FragmentPath --value waldod.service)"
+    check_managed_unit "$managed_unit"
     systemctl --user restart waldod.service
 fi
 
@@ -1154,7 +1242,13 @@ jq \
             agents: $agents
         },
         profile: .result.profile,
-        capabilities: .result.capabilities,
+        # Query exercises Niri IPC and the image proof exercises screencopy.
+        # Other positive availability reports describe controller discovery.
+        capabilities: (.result.capabilities | with_entries(
+            if .key == "niri_ipc" or .key == "screencopy" or .value.available != true then .
+            else .value = {available: false, version: null, limitation: "not exercised by the installation proof"}
+            end
+        )),
         outputs: .result.outputs,
         keyboard_layouts: .result.keyboard_layouts,
         active_keyboard_layout: .result.active_keyboard_layout
@@ -1165,3 +1259,10 @@ rm -f -- "$profile_tmp"
 installation_succeeded=true
 printf 'Installed Waldo, proved plugin loading and first in-turn MCP image delivery in %s, and recorded %s\n' \
     "$(joined_names "${proved_agents[@]}")" "$profile_file"
+if [[ "$install_mode" == canonical ]]; then
+    printf 'To query this installation from a shell:\n  env -u WALDO_SOCKET_PATH XDG_CONFIG_HOME=%q %q' "$XDG_CONFIG_HOME" "$waldo_bin"
+    if [[ -v WALDO_SOCKET_PATH ]]; then
+        printf ' --socket %q' "$WALDO_SOCKET_PATH"
+    fi
+    printf ' --desktop live query\n'
+fi
