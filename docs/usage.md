@@ -301,7 +301,13 @@ stale.
 
 An `executed` receipt confirms dispatch, not application completion.
 `application_outcome` and `completion_evidence` report what post-action evidence
-supports; an inconclusive result can accompany a dispatched action. Batches
+supports. The outcome is `inconclusive` for a batch that stopped before its
+end, for one whose screen was still changing when sampling ended, and for
+one that declared no condition. Otherwise it is `completed` when every
+verification predicate held or, in a batch that declares none, when its last
+action is a wait whose predicate held; `failed` when every verification
+predicate was false; and `inconclusive` when they disagreed.
+Batches
 stop at a failed or unverifiable execution boundary and do not roll back
 earlier actions. An indeterminate receipt means an action may have executed.
 
