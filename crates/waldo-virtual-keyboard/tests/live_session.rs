@@ -53,6 +53,57 @@ fn an_active_layout_outside_the_keymap_is_a_distinct_mismatch_report() {
         unavailable.limitation
     );
     let _: ProtocolError = unavailable.error;
+
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use waldo_action::execute_batch;
+    use waldo_protocol::{Action, ActionRoute, ReceiptStatus};
+
+    let layout = Arc::new(AtomicU32::new(0));
+    let executor = VirtualKeyboardExecutor::initialise(
+        DesktopEndpoints::from_process_environment(),
+        Arc::new({
+            let layout = layout.clone();
+            move || {
+                Ok(ActiveLayout {
+                    index: layout.load(Ordering::Relaxed),
+                    name: None,
+                })
+            }
+        }),
+    )
+    .unwrap();
+    let mut controller = waldo_controller::Controller::new(std::time::Duration::from_secs(30));
+    let connection = controller.connect();
+    let authority = controller
+        .begin_execution(
+            controller.live_desktop(),
+            connection,
+            std::time::Duration::ZERO,
+        )
+        .unwrap();
+    let attempt = || {
+        execute_batch(
+            &executor,
+            &[Action::KeyChord {
+                keys: vec!["shift".into()],
+            }],
+            authority.cancellation(),
+        )
+        .receipts
+        .remove(0)
+    };
+
+    layout.store(99, Ordering::Relaxed);
+    let failed = attempt();
+    assert_eq!(failed.status, ReceiptStatus::Failed);
+    let error = failed.error.unwrap();
+    assert_eq!(error.code, ErrorCode::BackendFailure);
+    assert!(error.retryable);
+
+    layout.store(0, Ordering::Relaxed);
+    let recovered = attempt();
+    assert_eq!(recovered.status, ReceiptStatus::Executed);
+    assert_eq!(recovered.route, Some(ActionRoute::VirtualKeyboard));
 }
 
 #[test]

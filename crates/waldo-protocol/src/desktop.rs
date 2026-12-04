@@ -96,7 +96,7 @@ mod tests {
         for json in [
             r#"{"type":"own"}"#,
             r#"{"type":"existing"}"#,
-            r#"{"type":"existing","desktop_id":4,"output_id":"DP-1"}"#,
+            r#"{"type":"existing","desktop_id":"rampant-badger","output_id":"DP-1"}"#,
         ] {
             assert!(
                 serde_json::from_str::<DesktopSelector>(json).is_err(),

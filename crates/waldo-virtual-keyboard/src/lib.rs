@@ -195,11 +195,13 @@ impl VirtualKeyboardExecutor {
     }
 }
 
-impl ActionExecutor for VirtualKeyboardExecutor {
-    fn execute(
+impl VirtualKeyboardExecutor {
+    /// Runs a target check after keyboard refresh and before emitting keys.
+    pub fn execute_after_refresh(
         &self,
         action: &Action,
         cancellation: &ExecutionToken,
+        check: impl FnOnce() -> Result<(), ActionExecutionFailure>,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
         if cancellation.is_cancelled() {
             return Err(ActionExecutionFailure::not_executed(cancelled()));
@@ -208,9 +210,23 @@ impl ActionExecutor for VirtualKeyboardExecutor {
             state
                 .refresh(&self.active_layout)
                 .map_err(ActionExecutionFailure::not_executed)?;
+            check()?;
+            if cancellation.is_cancelled() {
+                return Err(ActionExecutionFailure::not_executed(cancelled()));
+            }
             state.execute(action)
         })?;
         Ok(ActionRoute::VirtualKeyboard.into())
+    }
+}
+
+impl ActionExecutor for VirtualKeyboardExecutor {
+    fn execute(
+        &self,
+        action: &Action,
+        cancellation: &ExecutionToken,
+    ) -> Result<ActionExecution, ActionExecutionFailure> {
+        self.execute_after_refresh(action, cancellation, || Ok(()))
     }
 
     fn supports(&self, route: ActionRoute) -> bool {
@@ -262,7 +278,14 @@ impl KeyboardState {
         let (keymap, origin) = match compositor_keymap {
             Some(text) => (
                 CompiledKeymap::compile(&text).map_err(|error| {
-                    unsupported_layout(format!("the compositor's keymap cannot be used: {error}"))
+                    let error = ProtocolError::backend_failure(
+                        format!("the compositor's keymap cannot be used: {error}"),
+                        true,
+                    );
+                    KeyboardUnavailable {
+                        limitation: error.message.clone(),
+                        error,
+                    }
                 })?,
                 KeymapOrigin::Compositor,
             ),
@@ -302,10 +325,10 @@ impl KeyboardState {
             let keymap = match CompiledKeymap::compile(&text) {
                 Ok(keymap) => keymap,
                 Err(error) => {
-                    let error = unsupported_layout(format!(
-                        "the compositor's new keymap cannot be used: {error}"
-                    ))
-                    .error;
+                    let error = ProtocolError::backend_failure(
+                        format!("the compositor's new keymap cannot be used: {error}"),
+                        true,
+                    );
                     self.stale = Some(error.clone());
                     return Err(error);
                 }
@@ -492,9 +515,8 @@ fn xkb_environment_keymap() -> Result<CompiledKeymap, KeyboardUnavailable> {
 }
 
 /// The compositor's active group, checked against the keymap it must index.
-/// A group outside the keymap is refused as retryable: the compositor names
-/// a group of a keymap it has not yet sent, as it does while a layout
-/// change is under way, and the next action picks up that keymap.
+/// A later action can succeed once the active layout and available keymap
+/// agree. The current map may come from the compositor or XKB settings.
 fn active_group(
     active_layout: &ActiveLayoutSource,
     keymap: &CompiledKeymap,
@@ -506,7 +528,7 @@ fn active_group(
     }
     Err(ProtocolError::backend_failure(
         format!(
-            "the active keyboard layout (index {}{}) is outside the {groups} layout(s) of the keymap in use; the keymap and the compositor disagree, and the next action reads the compositor's keymap again",
+            "the active keyboard layout (index {}{}) is outside the {groups} layout(s) of the keymap in use; retry once the active layout and the available keymap agree",
             active.index,
             active
                 .name
