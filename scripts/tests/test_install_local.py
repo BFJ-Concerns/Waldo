@@ -74,6 +74,72 @@ def result_event(text):
     return {"type": "result", "subtype": "success", "is_error": False, "result": text}
 
 
+PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+
+
+def agy_tool_step(index, tool, output, state="DONE"):
+    """A tool step as the Antigravity CLI streams it."""
+    info = {"name": "call_mcp_tool",
+            "parameters": {"Arguments": {}, "ServerName": "waldo_waldo", "ToolName": tool}}
+    if output is not None:
+        info["output"] = output
+    return {"event": "step_update", "step_update": {
+        "conversation_id": "c", "step_index": index, "state": state, "step_type": "tool",
+        "tool_name": "call_mcp_tool", "tool_info": info}}
+
+
+def agy_observe_output(media, delivered=True, desktop_id=LIVE_DESKTOP_ID):
+    """Observe's text as the CLI records it: the structured result, then a
+    line naming the file the image was saved to."""
+    text = json.dumps(observation(delivered, desktop_id))
+    if media is not None:
+        text += f"\n[Resource offloaded to file://{media}]"
+    return text
+
+
+def agy_result(text):
+    return {"event": "result", "result": {"conversation_id": "c", "status": "SUCCESS", "response": text}}
+
+
+# The Antigravity CLI as the entry point drives it: --version, plugin install
+# of a directory into $HOME/.gemini/config/plugins, plugin list --json, and a
+# print-mode turn whose Observe image is saved beside its conversation.
+# FAIL_PROBE=agy fails --version; agy-proof makes the turn observe another
+# desktop.
+AGY_STUB = '''import json, os, pathlib, shutil, sys
+args = sys.argv[1:]
+home = pathlib.Path(os.environ["HOME"]) / ".gemini"
+installed = home / "config/plugins/waldo"
+probe = os.environ.get("FAIL_PROBE")
+if args == ["--version"]:
+    sys.exit(45) if probe == "agy" else print("fixture-agy")
+elif args[:2] == ["plugin", "install"]:
+    shutil.rmtree(installed, ignore_errors=True)
+    shutil.copytree(args[2], installed)
+elif args[:2] == ["plugin", "list"]:
+    manifest = json.loads((installed / ".antigravity-plugin/plugin.json").read_text())
+    print(json.dumps([{"name": "waldo", "enabled": True, "version": manifest["version"],
+                       "source": "antigravity", "path": str(installed)}]))
+elif args[0] == "-p":
+    media = home / "antigravity-cli/brain/c/media_0.png"
+    media.parent.mkdir(parents=True, exist_ok=True)
+    media.write_bytes(b"\\x89PNG\\r\\n\\x1a\\n" + bytes(16))
+    desktop = int(os.environ["LIVE_DESKTOP_ID"]) + (1 if probe == "agy-proof" else 0)
+    observed = {"type": "observed", "observation": {"id": 1, "desktop_id": desktop,
+                                                     "image": {"delivered_as_content": True}}}
+    for event in (
+        {"event": "step_update", "step_update": {"step_index": 3, "state": "DONE", "step_type": "tool",
+            "tool_info": {"name": "call_mcp_tool", "output": json.dumps(observed)
+                          + "\\n[Resource offloaded to file://" + str(media) + "]",
+                          "parameters": {"ServerName": "waldo_waldo", "ToolName": "observe"}}}},
+        {"event": "result", "result": {"status": "SUCCESS", "response": "MCP_IMAGE_PROOF_OK"}},
+    ):
+        print(json.dumps(event))
+else:
+    sys.exit(64)
+'''
+
+
 class InstallerTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix="waldo-installer-case-")
@@ -107,11 +173,13 @@ class InstallerTests(unittest.TestCase):
         return result.stdout
 
     def rehearsal_entry(self, failure="", runtime=None, socket_parent=None, service_file=None, profile_file=None,
-                        arguments=()):
+                        agents=("claude",), arguments=()):
         """Run the real entry point; external builds and agent turns are isolated.
 
         No rehearsal step reaches the desktop session, so the entry point's
         session check is given stand-in paths and the cases run without one.
+        Only the named agents' commands are on PATH; FAIL_PROBE names a
+        probe to fail, an agent's own included.
         """
         root = self.root / "entry"
         if root.exists():
@@ -121,7 +189,7 @@ class InstallerTests(unittest.TestCase):
         commands.mkdir(exist_ok=True)
         for name in ("bash", "python3", "jq", "realpath", "rsync", "systemctl", "id",
                      "dirname", "basename", "mktemp", "chmod", "rm", "rmdir",
-                     "stat", "cut", "date", "cmp", "ls", "env", "sleep"):
+                     "stat", "cut", "date", "cmp", "ls", "env", "sleep", "ln", "od", "head", "tr"):
             (commands / name).symlink_to(shutil.which(name))
         daemon = root / "daemon"
         daemon.write_text("#!/usr/bin/env python3\nimport signal\nsignal.signal(signal.SIGTERM, lambda *_: exit(0))\nsignal.pause()\n")
@@ -153,10 +221,13 @@ class InstallerTests(unittest.TestCase):
             "claude": '#!/bin/bash\nif [[ "$1" == --version ]]; then [[ "$FAIL_PROBE" != claude ]] || exit 41; echo fixture-version; exit; fi\n'
                       'while (($#)); do if [[ "$1" == --plugin-dir ]]; then plugin="$2"; fi; shift; done\n'
                       'python3 "$ENTRY/emit.py" "$plugin"\n',
+            "agy": '#!/bin/bash\nexec python3 "$ENTRY/agy.py" "$@"\n',
             "git": f'#!/bin/bash\nif [[ "$FAIL_PROBE" == git-status && "$*" == *status* ]] || [[ "$FAIL_PROBE" == git-head && "$*" == *rev-parse* ]]; then exit 42; fi\nexec {shlex.quote(real_git)} "$@"\n',
             "sha256sum": f'#!/bin/bash\nif [[ "$FAIL_PROBE" == checksum && "$*" == *waldo-mcp* ]]; then rm -f -- "$1"; fi\nexec {shlex.quote(real_sha)} "$@"\n',
         }
         for name, content in scripts.items():
+            if name in ("claude", "agy") and name not in agents:
+                continue
             command = commands / name
             command.write_text(content)
             command.chmod(0o755)
@@ -168,6 +239,8 @@ class InstallerTests(unittest.TestCase):
                 tool_result("o1", [image_block()], observation(True)), result_event("MCP_IMAGE_PROOF_OK")]) + '\n'
             'events[0]["plugins"][0].update(path=str(p), version=v)\n'
             'for event in events: print(json.dumps(event))\n')
+        (root / "agy.py").write_text(AGY_STUB)
+        (root / "agy-login").write_text("fixture login")
         install_root = root / "installation"
         runtime = runtime or root / "runtime"
         socket_parent = socket_parent or Path(runtime) / "waldo"
@@ -178,6 +251,8 @@ class InstallerTests(unittest.TestCase):
                                     "WAYLAND_DISPLAY": str(root / "stand-in-wayland"),
                                     "NIRI_SOCKET": str(root / "stand-in-niri.sock"),
                                     "WALDO_INSTALL_ROOT": str(install_root),
+                                    "WALDO_ANTIGRAVITY_AUTH_SOURCE": str(root / "agy-login"),
+                                    "LIVE_DESKTOP_ID": str(LIVE_DESKTOP_ID),
                                     "WALDO_PROFILE_FILE": str(profile_file),
                                     "WALDO_RUNTIME_DIR": str(runtime),
                                     "WALDO_SERVICE_FILE": str(service_file or install_root / "home/.config/systemd/user/waldod.service"),
@@ -230,13 +305,54 @@ class InstallerTests(unittest.TestCase):
                 shutil.rmtree(self.root / "entry")
 
     def test_required_metadata_failure_records_unavailable_at_recording_stage(self):
-        for probe in ("checksum", "claude", "git-status", "git-head"):
+        for probe in ("checksum", "git-status", "git-head"):
             with self.subTest(probe=probe):
                 result, profile, _ = self.rehearsal_entry(failure=probe)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertFalse(profile["installation"]["available"])
                 self.assertIn("verified environment recording", profile["installation"]["diagnostic"])
                 self.assertNotIn("source_tree_clean", profile["installation"])
+                shutil.rmtree(self.root / "entry")
+
+    def test_any_one_supported_agent_alone_is_installed_and_proved(self):
+        for agent in ("claude", "agy"):
+            with self.subTest(agent=agent):
+                result, profile, install_root = self.rehearsal_entry(agents=(agent,))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(profile["installation"]["available"])
+                agents = profile["installation"]["agents"]
+                self.assertEqual(sorted(agents), ["agy", "claude", "codex"])
+                for name, record in agents.items():
+                    self.assertEqual(record["present"], name == agent, record)
+                self.assertEqual(agents[agent]["proof"]["image_results"], 1)
+                self.assertIn({"claude": "Claude Code", "agy": "Antigravity CLI"}[agent], result.stdout)
+                shutil.rmtree(self.root / "entry")
+
+    def test_every_present_agent_is_proved_and_a_failed_proof_fails_the_installation(self):
+        result, profile, install_root = self.rehearsal_entry(agents=("claude", "agy"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        agents = profile["installation"]["agents"]
+        self.assertTrue(agents["claude"]["present"] and agents["agy"]["present"])
+        self.assertEqual(agents["agy"]["version"], "fixture-agy")
+        manifest = Path(agents["agy"]["plugin_manifest"]["path"])
+        self.assertEqual(manifest, install_root / "home/.gemini/config/plugins/waldo/.antigravity-plugin/plugin.json")
+        self.assertIn("in Claude Code and Antigravity CLI", result.stdout)
+        # The rehearsal's linked login does not outlive it.
+        self.assertFalse((install_root / "home/.gemini/antigravity-cli/antigravity-oauth-token").is_symlink())
+        shutil.rmtree(self.root / "entry")
+
+        for probe, failed, other in (("agy-proof", "Antigravity CLI", "Claude Code"),
+                                     ("claude", "Claude Code", "Antigravity CLI")):
+            with self.subTest(failed=failed):
+                result, profile, install_root = self.rehearsal_entry(failure=probe, agents=("claude", "agy"))
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(f"{failed}: ", result.stderr)
+                self.assertNotIn(f"{other}: ", result.stderr)
+                self.assertFalse(profile["installation"]["available"])
+                self.assertIn(f"plugin installation and proof in {failed};", profile["installation"]["diagnostic"])
+                # The agent that did not fail was still installed and proved.
+                if other == "Antigravity CLI":
+                    self.assertTrue((install_root / "home/.gemini/config/plugins/waldo").is_dir())
                 shutil.rmtree(self.root / "entry")
 
     def test_an_argument_prints_usage_and_stops_before_anything_is_built(self):
@@ -249,6 +365,13 @@ class InstallerTests(unittest.TestCase):
                 self.assertIsNone(profile)
                 self.assertFalse(install_root.exists())
                 shutil.rmtree(self.root / "entry")
+
+    def test_an_installation_with_no_supported_agent_stops_before_anything_is_built(self):
+        result, profile, install_root = self.rehearsal_entry(agents=())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("requires a supported agent on PATH", result.stderr)
+        self.assertIsNone(profile)
+        self.assertFalse(install_root.exists())
 
     def test_paths_every_binding_must_agree_on_are_made_absolute_or_refused(self):
         relative_socket = self.steps("resolve_installation", WALDO_SOCKET_PATH="relative/controller.sock")
@@ -290,6 +413,8 @@ class InstallerTests(unittest.TestCase):
         for file, content in {
             ".claude-plugin/plugin.json": '{"name":"waldo","version":"0.1.0"}',
             ".codex-plugin/plugin.json": '{"name":"waldo","version":"0.1.0+codex.20261010120000"}',
+            ".antigravity-plugin/plugin.json": '{"name":"waldo","version":"0.1.0+antigravity.20261010120000"}',
+            "mcp_config.json": '{"mcpServers":{"waldo":{"command":"/candidate/waldo-mcp"}}}',
             ".mcp.json": '{"mcpServers":{"waldo":{"command":"/candidate/waldo-mcp"}}}',
             ".mcp.claude.json": '{"mcpServers":{"waldo":{"command":"/candidate/waldo-mcp"}}}',
             "skills/desktop-control/SKILL.md": "Candidate guidance.\n",
@@ -310,14 +435,18 @@ class InstallerTests(unittest.TestCase):
         summary_text, verdict = output.rsplit("\n", 2)[:2]
         return json.loads(summary_text), verdict == "proves"
 
-    def test_required_commands_name_claude_and_not_codex(self):
-        required = ("cargo", "claude", "git", "jq", "realpath", "rsync", "sha256sum", "systemctl")
-        complete = self.stub_commands("complete", *required)
-        self.successful_steps(f"PATH={shlex.quote(complete)} require_commands")
-        codex_only = self.stub_commands("codex-only", *(name for name in required if name != "claude"), "codex")
-        without_claude = self.steps(f"PATH={shlex.quote(codex_only)} require_commands")
-        self.assertNotEqual(without_claude.returncode, 0)
-        self.assertIn("requires claude", without_claude.stderr)
+    def test_required_commands_take_any_supported_agent_and_list_those_present(self):
+        required = ("cargo", "git", "jq", "realpath", "rsync", "sha256sum", "systemctl")
+        for agents in (("claude",), ("codex",), ("agy",), ("claude", "codex", "agy")):
+            with self.subTest(agents=agents):
+                stubs = self.stub_commands("-".join(agents), *required, *agents)
+                present = self.successful_steps(
+                    f'PATH={shlex.quote(stubs)} require_commands\nprintf "%s\\n" "${{present_agents[@]}}"')
+                self.assertEqual(present.split(), list(agents))
+        none = self.stub_commands("none", *required)
+        without_agent = self.steps(f"PATH={shlex.quote(none)} require_commands")
+        self.assertNotEqual(without_agent.returncode, 0)
+        self.assertIn("requires a supported agent on PATH", without_agent.stderr)
 
     def test_binary_root_and_service_use_the_same_destination(self):
         destination = self.root / 'cargo root % $place'
@@ -480,13 +609,14 @@ class InstallerTests(unittest.TestCase):
     def test_canonical_plugin_copy_lives_in_the_data_directory_without_overrides(self):
         plugin_home = Path(self.env["HOME"]) / ".local/share/waldo/plugins/waldo"
         self.successful_steps('resolve_installation\ninstall_plugin_copy')
-        for name in (".mcp.json", ".mcp.claude.json"):
+        for name in (".mcp.json", ".mcp.claude.json", "mcp_config.json"):
             with self.subTest(manifest=name):
                 server = json.loads((plugin_home / name).read_text())["mcpServers"]["waldo"]
                 self.assertNotIn("env", server)
 
-    def test_plugin_copy_names_the_resolved_binary_in_both_mcp_manifests(self):
-        sources = {name: (REPO / "plugins/waldo" / name).read_bytes() for name in (".mcp.json", ".mcp.claude.json")}
+    def test_plugin_copy_names_the_resolved_binary_in_every_mcp_manifest(self):
+        sources = {name: (REPO / "plugins/waldo" / name).read_bytes()
+                   for name in (".mcp.json", ".mcp.claude.json", "mcp_config.json")}
         destination = self.root / 'cargo root " $place'
         install_root = self.root / "rehearsal"
         plugin_home = install_root / "home/.local/share/waldo/plugins/waldo"
@@ -505,7 +635,7 @@ class InstallerTests(unittest.TestCase):
                     "WALDO_SOCKET_PATH": socket, "XDG_CONFIG_HOME": str(install_root / "home/.config")}
                 self.assertEqual(installed, expected)
                 self.assertEqual((REPO / "plugins/waldo" / name).read_bytes(), original)
-        for client in ("claude", "codex"):
+        for client in ("claude", "codex", "antigravity"):
             version = json.loads((plugin_home / f".{client}-plugin/plugin.json").read_text())["version"]
             self.assertRegex(version, rf"^0\.1\.0\+{client}\.\d{{14}}$")
         self.assertTrue((plugin_home / "skills/desktop-control/SKILL.md").is_file())
@@ -595,7 +725,8 @@ class InstallerTests(unittest.TestCase):
             'run_codex() { if [[ "$2" == plugin ]]; then return 0; fi; '
             f'cat {shlex.quote(str(transcript))}; }}\n'
             'if codex_registration_and_proof; then verdict=proved; else verdict=refused; fi\n'
-            'printf "%s\n%s\n%s\n" "$verdict" "$installed_codex_manifest" "$codex_diagnostic"'
+            'printf "%s\n%s\n%s\n" "$verdict" "$(jq -r \'.plugin_manifest.path // ""\' <<<"$agent_detail")" '
+            '"$agent_diagnostic"'
         )
         return self.steps(script, WALDO_INSTALL_ROOT=str(self.root / "install"),
                           WALDO_PLUGIN_HOME=str(candidate), WALDO_CODEX_HOME=str(cache_home),
@@ -610,7 +741,7 @@ class InstallerTests(unittest.TestCase):
         (self.root / "auth.json").write_text('{"login":"fixture"}')
         return cache_home, selected
 
-    def test_codex_metadata_failure_is_a_best_effort_refusal(self):
+    def test_codex_metadata_failure_refuses_the_codex_step(self):
         candidate = self.candidate_plugin()
         for probe in ("version", "checksum"):
             with self.subTest(probe=probe):
@@ -673,6 +804,140 @@ class InstallerTests(unittest.TestCase):
                 self.assertTrue(result.stdout.splitlines()[2], result.stdout)
                 shutil.rmtree(cache_home)
 
+    def agy_summary(self, events):
+        """The summary the installer derives from an Antigravity CLI
+        transcript, and whether it counts as proof."""
+        transcript = self.write_transcript("agy-events.jsonl", events)
+        output = self.successful_steps(
+            f'summary="$(summarise_agy_turn {shlex.quote(str(transcript))} {LIVE_DESKTOP_ID})"\n'
+            'printf "%s\\n" "$summary"\n'
+            'if agy_turn_proves "$summary"; then echo proves; else echo refuses; fi')
+        summary_text, verdict = output.rsplit("\n", 2)[:2]
+        return json.loads(summary_text), verdict == "proves"
+
+    def saved_media(self, name="media_0.png", content=PNG_BYTES):
+        path = self.root / "brain/steps" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+        return path
+
+    def test_agy_turn_proof_needs_an_observe_result_with_a_saved_png(self):
+        media = self.saved_media()
+        events = [agy_tool_step(2, "query", '{"type":"queried"}'),
+                  agy_tool_step(3, "observe", None, state="ACTIVE"),
+                  agy_tool_step(3, "observe", agy_observe_output(media)),
+                  agy_result("MCP_IMAGE_PROOF_OK\n")]
+        summary, proves = self.agy_summary(events)
+        self.assertTrue(proves, summary)
+        self.assertEqual(summary, {"observe_calls": 1, "image_paths": [str(media)], "mutating_calls": 0,
+                                   "completion_markers": 1, "image_results": 1})
+
+    def test_agy_turn_proof_refuses_a_turn_without_a_live_desktop_image(self):
+        # As for Claude Code, the model's words are never the proof.
+        media = self.saved_media()
+        not_png = self.saved_media("media_1.png", b"not an image")
+        observe = lambda output: [agy_tool_step(3, "observe", output), agy_result("MCP_IMAGE_PROOF_OK")]
+        cases = {
+            "no observe call": [agy_result("MCP_IMAGE_PROOF_OK")],
+            "observe result without an image": observe(agy_observe_output(None)),
+            "image file missing": observe(agy_observe_output(self.root / "brain/missing.png")),
+            "image file not a PNG": observe(agy_observe_output(not_png)),
+            "image the observation did not deliver in-turn": observe(agy_observe_output(media, delivered=False)),
+            "another desktop": observe(agy_observe_output(media, desktop_id=LIVE_DESKTOP_ID + 1)),
+            "no desktop": observe(agy_observe_output(media, desktop_id=None)),
+            "failed observe": [agy_tool_step(3, "observe", None), agy_result("MCP_IMAGE_PROOF_OK")],
+            "two observe calls": [agy_tool_step(3, "observe", agy_observe_output(media)),
+                                  agy_tool_step(4, "observe", agy_observe_output(media)),
+                                  agy_result("MCP_IMAGE_PROOF_OK")],
+            "mutating call": [agy_tool_step(3, "observe", agy_observe_output(media)),
+                              agy_tool_step(4, "act", "denied"), agy_result("MCP_IMAGE_PROOF_OK")],
+            "no completion marker": [agy_tool_step(3, "observe", agy_observe_output(media)),
+                                     agy_result("observe failed")],
+        }
+        for name, events in cases.items():
+            with self.subTest(case=name):
+                summary, proves = self.agy_summary(events)
+                self.assertFalse(proves, summary)
+        other_server = agy_tool_step(3, "observe", agy_observe_output(media))
+        other_server["step_update"]["tool_info"]["parameters"]["ServerName"] = "other_waldo"
+        summary, proves = self.agy_summary([other_server, agy_result("MCP_IMAGE_PROOF_OK")])
+        self.assertFalse(proves, summary)
+        self.assertEqual(summary["observe_calls"], 0)
+
+    def agy_proof_steps(self, candidate, listed=None, alter=None, install_status=0, login=True):
+        """Run the Antigravity CLI step of a rehearsal with the CLI replaced:
+        install copies the candidate into the rehearsal home, list reports
+        `listed` (by default the installed copy, enabled), and the turn
+        replays a transcript that proves."""
+        installed = self.root / "install/home/.gemini/config/plugins/waldo"
+        media = self.saved_media()
+        transcript = self.write_transcript("agy-proof.jsonl", [
+            agy_tool_step(3, "observe", agy_observe_output(media)), agy_result("MCP_IMAGE_PROOF_OK")])
+        if listed is None:
+            version = json.loads((candidate / ".antigravity-plugin/plugin.json").read_text())["version"]
+            listed = [{"name": "waldo", "enabled": True, "version": version, "path": str(installed)}]
+        login_file = self.root / "agy-login"
+        if login:
+            login_file.write_text("fixture login")
+        script = (
+            'resolve_installation\n'
+            f'live_desktop_id={LIVE_DESKTOP_ID}\n'
+            'agy() { echo fixture-agy; }\n'
+            f'proof_dir={shlex.quote(str(self.root / "proof"))}\n'
+            'run_agy() {\n'
+            '  case "$2 $3" in\n'
+            f'    "plugin install") [[ {install_status} == 0 ]] || return {install_status}; '
+            f'mkdir -p {shlex.quote(str(installed))} && cp -R "$4"/. {shlex.quote(str(installed))}'
+            + (f' && echo altered > {shlex.quote(str(installed / alter))}' if alter else '') + ' ;;\n'
+            f'    "plugin list") printf "%s" {shlex.quote(json.dumps(listed))} ;;\n'
+            f'    *) cat {shlex.quote(str(transcript))} ;;\n'
+            '  esac\n'
+            '}\n'
+            'if agy_registration_and_proof; then verdict=proved; else verdict=refused; fi\n'
+            'printf "%s\\n%s\\n%s\\n" "$verdict" "$(jq -c . <<<"$agent_detail")" "$agent_diagnostic"\n'
+            'printf "%s\\n" "${auth_links[@]}"'
+        )
+        (self.root / "proof/cwd").mkdir(parents=True, exist_ok=True)
+        return self.steps(script, WALDO_INSTALL_ROOT=str(self.root / "install"),
+                          WALDO_PLUGIN_HOME=str(candidate),
+                          WALDO_ANTIGRAVITY_AUTH_SOURCE=str(login_file))
+
+    def test_agy_step_installs_the_candidate_and_proves_it(self):
+        candidate = self.candidate_plugin()
+        result = self.agy_proof_steps(candidate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        verdict, detail, diagnostic, link = result.stdout.splitlines()
+        self.assertEqual(verdict, "proved", diagnostic)
+        manifest = self.root / "install/home/.gemini/config/plugins/waldo/.antigravity-plugin/plugin.json"
+        self.assertEqual(json.loads(detail)["plugin_manifest"]["path"], str(manifest))
+        # A rehearsal links the operator's login into its own home.
+        self.assertEqual(Path(link), self.root / "install/home/.gemini/antigravity-cli/antigravity-oauth-token")
+        self.assertEqual(Path(link).readlink(), self.root / "agy-login")
+
+    def test_agy_step_refuses_an_installation_that_is_not_the_candidate(self):
+        candidate = self.candidate_plugin()
+        installed = str(self.root / "install/home/.gemini/config/plugins/waldo")
+        cases = {
+            "install failed": dict(install_status=3),
+            "another version listed": dict(listed=[{"name": "waldo", "enabled": True, "version": "0.1.0",
+                                                    "path": installed}]),
+            "disabled": dict(listed=[{"name": "waldo", "enabled": False,
+                                      "version": "0.1.0+antigravity.20261010120000", "path": installed}]),
+            "manifest bytes differ": dict(alter=".antigravity-plugin/plugin.json"),
+            "server bytes differ": dict(alter="mcp_config.json"),
+            "skill bytes differ": dict(alter="skills/desktop-control/SKILL.md"),
+            "no login to link": dict(login=False),
+        }
+        for name, change in cases.items():
+            with self.subTest(case=name):
+                result = self.agy_proof_steps(candidate, **change)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                verdict, _, diagnostic = result.stdout.splitlines()[:3]
+                self.assertEqual(verdict, "refused", result.stdout)
+                self.assertTrue(diagnostic, result.stdout)
+                shutil.rmtree(self.root / "install", ignore_errors=True)
+                (self.root / "agy-login").unlink(missing_ok=True)
+
     def test_claude_proof_refuses_stale_version_or_candidate_bytes(self):
         candidate = self.candidate_plugin()
         for change in ("version", ".claude-plugin/plugin.json", ".mcp.claude.json", ".mcp.json",
@@ -694,28 +959,35 @@ class InstallerTests(unittest.TestCase):
                 if loaded.exists():
                     shutil.rmtree(loaded)
 
-    def test_corrupt_claude_marketplace_is_refused_during_resolution(self):
+    def test_a_present_agents_corrupt_marketplace_is_refused_before_installing(self):
         plugin_home = self.root / "plugins/waldo"
-        manifest = plugin_home.parent / ".claude-plugin/marketplace.json"
-        manifest.parent.mkdir(parents=True)
-        manifest.write_text("{not json")
-        result = self.steps('if resolve_installation; then echo resolved; else echo refused; fi',
-                            WALDO_PLUGIN_HOME=str(plugin_home))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "refused")
-        self.assertIn("Could not read marketplace manifest", result.stderr)
-        self.assertIn(str(manifest), result.stderr)
-        self.assertEqual(manifest.read_text(), "{not json")
+        claude_manifest = plugin_home.parent / ".claude-plugin/marketplace.json"
+        codex_manifest = self.root / "codex-marketplace.json"
+        for manifest in (claude_manifest, codex_manifest):
+            manifest.parent.mkdir(parents=True, exist_ok=True)
+            manifest.write_text("{not json")
+        settings = dict(WALDO_PLUGIN_HOME=str(plugin_home), WALDO_MARKETPLACE=str(codex_manifest))
+        for agent, manifest in (("claude", claude_manifest), ("codex", codex_manifest)):
+            with self.subTest(agent=agent):
+                result = self.steps(
+                    f'resolve_installation\npresent_agents=({agent} agy)\n'
+                    'if check_agent_marketplaces; then echo accepted; else echo refused; fi', **settings)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), "refused")
+                self.assertIn(f"Could not read marketplace manifest: {manifest}", result.stderr)
+                self.assertEqual(manifest.read_text(), "{not json")
+        # An absent agent's marketplace is not read.
+        absent = self.steps('resolve_installation\npresent_agents=(agy)\n'
+                            'if check_agent_marketplaces; then echo accepted; else echo refused; fi', **settings)
+        self.assertEqual(absent.stdout.strip(), "accepted", absent.stderr)
 
-    def test_corrupt_codex_marketplace_fails_only_codex_registration(self):
+    def test_corrupt_codex_marketplace_refuses_the_codex_step_untouched(self):
         candidate = self.candidate_plugin()
         cache_home, _ = self.codex_cache(candidate)
         manifest = self.root / "install/home/.agents/plugins/marketplace.json"
         manifest.parent.mkdir(parents=True)
         manifest.write_text("{not json")
         result = self.codex_proof_steps(candidate, cache_home)
-        # resolve_installation runs first in the script; reaching the Codex
-        # verdict means resolution, and so the Claude installation, went on.
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines()[0], "refused", result.stdout)
         self.assertIn(f"could not read or write the Codex marketplace {manifest}", result.stdout)
