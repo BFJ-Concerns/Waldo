@@ -519,10 +519,23 @@ async fn connection_loop(
     connection_id: waldo_protocol::ConnectionId,
     peer_process: u32,
 ) -> Result<(), ServiceError> {
+    let (reader, writer) = stream.into_split();
+    // The write half outlives serving: dropping it closes the client's
+    // side, and the client must not see that before the controller has
+    // forgotten the connection.
+    let writer = Arc::new(Mutex::new(writer));
     let mut active_act = None;
-    let result =
-        serve_connection(stream, &state, connection_id, peer_process, &mut active_act).await;
+    let result = serve_connection(
+        reader,
+        &writer,
+        &state,
+        connection_id,
+        peer_process,
+        &mut active_act,
+    )
+    .await;
     quiesce_connection(&state, connection_id, &mut active_act).await;
+    drop(writer);
     result
 }
 
@@ -530,14 +543,13 @@ async fn connection_loop(
 /// controller shuts down, leaving any Act still running in `active_act`
 /// for the caller to quiesce.
 async fn serve_connection(
-    stream: UnixStream,
+    reader: tokio::net::unix::OwnedReadHalf,
+    writer: &Arc<Mutex<tokio::net::unix::OwnedWriteHalf>>,
     state: &Arc<ServiceState>,
     connection_id: waldo_protocol::ConnectionId,
     peer_process: u32,
     active_act: &mut Option<tokio::task::JoinHandle<Result<(), TransportError>>>,
 ) -> Result<(), ServiceError> {
-    let (reader, writer) = stream.into_split();
-    let writer = Arc::new(Mutex::new(writer));
     // Reading a frame is not cancel-safe: a frame half read when another
     // `select!` branch wins would be lost and the stream desynchronised.
     // The reader task owns the read half and hands over whole messages; the
@@ -574,7 +586,7 @@ async fn serve_connection(
             if matches!(&message, ClientMessage::Act { .. }) {
                 let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
                 let request_state = Arc::clone(state);
-                let request_writer = Arc::clone(&writer);
+                let request_writer = Arc::clone(writer);
                 let mut request_shutdown = state.shutdown.subscribe();
                 *active_act = Some(tokio::spawn(async move {
                     let response = dispatch(
@@ -661,9 +673,10 @@ async fn serve_connection(
 /// A client that has stopped reading would otherwise hold its connection,
 /// and with it the controller's shutdown, for as long as it chose. A write
 /// it blocks is abandoned once shutdown begins, and the stream's write side
-/// is shut so that no later frame follows the unfinished one. A write that
-/// can finish without waiting still finishes, so a client that is reading
-/// receives its answers during shutdown.
+/// is shut so that no later frame follows the unfinished one. The write is
+/// polled before shutdown, so one the socket can take at once still goes
+/// out; a reply that needs the client to drain its buffer first is not
+/// waited for, and requests still queued are not served.
 async fn write_unless_shutdown<W>(
     writer: &mut W,
     message: &ServerMessage,
