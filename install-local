@@ -395,6 +395,12 @@ The check passes only when the turn holds exactly one Observe call and no Act or
 When Observe has returned its screenshot, reply with MCP_IMAGE_PROOF_OK and nothing else. The installer reads that marker only as a sign that the turn ran to its end. If either call is refused or fails, do not repeat it: reply with one sentence naming the call and the error it returned, and leave the marker out.
 PROMPT
 
+# The skills an agent installed are the candidate's, file for file: a skill
+# is its whole directory, the reference files its body names included.
+same_skills() {
+    diff -r -q -- "$1/skills" "$2/skills" >/dev/null
+}
+
 # Claude Code's stream-json transcript: the init event lists loaded plugins
 # and connected MCP servers, tool calls are assistant tool_use blocks named
 # mcp__plugin_<plugin>_<server>__<tool>, and each tool result is a user event
@@ -448,12 +454,15 @@ summarise_claude_turn() {
     ' <<<"$summary" >/dev/null; then
         loaded_root="$(jq -r '.plugin_paths[0]' <<<"$summary")" || return 1
         matches=true
-        for file in .claude-plugin/plugin.json .mcp.claude.json .mcp.json skills/desktop-control/SKILL.md; do
+        for file in .claude-plugin/plugin.json .mcp.claude.json .mcp.json; do
             if ! cmp -s -- "$candidate/$file" "$loaded_root/$file"; then
                 matches=false
                 break
             fi
         done
+        if ! same_skills "$candidate" "$loaded_root"; then
+            matches=false
+        fi
     fi
     jq --argjson matches "$matches" '. + {candidate_matches: $matches}' <<<"$summary" || return 1
 }
@@ -710,6 +719,10 @@ codex_registration_and_proof() {
         agent_diagnostic="installed Codex MCP manifest bytes do not match the candidate plugin"
         return 1
     }
+    same_skills "$plugin_home" "$installed_root" || {
+        agent_diagnostic="the installed Codex plugin's skills do not match the candidate plugin"
+        return 1
+    }
     agent_detail="$(jq -n --arg path "$installed_manifest" --arg sha256 "$manifest_sha256" \
         '{plugin_manifest: {path: $path, sha256: $sha256}}')" || return 1
     local transcript="$proof_dir/codex.jsonl"
@@ -770,12 +783,16 @@ agy_registration_and_proof() {
         agent_diagnostic="the Antigravity CLI does not list the candidate Waldo plugin $candidate_version as installed and enabled"
         return 1
     }
-    for file in .antigravity-plugin/plugin.json mcp_config.json skills/desktop-control/SKILL.md; do
+    for file in .antigravity-plugin/plugin.json mcp_config.json; do
         cmp -s -- "$plugin_home/$file" "$installed_root/$file" || {
             agent_diagnostic="the installed Antigravity CLI plugin's $file does not match the candidate plugin"
             return 1
         }
     done
+    same_skills "$plugin_home" "$installed_root" || {
+        agent_diagnostic="the installed Antigravity CLI plugin's skills do not match the candidate plugin"
+        return 1
+    }
     manifest_sha256="$(sha256sum "$installed_root/.antigravity-plugin/plugin.json" | cut -d' ' -f1)" || {
         agent_diagnostic="could not checksum the installed Antigravity CLI plugin manifest"
         return 1

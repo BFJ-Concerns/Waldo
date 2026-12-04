@@ -189,7 +189,7 @@ class InstallerTests(unittest.TestCase):
         commands.mkdir(exist_ok=True)
         for name in ("bash", "python3", "jq", "realpath", "rsync", "systemctl", "id",
                      "dirname", "basename", "mktemp", "chmod", "rm", "rmdir",
-                     "stat", "cut", "date", "cmp", "ls", "env", "sleep", "ln", "od", "head", "tr"):
+                     "stat", "cut", "date", "cmp", "diff", "ls", "env", "sleep", "ln", "od", "head", "tr"):
             (commands / name).symlink_to(shutil.which(name))
         daemon = root / "daemon"
         daemon.write_text("#!/usr/bin/env python3\nimport signal\nsignal.signal(signal.SIGTERM, lambda *_: exit(0))\nsignal.pause()\n")
@@ -418,6 +418,7 @@ class InstallerTests(unittest.TestCase):
             ".mcp.json": '{"mcpServers":{"waldo":{"command":"/candidate/waldo-mcp"}}}',
             ".mcp.claude.json": '{"mcpServers":{"waldo":{"command":"/candidate/waldo-mcp"}}}',
             "skills/desktop-control/SKILL.md": "Candidate guidance.\n",
+            "skills/desktop-control/references/detail.md": "Candidate detail.\n",
         }.items():
             path = candidate / file
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -789,15 +790,19 @@ class InstallerTests(unittest.TestCase):
                 self.assertIn("one MCP image from the live desktop", diagnostic)
 
     def test_codex_cache_refuses_missing_or_altered_candidate(self):
-        for change in ("missing", "altered"):
+        for change in ("missing", "altered", "reference altered", "extra skill file"):
             with self.subTest(change=change):
                 candidate = self.candidate_plugin()
-                cache_home, selected = self.codex_cache(candidate, f"codex-{change}")
+                cache_home, selected = self.codex_cache(candidate, f"codex-{change.replace(' ', '-')}")
                 manifest = selected / ".codex-plugin/plugin.json"
                 if change == "missing":
                     manifest.unlink()
-                else:
+                elif change == "altered":
                     manifest.write_text('{"name":"waldo","version":"0.1.0"}')
+                elif change == "reference altered":
+                    (selected / "skills/desktop-control/references/detail.md").write_text("stale")
+                else:
+                    (selected / "skills/desktop-control/references/stale.md").write_text("stale")
                 result = self.codex_proof_steps(candidate, cache_home)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.splitlines()[0], "refused", result.stdout)
@@ -926,22 +931,26 @@ class InstallerTests(unittest.TestCase):
             "manifest bytes differ": dict(alter=".antigravity-plugin/plugin.json"),
             "server bytes differ": dict(alter="mcp_config.json"),
             "skill bytes differ": dict(alter="skills/desktop-control/SKILL.md"),
+            "reference bytes differ": dict(alter="skills/desktop-control/references/detail.md"),
+            "extra skill file": dict(alter="skills/desktop-control/references/stale.md"),
             "no login to link": dict(login=False),
         }
         for name, change in cases.items():
             with self.subTest(case=name):
+                # Each case starts clean, so one case's failure cannot decide the next.
+                shutil.rmtree(self.root / "install", ignore_errors=True)
+                (self.root / "agy-login").unlink(missing_ok=True)
                 result = self.agy_proof_steps(candidate, **change)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 verdict, _, diagnostic = result.stdout.splitlines()[:3]
                 self.assertEqual(verdict, "refused", result.stdout)
                 self.assertTrue(diagnostic, result.stdout)
-                shutil.rmtree(self.root / "install", ignore_errors=True)
-                (self.root / "agy-login").unlink(missing_ok=True)
 
     def test_claude_proof_refuses_stale_version_or_candidate_bytes(self):
         candidate = self.candidate_plugin()
         for change in ("version", ".claude-plugin/plugin.json", ".mcp.claude.json", ".mcp.json",
-                       "skills/desktop-control/SKILL.md", "missing path"):
+                       "skills/desktop-control/SKILL.md", "skills/desktop-control/references/detail.md",
+                       "skills/desktop-control/references/stale.md", "missing path"):
             with self.subTest(change=change):
                 loaded = self.root / ("loaded-" + change.replace("/", "-"))
                 shutil.copytree(candidate, loaded)
