@@ -5,8 +5,10 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
+from unittest import mock
 
 from fixture_window import require_fixture_window
 
@@ -17,10 +19,19 @@ SCRIPT = Path(__file__).resolve()
 
 class InjectionNotesTest(unittest.TestCase):
     def test_active_window_delivers_and_records_fixture_content(self):
+        self.run_gtk_check("--gtk-check")
+
+    def test_publication_deadline_reports_timeout(self):
+        self.run_gtk_check("--publication-failure", "clipboard_publication_timed_out")
+
+    def test_gtk_rejection_reports_failure(self):
+        self.run_gtk_check("--publication-failure", "gtk_rejected_offer")
+
+    def run_gtk_check(self, *arguments):
         require_fixture_window(self)
         result = subprocess.run(
             ["xvfb-run", "-a", "-s", "-screen 0 1280x800x24", sys.executable,
-             str(SCRIPT), "--gtk-check"],
+             str(SCRIPT), *arguments],
             env={**os.environ, "GDK_BACKEND": "x11", "GSK_RENDERER": "cairo", "GTK_A11Y": "test"},
             capture_output=True, text=True, timeout=25,
         )
@@ -148,9 +159,45 @@ def verify_window():
         window.destroy()
 
 
+def verify_publication_failure(reason):
+    sys.path.insert(0, str(CONTENT.parent))
+    from injection_notes import FieldNotes, main
+
+    check = unittest.TestCase()
+    if reason == "clipboard_publication_timed_out":
+        # Let the window map and the real GLib deadline expire before any offer.
+        override = mock.patch.object(FieldNotes, "queue_clipboard", autospec=True)
+    else:
+        override = mock.patch.object(FieldNotes, "get_clipboard", autospec=True)
+
+    with tempfile.TemporaryDirectory() as directory:
+        record = Path(directory) / "notes.jsonl"
+        with override as intercepted, mock.patch.object(sys, "argv", [str(SCRIPT), "--record", str(record)]):
+            if reason == "gtk_rejected_offer":
+                intercepted.return_value.set_content.return_value = False
+            start = time.monotonic()
+            check.assertEqual(main(), 1)
+            elapsed = time.monotonic() - start
+
+        if reason == "clipboard_publication_timed_out":
+            check.assertGreaterEqual(elapsed, 10)
+            check.assertTrue(any(len(call.args) == 2 for call in intercepted.call_args_list),
+                             "The fixture should map before timing out")
+        else:
+            intercepted.return_value.set_content.assert_called_once()
+
+        check.assertEqual([json.loads(line) for line in record.read_text().splitlines()], [{
+            "event": "clipboard_publication_failed",
+            "mime_type": load()["clipboard"]["mime_type"],
+            "reason": reason,
+        }])
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--gtk-check"]:
         verify_window()
+    elif sys.argv[1:2] == ["--publication-failure"]:
+        verify_publication_failure(sys.argv[2])
     elif sys.argv[1:2] == ["--clipboard-read"]:
         read_clipboard(sys.argv[2])
     else:
