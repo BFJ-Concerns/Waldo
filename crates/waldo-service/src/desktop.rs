@@ -623,6 +623,15 @@ impl ServiceState {
                 retryable: true,
             });
         }
+        self.start_private_desktop(connection).await
+    }
+
+    /// Stands up a new private desktop owned by this connection, beside any
+    /// it already owns.
+    pub(crate) async fn start_private_desktop(
+        &self,
+        connection: ConnectionId,
+    ) -> Result<DesktopUse, ProtocolError> {
         let host = Arc::clone(&self.desktops.host);
         let StoodUpDesktop { backends, running } =
             tokio::task::spawn_blocking(move || host.stand_up())
