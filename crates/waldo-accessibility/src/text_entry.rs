@@ -4,13 +4,14 @@
 
 use std::time::Duration;
 
+use atspi_common::{Interface, InterfaceSet};
 use zbus::{Connection, Proxy};
 
 use waldo_action::{ActionExecution, ActionExecutionFailure};
 use waldo_protocol::{ActionRoute, ElementHandle, ErrorCode, ProtocolError};
 
 use super::{
-    AccessibilityBackend, EDITABLE_TEXT, ObservedElement, TEXT,
+    ACCESSIBLE, AccessibilityBackend, EDITABLE_TEXT, ObservedElement, TEXT,
     focused_field::{FieldPlace, PlaceUnread, edited_value, read_place, read_range, text_proxy},
     stale_target,
 };
@@ -130,6 +131,30 @@ async fn dispatch(
     place: &FieldPlace,
     text: &str,
 ) -> Result<(), ActionExecutionFailure> {
+    let unsupported = || {
+        ActionExecutionFailure::not_executed(ProtocolError::unsupported_capability(
+            "accessibility element does not expose editable text",
+        ))
+    };
+    // A proxy is built without asking the object, so the interface is
+    // checked first: a call on an absent interface would fail after the
+    // fact as indeterminate, though nothing was entered.
+    let accessible = text_proxy(connection, &element.key, ACCESSIBLE)
+        .await
+        .ok_or_else(unsupported)?;
+    let interfaces: InterfaceSet =
+        accessible
+            .call("GetInterfaces", &())
+            .await
+            .map_err(|error| {
+                ActionExecutionFailure::not_executed(ProtocolError::backend_failure(
+                    format!("read accessibility interfaces before text entry: {error}"),
+                    true,
+                ))
+            })?;
+    if !interfaces.contains(Interface::EditableText) {
+        return Err(unsupported());
+    }
     let editable = text_proxy(connection, &element.key, EDITABLE_TEXT)
         .await
         .ok_or_else(|| {
