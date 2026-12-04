@@ -8,12 +8,14 @@ login, lets one headless Claude Code turn work in the Niri session, and
 reads the transcript and the end-state record back once the machine has
 powered off. `read` copies anything else out of a stopped run's disk.
 
-Everything runs through Docker, so a headless build machine needs only
-Docker and /dev/kvm.
+The disk tools and guest run in Docker. The launcher needs Python 3,
+Docker and /dev/kvm, with Git on the host for --revision.
 """
 
 import argparse
+from contextlib import contextmanager
 import datetime
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -22,6 +24,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import uuid
 
 HERE = Path(__file__).resolve().parent
@@ -136,30 +139,82 @@ def ensure_tools():
 # --- build ----------------------------------------------------------------
 
 def build(options):
-    image = options.image.resolve()
+    # Resolve the parent, but never follow a symlink at the replacement path.
+    requested = options.image.absolute()
+    image = requested.parent.resolve() / requested.name
     check_host_path(image)
     if "," in str(image):
         raise Refusal(f"{image} holds a comma, which Docker's --output cannot be given")
-    fresh = image.with_name(image.name + ".new")
-    stale = image.with_name(image.name + ".old")
-    for leftover in (fresh, stale):
-        shutil.rmtree(leftover, ignore_errors=True)
+
+    image.parent.mkdir(parents=True, exist_ok=True)
+    check_build_target(image)
     cache = ["--no-cache", "--pull"] if options.refresh else []
-    docker_build([*cache, "--target", "tools", "-t", TOOLS_TAG])
-    docker_build([*cache, "--target", "image",
-                  "--build-arg", f"CLAUDE_CODE_CHANNEL={options.claude_code}",
-                  "--output", f"type=local,dest={fresh}"])
-    manifest = {
-        "id": str(uuid.uuid4()),
-        "built_at": now(),
-        "claude_code": options.claude_code,
-    }
-    (fresh / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    if image.exists():
-        image.rename(stale)
-    fresh.rename(image)
-    shutil.rmtree(stale, ignore_errors=True)
+    staging = Path(tempfile.mkdtemp(prefix=".waldo-build-", dir=image.parent))
+    fresh = staging / "image"
+    stale = staging / "previous"
+    published = False
+    try:
+        docker_build([*cache, "--target", "tools", "-t", TOOLS_TAG])
+        docker_build([*cache, "--target", "image",
+                      "--build-arg", f"CLAUDE_CODE_CHANNEL={options.claude_code}",
+                      "--output", f"type=local,dest={fresh}"])
+        manifest = {
+            "id": str(uuid.uuid4()),
+            "built_at": now(),
+            "claude_code": options.claude_code,
+        }
+        (fresh / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        publish_image(image, fresh, stale)
+        published = True
+    finally:
+        if published or not stale.exists():
+            shutil.rmtree(staging)
     print(f"Built the fresh-machine image {manifest['id']} in {image}")
+
+
+def check_build_target(image):
+    if not image.exists() and not image.is_symlink():
+        return
+    if not image.is_symlink() and image.is_dir():
+        entries = list(image.iterdir())
+        if {entry.name for entry in entries} == set(IMAGE_FILES) and all(
+            entry.is_file() and not entry.is_symlink() for entry in entries
+        ):
+            try:
+                _, manifest = load_image(image)
+                uuid.UUID(manifest["id"])
+                if all(isinstance(manifest[key], str) for key in ("built_at", "claude_code")):
+                    return
+            except (KeyError, TypeError, ValueError, AttributeError):
+                pass
+    raise Refusal(f"{image} already exists and is not a fresh-machine image directory")
+
+
+@contextmanager
+def directory_lock(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def publish_image(image, fresh, stale):
+    # Serialize publication by builders sharing this parent directory.
+    with directory_lock(image.parent):
+        check_build_target(image)
+        try:
+            if image.exists():
+                image.rename(stale)
+            fresh.rename(image)
+        except BaseException:
+            if stale.exists() and not image.exists():
+                try:
+                    stale.rename(image)
+                except OSError as failure:
+                    raise Refusal(f"could not restore the earlier image from {stale}: {failure}") from failure
+            raise
 
 
 def load_image(image):
@@ -247,20 +302,39 @@ def settle_command(image, run_dir):
     only frees its blocks, so the check after the removal discards every
     free block, which in a raw disk file punches a hole that reads as zeros."""
     work = shlex.quote(str(run_dir / SETTLE_RAW))
-    # A login file the guest already removed is not there to remove.
-    scrub = "\n".join(
-        f"debugfs -w -R {shlex.quote('rm ' + debugfs_argument(path))} {work} "
-        ">/dev/null 2>&1 || true"
-        for path in GUEST_LOGIN_FILES)
+    scrub = "\n".join(scrub_login(path, work) for path in GUEST_LOGIN_FILES)
     script = f"""
 set -e
+umask 077
 qemu-img convert -O raw {shlex.quote(str(run_dir / 'disk.qcow2'))} {work}
-e2fsck -fy {work} >/dev/null 2>&1 || [ $? -lt 4 ]
+check_disk() {{
+    status=0
+    said=$(e2fsck -fy "$@" {work} 2>&1) || status=$?
+    if [ "$status" -ge 4 ]; then
+        printf '%s\\n' "$said" >&2
+        return "$status"
+    fi
+}}
+check_disk
 {scrub}
-e2fsck -fy -E discard {work} >/dev/null 2>&1 || [ $? -lt 4 ]
+check_disk -E discard
 {rdump(GUEST_RECORD, run_dir, run_dir / SETTLE_RAW)}
 """
     return tools_command(["sh", "-c", script], read_only=[image], writable=[run_dir])
+
+
+def scrub_login(path, work):
+    # debugfs can report a failed request while exiting successfully.
+    remove = shlex.quote("rm " + debugfs_argument(path))
+    check = shlex.quote("stat " + debugfs_argument(path))
+    return f"""
+debugfs -w -R {remove} {work} >/dev/null 2>&1
+said=$(debugfs -R {check} {work} 2>&1)
+case "$said" in
+    *': File not found by ext2_lookup'|*': File not found by ext2_lookup ') ;;
+    *) printf '%s\\n' 'Could not confirm removal of {path}' >&2; exit 1 ;;
+esac
+"""
 
 
 def settle(image, run_dir, machine):
@@ -289,17 +363,53 @@ def prepare_run_dir(path):
     check_host_path(run_dir)
     if run_dir.exists() and any(run_dir.iterdir()):
         raise Refusal(f"{run_dir} is not empty; give each run a new directory")
-    run_dir.mkdir(parents=True, exist_ok=True)
+    run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     return run_dir
 
 
 def run(options):
     image, manifest = load_image(options.image)
     run_dir = prepare_run_dir(options.out)
-    ensure_tools()
+    with directory_lock(run_dir):
+        if any(run_dir.iterdir()):
+            raise Refusal(f"{run_dir} is not empty; give each run a new directory")
+        run_machine(options, image, manifest, run_dir)
+
+
+def run_machine(options, image, manifest, run_dir):
+    machine = {"image": manifest["id"], "image_dir": str(image), "started_at": now(),
+               "stopped": "not-started"}
+    try:
+        ensure_tools()
+        start_machine(options, image, run_dir, machine)
+        machine["stopped_at"] = now()
+        machine["collection"] = "failed"
+        try:
+            machine["end_state"] = settle(image, run_dir, machine)
+        except subprocess.CalledProcessError as failure:
+            raise Refusal(f"disk collection failed with status {failure.returncode}; "
+                          f"see {run_dir / 'machine.json'}") from failure
+        machine["collection"] = "complete"
+        if (run_dir / "walkthrough" / "seed-failed").is_file():
+            machine["stopped"] = "seed-failed"
+    finally:
+        try:
+            # The overlay, raw copy and any incomplete conversion can contain
+            # the login until collection succeeds.
+            for name in ("disk.qcow2", SETTLE_RAW, END_STATE):
+                if name != END_STATE or "end_state" not in machine:
+                    (run_dir / name).unlink(missing_ok=True)
+        finally:
+            machine.setdefault("stopped_at", now())
+            (run_dir / "machine.json").write_text(json.dumps(machine, indent=2) + "\n")
+    report_run(run_dir, machine)
+    if machine["stopped"] == "seed-failed":
+        raise Refusal(f"the guest could not take its seed; see {run_dir / 'console.log'}")
+
+
+def start_machine(options, image, run_dir, machine):
     seed = run_dir / "seed"
     seed_image = run_dir / "seed.img"
-    machine = {"image": manifest["id"], "image_dir": str(image), "started_at": now()}
     try:
         machine["revision"] = write_seed(options, seed, os.environ)
         subprocess.run(tools_command(
@@ -315,6 +425,7 @@ def run(options):
                              read_only=[image], writable=[run_dir], name=container)
         print(f"Started the machine; its console is {run_dir / 'console.log'}", flush=True)
         try:
+            machine["stopped"] = "qemu-interrupted"
             exit_code = subprocess.run(qemu, timeout=options.timeout * 60).returncode
             machine["stopped"] = "powered-off" if exit_code == 0 else f"qemu-exit-{exit_code}"
         except subprocess.TimeoutExpired:
@@ -325,11 +436,6 @@ def run(options):
     finally:
         shutil.rmtree(seed, ignore_errors=True)
         seed_image.unlink(missing_ok=True)
-    machine["stopped_at"] = now()
-    if (run_dir / "disk.qcow2").exists():
-        machine["end_state"] = settle(image, run_dir, machine)
-    (run_dir / "machine.json").write_text(json.dumps(machine, indent=2) + "\n")
-    report_run(run_dir, machine)
 
 
 def report_run(run_dir, machine):
@@ -340,8 +446,11 @@ def report_run(run_dir, machine):
         print(f"The agent exited with status {status.read_text().strip()}")
     else:
         print("The agent left no exit status; it did not finish")
-    print(f"Record: {record}")
-    print(f"Transcript: {record / 'transcript.jsonl'}")
+    if record.is_dir():
+        print(f"Record: {record}")
+    transcript = record / "transcript.jsonl"
+    if transcript.is_file():
+        print(f"Transcript: {transcript}")
     print(f"End-state disk: {run_dir / END_STATE} "
           f"(read with `fresh-machine read {shlex.quote(str(run_dir))} PATH --to DIR`)")
 
@@ -364,9 +473,10 @@ def read(options):
     destination = options.to.resolve()
     check_host_path(destination)
     destination.mkdir(parents=True, exist_ok=True)
-    script = read_script(disk, run_dir / "read.raw", options.guest_path, destination)
-    copied = subprocess.run(tools_command(["sh", "-c", script], read_only=read_only,
-                                          writable=[run_dir, destination]))
+    with tempfile.TemporaryDirectory(prefix=".waldo-read-", dir=run_dir) as staging:
+        script = read_script(disk, Path(staging) / "read.raw", options.guest_path, destination)
+        copied = subprocess.run(tools_command(["sh", "-c", script], read_only=read_only,
+                                              writable=[run_dir, destination]))
     if copied.returncode != 0:
         raise Refusal(f"could not copy everything named into {destination}; "
                       "debugfs's reason is above")
@@ -422,6 +532,9 @@ def main(argv=None):
         {"build": build, "run": run, "read": read}[options.command](options)
     except Refusal as refusal:
         print(f"fresh-machine: {refusal}", file=sys.stderr)
+        return 1
+    except OSError as failure:
+        print(f"fresh-machine: {failure}", file=sys.stderr)
         return 1
     except subprocess.CalledProcessError as failure:
         print(f"fresh-machine: {shlex.join(map(str, failure.cmd))} failed "
