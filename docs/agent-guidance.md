@@ -457,22 +457,29 @@ to the schema.
   when it finishes, failed or not, puts back what the clipboard held
   before, while the clipboard still holds the paste's own offer: a program
   that took the clipboard in the meantime keeps it. Where another program
-  took it before the chord, no chord is sent: named in the action,
-  `clipboard_paste` comes back `failed` with a retryable `backend_failure`,
-  and `automatic` goes on to type the text with the virtual keyboard. A
-  restoration that fails makes the receipt `indeterminate`, and clipboard
-  writes, `clipboard_preserve`, `clipboard_keep` and pastes are then
-  refused until the driving lease ends, when Waldo tries the restoration
-  again; where that attempt fails for a passing reason too, the refusals
-  last until one succeeds, and the clipboard's `limitation` in Query says
-  so. A `clipboard_restore` of a preservation the lease holds still runs,
-  and lifts the refusals where it succeeds. A Stop that
-  interrupts a paste leaves the restoration to the end of the lease the
-  Stop releases. Where Waldo can then tell neither that the clipboard
-  still holds the paste's offer nor that another program has taken it, it
-  leaves the clipboard as it is, gives up the contents it saved and any clipboard a
-  `clipboard_preserve` was holding, and says so in the Stop's
-  `cleanup_limitation`; the next lease can write and preserve again. Waldo
+  took it before the chord, no chord is sent and the paste comes back
+  `failed` with a retryable `backend_failure`. `automatic` goes on to type
+  the text with the virtual keyboard only where it pasted first; where it
+  came to the paste because typing refused before sending anything, that
+  refusal of the paste is its answer. A restoration that fails makes the
+  receipt `indeterminate`, and clipboard writes, `clipboard_preserve`,
+  `clipboard_keep` and pastes are then refused. Where the restoration
+  failed before it began to write the clipboard, and Waldo can still tell
+  whether the clipboard holds the paste's offer, Waldo tries it again when
+  the driving lease ends, and the refusals last until a restoration
+  succeeds; a Stop that interrupts a paste leaves its restoration to the
+  lease's end this way. Where the restoration had begun writing the
+  clipboard and failed, or Waldo can no longer tell whether the clipboard
+  holds the paste's offer, nothing is tried again: the refusals last until
+  the driving lease ends, and then Waldo leaves the clipboard as it is,
+  gives up the contents it saved and any clipboard a `clipboard_preserve`
+  was holding, and says so in the Stop's `cleanup_limitation`; the next
+  lease can write and preserve again. A retry at the lease's end that
+  begins and fails ends the same way. The clipboard's `limitation` in
+  Query says which refusal holds. A clipboard another program has taken by
+  the lease's end is left to it. A `clipboard_restore` of a preservation
+  the lease holds still runs while the refusals last, and lifts them where
+  it succeeds. Waldo
   serves what it put back from `waldod`, so it lasts only while `waldod`
   runs, unless a clipboard manager kept a copy. On the live
   desktop a clipboard manager or another clipboard watcher can copy the

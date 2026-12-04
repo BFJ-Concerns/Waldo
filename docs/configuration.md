@@ -91,7 +91,7 @@ beneath `WALDO_RUNTIME_DIR`.
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `WALDO_INSTALL_ROOT` | unset | Names a disposable installation tree for a rehearsal install that leaves the canonical service alone; the settings below default beneath it. |
+| `WALDO_INSTALL_ROOT` | unset | Names a disposable installation tree for a rehearsal install that leaves the canonical service alone. In a rehearsal, the Cargo install root, plugin home, Codex marketplace manifest, service file, profile file and Codex home default beneath it; the other settings keep the defaults their rows give. |
 | `WALDO_CARGO_INSTALL_ROOT` | `${CARGO_INSTALL_ROOT:-${CARGO_HOME:-~/.cargo}}` | Cargo install root; binaries land in `<root>/bin`. Rehearsal default: `<install root>/cargo`. Relative paths are resolved from the invocation directory. |
 | `WALDO_MARKETPLACE_NAME` | `waldo` | Name given to a marketplace manifest the installer creates. New and existing marketplace names must match `^[A-Za-z0-9_-]+$`. An existing manifest keeps its own name and owner, and the plugin is registered under that name. If Claude Code already uses the name at a different root, choose that root's plugin directory, or set a new plugin parent and unused marketplace name. |
 | `WALDO_MARKETPLACE_OWNER` | your login name | Owner name given to a marketplace manifest the installer creates. |

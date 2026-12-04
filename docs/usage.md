@@ -397,6 +397,14 @@ Focus moved by a click or a key earlier in the same batch counts once the
 application has acted on it; a click it has not yet handled leaves the
 earlier field found.
 
+A text action names its route or takes `automatic`. The automatic route
+tries the accessibility route first. Where that is unavailable, it pastes
+where it could read the focused field, and so can check the paste
+afterwards, and otherwise types with the virtual keyboard, trying the
+other of the two only where the first refused before sending anything. It
+tries no other route after a `focus_changed`, `stale_accessibility_target`
+or `cancelled` refusal, nor once a route is `indeterminate`.
+
 Every text route makes the same edit: the text goes in at the caret, or in
 place of the selection, and the rest of the field stays as it was. The
 accessibility route sets that edit through the field's editable-text
@@ -415,26 +423,40 @@ time. When the paste ends, failed or not, Waldo puts back what the
 clipboard held before, while the clipboard still holds the paste's own
 offer; a program that took the clipboard in the meantime keeps it, and the
 receipt does not change for that. Where one took it before the paste chord,
-no chord is sent: the clipboard-paste route named in the action fails with
-a retryable `backend_failure`, and the automatic route types the text with
-the virtual keyboard instead.
+no chord is sent and the paste fails with a retryable `backend_failure`.
+The automatic route goes on to type the text with the virtual keyboard
+only where it pasted first; where it came to the paste because typing
+refused before sending anything, that refusal of the paste is its answer.
 Waldo serves the contents it put back from `waldod` itself, so they last
 only while `waldod` runs: stopping or restarting the service, as an upgrade
 does, leaves the clipboard empty unless a clipboard manager kept a copy.
 It reports the paste indeterminate when it cannot read
 the expected value back from the focused field, or when restoring the
 clipboard fails. After a restoration that failed, clipboard writes,
-`clipboard_preserve`, `clipboard_keep` and pastes are refused until the
-driving lease ends, when Waldo tries the restoration again; where that
-attempt also fails for a passing reason, they stay refused until one
-succeeds, as the clipboard's `limitation` in Query says. A
-`clipboard_restore` of a preservation the lease holds still runs, and
-lifts the refusals where it succeeds. Where Waldo can tell at the end of the lease neither that the
-clipboard still holds the paste's offer nor that another program has taken
-it, it leaves the clipboard as it is,
-gives up the contents it saved and any clipboard a `clipboard_preserve` was
-holding, and reports that in the Stop's `cleanup_limitation`; the next lease
-can write and preserve again. Readback needs an editable field that is not a password
+`clipboard_preserve`, `clipboard_keep` and pastes are refused, and what
+follows depends on how it failed:
+
+- Where the restoration failed before it began to write the clipboard,
+  and Waldo can still tell whether the clipboard holds the paste's offer,
+  it tries the restoration again when the driving lease ends. The
+  refusals last until a restoration succeeds, as the clipboard's
+  `limitation` in Query says. A Stop that interrupts a paste leaves its
+  restoration to the lease's end this way.
+- Where the restoration had begun writing the clipboard and failed, or
+  Waldo can no longer tell whether the clipboard holds the paste's offer,
+  nothing is tried again. The refusals last until the driving lease ends,
+  as the `limitation` says; then Waldo leaves the clipboard as it is,
+  gives up the contents it saved and any clipboard a `clipboard_preserve`
+  was holding, and reports that in the Stop's `cleanup_limitation`. The
+  next lease can write and preserve again. A retry at the lease's end that
+  begins and fails ends the same way.
+
+Where another program has taken the clipboard by the lease's end, Waldo
+leaves it to that program. A `clipboard_restore` of a preservation the
+lease holds still runs while the refusals last, and lifts them where it
+succeeds.
+
+Readback needs an editable field that is not a password
 field, with a readable selection or caret, and checks values up to 512
 characters; the receipt says why readback was unavailable.
 
