@@ -288,27 +288,21 @@ fn preflight_fixture(
                 result.runtime_backend = Some(fixture_state.runtime_backend.clone());
                 result.final_consumer_ready = true;
                 let title = &fixture_state.descriptor.title;
-                match wait_for_window(|| niri_window_seen(title)) {
-                    Ok(seen) => result.compositor_window_seen = seen,
+                match wait_for_window(|| niri_window_client(title)) {
+                    Ok(client) => {
+                        result.compositor_window_seen = client.is_some();
+                        result.window_owned_by_fixture = client
+                            .flatten()
+                            .and_then(|pid| process_descends_from(pid, child.0.id()));
+                    }
                     Err(error) => {
                         result.limitation = Some(format!("Niri window probe failed: {error}"));
                     }
                 }
-                if result.compositor_window_seen {
-                    match niri_window_pid(title) {
-                        Ok(pid) => {
-                            result.window_owned_by_fixture =
-                                pid.and_then(|pid| process_descends_from(pid, child.0.id()));
-                        }
-                        Err(error) => {
-                            result.limitation =
-                                Some(format!("Niri window owner probe failed: {error}"));
-                        }
-                    }
-                }
                 if spec.display_route == DisplayRoute::Xwayland {
-                    match wait_for_window(|| x11_window_seen(title)) {
-                        Ok(seen) => result.x11_root_window_seen = Some(seen),
+                    match wait_for_window(|| x11_window_seen(title).map(|seen| seen.then_some(())))
+                    {
+                        Ok(seen) => result.x11_root_window_seen = Some(seen.is_some()),
                         Err(error) => {
                             result.limitation = Some(format!("X11 window probe failed: {error}"));
                         }
@@ -445,39 +439,26 @@ fn wait_for_state(path: &Path, timeout: Duration) -> Result<FixtureState, String
 }
 
 /// Polls a window probe for two seconds. A probe that finds the window
-/// ends the wait; one that keeps failing reports its last error, so a
-/// broken discovery channel is not mistaken for an absent window.
-fn wait_for_window(probe: impl Fn() -> Result<bool, String>) -> Result<bool, String> {
+/// ends the wait with what it found; one that keeps failing reports its
+/// last error, so a broken discovery channel is not mistaken for an absent
+/// window.
+fn wait_for_window<T>(probe: impl Fn() -> Result<Option<T>, String>) -> Result<Option<T>, String> {
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut last_error = None;
     while Instant::now() < deadline {
         match probe() {
-            Ok(true) => return Ok(true),
-            Ok(false) => last_error = None,
+            Ok(Some(found)) => return Ok(Some(found)),
+            Ok(None) => last_error = None,
             Err(error) => last_error = Some(error),
         }
         thread::sleep(Duration::from_millis(25));
     }
-    last_error.map_or(Ok(false), Err)
+    last_error.map_or(Ok(None), Err)
 }
 
-fn niri_window_seen(title: &str) -> Result<bool, String> {
-    let mut socket = Socket::connect().map_err(|error| format!("connect to Niri: {error}"))?;
-    let Response::Windows(windows) = socket
-        .send(Request::Windows)
-        .map_err(|error| format!("ask Niri for windows: {error}"))??
-    else {
-        return Err("Niri returned an unexpected response to Windows".to_owned());
-    };
-    Ok(windows
-        .iter()
-        .filter(|window| window.title.as_deref() == Some(title))
-        .count()
-        == 1)
-}
-
-/// The process Niri names as the client of the one window titled `title`.
-fn niri_window_pid(title: &str) -> Result<Option<i32>, String> {
+/// The one window titled `title`, if Niri shows exactly one, with the
+/// process Niri names as its client where it names one.
+fn niri_window_client(title: &str) -> Result<Option<Option<i32>>, String> {
     let mut socket = Socket::connect().map_err(|error| format!("connect to Niri: {error}"))?;
     let Response::Windows(windows) = socket
         .send(Request::Windows)
@@ -491,11 +472,8 @@ fn niri_window_pid(title: &str) -> Result<Option<i32>, String> {
         .collect::<Vec<_>>()
         .as_slice()
     {
-        [window] => Ok(window.pid),
-        windows => Err(format!(
-            "{} windows carry the fixture's title",
-            windows.len()
-        )),
+        [window] => Ok(Some(window.pid)),
+        _ => Ok(None),
     }
 }
 
