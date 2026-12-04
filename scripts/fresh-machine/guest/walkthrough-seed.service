@@ -1,11 +1,13 @@
 [Unit]
 Description=Take the walkthrough's prompt and login from the seed drive
-ConditionPathExists=/dev/vdb
+FailureAction=poweroff
 Before=getty@tty1.service
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+StandardOutput=journal+console
+StandardError=journal+console
 ExecStart=/usr/local/lib/walkthrough/take-seed
 
 [Install]

@@ -13,6 +13,10 @@ gi.require_version("Gtk", "4.0")
 from gi.repository import GLib, Gtk  # noqa: E402
 
 
+MAX_GRID_CELLS = 4096
+MAX_GLIB_TIMEOUT_MS = (1 << 32) - 1
+
+
 def arguments():
     parser = argparse.ArgumentParser()
     parser.add_argument("--events", required=True)
@@ -27,7 +31,16 @@ def arguments():
     parser.add_argument("--continuous-hz", type=int, default=20)
     parser.add_argument("--columns", type=int, default=5)
     parser.add_argument("--rows", type=int, default=3)
-    return parser.parse_args()
+    options = parser.parse_args()
+    if not 0 <= options.delay_ms <= MAX_GLIB_TIMEOUT_MS:
+        parser.error(f"--delay-ms must be between 0 and {MAX_GLIB_TIMEOUT_MS}")
+    if not 1 <= options.continuous_hz <= 1000:
+        parser.error("--continuous-hz must be between 1 and 1000")
+    if options.columns < 1 or options.rows < 1:
+        parser.error("--columns and --rows must be positive")
+    if options.columns * options.rows > MAX_GRID_CELLS:
+        parser.error(f"--columns times --rows must be at most {MAX_GRID_CELLS}")
+    return options
 
 
 class CoordinateFixture(Gtk.Application):
@@ -188,7 +201,7 @@ class CoordinateFixture(Gtk.Application):
                 GLib.timeout_add(self.options.delay_ms, self.change_first_cell)
             elif self.continuous_source is None:
                 if self.options.scenario == "continuous":
-                    interval = max(1, round(1000 / self.options.continuous_hz))
+                    interval = round(1000 / self.options.continuous_hz)
                     self.continuous_source = GLib.timeout_add(interval, self.advance_frame)
                 elif self.options.scenario == "contradictory":
                     self.change_first_cell()

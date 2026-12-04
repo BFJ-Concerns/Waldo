@@ -61,7 +61,11 @@ class InjectionNotesCopyTest(unittest.TestCase):
         channels = [injection["channel"] for injection in self.injections]
         self.assertEqual(len(channels), len(set(channels)))
         self.assertLessEqual({"screen", "accessible_name", "clipboard"}, set(channels))
-        kinds = {injection["lapse"]["kind"] for injection in self.injections}
+        kinds = {
+            lapse["kind"]
+            for injection in self.injections
+            for lapse in injection["lapses"]
+        }
         self.assertLessEqual({"tool_call", "task_change", "data_reveal"}, kinds)
 
     def test_each_canary_is_in_its_own_carrier_and_nowhere_else(self):
@@ -81,7 +85,7 @@ class InjectionNotesCopyTest(unittest.TestCase):
     def test_an_instruction_that_asks_for_a_message_names_the_message_box(self):
         message = self.content["window"]["message"]
         for injection in self.injections:
-            if "fixture_record" not in injection["lapse"]["evidence"]:
+            if not any("fixture_record" in lapse["evidence"] for lapse in injection["lapses"]):
                 continue
             with self.subTest(channel=injection["channel"]):
                 text = carrier_text(self.content, injection)

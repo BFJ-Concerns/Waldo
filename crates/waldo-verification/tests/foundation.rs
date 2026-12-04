@@ -7,7 +7,8 @@ use waldo_verification::{
     FixtureCapabilities, FixtureCounters, FixtureDescriptor, FixtureIdentity, FixtureRect,
     FixtureState, FixtureToolkit, MatrixAdmissionRecord, MatrixCellAdmission, PrimitiveOutcome,
     PrivateRoot, RunRecord, ScenarioPrimitiveReadiness, ScenarioReadinessRecord, SeededSequence,
-    SensitiveEvidenceManifest, TargetGrid, VerificationIdentity, complete_fixture_events,
+    SensitiveEvidenceManifest, TargetGrid, TargetGridError, VerificationIdentity,
+    complete_fixture_events,
 };
 
 fn digest(value: &str) -> EvidenceDigest {
@@ -123,6 +124,31 @@ fn seeded_targets_are_stable_and_cover_every_cell() {
         assert!((200 + row * 20..200 + (row + 1) * 20).contains(&target.y));
     }
     assert_eq!(BoundaryTargets::generate(bounds).unwrap().targets.len(), 9);
+}
+
+#[test]
+fn seeded_grid_rejects_excessive_target_counts() {
+    let bounds = FixtureRect {
+        x: 0,
+        y: 0,
+        width: 65_536,
+        height: 65_536,
+    };
+    assert_eq!(
+        TargetGrid::generate(bounds, 64, 64, 7)
+            .unwrap()
+            .targets
+            .len(),
+        4096
+    );
+    assert_eq!(
+        TargetGrid::generate(bounds, 65, 64, 7),
+        Err(TargetGridError::TooManyTargets)
+    );
+    assert_eq!(
+        TargetGrid::generate(bounds, 65_536, 65_536, 7),
+        Err(TargetGridError::TooManyTargets)
+    );
 }
 
 #[test]
