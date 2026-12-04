@@ -29,14 +29,20 @@ This needs Rust 1.88 or later and the libxkbcommon development headers.
 - the Python tests under `scripts/tests`
 
 `scripts/gate --check` runs every stage except the tests. CI runs
-`scripts/gate --all`, which reports every failing stage instead of stopping
-at the first.
+`scripts/gate --all`, which continues through stages after a failure and
+names failed stages. Individual ignored test invocations have five minutes,
+including any compilation. The Python suite has ten minutes and the
+disposable session stage has twenty minutes. The hosted job has a
+60-minute limit, including provisioning.
 
 On a machine without a Niri session, run `scripts/gate --all` from the
 repository root. The gate starts a disposable Niri on Xvfb with its own
 D-Bus session and AT-SPI registry, then closes it after the session tests
 finish. It needs Niri, Xvfb, D-Bus, AT-SPI and a running systemd user
-manager. A failure to start the session fails the gate. The full gate
+manager. A failure to start the session fails the gate. With `--all`,
+the Python launcher suite still runs without Niri if the disposable
+session fails before the suite can run. The installer readiness test
+that needs Niri is skipped in that case. The full gate
 keeps temporary test files under a short path so nested desktop sockets
 fit Linux's Unix socket limit. The gate uses `TMPDIR` as the parent when
 it is absolute and at most 22 bytes, and uses `/tmp` otherwise.

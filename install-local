@@ -31,8 +31,8 @@ resolve_installation() {
         codex_home="${WALDO_CODEX_HOME:-$install_root/codex}"
         runtime_tag="$(printf '%s' "$install_root" | sha256sum | cut -c1-12)"
         redirected_runtime="${WALDO_RUNTIME_DIR:-$XDG_RUNTIME_DIR/waldo-install-$runtime_tag}"
-        # The rehearsal default is an explicit override for every child,
-        # including MCP. Canonical resolution is left entirely to Settings.
+        # The rehearsal controller and CLI use this socket override. The
+        # installed manifests supply it to MCP during the proof.
         if [[ ! -v WALDO_SOCKET_PATH ]]; then
             export WALDO_SOCKET_PATH="$redirected_runtime/waldo/controller.sock"
         fi
@@ -62,7 +62,16 @@ resolve_installation() {
     # Check for a mask before resolving symlinks, which would turn the
     # configured service path into /dev/null.
     if [[ "$service_file" -ef /dev/null ]]; then
-        report_masked_unit
+        local managed_unit configured_unit
+        configured_unit="$(realpath -ms -- "$service_file")"
+        if [[ "$install_mode" == canonical ]] &&
+            managed_unit="$(systemctl --user show --property=FragmentPath --value waldod.service 2>/dev/null)" &&
+            [[ -n "$managed_unit" && "$(realpath -ms -- "$managed_unit")" == "$configured_unit" &&
+               "$configured_unit" != /dev/null ]]; then
+            report_managed_mask
+        else
+            printf 'The configured service file %s resolves to /dev/null. Set WALDO_SERVICE_FILE to a writable, unmasked waldod.service before retrying.\n' "$configured_unit" >&2
+        fi
         return 1
     fi
     service_file="$(realpath -m -- "$service_file")"
@@ -95,7 +104,7 @@ existing_marketplace_name() {
         if [[ ! -f "$1" ]] || ! name="$(jq -ers '
             select(length == 1) | .[0] | objects
             | select((.plugins // []) | type == "array")
-            | .name | strings | select(test("^[A-Za-z0-9_-]+$"))
+            | .name | strings | select(test("\\A[A-Za-z0-9_-]+\\z"))
         ' "$1" 2>/dev/null)"; then
             printf 'Could not read marketplace manifest: %s. Restore a valid manifest or move it aside before retrying.\n' "$1" >&2
             return 1
@@ -207,25 +216,39 @@ runtime_settings=(WALDO_SOCKET_PATH WALDO_LEASE_IDLE_TIMEOUT_SECONDS
 proof_deadline=300
 run_proof() {
     local transcript="$1" launcher="$2" command="$3 $4" status
+    local timeout_log="$1.timeout"
+    local -a agent_environment=(env -u LC_ALL)
+    if [[ -v LC_ALL ]]; then
+        agent_environment+=("LC_ALL=$LC_ALL")
+    fi
     shift 2
+    # Keep timeout's own messages separate from the agent's stderr. Exit
+    # codes 124 and 137 can also come from an agent that met the deadline.
     if (
         cd "$proof_dir/cwd" || exit 1
         unset "${runtime_settings[@]}"
-        "$launcher" timeout --kill-after=5s "$proof_deadline" "$@"
-    ) </dev/null >"$transcript"; then
+        "$launcher" env LC_ALL=C timeout --verbose --kill-after=5s "$proof_deadline" \
+            /bin/sh -c 'exec "$@" 2>&3 3>&-' _ "${agent_environment[@]}" "$@"
+    ) </dev/null >"$transcript" 3>&2 2>"$timeout_log"; then
         return 0
     else
         status=$?
     fi
-    case "$status" in
-        124|137) agent_diagnostic="proof timed out after ${proof_deadline}s ($command)" ;;
-        *) agent_diagnostic="$command failed (exit $status)" ;;
-    esac
+    local timeout_diagnostic
+    timeout_diagnostic=$(<"$timeout_log")
+    # GNU timeout can identify itself by name or by its executable path.
+    if [[ ( "$status" == 124 || "$status" == 137 ) &&
+        ( "$timeout_diagnostic" == "timeout: sending signal TERM to command "* ||
+          "$timeout_diagnostic" == /*"/timeout: sending signal TERM to command "* ) ]]; then
+        agent_diagnostic="proof timed out after ${proof_deadline}s ($command)"
+    else
+        agent_diagnostic="$command failed (exit $status)"
+    fi
     return 1
 }
 
-report_masked_unit() {
-    printf 'waldod.service is masked. Run systemctl --user unmask waldod.service before retrying.\n' >&2
+report_managed_mask() {
+    printf 'waldod.service is masked in the user manager. Run systemctl --user unmask waldod.service before retrying.\n' >&2
 }
 
 check_managed_unit() {
@@ -235,7 +258,7 @@ check_managed_unit() {
         return 1
     fi
     if [[ "$managed_unit" -ef /dev/null ]]; then
-        report_masked_unit
+        report_managed_mask
         return 1
     fi
     if [[ "$(realpath -m -- "$managed_unit")" != "$service_file" ]]; then
