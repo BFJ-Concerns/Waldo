@@ -285,17 +285,26 @@ impl PipelinedControllerClient {
     }
 
     pub async fn request(&self, message: ClientMessage) -> Result<ServerMessage, TransportError> {
+        self.send(message).await.response().await
+    }
+
+    /// Queues a request and returns once it is queued, before it is
+    /// answered. Requests reach the controller in the order they were
+    /// queued, so a caller that queues one request after another has
+    /// returned knows the controller reads them in that order.
+    pub async fn send(&self, message: ClientMessage) -> PendingResponse {
         let (response_tx, response_rx) = oneshot::channel();
-        let sent = self
+        let queued = self
             .requests
             .send(PendingRequest {
                 message,
                 response: response_tx,
             })
-            .await;
-        match (sent, response_rx.await) {
-            (Ok(()), Ok(response)) => response,
-            _ => Err(self.recorded_failure().await),
+            .await
+            .is_ok();
+        PendingResponse {
+            client: self.clone(),
+            response: queued.then_some(response_rx),
         }
     }
 
@@ -303,6 +312,26 @@ impl PipelinedControllerClient {
         match &self.connection.lock().await.failure {
             Some(reason) => TransportError::ConnectionFailed(reason.clone()),
             None => TransportError::ConnectionClosed,
+        }
+    }
+}
+
+/// The answer to a request [`PipelinedControllerClient::send`] queued.
+pub struct PendingResponse {
+    client: PipelinedControllerClient,
+    /// `None` where the connection had closed before the request was queued.
+    response: Option<oneshot::Receiver<Result<ServerMessage, TransportError>>>,
+}
+
+impl PendingResponse {
+    /// Waits for the controller's response.
+    pub async fn response(self) -> Result<ServerMessage, TransportError> {
+        match self.response {
+            Some(response) => match response.await {
+                Ok(response) => response,
+                Err(_) => Err(self.client.recorded_failure().await),
+            },
+            None => Err(self.client.recorded_failure().await),
         }
     }
 }

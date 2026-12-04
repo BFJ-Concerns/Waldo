@@ -32,8 +32,9 @@ A completed batch with an inconclusive application outcome is successful.
   that names it starts it, and later requests from the same caller find it
   as it was left. Over the controller socket a caller is a connection; how
   MCP requests map onto callers is under
-  [Other MCP clients](#other-mcp-clients). An agent sends `private` once and
-  names the desktop by its `desktop_id` from then on.
+  [Other MCP clients](#other-mcp-clients), where under 2026-07-28 each
+  request is a caller of its own and so starts a new desktop. An agent sends
+  `private` once and names the desktop by its `desktop_id` from then on.
 - `{"type":"existing","desktop_id":N}` is a desktop Query listed, by its
   identifier. It never starts a desktop; an identifier the controller no
   longer serves is refused with `unknown_desktop`.
@@ -73,7 +74,9 @@ no arguments, as a stdio server. It reaches the controller on the socket
 governs each tool call.
 
 The server speaks MCP 2026-07-28 and, beside it, the earlier revisions
-2024-11-05, 2025-03-26, 2025-06-18 and 2025-11-25:
+2024-11-05, 2025-06-18 and 2025-11-25. It does not speak 2025-03-26, which
+requires a server to take JSON-RPC batches: a client asking for it is
+answered with 2025-11-25, and an array sent as a request is refused.
 
 - A 2026-07-28 request carries `io.modelcontextprotocol/protocolVersion` and
   `io.modelcontextprotocol/clientCapabilities` in `params._meta`, and needs
@@ -83,12 +86,13 @@ The server speaks MCP 2026-07-28 and, beside it, the earlier revisions
   list. Each such request is a caller of its own: a Query or Observe naming
   `private`, or no desktop, starts a new private desktop, and later
   requests name it by the `desktop_id` in the result. A desktop started for
-  a request that then fails is ended.
+  a request that then fails, or is cancelled, is ended; one the controller
+  will not end is left to its idle timeout.
 - A request without that metadata is served under an earlier revision once
   the client has sent `initialize`, with its `protocolVersion`,
   `capabilities` and `clientInfo`, and then `notifications/initialized`.
-  Until then every request but `initialize` and `ping` is refused with
-  `-32602`. The `initialize` result carries the same instructions. The
+  Until then a tool or resource request is refused with `-32602`, and a
+  method the server does not have with `-32601`, as at any time. The `initialize` result carries the same instructions. The
   process is then one session and one caller: every `private` reaches its
   one private desktop.
 
@@ -107,14 +111,20 @@ read the whole of it.
 [Guidance for driving agents](agent-guidance.md) gives the same facts for a
 reader.
 
-The server sends the controller one `act` at a time, in the order they
-arrive. `notifications/cancelled` naming a running `act` stops its batch as
-`stop` does, releasing the server's driving lease, and that `act` is never
-answered. One naming an `act` still waiting its turn withdraws it unsent,
-and the running one carries on. A cancelled `observe` or `query` is not
-answered either, and a private desktop started for it is ended. When the
-client closes the server's standard input, the server answers nothing more
-and closes its controller connection, which ends any batch still running.
+The server sends the controller one `act` at a time, in the order their
+lines arrive. A `stop` stops the running batch and withdraws every `act`
+that arrived before it and is still waiting its turn: each is answered with
+`cancelled` and none of its actions runs, so no `act` sent before a `stop`
+reaches the desktop after that `stop` has returned. An `act` sent after the
+`stop` runs in its turn. `notifications/cancelled` naming a running `act`
+stops its batch as `stop` does, releasing the server's driving lease, and
+that `act` is never answered. One naming an `act` still waiting its turn
+withdraws it unsent, and the running one carries on. A cancelled `observe`
+or `query` is not answered either, and a private desktop started for it is
+ended, or left to its idle timeout where the controller will not end it.
+When the client closes the server's standard input, the server answers
+nothing more and closes its controller connection, which ends any batch
+still running.
 
 ## Command-line client
 

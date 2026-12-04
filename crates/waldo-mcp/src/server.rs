@@ -12,7 +12,7 @@ use std::{
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter},
-    sync::{Mutex, mpsc, watch},
+    sync::{Mutex, mpsc, oneshot, watch},
     task::JoinSet,
 };
 use waldo_protocol::{
@@ -43,11 +43,83 @@ pub struct McpServer {
     client_id: ClientId,
     controller: Arc<Mutex<Option<PipelinedControllerClient>>>,
     next_request_id: Arc<AtomicU64>,
-    /// Held by an Act from before it is sent until it is answered or
-    /// stopped. The controller runs one Act per connection and queues the
-    /// rest, where a Stop does not reach them, so an Act waits its turn
-    /// here, where cancelling it withdraws it unsent.
-    act_turn: Arc<Mutex<()>>,
+    /// How many Stops have been read from the client. An Act read before a
+    /// Stop is withdrawn unsent if it has not reached the controller by the
+    /// time that Stop is read.
+    stops_read: Arc<AtomicU64>,
+    /// Held while a request is queued on the controller connection, so an
+    /// Act's check of [`Self::stops_read`] and its queuing happen together:
+    /// a Stop queued after it reaches the controller after it, and so stops
+    /// it.
+    sending: Arc<Mutex<()>>,
+}
+
+/// An Act's place in line. The controller runs one Act per connection and
+/// queues the rest, where a Stop does not reach them, so the server sends
+/// one Act at a time, in the order their lines were read.
+struct ActTurn {
+    /// Resolves once the Act read before this one has finished, or at once
+    /// for the first.
+    previous: Option<oneshot::Receiver<()>>,
+    /// Dropped when this Act has finished, which lets the next one go.
+    finished: oneshot::Sender<()>,
+    /// [`McpServer::stops_read`] as this Act's line was read.
+    stops_read: u64,
+}
+
+impl ActTurn {
+    /// Waits for the Act before this one to finish. A call cancelled while
+    /// it waits returns `None` at once, and its place passes to the next Act
+    /// only once the one before it has finished.
+    async fn wait(self, cancel: &mut Cancellation) -> Option<ActTurnHeld> {
+        let Self {
+            previous,
+            finished,
+            stops_read,
+        } = self;
+        let Some(mut previous) = previous else {
+            return Some(ActTurnHeld {
+                _finished: finished,
+                stops_read,
+            });
+        };
+        tokio::select! {
+            biased;
+            () = cancel.requested() => {
+                tokio::spawn(async move {
+                    let _ = previous.await;
+                    drop(finished);
+                });
+                None
+            }
+            _ = &mut previous => Some(ActTurnHeld { _finished: finished, stops_read }),
+        }
+    }
+}
+
+/// An Act's turn, held until the Act has finished.
+struct ActTurnHeld {
+    _finished: oneshot::Sender<()>,
+    stops_read: u64,
+}
+
+/// The order of the Acts read so far, kept by the loop that reads input.
+#[derive(Default)]
+struct ActLine {
+    /// Resolves once the last Act read has finished.
+    last: Option<oneshot::Receiver<()>>,
+}
+
+impl ActLine {
+    /// Places an Act read now behind every Act read before it.
+    fn join(&mut self, stops_read: u64) -> ActTurn {
+        let (finished, next) = oneshot::channel();
+        ActTurn {
+            previous: self.last.replace(next),
+            finished,
+            stops_read,
+        }
+    }
 }
 
 /// A `tools/call` still being served, by the JSON text of its request id.
@@ -59,6 +131,11 @@ struct InFlight {
 struct Cancellation(watch::Receiver<bool>);
 
 impl Cancellation {
+    /// Whether the call has been cancelled by now.
+    fn is_requested(&self) -> bool {
+        *self.0.borrow()
+    }
+
     /// Resolves once the call is cancelled, and never if it is not.
     async fn requested(&mut self) {
         if self.0.wait_for(|cancelled| *cancelled).await.is_err() {
@@ -111,7 +188,8 @@ impl McpServer {
             client_id,
             controller: Arc::new(Mutex::new(None)),
             next_request_id: Arc::new(AtomicU64::new(2)),
-            act_turn: Arc::new(Mutex::new(())),
+            stops_read: Arc::new(AtomicU64::new(0)),
+            sending: Arc::new(Mutex::new(())),
         }
     }
 
@@ -120,7 +198,9 @@ impl McpServer {
     /// Everything but a tool call is answered in input order, so the
     /// `initialize` handshake advances exactly as the client sent it. Tool
     /// calls run alongside later input, so a Stop or a cancellation can
-    /// overtake an Act. Responses are written apart from reading, so a client
+    /// overtake an Act, but Acts reach the controller one at a time in the
+    /// order their lines were read, and a Stop withdraws every Act read
+    /// before it that has not yet reached the controller. Responses are written apart from reading, so a client
     /// that stops reading stdout still has its input, its end of input
     /// included, acted on. Once stdin closes the server answers nothing more:
     /// calls still running are dropped and the controller connection is
@@ -139,13 +219,14 @@ impl McpServer {
         let mut handshake = Handshake::default();
         let mut tasks: JoinSet<Completion> = JoinSet::new();
         let mut in_flight = HashMap::new();
+        let mut acts = ActLine::default();
 
         loop {
             tokio::select! {
                 line = lines.next_line() => match line? {
                     Some(line) => {
                         if let Some(response) =
-                            self.receive(&line, &mut handshake, &mut tasks, &mut in_flight)
+                            self.receive(&line, &mut handshake, &mut tasks, &mut in_flight, &mut acts)
                         {
                             queue(&responses, response);
                         }
@@ -196,6 +277,7 @@ impl McpServer {
         handshake: &mut Handshake,
         tasks: &mut JoinSet<Completion>,
         in_flight: &mut HashMap<String, InFlight>,
+        acts: &mut ActLine,
     ) -> Option<Value> {
         let message = match parse_message(line) {
             Ok(message) => message,
@@ -232,12 +314,33 @@ impl McpServer {
                         "this id belongs to a request that is still being served",
                     ));
                 }
+                let message = match self.tool_message(call) {
+                    Ok(message) => message,
+                    Err(failure) => {
+                        return Some(
+                            json!({ "jsonrpc": "2.0", "id": id, "result": era.complete(failure) }),
+                        );
+                    }
+                };
+                // An Act's place in line and the Stops it precedes are fixed
+                // here, as its line is read, not when its task first runs.
+                let turn = match &message {
+                    ClientMessage::Act { .. } => {
+                        Some(acts.join(self.stops_read.load(Ordering::SeqCst)))
+                    }
+                    ClientMessage::Stop { .. } => {
+                        self.stops_read.fetch_add(1, Ordering::SeqCst);
+                        None
+                    }
+                    _ => None,
+                };
                 let server = self.clone();
                 let answers = key.clone();
                 let (cancel, cancelled) = watch::channel(false);
                 tasks.spawn(async move {
-                    let (result, started) =
-                        server.call_tool(call, era, Cancellation(cancelled)).await?;
+                    let (result, started) = server
+                        .call_tool(message, turn, era, Cancellation(cancelled))
+                        .await?;
                     let result = era.complete(result);
                     Some(Served {
                         key: answers,
@@ -330,29 +433,25 @@ impl McpServer {
     /// served on a private desktop stood up for it alone; the result's
     /// `desktop_id` is how later requests name that desktop.
     ///
+    /// An Act, which comes with its `turn`, waits for every Act read before
+    /// it to finish, and is answered as withdrawn, unsent, where a Stop was
+    /// read after it before its turn came.
+    ///
     /// A cancelled call is answered with nothing, and undoes what it began:
     /// a cancelled Act is stopped at the controller as the `stop` tool would
     /// stop it, before the next Act takes its turn, and a desktop stood up
     /// for a cancelled call is ended.
     async fn call_tool(
         &self,
-        call: ToolCall,
+        mut message: ClientMessage,
+        turn: Option<ActTurn>,
         era: Era,
         mut cancel: Cancellation,
     ) -> Option<ToolOutcome> {
-        let mut message = match self.tool_message(call) {
-            Ok(message) => message,
-            Err(failure) => return Some((failure, None)),
-        };
-        let act = matches!(message, ClientMessage::Act { .. });
-        let _turn = if act {
-            tokio::select! {
-                biased;
-                () = cancel.requested() => return None,
-                turn = self.act_turn.lock() => Some(turn),
-            }
-        } else {
-            None
+        let act = turn.is_some();
+        let turn = match turn {
+            Some(turn) => Some(turn.wait(&mut cancel).await?),
+            None => None,
         };
 
         let controller = match self.controller().await {
@@ -369,6 +468,26 @@ impl McpServer {
             },
             Era::Handshake => None,
         };
+        let pending = {
+            let sending = self.sending.lock().await;
+            // A call cancelled before it is queued is withdrawn unsent: an
+            // Act once queued is run by the controller before it reads a
+            // Stop sent after it.
+            if cancel.is_requested() {
+                drop(sending);
+                if let Some(desktop_id) = started {
+                    self.end_unclaimed_desktop(desktop_id).await;
+                }
+                return None;
+            }
+            if turn
+                .as_ref()
+                .is_some_and(|turn| turn.stops_read != self.stops_read.load(Ordering::SeqCst))
+            {
+                return Some((tool_failure(withdrawn_by_stop()), None));
+            }
+            controller.send(message).await
+        };
         let response = tokio::select! {
             biased;
             () = cancel.requested() => {
@@ -380,7 +499,7 @@ impl McpServer {
                 }
                 return None;
             }
-            response = controller.request(message) => response,
+            response = pending.response() => response,
         };
         let failed = matches!(response, Ok(ServerMessage::Error { .. }) | Err(_));
         if response.is_err() {
@@ -531,6 +650,15 @@ fn cancel(params: Option<&Value>, in_flight: &mut HashMap<String, InFlight>) {
     if let Some(cancelled) = in_flight.remove(&request_id.to_string()) {
         // A call that has finished has no receiver left to tell.
         let _ = cancelled.cancel.send(true);
+    }
+}
+
+/// The answer to an Act a Stop withdrew before it reached the controller.
+fn withdrawn_by_stop() -> ProtocolError {
+    ProtocolError {
+        code: waldo_protocol::ErrorCode::Cancelled,
+        message: "a stop sent after this act withdrew it before it reached the desktop; none of its actions ran".into(),
+        retryable: false,
     }
 }
 
@@ -840,6 +968,29 @@ mod tests {
                 super::check_list_params(Some(&params)).unwrap_err().code,
                 -32602
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_reads_the_whole_skill_over_stdio_under_either_revision() {
+        let skill = include_str!("../../../plugins/waldo/skills/desktop-control/SKILL.md");
+        let uri = "skill://desktop-control/SKILL.md";
+        let responses = exchange(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "resources/read", "params": {"_meta": modern_meta(), "uri": uri}}),
+            initialize(2),
+            initialized(),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": uri}}),
+        ])
+        .await;
+        let [modern, _, handshake] = responses.as_slice() else {
+            panic!("{responses:?}");
+        };
+
+        for read in [modern, handshake] {
+            let contents = read["result"]["contents"].as_array().unwrap();
+            assert_eq!(contents.len(), 1, "{read}");
+            assert_eq!(contents[0]["uri"], uri);
+            assert_eq!(contents[0]["text"].as_str().unwrap(), skill);
         }
     }
 
