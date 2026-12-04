@@ -273,9 +273,9 @@ pub(crate) async fn act(
 }
 
 /// Observes `source` after a batch, sampling until the application's frame
-/// settles when a visual change is expected and the grounding supplies a
-/// baseline for the returned source. The grounding also determines whether
-/// to read accessibility state.
+/// settles when a visual change is expected. Only frames of the returned
+/// source can serve as its baseline. The grounding determines whether to
+/// read accessibility state.
 async fn capture_post_action_observation(
     source: waldo_protocol::SourceSelector,
     grounding: &ObservationGrounding,
@@ -285,13 +285,14 @@ async fn capture_post_action_observation(
     connection_id: ConnectionId,
 ) -> Result<PostActionObservation, ProtocolError> {
     let include_accessibility = grounding.include_accessibility;
-    let compare_frames = expect_visual_change && source == grounding.source;
-    let previous_frame = grounding.frame_fingerprint;
+    let mut previous = (source == grounding.source).then_some((
+        grounding.frame_fingerprint,
+        grounding.application_frame_fingerprint,
+    ));
     let deadline = Instant::now() + POST_ACTION_FRAME_TIMEOUT;
-    let mut latest_frame = previous_frame;
-    let mut latest_application_frame = grounding.application_frame_fingerprint;
     let mut last_change = Instant::now();
-    let mut changed = false;
+    let mut composite_changed = false;
+    let mut application_changed = false;
     loop {
         let captured = capture_observation(
             source.clone(),
@@ -301,7 +302,7 @@ async fn capture_post_action_observation(
             connection_id,
         )
         .await?;
-        if !compare_frames {
+        if !expect_visual_change {
             return Ok(PostActionObservation {
                 captured,
                 frame_state: ApplicationFrameState::Unchanged,
@@ -311,16 +312,17 @@ async fn capture_post_action_observation(
         let now = Instant::now();
         let frame = captured.frame_fingerprint;
         let application_frame = captured.application_frame_fingerprint;
-        let composite_changed = frame != latest_frame;
-        if composite_changed {
-            latest_frame = frame;
+        if let Some((previous_frame, previous_application_frame)) =
+            previous.replace((frame, application_frame))
+        {
+            composite_changed |= frame != previous_frame;
+            if application_frame != previous_application_frame {
+                last_change = now;
+                application_changed = true;
+            }
         }
-        if application_frame != latest_application_frame {
-            latest_application_frame = application_frame;
-            last_change = now;
-            changed = true;
-        }
-        if changed && now.duration_since(last_change) >= POST_ACTION_FRAME_QUIET_PERIOD {
+        if application_changed && now.duration_since(last_change) >= POST_ACTION_FRAME_QUIET_PERIOD
+        {
             return Ok(PostActionObservation {
                 captured,
                 frame_state: ApplicationFrameState::Settled,
@@ -330,9 +332,9 @@ async fn capture_post_action_observation(
         if now >= deadline {
             return Ok(PostActionObservation {
                 captured,
-                frame_state: if changed {
+                frame_state: if application_changed {
                     ApplicationFrameState::Changing
-                } else if composite_changed || frame != previous_frame {
+                } else if composite_changed {
                     ApplicationFrameState::CursorOnly
                 } else {
                     ApplicationFrameState::Unchanged

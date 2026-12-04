@@ -104,7 +104,9 @@ impl ScreenCapturer for FixedCapturer {
 }
 
 /// The crop always differs from the full output, even when nothing moves.
-struct DifferentCropCapturer;
+struct DifferentCropCapturer {
+    crops: AtomicUsize,
+}
 
 impl ScreenCapturer for DifferentCropCapturer {
     fn available(&self) -> bool {
@@ -127,7 +129,7 @@ impl ScreenCapturer for DifferentCropCapturer {
             png: b"fixed-crop".to_vec(),
             width: width as u32,
             height: height as u32,
-            captured_at_unix_ms: 1,
+            captured_at_unix_ms: self.crops.fetch_add(1, Ordering::SeqCst) as u64,
         })
     }
 }
@@ -2052,7 +2054,9 @@ async fn wait_and_capture_actions_return_predicate_and_selected_frame_evidence()
         &path,
         Duration::from_secs(30),
         Arc::new(FixedInspector),
-        Arc::new(DifferentCropCapturer),
+        Arc::new(DifferentCropCapturer {
+            crops: AtomicUsize::new(0),
+        }),
         Arc::new(SuccessfulExecutor),
     )
     .unwrap();
@@ -2121,13 +2125,16 @@ async fn wait_and_capture_actions_return_predicate_and_selected_frame_evidence()
         result.completion_evidence.frame_state,
         ApplicationFrameState::Unchanged
     );
-    assert!(!result.completion_evidence.settle_deadline_reached);
+    assert!(result.completion_evidence.settle_deadline_reached);
     assert_eq!(result.receipts[1].route, Some(ActionRoute::ControllerWait));
     assert_eq!(result.receipts[1].predicate_result, Some(true));
     assert_eq!(result.receipts[2].route, Some(ActionRoute::Screencopy));
     assert_eq!(result.receipts[2].predicate_result, None);
+    let captured = result.observation.unwrap();
+    // Capture took the first crop, then Act sampled the crop repeatedly.
+    assert!(captured.captured_at_unix_ms >= 2);
     assert_eq!(
-        result.observation.unwrap().source,
+        captured.source,
         SourceSelector::Region {
             output_id: OutputId("DP-1".into()),
             region,
@@ -3423,56 +3430,79 @@ async fn continuous_repaint_is_changing_at_an_explicit_settle_deadline() {
         ControllerClient::connect(&path, ClientId::new("continuous-frame-test").unwrap())
             .await
             .unwrap();
-    let observed = client
-        .request(&ClientMessage::Observe {
-            request_id: RequestId::new(2),
-            request: ObserveRequest {
-                source: SourceSelector::Output {
-                    output_id: OutputId("DP-1".into()),
+    let output_id = OutputId("DP-1".into());
+    for source in [
+        SourceSelector::Output {
+            output_id: output_id.clone(),
+        },
+        SourceSelector::Region {
+            output_id,
+            region: LogicalRect {
+                origin: LogicalPoint { x: 10.0, y: 20.0 },
+                width: 100.0,
+                height: 80.0,
+            },
+        },
+    ] {
+        let observed = client
+            .request(&ClientMessage::Observe {
+                request_id: RequestId::new(2),
+                request: ObserveRequest {
+                    source: SourceSelector::Output {
+                        output_id: OutputId("DP-1".into()),
+                    },
+                    continue_from: None,
+                    include_accessibility: false,
+                    desktop: Some(DesktopSelector::Live {}),
                 },
-                continue_from: None,
-                include_accessibility: false,
-                desktop: Some(DesktopSelector::Live {}),
-            },
-        })
-        .await
-        .unwrap();
-    let ServerMessage::Observed { observation, .. } = observed else {
-        panic!("test observation failed")
-    };
-    let acted = client
-        .request(&ClientMessage::Act {
-            request_id: RequestId::new(3),
-            request: waldo_protocol::ActRequest {
-                observation_id: observation.id,
-                actions: vec![Action::Text {
-                    text: "dispatched".into(),
-                    route: waldo_protocol::TextRoutePreference::VirtualKeyboard,
-                }],
-                verification: vec![Predicate::FocusedWindow {
-                    window_id: WindowId("41".into()),
-                }],
-            },
-        })
-        .await
-        .unwrap();
-    let ServerMessage::Acted { result, .. } = acted else {
-        panic!("continuous repaint did not return an Act result")
-    };
-    assert_eq!(
-        result.receipts[0].status,
-        waldo_protocol::ReceiptStatus::Executed
-    );
-    assert_eq!(result.application_outcome, ApplicationOutcome::Inconclusive);
-    assert_eq!(
-        result.completion_evidence.frame_state,
-        ApplicationFrameState::Changing
-    );
-    assert!(result.completion_evidence.settle_deadline_reached);
-    assert_eq!(
-        result.completion_evidence.verification_agreement,
-        EvidenceAgreement::Agreed
-    );
+            })
+            .await
+            .unwrap();
+        let ServerMessage::Observed { observation, .. } = observed else {
+            panic!("test observation failed")
+        };
+        let mut actions = vec![Action::Text {
+            text: "dispatched".into(),
+            route: waldo_protocol::TextRoutePreference::VirtualKeyboard,
+        }];
+        if source != observation.source {
+            actions.push(Action::Capture {
+                source: source.clone(),
+            });
+        }
+        let acted = client
+            .request(&ClientMessage::Act {
+                request_id: RequestId::new(3),
+                request: waldo_protocol::ActRequest {
+                    observation_id: observation.id,
+                    actions,
+                    verification: vec![Predicate::FocusedWindow {
+                        window_id: WindowId("41".into()),
+                    }],
+                },
+            })
+            .await
+            .unwrap();
+        let ServerMessage::Acted { result, .. } = acted else {
+            panic!("continuous repaint did not return an Act result")
+        };
+        assert_eq!(
+            result.receipts[0].status,
+            waldo_protocol::ReceiptStatus::Executed
+        );
+        assert_eq!(result.application_outcome, ApplicationOutcome::Inconclusive);
+        assert_eq!(
+            result.completion_evidence.frame_state,
+            ApplicationFrameState::Changing
+        );
+        assert!(result.completion_evidence.settle_deadline_reached);
+        assert_eq!(
+            result.completion_evidence.verification_agreement,
+            EvidenceAgreement::Agreed
+        );
+
+        assert_eq!(result.observation.unwrap().source, source);
+    }
 
     drop(client);
     shutdown_tx.send(()).unwrap();

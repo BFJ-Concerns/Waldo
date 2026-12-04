@@ -202,11 +202,12 @@ Pointer drags, pointer paths and waits accept durations up to 60,000
 milliseconds. Inputs that depend on desktop state are checked during
 execution against the current desktop.
 
-Act's completion evidence uses the batch's grounding as its baseline. If
-the final capture uses another source, the evidence reports no established
-frame change (`unchanged`). An explicit frame-change verification predicate
-still compares the resulting capture with the earlier observation it cites
-of that same source.
+When an action may change the screen, Act samples the returned source for
+changes. It uses the grounding frame as its baseline when it shows that
+source, and the first sample otherwise. `unchanged` means Act established
+no frame change. The batch may have needed only one capture.
+An explicit frame-change verification predicate compares the returned
+frame with the earlier observation it cites of the same source.
 
 ### Launching onto a private desktop
 
