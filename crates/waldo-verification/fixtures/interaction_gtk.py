@@ -154,14 +154,14 @@ class GtkInteractionFixture(Gtk.Application):
         return GLib.SOURCE_REMOVE
 
     def pointer_enter(self, _controller, x, y):
-        self.oracle.record("pointer_entered", "interaction-surface", x=x, y=y)
+        self.oracle.record("pointer_entered", "interaction-surface", x=x - BOUNDARY_INSET, y=y - BOUNDARY_INSET)
 
     def pointer_move(self, _controller, x, y):
         self.oracle.count("pointer_moves")
         if self.pointer_origin is not None:
             distance = abs(x - self.pointer_origin[0]) + abs(y - self.pointer_origin[1])
             self.dragged = self.dragged or distance >= 12
-        self.oracle.record("pointer_moved", "interaction-surface", x=x, y=y)
+        self.oracle.record("pointer_moved", "interaction-surface", x=x - BOUNDARY_INSET, y=y - BOUNDARY_INSET)
 
     def pointer_press(self, gesture, _count, x, y):
         self.pointer_origin = (x, y)
@@ -170,8 +170,8 @@ class GtkInteractionFixture(Gtk.Application):
         self.oracle.record(
             "pointer_pressed",
             "interaction-surface",
-            x=x,
-            y=y,
+            x=x - BOUNDARY_INSET,
+            y=y - BOUNDARY_INSET,
             button=gesture.get_current_button(),
         )
 
@@ -185,8 +185,8 @@ class GtkInteractionFixture(Gtk.Application):
         self.oracle.record(
             "pointer_released",
             "interaction-surface",
-            x=x,
-            y=y,
+            x=x - BOUNDARY_INSET,
+            y=y - BOUNDARY_INSET,
             button=gesture.get_current_button(),
         )
         self.pointer_origin = None

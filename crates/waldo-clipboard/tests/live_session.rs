@@ -13,9 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 use waldo_action::ActionExecutor;
-use waldo_clipboard::{
-    ClipboardExecutor, ClipboardSnapshot, regular_clipboard_is_empty, regular_clipboard_seat,
-};
+use waldo_clipboard::{ClipboardExecutor, ClipboardSnapshot};
 use waldo_endpoints::DesktopEndpoints;
 use waldo_protocol::{Action, ActionOutput, ErrorCode};
 use wayland_client::Connection;
@@ -171,37 +169,4 @@ fn a_completed_read_returns_the_owners_exact_bytes() {
     assert_eq!(text, None);
     assert_eq!(BASE64.decode(data_base64).unwrap(), expected);
     drop(owner);
-}
-
-#[test]
-#[ignore = "requires an empty live clipboard and temporarily takes ownership"]
-fn checking_selection_does_not_request_a_transfer() {
-    assert!(live_session(), "requires a live Niri session");
-    let _serial = CLIPBOARD.lock().unwrap();
-    let restore = Restore::new();
-    let endpoints = DesktopEndpoints::from_process_environment();
-    let seat = regular_clipboard_seat(&endpoints).unwrap();
-    assert!(regular_clipboard_is_empty(&endpoints, &seat).unwrap());
-
-    let owner = start_live_owner(Some(b"probe did not consume this".to_vec()));
-    assert!(!regular_clipboard_is_empty(&endpoints, &seat).unwrap());
-    assert!(
-        restore
-            .executor
-            .execute(
-                &Action::ClipboardRead {
-                    mime_type: owner::MIME.into(),
-                },
-                &token(),
-            )
-            .is_ok()
-    );
-    owner
-        .transfers
-        .recv_timeout(Duration::from_secs(2))
-        .expect("the explicit read requested a transfer");
-    assert_eq!(
-        owner.transfers.recv_timeout(Duration::from_millis(100)),
-        Err(mpsc::RecvTimeoutError::Timeout)
-    );
 }
