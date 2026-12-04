@@ -9,14 +9,18 @@ use std::{
         fd::{AsFd, OwnedFd},
         unix::fs::FileExt,
     },
+    time::{Duration, Instant},
 };
 
 use nix::sys::memfd::{MFdFlags, memfd_create};
-use waldo_endpoints::DesktopEndpoints;
+use waldo_endpoints::{
+    DesktopEndpoints,
+    wayland_wait::{bind_global, roundtrip, update_globals},
+};
 use waldo_protocol::ProtocolError;
 use wayland_client::{
     Connection, Dispatch, EventQueue, QueueHandle, WEnum,
-    globals::{GlobalListContents, registry_queue_init},
+    globals::Global,
     protocol::{wl_keyboard, wl_registry, wl_seat},
 };
 
@@ -40,6 +44,7 @@ use protocol::client::{
     zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
 };
 
+const SETUP_TIMEOUT: Duration = Duration::from_secs(1);
 const KEYMAP_FORMAT_XKB_V1: u32 = 1;
 const KEY_RELEASED: u32 = 0;
 const KEY_PRESSED: u32 = 1;
@@ -56,6 +61,7 @@ pub(crate) struct Device {
 
 #[derive(Default)]
 pub(crate) struct WaylandState {
+    globals: Vec<Global>,
     has_keyboard: bool,
     /// The most recent keymap the seat reported, not yet taken.
     pending_keymap: Option<Result<String, ProtocolError>>,
@@ -70,32 +76,42 @@ impl Device {
     pub(crate) fn connect(
         endpoints: &DesktopEndpoints,
     ) -> Result<(Self, Option<String>), ProtocolError> {
-        let connection = endpoints.connect_wayland().map_err(|error| {
+        let deadline = Instant::now() + SETUP_TIMEOUT;
+        let connection = endpoints.connect_wayland_until(deadline).map_err(|error| {
             ProtocolError::backend_failure(format!("connect to Wayland: {error}"), true)
         })?;
-        let (globals, mut queue) =
-            registry_queue_init::<WaylandState>(&connection).map_err(|error| {
-                ProtocolError::backend_failure(format!("read Wayland globals: {error}"), true)
-            })?;
+        Self::connect_on(connection, deadline)
+    }
+
+    fn connect_on(
+        connection: Connection,
+        deadline: Instant,
+    ) -> Result<(Self, Option<String>), ProtocolError> {
+        let mut queue = connection.new_event_queue();
         let qh = queue.handle();
+        let registry = connection.display().get_registry(&qh, ());
+        let mut state = WaylandState::default();
+        roundtrip(&connection, &mut queue, &mut state, deadline).map_err(|error| {
+            ProtocolError::backend_failure(format!("read Wayland globals: {error}"), true)
+        })?;
         let manager: ZwpVirtualKeyboardManagerV1 =
-            globals.bind(&qh, 1..=1, ()).map_err(|error| {
+            bind_global(&registry, &state.globals, &qh, 1..=1).map_err(|error| {
                 ProtocolError::backend_failure(
                     format!("bind virtual-keyboard manager: {error}"),
                     false,
                 )
             })?;
-        let seat: wl_seat::WlSeat = globals.bind(&qh, 1..=9, ()).map_err(|error| {
-            ProtocolError::backend_failure(format!("bind Wayland seat: {error}"), false)
-        })?;
+        let seat: wl_seat::WlSeat =
+            bind_global(&registry, &state.globals, &qh, 1..=9).map_err(|error| {
+                ProtocolError::backend_failure(format!("bind Wayland seat: {error}"), false)
+            })?;
 
-        let mut state = WaylandState::default();
-        queue.roundtrip(&mut state).map_err(|error| {
+        roundtrip(&connection, &mut queue, &mut state, deadline).map_err(|error| {
             ProtocolError::backend_failure(format!("read seat capabilities: {error}"), true)
         })?;
         let seat_keyboard = state.has_keyboard.then(|| seat.get_keyboard(&qh, ()));
         if seat_keyboard.is_some() {
-            queue.roundtrip(&mut state).map_err(|error| {
+            roundtrip(&connection, &mut queue, &mut state, deadline).map_err(|error| {
                 ProtocolError::backend_failure(format!("read seat keymap: {error}"), true)
             })?;
         }
@@ -247,15 +263,16 @@ fn read_keymap(fd: OwnedFd, size: u32) -> Result<String, ProtocolError> {
     Ok(text.trim_end_matches('\0').to_owned())
 }
 
-impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandState {
+impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
     fn event(
-        _state: &mut Self,
+        state: &mut Self,
         _proxy: &wl_registry::WlRegistry,
-        _event: wl_registry::Event,
-        _data: &GlobalListContents,
+        event: wl_registry::Event,
+        _data: &(),
         _connection: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+        update_globals(&mut state.globals, event);
     }
 }
 
@@ -324,6 +341,33 @@ impl Dispatch<ZwpVirtualKeyboardV1, ()> for WaylandState {
 #[cfg(test)]
 mod tests {
     use super::{MAX_KEYMAP_BYTES, read_keymap};
+
+    #[test]
+    fn setup_times_out_when_the_compositor_keeps_the_socket_open() {
+        use std::{
+            os::unix::net::UnixStream,
+            time::{Duration, Instant},
+        };
+
+        let (client, silent_peer) = UnixStream::pair().unwrap();
+        let connection = super::Connection::from_socket(client).unwrap();
+        let (finished, hold_open) = std::sync::mpsc::channel::<()>();
+        let peer = std::thread::spawn(move || {
+            let _ = hold_open.recv_timeout(Duration::from_secs(2));
+            drop(silent_peer);
+        });
+        let deadline = Instant::now() + Duration::from_millis(40);
+        let error = super::Device::connect_on(connection, deadline)
+            .err()
+            .unwrap();
+        drop(finished);
+        peer.join().unwrap();
+        assert!(error.message.contains("read Wayland globals"), "{error:?}");
+        assert!(
+            error.message.contains("reply deadline elapsed"),
+            "{error:?}"
+        );
+    }
 
     #[test]
     fn keymap_sizes_outside_the_bound_are_refused_before_reading() {

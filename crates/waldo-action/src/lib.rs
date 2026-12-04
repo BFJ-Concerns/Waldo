@@ -53,6 +53,17 @@ pub trait ActionExecutor: Send + Sync {
         self.execute(action, cancellation)
     }
 
+    /// Executes a window or workspace operation whose grounding may need
+    /// rechecking after waiting for a place in the compositor's IPC queue.
+    fn execute_grounded_niri(
+        &self,
+        action: &Action,
+        cancellation: &ExecutionToken,
+        _revalidate: &dyn Fn() -> Result<(), ActionExecutionFailure>,
+    ) -> Result<ActionExecution, ActionExecutionFailure> {
+        self.execute(action, cancellation)
+    }
+
     /// Whether this executor has initialised the named live backend route.
     fn supports(&self, _route: ActionRoute) -> bool {
         false

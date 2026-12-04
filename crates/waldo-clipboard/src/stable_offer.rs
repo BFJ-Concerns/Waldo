@@ -67,12 +67,19 @@ fn discover(
     cancellation: Option<&ExecutionToken>,
 ) -> Result<Discovered, ProtocolError> {
     let connection = endpoints
-        .connect_wayland_until(deadline)
-        .map_err(|error| match error {
-            WaylandConnectError::Missing(missing) => {
-                ProtocolError::unsupported_capability(format!("connect to Wayland: {missing}"))
-            }
-            error => ProtocolError::backend_failure(format!("connect to Wayland: {error}"), true),
+        .connect_wayland_while(deadline, |_| {
+            !cancellation.is_some_and(ExecutionToken::is_cancelled)
+        })
+        .or_else(|error| {
+            require_not_cancelled(cancellation)?;
+            Err(match error {
+                WaylandConnectError::Missing(missing) => {
+                    ProtocolError::unsupported_capability(format!("connect to Wayland: {missing}"))
+                }
+                error => {
+                    ProtocolError::backend_failure(format!("connect to Wayland: {error}"), true)
+                }
+            })
         })?;
     let queue = connection.new_event_queue::<OfferState>();
     let qh = queue.handle();

@@ -96,7 +96,8 @@ not put back. Read the one that applies instead of inferring the cause.
   something could not be put back as it was, such as the clipboard. The
   call is marked as an error for that reason alone: tell the operator what
   it says. After a Stop that interrupted a paste,
-  `references/clipboard-paste.md` says what the clipboard then holds.
+  `references/clipboard-paste.md` says what Waldo did with the clipboard
+  and what the limitation leaves unconfirmed.
 - **`presentation_error` on an Observe or Act result.** The image could not
   be delivered. It comes on an Act that stopped early as well as on one
   that ran to its end. Its receipts stand and say which actions ran, so
