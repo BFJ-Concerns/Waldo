@@ -115,6 +115,10 @@ pub(crate) const SKILL_FILES: &[(&str, &str)] = &[
             "../../../plugins/waldo/skills/desktop-control/references/private-desktop-ended.md"
         ),
     ),
+    (
+        "references/text-entry.md",
+        include_str!("../../../plugins/waldo/skills/desktop-control/references/text-entry.md"),
+    ),
 ];
 
 /// The skill's body, `SKILL.md`, as the plugin ships it.
