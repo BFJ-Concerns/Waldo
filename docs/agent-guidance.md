@@ -43,9 +43,11 @@ skill's JSON examples to the schema.
   starts, and removed with everything in it when the desktop ends. The
   agent reaches the operator's files by their full paths, saves anything
   that must outlast the desktop outside that home, and expects each
-  application to start with none of the operator's settings or logins. A
-  task that needs those settings or logins is one the private desktop
-  cannot serve.
+  application to start with none of the operator's settings or logins. An
+  application reaches them only where its launch command names the
+  operator's own profile or settings directory, and an instance of the
+  operator's that already uses that profile may then take the launch and
+  open nothing on the private desktop, as the item above describes.
 - **The windows of a launched program.** A window's `pid` in Query is the
   process Niri reports for the window, which need not be the process the
   agent launched; Waldo passes on Niri's value unchanged. So the agent
