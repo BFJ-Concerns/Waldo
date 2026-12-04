@@ -386,15 +386,64 @@ async fn a_saved_act_replays_frame_waits_and_verification_against_fresh_groundin
         );
     }
 
-    let unmatched = serde_json::json!({
-        "observation_id": 85,
-        "actions": [],
-        "verification": [{"type": "frame_changed", "from": 1}],
+    shutdown_tx.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn a_saved_act_with_unreplayable_frame_references_starts_no_desktop() {
+    let directory = scratch("invalid-act-replay");
+    let socket = directory.join("controller").join("controller.sock");
+    let host = Arc::new(RecordingHost {
+        created: AtomicU64::new(0),
+        ended: Arc::new(Mutex::new(Vec::new())),
     });
-    fs::write(&act, unmatched.to_string()).unwrap();
-    let (ok, refused) = waldo(&socket, &arguments).await;
-    assert!(!ok, "{refused}");
-    assert_eq!(refused["error"]["code"], "stale_observation", "{refused}");
+    let service = ControllerService::bind_with_desktops(
+        &socket,
+        Duration::from_secs(30),
+        backends("LIVE-1"),
+        host.clone(),
+    )
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(service.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
+    let observe = directory.join("observe.json");
+    fs::write(
+        &observe,
+        r#"{"source":{"type":"output","output_id":"PRIVATE-1"},"include_accessibility":false}"#,
+    )
+    .unwrap();
+    let act = directory.join("act.json");
+    let arguments = [
+        "--desktop",
+        "private",
+        "act",
+        act.to_str().unwrap(),
+        "--observe",
+        observe.to_str().unwrap(),
+    ];
+    let unmatched = serde_json::json!({"type": "frame_changed", "from": 1});
+    for (actions, verification) in [
+        (
+            vec![serde_json::json!({"type": "wait", "predicate": unmatched, "timeout_ms": 0})],
+            Vec::new(),
+        ),
+        (Vec::new(), vec![unmatched]),
+    ] {
+        let document = serde_json::json!({
+            "observation_id": 85,
+            "actions": actions,
+            "verification": verification,
+        });
+        fs::write(&act, document.to_string()).unwrap();
+        let (ok, refused) = waldo(&socket, &arguments).await;
+        assert!(!ok, "{refused}");
+        assert_eq!(refused["error"]["code"], "stale_observation", "{refused}");
+        assert_eq!(host.created.load(Ordering::SeqCst), 0);
+    }
 
     shutdown_tx.send(()).unwrap();
     task.await.unwrap().unwrap();

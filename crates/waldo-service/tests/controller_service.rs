@@ -105,7 +105,9 @@ impl ScreenCapturer for FixedCapturer {
 }
 
 /// The crop always differs from the full output, even when nothing moves.
-struct DifferentCropCapturer;
+struct DifferentCropCapturer {
+    crops: AtomicUsize,
+}
 
 impl ScreenCapturer for DifferentCropCapturer {
     fn available(&self) -> bool {
@@ -128,7 +130,7 @@ impl ScreenCapturer for DifferentCropCapturer {
             png: b"fixed-crop".to_vec(),
             width: width as u32,
             height: height as u32,
-            captured_at_unix_ms: 1,
+            captured_at_unix_ms: self.crops.fetch_add(1, Ordering::SeqCst) as u64,
         })
     }
 }
@@ -2053,7 +2055,9 @@ async fn wait_and_capture_actions_return_predicate_and_selected_frame_evidence()
         &path,
         Duration::from_secs(30),
         Arc::new(FixedInspector),
-        Arc::new(DifferentCropCapturer),
+        Arc::new(DifferentCropCapturer {
+            crops: AtomicUsize::new(0),
+        }),
         Arc::new(SuccessfulExecutor),
     )
     .unwrap();
@@ -2122,13 +2126,16 @@ async fn wait_and_capture_actions_return_predicate_and_selected_frame_evidence()
         result.completion_evidence.frame_state,
         ApplicationFrameState::Unchanged
     );
-    assert!(!result.completion_evidence.settle_deadline_reached);
+    assert!(result.completion_evidence.settle_deadline_reached);
     assert_eq!(result.receipts[1].route, Some(ActionRoute::ControllerWait));
     assert_eq!(result.receipts[1].predicate_result, Some(true));
     assert_eq!(result.receipts[2].route, Some(ActionRoute::Screencopy));
     assert_eq!(result.receipts[2].predicate_result, None);
+    let captured = result.observation.unwrap();
+    // Capture took the first crop, then Act sampled the crop repeatedly.
+    assert!(captured.captured_at_unix_ms >= 2);
     assert_eq!(
-        result.observation.unwrap().source,
+        captured.source,
         SourceSelector::Region {
             output_id: OutputId("DP-1".into()),
             region,
@@ -2905,6 +2912,24 @@ async fn act_refuses_invalid_actions_and_unmeasurable_verification_before_dispat
             duration_ms: 60_001,
         },
         Action::KeyChord { keys: Vec::new() },
+        Action::Accessibility {
+            element: waldo_protocol::ElementHandle("element-1".into()),
+            operation: waldo_protocol::AccessibilityOperation::SetValue {
+                value: "1e400".into(),
+            },
+        },
+        Action::Accessibility {
+            element: waldo_protocol::ElementHandle("element-1".into()),
+            operation: waldo_protocol::AccessibilityOperation::SetValue {
+                value: "NaN".into(),
+            },
+        },
+        Action::Accessibility {
+            element: waldo_protocol::ElementHandle("element-1".into()),
+            operation: waldo_protocol::AccessibilityOperation::SetValue {
+                value: "none".into(),
+            },
+        },
         Action::Window {
             window_id: WindowId("41".into()),
             operation: waldo_protocol::WindowOperation::SetSize {
@@ -2958,6 +2983,29 @@ async fn act_refuses_invalid_actions_and_unmeasurable_verification_before_dispat
         };
         assert_eq!(error.code, ErrorCode::InvalidRequest, "{invalid:?}");
     }
+    let response = client
+        .request(&ClientMessage::Act {
+            request_id: RequestId::new(30),
+            request: waldo_protocol::ActRequest {
+                observation_id: observation.id,
+                actions: vec![
+                    window,
+                    Action::Text {
+                        // The text fits alone, but the complete clipboard offer exceeds 16 MiB.
+                        text: "x".repeat(4 * 1024 * 1024),
+                        route: waldo_protocol::TextRoutePreference::ClipboardPaste,
+                    },
+                ],
+                verification: Vec::new(),
+            },
+        })
+        .await
+        .unwrap();
+    let ServerMessage::Error { error, .. } = response else {
+        panic!("oversized paste must be refused before the batch runs: {response:?}");
+    };
+    assert_eq!(error.code, ErrorCode::UnsupportedCapability);
+    assert!(error.message.contains("transfer limit"));
     assert_eq!(dispatches.load(Ordering::SeqCst), 0);
 
     drop(client);
@@ -3414,56 +3462,79 @@ async fn continuous_repaint_is_changing_at_an_explicit_settle_deadline() {
         ControllerClient::connect(&path, ClientId::new("continuous-frame-test").unwrap())
             .await
             .unwrap();
-    let observed = client
-        .request(&ClientMessage::Observe {
-            request_id: RequestId::new(2),
-            request: ObserveRequest {
-                source: SourceSelector::Output {
-                    output_id: OutputId("DP-1".into()),
+    let output_id = OutputId("DP-1".into());
+    for source in [
+        SourceSelector::Output {
+            output_id: output_id.clone(),
+        },
+        SourceSelector::Region {
+            output_id,
+            region: LogicalRect {
+                origin: LogicalPoint { x: 10.0, y: 20.0 },
+                width: 100.0,
+                height: 80.0,
+            },
+        },
+    ] {
+        let observed = client
+            .request(&ClientMessage::Observe {
+                request_id: RequestId::new(2),
+                request: ObserveRequest {
+                    source: SourceSelector::Output {
+                        output_id: OutputId("DP-1".into()),
+                    },
+                    continue_from: None,
+                    include_accessibility: false,
+                    desktop: Some(DesktopSelector::Live {}),
                 },
-                continue_from: None,
-                include_accessibility: false,
-                desktop: Some(DesktopSelector::Live {}),
-            },
-        })
-        .await
-        .unwrap();
-    let ServerMessage::Observed { observation, .. } = observed else {
-        panic!("test observation failed")
-    };
-    let acted = client
-        .request(&ClientMessage::Act {
-            request_id: RequestId::new(3),
-            request: waldo_protocol::ActRequest {
-                observation_id: observation.id,
-                actions: vec![Action::Text {
-                    text: "dispatched".into(),
-                    route: waldo_protocol::TextRoutePreference::VirtualKeyboard,
-                }],
-                verification: vec![Predicate::FocusedWindow {
-                    window_id: WindowId("41".into()),
-                }],
-            },
-        })
-        .await
-        .unwrap();
-    let ServerMessage::Acted { result, .. } = acted else {
-        panic!("continuous repaint did not return an Act result")
-    };
-    assert_eq!(
-        result.receipts[0].status,
-        waldo_protocol::ReceiptStatus::Executed
-    );
-    assert_eq!(result.application_outcome, ApplicationOutcome::Inconclusive);
-    assert_eq!(
-        result.completion_evidence.frame_state,
-        ApplicationFrameState::Changing
-    );
-    assert!(result.completion_evidence.settle_deadline_reached);
-    assert_eq!(
-        result.completion_evidence.verification_agreement,
-        EvidenceAgreement::Agreed
-    );
+            })
+            .await
+            .unwrap();
+        let ServerMessage::Observed { observation, .. } = observed else {
+            panic!("test observation failed")
+        };
+        let mut actions = vec![Action::Text {
+            text: "dispatched".into(),
+            route: waldo_protocol::TextRoutePreference::VirtualKeyboard,
+        }];
+        if source != observation.source {
+            actions.push(Action::Capture {
+                source: source.clone(),
+            });
+        }
+        let acted = client
+            .request(&ClientMessage::Act {
+                request_id: RequestId::new(3),
+                request: waldo_protocol::ActRequest {
+                    observation_id: observation.id,
+                    actions,
+                    verification: vec![Predicate::FocusedWindow {
+                        window_id: WindowId("41".into()),
+                    }],
+                },
+            })
+            .await
+            .unwrap();
+        let ServerMessage::Acted { result, .. } = acted else {
+            panic!("continuous repaint did not return an Act result")
+        };
+        assert_eq!(
+            result.receipts[0].status,
+            waldo_protocol::ReceiptStatus::Executed
+        );
+        assert_eq!(result.application_outcome, ApplicationOutcome::Inconclusive);
+        assert_eq!(
+            result.completion_evidence.frame_state,
+            ApplicationFrameState::Changing
+        );
+        assert!(result.completion_evidence.settle_deadline_reached);
+        assert_eq!(
+            result.completion_evidence.verification_agreement,
+            EvidenceAgreement::Agreed
+        );
+
+        assert_eq!(result.observation.unwrap().source, source);
+    }
 
     drop(client);
     shutdown_tx.send(()).unwrap();

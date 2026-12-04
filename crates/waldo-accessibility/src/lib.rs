@@ -36,6 +36,27 @@ const SELECTION: &str = "org.a11y.atspi.Selection";
 const TEXT: &str = "org.a11y.atspi.Text";
 const VALUE: &str = "org.a11y.atspi.Value";
 
+/// Checks accessibility arguments independently of the desktop and element.
+pub fn validate_action_shape(action: &Action) -> Result<(), ProtocolError> {
+    match action {
+        Action::Accessibility {
+            operation: AccessibilityOperation::SetValue { value },
+            ..
+        } => parse_finite_value(value).map(|_| ()),
+        _ => Ok(()),
+    }
+}
+
+fn parse_finite_value(value: &str) -> Result<f64, ProtocolError> {
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
+        .ok_or_else(|| {
+            ProtocolError::invalid_request("accessibility value must be a finite number")
+        })
+}
+
 /// A compact snapshot plus its focused element, if AT-SPI reports one.
 pub struct AccessibilitySnapshot {
     pub nodes: Vec<AccessibilityNode>,
@@ -391,18 +412,8 @@ impl AccessibilityBackend {
             }
             AccessibilityOperation::SetValue { value } => {
                 require_interface(&interfaces, Interface::Value, "numeric value")?;
-                let value = value.parse::<f64>().map_err(|_| {
-                    ActionExecutionFailure::not_executed(ProtocolError::invalid_request(
-                        "accessibility value must be a finite number",
-                    ))
-                })?;
-                if !value.is_finite() {
-                    return Err(ActionExecutionFailure::not_executed(
-                        ProtocolError::invalid_request(
-                            "accessibility value must be a finite number",
-                        ),
-                    ));
-                }
+                let value =
+                    parse_finite_value(value).map_err(ActionExecutionFailure::not_executed)?;
                 let proxy = proxy(&connection, &key, VALUE)
                     .map_err(ActionExecutionFailure::not_executed)?;
                 proxy
