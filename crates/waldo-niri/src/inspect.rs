@@ -1,13 +1,21 @@
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    io::{self, BufRead, BufReader, Write},
+    os::unix::net::UnixStream,
+    path::Path,
+    time::{Duration, Instant},
+};
 
-use niri_ipc::{KeyboardLayouts, Output, Request, Response, Window, Workspace, socket::Socket};
-use waldo_endpoints::DesktopEndpoints;
+use niri_ipc::{KeyboardLayouts, Output, Request, Response, Window, Workspace};
+use waldo_endpoints::{DesktopEndpoints, connect_local_socket};
 use waldo_protocol::{
     BackendCapability, Capabilities, CompatibilityProfile, OutputState, ProtocolAdvertisement,
     WindowId, WindowState, WorkspaceState,
 };
 
 use crate::{InspectionError, convert, wayland_registry};
+
+const INSPECTION_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A coherent-enough read-only snapshot for controller diagnostics.
 #[derive(Clone, Debug, PartialEq)]
@@ -58,13 +66,26 @@ pub struct ActiveKeyboardLayout {
 pub fn active_keyboard_layout(
     endpoints: &DesktopEndpoints,
 ) -> Result<ActiveKeyboardLayout, InspectionError> {
-    let mut socket = connect(endpoints)?;
-    let keyboard = response_keyboard(send(&mut socket, Request::KeyboardLayouts)?)?;
+    let mut socket = InspectSocket::connect(endpoints, Instant::now() + INSPECTION_TIMEOUT)?;
+    let keyboard = response_keyboard(socket.send(Request::KeyboardLayouts)?)?;
     let index = u32::from(keyboard.current_idx);
     Ok(ActiveKeyboardLayout {
         name: keyboard.names.get(index as usize).cloned(),
         index,
     })
+}
+
+/// Reads one logical output within the private desktop's readiness deadline.
+pub fn read_output_geometry(
+    path: &Path,
+    deadline: Instant,
+) -> Result<Option<(u32, u32, f64)>, InspectionError> {
+    let mut socket = InspectSocket::connect_path(path, deadline)?;
+    let outputs = response_outputs(socket.send(Request::Outputs)?)?;
+    Ok(outputs.values().find_map(|output| {
+        let logical = output.logical?;
+        Some((logical.width, logical.height, logical.scale))
+    }))
 }
 
 /// Read-only desktop discovery seam used by the controller service.
@@ -90,16 +111,17 @@ impl NiriInspector {
     }
 
     pub fn inspect(&self, include_windows: bool) -> Result<NiriSnapshot, InspectionError> {
-        let protocols = wayland_registry::advertised_protocols(&self.endpoints)?;
-        let mut socket = connect(&self.endpoints)?;
-        let version = response_version(send(&mut socket, Request::Version)?)?;
-        let raw_outputs = response_outputs(send(&mut socket, Request::Outputs)?)?;
-        let raw_workspaces = response_workspaces(send(&mut socket, Request::Workspaces)?)?;
-        let focused_output = response_focused_output(send(&mut socket, Request::FocusedOutput)?)?;
-        let focused_window = response_focused_window(send(&mut socket, Request::FocusedWindow)?)?;
-        let keyboard = response_keyboard(send(&mut socket, Request::KeyboardLayouts)?)?;
+        let deadline = Instant::now() + INSPECTION_TIMEOUT;
+        let protocols = wayland_registry::advertised_protocols(&self.endpoints, deadline)?;
+        let mut socket = InspectSocket::connect(&self.endpoints, deadline)?;
+        let version = response_version(socket.send(Request::Version)?)?;
+        let raw_outputs = response_outputs(socket.send(Request::Outputs)?)?;
+        let raw_workspaces = response_workspaces(socket.send(Request::Workspaces)?)?;
+        let focused_output = response_focused_output(socket.send(Request::FocusedOutput)?)?;
+        let focused_window = response_focused_window(socket.send(Request::FocusedWindow)?)?;
+        let keyboard = response_keyboard(socket.send(Request::KeyboardLayouts)?)?;
         let raw_windows = if include_windows {
-            response_windows(send(&mut socket, Request::Windows)?)?
+            response_windows(socket.send(Request::Windows)?)?
         } else {
             Vec::new()
         };
@@ -181,15 +203,89 @@ impl SessionInspector for UnavailableInspector {
     }
 }
 
-fn connect(endpoints: &DesktopEndpoints) -> Result<Socket, InspectionError> {
-    let path = endpoints
-        .niri_socket()
-        .map_err(|_| InspectionError::NiriSocketUnknown)?;
-    Ok(Socket::connect_to(path)?)
+struct InspectSocket {
+    stream: BufReader<UnixStream>,
+    deadline: Instant,
 }
 
-fn send(socket: &mut Socket, request: Request) -> Result<Response, InspectionError> {
-    socket.send(request)?.map_err(InspectionError::NiriReply)
+impl InspectSocket {
+    fn connect(endpoints: &DesktopEndpoints, deadline: Instant) -> Result<Self, InspectionError> {
+        let path = endpoints
+            .niri_socket()
+            .map_err(|_| InspectionError::NiriSocketUnknown)?;
+        Self::connect_path(path, deadline)
+    }
+
+    fn connect_path(path: &Path, deadline: Instant) -> Result<Self, InspectionError> {
+        Ok(Self {
+            stream: BufReader::new(connect_local_socket(path, deadline)?),
+            deadline,
+        })
+    }
+
+    fn send(&mut self, request: Request) -> Result<Response, InspectionError> {
+        let mut message = serde_json::to_vec(&request).map_err(io::Error::from)?;
+        message.push(b'\n');
+        let mut pending = message.as_slice();
+        while !pending.is_empty() {
+            let stream = self.stream.get_mut();
+            stream.set_write_timeout(Some(remaining(self.deadline)?))?;
+            match stream.write(pending) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
+                Ok(count) => pending = &pending[count..],
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(reply_io(error).into()),
+            }
+        }
+
+        let mut reply = Vec::new();
+        loop {
+            self.stream
+                .get_ref()
+                .set_read_timeout(Some(remaining(self.deadline)?))?;
+            let bytes = match self.stream.fill_buf() {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                result => result.map_err(reply_io)?,
+            };
+            if bytes.is_empty() {
+                break;
+            }
+            let newline = bytes.iter().position(|byte| *byte == b'\n');
+            let length = newline.map_or(bytes.len(), |end| end + 1);
+            if reply.len() + length > 1024 * 1024 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Niri inspection reply exceeds 1 MiB",
+                )
+                .into());
+            }
+            reply.extend_from_slice(&bytes[..length]);
+            self.stream.consume(length);
+            if newline.is_some() {
+                break;
+            }
+        }
+        let response: niri_ipc::Reply = serde_json::from_slice(&reply).map_err(io::Error::from)?;
+        response.map_err(InspectionError::NiriReply)
+    }
+}
+
+fn remaining(deadline: Instant) -> io::Result<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(reply_io(io::ErrorKind::TimedOut.into()));
+    }
+    Ok(remaining)
+}
+
+fn reply_io(error: io::Error) -> io::Error {
+    match error.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Niri inspection reply deadline elapsed",
+        ),
+        _ => error,
+    }
 }
 
 fn response_version(response: Response) -> Result<String, InspectionError> {
@@ -302,5 +398,49 @@ mod capability_tests {
                 Some("no driving-indicator backend is implemented")
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod ipc_tests {
+    use super::*;
+
+    #[test]
+    fn a_later_reply_cannot_restart_the_inspection_deadline() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        server
+            .write_all(b"{\"Ok\":{\"Version\":\"fixture\"}}\n")
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let mut socket = InspectSocket {
+            stream: BufReader::new(client),
+            deadline,
+        };
+        assert_eq!(
+            response_version(socket.send(Request::Version).unwrap()).unwrap(),
+            "fixture"
+        );
+
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        server.write_all(b"{\"Ok\":{\"Outputs\":{}}}\n").unwrap();
+        assert!(matches!(
+            socket.send(Request::Outputs),
+            Err(InspectionError::NiriIo(error)) if error.kind() == io::ErrorKind::TimedOut
+        ));
+    }
+
+    #[test]
+    fn inspection_times_out_on_an_unfinished_ipc_reply() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        server.write_all(b"{\"Ok\":").unwrap();
+        let mut socket = InspectSocket {
+            stream: BufReader::new(client),
+            deadline: Instant::now() + Duration::from_millis(30),
+        };
+
+        assert!(matches!(
+            socket.send(Request::Version),
+            Err(InspectionError::NiriIo(error)) if error.kind() == io::ErrorKind::TimedOut
+        ));
     }
 }

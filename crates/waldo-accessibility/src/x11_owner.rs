@@ -7,7 +7,7 @@
 //! that client's process from the connection itself, not from anything the
 //! client claims.
 
-use std::{error::Error, fs, path::Path};
+use std::{error::Error, fs, path::Path, time::Duration};
 
 use waldo_endpoints::DesktopEndpoints;
 use waldo_protocol::{LogicalSize, WindowState};
@@ -18,8 +18,12 @@ use x11rb::{
         res::{self, ClientIdMask, ClientIdSpec, ConnectionExt as _},
         xproto::{AtomEnum, ConnectionExt as _, MapState, Window},
     },
-    rust_connection::RustConnection,
+    rust_connection::{RustConnection, Stream},
 };
+
+mod deadline;
+
+const X11_OWNER_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The program Niri runs to show X11 windows among its own.
 const BRIDGE_EXECUTABLE: &str = "xwayland-satellite";
@@ -86,14 +90,14 @@ fn ask_server(
     let display = endpoints
         .niri_x11_display()?
         .ok_or("Niri serves no X display")?;
-    let (connection, screen) = RustConnection::connect(Some(&display))?;
+    let (connection, screen) = deadline::connect(&display, X11_OWNER_TIMEOUT)?;
     owner_on_server(&connection, screen, bridge, title, size)
 }
 
 /// The process owning the one X11 window on `connection`'s server that is
 /// the window titled `title`, which the bridge process `bridge` shows.
 fn owner_on_server(
-    connection: &RustConnection,
+    connection: &RustConnection<impl Stream>,
     screen: usize,
     bridge: u32,
     title: &str,
@@ -144,7 +148,10 @@ fn owner_on_server(
 
 /// The processes of the X clients `client` selects: the client owning that
 /// resource, or every client for 0.
-fn client_processes(connection: &RustConnection, client: u32) -> Result<Vec<u32>, Box<dyn Error>> {
+fn client_processes(
+    connection: &RustConnection<impl Stream>,
+    client: u32,
+) -> Result<Vec<u32>, Box<dyn Error>> {
     let pid_mask = u32::from(ClientIdMask::LOCAL_CLIENT_PID);
     Ok(connection
         .res_query_client_ids(&[ClientIdSpec {
@@ -173,7 +180,7 @@ struct X11Window {
 /// have been the observed window, so the rest show no window to be the
 /// only one carrying its title.
 fn viewable_windows(
-    connection: &RustConnection,
+    connection: &RustConnection<impl Stream>,
     children: &[Window],
 ) -> Result<Option<Vec<X11Window>>, Box<dyn Error>> {
     let net_wm_name = connection
@@ -366,6 +373,7 @@ mod tests {
     /// internal to the test, not a Waldo setting, so it carries no `WALDO_`
     /// prefix.
     const WINDOW_HOLDER: &str = "X11_OWNER_TEST_WINDOW";
+    const TEST_AUTHORITY: &str = "X11_OWNER_TEST_AUTHORITY";
     const X_SERVER_TEST: &str =
         "x11_owner::tests::the_x_server_names_the_process_that_created_the_window";
 
@@ -376,20 +384,51 @@ mod tests {
             hold_window(&spec);
             return;
         }
-        let server = XServer::start();
-        let (connection, screen) = RustConnection::connect(Some(&server.display)).unwrap();
-        // The test's own connection stands in for the bridge, which must be
-        // a client of the server.
+        let Some(authority) = env::var_os(TEST_AUTHORITY) else {
+            // Xauthority is process-wide. Keep the fixture cookie in a child
+            // process so parallel tests retain their usual X11 environment.
+            let directory =
+                nix::unistd::mkdtemp(&env::temp_dir().join("waldo-xauth-XXXXXX")).unwrap();
+            let authority = directory.join("authority");
+            let mut record = u16::MAX.to_be_bytes().to_vec();
+            for field in [
+                b"".as_slice(),
+                b"",
+                b"MIT-MAGIC-COOKIE-1",
+                b"waldo-x11-cookie",
+            ] {
+                record.extend_from_slice(&(field.len() as u16).to_be_bytes());
+                record.extend_from_slice(field);
+            }
+            std::fs::write(&authority, record).unwrap();
+            let status = Command::new(env::current_exe().unwrap())
+                .args([X_SERVER_TEST, "--exact", "--ignored", "--nocapture"])
+                .env(TEST_AUTHORITY, &authority)
+                .env("XAUTHORITY", &authority)
+                .status();
+            std::fs::remove_dir_all(directory).unwrap();
+            assert!(status.unwrap().success());
+            return;
+        };
+        let server = XServer::start(&authority);
+        let connect =
+            || super::deadline::connect(&server.display, super::X11_OWNER_TIMEOUT).unwrap();
+        let display = server.display.strip_prefix(':').unwrap();
+        let raw =
+            std::os::unix::net::UnixStream::connect(format!("/tmp/.X11-unix/X{display}")).unwrap();
+        let (stream, _) = x11rb::rust_connection::DefaultStream::from_unix_stream(raw).unwrap();
+        assert!(RustConnection::connect_to_stream(stream, 0).is_err());
+
         let bridge = std::process::id();
         let size = |width, height| Some(LogicalSize { width, height });
-        let owner =
-            |title: &str, size| match owner_on_server(&connection, screen, bridge, title, size)
-                .unwrap()
-            {
+        let owner = |title: &str, size| {
+            let (connection, screen) = connect();
+            match owner_on_server(&connection, screen, bridge, title, size).unwrap() {
                 X11Owner::Process(pid) => Ok(pid),
                 X11Owner::Unknown(reason) => Err(reason),
                 X11Owner::NotBridged => unreachable!("the server is asked directly"),
-            };
+            }
+        };
 
         let intended = server.window("Editor", 300, 200);
         let decoy = server.window("Editor", 640, 480);
@@ -406,6 +445,7 @@ mod tests {
 
         // A window that cannot be read may be the observed one, so the
         // windows that were read show none to be the only match.
+        let (connection, screen) = connect();
         let root = connection.setup().roots[screen].root;
         let mut children = connection
             .query_tree(root)
@@ -416,6 +456,30 @@ mod tests {
         assert!(viewable_windows(&connection, &children).unwrap().is_some());
         children.push(connection.generate_id().unwrap());
         assert!(viewable_windows(&connection, &children).unwrap().is_none());
+
+        // A healthy server can complete setup and still be out of time for
+        // the search. A fresh deadline at the first query would find Notes.
+        let short_budget = std::time::Duration::from_millis(500);
+        let (expired, screen) = super::deadline::connect(&server.display, short_budget).unwrap();
+        std::thread::sleep(short_budget);
+        assert!(owner_on_server(&expired, screen, bridge, "Notes", None).is_err());
+
+        let (connection, screen) = connect();
+        assert!(
+            Command::new("kill")
+                .args(["-STOP", &server.process.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let error = match owner_on_server(&connection, screen, bridge, "Notes", None) {
+            Err(error) => error,
+            Ok(_) => panic!("an unresponsive X server should time out"),
+        };
+        assert!(
+            error.to_string().contains("X11 reply deadline elapsed"),
+            "{error}"
+        );
     }
 
     /// A private X server, ended when dropped.
@@ -425,12 +489,14 @@ mod tests {
     }
 
     impl XServer {
-        fn start() -> Self {
+        fn start(authority: &std::ffi::OsStr) -> Self {
             let mut process = Command::new("sh")
                 .args([
                     "-c",
-                    "exec Xvfb -displayfd 3 -nolisten tcp -screen 0 1280x1024x24 3>&1 1>/dev/null 2>/dev/null",
+                    r#"exec Xvfb -displayfd 3 -nolisten tcp -screen 0 1280x1024x24 -auth "$1" 3>&1 1>/dev/null 2>/dev/null"#,
+                    "_",
                 ])
+                .arg(authority)
                 .stdout(Stdio::piped())
                 .spawn()
                 .expect("Xvfb must be installed to run this test");

@@ -5,6 +5,7 @@ use std::{
     error::Error,
     fmt, io,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use serde::{Serialize, de::DeserializeOwned};
@@ -477,8 +478,18 @@ async fn read_responses(mut reader: tokio::net::unix::OwnedReadHalf, connection:
     }
 }
 
+// A cold controller reports private desktop readiness in Connected. Allow
+// time for its scope, session bus and accessibility checks to finish.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(45);
+
 impl ControllerClient {
     pub async fn connect(path: &Path, client_id: ClientId) -> Result<Self, TransportError> {
+        tokio::time::timeout(HELLO_TIMEOUT, Self::handshake(path, client_id))
+            .await
+            .map_err(|_| TransportError::Handshake("controller Hello deadline elapsed".into()))?
+    }
+
+    async fn handshake(path: &Path, client_id: ClientId) -> Result<Self, TransportError> {
         let mut stream = UnixStream::connect(path).await?;
         let request_id = RequestId::new(1);
         write_message(
@@ -622,6 +633,70 @@ mod tests {
             }
         });
         (path, peer)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_partial_hello_reply_times_out_and_closes_the_socket() {
+        use tokio::io::AsyncReadExt;
+        use waldo_protocol::{ClientId, ClientMessage};
+
+        let directory =
+            std::env::temp_dir().join(format!("waldo-hello-test-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("controller.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let hello: ClientMessage = read_message(&mut stream).await.unwrap();
+            assert!(matches!(hello, ClientMessage::Hello { .. }));
+            stream.write_u32(20).await.unwrap();
+            stream.write_all(b"{").await.unwrap();
+            let mut byte = [0];
+            assert_eq!(stream.read(&mut byte).await.unwrap(), 0);
+        });
+        let result = tokio::time::timeout(
+            super::HELLO_TIMEOUT + std::time::Duration::from_secs(1),
+            super::PipelinedControllerClient::connect(&path, ClientId::new("silent-test").unwrap()),
+        )
+        .await;
+        std::fs::remove_dir_all(directory).unwrap();
+        assert!(matches!(
+            result,
+            Ok(Err(TransportError::Handshake(message))) if message.contains("Hello deadline elapsed")
+        ));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hello_allows_the_controller_to_check_desktop_readiness() {
+        use std::time::Duration;
+        use waldo_protocol::{Capabilities, ClientId, ClientMessage, ConnectionId, ServerMessage};
+
+        let directory =
+            std::env::temp_dir().join(format!("waldo-hello-readiness-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("controller.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let hello: ClientMessage = read_message(&mut stream).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(2_200)).await;
+            write_message(
+                &mut stream,
+                &ServerMessage::Connected {
+                    request_id: hello.request_id(),
+                    connection_id: ConnectionId::new(1),
+                    capabilities: Capabilities::unavailable(),
+                },
+            )
+            .await
+            .unwrap();
+        });
+        let result =
+            super::ControllerClient::connect(&path, ClientId::new("readiness").unwrap()).await;
+        std::fs::remove_dir_all(directory).unwrap();
+        assert_eq!(result.unwrap().connection_id(), ConnectionId::new(1));
+        peer.await.unwrap();
     }
 
     fn query(id: u64) -> super::ClientMessage {

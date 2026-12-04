@@ -1,11 +1,12 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use nix::poll::{PollFd, PollFlags, poll};
-use waldo_endpoints::DesktopEndpoints;
+use waldo_endpoints::{
+    DesktopEndpoints,
+    wayland_wait::{dispatch_until, read_registry},
+};
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, WEnum,
-    globals::{GlobalListContents, registry_queue_init},
-    protocol::{wl_buffer, wl_output, wl_registry, wl_shm, wl_shm_pool},
+    protocol::{wl_buffer, wl_callback, wl_output, wl_shm, wl_shm_pool},
 };
 
 use wayland_protocols_wlr::screencopy::v1::client::{
@@ -79,51 +80,65 @@ impl Screencopy {
         region: Option<(i32, i32, i32, i32)>,
         overlay_cursor: bool,
     ) -> Result<Capture, CaptureError> {
+        let deadline = Instant::now() + CAPTURE_TIMEOUT;
         let connection = self
             .endpoints
-            .connect_wayland()
+            .connect_wayland_until(deadline)
             .map_err(|error| CaptureError::Wayland(error.to_string()))?;
-        let (globals, mut queue) = registry_queue_init::<State>(&connection)
-            .map_err(|error| CaptureError::Wayland(error.to_string()))?;
+        Self::capture_on(&connection, output_name, region, overlay_cursor, deadline)
+    }
+
+    fn capture_on(
+        connection: &Connection,
+        output_name: &str,
+        region: Option<(i32, i32, i32, i32)>,
+        overlay_cursor: bool,
+        deadline: Instant,
+    ) -> Result<Capture, CaptureError> {
+        let (registry, globals) =
+            read_registry(connection, deadline).map_err(wayland_wait_error)?;
+        let mut queue = connection.new_event_queue::<State>();
         let handle = queue.handle();
         let shm = globals
-            .bind::<wl_shm::WlShm, _, _>(&handle, 1..=1, ())
-            .map_err(|_| CaptureError::ProtocolMissing("wl_shm"))?;
+            .iter()
+            .find(|global| global.interface == "wl_shm" && global.version >= 1)
+            .ok_or(CaptureError::ProtocolMissing("wl_shm"))?;
+        let shm = registry.bind::<wl_shm::WlShm, _, _>(shm.name, 1, &handle, ());
         let manager = globals
-            .bind::<ZwlrScreencopyManagerV1, _, _>(&handle, 1..=3, ())
-            .map_err(|_| CaptureError::ProtocolMissing("zwlr_screencopy_manager_v1"))?;
+            .iter()
+            .find(|global| global.interface == "zwlr_screencopy_manager_v1" && global.version >= 1)
+            .ok_or(CaptureError::ProtocolMissing("zwlr_screencopy_manager_v1"))?;
+        let manager = registry.bind::<ZwlrScreencopyManagerV1, _, _>(
+            manager.name,
+            manager.version.min(3),
+            &handle,
+            (),
+        );
         let mut state = State::new(shm);
 
-        let mut too_old = None;
-        globals.contents().with_list(|list| {
-            for global in list.iter().filter(|global| global.interface == "wl_output") {
-                // Version 4 is the first that reports the output names
-                // captures are requested by.
-                if global.version < 4 {
-                    too_old = Some(global.version);
-                    continue;
-                }
-                let output = globals.registry().bind::<wl_output::WlOutput, _, _>(
-                    global.name,
-                    4,
-                    &handle,
-                    (),
-                );
-                state.outputs.push(OutputRecord {
-                    output,
-                    name: None,
-                    transform: None,
-                });
+        for global in globals
+            .iter()
+            .filter(|global| global.interface == "wl_output")
+        {
+            // Version 4 is the first that reports the output names captures are requested by.
+            if global.version < 4 {
+                return Err(CaptureError::Wayland(format!(
+                    "the compositor offers wl_output version {}; capture needs version 4 for output names",
+                    global.version,
+                )));
             }
-        });
-        if let Some(version) = too_old {
-            return Err(CaptureError::Wayland(format!(
-                "the compositor offers wl_output version {version}; capture needs version 4 for output names"
-            )));
+            let output = registry.bind::<wl_output::WlOutput, _, _>(global.name, 4, &handle, ());
+            state.outputs.push(OutputRecord {
+                output,
+                name: None,
+                transform: None,
+            });
         }
-        queue
-            .roundtrip(&mut state)
-            .map_err(|error| CaptureError::Wayland(error.to_string()))?;
+        connection.display().sync(&handle, ());
+        dispatch_until(&mut queue, &mut state, deadline, |state| {
+            state.outputs_synced
+        })
+        .map_err(wayland_wait_error)?;
         let output = state
             .outputs
             .iter()
@@ -148,10 +163,10 @@ impl Screencopy {
             None => manager.capture_output(overlay_cursor as i32, &output, &handle, ()),
         };
         state.frame = Some(frame);
-        let deadline = Instant::now() + CAPTURE_TIMEOUT;
-        while state.result.is_none() {
-            dispatch_until(&mut queue, &mut state, deadline)?;
-        }
+        dispatch_until(&mut queue, &mut state, deadline, |state| {
+            state.result.is_some()
+        })
+        .map_err(wayland_wait_error)?;
         state
             .result
             .take()
@@ -159,49 +174,12 @@ impl Screencopy {
     }
 }
 
-/// Converts the remaining budget to a bounded, non-zero polling timeout.
-fn poll_timeout_ms(remaining: Duration) -> u16 {
-    remaining.as_millis().clamp(1, u128::from(u16::MAX)) as u16
-}
-
-/// Dispatch available Wayland events without allowing a silent compositor to
-/// retain one of the service's blocking workers forever.
-fn dispatch_until(
-    queue: &mut wayland_client::EventQueue<State>,
-    state: &mut State,
-    deadline: Instant,
-) -> Result<(), CaptureError> {
-    queue
-        .flush()
-        .map_err(|error| CaptureError::Wayland(error.to_string()))?;
-    if queue
-        .dispatch_pending(state)
-        .map_err(|error| CaptureError::Wayland(error.to_string()))?
-        > 0
-    {
-        return Ok(());
+fn wayland_wait_error(error: std::io::Error) -> CaptureError {
+    if error.kind() == std::io::ErrorKind::TimedOut {
+        CaptureError::TimedOut
+    } else {
+        CaptureError::Wayland(error.to_string())
     }
-
-    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-        return Err(CaptureError::TimedOut);
-    };
-    let Some(read_guard) = queue.prepare_read() else {
-        return Ok(());
-    };
-    let mut descriptors = [PollFd::new(read_guard.connection_fd(), PollFlags::POLLIN)];
-    let timeout_ms = poll_timeout_ms(remaining);
-    let ready =
-        poll(&mut descriptors, timeout_ms).map_err(|error| CaptureError::Io(error.into()))?;
-    if ready == 0 {
-        return Err(CaptureError::TimedOut);
-    }
-    read_guard
-        .read()
-        .map_err(|error| CaptureError::Wayland(error.to_string()))?;
-    queue
-        .dispatch_pending(state)
-        .map_err(|error| CaptureError::Wayland(error.to_string()))?;
-    Ok(())
 }
 
 struct OutputRecord {
@@ -220,6 +198,7 @@ struct BufferOffer {
 struct State {
     shm: wl_shm::WlShm,
     outputs: Vec<OutputRecord>,
+    outputs_synced: bool,
     frame: Option<ZwlrScreencopyFrameV1>,
     offer: Option<BufferOffer>,
     buffer: Option<ShmBuffer>,
@@ -233,6 +212,7 @@ impl State {
         Self {
             shm,
             outputs: Vec::new(),
+            outputs_synced: false,
             frame: None,
             offer: None,
             buffer: None,
@@ -268,15 +248,16 @@ impl State {
     }
 }
 
-impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
+impl Dispatch<wl_callback::WlCallback, ()> for State {
     fn event(
-        _state: &mut Self,
-        _proxy: &wl_registry::WlRegistry,
-        _event: wl_registry::Event,
-        _data: &GlobalListContents,
-        _connection: &Connection,
-        _queue: &QueueHandle<Self>,
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        _: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
     ) {
+        state.outputs_synced = true;
     }
 }
 
@@ -434,21 +415,86 @@ impl Dispatch<wl_buffer::WlBuffer, ()> for State {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        io::{self, Read, Write},
+        os::unix::net::UnixStream,
+        thread,
+    };
+
     use super::*;
 
-    #[test]
-    fn poll_timeout_never_exceeds_the_remaining_capture_budget() {
-        let remaining = Duration::from_millis(37);
-        let timeout_ms = poll_timeout_ms(remaining);
+    /// Sends a native-endian Wayland message on the test compositor's socket.
+    fn send_event(socket: &mut UnixStream, id: u32, opcode: u16, words: &[u8]) -> io::Result<()> {
+        let size = u32::try_from(8 + words.len()).unwrap();
+        socket.write_all(&id.to_ne_bytes())?;
+        socket.write_all(&((size << 16) | u32::from(opcode)).to_ne_bytes())?;
+        socket.write_all(words)
+    }
 
-        assert_eq!(timeout_ms, 37);
+    fn announce_global(socket: &mut UnixStream, registry: u32, name: u32, interface: &str) {
+        let mut words = name.to_ne_bytes().to_vec();
+        words.extend_from_slice(&u32::try_from(interface.len() + 1).unwrap().to_ne_bytes());
+        words.extend_from_slice(interface.as_bytes());
+        words.push(0);
+        words.resize(words.len().next_multiple_of(4), 0);
+        words.extend_from_slice(&1u32.to_ne_bytes());
+        send_event(socket, registry, 0, &words).unwrap();
     }
 
     #[test]
-    fn sub_millisecond_capture_budget_still_gets_one_poll_tick() {
-        let remaining = Duration::from_nanos(1);
-        let timeout_ms = poll_timeout_ms(remaining);
+    fn output_discovery_shares_the_registry_deadline() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(800);
+        let peer = thread::spawn(move || {
+            // Each wl_display request has a header and a new object ID.
+            let mut requests = [0; 24];
+            server.read_exact(&mut requests).unwrap();
+            let registry = u32::from_ne_bytes(requests[8..12].try_into().unwrap());
+            let sync = u32::from_ne_bytes(requests[20..24].try_into().unwrap());
+            announce_global(&mut server, registry, 1, "wl_shm");
+            announce_global(&mut server, registry, 2, "zwlr_screencopy_manager_v1");
+            thread::sleep(Duration::from_millis(350));
+            send_event(&mut server, sync, 0, &0u32.to_ne_bytes()).unwrap();
 
-        assert_eq!(timeout_ms, 1);
+            // Read bindings and the next sync, then send its reply just
+            // after the overall deadline. There are no wl_output globals,
+            // so accepting this reply would report OutputMissing.
+            let output_sync = loop {
+                let mut header = [0; 8];
+                server.read_exact(&mut header).unwrap();
+                let object = u32::from_ne_bytes(header[..4].try_into().unwrap());
+                let kind = u32::from_ne_bytes(header[4..].try_into().unwrap());
+                let mut body = vec![0; (kind >> 16) as usize - 8];
+                server.read_exact(&mut body).unwrap();
+                if object == 1 && kind as u16 == 0 {
+                    break u32::from_ne_bytes(body.try_into().unwrap());
+                }
+            };
+            thread::sleep(
+                (deadline + Duration::from_millis(40)).saturating_duration_since(Instant::now()),
+            );
+            send_event(&mut server, output_sync, 0, &0u32.to_ne_bytes()).unwrap();
+        });
+        let result = Screencopy::capture_on(&connection, "test", None, false, deadline);
+        peer.join().unwrap();
+        assert!(
+            matches!(result, Err(CaptureError::TimedOut)),
+            "expected capture to time out during output discovery"
+        );
+    }
+
+    #[test]
+    fn capture_times_out_before_a_silent_registry_can_block_it() {
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(30);
+        let result = Screencopy::capture_on(&connection, "test", None, false, deadline);
+
+        assert!(matches!(result, Err(CaptureError::TimedOut)));
+        assert!(Instant::now() >= deadline);
     }
 }
