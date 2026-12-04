@@ -798,7 +798,10 @@ mod tests {
                 .await
                 .expect("a distinct request must still be answered")
                 .unwrap();
-        assert_eq!(answered.request_id(), Some(waldo_protocol::RequestId::new(3)));
+        assert_eq!(
+            answered.request_id(),
+            Some(waldo_protocol::RequestId::new(3))
+        );
         assert!(!first.is_finished());
         first.abort();
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
