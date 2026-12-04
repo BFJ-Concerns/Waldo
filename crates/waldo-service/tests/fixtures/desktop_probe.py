@@ -44,6 +44,7 @@ def probe():
 
     marker, red, green, blue, log_name = sys.argv[2:]
     log = Path(log_name)
+    log.with_suffix(".display").write_text(json.dumps(os.environ.get("DISPLAY")))
     descendant = subprocess.Popen(["sleep", "90"], start_new_session=True)
     log.with_suffix(".pid").write_text(str(descendant.pid))
 

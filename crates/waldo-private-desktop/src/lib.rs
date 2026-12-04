@@ -32,6 +32,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod compositor;
 mod display;
 mod runtime;
 
@@ -438,9 +439,9 @@ impl PrivateDesktop {
         self.runtime.attach(process)
     }
 
-    /// Stops the desktop's applications, compositor, buses and display as
-    /// one scope, then removes its directory. Returns a payload-free
-    /// reason when something of the desktop could not be ended.
+    /// Asks the compositor to exit while its off-screen display is still
+    /// available, then stops the desktop's process scope and cleans up its
+    /// files. Returns a payload-free reason when cleanup is incomplete.
     pub fn end(self) -> Option<String> {
         self.runtime.end()
     }

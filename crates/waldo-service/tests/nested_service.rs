@@ -203,13 +203,23 @@ impl Probe {
         desktop: &QueryResult,
         backend: &str,
     ) -> Process {
+        self.spawn(self.launch_command(ambient, socket, desktop, backend))
+    }
+
+    fn launch_command(
+        &self,
+        ambient: &PrivateDesktop,
+        socket: &Path,
+        desktop: &QueryResult,
+        backend: &str,
+    ) -> Command {
         let mut command = self.program(ambient, "launch");
         command
             .env("GDK_BACKEND", backend)
             .arg(socket)
             .arg(SCHEMA_MAJOR_VERSION.to_string())
             .arg(desktop.desktop_id.get().to_string());
-        self.spawn(command)
+        command
     }
 
     fn spawn(&self, mut command: Command) -> Process {
@@ -877,8 +887,16 @@ async fn missing_x11_programs_leave_a_usable_wayland_desktop() {
         "{x11:?}"
     );
     let probe = test_probe(&root, "Waldo Wayland without X11");
-    let mut app = probe.launch(&ambient, &socket, &desktop, "wayland");
+    // Use an inert value even on hosts with no live X display. The fixture
+    // inspects the environment after the launcher has exec'd it.
+    let mut command = probe.launch_command(&ambient, &socket, &desktop, "wayland");
+    command.env("DISPLAY", ":65535");
+    let mut app = probe.spawn(command);
     wait_for_window(&mut owner, &desktop, &probe, &mut app).await;
+    assert_eq!(
+        fs::read_to_string(probe.log.with_extension("display")).unwrap(),
+        "null"
+    );
 
     end_desktop(&mut owner, desktop.desktop_id).await;
     assert!(!app.wait().await.success());

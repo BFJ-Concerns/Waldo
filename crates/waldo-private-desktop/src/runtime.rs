@@ -11,7 +11,8 @@ use std::{
 };
 
 use crate::{
-    DesktopSpec, FOREIGN_DESKTOP_VARIABLES, StartError, USER_DIRECTORY_OVERRIDES, display,
+    DesktopSpec, FOREIGN_DESKTOP_VARIABLES, StartError, USER_DIRECTORY_OVERRIDES,
+    compositor::Compositor, display,
 };
 use niri_ipc::{Reply, Response};
 use waldo_endpoints::DesktopEndpoints;
@@ -40,7 +41,8 @@ static NEXT_SCOPE: AtomicU64 = AtomicU64::new(1);
 pub(super) struct Runtime {
     directory: PathBuf,
     scope: String,
-    children: Vec<Child>,
+    compositor: Option<Compositor>,
+    bus: Option<Child>,
     supervisor: Option<(Child, ChildStdin)>,
 }
 
@@ -55,7 +57,8 @@ impl Runtime {
         Self {
             directory,
             scope: format!("waldo-desktop-{}.scope", runtime_identifier()),
-            children: Vec::new(),
+            compositor: None,
+            bus: None,
             supervisor: None,
         }
     }
@@ -159,6 +162,11 @@ impl Runtime {
 
         let config = self.directory.join("niri.kdl");
         fs::write(&config, NIRI_CONFIG).map_err(|error| process_error("niri", error))?;
+        // Compare lock timestamps with a filesystem timestamp taken before
+        // starting Niri. Filesystem clocks can have coarser precision.
+        let started = fs::metadata(&config)
+            .and_then(|info| info.modified())
+            .map_err(|error| process_error("niri", error))?;
         let mut niri = self.scoped_command("niri");
         niri.arg("--config")
             .arg(config)
@@ -166,7 +174,7 @@ impl Runtime {
             .env("XAUTHORITY", authority)
             .env("WINIT_UNIX_BACKEND", "x11")
             .env("WINIT_X11_SCALE_FACTOR", "1");
-        self.spawn_scoped(niri, "niri")?;
+        self.compositor = Some(Compositor::new(self.spawn_scoped(niri, "niri")?, started));
         let (wayland, ipc) = self.wait_for("niri", |runtime| {
             let wayland = runtime.socket("wayland-", "")?;
             let ipc = runtime.socket("niri.", ".sock")?;
@@ -209,7 +217,7 @@ impl Runtime {
         if let Some((wayland, ipc)) = display {
             bus.env("WAYLAND_DISPLAY", wayland).env("NIRI_SOCKET", ipc);
         }
-        self.spawn_scoped(bus, "dbus-daemon")?;
+        self.bus = Some(self.spawn_scoped(bus, "dbus-daemon")?);
         let bus = self.wait_for("dbus-daemon", |_| {
             let address = fs::read_to_string(&address_file).ok()?;
             address
@@ -222,9 +230,13 @@ impl Runtime {
     }
 
     pub(super) fn is_running(&mut self) -> bool {
-        self.children
-            .iter_mut()
-            .all(|child| !matches!(child.try_wait(), Ok(Some(_))))
+        self.compositor
+            .as_ref()
+            .is_none_or(|compositor| matches!(compositor.exit_status(), Ok(None)))
+            && self
+                .bus
+                .as_mut()
+                .is_none_or(|bus| matches!(bus.try_wait(), Ok(None)))
     }
 
     pub(super) fn directory(&self) -> &Path {
@@ -282,7 +294,7 @@ impl Runtime {
         &mut self,
         mut command: Command,
         program: &'static str,
-    ) -> Result<(), StartError> {
+    ) -> Result<Child, StartError> {
         let mut child = command
             .stdin(Stdio::piped())
             .stderr(self.log_file(program)?)
@@ -290,10 +302,12 @@ impl Runtime {
             .map_err(|error| process_error(program, error))?;
         let mut gate = child.stdin.take().expect("spawned with piped stdin");
         let pid = child.id();
-        self.children.push(child);
-        self.attach(pid)
-            .and_then(|()| gate.write_all(b"start\n"))
-            .map_err(|error| process_error(program, error))
+        if let Err(error) = self.attach(pid).and_then(|()| gate.write_all(b"start\n")) {
+            drop(gate);
+            let _ = child.wait();
+            return Err(process_error(program, error));
+        }
+        Ok(child)
     }
 
     fn log_file(&self, program: &'static str) -> Result<File, StartError> {
@@ -332,16 +346,22 @@ impl Runtime {
                     format!("desktop supervisor exited with {status}"),
                 ));
             }
-            for child in &mut self.children {
-                if let Some(status) = child
+            if let Some(compositor) = &self.compositor
+                && let Some(status) = compositor
+                    .exit_status()
+                    .map_err(|error| process_error("niri", error))?
+            {
+                return Err(process_error("niri", status));
+            }
+            if let Some(bus) = &mut self.bus
+                && let Some(status) = bus
                     .try_wait()
-                    .map_err(|error| process_error(program, error))?
-                {
-                    return Err(process_error(
-                        program,
-                        format!("desktop process exited with {status}"),
-                    ));
-                }
+                    .map_err(|error| process_error("dbus-daemon", error))?
+            {
+                return Err(process_error(
+                    "dbus-daemon",
+                    format!("process exited with {status}"),
+                ));
             }
             if let Some(value) = probe(self) {
                 return Ok(value);
@@ -354,15 +374,25 @@ impl Runtime {
                 ));
             }
             if Instant::now() >= deadline {
-                let log = fs::read_to_string(self.directory.join(format!("{program}.log")))
-                    .unwrap_or_default();
-                return Err(process_error(
-                    program,
-                    format!("timed out waiting for readiness: {}", log.trim()),
-                ));
+                return Err(self.readiness_timeout(program));
             }
             thread::sleep(Duration::from_millis(25));
         }
+    }
+
+    fn readiness_timeout(&self, program: &'static str) -> StartError {
+        let name = if program == "Xvfb" {
+            "scope.log".into()
+        } else {
+            format!("{program}.log")
+        };
+        let log = fs::read_to_string(self.directory.join(name)).unwrap_or_default();
+        let detail = if log.trim().is_empty() {
+            "timed out waiting for readiness".to_owned()
+        } else {
+            format!("timed out waiting for readiness: {}", log.trim())
+        };
+        process_error(program, detail)
     }
 
     pub(super) fn end(mut self) -> Option<String> {
@@ -371,9 +401,12 @@ impl Runtime {
 
     fn close(&mut self) -> Option<String> {
         let (mut supervisor, keep_open) = self.supervisor.take()?;
+        if let Some(compositor) = &self.compositor {
+            compositor.request_stop();
+        }
         drop(keep_open);
         let stopped = supervisor.wait();
-        let limitation = match stopped {
+        let mut limitation = match stopped {
             Ok(status) if status.success() => None,
             Ok(status) => Some(format!(
                 "the private desktop's supervisor exited with {status}"
@@ -382,11 +415,23 @@ impl Runtime {
                 "could not wait for the private desktop's supervisor: {error}"
             )),
         };
-        for child in &mut self.children {
+        if let Some(mut compositor) = self.compositor.take() {
             if limitation.is_some() {
-                let _ = child.kill();
+                compositor.kill();
             }
-            let _ = child.wait();
+            if let Err(error) = compositor.finish(limitation.is_none()) {
+                let detail = format!("could not finish the private desktop's compositor: {error}");
+                limitation = Some(match limitation {
+                    Some(earlier) => format!("{earlier}; {detail}"),
+                    None => detail,
+                });
+            }
+        }
+        if let Some(mut bus) = self.bus.take() {
+            if limitation.is_some() {
+                let _ = bus.kill();
+            }
+            let _ = bus.wait();
         }
         limitation
     }
@@ -530,7 +575,7 @@ fn check_accessibility(session_address: &str) -> zbus::Result<()> {
 mod tests {
     use std::{fs, process::Command};
 
-    use super::{AccessibilityCheck, NIRI_CONFIG, check_accessibility_service};
+    use super::{AccessibilityCheck, NIRI_CONFIG, Runtime, check_accessibility_service};
 
     /// The scopes and runtime directories of accessibility checks this
     /// process ran that are still present.
@@ -600,6 +645,23 @@ mod tests {
         assert!(limitation.contains("org.a11y.Bus"), "{limitation}");
         assert!(!unanswered.left_behind);
         assert_eq!(checks_left(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn xvfb_timeout_reports_the_scope_process_log() {
+        let directory = nix::unistd::mkdtemp(&std::env::temp_dir().join("wxf-XXXXXX")).unwrap();
+        let runtime = Runtime::new(directory.clone());
+        fs::write(
+            directory.join("scope.log"),
+            "fixture Xvfb could not initialise\n",
+        )
+        .unwrap();
+        let message = runtime.readiness_timeout("Xvfb").to_string();
+        fs::remove_dir_all(directory).unwrap();
+        assert_eq!(
+            message,
+            "the private desktop's Xvfb did not start: timed out waiting for readiness: fixture Xvfb could not initialise"
+        );
     }
 
     #[test]

@@ -82,7 +82,10 @@ On a machine without X11 support, add
 These checks cover Niri configuration, the accessibility check, runtime
 startup and cleanup, routing and overlapping batches through the daemon,
 X11 launch isolation, Wayland launches without X11, idle expiry through the
-daemon argument, and the end of a desktop whose compositor died.
+daemon argument, and the end of a desktop whose compositor died. On hosts
+where nested Niri serves X11, the compositor-death test checks that both a
+crashed desktop and its explicitly closed replacement release their X11
+sockets and locks.
 
 ## Outside-in verification
 

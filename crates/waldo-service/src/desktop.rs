@@ -408,6 +408,24 @@ impl Desktop {
         self.executor.release_all()
     }
 
+    fn prepare_launch(&self, launcher: u32) -> Result<LaunchEnvironment, ProtocolError> {
+        let running = self.running();
+        let Some(running) = running.as_ref() else {
+            return Err(ProtocolError {
+                code: ErrorCode::UnknownDesktop,
+                message: format!("private desktop {} has ended", self.id.get()),
+                retryable: false,
+            });
+        };
+        running.adopt_launched(launcher).map_err(|error| {
+            ProtocolError::backend_failure(
+                format!("place the launcher in the private desktop's process scope: {error}"),
+                false,
+            )
+        })?;
+        Ok(running.launch_environment())
+    }
+
     fn is_running(&self) -> bool {
         self.running()
             .as_mut()
@@ -743,23 +761,14 @@ impl ServiceState {
         launcher: u32,
     ) -> Result<LaunchEnvironment, ProtocolError> {
         let desktop = self.served_desktop(desktop)?;
-        tokio::task::spawn_blocking(move || {
-            let running = desktop.running();
-            let Some(running) = running.as_ref() else {
-                return Err(ProtocolError::invalid_request(
-                    "the live desktop takes a program launched from your own shell; only a private desktop needs its launch environment",
-                ));
-            };
-            running.adopt_launched(launcher).map_err(|error| {
-                ProtocolError::backend_failure(
-                    format!("place the launcher in the private desktop's process scope: {error}"),
-                    false,
-                )
-            })?;
-            Ok(running.launch_environment())
-        })
-        .await
-        .map_err(|error| ProtocolError::internal(error.to_string()))?
+        if desktop.id == self.desktops.live.id {
+            return Err(ProtocolError::invalid_request(
+                "the live desktop takes a program launched from your own shell; only a private desktop needs its launch environment",
+            ));
+        }
+        tokio::task::spawn_blocking(move || desktop.prepare_launch(launcher))
+            .await
+            .map_err(|error| ProtocolError::internal(error.to_string()))?
     }
 }
 
@@ -774,7 +783,7 @@ mod tests {
     };
 
     use waldo_niri::UnavailableInspector;
-    use waldo_protocol::{DesktopId, LaunchEnvironment};
+    use waldo_protocol::{DesktopId, ErrorCode, LaunchEnvironment};
 
     use super::{
         Desktop, DesktopBackends, Desktops, NoPrivateDesktops, PRIVATE_DESKTOP_IDLE_TIMEOUT,
@@ -835,6 +844,32 @@ mod tests {
         assert!(desktops.use_desktop(private).is_none());
         desktops.finish_end(private);
         assert!(desktops.get(private).is_none());
+    }
+
+    #[test]
+    fn launch_refuses_a_private_desktop_taken_down_after_lookup() {
+        let live = DesktopId::new(1);
+        let private = DesktopId::new(2);
+        let backends = || {
+            DesktopBackends::inspection_only(Arc::new(UnavailableInspector::new("test desktop")))
+        };
+        let desktops = Desktops::new(
+            live,
+            backends(),
+            Arc::new(NoPrivateDesktops::new("test host")),
+        );
+        let running = Box::new(StoppableDesktop(Arc::new(AtomicBool::new(true))));
+        desktops.private_desktops().insert(
+            private,
+            Arc::new(Desktop::new(private, backends(), Some(running))),
+        );
+
+        let resolved = desktops.use_desktop(private).unwrap();
+        let ended = desktops.begin_end(private).unwrap();
+        drop(ended.running().take());
+        let error = resolved.prepare_launch(1).unwrap_err();
+        assert_eq!(error.code, ErrorCode::UnknownDesktop);
+        assert_eq!(error.message, "private desktop 2 has ended");
     }
 
     #[test]
