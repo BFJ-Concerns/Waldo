@@ -766,14 +766,21 @@ mod tests {
     #[tokio::test]
     async fn a_duplicate_in_flight_request_id_is_refused_alone() {
         // The controller never answers request 2, so it stays in flight, and
-        // answers any other.
-        let (path, _peer) = scripted_controller(|request| {
-            (request.request_id() != waldo_protocol::RequestId::new(2)).then(|| {
-                waldo_protocol::ServerMessage::Error {
-                    request_id: Some(request.request_id()),
-                    error: waldo_protocol::ProtocolError::invalid_request("answered"),
+        // answers any other. It counts the request 2s that reach it.
+        let twos = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (path, _peer) = scripted_controller({
+            let twos = std::sync::Arc::clone(&twos);
+            move |request| {
+                if request.request_id() == waldo_protocol::RequestId::new(2) {
+                    twos.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
-            })
+                (request.request_id() != waldo_protocol::RequestId::new(2)).then(|| {
+                    waldo_protocol::ServerMessage::Error {
+                        request_id: Some(request.request_id()),
+                        error: waldo_protocol::ProtocolError::invalid_request("answered"),
+                    }
+                })
+            }
         })
         .await;
         let client = super::PipelinedControllerClient::connect(
@@ -808,6 +815,9 @@ mod tests {
             answered.request_id(),
             Some(waldo_protocol::RequestId::new(3))
         );
+        // Requests reach the controller in order, so request 3's answer
+        // shows that the refused duplicate was never written.
+        assert_eq!(twos.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert!(!first.is_finished());
         first.abort();
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
