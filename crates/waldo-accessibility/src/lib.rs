@@ -284,7 +284,9 @@ impl AccessibilityBackend {
 
     /// Sets text on `element`, the element [`Self::focused_element`] found
     /// with focus. An element that has lost focus by now refuses the entry
-    /// as a changed focus, so the text never lands where focus merely was.
+    /// as a changed focus, so the text never lands where focus merely was;
+    /// one whose window AT-SPI no longer reports active is refused as stale,
+    /// leaving the input routes to enter the text where Niri's focus is.
     pub fn set_focused_text(
         &self,
         element: &ElementHandle,
@@ -307,12 +309,42 @@ impl AccessibilityBackend {
                 ),
             ));
         }
+        if !self
+            .window_active(element)
+            .map_err(ActionExecutionFailure::not_executed)?
+        {
+            return Err(ActionExecutionFailure::not_executed(stale_target(
+                "the focused element's window is not active; no text was entered",
+            )));
+        }
         self.execute_accessibility(
             element,
             &AccessibilityOperation::SetText {
                 text: text.to_owned(),
             },
         )
+    }
+
+    /// Whether AT-SPI reports the window `element` was found in active; a
+    /// window that has gone is not.
+    fn window_active(&self, element: &ElementHandle) -> Result<bool, ProtocolError> {
+        let (connection, window_root) = {
+            let state = self.state.lock().map_err(|_| {
+                ProtocolError::backend_failure(
+                    "accessibility handle registry is poisoned".to_owned(),
+                    false,
+                )
+            })?;
+            let observed = state
+                .registry
+                .handles
+                .get(element)
+                .ok_or_else(|| stale_target("the focused accessibility element was retired"))?;
+            (state.connection.clone(), observed.window_root.clone())
+        };
+        Ok(read_states(&proxy(&connection, &window_root, ACCESSIBLE)?)
+            .or_gone()?
+            .is_some_and(|states| states.contains(atspi_common::State::Active)))
     }
 
     fn execute_accessibility(
