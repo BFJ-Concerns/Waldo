@@ -187,7 +187,7 @@ else:
 # an exec turn, refused unless it asks for JSON events in a read-only sandbox.
 # FAIL_PROBE=codex fails --version; codex-turn fails the turn itself. Every
 # invocation is logged to $ENTRY/calls.
-CODEX_STUB = '''import json, os, pathlib, shutil, sys
+CODEX_STUB = '''import json, os, pathlib, shutil, signal, subprocess, sys
 args = sys.argv[1:]
 with open(pathlib.Path(os.environ["ENTRY"]) / "calls", "a") as log:
     print("codex " + " ".join(args[:2] if args[:1] == ["plugin"] else args[:1]), file=log)
@@ -211,9 +211,15 @@ elif args[:2] == ["plugin", "add"]:
     shutil.rmtree(cached, ignore_errors=True)
     shutil.copytree(source, cached)
 elif args[0] == "exec":
+    if probe == "codex-timeout":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.pause()
     if ("WALDO_SOCKET_PATH" in os.environ or "WALDO_MODEL_IMAGE_MAX_EDGE" in os.environ
             or probe == "codex-turn" or "--json" not in args or args[args.index("--sandbox") + 1] != "read-only"):
         sys.exit(1)
+    manifests = list((pathlib.Path(os.environ["CODEX_HOME"]) / "plugins/cache").glob("*/waldo/*/.mcp.json"))
+    server = json.loads(manifests[0].read_text())["mcpServers"]["waldo"]
+    subprocess.run([server["command"]], env=os.environ | server.get("env", {}), check=True)
     observed = {"type": "observed", "observation": {"id": 1, "desktop_id": os.environ["LIVE_DESKTOP_ID"],
                                                      "image": {"delivered_as_content": True}}}
     for item in (
@@ -261,7 +267,7 @@ class InstallerTests(unittest.TestCase):
         return result.stdout
 
     def rehearsal_entry(self, failure="", runtime=None, socket_parent=None, service_file=None, profile_file=None,
-                        agents=("claude",), arguments=(), canonical=False, settings=None):
+                        agents=("claude",), arguments=(), canonical=False, settings=None, managed_unit=None):
         """Run the real entry point; external builds and agent turns are isolated.
 
         No rehearsal step reaches the desktop session, so the entry point's
@@ -273,6 +279,8 @@ class InstallerTests(unittest.TestCase):
         if root.exists():
             shutil.rmtree(root)
         root.mkdir()
+        if managed_unit is not None:
+            (root / "unit").write_text(str(managed_unit))
         commands = root / "commands"
         commands.mkdir(exist_ok=True)
         for name in ("bash", "python3", "jq", "realpath", "rsync", "id",
@@ -306,21 +314,36 @@ class InstallerTests(unittest.TestCase):
             '        if p.is_dir() and p.stat().st_mode != mode: print(p, file=log)\n'
             'sys.exit(result.returncode)\n')
         installer.chmod(0o755)
+        mcp = root / "mcp"
+        mcp.write_text(
+            '#!/usr/bin/env python3\nimport json, os, pathlib\n'
+            'environment = {name: value for name, value in os.environ.items() if '
+            'name.startswith("WALDO_") or name == "XDG_CONFIG_HOME"}\n'
+            '(pathlib.Path(os.environ["ENTRY"]) / "mcp-environment").write_text(json.dumps(environment))\n')
+        mcp.chmod(0o755)
+        real_timeout = shlex.quote(shutil.which("timeout"))
         scripts = {
+            "timeout": '#!/bin/bash\n'
+                       'if [[ "$FAIL_PROBE" == codex-timeout && "$3 $4" == "codex exec" ]]; then\n'
+                       '  [[ "$1 $2" == "--kill-after=5s 300" ]] || exit 68\n'
+                       '  shift 2\n'
+                       f'  exec {real_timeout} --kill-after=0.1s 0.5s "$@"\n'
+                       'fi\n'
+                       f'exec {real_timeout} "$@"\n',
             "systemctl": '#!/bin/bash\n'
                          '[[ "$1" == --user ]] || exit 64\n'
                          'shift\n'
                          'case "$1" in\n'
                          '  enable) [[ "$2" == /* && -f "$2" ]] || exit 65; printf "%s" "$2" > "$ENTRY/unit";;\n'
                          '  show) if [[ -f "$ENTRY/unit" ]]; then read -r -d "" unit < "$ENTRY/unit"; printf "%s" "$unit"; fi;;\n'
-                         '  restart) [[ "$2" == waldod.service && -f "$ENTRY/unit" ]] || exit 66;;\n'
+                         '  restart) [[ "$2" == waldod.service && -f "$ENTRY/unit" ]] || exit 66; printf "%s" "$2" > "$ENTRY/restarted";;\n'
                          '  import-environment|daemon-reload) ;;\n'
                          '  *) exit 64;;\n'
                          'esac\n',
-            "cargo": '#!/bin/bash\nroot=""\nwhile (($#)); do if [[ "$1" == --root ]]; then root="$2"; fi; shift; done\n'
+            "cargo": '#!/bin/bash\nprintf "cargo\\n" >> "$ENTRY/builds"\nroot=""\nwhile (($#)); do if [[ "$1" == --root ]]; then root="$2"; fi; shift; done\n'
                      'install -d "$root/bin"\ninstall -m 0755 "$ENTRY/daemon" "$root/bin/waldod"\n'
                      'install -m 0755 "$ENTRY/query" "$root/bin/waldo"\n'
-                     'printf binary > "$root/bin/waldo-mcp"\n',
+                     'install -m 0755 "$ENTRY/mcp" "$root/bin/waldo-mcp"\n',
             "claude": '#!/bin/bash\necho "claude $1" >> "$ENTRY/calls"\n'
                       'if [[ "$1" == --version ]]; then [[ "$FAIL_PROBE" != claude ]] || exit 41; echo fixture-version; exit; fi\n'
                       '[[ "$FAIL_PROBE" != claude-turn ]] || exit 1\n'
@@ -367,6 +390,8 @@ class InstallerTests(unittest.TestCase):
                                     "WALDO_SOCKET_PATH": str(socket_parent / "controller.sock")}
         if canonical:
             del invocation["WALDO_INSTALL_ROOT"]
+            if service_file is None:
+                del invocation["WALDO_SERVICE_FILE"]
             invocation["CODEX_HOME"] = str(root / "operator-codex")
             Path(invocation["CODEX_HOME"]).mkdir()
         result = subprocess.run([BASH, str(REPO / "install-local"), *arguments], text=True,
@@ -436,6 +461,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(profile["installation"]["available"])
         self.assertEqual((self.root / "entry/unit").read_text(), str(service))
+        self.assertEqual((self.root / "entry/restarted").read_text(), "waldod.service")
         cli = next(line for line in result.stdout.splitlines() if line.startswith("  env "))
         self.assertEqual(shlex.split(cli), [
             "env", "-u", "WALDO_SOCKET_PATH", f"XDG_CONFIG_HOME={config}", str(cargo / "bin/waldo"),
@@ -449,9 +475,53 @@ class InstallerTests(unittest.TestCase):
             "WALDO_SOCKET_PATH": str(socket), "WALDO_MODEL_IMAGE_MAX_EDGE": "800", "XDG_CONFIG_HOME": str(config),
         })
         unit = service.read_text()
+        environment = json.loads((self.root / "entry/mcp-environment").read_text())
         for name, value in server["env"].items():
+            self.assertEqual(environment.get(name), value, name)
             self.assertIn(f'Environment="{name}={value}"', unit)
         self.assertEqual((marketplace.parent / "waldo-local").resolve(), plugin)
+
+    def test_canonical_install_refuses_a_mask_at_the_default_unit_path(self):
+        unit = Path(self.env["HOME"]) / ".config/systemd/user/waldod.service"
+        unit.parent.mkdir(parents=True)
+        unit.symlink_to("/dev/null")
+        result, profile, _ = self.rehearsal_entry(canonical=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("systemctl --user unmask waldod.service", result.stderr)
+        self.assertIsNone(profile)
+        self.assertEqual(unit.readlink(), Path("/dev/null"))
+        self.assertFalse((self.root / "entry/builds").exists())
+
+    def test_canonical_install_refuses_a_competing_managed_unit_before_building(self):
+        managed = self.root / "managed/waldod.service"
+        managed.parent.mkdir()
+        for masked in (False, True):
+            with self.subTest(masked=masked):
+                if masked:
+                    managed.unlink()
+                    managed.symlink_to("/dev/null")
+                else:
+                    managed.write_text("existing unit")
+                requested = self.root / "requested/waldod.service"
+                result, profile, _ = self.rehearsal_entry(
+                    canonical=True, service_file=requested, managed_unit=managed)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("systemctl --user unmask waldod.service" if masked else str(managed), result.stderr)
+                self.assertIsNone(profile)
+                self.assertFalse(requested.exists())
+                self.assertFalse((self.root / "entry/builds").exists())
+
+    def test_timed_out_proof_names_the_agent_and_continues(self):
+        result, profile, install_root = self.rehearsal_entry(
+            failure="codex-timeout", agents=("codex", "agy"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Codex CLI: proof timed out after 300s (codex exec)", result.stderr)
+        self.assertLess(self.calls().index("codex exec"), self.calls().index("agy -p"))
+        self.assertFalse(profile["installation"]["available"])
+        self.assertIn("plugin installation and proof in Codex CLI", profile["installation"]["diagnostic"])
+        self.assertFalse((install_root / "codex/auth.json").exists())
+        self.assertFalse((install_root / "home/.gemini/antigravity-cli/antigravity-oauth-token").exists())
+        self.assertFalse((self.root / "entry/runtime").exists())
 
     def test_profile_reports_availability_only_for_exercised_capabilities(self):
         result, profile, _ = self.rehearsal_entry()
@@ -504,6 +574,7 @@ class InstallerTests(unittest.TestCase):
         manifest = Path(agents["agy"]["plugin_manifest"]["path"])
         self.assertEqual(manifest, install_root / "home/.gemini/config/plugins/waldo/.antigravity-plugin/plugin.json")
         self.assertIn("in Claude Code and Antigravity CLI", result.stdout)
+        self.assertNotIn("To query this installation from a shell", result.stdout)
         # The rehearsal's linked login does not outlive it.
         self.assertFalse((install_root / "home/.gemini/antigravity-cli/antigravity-oauth-token").is_symlink())
         shutil.rmtree(self.root / "entry")
@@ -615,7 +686,7 @@ class InstallerTests(unittest.TestCase):
         return json.loads(summary_text), verdict == "proves"
 
     def test_required_commands_take_any_supported_agent_and_list_those_present(self):
-        required = ("cargo", "git", "jq", "realpath", "rsync", "sha256sum", "systemctl")
+        required = ("cargo", "git", "jq", "realpath", "rsync", "sha256sum", "systemctl", "timeout")
         for agents in (("claude",), ("codex",), ("agy",), ("claude", "codex", "agy")):
             with self.subTest(agents=agents):
                 stubs = self.stub_commands("-".join(agents), *required, *agents)
