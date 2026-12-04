@@ -137,6 +137,9 @@ def ensure_tools():
 
 def build(options):
     image = options.image.resolve()
+    check_host_path(image)
+    if "," in str(image):
+        raise Refusal(f"{image} holds a comma, which Docker's --output cannot be given")
     fresh = image.with_name(image.name + ".new")
     stale = image.with_name(image.name + ".old")
     for leftover in (fresh, stale):
@@ -161,6 +164,7 @@ def build(options):
 
 def load_image(image):
     image = image.resolve()
+    check_host_path(image)
     missing = [name for name in IMAGE_FILES if not (image / name).is_file()]
     if missing:
         raise Refusal(f"{image} holds no built image (missing {', '.join(missing)}); "
@@ -221,8 +225,8 @@ def qemu_command(options, image, run_dir):
         "-smp", str(options.cpus), "-m", options.memory,
         "-kernel", str(image / "vmlinuz"), "-initrd", str(image / "initramfs.img"),
         "-append", KERNEL_ARGS,
-        "-drive", f"file={run_dir / 'disk.qcow2'},if=virtio,format=qcow2",
-        "-drive", f"file={run_dir / 'seed.img'},if=virtio,format=raw,readonly=on",
+        "-drive", f"file={qemu_option(run_dir / 'disk.qcow2')},if=virtio,format=qcow2",
+        "-drive", f"file={qemu_option(run_dir / 'seed.img')},if=virtio,format=raw,readonly=on",
         "-nic", "user,model=virtio-net-pci",
         "-vga", "std", "-display", "none",
         "-serial", f"file:{run_dir / 'console.log'}",
@@ -230,18 +234,27 @@ def qemu_command(options, image, run_dir):
     ]
 
 
+def qemu_option(path):
+    """A path as the value of a qemu option, where a comma ends the value
+    unless doubled."""
+    return str(path).replace(",", ",,")
+
+
 def settle_command(image, run_dir):
     """Copy a stopped machine's disk out of its overlay, scrub the login from
     the copy and copy the walkthrough's record out of it."""
-    work = run_dir / SETTLE_RAW
-    scrub = "\n".join(f"debugfs -w -R 'rm {path}' {work} >/dev/null 2>&1 || true"
-                      for path in GUEST_LOGIN_FILES)
+    work = shlex.quote(str(run_dir / SETTLE_RAW))
+    # A login file the guest already removed is not there to remove.
+    scrub = "\n".join(
+        f"debugfs -w -R {shlex.quote('rm ' + debugfs_argument(path))} {work} "
+        ">/dev/null 2>&1 || true"
+        for path in GUEST_LOGIN_FILES)
     script = f"""
 set -e
-qemu-img convert -O raw {run_dir / 'disk.qcow2'} {work}
+qemu-img convert -O raw {shlex.quote(str(run_dir / 'disk.qcow2'))} {work}
 e2fsck -fy {work} >/dev/null 2>&1 || [ $? -lt 4 ]
 {scrub}
-{rdump(GUEST_RECORD, run_dir, work)}
+{rdump(GUEST_RECORD, run_dir, run_dir / SETTLE_RAW)}
 """
     return tools_command(["sh", "-c", script], read_only=[image], writable=[run_dir])
 
@@ -269,6 +282,7 @@ def settle(image, run_dir, machine):
 
 def prepare_run_dir(path):
     run_dir = path.resolve()
+    check_host_path(run_dir)
     if run_dir.exists() and any(run_dir.iterdir()):
         raise Refusal(f"{run_dir} is not empty; give each run a new directory")
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -325,7 +339,7 @@ def report_run(run_dir, machine):
     print(f"Record: {record}")
     print(f"Transcript: {record / 'transcript.jsonl'}")
     print(f"End-state disk: {run_dir / END_STATE} "
-          f"(read with `fresh-machine read {run_dir} PATH --to DIR`)")
+          f"(read with `fresh-machine read {shlex.quote(str(run_dir))} PATH --to DIR`)")
 
 
 # --- read -----------------------------------------------------------------
@@ -344,22 +358,54 @@ def read(options):
                           "can no longer be read")
         read_only.append(image)
     destination = options.to.resolve()
+    check_host_path(destination)
     destination.mkdir(parents=True, exist_ok=True)
-    work = run_dir / "read.raw"
-    dumps = "\n".join(rdump(path, destination, work) for path in options.guest_path)
-    script = f"set -e\ntrap 'rm -f {work}' EXIT\nqemu-img convert -O raw {disk} {work}\n{dumps}"
-    subprocess.run(tools_command(["sh", "-c", script], read_only=read_only,
-                                 writable=[run_dir, destination]), check=True)
+    script = read_script(disk, run_dir / "read.raw", options.guest_path, destination)
+    copied = subprocess.run(tools_command(["sh", "-c", script], read_only=read_only,
+                                          writable=[run_dir, destination]))
+    if copied.returncode != 0:
+        raise Refusal(f"could not copy everything named into {destination}; "
+                      "debugfs's reason is above")
     print(f"Copied {', '.join(options.guest_path)} into {destination}")
 
 
+def read_script(disk, work, guest_paths, destination):
+    """The shell script copying guest paths out of a qcow2 disk through a raw
+    copy of it, which it removes however it ends."""
+    quoted = shlex.quote(str(work))
+    dumps = "\n".join(rdump(path, destination, work) for path in guest_paths)
+    return (f"set -e\ntrap {shlex.quote(f'rm -f {quoted}')} EXIT\n"
+            f"qemu-img convert -O raw {shlex.quote(str(disk))} {quoted}\n{dumps}")
+
+
 def rdump(guest_path, destination, disk):
-    """A shell line copying a guest path out of a raw ext4 disk. rdump keeps
-    each file's owner where it can; as an ordinary user it cannot, and says
-    so for every directory, which is dropped."""
-    request = shlex.quote(f"rdump {guest_path} {destination}")
-    return (f"debugfs -R {request} {disk} 2>&1 "
-            "| grep -v -e 'while changing ownership' -e '^debugfs [0-9]' >&2 || true")
+    """A shell line copying a guest path out of a raw ext4 disk, which fails
+    with debugfs's own words when the copy does. debugfs exits 0 whether or
+    not a request succeeded, so its output decides: nothing but its banner,
+    and rdump's note for each file that it cannot keep the owner, which an
+    ordinary user cannot."""
+    request = f"rdump {debugfs_argument(guest_path)} {debugfs_argument(destination)}"
+    return (f"said=$(debugfs -R {shlex.quote(request)} {shlex.quote(str(disk))} 2>&1 "
+            "| grep -v -e 'while changing ownership' -e '^debugfs [0-9]') || true\n"
+            'if [ -n "$said" ]; then printf \'%s\\n\' "$said" >&2; exit 1; fi')
+
+
+def debugfs_argument(path):
+    """A path as one argument of a debugfs request, which splits on spaces
+    outside double quotes and has no way to escape one inside them."""
+    text = str(path)
+    if '"' in text or "\n" in text:
+        raise Refusal(f"{text!r} holds a double quote or a newline, which debugfs "
+                      "cannot be given")
+    return f'"{text}"'
+
+
+def check_host_path(path):
+    """Refuse a host path the tools container cannot mount at its own path:
+    Docker's -v splits on colons, and the disk tools take it through debugfs."""
+    if ":" in str(path):
+        raise Refusal(f"{path} holds a colon, which Docker cannot mount")
+    debugfs_argument(path)
 
 
 def now():

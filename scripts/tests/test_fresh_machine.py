@@ -3,6 +3,8 @@ from importlib.machinery import SourceFileLoader
 import importlib.util
 import unittest.mock
 from pathlib import Path
+import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -98,11 +100,6 @@ class Machine(unittest.TestCase):
         self.assertIn("-no-reboot", command)
         self.assertEqual(command[command.index("-smp") + 1], "2")
 
-    def test_the_login_is_scrubbed_before_the_record_is_copied_out(self):
-        script = tool.settle_command(Path("/image"), Path("/run"))[-1]
-        for path in tool.GUEST_LOGIN_FILES:
-            self.assertLess(script.index(f"rm {path}"), script.index("rdump"))
-
     def test_tool_containers_mount_each_directory_at_its_own_path(self):
         command = tool.tools_command(["true"], read_only=[Path("/image")],
                                      writable=[Path("/run")])
@@ -153,6 +150,75 @@ class Settling(unittest.TestCase):
         self.assertEqual(kept, "standalone")
 
 
+@unittest.skipUnless(shutil.which("mke2fs") and shutil.which("debugfs")
+                     and shutil.which("e2fsck"), "needs e2fsprogs")
+class DiskScripts(unittest.TestCase):
+    """Run the settle and read scripts against a real ext4 disk, with only
+    qemu-img stood in for, under paths holding spaces."""
+
+    def setUp(self):
+        self.scratch = Path(tempfile.mkdtemp(prefix="fresh-machine test "))
+        self.addCleanup(subprocess.run, ["rm", "-rf", str(self.scratch)])
+        tree = self.scratch / "guest tree"
+        record = tree / "var/lib/walkthrough"
+        (record / "seed").mkdir(parents=True)
+        (record / "transcript.jsonl").write_text("{}\n")
+        (record / "seed" / "env").write_text("TOKEN=secret\n")
+        (tree / "home/user/.claude").mkdir(parents=True)
+        (tree / "home/user/.claude/.credentials.json").write_text("{}")
+        self.run_dir = self.scratch / "run with space"
+        self.run_dir.mkdir()
+        subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-d", str(tree),
+                        str(self.run_dir / "disk.qcow2"), "8M"], check=True)
+        stubs = self.scratch / "stubs"
+        stubs.mkdir()
+        qemu_img = stubs / "qemu-img"
+        # `qemu-img convert -O raw SOURCE TARGET`: the test disk is raw already.
+        qemu_img.write_text('#!/bin/sh\ncp "$4" "$5"\n')
+        qemu_img.chmod(0o755)
+        self.env = {**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}"}
+
+    def sh(self, script):
+        return subprocess.run(["sh", "-c", script], env=self.env,
+                              capture_output=True, text=True)
+
+    def guest_has(self, disk, path):
+        said = subprocess.run(["debugfs", "-R", f'stat "{path}"', str(disk)],
+                              capture_output=True, text=True)
+        return "File not found" not in said.stdout + said.stderr
+
+    def test_settling_copies_the_record_out_and_leaves_no_login_on_the_disk(self):
+        settled = self.sh(tool.settle_command(Path("/image"), self.run_dir)[-1])
+        self.assertEqual(settled.returncode, 0, settled.stderr)
+        record = self.run_dir / "walkthrough"
+        self.assertEqual((record / "transcript.jsonl").read_text(), "{}\n")
+        self.assertFalse((record / "seed" / "env").exists())
+        work = self.run_dir / tool.SETTLE_RAW
+        for path in tool.GUEST_LOGIN_FILES:
+            self.assertFalse(self.guest_has(work, path), path)
+        self.assertTrue(self.guest_has(work, "/var/lib/walkthrough/transcript.jsonl"))
+
+    def test_reading_copies_into_a_destination_with_a_space(self):
+        destination = self.scratch / "read with space"
+        destination.mkdir()
+        script = tool.read_script(self.run_dir / "disk.qcow2", self.run_dir / "read.raw",
+                                  ["/var/lib/walkthrough/transcript.jsonl"], destination)
+        read = self.sh(script)
+        self.assertEqual(read.returncode, 0, read.stderr)
+        self.assertEqual((destination / "transcript.jsonl").read_text(), "{}\n")
+        self.assertFalse((self.run_dir / "read.raw").exists())
+
+    def test_reading_a_path_the_disk_lacks_fails_with_debugfs_s_reason(self):
+        destination = self.scratch / "read"
+        destination.mkdir()
+        script = tool.read_script(self.run_dir / "disk.qcow2", self.run_dir / "read.raw",
+                                  ["/var/lib/walkthrough", "/no such path"], destination)
+        read = self.sh(script)
+        self.assertNotEqual(read.returncode, 0)
+        self.assertIn("File not found", read.stderr)
+        self.assertFalse((self.run_dir / "read.raw").exists())
+
+
 class Directories(unittest.TestCase):
     def setUp(self):
         self.scratch = Path(tempfile.mkdtemp(prefix="fresh-machine-test-"))
@@ -165,6 +231,16 @@ class Directories(unittest.TestCase):
 
     def test_a_run_takes_a_new_directory(self):
         self.assertTrue(tool.prepare_run_dir(self.scratch / "new").is_dir())
+
+    def test_a_path_docker_or_debugfs_cannot_be_given_is_refused(self):
+        for name in ("a:b", 'a"b', "a\nb"):
+            with self.assertRaises(tool.Refusal, msg=name):
+                tool.prepare_run_dir(self.scratch / name)
+
+    def test_a_qemu_drive_path_doubles_its_commas(self):
+        options = tool.parse_options(["run", "--out", "o", "--prompt", "p"])
+        command = tool.qemu_command(options, Path("/image"), Path("/a,b"))
+        self.assertIn("file=/a,,b/disk.qcow2,if=virtio,format=qcow2", command)
 
     def test_an_unbuilt_image_is_refused_with_the_build_command(self):
         with self.assertRaisesRegex(tool.Refusal, "fresh-machine build"):
