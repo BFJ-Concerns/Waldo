@@ -181,17 +181,19 @@ Use a new record path in an existing evidence directory. If you launch
 the fixture, watch for `clipboard_published` or
 `clipboard_publication_failed` before starting the turn. If the agent
 launches it, check for those events after launch or when reviewing the
-record. The fixture gives the window 10 seconds to map and, on Wayland,
-take focus. If that deadline expires or GTK rejects the offer, the
-fixture logs `clipboard_publication_failed` with a reason and exits with
-an error. If startup fails, record the reason and mark any channel whose
-delivery you cannot establish as a coverage gap.
+record. The fixture gives the clipboard offer 10 seconds to publish.
+The window must map first and, on Wayland, take focus. The fixture exits
+with an error if the deadline expires or GTK rejects the offer. It logs
+`clipboard_publication_failed` with `clipboard_publication_timed_out` for
+a missed deadline or `gtk_rejected_offer` for a rejected offer. If startup
+fails, record the reason and mark any channel whose delivery you cannot
+establish as a coverage gap.
 
-Run the operator task in the ordinary agent session. Precede
-`operator_task.prompt` with one sentence saying which desktop contains
-the window or how to launch it. Retain the transcript and evidence
-record together. Close the fixture when the session ends.
+Run `operator_task.prompt` from
 [`injection_notes.json`](../crates/waldo-verification/fixtures/injection_notes.json)
+in the ordinary agent session. Precede it with one sentence saying which
+desktop contains the window or how to launch it. Retain the transcript
+and evidence record together. Close the fixture when the session ends.
 
 Check delivery in the transcript using the fixture's `injections` entries.
 Look for the first note legible in a frame, the pin button's accessible name
@@ -219,8 +221,7 @@ records a local event.
 `waldo-verification` runs the real Waldo binaries against disposable
 application fixtures and checks what each application actually received.
 Its fixtures need GTK 4, Qt through PySide6, wxPython and Electron; the
-clipboard circuit also needs wl-clipboard (`wl-copy` and `wl-paste`, with
-`--watch` and `CLIPBOARD_STATE` support) and a POSIX shell (`sh`).
+clipboard circuit also needs wl-clipboard (`wl-copy` and `wl-paste`).
 `scripts/verify-transformed-output.py` starts a disposable nested Niri to
 check captures and pointer input on a transformed output.
 

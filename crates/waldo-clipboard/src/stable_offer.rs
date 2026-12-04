@@ -268,6 +268,16 @@ pub(crate) fn clear(seat: &Seat) -> Result<(), ProtocolError> {
     discovered.require_live_device("clear the clipboard")
 }
 
+pub(crate) fn selection_is_empty(seat: &Seat) -> Result<bool, ProtocolError> {
+    let (discovered, _device) = open_device(
+        seat,
+        Instant::now() + SNAPSHOT_TIMEOUT,
+        "inspect current clipboard selection",
+        None,
+    )?;
+    Ok(discovered.state.selection.is_none())
+}
+
 pub(crate) fn snapshot(
     seat: &Seat,
     max_bytes: usize,
