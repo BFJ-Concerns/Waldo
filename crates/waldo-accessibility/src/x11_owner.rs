@@ -467,9 +467,32 @@ mod tests {
         assert!(owner("Editor", size(300.0, 200.0)).is_err());
         drop(twin);
 
+        let (connection, screen) = connect();
+        let root = connection.setup().roots[screen].root;
+        let mut children = connection
+            .query_tree(root)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .children;
+        assert!(
+            super::viewable_windows(&connection, &children, |_| {})
+                .unwrap()
+                .is_some()
+        );
+        children.push(connection.generate_id().unwrap());
+        assert!(
+            super::viewable_windows(&connection, &children, |_| {
+                panic!("unreadable attributes must stop the search before titles and sizes");
+            })
+            .unwrap()
+            .is_none()
+        );
+
         // The race happens after the server confirmed the decoy was
         // viewable. Notes would otherwise be an unambiguous match.
         let (connection, screen) = connect();
+        let mut removed_during_read = false;
         let result = owner_on_server(&connection, screen, bridge, "Notes", None, |viewable| {
             assert!(viewable.contains(&decoy.window));
             connection
@@ -477,8 +500,10 @@ mod tests {
                 .unwrap()
                 .check()
                 .unwrap();
+            removed_during_read = true;
         })
         .unwrap();
+        assert!(removed_during_read);
         let X11Owner::Unknown(reason) = result else {
             panic!("a window lost after its attributes were read must prevent identification");
         };
