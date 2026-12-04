@@ -8,13 +8,10 @@ failure. On the live desktop, anything of the operator's that reads the
 clipboard at each change, such as a clipboard manager, can take a copy of
 the text while it is on offer.
 
-`automatic` can paste too, so this file covers text sent by either route.
-`automatic` first tries accessibility text entry. Where that could not run,
-it pastes if it could read the focused field, and so can check the paste
-afterwards, and otherwise types the text with the keyboard. Whichever of
-those two it takes first, it tries the other only where the first refused
-before sending anything. A receipt that is `executed` or `indeterminate`
-names in `route` the route that acted; a `failed` receipt has no `route`.
+`automatic` can paste too, so this file covers a paste sent by either
+route. `references/text-entry.md` says when `automatic` pastes, how Waldo
+finds the field the text goes into, and what the other routes check. A
+`failed` receipt names no `route`.
 
 A paste's receipt says how far the paste got:
 
@@ -25,29 +22,24 @@ A paste's receipt says how far the paste got:
   for instance, or what the clipboard held could not be kept to put back.
   Waldo did not paste the text, so it can be sent again once the cause is
   gone. The same holds when a pre-dispatch error refused the whole Act.
-- `failed` with the error code `focus_changed` means focus moved while the
-  action ran, to another window or off the field Waldo had read, before the
-  clipboard was replaced. Waldo sent nothing and left the clipboard alone,
-  and `automatic` tries no other route, since the text would have gone
-  wherever focus went. Observe again, put focus back where the text
-  belongs, and send the text again: none of it arrived, so this cannot
-  enter it twice. Accessibility text entry refuses the same way when its
-  element lost focus before the text was set.
+- `failed` with the error code `focus_changed` or
+  `stale_accessibility_target` means that, before the clipboard was
+  replaced, Waldo saw focus leave the field or its window, or could no
+  longer read whether the field had focus. It sent nothing and left the
+  clipboard alone. Every text route refuses this way:
+  `references/text-entry.md` says what to do next.
 - `indeterminate` means the paste or the clipboard restoration could not be
-  confirmed. The text may already be in the field. The batch stops there,
-  and `automatic` does not go on to type the text.
+  confirmed. The text may already be in the field. The batch stops there.
 
-Waldo reads a field back through accessibility alone. As the action runs,
-it finds the element that has focus in the focused window, however focus
-got there: a click or a key earlier in the same batch counts, and no
-observation taken with `include_accessibility` is needed first. That
-element has to be an editable field that lets its text be read. A terminal,
-a canvas, a password field and a field whose text would pass 512 characters
-give Waldo nothing to read, as does a window with no accessibility tree, so
-`clipboard_paste` into one of them comes back `indeterminate` even when the
-paste arrived. `automatic` types into them rather than paste, and pastes
-with nothing to read back only where the keyboard cannot type the text, as
-when the text has a character the keyboard layout lacks.
+Waldo reads a field back through accessibility alone, in the element it
+found with focus as the action ran. That element has to be an editable
+field that lets its text be read. A terminal, a canvas, a password field
+and a field whose text would pass 512 characters give Waldo nothing to
+read, as does a window with no accessibility tree, so `clipboard_paste`
+into one of them comes back `indeterminate` even when the paste arrived.
+`automatic` pastes with nothing to read back only where no other route
+could enter the text, as when the text has a character the keyboard layout
+lacks.
 
 When the paste times out, the receipt’s `error.message` describes the
 missing evidence.
@@ -62,9 +54,11 @@ missing evidence.
   to look at afterwards. The message ends with the reason: no element had
   focus, for instance, or the element is not an editable text field, or the
   field would hold more than 512 characters after the paste. One reason
-  settles the paste without a look at the field: where the text equals the
-  selection it replaces, the field holds the intended text whether or not
-  the paste arrived, and there is nothing to send again.
+  needs no resend: the text equals the selection it replaces. Waldo read
+  that selection before it sent the chord, and nothing after it. Unless
+  something moved the selection in between, the field holds the intended
+  text whether or not the paste arrived, and a look at the field shows
+  whether it does.
 - **The expected text was not confirmed.** Before the paste Waldo read the
   field and worked out the value the paste should leave in it; afterwards it
   did not find exactly that value in that field before the deadline. This
