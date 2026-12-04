@@ -132,6 +132,22 @@ skill's JSON examples to the schema.
   `handle` or `condition` fields. The skill carries literal JSON examples of
   the tagged variants, and `waldo schema` is the authority when an example
   and a guess disagree.
+- **Gestures and waits longer than a minute.** `duration_ms` on a pointer
+  drag or path and `timeout_ms` on a wait are each at most 60,000
+  milliseconds, and a batch carrying a larger value is refused with
+  `invalid_request` before any of its actions runs. A longer path is sent as
+  successive `pointer_path` actions, each starting where the last ended. A
+  longer drag is a `pointer_button` press and release around such paths,
+  since successive `pointer_drag` actions release the button between them.
+  Either stays in one batch: a button held when a batch ends is released if
+  the driving lease lapses before the next. A longer wait is repeated: a
+  wait whose timeout passes fails with `wait_failed` and stops its batch,
+  and the agent sends it again in a new batch grounded on a fresh
+  observation, with the actions that were to follow it and without those
+  before it, which have already run. A repeated `frame_changed` wait keeps
+  citing the frame it first compared against. Once the condition has stayed
+  false for longer than the task could take, the agent stops and tells the
+  operator what it was waiting for.
 - **Coordinate conversion.** The linear image-to-logical formula in
   [Image coordinates and results](usage.md#image-coordinates-and-results), with
   no undeclared display or preview scale and no second rotation or reflection
