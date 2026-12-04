@@ -198,8 +198,9 @@ fn every_json_example_in_the_skill_decodes_as_a_wire_type() {
 /// The `type` tags the skill's examples show. A tag counts wherever it
 /// appears: an action inside a request's `actions`, a predicate inside a
 /// wait or a request's `verification`, a desktop selector inside a request's
-/// `desktop`. A `source` subtree is a selector, whose `window`/`output` tags
-/// must not be credited as actions.
+/// `desktop`. A `source` subtree is a selector, and so is an example shown
+/// bare that decodes as a selector and not as an action; their
+/// `window`/`output` tags must not be credited as actions.
 fn tags_shown_in_the_skill() -> BTreeSet<String> {
     fn collect_tags(value: &Value, shown: &mut BTreeSet<String>) {
         match value {
@@ -218,11 +219,32 @@ fn tags_shown_in_the_skill() -> BTreeSet<String> {
     }
     let mut shown = BTreeSet::new();
     for (_, example) in skill_examples() {
-        if let Ok(value) = serde_json::from_str::<Value>(&example) {
+        if let Ok(value) = serde_json::from_str::<Value>(&example)
+            && !is_bare_source_selector(&value)
+        {
             collect_tags(&value, &mut shown);
         }
     }
     shown
+}
+
+/// Whether an example is a source selector on its own, such as
+/// `{"type":"window","window_id":"16"}`, rather than the action whose tag it
+/// shares.
+fn is_bare_source_selector(value: &Value) -> bool {
+    serde_json::from_value::<Action>(value.clone()).is_err()
+        && serde_json::from_value::<SourceSelector>(value.clone()).is_ok()
+}
+
+#[test]
+fn a_bare_window_selector_is_not_an_example_of_the_window_action() {
+    let selector: Value = serde_json::from_str(r#"{"type":"window","window_id":"16"}"#).unwrap();
+    let action: Value =
+        serde_json::from_str(r#"{"type":"window","window_id":"8","operation":{"type":"focus"}}"#)
+            .unwrap();
+
+    assert!(is_bare_source_selector(&selector));
+    assert!(!is_bare_source_selector(&action));
 }
 
 #[test]
@@ -260,8 +282,14 @@ fn every_way_to_name_a_desktop_has_a_literal_example_in_the_skill() {
 /// Antigravity CLI loads; it drops the rest without telling the agent.
 const ANTIGRAVITY_SKILL_BODY_BYTES: usize = 24_000;
 
+/// The most the skill's body is let grow to, as the repository's `AGENTS.md`
+/// sets it: far enough under [`ANTIGRAVITY_SKILL_BODY_BYTES`] that a fact can
+/// be added without the body being rearranged to fit it.
+const SKILL_BODY_CEILING_BYTES: usize = 20_000;
+
 #[test]
-fn the_skill_body_fits_what_every_supported_agent_loads() {
+fn the_skill_body_stays_within_its_ceiling() {
+    const _: () = assert!(SKILL_BODY_CEILING_BYTES < ANTIGRAVITY_SKILL_BODY_BYTES);
     let files = skill_files();
     let (_, text) = files
         .iter()
@@ -273,10 +301,11 @@ fn the_skill_body_fits_what_every_supported_agent_loads() {
         .map(|(_, body)| body)
         .expect("SKILL.md opens with front matter");
     assert!(
-        body.len() <= ANTIGRAVITY_SKILL_BODY_BYTES,
-        "the skill's body is {} bytes, and the Antigravity CLI loads only the first {}: \
-         move guidance only some moments need into a file under references/",
+        body.len() <= SKILL_BODY_CEILING_BYTES,
+        "the skill's body is {} bytes, over its ceiling of {} (the Antigravity CLI loads only \
+         the first {}): move guidance only some moments need into a file under references/",
         body.len(),
+        SKILL_BODY_CEILING_BYTES,
         ANTIGRAVITY_SKILL_BODY_BYTES
     );
 }

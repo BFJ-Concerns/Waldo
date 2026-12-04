@@ -86,6 +86,12 @@ pub(crate) const SKILL_FILES: &[(&str, &str)] = &[
         include_str!("../../../plugins/waldo/skills/desktop-control/references/clipboard-paste.md"),
     ),
     (
+        "references/errors-and-limitations.md",
+        include_str!(
+            "../../../plugins/waldo/skills/desktop-control/references/errors-and-limitations.md"
+        ),
+    ),
+    (
         "references/launched-applications.md",
         include_str!(
             "../../../plugins/waldo/skills/desktop-control/references/launched-applications.md"
@@ -95,6 +101,12 @@ pub(crate) const SKILL_FILES: &[(&str, &str)] = &[
         "references/long-gestures-and-waits.md",
         include_str!(
             "../../../plugins/waldo/skills/desktop-control/references/long-gestures-and-waits.md"
+        ),
+    ),
+    (
+        "references/observation-sources.md",
+        include_str!(
+            "../../../plugins/waldo/skills/desktop-control/references/observation-sources.md"
         ),
     ),
     (

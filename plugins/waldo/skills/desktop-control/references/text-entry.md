@@ -1,10 +1,9 @@
 # Text entered into the focused field
 
 `{"type":"text","text":"Waldo 42!","route":"automatic"}` enters its text
-into the field that has keyboard focus when the action runs. By every route
-it makes the edit a person typing would: the text goes in at the caret, or
-in place of the selection, and everything else the field held stays. Text
-sent into a field that already holds text therefore adds to it.
+into the field that has keyboard focus when the action runs, and makes the
+edit `SKILL.md` describes, the one a person typing would make. Text sent
+into a field that already holds text therefore adds to it.
 
 ## Replacing what a field holds
 
@@ -27,11 +26,13 @@ away can find the field that had focus before the click, enter the text
 there and receipt it `executed`; a chord that selects can likewise still be
 unhandled when the selection is read.
 
-So read in the result where the text went: an `executed` receipt says the
+So read in the result where the text went. An `executed` receipt says what
+its route checked, as *What each route checks* sets out: at most that the
 text is in the field Waldo found, which is the field you meant only where
-focus had reached it. Where text in the wrong field, or added to text it was
-to replace, would be hard to put right, let the application catch up before
-the text is sent:
+focus had reached it, and by the keyboard route only that the keys were
+sent. Where text in the wrong field, or added to text it was to replace,
+would be hard to put right, let the application catch up before the text is
+sent:
 
 - with the handle of the field the click focuses, put a wait for its focus
   between the click and the text:
@@ -56,45 +57,51 @@ that route could check:
   them, it refuses with `unsupported_capability` in every field, before it
   reads or changes the field: named in the action, the route comes back
   `failed` for such text.
-- **`clipboard_paste`** pastes the text, and `executed` means Waldo found
-  in the field the value the paste should leave. `references/clipboard-paste.md`
-  covers this route.
+- **`clipboard_paste`** pastes the text. `references/clipboard-paste.md`
+  covers this route and says what each of its receipts means.
 - **`virtual_keyboard`** types the text. `executed` means the keys were
   sent: Waldo does not read the field. It refuses text holding a character
   the active keyboard layout cannot produce. Named in the action, it looks
-  for no field and checks no focus: the keys go to whatever has focus as
-  they are sent.
+  for no field: the keys go to whatever has focus in the focused window as
+  they are sent. A character the layout produces only through a dead key,
+  as an accented letter often is, is typed as the dead key and then the
+  base key, and it arrives only where the application composes dead keys,
+  which not every one does. The receipt is `executed` either way. So after
+  typing text beyond plain ASCII, read in the field that it arrived as
+  sent, or send it by `clipboard_paste`, which offers the string whole.
 - **`automatic`** tries `accessibility` first. Where that is unavailable,
   as it is for all text beyond ASCII, it pastes if it could read the field,
   and so can check the paste afterwards, and otherwise types. Whichever of
   those two it takes first, it tries the other only where the first refused
-  before sending anything.
+  before sending anything. Where its receipt names `virtual_keyboard`, what
+  that route's `executed` means holds, dead keys included.
 
 ## A receipt that is not `executed`
 
 **`failed`** means no route entered anything, and the receipt's `error`
 says why. After three of its codes `automatic` tries no other route:
 
-- `focus_changed`: Waldo saw focus leave the field, or the field's window,
-  after the action found it. Another route would have put the text wherever
-  focus went.
+- `focus_changed`: focus was not where the text was to go. Either the
+  focused window is no longer the one the cited observation recorded, or
+  Waldo saw focus leave the field, or the field's window, after the action
+  found it. Another route would have put the text wherever focus went.
 - `stale_accessibility_target`: Waldo could no longer read whether the
   field still had focus.
 - `cancelled`: the batch was stopped while the action looked for the field
   or checked its focus.
 
-Only the `accessibility` and `clipboard_paste` routes check focus, and
-`automatic` checks it as it tries them. `virtual_keyboard` named in the
-action never comes back with the first two codes, since it types into
-whatever has focus, and `automatic` types unchecked as well where it found
-no field to check, as in a terminal.
+The two checks of focus reach different routes. The focused window is
+checked against the cited observation before a text action by any route,
+`virtual_keyboard` included, as it is before a pointer or key action. The
+field is checked only by the `accessibility` and `clipboard_paste` routes,
+and by `automatic` as it tries them: `virtual_keyboard` named in the action
+types into whatever has focus within that window, and `automatic` types
+unchecked as well where it found no field to check, as in a terminal.
 
-A paste makes these checks before it replaces the clipboard, so the
-clipboard is as it was. None of the text arrived, so sending it again cannot
-enter it twice: after either of the first two, observe again, put focus
-where the text belongs, and send it. Any other code says a route could not
-run. The message gives the cause, and where the action named its route
-another route may serve.
+None of the text arrived, so sending it again cannot enter it twice: after
+either of the first two, observe again, put focus where the text belongs,
+and send it. Any other code says a route could not run. The message gives
+the cause, and where the action named its route another route may serve.
 
 **`indeterminate`** means the text may be in the field. The batch stops
 there, and `automatic` tries no other route. By the `accessibility` route

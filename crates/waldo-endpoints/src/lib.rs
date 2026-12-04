@@ -18,12 +18,14 @@ use std::{
     error::Error,
     ffi::OsString,
     fmt, io,
-    os::unix::net::UnixStream,
+    os::{fd::AsRawFd, unix::net::UnixStream},
     path::{Path, PathBuf},
 };
 
+use nix::sys::socket::{AddressFamily, SockFlag, SockType, UnixAddr, connect, socket};
 use wayland_client::Connection;
 
+pub mod wayland_wait;
 mod x11;
 
 /// The addresses of one desktop's compositor, Niri IPC and session bus.
@@ -163,7 +165,7 @@ impl DesktopEndpoints {
         let path = self
             .wayland_socket()
             .map_err(WaylandConnectError::Missing)?;
-        let stream = UnixStream::connect(path).map_err(|error| WaylandConnectError::Socket {
+        let stream = connect_local_socket(path).map_err(|error| WaylandConnectError::Socket {
             path: path.to_owned(),
             error,
         })?;
@@ -171,11 +173,42 @@ impl DesktopEndpoints {
     }
 }
 
+/// Open a local stream without waiting for space in the server's accept
+/// queue. The caller controls how to wait for replies once connected.
+pub fn connect_local_socket(path: &Path) -> io::Result<UnixStream> {
+    let address = UnixAddr::new(path)?;
+    let fd = socket(
+        AddressFamily::Unix,
+        SockType::Stream,
+        SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK,
+        None,
+    )?;
+    connect(fd.as_raw_fd(), &address)?;
+    let stream = UnixStream::from(fd);
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
 #[cfg(test)]
 mod tests {
-    use std::{ffi::OsString, path::Path};
+    use std::{env, ffi::OsString, fs, os::unix::net::UnixListener, path::Path};
 
-    use super::{DesktopEndpoints, MissingEndpoint};
+    use nix::sys::socket::{Backlog, listen};
+
+    use super::{DesktopEndpoints, MissingEndpoint, connect_local_socket};
+
+    #[test]
+    fn connecting_returns_when_the_compositor_accept_queue_is_full() {
+        let root = nix::unistd::mkdtemp(&env::temp_dir().join("waldo-queue-XXXXXX")).unwrap();
+        let path = root.join("desktop.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listen(&listener, Backlog::new(0).unwrap()).unwrap();
+        let _waiting = connect_local_socket(&path).unwrap();
+        let error = connect_local_socket(&path).unwrap_err();
+        fs::remove_dir_all(root).unwrap();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    }
 
     fn endpoints(variables: &[(&str, &str)]) -> DesktopEndpoints {
         DesktopEndpoints::from_variables(|name| {

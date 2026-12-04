@@ -1,10 +1,8 @@
 # Action shapes beyond the everyday ones
 
 `SKILL.md` shows the click, absolute pointer movement, scroll, text, chord,
-window focus, close and resize, accessibility invoke and wait actions, and
-every predicate. The other variants are here. Each example is a literal,
-valid action, and the tool's input schema (also published by `waldo schema`)
-is the authority when an example and a guess disagree.
+window focus, close and resize, and wait actions. The other variants are
+here, each example a literal, valid action.
 
 ## Pointer
 
@@ -16,12 +14,14 @@ is the authority when an example and a guess disagree.
   the movement between them; a drag in one declared action, which Waldo
   moves steadily from one end to the other, is
   `{"type":"pointer_drag","from":{"x":300,"y":400},"to":{"x":520,"y":400},"button":"primary","duration_ms":400}`;
-  a path sends the pointer to each of its points in order, evenly spaced in
-  time over its duration, and adds no movement between them:
+- a path is
   `{"type":"pointer_path","points":[{"x":300,"y":400},{"x":360,"y":380},{"x":420,"y":400}],"duration_ms":300}`.
-
-A drag's or path's `duration_ms` is at most 60000:
-`references/long-gestures-and-waits.md` says how a longer gesture is sent.
+  It sends the pointer to its first point at once and to each later point
+  after an equal interval, `duration_ms` divided by the number of gaps
+  between its points, and does not move it between them. A path given only
+  its two ends therefore holds the pointer still for its whole duration and
+  then jumps: give it intermediate points, no farther apart than the
+  application may see the pointer jump.
 
 ## Keyboard
 
@@ -41,12 +41,17 @@ chord takes.
 
 ## Accessibility
 
-An accessibility action names `"element"` and nests its operation. Beside
-`invoke`, the operations are
+An accessibility action names `"element"`, a handle from an observation
+taken with `include_accessibility` true, and nests its operation. Invoking
+one of the element's own actions, spelled as its `actions` lists it, is
+`{"type":"accessibility","element":"element-9","operation":{"type":"invoke","action":"Click"}}`.
+The other operations are
 `{"type":"accessibility","element":"element-9","operation":{"type":"set_text","text":"Waldo"}}`,
 `{"type":"accessibility","element":"element-9","operation":{"type":"set_value","value":"42"}}`,
 `{"type":"accessibility","element":"element-9","operation":{"type":"focus"}}` and
 `{"type":"accessibility","element":"element-9","operation":{"type":"select"}}`.
+`references/accessibility-elements.md` says how to read the element list
+and when a handle serves better than a pointer position.
 
 ## Clipboard
 
@@ -80,4 +85,6 @@ An accessibility action names `"element"` and nests its operation. Beside
 ## Capture
 
 Capture accepts only its source:
-`{"type":"capture","source":{"type":"window","window_id":"16"}}`.
+`{"type":"capture","source":{"type":"window","window_id":"16"}}`. It makes
+the batch's result show that source in place of the one the batch cites:
+read `references/outcome-and-frame-evidence.md` before sending one.

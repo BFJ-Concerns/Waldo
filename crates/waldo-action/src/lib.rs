@@ -41,6 +41,16 @@ pub trait ActionExecutor: Send + Sync {
         cancellation: &ExecutionToken,
     ) -> Result<ActionExecution, ActionExecutionFailure>;
 
+    /// Dispatches text using the window from the batch's validated observation.
+    fn execute_grounded_text(
+        &self,
+        action: &Action,
+        _window: Option<&WindowId>,
+        cancellation: &ExecutionToken,
+    ) -> Result<ActionExecution, ActionExecutionFailure> {
+        self.execute(action, cancellation)
+    }
+
     /// Whether this executor has initialised the named live backend route.
     fn supports(&self, _route: ActionRoute) -> bool {
         false

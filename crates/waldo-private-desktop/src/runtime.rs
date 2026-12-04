@@ -1,10 +1,11 @@
 use std::{
     ffi::OsStr,
     fs::{self, File},
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Write},
+    os::fd::AsFd,
     os::unix::{fs::FileTypeExt, net::UnixStream},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Output, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio},
     sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -15,6 +16,10 @@ use crate::{
     compositor::Compositor, display,
 };
 use niri_ipc::{Reply, Response};
+use nix::{
+    errno::Errno,
+    poll::{PollFd, PollFlags, poll},
+};
 use waldo_endpoints::DesktopEndpoints;
 use zbus::blocking::{Proxy, connection::Builder as BusBuilder};
 
@@ -93,24 +98,7 @@ impl Runtime {
         {
             supervisor.env_remove(name);
         }
-        let mut child = supervisor
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .map_err(|error| process_error("desktop supervisor", error))?;
-        let keep_open = child.stdin.take().expect("spawned with piped stdin");
-        let mut ready = BufReader::new(child.stdout.take().expect("spawned with piped stdout"));
-        self.supervisor = Some((child, keep_open));
-        let mut line = String::new();
-        ready
-            .read_line(&mut line)
-            .map_err(|error| process_error("desktop supervisor", error))?;
-        if line != "ready\n" {
-            return Err(process_error(
-                "desktop supervisor",
-                "could not create the runtime directory",
-            ));
-        }
+        self.supervisor = Some(spawn_ready_supervisor(&mut supervisor, START_TIMEOUT)?);
         fs::create_dir(self.directory.join("home"))
             .map_err(|error| process_error("runtime directory", error))?;
         Ok(())
@@ -458,6 +446,70 @@ impl Runtime {
     }
 }
 
+fn spawn_ready_supervisor(
+    command: &mut Command,
+    timeout: Duration,
+) -> Result<(Child, ChildStdin), StartError> {
+    let deadline = Instant::now() + timeout;
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|error| process_error("desktop supervisor", error))?;
+    let keep_open = child.stdin.take().expect("spawned with piped stdin");
+    let mut stdout = child.stdout.take().expect("spawned with piped stdout");
+    if let Err(error) = read_supervisor_ready(&mut stdout, deadline) {
+        // EOF lets a supervisor that reached its handshake remove any directory
+        // it created. A systemd-run still waiting on the manager has no reader.
+        drop(keep_open);
+        let grace = Instant::now() + Duration::from_millis(250);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < grace => thread::sleep(Duration::from_millis(10)),
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
+        }
+        return Err(process_error("desktop supervisor", error));
+    }
+    Ok((child, keep_open))
+}
+
+fn read_supervisor_ready(stdout: &mut ChildStdout, deadline: Instant) -> io::Result<()> {
+    let mut message = [0; b"ready\n".len()];
+    let mut unread = message.as_mut_slice();
+    while !unread.is_empty() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out waiting for readiness",
+            ));
+        }
+        let mut descriptors = [PollFd::new(stdout.as_fd(), PollFlags::POLLIN)];
+        let timeout = remaining.as_millis().clamp(1, u128::from(u16::MAX)) as u16;
+        match poll(&mut descriptors, timeout) {
+            Ok(0) | Err(Errno::EINTR) => continue,
+            Ok(_) => {}
+            Err(error) => return Err(error.into()),
+        }
+        match stdout.read(unread) {
+            Ok(0) => break,
+            Ok(count) => unread = &mut unread[count..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    if &message != b"ready\n" {
+        return Err(io::Error::other("could not create the runtime directory"));
+    }
+    Ok(())
+}
+
 impl Drop for Runtime {
     fn drop(&mut self) {
         if let Some(error) = self.close() {
@@ -594,9 +646,16 @@ fn check_accessibility(session_address: &str) -> zbus::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, process::Command};
+    use std::{
+        fs,
+        process::Command,
+        time::{Duration, Instant},
+    };
 
-    use super::{AccessibilityCheck, NIRI_CONFIG, Runtime, check_accessibility_service};
+    use super::{
+        AccessibilityCheck, NIRI_CONFIG, Runtime, check_accessibility_service,
+        spawn_ready_supervisor,
+    };
 
     /// The scopes and runtime directories of accessibility checks this
     /// process ran that are still present.
@@ -666,6 +725,21 @@ mod tests {
         assert!(limitation.contains("org.a11y.Bus"), "{limitation}");
         assert!(!unanswered.left_behind);
         assert_eq!(checks_left(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn supervisor_that_stalls_after_partial_readiness_is_stopped() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf rea; exec sleep 5"]);
+        let start = Instant::now();
+        let error = spawn_ready_supervisor(&mut command, Duration::from_millis(30)).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("timed out waiting for readiness")
+        );
+        assert!(start.elapsed() < Duration::from_secs(3));
     }
 
     #[test]

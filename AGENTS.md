@@ -121,9 +121,11 @@ that whole directory, in two kinds of file:
 
 - `SKILL.md` is the body an agent loads whole, and holds what bears on every
   session: the two desktops, untrusted content, the control loop, the
-  everyday action shapes, the grounding rules, and launching and cleaning up.
-  Keep it well under 24,000 bytes, because the Antigravity CLI loads no more
-  of a skill's body than that.
+  everyday action shapes, what an Act's outcome means, the grounding rules,
+  and how a program is launched, owned and cleaned up.
+  Keep the text after its front matter within 20,000 bytes. The Antigravity
+  CLI loads no more of a skill's body than 24,000, and the room between lets
+  a fact be added without the body being rearranged to fit it.
 - `references/<subject>.md` holds what an agent needs only at one moment: a
   refusal to recover from, a rarer action, a kind of program. The body names
   the file where the agent needs it, in backticks, by its path from the
