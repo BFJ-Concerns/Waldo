@@ -326,7 +326,9 @@ stale.
 An `executed` receipt confirms dispatch, not application completion.
 `application_outcome` and `completion_evidence` report what post-action evidence
 supports. The outcome is `inconclusive` for a batch that did not run to
-its end, whether stopped, failed, or unable to evaluate its verification;
+its end, whether stopped or failed; for one whose every action ran but
+whose result observation could not be captured or whose verification could
+not be evaluated;
 for one whose application frame was still changing when sampling ended,
 however it ended; and for one with an action that changes the screen (a
 pointer, key, text, accessibility, window or workspace action) where no two
@@ -378,14 +380,20 @@ The accessibility and clipboard-paste routes refuse text with
 `focus_changed`, entering nothing, when they see focus leave the field or
 its window after the action found it, and with
 `stale_accessibility_target` when they can no longer read whether the field
-has focus. A paste makes these checks before the clipboard is replaced.
-The virtual-keyboard route, named in the action, makes neither check of
-the field: it types into whatever has focus. Before any of its actions run,
-though, a batch holding a text action by any route is refused
-`focus_changed` when the focused window is no longer the one its cited
-observation recorded, as a batch with a pointer or key action is. A Stop
+has focus. A paste checks before the clipboard is replaced and again just
+before it sends the paste chord, so a refusal at the second check comes
+after the text was on offer; Waldo then restores the clipboard, and a
+restoration that fails makes the receipt indeterminate. The keyboard
+typing for `automatic` checks the field it found in the same way. Every
+text route, the virtual-keyboard route included, refuses with
+`focus_changed` when the focused window is no longer the one the batch's
+cited observation recorded, as a batch with a pointer or key action is
+refused, and reads the focused window again just before it sends anything.
+The virtual-keyboard route, named in the action, makes no check of the
+field: it types into whatever has focus in that window. A Stop
 during the search for the focused element, or during those checks,
-ends the action with nothing entered and the clipboard untouched.
+ends the action with nothing entered; where it comes after a paste's text
+was on offer, Waldo restores the clipboard as after a refusal.
 
 ## Schema majors
 
