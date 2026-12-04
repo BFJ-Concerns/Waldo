@@ -22,10 +22,10 @@ const COMBINED_EXECUTOR: &str = "executor.rs";
 
 #[test]
 fn only_the_granted_release_restores_a_desktops_backends() {
-    let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let sources = Path::new("src");
     let mut unexpected = Vec::new();
     let mut granted_calls = 0;
-    for entry in fs::read_dir(&sources).expect("the service crate has a src directory") {
+    for entry in fs::read_dir(sources).expect("the service crate has a src directory") {
         let path = entry.expect("a readable directory entry").path();
         let name = path
             .file_name()

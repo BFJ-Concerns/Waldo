@@ -894,10 +894,8 @@ mod tests {
         let state = directory.join("state.json");
         let control = directory.join("control.json");
         let secret = directory.join("secret");
-        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../waldo-verification/fixtures/clipboard_text.py");
         let mut child = Command::new("python3")
-            .arg(fixture)
+            .arg("../waldo-verification/fixtures/clipboard_text.py")
             .args(["--state", state.to_str().unwrap()])
             .args(["--control", control.to_str().unwrap()])
             .args(["--secret-handoff", secret.to_str().unwrap()])
