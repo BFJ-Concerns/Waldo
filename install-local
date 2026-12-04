@@ -510,7 +510,7 @@ same_skills() {
 # bytes must match the reported path.
 summarise_claude_turn() {
     local transcript="$1" plugin_source="$2" live_id="$3" candidate="${4:-$plugin_home}" summary
-    summary="$(jq -s --arg plugin_source "$plugin_source" --argjson live_id "$live_id" '
+    summary="$(jq -s --arg plugin_source "$plugin_source" --arg live_id "$live_id" '
         . as $events
         | [$events[] | select(.type == "system" and .subtype == "init")] as $inits
         | [$events[] | select(.type == "assistant") | .message.content[]? | select(.type == "tool_use")] as $tool_uses
@@ -582,7 +582,7 @@ claude_turn_proves() {
 # as item.completed events, the result carried as an object or as JSON text.
 summarise_codex_turn() {
     local transcript="$1" live_id="$2"
-    jq -s --argjson live_id "$live_id" '
+    jq -s --arg live_id "$live_id" '
         . as $events
         | [$events[]
             | select(
@@ -643,7 +643,7 @@ codex_turn_proves() {
 # shows: saved files that open with a PNG signature and header chunk.
 summarise_agy_turn() {
     local transcript="$1" live_id="$2" summary path saved_png_images=0
-    summary="$(jq -s --argjson live_id "$live_id" '
+    summary="$(jq -s --arg live_id "$live_id" '
         . as $events
         | [$events[]
             | select(.event == "step_update")
@@ -1193,7 +1193,7 @@ failure_stage="installed CLI query"
 live_desktop_id="$(jq -er '
     select(.type == "queried" and (.result.outputs | length) > 0)
     | .result as $desktop
-    | $desktop.desktop_id | numbers
+    | $desktop.desktop_id | strings
     | select(. as $id | any($desktop.desktops[]?; .id == $id and .kind == "live"))
 ' "$query_output")"
 

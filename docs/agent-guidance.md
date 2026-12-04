@@ -18,9 +18,10 @@ to the schema.
   field, every time, since a request naming none is taken as `private`:
   `{"type":"private"}` once, in the Query that opens the task, to start the
   agent's private desktop, whose `desktop_id` the result carries;
-  `{"type":"existing","desktop_id":N}` with that identifier in every later
-  request, and for a desktop the operator points to; `{"type":"live"}` for
-  the operator's live desktop. A second `private` reaches the same desktop
+  `{"type":"existing","desktop_id":"rampant-badger"}` with that identifier,
+  a code of two words given back as it came, in every later request, and
+  for a desktop the operator points to; `{"type":"live"}` for the
+  operator's live desktop. A second `private` reaches the same desktop
   or starts another, empty one, depending on how the client connects (see
   [Other MCP clients](usage.md#other-mcp-clients)), so it is sent again only
   once the desktop has ended. Act names none and runs on the desktop its

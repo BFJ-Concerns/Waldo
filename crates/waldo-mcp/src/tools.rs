@@ -82,7 +82,7 @@ pub(crate) fn tools() -> Vec<Value> {
         tool::<ObserveRequest>(
             "observe",
             "Observe desktop",
-            r#"Capture an output, supported visible foreground window, or region of one desktop and return its screenshot with source and delivered-image coordinate mappings. desktop names the desktop: {"type":"existing","desktop_id":N} for a desktop already started, by the desktop_id its results carry, which is how to name your private desktop after the request that started it; {"type":"private"} to start a private desktop, which fails with the reason where this installation cannot run one or the desktop does not start; or {"type":"live"} for the operator's live desktop. continue_from must cite a retained observation of the same source and returns explicit continuity metadata."#,
+            r#"Capture an output, supported visible foreground window, or region of one desktop and return its screenshot with source and delivered-image coordinate mappings. desktop names the desktop: {"type":"existing","desktop_id":"ID"} for a desktop already started, by the desktop_id its results carry, which is how to name your private desktop after the request that started it; {"type":"private"} to start a private desktop, which fails with the reason where this installation cannot run one or the desktop does not start; or {"type":"live"} for the operator's live desktop. continue_from must cite a retained observation of the same source and returns explicit continuity metadata."#,
             true,
             false,
         ),

@@ -600,17 +600,13 @@ impl McpServer {
         match ended {
             Ok(ServerMessage::DesktopEnded { .. }) => {}
             Ok(ServerMessage::Error { error, .. }) => eprintln!(
-                "waldo-mcp: private desktop {} was left running: {}",
-                desktop_id.get(),
+                "waldo-mcp: private desktop {desktop_id} was left running: {}",
                 error.message
             ),
             Ok(_) => {}
             Err(error) => {
                 *self.controller.lock().await = None;
-                eprintln!(
-                    "waldo-mcp: private desktop {} was left running: {error}",
-                    desktop_id.get()
-                );
+                eprintln!("waldo-mcp: private desktop {desktop_id} was left running: {error}");
             }
         }
     }
