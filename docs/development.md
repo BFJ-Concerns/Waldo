@@ -100,6 +100,37 @@ sockets and locks, and the three-desktop test checks the same of the
 desktops whose controller it kills, one of them with an X11 client
 connected.
 
+## Fixture for the wider-window journey
+
+The Waldo Wide Form is a disposable GTK 4 window with a review code field
+and a **Submit review** button. Both controls are disabled until the
+window reaches the minimum width. Run the fixture in the Niri session
+that serves as the agent's live desktop. It needs Python 3 with PyGObject
+and GTK 4.
+
+Choose a minimum width in logical pixels above the preset column width
+and below the usable width of the output. The example assumes a 640-pixel
+preset and an output that can fit a 900-pixel window.
+
+```sh
+python3 crates/waldo-verification/fixtures/wide_form.py \
+    --minimum-width 900 --record "$RUN_DIR/wide-form.jsonl"
+```
+
+Use a new record path in an existing evidence directory. Before the
+agent's turn, check that the mapped window is at the preset width and the
+latest `width` event has `form_enabled` set to `false`. A desktop that
+opens windows full-width needs staging at the preset first.
+
+The task is to submit a synthetic review code in the window that is
+already open. Keep the agent's transcript with the fixture record. The
+record orders width changes, edits and submissions as received by the
+application. For a completed task, the first edit follows an enabled
+width event and the `submitted` event contains the SHA-256 of the intended
+code in `code_sha256`. The transcript shows which desktop the agent chose
+and whether it widened the window before working in it. Close the fixture
+window after the run.
+
 ## Outside-in verification
 
 `waldo-verification` runs the real Waldo binaries against disposable
