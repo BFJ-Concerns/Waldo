@@ -1773,6 +1773,130 @@ async fn pipelined_act_then_stop_never_executes_after_stop_completion() {
 }
 
 #[tokio::test]
+async fn a_stop_withdraws_the_acts_queued_behind_the_running_one() {
+    let path = test_socket();
+    let (started_tx, started_rx) = mpsc::channel();
+    let finished = Arc::new(AtomicBool::new(false));
+    let service = ControllerService::bind_with_all_backends(
+        &path,
+        Duration::from_secs(30),
+        Arc::new(FixedInspector),
+        Arc::new(FixedCapturer),
+        Arc::new(BlockingExecutor {
+            started: started_tx,
+            finished: Arc::clone(&finished),
+        }),
+    )
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(service.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
+    let mut stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+    write_message(
+        &mut stream,
+        &ClientMessage::Hello {
+            request_id: RequestId::new(1),
+            schema_major: SCHEMA_MAJOR_VERSION,
+            client_id: ClientId::new("queued-act-test").unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    let _: ServerMessage = read_message(&mut stream).await.unwrap();
+    write_message(
+        &mut stream,
+        &ClientMessage::Observe {
+            request_id: RequestId::new(2),
+            request: ObserveRequest {
+                source: SourceSelector::Output {
+                    output_id: OutputId("DP-1".into()),
+                },
+                continue_from: None,
+                include_accessibility: false,
+                desktop: Some(DesktopSelector::Live {}),
+            },
+        },
+    )
+    .await
+    .unwrap();
+    let ServerMessage::Observed { observation, .. } = read_message(&mut stream).await.unwrap()
+    else {
+        panic!("test observation failed")
+    };
+    let act = |id| ClientMessage::Act {
+        request_id: RequestId::new(id),
+        request: waldo_protocol::ActRequest {
+            observation_id: observation.id,
+            actions: vec![Action::KeyChord {
+                keys: vec!["Return".into()],
+            }],
+            verification: Vec::new(),
+        },
+    };
+    write_message(&mut stream, &act(3)).await.unwrap();
+    let started_rx = tokio::task::spawn_blocking(move || {
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        started_rx
+    })
+    .await
+    .unwrap();
+    // Read in order, so both later Acts are queued when the Stop arrives.
+    write_message(&mut stream, &act(4)).await.unwrap();
+    write_message(&mut stream, &act(5)).await.unwrap();
+    write_message(
+        &mut stream,
+        &ClientMessage::Stop {
+            request_id: RequestId::new(6),
+            request: StopRequest::default(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut withdrawn = Vec::new();
+    loop {
+        let response: ServerMessage =
+            tokio::time::timeout(Duration::from_secs(5), read_message(&mut stream))
+                .await
+                .expect("the controller answered every request")
+                .unwrap();
+        match response {
+            ServerMessage::Error {
+                request_id: Some(request_id),
+                error,
+            } => {
+                assert_eq!(error.code, ErrorCode::Cancelled, "{error:?}");
+                assert!(!error.retryable, "{error:?}");
+                withdrawn.push(request_id.get());
+            }
+            ServerMessage::Acted { request_id, .. } => assert_eq!(request_id.get(), 3),
+            ServerMessage::Stopped { .. } => break,
+            other => panic!("unexpected response {other:?}"),
+        }
+    }
+    assert_eq!(
+        withdrawn,
+        [4, 5],
+        "each queued Act is answered before the Stop"
+    );
+    assert!(finished.load(Ordering::Acquire));
+    let started_again =
+        tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_millis(300)))
+            .await
+            .unwrap();
+    assert!(
+        started_again.is_err(),
+        "an Act queued before the Stop ran after it"
+    );
+
+    drop(stream);
+    shutdown_tx.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[tokio::test]
 async fn a_request_split_across_batch_completion_is_read_whole() {
     let path = test_socket();
     let (started_tx, started_rx) = mpsc::channel();

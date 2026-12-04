@@ -44,14 +44,39 @@ pub struct McpServer {
     controller: Arc<Mutex<Option<PipelinedControllerClient>>>,
     next_request_id: Arc<AtomicU64>,
     /// How many Stops have been read from the client. An Act read before a
-    /// Stop is withdrawn unsent if it has not reached the controller by the
-    /// time that Stop is read.
+    /// Stop is withdrawn unsent where that Stop has been read by the time
+    /// the Act would be queued on the controller connection.
     stops_read: Arc<AtomicU64>,
+    /// How many of the Stops read have been queued on the controller
+    /// connection, or have ended without needing to be. An Act is queued
+    /// only once every Stop read before it has been, so it reaches the
+    /// controller after them and is not stopped by them.
+    stops_sent: Arc<watch::Sender<u64>>,
     /// Held while a request is queued on the controller connection, so an
     /// Act's check of [`Self::stops_read`] and its queuing happen together:
     /// a Stop queued after it reaches the controller after it, and so stops
     /// it.
     sending: Arc<Mutex<()>>,
+}
+
+/// Where a tool call stands in the order of Acts and Stops, fixed as its
+/// line is read.
+enum Place {
+    Act(ActTurn),
+    Stop(StopPlace),
+    Unordered,
+}
+
+/// A Stop read and not yet queued on the controller connection. Dropping it
+/// counts the Stop as sent, which lets the Acts read after it go.
+struct StopPlace {
+    stops_sent: Arc<watch::Sender<u64>>,
+}
+
+impl Drop for StopPlace {
+    fn drop(&mut self) {
+        self.stops_sent.send_modify(|sent| *sent += 1);
+    }
 }
 
 /// An Act's place in line. The controller runs one Act per connection and
@@ -189,6 +214,7 @@ impl McpServer {
             controller: Arc::new(Mutex::new(None)),
             next_request_id: Arc::new(AtomicU64::new(2)),
             stops_read: Arc::new(AtomicU64::new(0)),
+            stops_sent: Arc::new(watch::Sender::new(0)),
             sending: Arc::new(Mutex::new(())),
         }
     }
@@ -199,8 +225,10 @@ impl McpServer {
     /// `initialize` handshake advances exactly as the client sent it. Tool
     /// calls run alongside later input, so a Stop or a cancellation can
     /// overtake an Act, but Acts reach the controller one at a time in the
-    /// order their lines were read, and a Stop withdraws every Act read
-    /// before it that has not yet reached the controller. Responses are written apart from reading, so a client
+    /// order their lines were read, each after every Stop read before it,
+    /// and a Stop withdraws every Act read before it that had not been
+    /// queued on the controller connection when the Stop was read.
+    /// Responses are written apart from reading, so a client
     /// that stops reading stdout still has its input, its end of input
     /// included, acted on. Once stdin closes the server answers nothing more:
     /// calls still running are dropped and the controller connection is
@@ -322,24 +350,27 @@ impl McpServer {
                         );
                     }
                 };
-                // An Act's place in line and the Stops it precedes are fixed
-                // here, as its line is read, not when its task first runs.
-                let turn = match &message {
+                // The places of Acts and Stops in the sending order are
+                // fixed here, as their lines are read, not when their tasks
+                // first run.
+                let place = match &message {
                     ClientMessage::Act { .. } => {
-                        Some(acts.join(self.stops_read.load(Ordering::SeqCst)))
+                        Place::Act(acts.join(self.stops_read.load(Ordering::SeqCst)))
                     }
                     ClientMessage::Stop { .. } => {
                         self.stops_read.fetch_add(1, Ordering::SeqCst);
-                        None
+                        Place::Stop(StopPlace {
+                            stops_sent: Arc::clone(&self.stops_sent),
+                        })
                     }
-                    _ => None,
+                    _ => Place::Unordered,
                 };
                 let server = self.clone();
                 let answers = key.clone();
                 let (cancel, cancelled) = watch::channel(false);
                 tasks.spawn(async move {
                     let (result, started) = server
-                        .call_tool(message, turn, era, Cancellation(cancelled))
+                        .call_tool(message, place, era, Cancellation(cancelled))
                         .await?;
                     let result = era.complete(result);
                     Some(Served {
@@ -421,10 +452,7 @@ impl McpServer {
                 );
             }
             Ok(_) => {}
-            Err(error) => {
-                *self.controller.lock().await = None;
-                eprintln!("waldo-mcp: stopping a cancelled act failed: {error}");
-            }
+            Err(error) => eprintln!("waldo-mcp: stopping a cancelled act failed: {error}"),
         }
     }
 
@@ -433,9 +461,11 @@ impl McpServer {
     /// served on a private desktop stood up for it alone; the result's
     /// `desktop_id` is how later requests name that desktop.
     ///
-    /// An Act, which comes with its `turn`, waits for every Act read before
-    /// it to finish, and is answered as withdrawn, unsent, where a Stop was
-    /// read after it before its turn came.
+    /// An Act waits for every Act read before it to finish and for every
+    /// Stop read before it to be queued, and is answered as withdrawn,
+    /// unsent, where a Stop was read after it before it was queued, whatever
+    /// has become of the controller connection meanwhile. A Stop counts as
+    /// sent once it is queued, or once it ends without being.
     ///
     /// A cancelled call is answered with nothing, and undoes what it began:
     /// a cancelled Act is stopped at the controller as the `stop` tool would
@@ -444,18 +474,32 @@ impl McpServer {
     async fn call_tool(
         &self,
         mut message: ClientMessage,
-        turn: Option<ActTurn>,
+        place: Place,
         era: Era,
         mut cancel: Cancellation,
     ) -> Option<ToolOutcome> {
-        let act = turn.is_some();
-        let turn = match turn {
-            Some(turn) => Some(turn.wait(&mut cancel).await?),
-            None => None,
+        let (turn, mut stop) = match place {
+            Place::Act(turn) => (Some(turn.wait(&mut cancel).await?), None),
+            Place::Stop(stop) => (None, Some(stop)),
+            Place::Unordered => (None, None),
         };
+        let act = turn.is_some();
+        if let Some(turn) = &turn {
+            if self.withdrawn(turn) {
+                return Some((tool_failure(withdrawn_by_stop()), None));
+            }
+            tokio::select! {
+                biased;
+                () = cancel.requested() => return None,
+                () = self.stops_sent_reach(turn.stops_read) => {}
+            }
+        }
 
         let controller = match self.controller().await {
             Ok(controller) => controller,
+            Err(_) if turn.as_ref().is_some_and(|turn| self.withdrawn(turn)) => {
+                return Some((tool_failure(withdrawn_by_stop()), None));
+            }
             Err(error) => return Some((crate::result::transport_failure(error), None)),
         };
         let started = match era {
@@ -480,13 +524,12 @@ impl McpServer {
                 }
                 return None;
             }
-            if turn
-                .as_ref()
-                .is_some_and(|turn| turn.stops_read != self.stops_read.load(Ordering::SeqCst))
-            {
+            if turn.as_ref().is_some_and(|turn| self.withdrawn(turn)) {
                 return Some((tool_failure(withdrawn_by_stop()), None));
             }
-            controller.send(message).await
+            let pending = controller.send(message).await;
+            stop.take();
+            pending
         };
         let response = tokio::select! {
             biased;
@@ -502,9 +545,6 @@ impl McpServer {
             response = pending.response() => response,
         };
         let failed = matches!(response, Ok(ServerMessage::Error { .. }) | Err(_));
-        if response.is_err() {
-            *self.controller.lock().await = None;
-        }
         // A desktop stood up for a request that failed is one nobody was
         // told of, so nothing would ever name it again.
         let started = match started {
@@ -579,15 +619,14 @@ impl McpServer {
             Ok(other) => Err(tool_failure(ProtocolError::internal(format!(
                 "the controller answered a private desktop's start with {other:?}"
             )))),
-            Err(error) => {
-                *self.controller.lock().await = None;
-                Err(crate::result::transport_failure(error))
-            }
+            Err(error) => Err(crate::result::transport_failure(error)),
         }
     }
 
-    /// Ends a private desktop stood up for a request that then failed. A
-    /// desktop this cannot end is left to the controller's idle timeout.
+    /// Ends a private desktop stood up for a request whose result will not
+    /// name it, and reports on standard error what is known of the end where
+    /// it is not a clean one. A desktop this cannot end is left to the
+    /// controller's idle timeout.
     async fn end_unclaimed_desktop(&self, desktop_id: DesktopId) {
         let end = ClientMessage::EndDesktop {
             request_id: self.next_controller_request_id(),
@@ -597,23 +636,31 @@ impl McpServer {
             Ok(controller) => controller.request(end).await,
             Err(error) => Err(error),
         };
-        match ended {
-            Ok(ServerMessage::DesktopEnded { .. }) => {}
-            Ok(ServerMessage::Error { error, .. }) => eprintln!(
-                "waldo-mcp: private desktop {desktop_id} was left running: {}",
-                error.message
-            ),
-            Ok(_) => {}
-            Err(error) => {
-                *self.controller.lock().await = None;
-                eprintln!("waldo-mcp: private desktop {desktop_id} was left running: {error}");
-            }
+        if let Some(report) = unclaimed_desktop_end_report(desktop_id, ended) {
+            eprintln!("waldo-mcp: {report}");
         }
     }
 
+    /// Whether a Stop read after this Act's line has been read since.
+    fn withdrawn(&self, turn: &ActTurnHeld) -> bool {
+        turn.stops_read != self.stops_read.load(Ordering::SeqCst)
+    }
+
+    /// Resolves once `stops` Stops have been queued or have ended.
+    async fn stops_sent_reach(&self, stops: u64) {
+        let mut sent = self.stops_sent.subscribe();
+        let _ = sent.wait_for(|sent| *sent >= stops).await;
+    }
+
+    /// The controller connection, made afresh where there is none or the
+    /// one there is has failed. Only a failed connection is replaced, so a
+    /// call that fails late on an old connection cannot drop a newer one.
     async fn controller(&self) -> Result<PipelinedControllerClient, TransportError> {
         let mut controller = self.controller.lock().await;
-        if controller.is_none() {
+        if controller
+            .as_ref()
+            .is_none_or(PipelinedControllerClient::has_failed)
+        {
             *controller = Some(
                 PipelinedControllerClient::connect(
                     Path::new(self.socket.as_ref()),
@@ -649,7 +696,34 @@ fn cancel(params: Option<&Value>, in_flight: &mut HashMap<String, InFlight>) {
     }
 }
 
-/// The answer to an Act a Stop withdrew before it reached the controller.
+/// What standard error is told of the end of a private desktop nobody was
+/// told of, or nothing when it ended with nothing left running.
+fn unclaimed_desktop_end_report(
+    desktop_id: DesktopId,
+    ended: Result<ServerMessage, TransportError>,
+) -> Option<String> {
+    let desktop = &desktop_id;
+    match ended {
+        Ok(ServerMessage::DesktopEnded { result, .. }) => {
+            result.cleanup_limitation.map(|limitation| {
+                format!("private desktop {desktop} was ended, but not wholly: {limitation}")
+            })
+        }
+        Ok(ServerMessage::Error { error, .. }) => Some(format!(
+            "private desktop {desktop} was left running: {}",
+            error.message
+        )),
+        Ok(other) => Some(format!(
+            "private desktop {desktop} may still be running: the controller answered its end with {other:?}"
+        )),
+        Err(error) => Some(format!(
+            "private desktop {desktop} may still be running: its end was not confirmed: {error}"
+        )),
+    }
+}
+
+/// The answer to an Act a Stop withdrew before it was queued on the
+/// controller connection.
 fn withdrawn_by_stop() -> ProtocolError {
     ProtocolError {
         code: waldo_protocol::ErrorCode::Cancelled,
@@ -716,8 +790,56 @@ where
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
+    use waldo_protocol::{DesktopId, EndDesktopResult, ProtocolError, RequestId, ServerMessage};
+    use waldo_socket::TransportError;
 
-    use super::McpServer;
+    use super::{McpServer, unclaimed_desktop_end_report};
+
+    #[test]
+    fn an_unclaimed_desktop_end_is_reported_as_far_as_it_is_known() {
+        let desktop_id = DesktopId::from_index(7).unwrap();
+        let ended = |cleanup_limitation: Option<&str>| {
+            Ok(ServerMessage::DesktopEnded {
+                request_id: RequestId::new(2),
+                result: EndDesktopResult {
+                    desktop_id,
+                    cleanup_limitation: cleanup_limitation.map(str::to_owned),
+                },
+            })
+        };
+        assert_eq!(unclaimed_desktop_end_report(desktop_id, ended(None)), None);
+
+        let partly =
+            unclaimed_desktop_end_report(desktop_id, ended(Some("a process ignored SIGTERM")))
+                .unwrap();
+        assert!(
+            partly.contains("not wholly: a process ignored SIGTERM"),
+            "{partly}"
+        );
+
+        let refused = unclaimed_desktop_end_report(
+            desktop_id,
+            Ok(ServerMessage::Error {
+                request_id: Some(RequestId::new(2)),
+                error: ProtocolError::invalid_request("not yours"),
+            }),
+        )
+        .unwrap();
+        assert!(refused.contains("was left running: not yours"), "{refused}");
+
+        let lost = unclaimed_desktop_end_report(
+            desktop_id,
+            Err(TransportError::OutcomeUnknown {
+                reason: "connection reset".into(),
+            }),
+        )
+        .unwrap();
+        assert!(
+            lost.contains("may still be running: its end was not confirmed"),
+            "{lost}"
+        );
+        assert!(!lost.contains("left running"), "{lost}");
+    }
 
     /// Sends each line, closes stdin, and returns every response the server
     /// wrote, in order.

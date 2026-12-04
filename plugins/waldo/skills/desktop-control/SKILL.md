@@ -175,10 +175,14 @@ anything showed whether it took effect.
    (below), on a private desktop as much as on the live one; a graceful window
    `close` is an Act and needs the lease. Then Stop when the desktop portion
    of the task is finished, abandoned or handed back to the operator. Stop
-   overtakes Act on the same connection, cancels the active batch, and
-   releases the driving lease and any held input on every desktop you were
-   driving. It closes no applications, removes no files and ends no desktop:
-   a private desktop stays as you left it.
+   overtakes Act on the same connection. It cancels the active batch and
+   withdraws every Act sent before it that has not begun: each is answered
+   `cancelled`, not retryable, with none of its actions run. That answer is
+   the Stop taking effect, so do not send the Act again as a retry: an Act
+   sent after the Stop runs, and takes the lease again. Stop also releases
+   the driving lease and any held input on every desktop you were driving.
+   It closes no applications, removes no files and ends no desktop: a
+   private desktop stays as you left it.
 
 ## What an Act result shows
 
