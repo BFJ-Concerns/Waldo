@@ -59,6 +59,12 @@ resolve_installation() {
     # home would name a different place there.
     plugin_home="$(realpath -m -- "$plugin_home")"
     marketplace="$(realpath -ms -- "$marketplace")"
+    # Check for a mask before resolving symlinks, which would turn the
+    # configured service path into /dev/null.
+    if [[ "$service_file" -ef /dev/null ]]; then
+        report_masked_unit
+        return 1
+    fi
     service_file="$(realpath -m -- "$service_file")"
     # The installer restarts the unit by name after enabling the written file.
     if [[ "$(basename -- "$service_file")" != waldod.service ]]; then
@@ -131,7 +137,7 @@ declare -A agent_names=([claude]="Claude Code" [codex]="Codex CLI" [agy]="Antigr
 
 require_commands() {
     local command
-    for command in cargo git jq realpath rsync sha256sum systemctl; do
+    for command in cargo git jq realpath rsync sha256sum systemctl timeout; do
         command -v "$command" >/dev/null || {
             printf 'Waldo installation requires %s on PATH.\n' "$command" >&2
             return 1
@@ -197,10 +203,30 @@ check_codex_marketplace_location() {
 # installed manifests can pass them to its MCP server.
 runtime_settings=(WALDO_SOCKET_PATH WALDO_LEASE_IDLE_TIMEOUT_SECONDS
     WALDO_CLIPBOARD_PASTE_CHORD WALDO_MODEL_IMAGE_MAX_EDGE)
-run_proof() (
-    unset "${runtime_settings[@]}"
-    "$@"
-)
+# GNU timeout signals the proof's process group, including its MCP server.
+proof_deadline=300
+run_proof() {
+    local transcript="$1" launcher="$2" command="$3 $4" status
+    shift 2
+    if (
+        cd "$proof_dir/cwd" || exit 1
+        unset "${runtime_settings[@]}"
+        "$launcher" timeout --kill-after=5s "$proof_deadline" "$@"
+    ) </dev/null >"$transcript"; then
+        return 0
+    else
+        status=$?
+    fi
+    case "$status" in
+        124|137) agent_diagnostic="proof timed out after ${proof_deadline}s ($command)" ;;
+        *) agent_diagnostic="$command failed (exit $status)" ;;
+    esac
+    return 1
+}
+
+report_masked_unit() {
+    printf 'waldod.service is masked. Run systemctl --user unmask waldod.service before retrying.\n' >&2
+}
 
 check_managed_unit() {
     local managed_unit="$1"
@@ -208,10 +234,12 @@ check_managed_unit() {
         printf 'The user manager cannot load %s. Set WALDO_SERVICE_FILE to a writable waldod.service in its unit search path (systemctl --user show -p UnitPath).\n' "$service_file" >&2
         return 1
     fi
+    if [[ "$managed_unit" -ef /dev/null ]]; then
+        report_masked_unit
+        return 1
+    fi
     if [[ "$(realpath -m -- "$managed_unit")" != "$service_file" ]]; then
-        if [[ "$managed_unit" -ef /dev/null ]]; then
-            printf 'waldod.service is masked. Run systemctl --user unmask waldod.service before retrying.\n' >&2
-        elif [[ -w "$managed_unit" ]]; then
+        if [[ -w "$managed_unit" ]]; then
             printf 'The user manager already loads %s. Set WALDO_SERVICE_FILE to that path to update the existing service.\n' "$managed_unit" >&2
         else
             printf 'The user manager already loads %s. Set WALDO_SERVICE_FILE to a writable waldod.service earlier in its unit search path (systemctl --user show -p UnitPath).\n' "$managed_unit" >&2
@@ -435,19 +463,24 @@ wait_for_controller() {
 # CLI query and carries the delivered_as_content flag, is the proof;
 # the completion marker only shows the turn ran to its end.
 #
-# Both calls name the live desktop, the one whose Query result the installer
+# Both calls name the live desktop, the one whose CLI query the installer
 # records as the environment, so the desktop the turn proves is the desktop
 # recorded: a call naming no desktop reaches a private one instead. The prompt
 # gives each request whole because the turn must not depend on the agent
 # having read the skill, and it tells the agent what the judges count so that
 # it neither repeats a failed Observe nor ends with Stop.
 #
+# The prompt names the capabilities the profile records as available: the two
+# the turn's calls exercise, Niri IPC through Query and screencopy through
+# Observe. That paragraph and the capability filter of the recording step
+# state one fact, so a change to what the proof exercises changes both.
+#
 # read takes the text with no external command; it returns non-zero on
 # reaching the end of the here-document, which is the only way it finishes.
 read -r -d '' proof_prompt <<'PROMPT' || true
 You are running one step of Waldo's installer: a check that this agent can load the Waldo plugin, reach the controller, and receive a screenshot inside a tool result. The installer judges the check from the record of your tool calls, not from your reply.
 
-The check is about the operator's live desktop, the Niri session the installer is running in. The installer records that desktop's outputs, keyboard layout and capabilities as the environment this turn proved, so both calls below name the live desktop. A private desktop is the usual place to work, but here it would start a desktop nobody needs and prove nothing about the one being recorded.
+The check is about the operator's live desktop, the Niri session the installer is running in. The installer has already queried that desktop itself, and once the check passes it records the outputs and keyboard layout it found there as this installation's environment. The check counts a screenshot only when it comes from that same desktop, so both calls below name the live desktop. A private desktop is the usual place to work, but here it would start a desktop nobody needs and prove nothing about the one being recorded.
 
 Make two Waldo tool calls:
 
@@ -456,9 +489,9 @@ Make two Waldo tool calls:
 2. Observe one of the outputs that Query listed. Any one will do. Send this request with the id Query gave for that output as output_id:
    {"source":{"type":"output","output_id":"<output id>"},"include_accessibility":false,"desktop":{"type":"live"}}
 
-The check passes only when the turn holds exactly one Observe call and no Act or Stop call. So call Observe only once, and end without calling Stop: two read-only calls leave no held input and no lease to release.
+Those two calls are the whole check. The installer records a capability as available only where this turn exercised it, and the turn exercises two: Niri IPC, which answers Query, and screen capture, which Observe uses. Whatever the controller reports, it records none of the others as available (pointer and keyboard input, the clipboard, accessibility), so nothing beyond these calls is wanted. The check passes only when the turn holds exactly one Observe call and no Act or Stop call: call Observe once, and end without calling Stop, since two read-only calls leave no held input and no lease to release.
 
-When Observe has returned its screenshot, reply with MCP_IMAGE_PROOF_OK and nothing else. The installer reads that marker only as a sign that the turn ran to its end. If either call is refused or fails, do not repeat it: reply with one sentence naming the call and the error it returned, and leave the marker out.
+When Observe has returned its screenshot, reply with MCP_IMAGE_PROOF_OK and nothing else. The installer reads that marker only as a sign that the turn ran to its end. If the Waldo tools are missing from this session, or either call is refused or fails, do not repeat the call or look for another way to reach Waldo, because only calls to these tools count. Reply with one sentence naming what was missing, or the call that failed and the error it returned, and leave the marker out.
 PROMPT
 
 # The skills an agent installed are the candidate's, file for file: a skill
@@ -740,20 +773,14 @@ claude_registration_and_proof() {
     fi
     agent_detail="$(jq -n --arg plugin_source "$plugin_source" '{plugin_source: $plugin_source}')" || return 1
     local transcript="$proof_dir/claude.jsonl"
-    (
-        cd "$proof_dir/cwd" || exit 1
-        run_proof run_claude claude -p "$proof_prompt" \
-            --output-format stream-json \
-            --verbose \
-            --no-session-persistence \
-            --tools "" \
-            --allowedTools mcp__plugin_waldo_waldo__query mcp__plugin_waldo_waldo__observe \
-            --permission-prompts none \
-            "${session[@]}" </dev/null >"$transcript"
-    ) || {
-        agent_diagnostic="claude -p failed"
-        return 1
-    }
+    run_proof "$transcript" run_claude claude -p "$proof_prompt" \
+        --output-format stream-json \
+        --verbose \
+        --no-session-persistence \
+        --tools "" \
+        --allowedTools mcp__plugin_waldo_waldo__query mcp__plugin_waldo_waldo__observe \
+        --permission-prompts none \
+        "${session[@]}" || return 1
     agent_summary="$(summarise_claude_turn "$transcript" "$plugin_source" "$live_desktop_id")" || {
         agent_summary="null"
         agent_diagnostic="Claude Code transcript could not be summarised"
@@ -815,16 +842,13 @@ codex_registration_and_proof() {
     agent_detail="$(jq -n --arg path "$installed_manifest" --arg sha256 "$manifest_sha256" \
         '{plugin_manifest: {path: $path, sha256: $sha256}}')" || return 1
     local transcript="$proof_dir/codex.jsonl"
-    run_proof run_codex codex exec \
+    run_proof "$transcript" run_codex codex exec \
         --json \
         --ephemeral \
         --sandbox read-only \
         --cd "$proof_dir/cwd" \
         --skip-git-repo-check \
-        "$proof_prompt" </dev/null >"$transcript" || {
-        agent_diagnostic="codex exec failed"
-        return 1
-    }
+        "$proof_prompt" || return 1
     agent_summary="$(summarise_codex_turn "$transcript" "$live_desktop_id")" || {
         agent_summary="null"
         agent_diagnostic="Codex transcript could not be summarised"
@@ -889,16 +913,10 @@ agy_registration_and_proof() {
     agent_detail="$(jq -n --arg path "$installed_root/.antigravity-plugin/plugin.json" --arg sha256 "$manifest_sha256" \
         '{plugin_manifest: {path: $path, sha256: $sha256}}')" || return 1
     local transcript="$proof_dir/agy.jsonl"
-    (
-        cd "$proof_dir/cwd" || exit 1
-        run_proof run_agy agy -p "$proof_prompt" \
-            --output-format stream-json \
-            --sandbox \
-            --settings "$agy_proof_settings" </dev/null >"$transcript"
-    ) || {
-        agent_diagnostic="agy -p failed"
-        return 1
-    }
+    run_proof "$transcript" run_agy agy -p "$proof_prompt" \
+        --output-format stream-json \
+        --sandbox \
+        --settings "$agy_proof_settings" || return 1
     agent_summary="$(summarise_agy_turn "$transcript" "$live_desktop_id")" || {
         agent_summary="null"
         agent_diagnostic="Antigravity CLI transcript could not be summarised"

@@ -52,12 +52,16 @@ marketplace manifest — leaves the file as it was.
 
 ## The proof turn
 
-Each agent's turn runs from an empty private directory, is given the same
-request, and is judged from its transcript, never from the model's reply.
-The turn is asked to Query and then Observe your live desktop, naming it in
-both requests. It passes when the transcript shows exactly one Observe call
-with an image of the live desktop and no Act or Stop call. The model's
-completion marker shows that the turn ran to its end.
+Each agent's turn runs from an empty private directory and gets the same
+request to Query and then Observe your live desktop, naming it in both
+requests. The installer requires the transcript to show exactly one
+Observe call with an image of the live desktop, no Act or Stop call, and
+the completion marker `MCP_IMAGE_PROOF_OK`.
+
+If an agent's proof is still running after five minutes, the installer
+terminates the turn, allowing up to five seconds for it to shut down.
+The installer names the agent that timed out and continues with the
+remaining agents.
 
 The profile records the live desktop's outputs and keyboard layout as
 environment facts. It marks the Niri IPC and screencopy capabilities that
@@ -67,10 +71,11 @@ currently offers.
 
 A new agent session starts the plugin's `waldo-mcp` by absolute path with
 the installation's runtime overrides. To query the controller from a
-shell, use the command printed at the end of a successful installation.
-It includes the installed `waldo` path, the configuration home and any
-explicit socket override. Add `--include-windows` to include the live
-desktop's window list.
+shell, use the command printed at the end of a successful canonical
+installation. It includes the installed `waldo` path, the configuration
+home and any explicit socket override. Add `--include-windows` to include
+the live desktop's window list. A rehearsal stops its temporary controller
+on exit.
 
 Run `./install-local` again to upgrade after pulling new changes.
 Marketplace updates preserve other plugins' entries and replace the manifest
