@@ -492,6 +492,9 @@ fn xkb_environment_keymap() -> Result<CompiledKeymap, KeyboardUnavailable> {
 }
 
 /// The compositor's active group, checked against the keymap it must index.
+/// A group outside the keymap is refused as retryable: the compositor names
+/// a group of a keymap it has not yet sent, as it does while a layout
+/// change is under way, and the next action picks up that keymap.
 fn active_group(
     active_layout: &ActiveLayoutSource,
     keymap: &CompiledKeymap,
@@ -501,15 +504,18 @@ fn active_group(
     if (active.index as usize) < groups {
         return Ok(active.index);
     }
-    Err(ProtocolError::unsupported_capability(format!(
-        "the active keyboard layout (index {}{}) is outside the {groups} layout(s) of the keymap in use; the keymap and the compositor disagree",
-        active.index,
-        active
-            .name
-            .as_deref()
-            .map(|name| format!(", {name:?}"))
-            .unwrap_or_default()
-    )))
+    Err(ProtocolError::backend_failure(
+        format!(
+            "the active keyboard layout (index {}{}) is outside the {groups} layout(s) of the keymap in use; the keymap and the compositor disagree, and the next action reads the compositor's keymap again",
+            active.index,
+            active
+                .name
+                .as_deref()
+                .map(|name| format!(", {name:?}"))
+                .unwrap_or_default()
+        ),
+        true,
+    ))
 }
 
 fn unsupported_layout(limitation: impl Into<String>) -> KeyboardUnavailable {
@@ -522,6 +528,34 @@ fn unsupported_layout(limitation: impl Into<String>) -> KeyboardUnavailable {
 
 fn cancelled() -> ProtocolError {
     ProtocolError::cancelled("the action batch was cancelled before virtual-keyboard dispatch")
+}
+
+#[cfg(test)]
+mod active_group_tests {
+    use std::sync::Arc;
+
+    use waldo_protocol::ErrorCode;
+
+    use super::{ActiveLayout, active_group, keymap::tests::keymap};
+
+    #[test]
+    fn a_layout_outside_the_keymap_is_refused_as_retryable() {
+        let keymap = keymap("us,de");
+        let layout = |index| -> super::ActiveLayoutSource {
+            Arc::new(move || {
+                Ok(ActiveLayout {
+                    index,
+                    name: Some("Imaginary".into()),
+                })
+            })
+        };
+
+        assert_eq!(active_group(&layout(1), &keymap), Ok(1));
+        let refused = active_group(&layout(2), &keymap).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::BackendFailure);
+        assert!(refused.retryable);
+        assert!(refused.message.contains("Imaginary"), "{}", refused.message);
+    }
 }
 
 #[cfg(test)]

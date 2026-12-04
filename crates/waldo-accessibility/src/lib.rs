@@ -1,6 +1,8 @@
 //! Focused-window AT-SPI observation and deterministic element actions.
 
+mod focused_field;
 mod paste;
+mod text_entry;
 
 pub use paste::{FocusedPaste, PasteReadback};
 
@@ -8,6 +10,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     ops::ControlFlow,
     sync::Mutex,
+    time::{Duration, Instant},
 };
 
 use atspi_common::{
@@ -210,11 +213,14 @@ impl AccessibilityBackend {
     /// The element of `window`, the focused Niri window, that has focus now,
     /// read from the accessibility bus at the call rather than taken from any
     /// earlier observation. It is searched for in the window's tree as a
-    /// snapshot reads it, within the same node budget; otherwise the inner
-    /// error says why none was found. Only a failure of the bus is an error.
+    /// snapshot reads it, within the same node budget and for no longer than
+    /// [`FOCUS_SEARCH_DEADLINE`]; otherwise the inner error says why none was
+    /// found. A failure of the bus is an error, and so is `cancellation`
+    /// being cancelled, which ends the search at the next element read.
     pub fn focused_element(
         &self,
         window: &WindowState,
+        cancellation: &ExecutionToken,
     ) -> Result<Result<ElementHandle, String>, ProtocolError> {
         let mut state = self.state.lock().map_err(|_| {
             ProtocolError::backend_failure(
@@ -227,7 +233,13 @@ impl AccessibilityBackend {
             connection: &connection,
             endpoints: &self.endpoints,
         };
-        find_focus(&source, &mut state.registry, window)
+        find_focus(
+            &source,
+            &mut state.registry,
+            window,
+            Instant::now() + FOCUS_SEARCH_DEADLINE,
+            &|| cancellation.is_cancelled(),
+        )
     }
 
     /// Checks whether a previously issued opaque handle still resolves to
@@ -280,71 +292,6 @@ impl AccessibilityBackend {
             object_matches_observed_identity(&connection, &observed.key, &observed.accessible_id)?
                 .then_some((connection, observed.key)),
         )
-    }
-
-    /// Sets text on `element`, the element [`Self::focused_element`] found
-    /// with focus. An element that has lost focus by now refuses the entry
-    /// as a changed focus, so the text never lands where focus merely was;
-    /// one whose window AT-SPI no longer reports active is refused as stale,
-    /// leaving the input routes to enter the text where Niri's focus is.
-    pub fn set_focused_text(
-        &self,
-        element: &ElementHandle,
-        text: &str,
-        cancellation: &ExecutionToken,
-    ) -> Result<ActionExecution, ActionExecutionFailure> {
-        if cancellation.is_cancelled() {
-            return Err(ActionExecutionFailure::not_executed(
-                ProtocolError::cancelled("text entry was cancelled before AT-SPI dispatch"),
-            ));
-        }
-        if !self
-            .element_state(element, "focused")
-            .map_err(ActionExecutionFailure::not_executed)?
-            .unwrap_or(false)
-        {
-            return Err(ActionExecutionFailure::not_executed(
-                ProtocolError::focus_changed(
-                    "the focused element lost focus before its text was set; no text was entered",
-                ),
-            ));
-        }
-        if !self
-            .window_active(element)
-            .map_err(ActionExecutionFailure::not_executed)?
-        {
-            return Err(ActionExecutionFailure::not_executed(stale_target(
-                "the focused element's window is not active; no text was entered",
-            )));
-        }
-        self.execute_accessibility(
-            element,
-            &AccessibilityOperation::SetText {
-                text: text.to_owned(),
-            },
-        )
-    }
-
-    /// Whether AT-SPI reports the window `element` was found in active; a
-    /// window that has gone is not.
-    fn window_active(&self, element: &ElementHandle) -> Result<bool, ProtocolError> {
-        let (connection, window_root) = {
-            let state = self.state.lock().map_err(|_| {
-                ProtocolError::backend_failure(
-                    "accessibility handle registry is poisoned".to_owned(),
-                    false,
-                )
-            })?;
-            let observed = state
-                .registry
-                .handles
-                .get(element)
-                .ok_or_else(|| stale_target("the focused accessibility element was retired"))?;
-            (state.connection.clone(), observed.window_root.clone())
-        };
-        Ok(read_states(&proxy(&connection, &window_root, ACCESSIBLE)?)
-            .or_gone()?
-            .is_some_and(|states| states.contains(atspi_common::State::Active)))
     }
 
     fn execute_accessibility(
@@ -865,24 +812,44 @@ impl From<RawNode> for FocusNode {
     }
 }
 
+/// How long text entry searches the focused window's tree for the element
+/// that has focus before entering the text without it.
+pub const FOCUS_SEARCH_DEADLINE: Duration = Duration::from_secs(1);
+
 /// The element of `window` that has focus, searched for breadth-first in
 /// the window's tree as a snapshot reads it and within the same node
 /// budget, issuing its handle from `registry`; otherwise why none was found.
+/// The search ends unfinished at `deadline`, and with a cancellation error
+/// once `cancelled` says so.
 fn find_focus(
     source: &dyn AccessibilitySource,
     registry: &mut HandleRegistry,
     window: &WindowState,
+    deadline: Instant,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<Result<ElementHandle, String>, ProtocolError> {
     let (root, root_node) = match find_window_tree(source, window)? {
         Ok(found) => found,
         Err(not_found) => return Ok(Err(format!("{TREE_NOT_FOUND}: {not_found}"))),
     };
     let mut focused = None;
-    let complete = bounded_walk(
+    let mut out_of_time = false;
+    let walked = bounded_walk(
         root.clone(),
         FocusNode::from(root_node),
         MAX_NODES,
-        |key| source.read_focus(key).or_gone(),
+        |key| {
+            if cancelled() {
+                return Err(ProtocolError::cancelled(
+                    "the search for the focused element was cancelled; no text was entered",
+                ));
+            }
+            if Instant::now() >= deadline {
+                out_of_time = true;
+                return Err(ProtocolError::backend_failure("out of time", true));
+            }
+            source.read_focus(key).or_gone()
+        },
         |node| &node.children,
         |key, node, _| {
             if node.focused {
@@ -892,7 +859,14 @@ fn find_focus(
                 ControlFlow::Continue(())
             }
         },
-    )?;
+    );
+    if out_of_time {
+        return Ok(Err(format!(
+            "the focused window's accessibility tree was not searched whole within {} ms",
+            FOCUS_SEARCH_DEADLINE.as_millis()
+        )));
+    }
+    let complete = walked?;
     Ok(match focused {
         Some((key, accessible_id)) => Ok(registry.handle_for(key, root, accessible_id)),
         None if complete => Err("no element of the focused window has focus".to_owned()),
@@ -908,9 +882,11 @@ const TREE_NOT_FOUND: &str = "the window's accessibility tree was not found";
 /// The top-level accessible window that is `window`, from the applications
 /// shown to be its own; otherwise why none was found. Only a failure of the
 /// accessibility bus itself is an error. An application whose process cannot
-/// be learnt is passed over, so it hides no other application's tree; an
-/// application or window of the owning process that cannot be read leaves
-/// no window shown to be the only match, so none is taken.
+/// be learnt may be another registration of the owning process, and an
+/// application or window that went away during the search may have been the
+/// observed window; like an application or window of the owner that cannot
+/// be read, each leaves no window shown to be the only match, so none is
+/// taken.
 fn find_window_tree(
     source: &dyn AccessibilitySource,
     window: &WindowState,
@@ -923,9 +899,7 @@ fn find_window_tree(
     for application in listed.into_iter().take(MAX_APPLICATIONS) {
         match source.application_process(&application) {
             Ok(Some(pid)) => processes.push((application, pid)),
-            // An application that left the bus since it was listed has no
-            // window to offer.
-            Ok(None) => {}
+            Ok(None) => search.gone += 1,
             Err(_) => search.unidentified += 1,
         }
     }
@@ -964,9 +938,8 @@ fn find_window_tree(
     }
 
     let candidates = top_levels(source, roots, &mut search)?;
-    // A window of the owner that was not read may carry the title or size
-    // the chosen one shares, so an incomplete search shows no window to be
-    // the observed one.
+    // A window that was not read, or that went away, may be the observed
+    // one, so an incomplete search shows no window to be the observed one.
     if let Some(gap) = search.owner_gap() {
         return Ok(Err(search.explain(format!(
             "{gap}, so no accessible window of process {owner} can be shown to be the only one that is the observed window"
@@ -994,6 +967,8 @@ fn window_size(window: &WindowState) -> Option<LogicalSize> {
 struct Search {
     /// Applications whose process could not be learnt.
     unidentified: usize,
+    /// Applications or windows that went away during the search.
+    gone: usize,
     /// Applications or windows of the owning process that could not be read.
     owner_unread: usize,
     /// Applications listed beyond the number searched.
@@ -1004,10 +979,18 @@ struct Search {
 
 impl Search {
     /// Why the owner's windows that were read may not be all of them: the
-    /// search stopped at a bound, or some of them could not be read.
+    /// search stopped at a bound, an application's process could not be
+    /// learnt, an application or window went away, or some of the owner's
+    /// could not be read.
     fn owner_gap(&self) -> Option<&'static str> {
         if self.beyond_bound > 0 || self.top_levels_bounded {
             Some("the search stopped at its bound")
+        } else if self.unidentified > 0 {
+            Some(
+                "an accessible application whose process could not be learnt may belong to the window's owner",
+            )
+        } else if self.gone > 0 {
+            Some("an accessible application or window went away during the search")
         } else if self.owner_unread > 0 {
             Some("not every accessible application or window of the window's owner could be read")
         } else {
@@ -1022,6 +1005,12 @@ impl Search {
             explained.push_str(&format!(
                 ", and the process of {} accessible applications could not be learnt",
                 self.unidentified
+            ));
+        }
+        if self.gone > 0 {
+            explained.push_str(&format!(
+                ", and {} accessible applications or windows went away during the search",
+                self.gone
             ));
         }
         if self.owner_unread > 0 {
@@ -1047,9 +1036,9 @@ impl Search {
 
 /// The top-level windows of the given AT-SPI applications, as read now,
 /// from at most [`MAX_TOP_LEVELS`] attempted reads, whether they succeed or
-/// not. An application or window that cannot be read is counted in `search`
-/// and passed over, leaving the caller to judge what the gap hides; a
-/// failure of the bus is an error.
+/// not. An application or window that cannot be read, or that has gone, is
+/// counted in `search` and passed over, leaving the caller to judge what
+/// the gap hides; a failure of the bus is an error.
 fn top_levels(
     source: &dyn AccessibilitySource,
     application_roots: Vec<ObjectKey>,
@@ -1060,7 +1049,10 @@ fn top_levels(
     for application_root in application_roots {
         let application = match source.read(&application_root) {
             Ok(application) => application,
-            Err(ReadError::Gone) => continue,
+            Err(ReadError::Gone) => {
+                search.gone += 1;
+                continue;
+            }
             Err(ReadError::Failed(_)) => {
                 search.owner_unread += 1;
                 continue;
@@ -1074,7 +1066,7 @@ fn top_levels(
             attempted += 1;
             match source.read(&child) {
                 Ok(raw) => top_levels.push((child, raw)),
-                Err(ReadError::Gone) => {}
+                Err(ReadError::Gone) => search.gone += 1,
                 Err(ReadError::Failed(_)) => search.owner_unread += 1,
             }
         }
@@ -1088,7 +1080,8 @@ enum WindowNotFound {
     /// Several windows carry the window's title, and its size does not tell
     /// them apart.
     TitleShared,
-    /// No window carries the window's title, and several have its size.
+    /// No window carries the window's title, and several that may be the
+    /// window have its size.
     SizeShared,
     /// Nothing shows any window to be the observed one.
     NoneMatches,
@@ -1101,7 +1094,7 @@ impl WindowNotFound {
                 "several accessible windows of process {process} carry the window's title, and its size does not tell them apart, either because more than one has it or because a window's size is unknown"
             ),
             Self::SizeShared => format!(
-                "none of the accessible windows of process {process} carries the window's title, and several have its size"
+                "none of the accessible windows of process {process} carries the window's title, and several that carry no other name have its size"
             ),
             Self::NoneMatches => format!(
                 "none of the accessible windows of process {process} is shown to be the observed window"
@@ -1148,12 +1141,14 @@ fn translated(bounds: LogicalRect, offset: LogicalPoint) -> LogicalRect {
 }
 
 /// The one window among an application's top-level windows that is the
-/// observed window. Its title identifies it. Where several windows carry the
-/// title, or none does, the window's size picks the one that has it, but only
-/// where every other has a known size that is not the window's: one whose
-/// size is unknown may be the observed window. A window nothing else
-/// identifies is taken only as the application's sole window, and not where
-/// its title contradicts the observed window's.
+/// observed window. Its title identifies it, and a window whose name is
+/// another is never taken. Where several windows carry the title, or none
+/// does, the window's size picks the one that has it among the windows that
+/// may be the observed one, those carrying the title or no name at all, but
+/// only where every other of them has a known size that is not the
+/// window's: one whose size is unknown may be the observed window. A window
+/// nothing else identifies is taken only as the application's sole window,
+/// and only where no name of its own contradicts the title.
 fn select_window_root(
     mut candidates: Vec<(ObjectKey, RawNode)>,
     window_title: Option<&str>,
@@ -1166,63 +1161,48 @@ fn select_window_root(
             .zip(window_size)
             .map(|(bounds, size)| sizes_near(bounds, size))
     };
-    // The one window among `indices` that the size shows to be the observed
-    // one: the only one of its size, every other of a known, other size.
-    let only_of_size = |candidates: &[(ObjectKey, RawNode)], indices: &[usize]| {
-        let sized: Vec<_> = indices
-            .iter()
-            .copied()
-            .filter(|index| fits(&candidates[*index].1) == Some(true))
-            .collect();
-        let others_excluded = indices
-            .iter()
-            .all(|index| fits(&candidates[*index].1).is_some());
-        match sized.as_slice() {
-            [index] if others_excluded => Some(*index),
-            _ => None,
-        }
+    // Whether a window's name allows it to be the observed window.
+    let named_as_observed = |node: &RawNode| match (window_title, node.name.as_deref()) {
+        (Some(wanted), Some(actual)) => wanted == actual,
+        _ => true,
     };
-    if let Some(title) = window_title {
-        let titled: Vec<_> = candidates
-            .iter()
-            .enumerate()
-            .filter_map(|(index, (_, node))| (node.name.as_deref() == Some(title)).then_some(index))
-            .collect();
-        match titled.as_slice() {
-            [index] => return Ok(candidates.swap_remove(*index)),
-            [] => {}
-            _ => {
-                return match only_of_size(&candidates, &titled) {
-                    Some(index) => Ok(candidates.swap_remove(index)),
-                    None => Err(WindowNotFound::TitleShared),
-                };
-            }
-        }
-    }
-
-    let all: Vec<_> = (0..candidates.len()).collect();
-    if let Some(index) = only_of_size(&candidates, &all) {
-        return Ok(candidates.swap_remove(index));
-    }
-    let sized = all
+    let titled: Vec<_> = candidates
         .iter()
-        .filter(|index| fits(&candidates[**index].1) == Some(true))
-        .count();
-    if sized > 1 {
-        return Err(WindowNotFound::SizeShared);
+        .enumerate()
+        .filter_map(|(index, (_, node))| {
+            (window_title.is_some() && node.name.as_deref() == window_title).then_some(index)
+        })
+        .collect();
+    if let [index] = titled.as_slice() {
+        return Ok(candidates.swap_remove(*index));
     }
 
-    // The process's only accessible window is taken unless its title
+    let eligible: Vec<_> = (0..candidates.len())
+        .filter(|index| named_as_observed(&candidates[*index].1))
+        .collect();
+    let sized: Vec<_> = eligible
+        .iter()
+        .copied()
+        .filter(|index| fits(&candidates[*index].1) == Some(true))
+        .collect();
+    let others_excluded = eligible
+        .iter()
+        .all(|index| fits(&candidates[*index].1).is_some());
+    match sized.as_slice() {
+        [index] if others_excluded => return Ok(candidates.swap_remove(*index)),
+        _ if titled.len() > 1 => return Err(WindowNotFound::TitleShared),
+        [_, _, ..] => return Err(WindowNotFound::SizeShared),
+        _ => {}
+    }
+
+    // The process's only accessible window is taken unless its name
     // contradicts the observed one: a matching size would have selected it
     // above, so nothing else identifies it, and it may be another window of
     // the process than the one observed.
-    if let [(_, node)] = candidates.as_slice() {
-        let title_differs = window_title
-            .zip(node.name.as_deref())
-            .is_some_and(|(wanted, actual)| wanted != actual);
-        if !title_differs {
-            return Ok(candidates.swap_remove(0));
-        }
+    if let [(_, node)] = candidates.as_slice()
+        && named_as_observed(node)
+    {
+        return Ok(candidates.swap_remove(0));
     }
     Err(WindowNotFound::NoneMatches)
 }
@@ -1888,6 +1868,11 @@ mod tests {
         ));
     }
 
+    /// A deadline no focus search in these tests reaches.
+    fn far() -> std::time::Instant {
+        std::time::Instant::now() + std::time::Duration::from_secs(3600)
+    }
+
     fn rect(x: f64, y: f64, width: f64, height: f64) -> LogicalRect {
         LogicalRect {
             origin: LogicalPoint { x, y },
@@ -1985,6 +1970,8 @@ mod tests {
         applications: Vec<(ObjectKey, Option<u32>)>,
         /// Each object, or `None` where reading it fails.
         objects: BTreeMap<ObjectKey, Option<RawNode>>,
+        /// Bus names of applications that left the bus after being listed.
+        departed: Vec<String>,
         x11: X11Owner,
         process_lookups: Cell<usize>,
         reads: Cell<usize>,
@@ -1995,6 +1982,7 @@ mod tests {
             Self {
                 applications: Vec::new(),
                 objects: BTreeMap::new(),
+                departed: Vec::new(),
                 x11: X11Owner::NotBridged,
                 process_lookups: Cell::new(0),
                 reads: Cell::new(0),
@@ -2022,6 +2010,27 @@ mod tests {
             }
             self.objects.insert(root.clone(), Some(application));
             self.applications.push((root, pid));
+        }
+
+        fn window_key(bus: &str, index: usize) -> ObjectKey {
+            ObjectKey {
+                name: bus.into(),
+                path: format!("/window/{index}"),
+            }
+        }
+
+        /// Leaves window `index` of the application on `bus` without an
+        /// accessible name.
+        fn unname(&mut self, bus: &str, index: usize) {
+            if let Some(Some(node)) = self.objects.get_mut(&Self::window_key(bus, index)) {
+                node.name = None;
+            }
+        }
+
+        /// Closes window `index` of the application on `bus` after the
+        /// application lists it.
+        fn close(&mut self, bus: &str, index: usize) {
+            self.objects.remove(&Self::window_key(bus, index));
         }
 
         fn fail_reading_windows(&mut self, bus: &str) {
@@ -2057,6 +2066,9 @@ mod tests {
             application: &ObjectKey,
         ) -> Result<Option<u32>, ProtocolError> {
             self.process_lookups.set(self.process_lookups.get() + 1);
+            if self.departed.contains(&application.name) {
+                return Ok(None);
+            }
             let (_, pid) = self
                 .applications
                 .iter()
@@ -2178,7 +2190,7 @@ mod tests {
         let mut registry = HandleRegistry::new();
 
         assert_eq!(
-            super::find_focus(&desktop, &mut registry, &window).unwrap(),
+            super::find_focus(&desktop, &mut registry, &window, far(), &|| false).unwrap(),
             Err("no element of the focused window has focus".to_owned())
         );
 
@@ -2187,7 +2199,7 @@ mod tests {
         };
         node.focused = true;
         node.accessible_id = Some("save".into());
-        let handle = super::find_focus(&desktop, &mut registry, &window)
+        let handle = super::find_focus(&desktop, &mut registry, &window, far(), &|| false)
             .unwrap()
             .expect("the focused button is found");
         assert_eq!(registry.handles[&handle].key, button);
@@ -2201,13 +2213,32 @@ mod tests {
         assert_eq!(snapshot.focused, Some(handle));
 
         let elsewhere = observed(8, Some("Editor"), Some(bounds));
-        let not_found = super::find_focus(&desktop, &mut registry, &elsewhere)
+        let not_found = super::find_focus(&desktop, &mut registry, &elsewhere, far(), &|| false)
             .unwrap()
             .unwrap_err();
         assert!(
             not_found.starts_with("the window's accessibility tree was not found: "),
             "{not_found}"
         );
+    }
+
+    #[test]
+    fn a_focus_search_ends_at_its_deadline_or_a_cancellation() {
+        let bounds = rect(0.0, 0.0, 300.0, 200.0);
+        let mut desktop = FakeDesktop::new();
+        desktop.application(":1.1", Some(7), &[("Editor", bounds)]);
+        let window = observed(7, Some("Editor"), Some(bounds));
+        let mut registry = HandleRegistry::new();
+
+        let past = std::time::Instant::now();
+        let out_of_time = super::find_focus(&desktop, &mut registry, &window, past, &|| false)
+            .unwrap()
+            .unwrap_err();
+        assert!(out_of_time.contains("not searched whole"), "{out_of_time}");
+
+        let cancelled =
+            super::find_focus(&desktop, &mut registry, &window, far(), &|| true).unwrap_err();
+        assert_eq!(cancelled.code, waldo_protocol::ErrorCode::Cancelled);
     }
 
     #[test]
@@ -2349,37 +2380,126 @@ mod tests {
             "none of the accessible windows of process 42 is shown to be the observed window",
         );
 
-        // With every size known, the one of the window's size is taken.
+        // With every size known, the unnamed window of the window's size is
+        // taken, and a window named otherwise never is.
         let mut known = FakeDesktop::new();
-        known.application(
+        known.application(":1.1", Some(42), &[("", large), ("Preferences", small)]);
+        known.unname(":1.1", 0);
+        assert_eq!(taken_window(&known, &window("Document")), "/window/0");
+        let mut named = FakeDesktop::new();
+        named.application(
             ":1.1",
             Some(42),
             &[("Editor", large), ("Preferences", small)],
         );
-        assert_eq!(taken_window(&known, &window("Document")), "/window/0");
+        assert_not_found(
+            &snapshot_of(&named, &window("Document")),
+            "none of the accessible windows of process 42 is shown to be the observed window",
+        );
     }
 
     #[test]
-    fn one_application_failing_to_read_does_not_hide_another() {
+    fn a_window_with_no_name_is_weighed_when_sizes_are_compared() {
+        let small = rect(0.0, 0.0, 300.0, 200.0);
+        let large = rect(0.0, 0.0, 800.0, 600.0);
+        let window = observed(42, Some("Document"), Some(large));
+        let desktop = |unnamed_size| {
+            let mut desktop = FakeDesktop::new();
+            desktop.application(
+                ":1.1",
+                Some(42),
+                &[("Document", large), ("Document", small), ("", unnamed_size)],
+            );
+            desktop.unname(":1.1", 2);
+            desktop
+        };
+
+        // The unnamed window may be the observed one, and it has its size.
+        assert_not_found(
+            &snapshot_of(&desktop(large), &window),
+            "carry the window's title, and its size does not tell them apart",
+        );
+        assert_eq!(taken_window(&desktop(small), &window), "/window/0");
+
+        // With no window carrying the title, unnamed windows of the size
+        // are told apart only where one has it.
+        let mut untitled = FakeDesktop::new();
+        untitled.application(":1.1", Some(42), &[("", large), ("", large)]);
+        untitled.unname(":1.1", 0);
+        untitled.unname(":1.1", 1);
+        assert_not_found(
+            &snapshot_of(&untitled, &window),
+            "none of the accessible windows of process 42 carries the window's title, and several that carry no other name have its size",
+        );
+    }
+
+    #[test]
+    fn an_application_whose_process_is_unknown_leaves_no_window_unique() {
         let bounds = rect(0.0, 0.0, 300.0, 200.0);
+        let window = observed(42, Some("Editor"), Some(bounds));
         let mut desktop = FakeDesktop::new();
-        // An application whose process cannot be learnt.
+        // An application whose process cannot be learnt may be a second
+        // registration of process 42.
         desktop.application(":1.1", None, &[("Editor", bounds)]);
         desktop.application(":1.2", Some(42), &[("Editor", bounds)]);
 
-        let snapshot = snapshot_of(&desktop, &observed(42, Some("Editor"), Some(bounds)));
-        assert_eq!(snapshot.coverage, TreeCoverage::Whole);
-        assert_eq!(names(&snapshot), ["Editor", "Editor button"]);
-
-        // Where the window's tree is not found, what could not be read is
-        // said, since it may have held the tree.
-        let snapshot = snapshot_of(
-            &desktop,
-            &observed(42, Some("Other"), Some(rect(0.0, 0.0, 10.0, 10.0))),
-        );
+        let snapshot = snapshot_of(&desktop, &window);
         assert_not_found(
             &snapshot,
-            "the process of 1 accessible applications could not be learnt",
+            "an accessible application whose process could not be learnt may belong to the window's owner, so no accessible window of process 42 can be shown",
+        );
+        assert!(
+            snapshot.limitations[0]
+                .contains("the process of 1 accessible applications could not be learnt"),
+            "{:?}",
+            snapshot.limitations
+        );
+
+        // With every process known, the window is found.
+        desktop.applications[0].1 = Some(7);
+        assert_eq!(taken_window(&desktop, &window), "/window/0");
+    }
+
+    #[test]
+    fn an_application_or_window_that_goes_away_leaves_no_window_unique() {
+        let bounds = rect(0.0, 0.0, 300.0, 200.0);
+        let window = observed(42, Some("Editor"), Some(bounds));
+
+        // The observed window may be the one that closed after its
+        // application listed it.
+        let mut desktop = FakeDesktop::new();
+        desktop.application(":1.1", Some(42), &[("Editor", bounds), ("Editor", bounds)]);
+        desktop.close(":1.1", 0);
+        let snapshot = snapshot_of(&desktop, &window);
+        assert_not_found(
+            &snapshot,
+            "an accessible application or window went away during the search, so no accessible window of process 42 can be shown",
+        );
+        assert!(
+            snapshot.limitations[0]
+                .contains("1 accessible applications or windows went away during the search"),
+            "{:?}",
+            snapshot.limitations
+        );
+
+        // So may an application that left the bus once it was listed, or
+        // whose tree went with it.
+        let mut desktop = FakeDesktop::new();
+        desktop.application(":1.1", Some(42), &[("Editor", bounds)]);
+        desktop.application(":1.2", Some(42), &[("Editor", bounds)]);
+        desktop.departed.push(":1.1".into());
+        assert_not_found(
+            &snapshot_of(&desktop, &window),
+            "went away during the search",
+        );
+        desktop.departed.clear();
+        desktop.objects.remove(&ObjectKey {
+            name: ":1.1".into(),
+            path: "/root".into(),
+        });
+        assert_not_found(
+            &snapshot_of(&desktop, &window),
+            "went away during the search",
         );
     }
 
@@ -2476,7 +2596,7 @@ mod tests {
     }
 
     #[test]
-    fn the_sole_window_of_the_window_own_application_is_taken_unless_its_title_differs() {
+    fn the_sole_window_of_the_window_own_application_is_taken_unless_its_name_differs() {
         let mut desktop = FakeDesktop::new();
         desktop.application(
             ":1.1",
@@ -2493,10 +2613,17 @@ mod tests {
             snapshot_of(&desktop, &observed(42, None, Some(frame))).coverage,
             TreeCoverage::Whole
         );
-        // A size that matches identifies the window whatever its title.
+        // A size that matches does not make a window named otherwise the
+        // observed one.
         let matching = observed(42, Some("Editor"), Some(rect(0.0, 0.0, 300.0, 200.0)));
+        assert_not_found(
+            &snapshot_of(&desktop, &matching),
+            "none of the accessible windows of process 42 is shown to be the observed window",
+        );
+        // A sole window with no name of its own is taken.
+        desktop.unname(":1.1", 0);
         assert_eq!(
-            snapshot_of(&desktop, &matching).coverage,
+            snapshot_of(&desktop, &observed(42, Some("Editor"), Some(frame))).coverage,
             TreeCoverage::Whole
         );
     }

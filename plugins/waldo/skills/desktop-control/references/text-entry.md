@@ -1,0 +1,107 @@
+# Text entered into the focused field
+
+`{"type":"text","text":"Waldo 42!","route":"automatic"}` enters its text
+into the field that has keyboard focus when the action runs. By every route
+it makes the edit a person typing would: the text goes in at the caret, or
+in place of the selection, and everything else the field held stays. Text
+sent into a field that already holds text therefore adds to it.
+
+## Replacing what a field holds
+
+- **With the field's handle**, from an observation taken with
+  `include_accessibility` true, the accessibility action's `set_text`
+  operation sets the whole field, whatever it held and wherever its caret
+  was:
+  `{"type":"accessibility","element":"element-9","operation":{"type":"set_text","text":"Waldo"}}`.
+- **Without one**, select what is to go and send the text over the
+  selection. The application's select-all chord, in most fields
+  `{"type":"key_chord","keys":["ctrl","a"]}`, selects a whole field.
+
+## Where the text lands
+
+Waldo finds the field, and reads its caret and selection, as the text action
+runs, in the window that has focus then. It needs no observation taken with
+`include_accessibility` first. Input sent earlier in the same batch counts
+only once the application has handled it. Text that follows a click straight
+away can find the field that had focus before the click, enter the text
+there and receipt it `executed`; a chord that selects can likewise still be
+unhandled when the selection is read.
+
+So read in the result where the text went: an `executed` receipt says the
+text is in the field Waldo found, which is the field you meant only where
+focus had reached it. Where text in the wrong field, or added to text it was
+to replace, would be hard to put right, let the application catch up before
+the text is sent:
+
+- with the handle of the field the click focuses, put a wait for its focus
+  between the click and the text:
+  `{"type":"wait","predicate":{"type":"element_state","element":"element-17","state":"focused","present":true},"timeout_ms":500}`;
+- otherwise send the click, or the selecting chord, in a batch of its own,
+  see in its result that focus or the selection is where you meant it, and
+  send the text in the next.
+
+## What each route checks
+
+A receipt that is `executed` or `indeterminate` names in `route` the route
+that acted, whichever route the action asked for, and `executed` means what
+that route could check:
+
+- **`accessibility`** enters the text through the field's own editable-text
+  interface and leaves the caret after it. It then reads the field, and
+  `executed` means Waldo found the text there, in its place. It is
+  unavailable where no element has focus, where the focused element is not
+  an editable text field, and in a window with no accessibility tree, as a
+  terminal or a canvas usually is. It takes ASCII text only. Text holding
+  any other character, an accented letter, a curly quote or an emoji among
+  them, it refuses with `unsupported_capability` in every field, before it
+  reads or changes the field: named in the action, the route comes back
+  `failed` for such text.
+- **`clipboard_paste`** pastes the text, and `executed` means Waldo found
+  in the field the value the paste should leave. `references/clipboard-paste.md`
+  covers this route.
+- **`virtual_keyboard`** types the text. `executed` means the keys were
+  sent: Waldo does not read the field. It refuses text holding a character
+  the active keyboard layout cannot produce. Named in the action, it looks
+  for no field and checks no focus: the keys go to whatever has focus as
+  they are sent.
+- **`automatic`** tries `accessibility` first. Where that is unavailable,
+  as it is for all text beyond ASCII, it pastes if it could read the field,
+  and so can check the paste afterwards, and otherwise types. Whichever of
+  those two it takes first, it tries the other only where the first refused
+  before sending anything.
+
+## A receipt that is not `executed`
+
+**`failed`** means no route entered anything, and the receipt's `error`
+says why. After three of its codes `automatic` tries no other route:
+
+- `focus_changed`: Waldo saw focus leave the field, or the field's window,
+  after the action found it. Another route would have put the text wherever
+  focus went.
+- `stale_accessibility_target`: Waldo could no longer read whether the
+  field still had focus.
+- `cancelled`: the batch was stopped while the action looked for the field
+  or checked its focus.
+
+Only the `accessibility` and `clipboard_paste` routes check focus, and
+`automatic` checks it as it tries them. `virtual_keyboard` named in the
+action never comes back with the first two codes, since it types into
+whatever has focus, and `automatic` types unchecked as well where it found
+no field to check, as in a terminal.
+
+A paste makes these checks before it replaces the clipboard, so the
+clipboard is as it was. None of the text arrived, so sending it again cannot
+enter it twice: after either of the first two, observe again, put focus
+where the text belongs, and send it. Any other code says a route could not
+run. The message gives the cause, and where the action named its route
+another route may serve.
+
+**`indeterminate`** means the text may be in the field. The batch stops
+there, and `automatic` tries no other route. By the `accessibility` route
+it is the receipt for every entry into a password field, which shows no
+text to read, and for a field that did not show the text within a second.
+An entry that was to replace a selection can have removed the selection
+and not entered the text, and the message says so. Look at the field
+before sending anything again: `references/clipboard-paste.md`, from *Look
+at the destination before sending the text again*, says how, and what it
+says of a paste holds for text entered by any route.
