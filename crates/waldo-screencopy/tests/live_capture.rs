@@ -2,10 +2,8 @@ use waldo_endpoints::DesktopEndpoints;
 use waldo_screencopy::Screencopy;
 
 #[test]
+#[ignore = "requires a live Niri session"]
 fn captures_a_png_from_the_active_niri_output() {
-    if std::env::var_os("NIRI_SOCKET").is_none() || std::env::var_os("WAYLAND_DISPLAY").is_none() {
-        return;
-    }
     let endpoints = DesktopEndpoints::from_process_environment();
     let output = niri_ipc::socket::Socket::connect_to(endpoints.niri_socket().unwrap())
         .unwrap()

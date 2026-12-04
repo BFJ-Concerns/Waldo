@@ -1,7 +1,6 @@
 //! Pinned live test: inside a Niri session the compositor's own keymap is
 //! obtained, compiles, and a virtual keyboard initialises against it.
-//! Elsewhere each test returns early, printing why, and the test runner then
-//! counts it as passed: a green run outside a Niri session exercised nothing.
+//! The gate opts into these tests when a live Niri session is available.
 
 use std::sync::Arc;
 
@@ -9,19 +8,9 @@ use waldo_endpoints::DesktopEndpoints;
 use waldo_protocol::{ErrorCode, ProtocolError};
 use waldo_virtual_keyboard::{ActiveLayout, KeymapOrigin, VirtualKeyboardExecutor};
 
-fn live_session() -> bool {
-    if std::env::var_os("NIRI_SOCKET").is_none() || std::env::var_os("WAYLAND_DISPLAY").is_none() {
-        eprintln!("skipped: no live Niri session (NIRI_SOCKET and WAYLAND_DISPLAY needed)");
-        return false;
-    }
-    true
-}
-
 #[test]
+#[ignore = "requires a live Niri session"]
 fn the_compositor_keymap_is_the_one_typed_with() {
-    if !live_session() {
-        return;
-    }
     let executor = VirtualKeyboardExecutor::initialise(
         DesktopEndpoints::from_process_environment(),
         Arc::new(|| {
@@ -40,10 +29,8 @@ fn the_compositor_keymap_is_the_one_typed_with() {
 }
 
 #[test]
+#[ignore = "requires a live Niri session"]
 fn an_active_layout_outside_the_keymap_is_a_distinct_mismatch_report() {
-    if !live_session() {
-        return;
-    }
     let unavailable = match VirtualKeyboardExecutor::initialise(
         DesktopEndpoints::from_process_environment(),
         Arc::new(|| {
@@ -66,10 +53,8 @@ fn an_active_layout_outside_the_keymap_is_a_distinct_mismatch_report() {
 }
 
 #[test]
+#[ignore = "requires a live Niri session"]
 fn live_modifier_cleanup_reports_no_limitation_on_a_healthy_connection() {
-    if !live_session() {
-        return;
-    }
     use waldo_action::ActionExecutor;
     use waldo_protocol::{Action, InputState};
     let executor = VirtualKeyboardExecutor::initialise(

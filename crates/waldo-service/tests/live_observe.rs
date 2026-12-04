@@ -27,10 +27,8 @@ fn test_socket() -> PathBuf {
 }
 
 #[tokio::test]
+#[ignore = "requires a live Niri session"]
 async fn observation_grounding_reaches_capture_and_fail_closed_target_checks() {
-    if std::env::var_os("NIRI_SOCKET").is_none() || std::env::var_os("WAYLAND_DISPLAY").is_none() {
-        return;
-    }
     let focused = niri_ipc::socket::Socket::connect()
         .unwrap()
         .send(niri_ipc::Request::FocusedOutput)

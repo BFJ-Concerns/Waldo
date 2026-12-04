@@ -903,9 +903,10 @@ mod tests {
     fn live_ordered_publication_advertises_and_restores_one_exact_generation() {
         let executor = ClipboardExecutor::initialise(&live_endpoints()).unwrap();
         let original = executor.snapshot().unwrap();
-        if !original.sources.is_empty() {
-            return;
-        }
+        assert!(
+            original.sources.is_empty(),
+            "the ordered-publication test requires an empty clipboard"
+        );
         let expected = vec![
             ("application/x-waldo-first".into(), b"first".to_vec()),
             ("application/x-waldo-second".into(), b"second".to_vec()),

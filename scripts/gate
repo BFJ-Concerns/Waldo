@@ -7,9 +7,8 @@
 # minutes-cheap check to repeat while iterating on a change. Pass
 # --private-desktops to run only the disposable private desktop tests.
 #
-# Live-session tests (screencopy, Niri IPC, virtual input, clipboard, AT-SPI)
-# skip themselves when no graphical session is present; run this inside the
-# Niri session to include them.
+# The gate runs live-session tests when their session variables are set.
+# The clipboard tests are opt-in because some take clipboard ownership.
 set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
@@ -79,7 +78,7 @@ verify_service_file() {
     return "$status"
 }
 
-run_one_private_desktop_test() {
+run_one_ignored_test() {
     local name="$1" output
     shift
     if ! output=$(cargo test --color never "$@" "$name" -- --ignored --exact); then
@@ -93,14 +92,52 @@ run_one_private_desktop_test() {
     fi
 }
 
-private_desktop_test() {
+test_with_prerequisites() {
     local name="$1" missing="$2"
     shift 2
     if [[ -n "$missing" ]]; then
         printf 'Omitted %s (%s)\n' "$name" "$missing"
     else
-        stage "$name" run_one_private_desktop_test "$name" "$@"
+        stage "$name" run_one_ignored_test "$name" "$@"
     fi
+}
+
+missing_session_variables() {
+    local variable
+    local -a missing=()
+    for variable in "$@"; do
+        if [[ -z "${!variable:-}" ]]; then
+            missing+=("$variable")
+        fi
+    done
+    if (( ${#missing[@]} )); then
+        printf 'missing session variables: %s' "${missing[*]}"
+    fi
+}
+
+test_live_session() {
+    local niri accessibility
+    niri=$(missing_session_variables NIRI_SOCKET WAYLAND_DISPLAY)
+    accessibility=$(missing_session_variables NIRI_SOCKET WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS)
+
+    test_with_prerequisites action::tests::live_niri_transport_round_trips_a_read_only_request \
+        "$(missing_session_variables NIRI_SOCKET)" -p waldo-niri --lib
+    test_with_prerequisites active_niri_session_advertises_the_required_protocols \
+        "$niri" -p waldo-niri --test live_session
+    test_with_prerequisites captures_a_png_from_the_active_niri_output \
+        "$niri" -p waldo-screencopy --test live_capture
+    test_with_prerequisites observation_grounding_reaches_capture_and_fail_closed_target_checks \
+        "$niri" -p waldo-service --test live_observe
+    test_with_prerequisites the_compositor_keymap_is_the_one_typed_with \
+        "$niri" -p waldo-virtual-keyboard --test live_session
+    test_with_prerequisites an_active_layout_outside_the_keymap_is_a_distinct_mismatch_report \
+        "$niri" -p waldo-virtual-keyboard --test live_session
+    test_with_prerequisites live_modifier_cleanup_reports_no_limitation_on_a_healthy_connection \
+        "$niri" -p waldo-virtual-keyboard --test live_session
+    test_with_prerequisites release_tests::live_release_flush_failure_is_reported_by_explicit_cleanup \
+        "$niri" -p waldo-virtual-keyboard --lib
+    test_with_prerequisites accessibility_backend_connects_to_the_live_session_bus \
+        "$accessibility" -p waldo-accessibility --test live_session
 }
 
 private_desktop_cleanup_test() {
@@ -114,7 +151,7 @@ private_desktop_cleanup_test() {
             require_x11=1
         fi
     fi
-    WALDO_TEST_REQUIRE_PRIVATE_X11="$require_x11" private_desktop_test "$name" "$missing" "$@"
+    WALDO_TEST_REQUIRE_PRIVATE_X11="$require_x11" test_with_prerequisites "$name" "$missing" "$@"
 }
 
 missing_programs() {
@@ -210,24 +247,24 @@ test_private_desktops() {
         x11="xwayland-satellite does not support on-demand activation"
     fi
 
-    private_desktop_test runtime::tests::the_nested_compositor_accepts_its_configuration \
+    test_with_prerequisites runtime::tests::the_nested_compositor_accepts_its_configuration \
         "$niri" -p waldo-private-desktop --lib
-    private_desktop_test runtime::tests::the_accessibility_check_answers_either_way_and_leaves_nothing_behind \
+    test_with_prerequisites runtime::tests::the_accessibility_check_answers_either_way_and_leaves_nothing_behind \
         "$bus" -p waldo-private-desktop --lib
-    private_desktop_test independent_desktops_have_a_seat_output_and_buses_and_end_their_applications \
+    test_with_prerequisites independent_desktops_have_a_seat_output_and_buses_and_end_their_applications \
         "$gtk_runtime" -p waldo-private-desktop --test nested
-    private_desktop_test failed_start_removes_its_runtime_directory \
+    test_with_prerequisites failed_start_removes_its_runtime_directory \
         "$runtime" -p waldo-private-desktop --test nested
     private_desktop_cleanup_test real_backends_address_three_nested_desktops_independently \
         "$gtk_runtime" "$x11" -p waldo-service --test nested_service
-    private_desktop_test missing_x11_programs_leave_a_usable_wayland_desktop \
+    test_with_prerequisites missing_x11_programs_leave_a_usable_wayland_desktop \
         "$gtk_runtime" -p waldo-service --test nested_service
-    private_desktop_test daemon_idle_override_closes_the_desktop_and_its_application \
+    test_with_prerequisites daemon_idle_override_closes_the_desktop_and_its_application \
         "$gtk_runtime" -p waldo-service --test nested_service
 
-    private_desktop_test x11_launch_opens_a_window_only_on_its_private_desktop \
+    test_with_prerequisites x11_launch_opens_a_window_only_on_its_private_desktop \
         "${gtk_runtime:-$x11}" -p waldo-service --test nested_service
-    private_desktop_test server::tests::idle_reaper_ends_the_desktop_and_its_application \
+    test_with_prerequisites server::tests::idle_reaper_ends_the_desktop_and_its_application \
         "$runtime" -p waldo-service --lib
     private_desktop_cleanup_test a_desktop_whose_compositor_died_is_closed_and_its_owner_given_a_new_one \
         "$runtime" "$x11" -p waldo-service --test private_desktop_failure
@@ -242,6 +279,7 @@ else
     stage "systemd-analyze verify" verify_service_file
     if [[ "$check_only" == false ]]; then
         stage "cargo test" cargo test --workspace
+        stage "live-session tests" test_live_session
         stage "private desktop tests" test_private_desktops
         stage "Python launcher tests" python3 -m unittest discover -s scripts/tests -v
     fi
