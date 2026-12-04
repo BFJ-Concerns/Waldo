@@ -437,7 +437,7 @@ fn actions_require_stable_focus(actions: &[Action]) -> bool {
                 | Action::ClipboardRead { .. }
                 | Action::ClipboardWrite { .. }
                 | Action::ClipboardWriteOffer { .. }
-                | Action::ClipboardPreserve
+                | Action::ClipboardPreserve {}
                 | Action::ClipboardRestore { .. }
                 | Action::ClipboardKeep { .. }
         )
@@ -695,7 +695,7 @@ mod tests {
     fn niri_window_operations_do_not_invent_a_focus_precondition() {
         let action = Action::Window {
             window_id: WindowId("17".into()),
-            operation: waldo_protocol::WindowOperation::Focus,
+            operation: waldo_protocol::WindowOperation::Focus {},
         };
 
         assert_eq!(
@@ -715,7 +715,7 @@ mod tests {
     fn niri_window_operations_require_the_target_to_still_exist() {
         let action = Action::Window {
             window_id: WindowId("17".into()),
-            operation: waldo_protocol::WindowOperation::Focus,
+            operation: waldo_protocol::WindowOperation::Focus {},
         };
 
         assert_eq!(
@@ -764,7 +764,7 @@ mod tests {
     fn workspace_operations_require_the_stable_workspace_identity() {
         let action = Action::Workspace {
             workspace_id: waldo_protocol::WorkspaceId::new(99),
-            operation: WorkspaceOperation::Focus,
+            operation: WorkspaceOperation::Focus {},
         };
 
         assert_eq!(
@@ -846,7 +846,7 @@ mod tests {
     fn uncertain_dispatch_is_distinct_from_the_definitely_unattempted_tail() {
         let action = Action::Window {
             window_id: WindowId("17".into()),
-            operation: WindowOperation::Focus,
+            operation: WindowOperation::Focus {},
         };
         let execution = execute_batch(
             &IndeterminateExecutor,
@@ -865,7 +865,7 @@ mod tests {
     fn acknowledged_final_action_completes_even_if_cancellation_arrived_in_flight() {
         let action = Action::Window {
             window_id: WindowId("17".into()),
-            operation: WindowOperation::Focus,
+            operation: WindowOperation::Focus {},
         };
         let execution = execute_batch(
             &SuccessfulAfterCancellationExecutor,

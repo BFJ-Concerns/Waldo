@@ -63,7 +63,7 @@ async fn observation_grounding_reaches_capture_and_fail_closed_target_checks() {
                 },
                 continue_from: None,
                 include_accessibility: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         })
         .await
@@ -124,7 +124,7 @@ async fn observation_grounding_reaches_capture_and_fail_closed_target_checks() {
                 observation_id: resulting_observation.id,
                 actions: vec![Action::Window {
                     window_id: WindowId(u64::MAX.to_string()),
-                    operation: WindowOperation::Focus,
+                    operation: WindowOperation::Focus {},
                 }],
                 verification: Vec::new(),
             },

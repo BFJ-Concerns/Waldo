@@ -49,16 +49,16 @@ pub enum AccessibilityOperation {
     Invoke { action: String },
     SetText { text: String },
     SetValue { value: String },
-    Focus,
-    Select,
+    Focus {},
+    Select {},
 }
 
 /// Niri-native operations against a positively identified window.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WindowOperation {
-    Focus,
-    Close,
+    Focus {},
+    Close {},
     MoveToWorkspace { workspace_id: WorkspaceId },
     MoveToOutput { output: String },
     SetSize { width: u32, height: u32 },
@@ -68,7 +68,7 @@ pub enum WindowOperation {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WorkspaceOperation {
-    Focus,
+    Focus {},
     MoveToOutput { output: String },
 }
 
@@ -155,7 +155,7 @@ pub enum Action {
     ClipboardWriteOffer {
         representations: Vec<ClipboardRepresentation>,
     },
-    ClipboardPreserve,
+    ClipboardPreserve {},
     ClipboardRestore {
         preservation_id: crate::ClipboardPreservationId,
     },

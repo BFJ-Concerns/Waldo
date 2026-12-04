@@ -37,7 +37,7 @@ async fn empty_clipboard_preservation_returns_through_the_service() {
             request_id: RequestId::new(2),
             request: QueryRequest {
                 include_windows: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         })
         .await
@@ -59,7 +59,7 @@ async fn empty_clipboard_preservation_returns_through_the_service() {
                 source: SourceSelector::Output { output_id: output },
                 continue_from: None,
                 include_accessibility: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         })
         .await
@@ -74,7 +74,7 @@ async fn empty_clipboard_preservation_returns_through_the_service() {
             request_id: RequestId::new(4),
             request: ActRequest {
                 observation_id: observation.id,
-                actions: vec![Action::ClipboardPreserve],
+                actions: vec![Action::ClipboardPreserve {}],
                 verification: Vec::new(),
             },
         })

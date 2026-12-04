@@ -380,8 +380,8 @@ pub async fn execute(arguments: Arguments) -> Result<Value, CliError> {
 /// Reads a `--desktop` value: `live`, `private`, or a desktop identifier.
 fn parse_desktop(value: &str) -> Result<DesktopSelector, String> {
     match value {
-        "live" => Ok(DesktopSelector::Live),
-        "private" => Ok(DesktopSelector::Private),
+        "live" => Ok(DesktopSelector::Live {}),
+        "private" => Ok(DesktopSelector::Private {}),
         identifier => identifier
             .parse()
             .map(|desktop_id| DesktopSelector::Existing {

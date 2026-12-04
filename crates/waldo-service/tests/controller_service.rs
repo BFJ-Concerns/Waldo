@@ -573,7 +573,7 @@ async fn connect_and_start_blocking_act(
                 },
                 continue_from: None,
                 include_accessibility: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         },
     )
@@ -663,7 +663,7 @@ async fn private_socket_accepts_a_query_from_the_current_user() {
             request_id: RequestId::new(2),
             request: QueryRequest {
                 include_windows: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         })
         .await
@@ -733,8 +733,16 @@ async fn recoverably_framed_invalid_requests_keep_the_connection_and_lease_uncha
             "request_id": 12,
             "request": {"include_windows": "not-a-boolean"}
         }),
+        json!({
+            "type": "query",
+            "request_id": 9,
+            "request": {
+                "include_windows": false,
+                "desktop": {"type": "live", "desktop_id": 4}
+            }
+        }),
     ];
-    for (expected_id, document) in (10..=12).zip(invalid_documents) {
+    for (expected_id, document) in [10, 11, 12, 9].into_iter().zip(invalid_documents) {
         write_message(&mut stream, &document).await.unwrap();
         assert!(matches!(
             read_message(&mut stream).await.unwrap(),
@@ -755,7 +763,7 @@ async fn recoverably_framed_invalid_requests_keep_the_connection_and_lease_uncha
             request_id: RequestId::new(13),
             request: QueryRequest {
                 include_windows: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         },
     )
@@ -779,7 +787,7 @@ async fn recoverably_framed_invalid_requests_keep_the_connection_and_lease_uncha
                 },
                 continue_from: None,
                 include_accessibility: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         },
     )
@@ -837,7 +845,7 @@ async fn recoverably_framed_invalid_requests_keep_the_connection_and_lease_uncha
             request_id: RequestId::new(17),
             request: QueryRequest {
                 include_windows: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         },
     )
@@ -976,7 +984,7 @@ async fn continued_observation_reports_real_frame_continuity_and_rejects_other_s
                 source: source.clone(),
                 continue_from: None,
                 include_accessibility: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         })
         .await
@@ -995,7 +1003,7 @@ async fn continued_observation_reports_real_frame_continuity_and_rejects_other_s
                 source: source.clone(),
                 continue_from: Some(first.id),
                 include_accessibility: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         })
         .await
@@ -1036,7 +1044,7 @@ async fn continued_observation_reports_real_frame_continuity_and_rejects_other_s
                 },
                 continue_from: Some(first.id),
                 include_accessibility: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         })
         .await
@@ -1095,7 +1103,7 @@ async fn a_region_the_client_placed_outside_its_output_is_an_invalid_request() {
                 },
                 continue_from: None,
                 include_accessibility: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         })
         .await
@@ -1161,7 +1169,7 @@ async fn tiled_window_limit_is_queryable_and_refused_before_screencopy() {
             request_id: RequestId::new(2),
             request: QueryRequest {
                 include_windows: true,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         })
         .await
@@ -1187,7 +1195,7 @@ async fn tiled_window_limit_is_queryable_and_refused_before_screencopy() {
                 },
                 continue_from: None,
                 include_accessibility: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         })
         .await
@@ -1265,7 +1273,7 @@ async fn floating_window_reports_the_exact_output_crop_consumed_by_screencopy() 
                 },
                 continue_from: None,
                 include_accessibility: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         })
         .await
@@ -1353,7 +1361,7 @@ async fn topology_mutation_refreshes_query_observe_grounding_and_final_dispatch(
                 },
                 continue_from: None,
                 include_accessibility: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         })
         .await
@@ -1378,7 +1386,7 @@ async fn topology_mutation_refreshes_query_observe_grounding_and_final_dispatch(
             request_id: RequestId::new(3),
             request: QueryRequest {
                 include_windows: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         })
         .await
@@ -1422,7 +1430,7 @@ async fn topology_mutation_refreshes_query_observe_grounding_and_final_dispatch(
                 },
                 continue_from: None,
                 include_accessibility: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         })
         .await
@@ -1500,7 +1508,7 @@ async fn cross_output_drag_refusal_reaches_no_input_consumer_and_leaves_no_lease
                 },
                 continue_from: None,
                 include_accessibility: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         })
         .await
@@ -1546,7 +1554,7 @@ async fn cross_output_drag_refusal_reaches_no_input_consumer_and_leaves_no_lease
             request_id: RequestId::new(4),
             request: QueryRequest {
                 include_windows: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         })
         .await
@@ -1602,7 +1610,7 @@ async fn actions_against_unknown_observations_fail_stale() {
             request_id: RequestId::new(3),
             request: QueryRequest {
                 include_windows: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         })
         .await
@@ -1659,7 +1667,7 @@ async fn pipelined_act_then_stop_never_executes_after_stop_completion() {
                 },
                 continue_from: None,
                 include_accessibility: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         },
     )
@@ -1756,7 +1764,7 @@ async fn a_request_split_across_batch_completion_is_read_whole() {
         request_id: RequestId::new(4),
         request: QueryRequest {
             include_windows: false,
-            desktop: Some(DesktopSelector::Live),
+            desktop: Some(DesktopSelector::Live {}),
         },
     })
     .unwrap();
@@ -2035,7 +2043,7 @@ async fn wait_and_capture_actions_return_predicate_and_selected_frame_evidence()
                 },
                 continue_from: None,
                 include_accessibility: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         })
         .await
@@ -2120,7 +2128,7 @@ async fn false_wait_stops_the_batch_with_a_false_predicate_receipt() {
                 },
                 continue_from: None,
                 include_accessibility: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         })
         .await
@@ -2190,7 +2198,7 @@ async fn final_capture_failure_preserves_receipts_for_executed_actions() {
                 },
                 continue_from: None,
                 include_accessibility: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         })
         .await
@@ -2262,7 +2270,7 @@ async fn service_queries_enforce_the_configured_idle_lease_expiry() {
                 },
                 continue_from: None,
                 include_accessibility: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         })
         .await
@@ -2288,7 +2296,7 @@ async fn service_queries_enforce_the_configured_idle_lease_expiry() {
             request_id: RequestId::new(4),
             request: QueryRequest {
                 include_windows: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         })
         .await
@@ -2465,7 +2473,7 @@ async fn a_failed_handover_leaves_the_session_executable_and_reports_its_cleanup
                 },
                 continue_from: None,
                 include_accessibility: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         },
     )
@@ -2531,7 +2539,7 @@ async fn stop_reports_cleanup_that_left_state_unrestored() {
                 },
                 continue_from: None,
                 include_accessibility: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         })
         .await
@@ -2592,7 +2600,7 @@ async fn stop_from_a_connection_that_drives_nothing_reaches_no_backend() {
     let task = tokio::spawn(service.run_until(async {
         let _ = shutdown_rx.await;
     }));
-    let live = Some(waldo_protocol::DesktopSelector::Live);
+    let live = Some(waldo_protocol::DesktopSelector::Live {});
     let mut driver = ControllerClient::connect(&path, ClientId::new("stop-driver").unwrap())
         .await
         .unwrap();
@@ -2709,7 +2717,7 @@ async fn act_returns_mechanical_post_action_verification_results() {
                 },
                 continue_from: None,
                 include_accessibility: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         })
         .await
@@ -2779,7 +2787,7 @@ async fn act_refuses_verification_it_cannot_measure_before_any_action() {
                 },
                 continue_from: None,
                 include_accessibility: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         })
         .await
@@ -2789,7 +2797,7 @@ async fn act_refuses_verification_it_cannot_measure_before_any_action() {
     };
     let window = Action::Window {
         window_id: WindowId("41".into()),
-        operation: waldo_protocol::WindowOperation::Focus,
+        operation: waldo_protocol::WindowOperation::Focus {},
     };
     let region = SourceSelector::Region {
         output_id: OutputId("DP-1".into()),
@@ -2875,7 +2883,7 @@ async fn a_pointer_path_waits_for_and_verifies_its_resulting_frame() {
                 },
                 continue_from: None,
                 include_accessibility: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         })
         .await
@@ -2952,7 +2960,7 @@ async fn act_waits_past_transient_changes_for_a_quiet_post_action_frame() {
                 },
                 continue_from: None,
                 include_accessibility: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         })
         .await
@@ -3024,7 +3032,7 @@ async fn cursor_only_damage_cannot_satisfy_application_frame_change() {
                 },
                 continue_from: None,
                 include_accessibility: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         })
         .await
@@ -3109,7 +3117,7 @@ async fn application_frame_change_satisfies_wait_at_the_final_consumer() {
                 },
                 continue_from: None,
                 include_accessibility: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         })
         .await
@@ -3195,7 +3203,7 @@ async fn continuous_repaint_is_changing_at_an_explicit_settle_deadline() {
                 },
                 continue_from: None,
                 include_accessibility: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         })
         .await
@@ -3270,7 +3278,7 @@ async fn contradictory_final_evidence_is_inconclusive_not_completed() {
                 },
                 continue_from: None,
                 include_accessibility: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         })
         .await
@@ -3370,7 +3378,7 @@ async fn intercepted_rejected_and_blocked_input_remains_only_dispatched() {
                 },
                 continue_from: None,
                 include_accessibility: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         })
         .await
@@ -3459,7 +3467,7 @@ async fn failed_grounding_validation_rolls_back_new_driving_authority() {
                 },
                 continue_from: None,
                 include_accessibility: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         })
         .await
@@ -3494,7 +3502,7 @@ async fn failed_grounding_validation_rolls_back_new_driving_authority() {
             request_id: RequestId::new(4),
             request: QueryRequest {
                 include_windows: false,
-                desktop: Some(DesktopSelector::Live),
+                desktop: Some(DesktopSelector::Live {}),
             },
         })
         .await

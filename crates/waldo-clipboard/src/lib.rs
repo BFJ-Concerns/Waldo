@@ -581,7 +581,7 @@ impl ActionExecutor for ClipboardExecutor {
                 data_base64,
             } => self.write(mime_type, data_base64),
             Action::ClipboardWriteOffer { representations } => self.write_offer(representations),
-            Action::ClipboardPreserve => self.preserve(cancellation),
+            Action::ClipboardPreserve {} => self.preserve(cancellation),
             Action::ClipboardRestore { preservation_id } => {
                 self.restore_guard(*preservation_id, cancellation)
             }
@@ -1108,7 +1108,7 @@ mod tests {
             .begin_execution(controller.live_desktop(), owner, Duration::ZERO)
             .unwrap();
 
-        let result = executor.execute(&Action::ClipboardPreserve, authority.cancellation());
+        let result = executor.execute(&Action::ClipboardPreserve {}, authority.cancellation());
 
         assert!(matches!(
             result,

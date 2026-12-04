@@ -520,7 +520,7 @@ async fn missing_programs_are_explained_and_prevent_private_startup() {
                 request_id: RequestId::new(2),
                 request: QueryRequest {
                     include_windows: false,
-                    desktop: Some(DesktopSelector::Private),
+                    desktop: Some(DesktopSelector::Private {}),
                 },
             },
         )
@@ -605,7 +605,7 @@ async fn real_backends_address_three_nested_desktops_independently() {
         query(&mut second, None),
         query(&mut third, None)
     );
-    let ambient_query = query(&mut live, Some(DesktopSelector::Live)).await;
+    let ambient_query = query(&mut live, Some(DesktopSelector::Live {})).await;
     assert_eq!(ambient_query.outputs[0].logical_bounds.width, 800.0);
     for desktop in [&one, &two, &three] {
         assert_eq!(desktop.outputs[0].logical_bounds.width, 1920.0);
@@ -742,7 +742,7 @@ async fn real_backends_address_three_nested_desktops_independently() {
         &after_b,
         vec![Action::Workspace {
             workspace_id: destination,
-            operation: WorkspaceOperation::Focus,
+            operation: WorkspaceOperation::Focus {},
         }],
     )
     .await;
@@ -855,14 +855,14 @@ async fn x11_launch_opens_a_window_only_on_its_private_desktop() {
     let mut owner = connect_daemon(&socket, "x11-owner").await;
     let mut sibling = connect_daemon(&socket, "x11-sibling").await;
 
-    let live = query(&mut owner, Some(DesktopSelector::Live)).await;
+    let live = query(&mut owner, Some(DesktopSelector::Live {})).await;
     assert!(
         live.capabilities.x11.available,
         "{:?}",
         live.capabilities.x11
     );
-    let target = query(&mut owner, Some(DesktopSelector::Private)).await;
-    let other = query(&mut sibling, Some(DesktopSelector::Private)).await;
+    let target = query(&mut owner, Some(DesktopSelector::Private {})).await;
+    let other = query(&mut sibling, Some(DesktopSelector::Private {})).await;
     for desktop in [&target, &other] {
         assert!(
             desktop.capabilities.x11.available,
@@ -877,8 +877,8 @@ async fn x11_launch_opens_a_window_only_on_its_private_desktop() {
     let probe = test_probe(&root, "Waldo private X11 probe");
     let mut app = probe.launch(&ambient, &socket, &target, "x11");
     wait_for_window(&mut owner, &target, &probe, &mut app).await;
-    let other_now = query(&mut sibling, Some(DesktopSelector::Private)).await;
-    let live_now = query(&mut owner, Some(DesktopSelector::Live)).await;
+    let other_now = query(&mut sibling, Some(DesktopSelector::Private {})).await;
+    let live_now = query(&mut owner, Some(DesktopSelector::Live {})).await;
     assert_eq!(other_now.desktop_id, other.desktop_id);
     assert!(!has_window(&other_now, probe.name));
     assert!(!has_window(&live_now, probe.name));
@@ -922,7 +922,7 @@ async fn missing_x11_programs_leave_a_usable_wayland_desktop() {
     );
     let mut owner = connect_daemon(&socket, "wayland-owner").await;
 
-    let desktop = query(&mut owner, Some(DesktopSelector::Private)).await;
+    let desktop = query(&mut owner, Some(DesktopSelector::Private {})).await;
     let x11 = &desktop.capabilities.x11;
     assert!(!x11.available, "{x11:?}");
     assert!(
@@ -961,7 +961,7 @@ async fn daemon_idle_override_closes_the_desktop_and_its_application() {
             .unwrap(),
     );
     let mut owner = connect_daemon(&socket, "idle-owner").await;
-    let desktop = query(&mut owner, Some(DesktopSelector::Private)).await;
+    let desktop = query(&mut owner, Some(DesktopSelector::Private {})).await;
     let probe = test_probe(&root, "Waldo idle desktop probe");
     let mut app = probe.launch(&ambient, &socket, &desktop, "wayland");
     wait_for_window(&mut owner, &desktop, &probe, &mut app).await;
@@ -978,7 +978,7 @@ async fn daemon_idle_override_closes_the_desktop_and_its_application() {
             .then_some(())
     })
     .await;
-    let live = query(&mut owner, Some(DesktopSelector::Live)).await;
+    let live = query(&mut owner, Some(DesktopSelector::Live {})).await;
     assert!(
         live.desktops
             .iter()
