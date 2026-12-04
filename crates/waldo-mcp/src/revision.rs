@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     jsonrpc::{INVALID_REQUEST, RpcFailure},
-    tools::SERVER_INSTRUCTIONS,
+    guidance::SERVER_INSTRUCTIONS,
 };
 
 /// The revision that carries version and capabilities on every request.

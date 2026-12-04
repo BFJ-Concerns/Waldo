@@ -34,18 +34,21 @@ already authorised — so the approval can be obtained before that step runs.
 ## Naming the desktop
 
 Query and Observe say which desktop they mean in a `desktop` field. Name it in
-every one, so that which desktop a request reaches never rests on a default:
+every one, so that which desktop a request reaches never rests on a default: a
+request with no `desktop` is taken as `private`, and can start a desktop.
 
-- `{"type":"private"}` is your private desktop. The first request that names
-  it starts the desktop; later ones find it as you left it, unless it has
-  ended (*When your private desktop ends*).
+- `{"type":"private"}` starts your private desktop. Send it once, in the Query
+  that opens the task, and keep the `desktop_id` in its result: that number is
+  how you name the desktop from then on. Do not send `private` again while
+  that desktop serves you. Depending on how your client connects to Waldo, a
+  second `private` reaches the same desktop or starts another, empty one, and
+  nothing in the request lets you choose which.
+- `{"type":"existing","desktop_id":7}` is a desktop by its `desktop_id`: your
+  private desktop in every request after the one that started it, and a
+  desktop the operator points you to. It never starts one, and
+  `unknown_desktop` means that desktop has ended (*When your private desktop
+  ends*).
 - `{"type":"live"}` is the operator's live desktop.
-- `{"type":"existing","desktop_id":7}` is a desktop by the `desktop_id` a
-  Query reported. It never starts one, and `unknown_desktop` means that
-  desktop has ended. A private desktop belongs to the connection that started
-  it, so if your connection to Waldo was replaced mid-task, `private` would
-  start a second, empty desktop: find the first in Query's `desktops` and
-  return to it this way. It also reads a desktop the operator points you to.
 
 Act names no desktop: a batch runs on the desktop its observation was taken
 on. Every Query result and observation carries the `desktop_id` it describes.
@@ -98,49 +101,39 @@ A private desktop can end while the task still needs it: its compositor can
 stop, the operator can end it, or Waldo ends it after a long time unused.
 Everything launched in it ends with it.
 
-For your requests it has ended from the moment Waldo begins closing it, not
-from the moment the closing is finished. From then no request reaches it,
-Query's `desktops` no longer lists it, and the next request naming `private`
-starts a new desktop, which can be answering while Waldo is still releasing
-the old one's lease and ending its processes. You find out in one of two
-ways.
+You find out from a refusal. From the moment the desktop stops, or Waldo
+begins closing it, a request naming it by its `desktop_id` answers
+`unknown_desktop`, and Query's `desktops` no longer lists it. A request sent
+just as the compositor stops may fail with a retryable `backend_failure`
+first: repeat it. An Act names no desktop, so it fails as ordinary staleness
+does, with `stale_observation`; when the Observe you send next answers
+`unknown_desktop`, the desktop has ended rather than changed.
 
-- **A refusal.** A desktop whose compositor has stopped is not closed at
-  once: Waldo looks for stopped desktops about every half minute and begins
-  closing each one it finds. Until that begins, a request naming `private`
-  fails with `unknown_desktop`, marked retryable, saying "your private
-  desktop N has ended"; one sent just as the compositor stops may fail with
-  a retryable `backend_failure` instead. Repeat the request every several
-  seconds. The refusal stops as soon as the closing has begun, so it seldom
-  lasts longer than that half minute, and a closing that is slow to finish
-  does not prolong it. A refusal that has lasted a couple of minutes means
-  the closing has not begun: tell the operator what Waldo reported. They
-  can begin it from their shell with `waldo end-desktop <desktop_id>`. That
-  command answers `unknown_desktop` for a desktop whose closing has already
-  begun, by Waldo's own check or by an earlier command, so that answer
-  means the desktop has ended, not that ending it failed: repeat your
-  request.
-- **A different `desktop_id`, and no refusal.** A desktop whose closing
-  began between two of your requests is not announced. The next request
-  naming `private` starts a new, empty desktop and succeeds, and an Act
-  citing an observation of the old desktop fails with `stale_observation`,
-  as ordinary staleness does. The `desktop_id` is the only sign, so keep
-  the one you are working on and compare it with the `desktop_id` of every
-  Query result and observation of `private`. When it differs, look for the
-  old one in Query's `desktops`. Listed, it is still there and it was your
-  connection that was replaced: *Naming the desktop* says how to return to
-  it. Absent, it has ended.
+Then start a new private desktop with a Query naming `private`, the one time
+`private` is sent again, and keep the new `desktop_id` to name the new desktop
+by. That Query can itself be refused for a short while. Waldo looks for
+stopped desktops about every half minute and begins closing each one it
+finds, and until it has begun closing yours, `private` may fail with
+`unknown_desktop`, marked retryable, saying "your private desktop N has
+ended". Repeat the Query every several seconds. The refusal stops as soon as
+the closing has begun, so it seldom lasts longer than that half minute, and a
+closing that is slow to finish does not prolong it. A refusal that has lasted
+a couple of minutes means the closing has not begun: tell the operator what
+Waldo reported. They can begin it from their shell with
+`waldo end-desktop <desktop_id>`. That command answers `unknown_desktop` for a
+desktop whose closing has already begun, by Waldo's own check or by an
+earlier command, so that answer means the desktop has ended, not that ending
+it failed: repeat your Query.
 
-Once the old desktop has ended, the desktop that answers `private` is a new,
-empty one, and nothing carries over. The applications, windows and unsaved
-input of the old desktop are gone, with every file saved under its home
-(*Applications you launch*), and its observations and identifiers mean
-nothing on the new one. Waldo ends every process launched in a desktop
+The new desktop is empty, and nothing carries over. The applications, windows
+and unsaved input of the old desktop are gone, with every file saved under
+its home (*Applications you launch*), and its observations and identifiers
+mean nothing on the new one. Waldo ends every process launched in a desktop
 it closes, so drop those processes from your launch record and do not signal
 them, now or at clean-up: a process identifier you recorded may by then
 belong to another program. The files and directories you recorded are still
-yours to delete. Query the new desktop, launch the applications again with
-its `desktop_id`, and redo the work that existed only in the old one.
+yours to delete. Launch the applications again with the new `desktop_id`, and
+redo the work that existed only in the old desktop.
 
 Because the new desktop can answer before Waldo has finished ending the old
 one's processes, one of them may for a short while still hold something that
@@ -166,10 +159,13 @@ desktop serves it as the old one did.
 ## Control loop
 
 1. Query the desktop for its outputs, windows, focus, capability limits and
-   lease state: `{"include_windows":true,"desktop":{"type":"private"}}`
-   returns the `desktop_id`, the output identifiers, and the window
-   identifiers and per-window `capture` availability the later steps rely on;
-   for the live desktop it is
+   lease state. `{"include_windows":true,"desktop":{"type":"private"}}`
+   starts your private desktop and returns its `desktop_id`, the output
+   identifiers, and the window identifiers and per-window `capture`
+   availability the later steps rely on. A later Query of that desktop names
+   it by the `desktop_id`,
+   `{"include_windows":true,"desktop":{"type":"existing","desktop_id":7}}`,
+   and for the live desktop it is
    `{"include_windows":true,"desktop":{"type":"live"}}`. When the private
    Query fails, *When your private desktop cannot serve the task* says what
    follows. Every tool takes its request as this bare JSON object; there is
@@ -179,9 +175,9 @@ desktop serves it as the old one did.
 2. On a private desktop, launch the applications the task needs (below): it
    starts empty.
 3. Observe the relevant output, visible foreground window or region:
-   `{"source":{"type":"output","output_id":"DP-1"},"include_accessibility":true,"desktop":{"type":"private"}}`.
+   `{"source":{"type":"output","output_id":"DP-1"},"include_accessibility":true,"desktop":{"type":"existing","desktop_id":7}}`.
    A region of an output is
-   `{"source":{"type":"region","output_id":"DP-1","region":{"origin":{"x":0,"y":0},"width":800,"height":600}},"include_accessibility":false,"desktop":{"type":"private"}}`,
+   `{"source":{"type":"region","output_id":"DP-1","region":{"origin":{"x":0,"y":0},"width":800,"height":600}},"include_accessibility":false,"desktop":{"type":"existing","desktop_id":7}}`,
    and a visible foreground window whose Query `capture` is available is
    `{"source":{"type":"window","window_id":"16"},"include_accessibility":true,"desktop":{"type":"live"}}`.
    Accessibility element handles exist only in an observation taken with
