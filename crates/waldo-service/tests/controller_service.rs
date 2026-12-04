@@ -619,7 +619,7 @@ async fn connect_and_start_blocking_act(
             request: waldo_protocol::ActRequest {
                 observation_id: observation.id,
                 actions: vec![Action::KeyChord {
-                    keys: vec!["test".into()],
+                    keys: vec!["Return".into()],
                 }],
                 verification: Vec::new(),
             },
@@ -1713,7 +1713,7 @@ async fn pipelined_act_then_stop_never_executes_after_stop_completion() {
             request: waldo_protocol::ActRequest {
                 observation_id: observation.id,
                 actions: vec![Action::KeyChord {
-                    keys: vec!["test".into()],
+                    keys: vec!["Return".into()],
                 }],
                 verification: Vec::new(),
             },
@@ -2796,7 +2796,7 @@ async fn act_returns_mechanical_post_action_verification_results() {
 }
 
 #[tokio::test]
-async fn act_refuses_verification_it_cannot_measure_before_any_action() {
+async fn act_refuses_invalid_actions_and_unmeasurable_verification_before_dispatch() {
     let path = test_socket();
     let dispatches = Arc::new(AtomicUsize::new(0));
     let service = ControllerService::bind_with_all_backends(
@@ -2881,6 +2881,81 @@ async fn act_refuses_verification_it_cannot_measure_before_any_action() {
             panic!("{predicate:?} must be refused before the batch runs: {acted:?}")
         };
         assert_eq!(error.code, ErrorCode::InvalidRequest, "{predicate:?}");
+    }
+    let position = LogicalPoint { x: 20.0, y: 30.0 };
+    let invalid_actions = [
+        Action::PointerClick {
+            position,
+            button: waldo_protocol::PointerButton::Primary,
+            count: 0,
+        },
+        Action::PointerDrag {
+            from: position,
+            to: position,
+            button: waldo_protocol::PointerButton::Primary,
+            duration_ms: 60_001,
+        },
+        Action::PointerPath {
+            points: Vec::new(),
+            duration_ms: 0,
+        },
+        Action::PointerPath {
+            points: vec![position],
+            duration_ms: 60_001,
+        },
+        Action::KeyChord { keys: Vec::new() },
+        Action::Window {
+            window_id: WindowId("41".into()),
+            operation: waldo_protocol::WindowOperation::SetSize {
+                width: 0,
+                height: 10,
+            },
+        },
+        Action::ClipboardWrite {
+            mime_type: "text/plain".into(),
+            data_base64: "!".into(),
+        },
+        Action::ClipboardRead {
+            mime_type: String::new(),
+        },
+        Action::ClipboardWriteOffer {
+            representations: Vec::new(),
+        },
+        Action::Wait {
+            predicate: Predicate::ProcessExited { pid: 0 },
+            timeout_ms: 0,
+        },
+        Action::Wait {
+            predicate: Predicate::ProcessExited { pid: 1 },
+            timeout_ms: 60_001,
+        },
+        Action::Capture {
+            source: SourceSelector::Region {
+                output_id: OutputId("DP-1".into()),
+                region: LogicalRect {
+                    origin: position,
+                    width: 0.0,
+                    height: 1.0,
+                },
+            },
+        },
+    ];
+    for (index, invalid) in invalid_actions.into_iter().enumerate() {
+        let response = client
+            .request(&ClientMessage::Act {
+                request_id: RequestId::new(10 + index as u64),
+                request: waldo_protocol::ActRequest {
+                    observation_id: observation.id,
+                    actions: vec![window.clone(), invalid.clone()],
+                    verification: Vec::new(),
+                },
+            })
+            .await
+            .unwrap();
+        let ServerMessage::Error { error, .. } = response else {
+            panic!("{invalid:?} must be refused before the batch runs: {response:?}");
+        };
+        assert_eq!(error.code, ErrorCode::InvalidRequest, "{invalid:?}");
     }
     assert_eq!(dispatches.load(Ordering::SeqCst), 0);
 

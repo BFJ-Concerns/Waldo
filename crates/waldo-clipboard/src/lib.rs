@@ -204,19 +204,8 @@ impl ClipboardExecutor {
     ) -> Result<ActionExecution, ActionExecutionFailure> {
         self.ensure_mutation_allowed()
             .map_err(ActionExecutionFailure::not_executed)?;
-        validate_mime_type(mime_type).map_err(ActionExecutionFailure::not_executed)?;
-        let data = BASE64.decode(data_base64).map_err(|error| {
-            ActionExecutionFailure::not_executed(ProtocolError::invalid_request(format!(
-                "clipboard data is not valid base64: {error}"
-            )))
-        })?;
-        if data.len() > MAX_CLIPBOARD_BYTES {
-            return Err(ActionExecutionFailure::not_executed(
-                ProtocolError::invalid_request(format!(
-                    "clipboard value exceeds Waldo's {MAX_CLIPBOARD_BYTES}-byte transfer limit"
-                )),
-            ));
-        }
+        let data =
+            decode_value(mime_type, data_base64).map_err(ActionExecutionFailure::not_executed)?;
         let publication = stable_offer::publish(&self.seat, vec![(mime_type.to_owned(), data)])
             .map_err(|error| {
                 ActionExecutionFailure::indeterminate(
@@ -643,6 +632,34 @@ fn temporary_text_representations(text: &str) -> Result<Vec<(String, Vec<u8>)>, 
             ((*mime).to_owned(), bytes)
         })
         .collect())
+}
+
+/// Checks clipboard arguments without reading or changing the clipboard.
+pub fn validate_action_shape(action: &Action) -> Result<(), ProtocolError> {
+    match action {
+        Action::ClipboardRead { mime_type } => validate_mime_type(mime_type),
+        Action::ClipboardWrite {
+            mime_type,
+            data_base64,
+        } => decode_value(mime_type, data_base64).map(|_| ()),
+        Action::ClipboardWriteOffer { representations } => {
+            decode_representations(representations, MAX_CLIPBOARD_BYTES).map(|_| ())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn decode_value(mime_type: &str, data_base64: &str) -> Result<Vec<u8>, ProtocolError> {
+    validate_mime_type(mime_type)?;
+    let data = BASE64.decode(data_base64).map_err(|error| {
+        ProtocolError::invalid_request(format!("clipboard data is not valid base64: {error}"))
+    })?;
+    if data.len() > MAX_CLIPBOARD_BYTES {
+        return Err(ProtocolError::invalid_request(format!(
+            "clipboard value exceeds Waldo's {MAX_CLIPBOARD_BYTES}-byte transfer limit"
+        )));
+    }
+    Ok(data)
 }
 
 fn decode_representations(

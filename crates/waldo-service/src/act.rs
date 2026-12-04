@@ -8,17 +8,18 @@ use tokio::sync::oneshot;
 use waldo_action::{execute_batch, validate_grounding};
 use waldo_controller::ObservationGrounding;
 use waldo_protocol::{
-    ActRequest, ActResult, ApplicationFrameState, ApplicationOutcome, CompletionEvidence,
-    ConnectionId, ErrorCode, EvidenceAgreement, ProtocolError, RequestId, ServerMessage,
+    ActRequest, ActResult, Action, ApplicationFrameState, ApplicationOutcome, CompletionEvidence,
+    ConnectionId, ErrorCode, EvidenceAgreement, MAX_ACTION_DURATION_MS, ProtocolError, RequestId,
+    ServerMessage, SourceSelector,
 };
 
 use crate::{
     batch::BatchActionExecutor,
     desktop::Desktop,
     dispatch::lease_error,
-    observe::{CapturedObservation, capture_observation},
+    observe::{CapturedObservation, capture_observation, validate_region_shape},
     server::ServiceState,
-    verification::{VerificationPlan, failed_verification},
+    verification::{VerificationPlan, failed_verification, validate_predicate_shape},
 };
 
 const POST_ACTION_FRAME_TIMEOUT: Duration = Duration::from_secs(1);
@@ -38,8 +39,8 @@ pub(crate) async fn act(
         actions,
         verification,
     } = request;
-    if let Err(error) =
-        validate_action_order(&actions).and_then(|()| validate_wait_states(&actions))
+    if let Err(error) = validate_action_order(&actions)
+        .and_then(|()| actions.iter().try_for_each(validate_action_shape))
     {
         return ServerMessage::Error {
             request_id: Some(request_id),
@@ -439,19 +440,30 @@ fn error_response(
     }
 }
 
-/// Refuses a wait on an AT-SPI state name that does not exist before any
-/// action runs, rather than when the batch reaches the wait.
-fn validate_wait_states(actions: &[waldo_protocol::Action]) -> Result<(), ProtocolError> {
-    actions
-        .iter()
-        .filter_map(|action| match action {
-            waldo_protocol::Action::Wait {
-                predicate: waldo_protocol::Predicate::ElementState { state, .. },
-                ..
-            } => Some(state),
-            _ => None,
-        })
-        .try_for_each(|state| waldo_accessibility::require_known_state(state))
+/// Checks request arguments without starting a lease or consulting desktop state.
+fn validate_action_shape(action: &Action) -> Result<(), ProtocolError> {
+    match action {
+        Action::Wait {
+            timeout_ms,
+            predicate,
+        } => {
+            if *timeout_ms > MAX_ACTION_DURATION_MS {
+                return Err(ProtocolError::invalid_request(format!(
+                    "wait timeout must be at most {MAX_ACTION_DURATION_MS} milliseconds"
+                )));
+            }
+            validate_predicate_shape(predicate)
+        }
+        Action::Capture {
+            source: SourceSelector::Region { region, .. },
+        } => validate_region_shape(*region),
+        _ => {
+            waldo_virtual_pointer::validate_action_shape(action)?;
+            waldo_virtual_keyboard::validate_action_shape(action)?;
+            waldo_niri::validate_action_shape(action)?;
+            waldo_clipboard::validate_action_shape(action)
+        }
+    }
 }
 
 fn validate_action_order(actions: &[waldo_protocol::Action]) -> Result<(), ProtocolError> {

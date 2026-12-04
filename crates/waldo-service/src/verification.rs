@@ -29,6 +29,7 @@ impl VerificationPlan {
         let controller = state.controller.lock().await;
         let mut prior_frames = BTreeMap::new();
         for predicate in &predicates {
+            validate_predicate_shape(predicate)?;
             match predicate {
                 Predicate::FrameChanged { from } => {
                     let grounding = controller
@@ -49,17 +50,15 @@ impl VerificationPlan {
                     prior_frames.insert(*from, grounding.application_frame_fingerprint);
                 }
                 Predicate::ElementExists { .. } | Predicate::ElementState { .. } => {
-                    if let Predicate::ElementState { state, .. } = predicate {
-                        waldo_accessibility::require_known_state(state)?;
-                    }
                     if !include_accessibility {
                         return Err(ProtocolError::invalid_request(
                             "element verification needs accessibility evidence; act on an observation made with include_accessibility",
                         ));
                     }
                 }
-                Predicate::ProcessExited { pid } => validate_pid(*pid)?,
-                Predicate::WindowExists { .. } | Predicate::FocusedWindow { .. } => {}
+                Predicate::ProcessExited { .. }
+                | Predicate::WindowExists { .. }
+                | Predicate::FocusedWindow { .. } => {}
             }
         }
         drop(controller);
@@ -198,6 +197,14 @@ fn process_directory_absent(proc_root: &Path, pid: u32) -> Result<bool, Protocol
         Err(error) => Err(verification_backend(format!(
             "cannot inspect process {pid}: {error}"
         ))),
+    }
+}
+
+pub(crate) fn validate_predicate_shape(predicate: &Predicate) -> Result<(), ProtocolError> {
+    match predicate {
+        Predicate::ElementState { state, .. } => waldo_accessibility::require_known_state(state),
+        Predicate::ProcessExited { pid } => validate_pid(*pid),
+        _ => Ok(()),
     }
 }
 

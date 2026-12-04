@@ -114,8 +114,10 @@ therefore takes an observe document as well as the act document: it captures
 fresh grounding on its own connection and substitutes that observation's
 identifier before dispatch. A `frame_changed` wait or verification predicate
 that cites the batch's grounding uses the same fresh observation. References
-to a separate earlier frame cannot be replayed with a single observe document. For example, to click on a private desktop
-that `waldo desktops` lists as `DESKTOP_ID`, write `observe.json`:
+to a separate earlier frame cannot be replayed with a single observe document.
+
+To click on a private desktop that `waldo desktops` lists as `DESKTOP_ID`,
+write `observe.json`:
 
 ```json
 {"source":{"type":"output","output_id":"OUTPUT_NAME"},"include_accessibility":false}
@@ -143,6 +145,11 @@ or handing it over happens within the same invocation: `waldo act
 `--handover-to CONNECTION` transfers the lease once the batch completes.
 Handover is available through the CLI only; MCP clients finish their driving
 session with Stop.
+
+The controller checks each action's request shape before running the batch.
+Pointer drags, pointer paths and waits accept durations up to 60,000
+milliseconds. Inputs that depend on desktop state are checked during
+execution against the current desktop.
 
 Act's completion evidence uses the batch's grounding as its baseline. If
 the final capture uses another source, the evidence reports no established
@@ -256,6 +263,11 @@ A request document you kept under an earlier major may need changing before
 the CLI replays it as it first ran. Each major says here what it changed and
 what to do:
 
+- **Major 4** limits pointer path durations and wait timeouts to 60,000
+  milliseconds, matching the existing drag limit. For a longer path, divide
+  it into successive actions of at most 60,000 milliseconds. For a longer
+  wait, use successive batches grounded on fresh observations. Remove
+  fields that the selected request variant does not take.
 - **Major 3** names desktops on the wire. Observe and Query results say
   which desktop they describe, Query lists every desktop the controller
   serves, and Observe, Query and Handover requests can name one. EndDesktop

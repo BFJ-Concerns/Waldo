@@ -6,7 +6,7 @@ mod error;
 mod inspect;
 mod wayland_registry;
 
-pub use action::NiriActionExecutor;
+pub use action::{NiriActionExecutor, validate_action_shape};
 pub use error::InspectionError;
 pub use inspect::{
     ActiveKeyboardLayout, NiriInspector, NiriSnapshot, SessionInspector, UnavailableInspector,

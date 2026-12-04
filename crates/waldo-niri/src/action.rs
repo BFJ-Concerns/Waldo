@@ -227,6 +227,14 @@ fn read_dispatched_reply(
     }
 }
 
+/// Checks arguments Niri cannot represent before inspecting the desktop.
+pub fn validate_action_shape(action: &Action) -> Result<(), ProtocolError> {
+    match action {
+        Action::Window { .. } | Action::Workspace { .. } => translate(action).map(|_| ()),
+        _ => Ok(()),
+    }
+}
+
 fn translate(action: &Action) -> Result<Vec<Request>, ProtocolError> {
     let actions = match action {
         Action::Window {

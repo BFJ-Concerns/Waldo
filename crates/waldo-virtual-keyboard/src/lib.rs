@@ -24,6 +24,7 @@ use crate::{
 };
 use waldo_action::{ActionExecution, ActionExecutionFailure, ActionExecutor};
 use waldo_endpoints::DesktopEndpoints;
+use xkbcommon::xkb;
 
 /// Longest text the virtual keyboard types in one action. Each character
 /// expands into key transitions planned before any is sent, so the bound
@@ -55,6 +56,45 @@ fn require_text_controls(text: &str) -> Result<(), ProtocolError> {
 
 use waldo_controller::ExecutionToken;
 use waldo_protocol::{Action, ActionRoute, InputState, ProtocolError, TextRoutePreference};
+
+/// Checks keyboard arguments independently of the compositor's keymap.
+pub fn validate_action_shape(action: &Action) -> Result<(), ProtocolError> {
+    match action {
+        Action::Key { key, .. } => require_named_keysym(key).map(|_| ()),
+        Action::KeyChord { keys } => {
+            require_chord_keys(keys)?;
+            keys.iter()
+                .try_for_each(|key| require_named_keysym(key).map(|_| ()))
+        }
+        Action::Text {
+            text,
+            route: TextRoutePreference::VirtualKeyboard,
+        } => validate_text(text),
+        _ => Ok(()),
+    }
+}
+
+fn require_chord_keys(keys: &[String]) -> Result<(), ProtocolError> {
+    if keys.is_empty() {
+        return Err(ProtocolError::invalid_request(
+            "key chord must contain at least one key",
+        ));
+    }
+    Ok(())
+}
+
+fn require_named_keysym(name: &str) -> Result<xkb::Keysym, ProtocolError> {
+    named_keysym(name).ok_or_else(|| {
+        ProtocolError::invalid_request(format!(
+            "key name {name:?} is not recognised by the virtual keyboard"
+        ))
+    })
+}
+
+fn validate_text(text: &str) -> Result<(), ProtocolError> {
+    require_typeable_length(text)?;
+    require_text_controls(text)
+}
 
 /// The compositor's currently active layout: the group index into the
 /// keymap and, where the compositor names it, the layout's name.
@@ -323,11 +363,7 @@ impl KeyboardState {
                 state: *state,
             }),
             Action::KeyChord { keys } => {
-                if keys.is_empty() {
-                    return Err(ProtocolError::invalid_request(
-                        "key chord must contain at least one key",
-                    ));
-                }
+                require_chord_keys(keys)?;
                 Ok(PreparedKeyboardAction::Chord(
                     keys.iter()
                         .map(|key| self.resolve_key(key))
@@ -352,11 +388,7 @@ impl KeyboardState {
     }
 
     fn resolve_key(&self, name: &str) -> Result<u32, ProtocolError> {
-        let keysym = named_keysym(name).ok_or_else(|| {
-            ProtocolError::invalid_request(format!(
-                "key name {name:?} is not recognised by the virtual keyboard"
-            ))
-        })?;
+        let keysym = require_named_keysym(name)?;
         let table = self.group_table();
         table
             .named_keycodes
@@ -371,8 +403,7 @@ impl KeyboardState {
     }
 
     fn resolve_text(text: &str, table: &GroupTable) -> Result<Vec<KeySequence>, ProtocolError> {
-        require_typeable_length(text)?;
-        require_text_controls(text)?;
+        validate_text(text)?;
         let mut characters = text.chars().peekable();
         let mut sequences = Vec::with_capacity(text.chars().count());
         while let Some(mut character) = characters.next() {
