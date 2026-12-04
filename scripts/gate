@@ -323,6 +323,12 @@ test_private_desktops() {
         "$niri" -p waldo-private-desktop --lib
     test_with_prerequisites runtime::tests::the_accessibility_check_answers_either_way_and_leaves_nothing_behind \
         "$bus" -p waldo-private-desktop --lib
+    local recovery="$bus"
+    if [[ -z "$recovery" && ! -f /sys/fs/cgroup/cgroup.controllers ]]; then
+        recovery="no cgroup v2 hierarchy"
+    fi
+    test_with_prerequisites runtime::tests::a_dead_or_stalled_supervisor_leaves_no_scope_or_runtime_directory \
+        "$recovery" -p waldo-private-desktop --lib
     test_with_prerequisites x11_owner::tests::the_x_server_names_the_process_that_created_the_window \
         "$(missing_programs Xvfb)" -p waldo-accessibility --lib
     test_with_prerequisites independent_desktops_have_a_seat_output_and_buses_and_end_their_applications \

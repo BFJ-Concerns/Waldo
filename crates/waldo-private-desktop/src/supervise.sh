@@ -24,7 +24,20 @@ fi
     exit 1' TERM
     systemd-run --user --scope --quiet --property=Delegate=yes \
         --property=TimeoutStopSec=5s --unit "$scope" \
-        sh -c 'marker=$1; shift; : > "$marker" || exit 1; exec "$@"' \
+        sh -c '
+            marker=$1
+            shift
+            group=
+            while IFS=: read -r hierarchy controllers path; do
+                if [ "$hierarchy" = 0 ] && [ -z "$controllers" ]; then
+                    group=$path
+                    break
+                fi
+            done </proc/self/cgroup
+            printf "%s\n" "$group" >"$marker.tmp" &&
+                mv -- "$marker.tmp" "$marker" || exit 1
+            exec "$@"
+        ' \
         _ "$directory/scope-ready" "$@" \
         </dev/null >"$directory/scope-output" 2>"$directory/scope.log" &
     runner=$!
@@ -55,7 +68,9 @@ done
 # systemd-run substitutes environment variables written with braces in
 # its arguments, so this script writes no parameter expansion that way.
 compositor=
+group=
 if [ "$startup_failed" = false ]; then
+    { read -r group <"$directory/scope-ready"; } 2>/dev/null
     while read -r message value; do
         case $message in
         niri) compositor=$value ;;
@@ -99,14 +114,32 @@ if [ -n "$compositor" ] && running "$compositor" &&
     done
 fi
 
-stop_error=$(systemctl --user stop "$scope" 2>&1)
+stop_error=$(timeout --kill-after=1s 7s systemctl --user stop "$scope" 2>&1)
 status=$?
 # An empty scope may already have been unloaded after a failed start.
 if [ "$status" -ne 0 ] && [ "$status" -ne 5 ]; then
     printf '%s\n' "$stop_error" >&2
-    exit "$status"
+    case $group in
+        */../* | */./*) exit "$status" ;;
+        /*/"$scope")
+            group=/sys/fs/cgroup$group
+            [ -d "$group" ] && {
+                [ -e "$group/cgroup.kill" ] &&
+                    printf '1' >"$group/cgroup.kill" || exit "$status"
+                tries=40
+                while [ -f "$group/cgroup.events" ] &&
+                    ! grep -qx 'populated 0' "$group/cgroup.events"; do
+                    [ "$tries" -gt 0 ] || exit "$status"
+                    tries=$((tries - 1))
+                    sleep 0.025
+                done
+            }
+            ;;
+        *) exit "$status" ;;
+    esac
+else
+    wait "$scope_process" 2>/dev/null
 fi
-wait "$scope_process" 2>/dev/null
 
 is_bound() {
     while read -r _ _ _ _ _ _ _ name; do
