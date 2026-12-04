@@ -370,20 +370,24 @@ data, cache and state lie under that home too. Its working directory is
 still your shell's. `waldo launch <desktop_id> -- printenv HOME` prints the
 home's path. Three things follow:
 
-- **The operator's files are not under the program's home.** A file manager
-  or a file dialog opens on the empty home, and `~` means that home to the
-  program. Reach the operator's files by their full paths, on the command
-  line or typed into the dialog.
-- **What must outlast the desktop is saved outside that home.** An
-  application's own dialog starts there and its usual places, such as
-  Downloads, are under it, and a file saved there is deleted with the
-  desktop, which can end before the task does. Save by full path to a directory outside it —
-  the one the task names, or one you recorded for the task's output — and
-  confirm from the shell that the file is there.
-- **The application starts as on a first run**, with none of the operator's
-  settings, profiles or logins. A task that needs those in the application
-  is one your private desktop cannot serve, which
-  *When your private desktop cannot serve the task* covers.
+- **The operator's files are not under the program's home.** To the program
+  `~` means that home, as does Home in a file manager or a file dialog, and
+  either may open on it. Reach the operator's files by their full paths, on
+  the command line or typed into the dialog.
+- **What must outlast the desktop is saved outside that home.** Where a save
+  dialog starts is the application's choice — that home, a usual place under
+  it such as Downloads, or your shell's working directory — and a file saved
+  under the home is deleted with the desktop, which can end before the task
+  does. Save by full path to a directory outside it — the one the task
+  names, or one you recorded for the task's output — and confirm from the
+  shell that the file is there.
+- **The application starts without the operator's settings, profiles or
+  logins**: as on a first run, then with whatever earlier launches into the
+  desktop left in the home. Any other variable your shell exports reaches
+  the program unchanged, so one naming the application's own profile or
+  configuration still points it there. A task that needs the operator's
+  settings or logins in the application is one your private desktop cannot
+  serve, which *When your private desktop cannot serve the task* covers.
 
 Every private desktop runs Wayland applications. It runs X11 applications as
 well where the machine has what Niri needs to serve them, and
@@ -419,8 +423,9 @@ its own: the process you started exits at once, reporting success.
   home or profile directory instead, it hands the launch to their instance,
   which opens it on the live desktop in front of them. An application that
   finds its instance some other way may still do that: when a launch exits
-  at once and no window of it appears on your desktop, an instance elsewhere
-  took it, and that instance is not yours.
+  at once reporting success and no window of it appears on your desktop, an
+  instance elsewhere most likely took it, and that instance is not yours. A
+  launch that exits at once with a failure did not start.
 - **On the live desktop**, give it a profile directory created for the
   task, so the launch does not land in the operator's running instance.
 
