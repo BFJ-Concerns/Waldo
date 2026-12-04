@@ -7,7 +7,7 @@ use std::{
 use niri_ipc::{Action as NiriAction, Reply, Request, Response, SizeChange, WorkspaceReferenceArg};
 use waldo_action::{ActionExecution, ActionExecutionFailure, ActionExecutor};
 use waldo_controller::ExecutionToken;
-use waldo_endpoints::DesktopEndpoints;
+use waldo_endpoints::{DesktopEndpoints, connect_local_socket};
 use waldo_protocol::{Action, ActionRoute, ProtocolError, WindowOperation, WorkspaceOperation};
 
 /// Executes the Waldo actions Niri can target positively: window actions by
@@ -127,7 +127,7 @@ fn send_to_niri(
             true,
         ))
     })?;
-    let mut stream = UnixStream::connect(path).map_err(|error| {
+    let mut stream = connect_local_socket(path).map_err(|error| {
         ActionExecutionFailure::not_executed(transport_failure("connect to Niri", error))
     })?;
     stream
