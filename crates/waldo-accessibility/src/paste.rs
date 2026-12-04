@@ -5,9 +5,9 @@ use waldo_protocol::{ElementHandle, ErrorCode, ProtocolError};
 use super::{
     AccessibilityBackend, MAX_TEXT_CHARACTERS, ObservedElement, TEXT,
     focused_field::{
-        FieldPlace, PlaceUnread, UNREADABLE, edited_value, focus_held, read_place, read_text,
-        text_proxy,
+        FieldPlace, PlaceUnread, edited_value, focus_held, read_place, read_text, text_proxy,
     },
+    stale_target,
 };
 
 /// Readback for one paste into the element that had focus before dispatch.
@@ -45,7 +45,9 @@ impl AccessibilityBackend {
             Some((state.connection.inner().clone(), element))
         });
         let Some((connection, element)) = found else {
-            return Ok(PasteReadback::Unavailable(UNREADABLE.to_owned()));
+            return Err(stale_target(
+                "the focused accessibility element was retired",
+            ));
         };
         let place = match read_place(&connection, &element).await {
             Ok(place) => place,
@@ -76,13 +78,22 @@ impl AccessibilityBackend {
     }
 }
 
-impl FocusedPaste {
-    /// Whether the field still has focus in an active window; `None` where
-    /// that could not be read.
-    pub async fn focus_held(&self) -> Option<bool> {
-        focus_held(&self.connection, &self.element).await
+impl AccessibilityBackend {
+    /// Whether the issued handle still names a focused field in an active
+    /// window. A retired handle or failed read has unknown focus.
+    pub async fn focused_element_held(&self, handle: &ElementHandle) -> Option<bool> {
+        let (connection, element) = {
+            let state = self.state.lock().ok()?;
+            (
+                state.connection.inner().clone(),
+                state.registry.handles.get(handle)?.clone(),
+            )
+        };
+        focus_held(&connection, &element).await
     }
+}
 
+impl FocusedPaste {
     /// Confirms the exact value on the original element while it still has focus.
     pub async fn confirmed(&self) -> bool {
         if focus_held(&self.connection, &self.element).await != Some(true) {

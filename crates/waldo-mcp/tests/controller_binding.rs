@@ -764,18 +764,49 @@ async fn stdio_lost_act_reply_requires_observation_before_replay() {
         )
         .await
         .unwrap();
-        // The peer consumes an entire Act frame before dropping its reply.
-        waldo_socket::read_message::<_, waldo_protocol::ClientMessage>(&mut stream)
+        // Consume the first Act, then lose its reply before accepting a
+        // new connection. The second Act must reach that new connection.
+        let first = waldo_socket::read_message::<_, waldo_protocol::ClientMessage>(&mut stream)
             .await
-            .unwrap()
+            .unwrap();
+        drop(stream);
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let hello: waldo_protocol::ClientMessage =
+            waldo_socket::read_message(&mut stream).await.unwrap();
+        waldo_socket::write_message(
+            &mut stream,
+            &waldo_protocol::ServerMessage::Connected {
+                request_id: hello.request_id(),
+                connection_id: waldo_protocol::ConnectionId::new(2),
+                capabilities: waldo_protocol::Capabilities::unavailable(),
+            },
+        )
+        .await
+        .unwrap();
+        let second = waldo_socket::read_message::<_, waldo_protocol::ClientMessage>(&mut stream)
+            .await
+            .unwrap();
+        if let Reply::Answer(answer) = scripted_stop_answer(&second) {
+            waldo_socket::write_message(&mut stream, &*answer)
+                .await
+                .unwrap();
+        }
+        (first, second)
     });
     let (mut writer, mut reader, task) = start_test_mcp(path.clone()).await;
     send(&mut writer, act_call()).await;
     let response = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
         .await
         .unwrap();
-    let request = peer.await.unwrap();
-    assert!(matches!(request, waldo_protocol::ClientMessage::Act { .. }));
+    send(&mut writer, act_pressing(4, "b")).await;
+    let resumed = receive_within(&mut reader).await;
+    assert_eq!(resumed["id"], 4);
+    assert_eq!(
+        resumed["result"]["structuredContent"]["error"]["message"],
+        "scripted answer"
+    );
+    let (first, second) = peer.await.unwrap();
+    assert_eq!(sent_order(&[first, second]), ["Return", "b"]);
     drop(writer);
     task.await.unwrap().unwrap();
     fs::remove_dir_all(path.parent().unwrap()).unwrap();
@@ -2040,4 +2071,38 @@ async fn cancelling_the_middle_one_of_three_waiting_acts_withdraws_it_alone() {
     );
     assert_eq!(sent_order(&controller.received(2).await), ["a", "c"]);
     let _ = fs::remove_dir_all(controller.path.parent().unwrap());
+}
+
+#[tokio::test]
+async fn a_stop_withdraws_an_act_whose_handshake_is_still_pending() {
+    let path = test_socket();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let (mut writer, mut reader, task) = start_test_mcp(path.clone()).await;
+    send(&mut writer, act_pressing(3, "a")).await;
+    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let hello: waldo_protocol::ClientMessage =
+        waldo_socket::read_message(&mut stream).await.unwrap();
+    assert!(matches!(hello, waldo_protocol::ClientMessage::Hello { .. }));
+    // With the handshake held open, a ping confirms the server has read Stop.
+    send(&mut writer, stop_call(4)).await;
+    send(&mut writer, json!({"jsonrpc":"2.0","id":5,"method":"ping"})).await;
+    assert_eq!(receive_within(&mut reader).await["id"], 5);
+    drop(stream);
+    drop(listener);
+    let mut answers = std::collections::BTreeMap::new();
+    for _ in 0..2 {
+        let answer = receive_within(&mut reader).await;
+        answers.insert(answer["id"].as_u64().unwrap(), answer);
+    }
+    assert_eq!(
+        answers[&3]["result"]["structuredContent"]["error"]["code"],
+        "cancelled"
+    );
+    drop(writer);
+    task.await.unwrap().unwrap();
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }

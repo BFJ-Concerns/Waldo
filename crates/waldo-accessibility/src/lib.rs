@@ -691,7 +691,7 @@ fn take_snapshot(
     window: &WindowState,
     observed_region: LogicalRect,
 ) -> Result<AccessibilitySnapshot, ProtocolError> {
-    let (root, root_node) = match find_window_tree(source, window)? {
+    let (root, root_node) = match find_window_tree(source, window, &|| Ok(()))? {
         Ok(found) => found,
         Err(not_found) => {
             return Ok(AccessibilitySnapshot {
@@ -828,27 +828,52 @@ fn find_focus(
     deadline: Instant,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Result<ElementHandle, String>, ProtocolError> {
-    let (root, root_node) = match find_window_tree(source, window)? {
+    let out_of_time = std::cell::Cell::new(false);
+    let check = || {
+        if cancelled() {
+            return Err(ProtocolError::cancelled(
+                "the search for the focused element was cancelled; no text was entered",
+            ));
+        }
+        if Instant::now() >= deadline {
+            out_of_time.set(true);
+            return Err(ProtocolError::backend_failure(
+                "focus search deadline reached",
+                true,
+            ));
+        }
+        Ok(())
+    };
+    let result = find_focus_until(source, registry, window, &check);
+    if out_of_time.get() {
+        return Ok(Err(format!(
+            "the focused window's accessibility tree was not searched whole within {} ms",
+            FOCUS_SEARCH_DEADLINE.as_millis()
+        )));
+    }
+    result
+}
+
+fn find_focus_until(
+    source: &dyn AccessibilitySource,
+    registry: &mut HandleRegistry,
+    window: &WindowState,
+    check: &dyn Fn() -> Result<(), ProtocolError>,
+) -> Result<Result<ElementHandle, String>, ProtocolError> {
+    let (root, root_node) = match find_window_tree(source, window, check)? {
         Ok(found) => found,
         Err(not_found) => return Ok(Err(format!("{TREE_NOT_FOUND}: {not_found}"))),
     };
     let mut focused = None;
-    let mut out_of_time = false;
     let walked = bounded_walk(
         root.clone(),
         FocusNode::from(root_node),
         MAX_NODES,
         |key| {
-            if cancelled() {
-                return Err(ProtocolError::cancelled(
-                    "the search for the focused element was cancelled; no text was entered",
-                ));
-            }
-            if Instant::now() >= deadline {
-                out_of_time = true;
-                return Err(ProtocolError::backend_failure("out of time", true));
-            }
-            source.read_focus(key).or_gone()
+            check()?;
+            let read = source.read_focus(key);
+            check()?;
+            read.or_gone()
         },
         |node| &node.children,
         |key, node, _| {
@@ -860,12 +885,7 @@ fn find_focus(
             }
         },
     );
-    if out_of_time {
-        return Ok(Err(format!(
-            "the focused window's accessibility tree was not searched whole within {} ms",
-            FOCUS_SEARCH_DEADLINE.as_millis()
-        )));
-    }
+    check()?;
     let complete = walked?;
     Ok(match focused {
         Some((key, accessible_id)) => Ok(registry.handle_for(key, root, accessible_id)),
@@ -890,14 +910,20 @@ const TREE_NOT_FOUND: &str = "the window's accessibility tree was not found";
 fn find_window_tree(
     source: &dyn AccessibilitySource,
     window: &WindowState,
+    check: &dyn Fn() -> Result<(), ProtocolError>,
 ) -> Result<Result<(ObjectKey, RawNode), String>, ProtocolError> {
     let size = window_size(window);
     let mut search = Search::default();
-    let listed = source.applications()?;
+    check()?;
+    let listed = source.applications();
+    check()?;
+    let listed = listed?;
     search.beyond_bound = listed.len().saturating_sub(MAX_APPLICATIONS);
     let mut processes = Vec::new();
     for application in listed.into_iter().take(MAX_APPLICATIONS) {
-        match source.application_process(&application) {
+        let process = source.application_process(&application);
+        check()?;
+        match process {
             Ok(Some(pid)) => processes.push((application, pid)),
             Ok(None) => search.gone += 1,
             Err(_) => search.unidentified += 1,
@@ -913,7 +939,9 @@ fn find_window_tree(
     let owner = if processes.iter().any(|(_, pid)| *pid == window_pid) {
         window_pid
     } else {
-        match source.x11_owner(window, size) {
+        let owner = source.x11_owner(window, size);
+        check()?;
+        match owner {
             X11Owner::Process(pid) => pid,
             X11Owner::NotBridged => {
                 return Ok(Err(search.explain(format!(
@@ -937,7 +965,7 @@ fn find_window_tree(
         ))));
     }
 
-    let candidates = top_levels(source, roots, &mut search)?;
+    let candidates = top_levels(source, roots, &mut search, check)?;
     // A window that was not read, or that went away, may be the observed
     // one, so an incomplete search shows no window to be the observed one.
     if let Some(gap) = search.owner_gap() {
@@ -1043,11 +1071,14 @@ fn top_levels(
     source: &dyn AccessibilitySource,
     application_roots: Vec<ObjectKey>,
     search: &mut Search,
+    check: &dyn Fn() -> Result<(), ProtocolError>,
 ) -> Result<Vec<(ObjectKey, RawNode)>, ProtocolError> {
     let mut top_levels = Vec::new();
     let mut attempted = 0;
     for application_root in application_roots {
-        let application = match source.read(&application_root) {
+        let application = source.read(&application_root);
+        check()?;
+        let application = match application {
             Ok(application) => application,
             Err(ReadError::Gone) => {
                 search.gone += 1;
@@ -1064,7 +1095,9 @@ fn top_levels(
                 return Ok(top_levels);
             }
             attempted += 1;
-            match source.read(&child) {
+            let read = source.read(&child);
+            check()?;
+            match read {
                 Ok(raw) => top_levels.push((child, raw)),
                 Err(ReadError::Gone) => search.gone += 1,
                 Err(ReadError::Failed(_)) => search.owner_unread += 1,
@@ -1975,6 +2008,7 @@ mod tests {
         x11: X11Owner,
         process_lookups: Cell<usize>,
         reads: Cell<usize>,
+        focus_reads: Cell<usize>,
     }
 
     impl FakeDesktop {
@@ -1986,6 +2020,7 @@ mod tests {
                 x11: X11Owner::NotBridged,
                 process_lookups: Cell::new(0),
                 reads: Cell::new(0),
+                focus_reads: Cell::new(0),
             }
         }
 
@@ -2092,6 +2127,7 @@ mod tests {
         }
 
         fn read_focus(&self, key: &ObjectKey) -> Result<super::FocusNode, ReadError> {
+            self.focus_reads.set(self.focus_reads.get() + 1);
             self.read(key).map(super::FocusNode::from)
         }
 
@@ -2235,10 +2271,40 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert!(out_of_time.contains("not searched whole"), "{out_of_time}");
+        assert_eq!(desktop.process_lookups.get(), 0);
+        assert_eq!(desktop.reads.get(), 0);
 
         let cancelled =
             super::find_focus(&desktop, &mut registry, &window, far(), &|| true).unwrap_err();
         assert_eq!(cancelled.code, waldo_protocol::ErrorCode::Cancelled);
+        assert_eq!(desktop.process_lookups.get(), 0);
+        assert_eq!(desktop.reads.get(), 0);
+    }
+
+    #[test]
+    fn a_focus_read_answered_after_cancellation_cannot_issue_a_handle() {
+        let bounds = rect(0.0, 0.0, 300.0, 200.0);
+        let mut desktop = FakeDesktop::new();
+        desktop.application(":1.1", Some(7), &[("Editor", bounds)]);
+        let button = ObjectKey {
+            name: ":1.1".into(),
+            path: "/window/0/button".into(),
+        };
+        desktop
+            .objects
+            .get_mut(&button)
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .focused = true;
+        let window = observed(7, Some("Editor"), Some(bounds));
+        let mut registry = HandleRegistry::new();
+        let error = super::find_focus(&desktop, &mut registry, &window, far(), &|| {
+            desktop.focus_reads.get() > 0
+        })
+        .unwrap_err();
+        assert_eq!(error.code, waldo_protocol::ErrorCode::Cancelled);
+        assert!(registry.handles.is_empty());
     }
 
     #[test]
