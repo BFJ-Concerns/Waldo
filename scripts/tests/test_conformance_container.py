@@ -2,8 +2,12 @@
 from importlib.machinery import SourceFileLoader
 import importlib.util
 from pathlib import Path
+import contextlib
+import io
+import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[1] / "conformance-container" / "conformance-container"
 
@@ -83,6 +87,43 @@ class Refusals(unittest.TestCase):
             finally:
                 tool.build_waldo = original
             self.assertEqual(built, [])
+
+
+class Housekeeping(unittest.TestCase):
+    def test_a_git_directory_with_a_space_stays_one_path(self):
+        found = subprocess.CompletedProcess([], 0, stdout="/a b/.git\n/a b/.git\n")
+        with mock.patch.object(tool.subprocess, "run", return_value=found):
+            self.assertEqual(tool.git_directories(), [Path("/a b/.git"), Path("/a b/.git")])
+
+    def test_a_container_left_behind_is_reported(self):
+        failed = subprocess.CompletedProcess([], 1, stderr="Error: daemon not responding\n")
+        stderr = io.StringIO()
+        with mock.patch.object(tool.subprocess, "run", return_value=failed), \
+                contextlib.redirect_stderr(stderr):
+            tool.remove_container("c")
+        self.assertIn("container c was not removed", stderr.getvalue())
+
+    def test_a_container_that_never_started_is_not_reported(self):
+        absent = subprocess.CompletedProcess([], 1, stderr="Error: No such container: c\n")
+        stderr = io.StringIO()
+        with mock.patch.object(tool.subprocess, "run", return_value=absent), \
+                contextlib.redirect_stderr(stderr):
+            tool.remove_container("c")
+        self.assertEqual(stderr.getvalue(), "")
+
+    def test_a_readiness_check_that_hangs_is_tried_again(self):
+        answers = [subprocess.TimeoutExpired("docker", 10), subprocess.CompletedProcess([], 0)]
+
+        def run(*_arguments, **_options):
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        with mock.patch.object(tool.subprocess, "run", side_effect=run), \
+                mock.patch.object(tool.time, "sleep"):
+            tool.wait_until("c", "true", "check")
+        self.assertEqual(answers, [])
 
 
 if __name__ == "__main__":

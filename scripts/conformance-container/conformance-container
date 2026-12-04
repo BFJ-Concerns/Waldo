@@ -17,6 +17,7 @@ import argparse
 import os
 from pathlib import Path
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -38,6 +39,18 @@ class Refusal(Exception):
     """A request this tool will not carry out, with the reason to print."""
 
 
+class Interrupted(Exception):
+    """SIGTERM or SIGINT arrived; raised so the container is still removed."""
+
+    def __init__(self, signum):
+        super().__init__(signum)
+        self.signum = signum
+
+
+def interrupt(signum, _frame):
+    raise Interrupted(signum)
+
+
 def parse_options(argv):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("evidence", type=Path,
@@ -54,7 +67,7 @@ def git_directories():
     outside it and the campaign reads to record the source commit."""
     output = subprocess.run(
         ["git", "-C", str(REPOSITORY), "rev-parse", "--absolute-git-dir", "--git-common-dir"],
-        check=True, capture_output=True, text=True).stdout.split()
+        check=True, capture_output=True, text=True).stdout.splitlines()
     return [Path(REPOSITORY, path).resolve() for path in output]
 
 
@@ -129,15 +142,19 @@ def build_image(refresh):
                     str(REPOSITORY / "scripts")], check=True)
 
 
-def as_root(name, script, check=True):
-    return subprocess.run(["docker", "exec", name, "sh", "-c", script], check=check)
+def as_root(name, script, check=True, timeout=None):
+    return subprocess.run(["docker", "exec", name, "sh", "-c", script], check=check,
+                          timeout=timeout)
 
 
 def wait_until(name, script, what, timeout=60):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if as_root(name, script, check=False).returncode == 0:
-            return
+        try:
+            if as_root(name, script, check=False, timeout=10).returncode == 0:
+                return
+        except subprocess.TimeoutExpired:
+            pass
         time.sleep(1)
     raise Refusal(f"the container's {what} was not ready within {timeout} seconds")
 
@@ -180,14 +197,33 @@ def run(options):
              *campaign_command(EVIDENCE_MOUNT / evidence.name, options.campaign_args)],
         ).returncode
     finally:
-        subprocess.run(["docker", "rm", "--force", name], stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL)
+        remove_container(name)
+
+
+def remove_container(name):
+    # A signal arriving during removal waits until the removal has finished.
+    blocked = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
+    try:
+        removal = subprocess.run(["docker", "rm", "--force", name], stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.PIPE, text=True)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
+    if removal.returncode and "No such container" not in removal.stderr:
+        print(f"conformance-container: container {name} was not removed: "
+              f"{removal.stderr.strip()}; remove it with docker rm --force {name}",
+              file=sys.stderr)
 
 
 def main(argv=None):
     options = parse_options(sys.argv[1:] if argv is None else argv)
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(signum, interrupt)
     try:
         status = run(options)
+    except Interrupted as interruption:
+        print(f"conformance-container: stopped by {signal.Signals(interruption.signum).name}",
+              file=sys.stderr)
+        return 128 + interruption.signum
     except Refusal as refusal:
         print(f"conformance-container: {refusal}", file=sys.stderr)
         return 2
