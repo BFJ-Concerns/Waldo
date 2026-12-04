@@ -387,30 +387,38 @@ The accessibility and clipboard-paste routes refuse text with
 `focus_changed`, entering nothing, when they see focus leave the field or
 its window after the action found it, and with
 `stale_accessibility_target` when they can no longer read whether the field
-has focus. A paste checks the field and the window before the clipboard is
-replaced, and again once its text is on offer, just before it sends the
-paste chord, when it also checks that the clipboard still holds its offer.
-A refusal at the second check comes after the text was on offer; Waldo then
-puts the earlier clipboard back, and a restoration that fails makes the
-receipt indeterminate. The keyboard
+has focus. An accessibility edit checks the window before reading the
+selection and checks field focus after reading the offsets. A paste checks
+the field and window before replacing the clipboard. Once its text is on
+offer, Waldo reads the caret and selection, probes ownership of the offer,
+rechecks the field and window, then checks the active layout and keymap.
+Before sending the chord it checks for any ownership loss the clipboard
+worker has observed. A refusal here comes after the text was on offer.
+A restoration that fails makes the receipt indeterminate. The keyboard
 typing for `automatic` checks the field it found in the same way. Every
 text route, the virtual-keyboard route included, refuses with
 `focus_changed` when the focused window is no longer the one the batch's
-cited observation recorded, as a batch with a pointer or key action is
-refused, and reads the focused window again just before it sends anything.
+cited observation recorded. Without an observation, Waldo uses the window
+focused when the action began. It rechecks the window before dispatch.
 The virtual-keyboard route, named in the action, makes no check of the
 field: it types into whatever has focus in that window. A Stop
 during the search for the focused element, or during those checks,
 ends the action with nothing entered; where it comes after a paste's text
-was on offer, Waldo puts the earlier clipboard back as after a refusal.
+was on offer, Stop defers restoration to the end of the lease. If Waldo
+cannot then confirm ownership, it withdraws its temporary offer, keeps any
+other owner's offer in place, and discards the saved contents and any
+preservation guard. Stop reports this in `cleanup_limitation`. The next
+lease can write to the clipboard again.
 
-The keyboard refuses typed text, a paste's chord and key actions in two
+The keyboard refuses typed text, a paste's chord and key actions in three
 ways of its own. A compositor keymap that xkbcommon cannot compile is
 refused with `unsupported_capability`, which no retry mends; Waldo does not
 fall back to the `XKB_DEFAULT_*` settings, and keys return once the
-compositor sends a keymap that compiles. A layout or keymap that changed
-while Waldo planned the keys is refused with a retryable
-`backend_failure`, nothing sent, and the action can be sent again.
+compositor sends a keymap that compiles. Before planning, an active layout
+outside the keymap causes a retryable `backend_failure` until the layout
+and keymap agree. After checking focus, Waldo refuses with a retryable
+`backend_failure` if the layout or keymap has changed since planning. It
+sends no keys in either case.
 
 ## Schema majors
 

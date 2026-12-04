@@ -397,36 +397,42 @@ to the schema.
   field still had focus; and `cancelled`, where the batch was stopped while
   the action looked for the field or checked its focus. Every route checks
   the focused window, `virtual_keyboard` included: it has to be the one
-  the cited observation recorded, as before a pointer or key action, and
-  it is read again just before the route sends anything. The field, found
+  the cited observation recorded, or the one focused when the action
+  began if there is no observation. Waldo rechecks the window before
+  dispatch. For an accessibility edit it then reads the caret or selection
+  and confirms field focus. The field, found
   as the action began, is checked by every route that found one: the
   accessibility and clipboard-paste routes, and `automatic` whichever of
   the three it takes. `virtual_keyboard` named in the action looks for no
   field and types into whatever has focus within that window, and
   `automatic` types with only the window checked where it found no field,
   as in a terminal. A paste checks the field and the window before it
-  replaces the clipboard, and again once its text is on offer, just before
-  it sends the chord, when it also checks that the clipboard still holds
-  its offer; a refusal at the second check comes after the text was on
-  offer, so a clipboard watcher may have a copy; Waldo then puts the
-  earlier clipboard back, and a restoration that fails makes the receipt
-  `indeterminate`. None of the text arrived, so after
+  replaces the clipboard. Once its text is on offer, Waldo reads the caret
+  and selection, probes ownership of the offer, rechecks the field and
+  window, then checks the active layout and keymap. It checks for any
+  ownership loss the clipboard worker has observed before sending the
+  chord. A clipboard watcher may already have a copy when any of these
+  checks refuses dispatch. A restoration that fails makes the receipt
+  `indeterminate`. When a check refused dispatch and restoration succeeded,
+  none of the text arrived, so after
   either of the first two the agent observes again, puts focus where the
   text belongs and sends the text again without risk of doubling it.
   `automatic` also tries no other route once a route is `indeterminate`: the
   text may be in the field, and the agent checks the destination, as for a
   paste below, before sending anything again.
 - **The keyboard's refusals.** Typed text, a paste's chord, and `key` and
-  `key_chord` actions share two refusals. `unsupported_capability` saying
+  `key_chord` actions share three refusals. `unsupported_capability` saying
   the compositor's keymap cannot be used means Waldo could not compile the
   keymap the compositor sent; no retry mends it, Waldo does not fall back
   to the `XKB_DEFAULT_*` settings, and keys come back once the compositor
   sends a keymap that compiles, so the agent enters the text by the
   accessibility route where the field takes it and otherwise tells the
-  operator. A retryable `backend_failure` saying the layout changed, or
-  that the active layout lies outside the keymap, means the layout or the
-  keymap changed while Waldo planned the keys and nothing was sent; the
-  agent sends the action again.
+  operator. A retryable `backend_failure` saying the layout changed
+  before key dispatch means the final check after the window and any
+  field check found a layout or keymap change. No keys were sent, so the
+  agent sends the action again. The separate retryable refusal for an
+  active layout outside the keymap occurs before planning and can recur
+  until the compositor's active layout and keymap agree.
 - **Pasted text.** The `clipboard_paste` text route offers the text on the
   desktop's clipboard, sends the focused application the paste chord, and
   when it finishes, failed or not, puts back what the clipboard held
@@ -434,7 +440,12 @@ to the schema.
   that took the clipboard in the meantime keeps it. Where another program
   took it before the chord, no chord is sent and the receipt is `failed`
   with a retryable `backend_failure`. A restoration that fails makes the
-  receipt `indeterminate`. Waldo serves what it put back from `waldod`, so
+  receipt `indeterminate`. Stop defers restoration to lease cleanup.
+  If Waldo cannot then confirm ownership, it withdraws its temporary
+  offer, leaves any other owner's offer in place, and discards the saved
+  contents and any preservation guard. The Stop reports this in
+  `cleanup_limitation`, and the next lease can write again.
+  Waldo serves what it put back from `waldod`, so
   it lasts only while `waldod` runs, unless a clipboard manager kept a
   copy. On the live
   desktop a clipboard manager or another clipboard watcher can copy the
