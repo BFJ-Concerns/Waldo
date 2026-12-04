@@ -533,7 +533,10 @@ fn read_supervisor_ready(stdout: &mut ChildStdout, deadline: Instant) -> io::Res
         }
     }
     if &message != b"ready\n" {
-        return Err(io::Error::other("could not create the runtime directory"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid desktop supervisor readiness reply",
+        ));
     }
     Ok(())
 }
