@@ -1,6 +1,5 @@
 # The quality gate on every push and pull request. It runs scripts/gate, the
 # same command a contributor runs locally, with --all so every stage reports.
-# The gate reports live-session tests as omitted on this headless runner.
 name: CI
 
 on:
@@ -15,7 +14,7 @@ env:
 
 jobs:
   gate:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v4
 
@@ -30,8 +29,35 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libxkbcommon-dev libx11-data systemd jq rsync \
-            xvfb xauth python3-gi gir1.2-gtk-4.0
+            libxkbcommon-dev libx11-data systemd dbus-user-session at-spi2-core jq rsync \
+            xvfb xauth xwayland python3-gi gir1.2-gtk-4.0 libgl1-mesa-dri \
+            clang libudev-dev libgbm-dev libegl1-mesa-dev libwayland-dev libinput-dev \
+            libdbus-1-dev libseat-dev libpango1.0-dev libdisplay-info-dev \
+            libpixman-1-dev libxcb1-dev libxcb-cursor-dev
+
+      - name: Start the systemd user manager
+        run: |
+          sudo loginctl enable-linger "$USER"
+          uid=$(id -u)
+          sudo systemctl start "user@$uid.service"
+          echo "XDG_RUNTIME_DIR=/run/user/$uid" >> "$GITHUB_ENV"
+
+      - name: Cache the gate compositors
+        id: compositors
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/waldo-gate-tools
+          key: ubuntu-26.04-${{ runner.arch }}-niri-26.04-xwayland-satellite-0.8.3
+
+      - name: Build the gate compositors
+        if: steps.compositors.outputs.cache-hit != 'true'
+        run: |
+          tools="$RUNNER_TEMP/waldo-gate-tools"
+          cargo install --locked --root "$tools" --no-default-features --features dbus \
+            --git https://github.com/niri-wm/niri --rev 8ed0da44d974c32c6877d2f4630c314da0717ecb niri
+          cargo install --locked --root "$tools" \
+            --git https://github.com/Supreeeme/xwayland-satellite --rev b83eab900644e4c7c77982ce3d44cb490f0c5e1d \
+            xwayland-satellite
 
       - name: Cache cargo registry and build output
         uses: actions/cache@v4
@@ -47,4 +73,7 @@ jobs:
         env:
           WALDO_GATE_PYTHON: /usr/bin/python3
           WALDO_GATE_REQUIRE_FIXTURE_WINDOWS: "1"
-        run: scripts/gate --all
+          WALDO_GATE_REQUIRE_PRIVATE_DESKTOPS: "1"
+        run: |
+          export PATH="$RUNNER_TEMP/waldo-gate-tools/bin:$HOME/.cargo/bin:/usr/bin:$PATH"
+          scripts/gate --all
