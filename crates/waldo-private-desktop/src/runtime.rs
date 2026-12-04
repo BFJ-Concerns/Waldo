@@ -4,8 +4,8 @@ use std::{
     io::{self, Read, Write},
     os::fd::AsFd,
     os::unix::fs::{DirBuilderExt, FileTypeExt},
-    path::{Path, PathBuf},
-    process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio},
+    path::{Component, Path, PathBuf},
+    process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio},
     sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -20,7 +20,7 @@ use nix::{
     poll::{PollFd, PollFlags, poll},
 };
 use waldo_endpoints::DesktopEndpoints;
-use waldo_niri::read_output_geometry;
+use waldo_niri::{InspectionError, read_output_geometry};
 use zbus::blocking::{Proxy, connection::Builder as BusBuilder};
 
 /// The nested compositor's configuration: no hotkey overlay over the first
@@ -37,6 +37,9 @@ layout {
 }
 ";
 const START_TIMEOUT: Duration = Duration::from_secs(10);
+// Registration, compositor shutdown and the manager's StopUnit can all
+// be in flight when the controller closes the supervisor's pipe.
+const SUPERVISOR_STOP_TIMEOUT: Duration = Duration::from_secs(22);
 /// The process a start names when the private session bus gave no
 /// answering accessibility bus.
 pub(super) const ACCESSIBILITY_BUS: &str = "accessibility bus";
@@ -46,6 +49,7 @@ static NEXT_SCOPE: AtomicU64 = AtomicU64::new(1);
 pub(super) struct Runtime {
     directory: PathBuf,
     scope: String,
+    scope_group: Option<PathBuf>,
     compositor: Option<Compositor>,
     bus: Option<Child>,
     supervisor: Option<(Child, ChildStdin)>,
@@ -62,6 +66,7 @@ impl Runtime {
         Self {
             directory,
             scope: format!("waldo-desktop-{}.scope", runtime_identifier()),
+            scope_group: None,
             compositor: None,
             bus: None,
             supervisor: None,
@@ -110,9 +115,25 @@ impl Runtime {
 
     fn start_scope_process(&mut self) -> Result<(), StartError> {
         self.tell_supervisor("start\n")?;
-        self.wait_for("desktop supervisor", |runtime, _| {
-            runtime.directory.join("scope-ready").exists().then_some(())
-        })
+        let record = self.wait_for("desktop supervisor", |runtime, _| {
+            if !runtime.directory.join("scope-ready").is_file() {
+                return Ok(None);
+            }
+            fs::read_to_string(runtime.directory.join("scope-group"))
+                .map(Some)
+                .map_err(|error| process_error("desktop supervisor", error))
+        })?;
+        let group = Path::new(record.trim_end());
+        if group.is_absolute()
+            && group.file_name() == Some(OsStr::new(&self.scope))
+            && group
+                .components()
+                .all(|component| matches!(component, Component::RootDir | Component::Normal(_)))
+        {
+            self.scope_group =
+                Some(Path::new("/sys/fs/cgroup").join(group.strip_prefix("/").unwrap()));
+        }
+        Ok(())
     }
 
     /// The supervisor stops the compositor it was told of before the rest of
@@ -152,11 +173,9 @@ impl Runtime {
         self.start_scope_process()?;
 
         let display = self.wait_for("Xvfb", |_, _| {
-            fs::read_to_string(&display_file)
-                .ok()?
-                .strip_suffix('\n')?
-                .parse::<u32>()
+            Ok(fs::read_to_string(&display_file)
                 .ok()
+                .and_then(|ready| ready.strip_suffix('\n')?.parse::<u32>().ok()))
         })?;
 
         let config = self.directory.join("niri.kdl");
@@ -178,15 +197,22 @@ impl Runtime {
             started,
         ));
         let (wayland, ipc) = self.wait_for("niri", |runtime, deadline| {
-            let wayland = runtime.socket("wayland-", "")?;
-            let ipc = runtime.socket("niri.", ".sock")?;
-            output_geometry(&ipc, deadline).map(|_| (wayland, ipc))
+            let sockets = runtime
+                .socket("wayland-", "")
+                .zip(runtime.socket("niri.", ".sock"));
+            let Some((wayland, ipc)) = sockets else {
+                return Ok(None);
+            };
+            Ok(runtime
+                .output_geometry(&ipc, deadline)?
+                .map(|_| (wayland, ipc)))
         })?;
         display::resize_compositor_window(display, cookie, spec, Instant::now() + START_TIMEOUT)
             .map_err(|error| process_error("niri", error))?;
-        self.wait_for("niri", |_, deadline| {
-            (output_geometry(&ipc, deadline)? == (spec.output_width, spec.output_height, 1.0))
-                .then_some(())
+        self.wait_for("niri", |runtime, deadline| {
+            Ok((runtime.output_geometry(&ipc, deadline)?
+                == Some((spec.output_width, spec.output_height, 1.0)))
+            .then_some(()))
         })?;
 
         let bus = self.start_session_bus(Some((&wayland, &ipc)), None)?;
@@ -222,11 +248,12 @@ impl Runtime {
         }
         self.bus = Some(self.spawn_scoped(bus, "dbus-daemon", false)?);
         let bus = self.wait_for("dbus-daemon", |_, _| {
-            let address = fs::read_to_string(&address_file).ok()?;
-            address
-                .strip_suffix('\n')
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned)
+            Ok(fs::read_to_string(&address_file).ok().and_then(|address| {
+                address
+                    .strip_suffix('\n')
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+            }))
         })?;
         check_accessibility(&bus).map_err(|error| process_error(ACCESSIBILITY_BUS, error))?;
         Ok(bus)
@@ -349,7 +376,7 @@ impl Runtime {
     fn wait_for<T>(
         &mut self,
         program: &'static str,
-        mut probe: impl FnMut(&Self, Instant) -> Option<T>,
+        mut probe: impl FnMut(&Self, Instant) -> Result<Option<T>, StartError>,
     ) -> Result<T, StartError> {
         let deadline = Instant::now() + START_TIMEOUT;
         loop {
@@ -380,7 +407,7 @@ impl Runtime {
                     format!("process exited with {status}"),
                 ));
             }
-            if let Some(value) = probe(self, deadline) {
+            if let Some(value) = probe(self, deadline)? {
                 return Ok(value);
             }
             if self.directory.join("scope-exit").exists() {
@@ -401,7 +428,32 @@ impl Runtime {
         }
     }
 
+    fn output_geometry(
+        &self,
+        ipc: &Path,
+        deadline: Instant,
+    ) -> Result<Option<(u32, u32, f64)>, StartError> {
+        let probe_deadline = deadline.min(Instant::now() + Duration::from_millis(250));
+        match read_output_geometry(ipc, probe_deadline) {
+            Err(InspectionError::NiriIo(error))
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::ConnectionRefused
+                        | io::ErrorKind::TimedOut
+                ) =>
+            {
+                Ok(None)
+            }
+            result => result.map_err(|error| self.readiness_error("niri", &error.to_string())),
+        }
+    }
+
     fn readiness_timeout(&self, program: &'static str) -> StartError {
+        self.readiness_error(program, "timed out waiting for readiness")
+    }
+
+    fn readiness_error(&self, program: &'static str, reason: &str) -> StartError {
         let name = if program == "Xvfb" {
             "scope.log".into()
         } else {
@@ -409,9 +461,9 @@ impl Runtime {
         };
         let log = fs::read_to_string(self.directory.join(name)).unwrap_or_default();
         let detail = if log.trim().is_empty() {
-            "timed out waiting for readiness".to_owned()
+            reason.to_owned()
         } else {
-            format!("timed out waiting for readiness: {}", log.trim())
+            format!("{reason}: {}", log.trim())
         };
         process_error(program, detail)
     }
@@ -421,13 +473,17 @@ impl Runtime {
     }
 
     fn close(&mut self) -> Option<String> {
+        self.close_with_timeout(SUPERVISOR_STOP_TIMEOUT)
+    }
+
+    fn close_with_timeout(&mut self, timeout: Duration) -> Option<String> {
         let (mut supervisor, keep_open) = self.supervisor.take()?;
         if let Some(compositor) = &self.compositor {
             compositor.request_stop();
         }
         drop(keep_open);
-        let stopped = supervisor.wait();
-        let mut limitation = match stopped {
+        let stopped = wait_for_exit(&mut supervisor, Instant::now() + timeout);
+        let mut limitation = match &stopped {
             Ok(status) if status.success() => None,
             Ok(status) => Some(format!(
                 "the private desktop's supervisor exited with {status}"
@@ -436,22 +492,134 @@ impl Runtime {
                 "could not wait for the private desktop's supervisor: {error}"
             )),
         };
+        let scope_stopped = if limitation.is_none() {
+            true
+        } else {
+            if stopped.is_err() {
+                let _ = supervisor.kill();
+                let _ = wait_for_exit(&mut supervisor, Instant::now() + Duration::from_secs(1));
+            }
+            match self.stop_abandoned_scope() {
+                Ok(()) => true,
+                Err(error) => {
+                    append_limitation(
+                        &mut limitation,
+                        format!("could not stop {}: {error}", self.scope),
+                    );
+                    false
+                }
+            }
+        };
         if let Some(mut compositor) = self.compositor.take()
-            && let Err(error) = compositor.finish(limitation.is_none())
+            && let Err(error) = compositor.finish(scope_stopped)
         {
             let detail = format!("could not finish the private desktop's compositor: {error}");
-            limitation = Some(match limitation {
-                Some(earlier) => format!("{earlier}; {detail}"),
-                None => detail,
-            });
+            append_limitation(&mut limitation, detail);
         }
         if let Some(mut bus) = self.bus.take() {
-            if limitation.is_some() {
-                let _ = bus.kill();
+            if let Err(error) = bus.kill()
+                && error.kind() != io::ErrorKind::InvalidInput
+            {
+                append_limitation(
+                    &mut limitation,
+                    format!("could not end the private session bus: {error}"),
+                );
             }
-            let _ = bus.wait();
+            if let Err(error) = wait_for_exit(&mut bus, Instant::now() + Duration::from_secs(1)) {
+                append_limitation(
+                    &mut limitation,
+                    format!("could not reap the private session bus: {error}"),
+                );
+            }
+        }
+        if let Err(error) = remove_runtime_directory(&self.directory) {
+            append_limitation(
+                &mut limitation,
+                format!("could not remove the runtime directory: {error}"),
+            );
         }
         limitation
+    }
+
+    fn stop_abandoned_scope(&self) -> io::Result<()> {
+        if let Some(group) = &self.scope_group
+            && kill_scope(group, Instant::now() + Duration::from_secs(1)).is_ok()
+        {
+            return Ok(());
+        }
+        let output = manager_command("timeout")
+            .args([
+                "--kill-after=1s",
+                "7s",
+                "systemctl",
+                "--user",
+                "stop",
+                &self.scope,
+            ])
+            .output()?;
+        if output.status.code() == Some(5) {
+            return Ok(());
+        }
+        checked(Ok(output))
+    }
+}
+
+fn kill_scope(group: &Path, deadline: Instant) -> io::Result<()> {
+    // The user manager delegates this scope to the same user. The kernel
+    // can end its whole subtree even when the user manager has stalled.
+    match fs::OpenOptions::new()
+        .write(true)
+        .open(group.join("cgroup.kill"))
+    {
+        Ok(mut file) => file.write_all(b"1")?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !group.exists() => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    loop {
+        match fs::read_to_string(group.join("cgroup.events")) {
+            Ok(events) if events.lines().any(|line| line == "populated 0") => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+            Ok(_) => {}
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the desktop scope is still populated",
+            ));
+        }
+        thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+}
+
+fn append_limitation(limitation: &mut Option<String>, detail: String) {
+    *limitation = Some(match limitation.take() {
+        Some(earlier) => format!("{earlier}; {detail}"),
+        None => detail,
+    });
+}
+
+fn wait_for_exit(child: &mut Child, deadline: Instant) -> io::Result<ExitStatus> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "process did not exit before the deadline",
+            ));
+        }
+        thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+}
+
+fn remove_runtime_directory(directory: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(directory) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
     }
 }
 
@@ -477,17 +645,9 @@ fn spawn_ready_supervisor(
         // EOF lets a supervisor that reached its handshake remove the
         // directory. A systemd-run still waiting on the manager has no reader.
         drop(keep_open);
-        let grace = Instant::now() + Duration::from_millis(250);
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if Instant::now() < grace => thread::sleep(Duration::from_millis(10)),
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
-                }
-            }
+        if wait_for_exit(&mut child, Instant::now() + Duration::from_millis(250)).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
         }
         return Err(supervisor_start_error(directory, error));
     }
@@ -495,11 +655,8 @@ fn spawn_ready_supervisor(
 }
 
 fn supervisor_start_error(directory: &Path, error: io::Error) -> StartError {
-    match fs::remove_dir_all(directory) {
+    match remove_runtime_directory(directory) {
         Ok(()) => process_error("desktop supervisor", error),
-        Err(cleanup) if cleanup.kind() == io::ErrorKind::NotFound => {
-            process_error("desktop supervisor", error)
-        }
         Err(cleanup) => process_error(
             "desktop supervisor",
             format!("{error}. Could not remove the runtime directory: {cleanup}"),
@@ -641,11 +798,6 @@ fn process_error(program: &'static str, error: impl std::fmt::Display) -> StartE
     }
 }
 
-fn output_geometry(ipc: &Path, deadline: Instant) -> Option<(u32, u32, f64)> {
-    let probe_deadline = deadline.min(Instant::now() + Duration::from_millis(250));
-    read_output_geometry(ipc, probe_deadline).ok().flatten()
-}
-
 fn check_accessibility(session_address: &str) -> zbus::Result<()> {
     let timeout = Duration::from_secs(5);
     let session = BusBuilder::address(session_address)?
@@ -669,7 +821,11 @@ fn check_accessibility(session_address: &str) -> zbus::Result<()> {
 mod tests {
     use std::{
         fs,
+        io::{BufRead, BufReader, Write},
+        os::unix::net::UnixListener,
+        path::Path,
         process::Command,
+        thread,
         time::{Duration, Instant},
     };
 
@@ -786,8 +942,14 @@ mod tests {
         // clean it up on EOF during its readiness handshake.
         let mut retry = Command::new("sh");
         let script = format!(
-            "printf() {{ command printf rea; }}\n{}",
-            include_str!("supervise.sh").replacen("    exit $?", "    : > \"$1\"\n    exit $?", 1,)
+            r#"proof=$3
+printf() {{ command printf rea; }}
+rm() {{
+    command rm "$@" || return
+    [ ! -e "$directory" ] && : > "$proof"
+}}
+{}"#,
+            include_str!("supervise.sh")
         );
         retry
             .args(["-c", &script, "_"])
@@ -798,6 +960,100 @@ mod tests {
             spawn_ready_supervisor(&mut retry, &directory, Duration::from_millis(250)).unwrap_err();
         assert!(!directory.exists());
         assert!(root.join("cleaned-on-eof").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn supervisor_spawn_failure_removes_the_runtime_directory() {
+        let root = nix::unistd::mkdtemp(&std::env::temp_dir().join("waldo-spawn-XXXXXX")).unwrap();
+        let directory = root.join("desktop");
+        let error = spawn_ready_supervisor(
+            &mut Command::new(root.join("missing-supervisor")),
+            &directory,
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        let removed = !directory.exists();
+        fs::remove_dir_all(root).unwrap();
+        assert!(removed, "startup left its runtime directory");
+        assert!(error.to_string().contains("No such file"), "{error}");
+    }
+
+    #[test]
+    fn a_rejected_niri_readiness_probe_reports_the_ipc_error_and_log() {
+        let directory =
+            nix::unistd::mkdtemp(&std::env::temp_dir().join("waldo-probe-XXXXXX")).unwrap();
+        let path = directory.join("niri.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let peer = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = String::new();
+            BufReader::new(&stream).read_line(&mut request).unwrap();
+            assert_eq!(request.trim(), r#""Outputs""#);
+            stream
+                .write_all(b"{\"Err\":\"output probe refused\"}\n")
+                .unwrap();
+        });
+        fs::write(directory.join("niri.log"), "compositor fixture diagnostic").unwrap();
+        let mut runtime = Runtime::new(directory.clone());
+        let error = runtime
+            .wait_for("niri", |runtime, deadline| {
+                runtime.output_geometry(&path, deadline)
+            })
+            .unwrap_err();
+        peer.join().unwrap();
+        fs::remove_dir_all(directory).unwrap();
+        let detail = error.to_string();
+        assert!(detail.contains("output probe refused"), "{detail}");
+        assert!(detail.contains("compositor fixture diagnostic"), "{detail}");
+    }
+
+    #[test]
+    #[ignore = "requires a systemd user manager with cgroup v2"]
+    fn a_dead_or_stalled_supervisor_leaves_no_scope_or_runtime_directory() {
+        use nix::{
+            sys::signal::{Signal, kill},
+            unistd::Pid,
+        };
+
+        let root =
+            nix::unistd::mkdtemp(&std::env::temp_dir().join("waldo-recover-XXXXXX")).unwrap();
+        for signal in [Signal::SIGKILL, Signal::SIGSTOP] {
+            let directory = root.join(format!("desktop-{signal}"));
+            let mut runtime = Runtime::new(directory.clone());
+            runtime.start_scope("sleep", ["60"]).unwrap();
+            runtime.start_scope_process().unwrap();
+
+            let group = fs::read_to_string(directory.join("scope-group")).unwrap();
+            let events = Path::new("/sys/fs/cgroup")
+                .join(group.trim().strip_prefix('/').unwrap())
+                .join("cgroup.events");
+            assert!(
+                fs::read_to_string(&events)
+                    .unwrap()
+                    .lines()
+                    .any(|line| line == "populated 1")
+            );
+
+            fs::remove_file(directory.join("scope-group")).unwrap();
+            let (supervisor, _) = runtime.supervisor.as_ref().unwrap();
+            kill(Pid::from_raw(supervisor.id().try_into().unwrap()), signal).unwrap();
+            let detail = runtime
+                .close_with_timeout(Duration::from_millis(200))
+                .unwrap();
+            assert!(detail.contains("supervisor"), "{detail}");
+            assert!(!directory.exists());
+            match fs::read_to_string(events) {
+                Ok(contents) => assert!(
+                    contents.lines().any(|line| line == "populated 0"),
+                    "{contents}"
+                ),
+                Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
+            }
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

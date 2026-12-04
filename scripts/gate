@@ -229,8 +229,8 @@ missing_programs() {
 }
 
 # Print what is missing. A failed probe is a gate error.
-private_desktop_bus_prerequisites() (
-    local names bus address pid
+private_desktop_manager_prerequisites() {
+    local names
     if [[ ! -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus" ]]; then
         printf 'systemd user bus socket unavailable'
         return 0
@@ -242,8 +242,11 @@ private_desktop_bus_prerequisites() (
     fi
     if [[ "$names" != *'"org.freedesktop.systemd1"'* ]]; then
         printf 'systemd user manager unavailable'
-        return 0
     fi
+}
+
+private_desktop_bus_prerequisites() (
+    local names bus address pid
     # Ask a disposable bus which services it can activate without
     # activating any of them or consulting the live session.
     if ! bus=$(bounded 10s dbus-daemon --session --fork --print-address=1 --print-pid=1); then
@@ -288,20 +291,28 @@ PYTHON
 }
 
 require_private_desktop_prerequisites() {
-    local missing
+    local missing result=0
     for missing in "$@"; do
         if [[ -n "$missing" ]]; then
             printf 'Required private desktop prerequisite: %s\n' "$missing" >&2
+            result=1
         fi
     done
-    [[ -z "$1" && -z "$2" ]]
+    return "$result"
 }
 
 test_private_desktops() {
-    local niri compositor bus gtk runtime gtk_runtime x11
+    local niri compositor manager bus gtk runtime gtk_runtime x11
     niri=$(missing_programs niri)
     compositor=$(missing_programs niri Xvfb)
-    bus=$(missing_programs dbus-daemon systemd-run systemctl busctl)
+    manager=$(missing_programs systemd-run systemctl busctl timeout)
+    if [[ -z "$manager" ]]; then
+        manager=$(private_desktop_manager_prerequisites) || return 1
+    fi
+    bus="$manager"
+    if [[ -z "$bus" ]]; then
+        bus=$(missing_programs dbus-daemon)
+    fi
     if [[ -z "$bus" ]]; then
         bus=$(private_desktop_bus_prerequisites) || return 1
     fi
@@ -317,14 +328,20 @@ test_private_desktops() {
         ! bounded 10s env -u DISPLAY xwayland-satellite :65535 --test-listenfd-support >/dev/null 2>&1; then
         x11="xwayland-satellite does not support on-demand activation"
     fi
+    local cgroup=
+    if [[ ! -f /sys/fs/cgroup/cgroup.controllers ]]; then
+        cgroup="no cgroup v2 hierarchy"
+    fi
     if [[ "${WALDO_GATE_REQUIRE_PRIVATE_DESKTOPS:-0}" == 1 ]]; then
-        stage "private desktop prerequisites" require_private_desktop_prerequisites "$gtk_runtime" "$x11"
+        stage "private desktop prerequisites" require_private_desktop_prerequisites "$gtk_runtime" "$x11" "$cgroup"
     fi
 
     test_with_prerequisites runtime::tests::the_nested_compositor_accepts_its_configuration \
         "$niri" -p waldo-private-desktop --lib
     test_with_prerequisites runtime::tests::the_accessibility_check_answers_either_way_and_leaves_nothing_behind \
         "$bus" -p waldo-private-desktop --lib
+    test_with_prerequisites runtime::tests::a_dead_or_stalled_supervisor_leaves_no_scope_or_runtime_directory \
+        "${manager:-$cgroup}" -p waldo-private-desktop --lib
     test_with_prerequisites x11_owner::tests::the_x_server_names_the_process_that_created_the_window \
         "$(missing_programs Xvfb)" -p waldo-accessibility --lib
     test_with_prerequisites independent_desktops_have_a_seat_output_and_buses_and_end_their_applications \
