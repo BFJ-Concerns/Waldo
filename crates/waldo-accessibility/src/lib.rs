@@ -1066,7 +1066,7 @@ impl Search {
 /// from at most [`MAX_TOP_LEVELS`] attempted reads, whether they succeed or
 /// not. An application or window that cannot be read, or that has gone, is
 /// counted in `search` and passed over, leaving the caller to judge what
-/// the gap hides; a failure of the bus is an error.
+/// the gap hides.
 fn top_levels(
     source: &dyn AccessibilitySource,
     application_roots: Vec<ObjectKey>,
@@ -2524,12 +2524,24 @@ mod tests {
             "none of the accessible windows of process 42 is shown to be the observed window",
         );
 
-        // With every size known, the unnamed window of the window's size is
-        // taken, and a window named otherwise never is.
-        let mut known = FakeDesktop::new();
-        known.application(":1.1", Some(42), &[("", large), ("Preferences", small)]);
-        known.unname(":1.1", 0);
-        assert_eq!(taken_window(&known, &window("Document")), "/window/0");
+        // Only a window whose title fits or is absent can compete by size.
+        let competing = |unnamed| {
+            let mut desktop = desktop(["", "Preferences"]);
+            desktop.unname(":1.1", 0);
+            if unnamed {
+                desktop.unname(":1.1", 1);
+            }
+            desktop
+        };
+        assert_not_found(
+            &snapshot_of(&competing(true), &window("Document")),
+            "none of the accessible windows of process 42 is shown to be the observed window",
+        );
+        assert_eq!(
+            taken_window(&competing(false), &window("Document")),
+            "/window/0"
+        );
+
         let mut named = FakeDesktop::new();
         named.application(
             ":1.1",

@@ -91,7 +91,7 @@ fn ask_server(
         .niri_x11_display()?
         .ok_or("Niri serves no X display")?;
     let (connection, screen) = deadline::connect(&display, X11_OWNER_TIMEOUT)?;
-    owner_on_server(&connection, screen, bridge, title, size)
+    owner_on_server(&connection, screen, bridge, title, size, |_| {})
 }
 
 /// The process owning the one X11 window on `connection`'s server that is
@@ -102,6 +102,7 @@ fn owner_on_server(
     bridge: u32,
     title: &str,
     size: Option<LogicalSize>,
+    after_attributes: impl FnOnce(&[Window]),
 ) -> Result<X11Owner, Box<dyn Error>> {
     if connection
         .extension_information(res::X11_EXTENSION_NAME)?
@@ -127,7 +128,7 @@ fn owner_on_server(
             "the desktop's X server holds more than the {MAX_X11_WINDOWS} top-level windows searched"
         )));
     }
-    let Some(windows) = viewable_windows(connection, &children)? else {
+    let Some(windows) = viewable_windows(connection, &children, after_attributes)? else {
         return Ok(X11Owner::Unknown(
             "an X11 window of the desktop's X server could not be read, and it may be the one that is the observed window"
                 .to_owned(),
@@ -182,6 +183,7 @@ struct X11Window {
 fn viewable_windows(
     connection: &RustConnection<impl Stream>,
     children: &[Window],
+    after_attributes: impl FnOnce(&[Window]),
 ) -> Result<Option<Vec<X11Window>>, Box<dyn Error>> {
     let net_wm_name = connection
         .intern_atom(false, b"_NET_WM_NAME")?
@@ -202,6 +204,7 @@ fn viewable_windows(
         }
     }
 
+    after_attributes(&viewable);
     let mut requests = Vec::new();
     for window in viewable {
         requests.push((
@@ -304,10 +307,15 @@ mod tests {
     use std::{
         env, fs,
         io::{BufRead as _, BufReader, Write as _},
-        os::unix::fs::symlink,
-        process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+        os::{fd::AsFd as _, unix::fs::symlink},
+        process::{Child, Command, Stdio},
+        time::{Duration, Instant},
     };
 
+    use nix::{
+        errno::Errno,
+        poll::{PollFd, PollFlags, PollTimeout, poll},
+    };
     use waldo_protocol::LogicalSize;
     use x11rb::{
         connection::Connection as _,
@@ -316,7 +324,7 @@ mod tests {
         wrapper::ConnectionExt as _,
     };
 
-    use super::{X11Owner, X11Window, identify, is_bridge, owner_on_server, viewable_windows};
+    use super::{X11Owner, X11Window, identify, is_bridge, owner_on_server};
 
     fn window(id: u32, title: &str, width: u16, height: u16) -> X11Window {
         X11Window {
@@ -423,7 +431,7 @@ mod tests {
         let size = |width, height| Some(LogicalSize { width, height });
         let owner = |title: &str, size| {
             let (connection, screen) = connect();
-            match owner_on_server(&connection, screen, bridge, title, size).unwrap() {
+            match owner_on_server(&connection, screen, bridge, title, size, |_| {}).unwrap() {
                 X11Owner::Process(pid) => Ok(pid),
                 X11Owner::Unknown(reason) => Err(reason),
                 X11Owner::NotBridged => unreachable!("the server is asked directly"),
@@ -443,26 +451,30 @@ mod tests {
         assert!(owner("Editor", size(300.0, 200.0)).is_err());
         drop(twin);
 
-        // A window that cannot be read may be the observed one, so the
-        // windows that were read show none to be the only match.
+        // The race happens after the server confirmed the decoy was
+        // viewable. Notes would otherwise be an unambiguous match.
         let (connection, screen) = connect();
-        let root = connection.setup().roots[screen].root;
-        let mut children = connection
-            .query_tree(root)
-            .unwrap()
-            .reply()
-            .unwrap()
-            .children;
-        assert!(viewable_windows(&connection, &children).unwrap().is_some());
-        children.push(connection.generate_id().unwrap());
-        assert!(viewable_windows(&connection, &children).unwrap().is_none());
+        let result = owner_on_server(&connection, screen, bridge, "Notes", None, |viewable| {
+            assert!(viewable.contains(&decoy.window));
+            connection
+                .destroy_window(decoy.window)
+                .unwrap()
+                .check()
+                .unwrap();
+        })
+        .unwrap();
+        let X11Owner::Unknown(reason) = result else {
+            panic!("a window lost after its attributes were read must prevent identification");
+        };
+        assert!(reason.contains("an X11 window of the desktop's X server could not be read"));
+        assert_eq!(owner("Notes", None), Ok(notes.pid()));
 
         // A healthy server can complete setup and still be out of time for
         // the search. A fresh deadline at the first query would find Notes.
         let short_budget = std::time::Duration::from_millis(500);
         let (expired, screen) = super::deadline::connect(&server.display, short_budget).unwrap();
         std::thread::sleep(short_budget);
-        assert!(owner_on_server(&expired, screen, bridge, "Notes", None).is_err());
+        assert!(owner_on_server(&expired, screen, bridge, "Notes", None, |_| {}).is_err());
 
         let (connection, screen) = connect();
         assert!(
@@ -472,7 +484,7 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        let error = match owner_on_server(&connection, screen, bridge, "Notes", None) {
+        let error = match owner_on_server(&connection, screen, bridge, "Notes", None, |_| {}) {
             Err(error) => error,
             Ok(_) => panic!("an unresponsive X server should time out"),
         };
@@ -500,15 +512,14 @@ mod tests {
                 .stdout(Stdio::piped())
                 .spawn()
                 .expect("Xvfb must be installed to run this test");
-            let mut number = String::new();
-            BufReader::new(process.stdout.take().unwrap())
-                .read_line(&mut number)
-                .unwrap();
-            assert!(!number.trim().is_empty(), "Xvfb did not report its display");
-            Self {
+            let mut stdout = BufReader::new(process.stdout.take().unwrap());
+            let mut server = Self {
                 process,
-                display: format!(":{}", number.trim()),
-            }
+                display: String::new(),
+            };
+            let number = wait_for_readiness(&mut stdout, |line| line.parse::<u16>().ok());
+            server.display = format!(":{number}");
+            server
         }
 
         /// A window held open by a process of its own until the returned
@@ -524,20 +535,50 @@ mod tests {
                 .stdout(Stdio::piped())
                 .spawn()
                 .unwrap();
-            let mut ready = String::new();
             let mut stdout = BufReader::new(process.stdout.take().unwrap());
-            while !ready.starts_with("ready") {
-                ready.clear();
-                assert_ne!(
-                    stdout.read_line(&mut ready).unwrap(),
-                    0,
-                    "the window holder exited"
-                );
+            let mut holder = WindowHolder { process, window: 0 };
+            holder.window = wait_for_readiness(&mut stdout, |line| {
+                line.strip_prefix("ready ")?.parse().ok()
+            });
+            holder
+        }
+    }
+
+    /// Reads fixture readiness through an absolute deadline, including when
+    /// the test harness prefixes output or a child writes a partial line.
+    fn wait_for_readiness<T>(
+        stdout: &mut BufReader<std::process::ChildStdout>,
+        parse: impl Fn(&str) -> Option<T>,
+    ) -> T {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut line = Vec::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "fixture readiness timed out");
+            if stdout.buffer().is_empty() {
+                let mut fds = [PollFd::new(stdout.get_ref().as_fd(), PollFlags::POLLIN)];
+                match poll(&mut fds, PollTimeout::try_from(remaining).unwrap()) {
+                    Ok(0) | Err(Errno::EINTR) => continue,
+                    Ok(_) => {}
+                    Err(error) => panic!("cannot read fixture readiness: {error}"),
+                }
             }
-            WindowHolder {
-                stdin: process.stdin.take(),
-                _stdout: stdout,
-                process,
+            let bytes = stdout.fill_buf().unwrap();
+            assert!(
+                !bytes.is_empty(),
+                "fixture exited before reporting readiness"
+            );
+            if let Some(newline) = bytes.iter().position(|byte| *byte == b'\n') {
+                line.extend_from_slice(&bytes[..newline]);
+                stdout.consume(newline + 1);
+                if let Some(ready) = parse(std::str::from_utf8(&line).unwrap()) {
+                    return ready;
+                }
+                line.clear();
+            } else {
+                let read = bytes.len();
+                line.extend_from_slice(bytes);
+                stdout.consume(read);
             }
         }
     }
@@ -551,10 +592,7 @@ mod tests {
 
     struct WindowHolder {
         process: Child,
-        stdin: Option<ChildStdin>,
-        /// Held so the holder's test harness can report without a broken
-        /// pipe.
-        _stdout: BufReader<ChildStdout>,
+        window: u32,
     }
 
     impl WindowHolder {
@@ -565,8 +603,7 @@ mod tests {
 
     impl Drop for WindowHolder {
         fn drop(&mut self) {
-            // Closing its input ends the holder, and its window with it.
-            drop(self.stdin.take());
+            let _ = self.process.kill();
             let _ = self.process.wait();
         }
     }
@@ -607,7 +644,8 @@ mod tests {
             .unwrap();
         connection.map_window(window).unwrap();
         connection.sync().unwrap();
-        println!("ready");
+        // The harness can begin a line with the test name.
+        println!("\nready {window}");
         std::io::stdout().flush().unwrap();
         let mut rest = String::new();
         while std::io::stdin().read_line(&mut rest).unwrap() > 0 {}
