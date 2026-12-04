@@ -585,42 +585,96 @@ mod tests {
 
     #[test]
     fn resize_uses_the_same_niri_connection_for_both_dimensions() {
+        let result = resize_with_height_reply(Some(b"{\"Ok\":\"Handled\"}\n"));
+        assert_eq!(result, Ok(ActionRoute::NiriIpc.into()));
+    }
+
+    #[test]
+    fn resize_reports_partial_execution_when_the_height_reply_is_rejected_or_lost() {
+        let rejected = resize_with_height_reply(Some(b"{\"Err\":\"height rejected\"}\n"));
+        assert!(matches!(
+            rejected,
+            Err(ActionExecutionFailure::Indeterminate { route: ActionRoute::NiriIpc, error })
+                if error.message.contains("height rejected")
+        ));
+        let lost = resize_with_height_reply(None);
+        assert!(matches!(
+            lost,
+            Err(ActionExecutionFailure::Indeterminate { route: ActionRoute::NiriIpc, error })
+                if error.message.contains("changed part of the requested window size")
+                    && error.message.contains("closed after dispatch")
+        ));
+    }
+
+    fn resize_with_height_reply(
+        height_reply: Option<&'static [u8]>,
+    ) -> Result<waldo_action::ActionExecution, ActionExecutionFailure> {
         use std::{
             fs,
-            io::{BufRead, BufReader, Write},
+            io::{BufRead, BufReader, ErrorKind, Write},
             os::unix::net::UnixListener,
+            sync::mpsc,
             thread,
-            time::Duration,
+            time::{Duration, Instant, SystemTime, UNIX_EPOCH},
         };
 
         use waldo_action::ActionExecutor;
 
-        let path = std::env::temp_dir().join(format!("waldo-resize-{}.sock", std::process::id()));
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("wr-{}-{nonce:x}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("niri.sock");
         let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
         let executor = super::NiriActionExecutor::new(super::DesktopEndpoints::new(
             Default::default(),
             path.clone(),
             String::new(),
         ));
+        let (finished, executor_done) = mpsc::channel::<()>();
         let peer = thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            // Once the width changes, the existing connection is the only
-            // route to Niri. A second connect would fail before setting height.
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break Some(stream),
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        if executor_done.try_recv() != Err(mpsc::TryRecvError::Empty)
+                            || Instant::now() >= deadline
+                        {
+                            break None;
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("could not accept Niri fixture connection: {error}"),
+                }
+            };
+            // A second connect must fail before the height request.
             drop(listener);
             fs::remove_file(path).unwrap();
+            fs::remove_dir(directory).unwrap();
+            let Some(stream) = stream else { return false };
             stream
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();
             let mut stream = BufReader::new(stream);
-            for expected in [
-                NiriAction::SetWindowWidth {
-                    id: Some(42),
-                    change: SizeChange::SetFixed(800),
-                },
-                NiriAction::SetWindowHeight {
-                    id: Some(42),
-                    change: SizeChange::SetFixed(600),
-                },
+            for (expected, reply) in [
+                (
+                    NiriAction::SetWindowWidth {
+                        id: Some(42),
+                        change: SizeChange::SetFixed(800),
+                    },
+                    Some(b"{\"Ok\":\"Handled\"}\n".as_slice()),
+                ),
+                (
+                    NiriAction::SetWindowHeight {
+                        id: Some(42),
+                        change: SizeChange::SetFixed(600),
+                    },
+                    height_reply,
+                ),
             ] {
                 let mut line = String::new();
                 stream.read_line(&mut line).unwrap();
@@ -628,11 +682,11 @@ mod tests {
                     line.trim(),
                     serde_json::to_string(&Request::Action(expected)).unwrap()
                 );
-                stream
-                    .get_mut()
-                    .write_all(b"{\"Ok\":\"Handled\"}\n")
-                    .unwrap();
+                if let Some(reply) = reply {
+                    stream.get_mut().write_all(reply).unwrap();
+                }
             }
+            true
         });
 
         let result = executor.execute(
@@ -642,8 +696,9 @@ mod tests {
             }),
             &test_token(),
         );
-        peer.join().unwrap();
-        assert_eq!(result, Ok(ActionRoute::NiriIpc.into()));
+        drop(finished);
+        assert!(peer.join().unwrap(), "resize never connected: {result:?}");
+        result
     }
 
     #[test]
