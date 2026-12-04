@@ -112,7 +112,9 @@ An observation and its identifier belong to the controller connection that
 requested it, so separate `waldo` invocations do not share one. `waldo act`
 therefore takes an observe document as well as the act document: it captures
 fresh grounding on its own connection and substitutes that observation's
-identifier before dispatch. For example, to click on a private desktop
+identifier before dispatch. A `frame_changed` wait or verification predicate
+that cites the batch's grounding uses the same fresh observation. References
+to a separate earlier frame cannot be replayed with a single observe document. For example, to click on a private desktop
 that `waldo desktops` lists as `DESKTOP_ID`, write `observe.json`:
 
 ```json
@@ -127,9 +129,9 @@ and `act.json`:
 
 `OUTPUT_NAME` is an output identifier from `waldo --desktop DESKTOP_ID query`,
 and the click position, in desktop-logical coordinates, must lie within that
-output. Write `0` as the `observation_id`, which must be an unsigned
-integer: `waldo act` replaces it with the identifier of the observation it
-takes. Then run:
+output. For a new batch, you can use `0` as the grounding ID in the batch
+and in any frame predicates that cite it. For a saved batch, keep the original
+IDs so `waldo act` can recognise references to its grounding. Then run:
 
 ```sh
 waldo --desktop DESKTOP_ID act act.json --observe observe.json

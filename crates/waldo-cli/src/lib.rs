@@ -14,10 +14,10 @@ use clap::{Parser, Subcommand};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use waldo_protocol::{
-    ActRequest, ClientId, ClientMessage, ConnectionId, DesktopId, DesktopSelector,
-    EndDesktopRequest, ErrorCode, HandoverRequest, LaunchEnvironment, ObserveRequest, OutputId,
-    PrepareLaunchRequest, ProtocolError, QueryRequest, RequestId, ServerMessage, SourceSelector,
-    StopRequest, decode_error_detail, published_schema,
+    ActRequest, Action, ClientId, ClientMessage, ConnectionId, DesktopId, DesktopSelector,
+    EndDesktopRequest, ErrorCode, HandoverRequest, LaunchEnvironment, ObservationId,
+    ObserveRequest, OutputId, Predicate, PrepareLaunchRequest, ProtocolError, QueryRequest,
+    RequestId, ServerMessage, SourceSelector, StopRequest, decode_error_detail, published_schema,
 };
 use waldo_socket::{PipelinedControllerClient, TransportError, default_socket_path};
 
@@ -64,7 +64,8 @@ pub enum Command {
     ///
     /// An observation belongs to the connection that made it, so the batch is
     /// grounded on the ObserveRequest document's observation, taken on this
-    /// invocation's connection; the document's own observation_id is replaced.
+    /// invocation's connection. Frame predicates citing the batch's
+    /// observation_id use the same fresh grounding.
     Act {
         /// JSON document path, or '-' for standard input.
         document: PathBuf,
@@ -253,7 +254,12 @@ pub async fn execute(arguments: Arguments) -> Result<Value, CliError> {
         let ServerMessage::Observed { observation, .. } = observed else {
             return Ok(serde_json::to_value(observed)?);
         };
-        request.observation_id = observation.id;
+        if let Err(error) = rebind_act_grounding(&mut request, observation.id) {
+            return Ok(serde_json::to_value(ServerMessage::Error {
+                request_id: Some(RequestId::new(3)),
+                error,
+            })?);
+        }
         let act_message = ClientMessage::Act {
             request_id: RequestId::new(3),
             request,
@@ -592,6 +598,39 @@ fn read_document<T: DeserializeOwned>(
         document = fs::read_to_string(path)?;
     }
     Ok(serde_json::from_str(&document))
+}
+
+/// A replay has one fresh baseline, corresponding to the batch's grounding.
+fn rebind_act_grounding(
+    request: &mut ActRequest,
+    fresh: ObservationId,
+) -> Result<(), ProtocolError> {
+    let saved = request.observation_id;
+    let waits = request
+        .actions
+        .iter_mut()
+        .filter_map(|action| match action {
+            Action::Wait { predicate, .. } => Some(predicate),
+            _ => None,
+        });
+    for predicate in waits.chain(&mut request.verification) {
+        if let Predicate::FrameChanged { from } = predicate {
+            if *from != saved {
+                return Err(ProtocolError {
+                    code: ErrorCode::StaleObservation,
+                    message: format!(
+                        "cannot replay frame observation {}: waldo act can only recreate the batch's grounding observation {}",
+                        from.get(),
+                        saved.get()
+                    ),
+                    retryable: false,
+                });
+            }
+            *from = fresh;
+        }
+    }
+    request.observation_id = fresh;
+    Ok(())
 }
 
 fn request_document<T: DeserializeOwned>(
