@@ -103,7 +103,7 @@ pub(crate) fn tools() -> Vec<Value> {
         tool::<StopRequest>(
             "stop",
             "Stop desktop control",
-            "Cancel the active Waldo batch, withdraw every act sent before this stop that has not begun, release held input state, and release the driving lease on every desktop this server is driving. A withdrawn act is answered with the error cancelled, marked not retryable, in a message that names the stop, and none of its actions runs; do not send it again as a retry. An act sent after the stop starts afresh: it takes the lease again, or is refused lease_held where another connection took the desktop first. Closes no application and ends no private desktop.",
+            "Cancel the active Waldo batch, withdraw every act sent before this stop that has not begun, release held input state, and release the driving lease on every desktop this server is driving. A withdrawn act is answered with the error cancelled, marked not retryable, in a message that names the stop, and none of its actions runs; do not send it again as a retry. An act sent after the stop starts afresh: it takes the lease again, or is refused lease_held where another connection drives the desktop, another connection's batch is still running there, or a lease on it is still being released. Closes no application and ends no private desktop.",
             false,
             false,
         ),
