@@ -25,7 +25,7 @@ fi
     systemd-run --user --scope --quiet --property=Delegate=yes \
         --property=TimeoutStopSec=5s --unit "$scope" \
         sh -c '
-            marker=$1
+            directory=$1
             shift
             group=
             while IFS=: read -r hierarchy controllers path; do
@@ -34,11 +34,12 @@ fi
                     break
                 fi
             done </proc/self/cgroup
-            printf "%s\n" "$group" >"$marker.tmp" &&
-                mv -- "$marker.tmp" "$marker" || exit 1
+            # Publish readiness only after the group record is complete.
+            printf "%s\n" "$group" >"$directory/scope-group" &&
+                : >"$directory/scope-ready" || exit 1
             exec "$@"
         ' \
-        _ "$directory/scope-ready" "$@" \
+        _ "$directory" "$@" \
         </dev/null >"$directory/scope-output" 2>"$directory/scope.log" &
     runner=$!
     wait "$runner"
@@ -70,7 +71,7 @@ done
 compositor=
 group=
 if [ "$startup_failed" = false ]; then
-    { read -r group <"$directory/scope-ready"; } 2>/dev/null
+    { read -r group <"$directory/scope-group"; } 2>/dev/null
     while read -r message value; do
         case $message in
         niri) compositor=$value ;;
@@ -114,6 +115,16 @@ if [ -n "$compositor" ] && running "$compositor" &&
     done
 fi
 
+scope_is_empty() {
+    while read -r key value; do
+        if [ "$key" = populated ]; then
+            [ "$value" = 0 ]
+            return
+        fi
+    done <"$1/cgroup.events"
+    return 1
+}
+
 stop_error=$(timeout --kill-after=1s 7s systemctl --user stop "$scope" 2>&1)
 status=$?
 # An empty scope may already have been unloaded after a failed start.
@@ -128,7 +139,7 @@ if [ "$status" -ne 0 ] && [ "$status" -ne 5 ]; then
                     printf '1' >"$group/cgroup.kill" || exit "$status"
                 tries=40
                 while [ -f "$group/cgroup.events" ] &&
-                    ! grep -qx 'populated 0' "$group/cgroup.events"; do
+                    ! scope_is_empty "$group" 2>/dev/null; do
                     [ "$tries" -gt 0 ] || exit "$status"
                     tries=$((tries - 1))
                     sleep 0.025

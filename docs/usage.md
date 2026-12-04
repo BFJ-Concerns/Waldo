@@ -439,9 +439,9 @@ reports which backends are available and, for each unavailable one, its
 - A private desktop runs Niri on an off-screen Xvfb display, with its own
   Wayland output of 1920 by 1080 pixels at scale 1, input seat, clipboard,
   D-Bus session bus and accessibility bus. It requires `niri`, `Xvfb`,
-  `dbus-daemon`, `systemd-run`, `systemctl` and `busctl` on `PATH`, a
-  running systemd user manager to contain the desktop's processes, and an
-  AT-SPI service that answers on a private session bus. Query's
+  `dbus-daemon`, `systemd-run`, `systemctl`, `busctl` and GNU `timeout` on
+  `PATH`, a running systemd user manager to contain the desktop's processes,
+  and an AT-SPI service that answers on a private session bus. Query's
   `private_desktop` capability reports what is missing. The controller
   checks the AT-SPI service when it starts and keeps the answer. A Query
   made once the kept answer is a minute old still reports it and starts a

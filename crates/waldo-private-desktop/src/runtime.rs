@@ -116,7 +116,12 @@ impl Runtime {
     fn start_scope_process(&mut self) -> Result<(), StartError> {
         self.tell_supervisor("start\n")?;
         let record = self.wait_for("desktop supervisor", |runtime, _| {
-            Ok(fs::read_to_string(runtime.directory.join("scope-ready")).ok())
+            if !runtime.directory.join("scope-ready").is_file() {
+                return Ok(None);
+            }
+            fs::read_to_string(runtime.directory.join("scope-group"))
+                .map(Some)
+                .map_err(|error| process_error("desktop supervisor", error))
         })?;
         let group = Path::new(record.trim_end());
         if group.is_absolute()
@@ -1022,7 +1027,7 @@ rm() {{
             runtime.start_scope("sleep", ["60"]).unwrap();
             runtime.start_scope_process().unwrap();
 
-            let group = fs::read_to_string(directory.join("scope-ready")).unwrap();
+            let group = fs::read_to_string(directory.join("scope-group")).unwrap();
             let events = Path::new("/sys/fs/cgroup")
                 .join(group.trim().strip_prefix('/').unwrap())
                 .join("cgroup.events");
@@ -1033,7 +1038,7 @@ rm() {{
                     .any(|line| line == "populated 1")
             );
 
-            fs::remove_file(directory.join("scope-ready")).unwrap();
+            fs::remove_file(directory.join("scope-group")).unwrap();
             let (supervisor, _) = runtime.supervisor.as_ref().unwrap();
             kill(Pid::from_raw(supervisor.id().try_into().unwrap()), signal).unwrap();
             let detail = runtime

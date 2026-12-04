@@ -299,7 +299,7 @@ test_private_desktops() {
     local niri compositor bus gtk runtime gtk_runtime x11
     niri=$(missing_programs niri)
     compositor=$(missing_programs niri Xvfb)
-    bus=$(missing_programs dbus-daemon systemd-run systemctl busctl)
+    bus=$(missing_programs dbus-daemon systemd-run systemctl busctl timeout)
     if [[ -z "$bus" ]]; then
         bus=$(private_desktop_bus_prerequisites) || return 1
     fi
