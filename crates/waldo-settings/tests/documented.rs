@@ -10,10 +10,8 @@
 use std::{collections::BTreeSet, fs, path::Path};
 
 fn repository_root() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("the settings crate lives at crates/waldo-settings")
+    // Cargo runs the test with the current package as its working directory.
+    Path::new("../..")
 }
 
 fn configuration_reference() -> String {
