@@ -253,6 +253,10 @@ test_private_desktops() {
         "$bus" -p waldo-private-desktop --lib
     test_with_prerequisites independent_desktops_have_a_seat_output_and_buses_and_end_their_applications \
         "$gtk_runtime" -p waldo-private-desktop --test nested
+    test_with_prerequisites a_read_keeps_completed_bytes_when_the_offer_is_withdrawn \
+        "$runtime" -p waldo-clipboard --test live_session
+    test_with_prerequisites tests::snapshot_reads_a_gtk_offer_within_its_deadline \
+        "$gtk_runtime" -p waldo-clipboard --lib
     test_with_prerequisites failed_start_removes_its_runtime_directory \
         "$runtime" -p waldo-private-desktop --test nested
     private_desktop_cleanup_test real_backends_address_three_nested_desktops_independently \

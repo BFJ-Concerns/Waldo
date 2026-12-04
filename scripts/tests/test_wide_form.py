@@ -2,26 +2,18 @@
 
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import unittest
+
+from fixture_window import require_fixture_window
 
 FIXTURES = Path(__file__).resolve().parents[2] / "crates/waldo-verification/fixtures"
 
 
 class WideFormTest(unittest.TestCase):
     def test_reviews_can_only_be_submitted_while_wide(self):
-        for program in ("Xvfb", "xvfb-run", "xauth"):
-            if shutil.which(program) is None:
-                self.skipTest(f"{program} is unavailable")
-        probe = subprocess.run(
-            [sys.executable, "-c", "import gi; gi.require_version('Gtk', '4.0')"],
-            capture_output=True, text=True, timeout=10,
-        )
-        if probe.returncode:
-            self.skipTest(f"GTK 4 for Python is unavailable: {probe.stderr.strip()}")
-
+        require_fixture_window(self)
         result = subprocess.run(
             ["xvfb-run", "-a", "-s", "-screen 0 1280x800x24", sys.executable,
              str(Path(__file__).resolve()), "--gtk-check"],
