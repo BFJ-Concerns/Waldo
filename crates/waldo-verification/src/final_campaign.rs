@@ -686,10 +686,12 @@ fn run_coherent_act(
     let template_path = options.corpus_directory.join("coherent-act.json");
     let mut request: Value = serde_json::from_slice(&fs::read(&template_path)?)?;
     request["observation_id"] = observation.id.into();
-    request["actions"][0]["position"] = point(targets.boundary_a);
-    request["actions"][1]["from"] = point(targets.drag_from);
-    request["actions"][1]["to"] = point(targets.drag_to);
-    request["actions"][2]["position"] = point(targets.entry);
+    request["actions"][0]["from"] = point(targets.drag_from);
+    request["actions"][0]["to"] = point(targets.drag_to);
+    request["actions"][1]["position"] = point(targets.entry);
+    // Leave the pointer here for the rest of the batch so the compositor
+    // and GTK can deliver this position without a later move replacing it.
+    request["actions"][2]["position"] = point(targets.boundary_a);
     let text = request["actions"][3]["text"]
         .as_str()
         .ok_or("the saved coherent-act document's fourth action types no text")?
@@ -738,10 +740,8 @@ fn run_coherent_act(
         )?;
         Err(error)
     })?;
-    let events = complete_fixture_events(&fs::read_to_string(&paths.events)?)?;
-    let events = events
-        .get(prior_events..)
-        .ok_or("GTK fixture event journal shrank during the coherent Act")?;
+    let (events, pointer_move_distinctive) =
+        wait_for_coherent_move(&paths.events, prior_events, targets)?;
     harness
         .evidence()
         .write_json("coherent-act/final-state.json", &state)?;
@@ -754,7 +754,7 @@ fn run_coherent_act(
     let evidence = CoherentActEvidence {
         saved_document,
         saved_document_sha256,
-        pointer_move_distinctive: standalone_move_seen(events, targets),
+        pointer_move_distinctive,
         drag_distinctive: state.counters.drags >= 1,
         click_distinctive: state.counters.entry_clicks >= 1,
         text_distinctive: state.text_sha256.as_deref() == Some(text_digest.as_str()),
@@ -778,26 +778,46 @@ fn run_coherent_act(
     Ok(evidence)
 }
 
+fn wait_for_coherent_move(
+    path: &Path,
+    prior_events: usize,
+    targets: LogicalTargets,
+) -> Result<(Vec<FixtureEvent>, bool), Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut events = complete_fixture_events(&fs::read_to_string(path)?)?;
+        if events.len() < prior_events {
+            return Err("GTK fixture event journal shrank during the coherent Act".into());
+        }
+        let seen = standalone_move_seen(&events[prior_events..], targets);
+        if seen || Instant::now() >= deadline {
+            return Ok((events.split_off(prior_events), seen));
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 /// GTK reports surface-local coordinates. Use the drag press as the origin
 /// for the expected offset to the standalone move, in fixture pixels.
 fn standalone_move_seen(events: &[FixtureEvent], targets: LogicalTargets) -> bool {
-    let Some(press_index) = events.iter().position(|event| {
-        event.control == "interaction-surface" && event.kind == "pointer_pressed"
-    }) else {
+    let mut events = events.iter();
+    let Some((press_x, press_y)) = events
+        .find(|event| event.control == "interaction-surface" && event.kind == "pointer_pressed")
+        .and_then(|press| press.x.zip(press.y))
+    else {
         return false;
     };
-    let press = &events[press_index];
-    let Some((press_x, press_y)) = press.x.zip(press.y) else {
+    if !events.any(|event| event.control == "text-entry" && event.kind == "pointer_pressed") {
         return false;
-    };
+    }
     let expected_x =
         press_x + (targets.boundary_a.0 - targets.drag_from.0) / targets.surface_scale.0;
     let expected_y =
         press_y + (targets.boundary_a.1 - targets.drag_from.1) / targets.surface_scale.1;
     // Allow for compositor and fixture rounding at the two positions.
-    events[..press_index].iter().any(|event| {
+    events.any(|event| {
         event.control == "interaction-surface"
-            && event.kind == "pointer_moved"
+            && matches!(event.kind.as_str(), "pointer_entered" | "pointer_moved")
             && event.x.zip(event.y).is_some_and(|(x, y)| {
                 (x - expected_x).abs() <= 3.0 && (y - expected_y).abs() <= 3.0
             })
@@ -1366,9 +1386,12 @@ mod sleep_defaults;
 mod targeting_tests {
     use image::{Rgba, RgbaImage};
 
-    use waldo_verification::{FixtureTargetGeometry, FixtureTargetRect};
+    use waldo_verification::{
+        CONFORMANCE_SCHEMA_VERSION, DisplayRoute, FixtureEvent, FixtureTargetGeometry,
+        FixtureTargetRect, FixtureToolkit,
+    };
 
-    use super::{surface_region, targets};
+    use super::{standalone_move_seen, surface_region, targets};
     use crate::outside_in::ToolObservation;
 
     fn rect(x: f64, y: f64, width: f64, height: f64) -> FixtureTargetRect {
@@ -1410,6 +1433,52 @@ mod targeting_tests {
         assert_eq!(region, (50, 20, 249, 119));
         assert_eq!(planned.entry, (1298.0, 790.0));
         assert_eq!(planned.centre, (1298.0, 638.0));
+    }
+
+    #[test]
+    fn only_a_surface_position_at_the_target_after_the_entry_click_proves_the_move() {
+        let observation = observed_window();
+        let region = surface_region(&observation, 0).unwrap();
+        let geometry = FixtureTargetGeometry {
+            surface: rect(10.0, 10.0, 200.0, 100.0),
+            entry: rect(10.0, 120.0, 200.0, 30.0),
+        };
+        let planned = targets(&observation, region, &geometry).unwrap();
+        let event = |kind: &str, control: &str, x, y| FixtureEvent {
+            schema_version: CONFORMANCE_SCHEMA_VERSION,
+            fixture_version: "test".to_owned(),
+            toolkit: FixtureToolkit::Gtk,
+            display_route: DisplayRoute::NativeWayland,
+            seed: 0,
+            sequence: 0,
+            recorded_at_unix_ns: 0,
+            kind: kind.to_owned(),
+            control: control.to_owned(),
+            x,
+            y,
+            button: None,
+            horizontal_delta: None,
+            vertical_delta: None,
+            physical_key: None,
+            logical_key_sha256: None,
+            modifiers: Vec::new(),
+            text_length: None,
+            text_sha256: None,
+        };
+        let surface = "interaction-surface";
+        let mut journal = vec![
+            event("pointer_pressed", surface, Some(66.0), Some(49.0)),
+            event("pointer_moved", surface, Some(5.0), Some(5.0)),
+            event("pointer_pressed", "text-entry", None, None),
+            event("pointer_entered", surface, Some(70.0), Some(50.0)),
+        ];
+        assert!(!standalone_move_seen(&journal, planned));
+
+        journal.push(event("pointer_entered", surface, Some(5.0), Some(5.0)));
+        assert!(standalone_move_seen(&journal, planned));
+
+        journal.last_mut().unwrap().kind = "pointer_moved".to_owned();
+        assert!(standalone_move_seen(&journal, planned));
     }
 
     #[test]
