@@ -6,7 +6,7 @@ use std::{
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
-        mpsc::sync_channel,
+        mpsc::{Receiver, Sender, SyncSender, channel, sync_channel},
     },
     thread,
     time::{Duration, Instant},
@@ -260,8 +260,18 @@ enum DataControlDevice {
 
 /// Empties the clipboard on `seat`, so that it offers nothing.
 pub(crate) fn clear(seat: &Seat) -> Result<(), ProtocolError> {
+    clear_if(seat, |_| Ok(true))
+}
+
+pub(crate) fn clear_if(
+    seat: &Seat,
+    before_claim: impl FnOnce(Instant) -> Result<bool, ProtocolError>,
+) -> Result<(), ProtocolError> {
     let deadline = Instant::now() + SNAPSHOT_TIMEOUT;
     let (mut discovered, device) = open_device(seat, deadline, "open clipboard to clear it", None)?;
+    if !before_claim(deadline)? {
+        return Ok(());
+    }
     match device {
         DataControlDevice::Ext(device) => device.set_selection(None),
         DataControlDevice::Wlr(device) => device.set_selection(None),
@@ -455,7 +465,19 @@ pub(crate) fn publish(
     seat: &Seat,
     representations: Vec<(String, Vec<u8>)>,
 ) -> Result<Publication, ProtocolError> {
-    publish_offer(seat, representations, false, |_| Ok(()))
+    publish_offer(seat, representations, false, |_| Ok(true))?
+        .ok_or_else(|| ProtocolError::internal("unguarded clipboard publication was skipped"))
+}
+
+/// Restores an offer only if the temporary source still owns the clipboard.
+pub(crate) fn publish_if_owned(
+    seat: &Seat,
+    representations: Representations,
+    owner: Publication,
+) -> Result<Option<Publication>, ProtocolError> {
+    publish_offer(seat, representations, false, move |deadline| {
+        owner.owns_selection(deadline)
+    })
 }
 
 /// Serves every reader while the paste holds its publication handle.
@@ -472,7 +494,10 @@ pub(crate) fn publish_temporary(
         selection.confirm(deadline, &cancellation)?;
         require_not_cancelled(Some(&cancellation))?;
         marking.store(true, Ordering::Release);
-        Ok(())
+        Ok(true)
+    })
+    .and_then(|publication| {
+        publication.ok_or_else(|| ProtocolError::internal("temporary publication was skipped"))
     })
     .map_err(|error| (error, attempted.load(Ordering::Acquire)))
 }
@@ -481,18 +506,22 @@ fn publish_offer(
     seat: &Seat,
     representations: Representations,
     temporary: bool,
-    before_claim: impl FnOnce(Instant) -> Result<(), ProtocolError> + Send + 'static,
-) -> Result<Publication, ProtocolError> {
+    before_claim: impl FnOnce(Instant) -> Result<bool, ProtocolError> + Send + 'static,
+) -> Result<Option<Publication>, ProtocolError> {
     let seat = seat.clone();
+    let (probe_tx, probe_rx) = channel();
     let publication = Publication {
         failure: Arc::new(Mutex::new(None)),
         transferred: Arc::new(AtomicBool::new(false)),
+        selection_lost: Arc::new(AtomicBool::new(false)),
         scope: temporary.then(|| Arc::new(())),
+        probe: temporary.then_some(probe_tx),
     };
     let scope = publication.scope.as_ref().map(Arc::downgrade);
     let failure = Arc::clone(&publication.failure);
     let transferred = Arc::clone(&publication.transferred);
-    coordinate_publication(
+    let selection_lost = Arc::clone(&publication.selection_lost);
+    let claimed = coordinate_publication(
         SNAPSHOT_TIMEOUT,
         move |deadline| {
             prepare_publication(
@@ -500,31 +529,35 @@ fn publish_offer(
                 OfferState {
                     publication: representations,
                     transferred: Some(transferred),
+                    selection_lost: Some(selection_lost),
                     ..OfferState::default()
                 },
                 deadline,
+                temporary,
                 before_claim,
             )
         },
-        move |(mut queue, mut state)| {
-            if let Err(error) = serve_owned_publication(&mut queue, &mut state, scope.as_ref()) {
+        move |mut discovered| {
+            if let Err(error) =
+                serve_owned_publication(&mut discovered, scope.as_ref(), &probe_rx, &failure)
+            {
                 *failure
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
             }
         },
     )?;
-    Ok(publication)
+    Ok(claimed.then_some(publication))
 }
 
 fn coordinate_publication<T, Prepare, Serve>(
     timeout: Duration,
     prepare: Prepare,
     serve: Serve,
-) -> Result<(), ProtocolError>
+) -> Result<bool, ProtocolError>
 where
     T: Send + 'static,
-    Prepare: FnOnce(Instant) -> Result<T, ProtocolError> + Send + 'static,
+    Prepare: FnOnce(Instant) -> Result<Option<T>, ProtocolError> + Send + 'static,
     Serve: FnOnce(T) + Send + 'static,
 {
     let deadline = Instant::now() + timeout;
@@ -532,7 +565,10 @@ where
     let (accept_tx, accept_rx) = sync_channel(0);
     let worker = thread::spawn(move || match prepare(deadline) {
         Ok(prepared) => {
-            if ready_tx.send(Ok(())).is_ok() && accept_rx.recv().is_ok() {
+            if ready_tx.send(Ok(prepared.is_some())).is_ok()
+                && accept_rx.recv().is_ok()
+                && let Some(prepared) = prepared
+            {
                 serve(prepared);
             }
         }
@@ -542,7 +578,7 @@ where
     });
     let remaining = deadline.saturating_duration_since(Instant::now());
     match ready_rx.recv_timeout(remaining) {
-        Ok(Ok(())) => {
+        Ok(Ok(claimed)) => {
             if accept_tx.send(()).is_err() {
                 worker.join().map_err(|_| {
                     ProtocolError::backend_failure(
@@ -556,7 +592,7 @@ where
                 ));
             }
             drop(worker);
-            Ok(())
+            Ok(claimed)
         }
         Ok(Err(error)) => {
             drop(accept_tx);
@@ -589,6 +625,14 @@ pub(crate) struct Publication {
     failure: Arc<Mutex<Option<ProtocolError>>>,
     transferred: Arc<AtomicBool>,
     scope: Option<Arc<()>>,
+    selection_lost: Arc<AtomicBool>,
+    probe: Option<Sender<OwnershipProbe>>,
+}
+
+#[derive(Debug)]
+struct OwnershipProbe {
+    deadline: Instant,
+    answer: SyncSender<Result<bool, ProtocolError>>,
 }
 
 impl Publication {
@@ -604,6 +648,47 @@ impl Publication {
             .clone()
     }
 
+    /// Synchronises with the compositor on the source's connection, so
+    /// a cancellation queued at the worker is observed before dispatch.
+    pub(crate) fn owns_selection(&self, deadline: Instant) -> Result<bool, ProtocolError> {
+        let lost = || self.selection_lost.load(Ordering::Acquire);
+        if lost() {
+            return Ok(false);
+        }
+        let probe = self.probe.as_ref().ok_or_else(|| {
+            ProtocolError::internal("clipboard ownership check requires a temporary publication")
+        })?;
+        let (answer, result) = sync_channel(1);
+        if probe.send(OwnershipProbe { deadline, answer }).is_ok()
+            && let Ok(result) =
+                result.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            return if lost() { Ok(false) } else { result };
+        }
+        if lost() {
+            return Ok(false);
+        }
+        Err(self.failure().unwrap_or_else(|| {
+            ProtocolError::backend_failure(
+                "could not confirm ownership of the temporary clipboard offer",
+                true,
+            )
+        }))
+    }
+
+    pub(crate) fn confirm_temporary(&self) -> Result<(), ProtocolError> {
+        if self.owns_selection(Instant::now() + SNAPSHOT_TIMEOUT)? {
+            if let Some(error) = self.failure() {
+                return Err(error);
+            }
+            return Ok(());
+        }
+        Err(ProtocolError::backend_failure(
+            "clipboard ownership changed before paste dispatch",
+            true,
+        ))
+    }
+
     pub(crate) fn is_temporary(&self) -> bool {
         self.scope.is_some()
     }
@@ -614,45 +699,66 @@ impl Publication {
             failure: Arc::new(Mutex::new(Some(error))),
             transferred: Arc::new(AtomicBool::new(false)),
             scope: None,
+            selection_lost: Arc::default(),
+            probe: None,
         }
     }
 }
 
 fn serve_owned_publication(
-    queue: &mut EventQueue<OfferState>,
-    state: &mut OfferState,
+    discovered: &mut Discovered,
     scope: Option<&Weak<()>>,
+    probes: &Receiver<OwnershipProbe>,
+    failure: &Mutex<Option<ProtocolError>>,
 ) -> Result<(), ProtocolError> {
     let poll_interval = if scope.is_some() {
-        Duration::from_millis(100)
+        Duration::from_millis(10)
     } else {
         Duration::from_secs(1)
     };
     loop {
-        // A failure recorded while preparing, or by the last dispatch, ends
-        // serving with that failure even when it also cancelled the offer.
-        if let Some(error) = state.publication_failure.take() {
-            return Err(error);
+        if let Some(error) = discovered.state.publication_failure.take() {
+            if scope.is_none() {
+                return Err(error);
+            }
+            // Keep the source available for a guarded restoration.
+            *failure
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
         }
-        if state.publication_cancelled || scope.is_some_and(|scope| scope.strong_count() == 0) {
+        if discovered.state.publication_cancelled
+            || scope.is_some_and(|scope| scope.strong_count() == 0)
+        {
             return Ok(());
         }
-        let dispatched = queue.dispatch_pending(state).map_err(|error| {
-            ProtocolError::backend_failure(
-                format!("serve ordered clipboard publication: dispatch events: {error}"),
-                true,
-            )
-        })?;
+        if let Ok(probe) = probes.try_recv() {
+            let operation = "confirm ownership of the temporary clipboard offer";
+            let result = discovered
+                .roundtrip(probe.deadline, operation, None)
+                .and_then(|()| discovered.require_live_device(operation))
+                .map(|()| !discovered.state.publication_cancelled);
+            let _ = probe.answer.send(result);
+            continue;
+        }
+        let dispatched = discovered
+            .queue
+            .dispatch_pending(&mut discovered.state)
+            .map_err(|error| {
+                ProtocolError::backend_failure(
+                    format!("serve ordered clipboard publication: dispatch events: {error}"),
+                    true,
+                )
+            })?;
         if dispatched > 0 {
             continue;
         }
-        queue.flush().map_err(|error| {
+        discovered.queue.flush().map_err(|error| {
             ProtocolError::backend_failure(
                 format!("serve ordered clipboard publication: flush requests: {error}"),
                 true,
             )
         })?;
-        let Some(read_guard) = queue.prepare_read() else {
+        let Some(read_guard) = discovered.queue.prepare_read() else {
             thread::sleep(Duration::from_millis(1));
             continue;
         };
@@ -706,8 +812,9 @@ fn prepare_publication(
     seat: &Seat,
     state: OfferState,
     deadline: Instant,
-    before_claim: impl FnOnce(Instant) -> Result<(), ProtocolError>,
-) -> Result<(EventQueue<OfferState>, OfferState), ProtocolError> {
+    temporary: bool,
+    before_claim: impl FnOnce(Instant) -> Result<bool, ProtocolError>,
+) -> Result<Option<Discovered>, ProtocolError> {
     let mut discovered = discover(
         &seat.endpoints,
         state,
@@ -730,7 +837,9 @@ fn prepare_publication(
             }
             let device = manager.get_data_device(&seat, &qh, ());
             require_deadline(deadline, "claim ordered clipboard publication")?;
-            before_claim(deadline)?;
+            if !before_claim(deadline)? {
+                return Ok(None);
+            }
             device.set_selection(Some(&source));
             discovered.state.owned_source = Some(ClipboardSource::Ext { _proxy: source });
         }
@@ -741,7 +850,9 @@ fn prepare_publication(
             }
             let device = manager.get_data_device(&seat, &qh, ());
             require_deadline(deadline, "claim ordered clipboard publication")?;
-            before_claim(deadline)?;
+            if !before_claim(deadline)? {
+                return Ok(None);
+            }
             device.set_selection(Some(&source));
             discovered.state.owned_source = Some(ClipboardSource::Wlr { _proxy: source });
         }
@@ -753,12 +864,12 @@ fn prepare_publication(
     }
     discovered.roundtrip(deadline, "acknowledge ordered clipboard publication", None)?;
     discovered.require_live_device("acknowledge ordered clipboard publication")?;
-    // A consumer may already have requested the offer during that roundtrip;
-    // its failure must refuse the publication rather than wait for serving.
-    if let Some(error) = discovered.state.publication_failure.take() {
+    // A temporary source stays available for guarded restoration even if
+    // an early consumer failed. Its worker reports that failure before dispatch.
+    if !temporary && let Some(error) = discovered.state.publication_failure.take() {
         return Err(error);
     }
-    Ok((discovered.queue, discovered.state))
+    Ok(Some(discovered))
 }
 
 fn require_deadline(deadline: Instant, operation: &str) -> Result<(), ProtocolError> {
@@ -773,6 +884,13 @@ fn require_deadline(deadline: Instant, operation: &str) -> Result<(), ProtocolEr
 }
 
 impl OfferState {
+    fn record_lost_selection(&mut self) {
+        self.publication_cancelled = true;
+        if let Some(lost) = &self.selection_lost {
+            lost.store(true, Ordering::Release);
+        }
+    }
+
     fn record_completed_transfer(&self) {
         if let Some(transferred) = &self.transferred {
             transferred.store(true, Ordering::Release);
@@ -799,6 +917,7 @@ struct OfferState {
     publication: Vec<(String, Vec<u8>)>,
     owned_source: Option<ClipboardSource>,
     publication_cancelled: bool,
+    selection_lost: Option<Arc<AtomicBool>>,
     publication_failure: Option<ProtocolError>,
     transferred: Option<Arc<AtomicBool>>,
     device_finished: bool,
@@ -1052,13 +1171,12 @@ impl Dispatch<ZwlrDataControlSourceV1, ()> for OfferState {
                     Ok(Transfer::Abandoned) => {}
                     Err(error) => {
                         state.publication_failure = Some(error);
-                        state.publication_cancelled = true;
                     }
                 }
             }
             zwlr_data_control_source_v1::Event::Cancelled => {
                 proxy.destroy();
-                state.publication_cancelled = true;
+                state.record_lost_selection();
             }
             _ => {}
         }
@@ -1081,13 +1199,12 @@ impl Dispatch<ExtDataControlSourceV1, ()> for OfferState {
                     Ok(Transfer::Abandoned) => {}
                     Err(error) => {
                         state.publication_failure = Some(error);
-                        state.publication_cancelled = true;
                     }
                 }
             }
             ext_data_control_source_v1::Event::Cancelled => {
                 proxy.destroy();
-                state.publication_cancelled = true;
+                state.record_lost_selection();
             }
             _ => {}
         }
@@ -1366,7 +1483,7 @@ mod tests {
                 );
                 prepare_claimed.store(true, Ordering::Release);
                 prepare_owned.store(true, Ordering::Release);
-                Ok(FakeOwnership(prepare_owned))
+                Ok(Some(FakeOwnership(prepare_owned)))
             },
             move |_ownership| serve_called.store(true, Ordering::Release),
         )

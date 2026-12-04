@@ -656,6 +656,7 @@ impl McpServer {
             .as_ref()
             .is_none_or(PipelinedControllerClient::has_failed)
         {
+            // Drop the failed connection before awaiting the replacement.
             *controller = None;
             *controller = Some(
                 PipelinedControllerClient::connect(
