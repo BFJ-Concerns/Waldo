@@ -881,6 +881,14 @@ fn find_window_tree(
     }
 
     let candidates = top_levels(source, roots, &mut search)?;
+    // A window that was not read may carry the title or size that the
+    // chosen one shares, so a search cut short at its bound shows no window
+    // to be the observed one.
+    if search.cut_short() {
+        return Ok(Err(search.explain(format!(
+            "the search stopped at its bound, so no accessible window of process {owner} can be shown to be the only one that is the observed window"
+        ))));
+    }
     Ok(
         select_window_root(candidates, window.title.as_deref(), size)
             .map_err(|not_found| search.explain(not_found.reason(owner))),
@@ -910,6 +918,12 @@ struct Search {
 }
 
 impl Search {
+    /// Whether the search stopped at a bound with applications or windows
+    /// it did not read.
+    fn cut_short(&self) -> bool {
+        self.beyond_bound > 0 || self.top_levels_bounded
+    }
+
     /// The reason a tree was not found, with what the search passed over.
     fn explain(&self, reason: String) -> String {
         let mut explained = reason;
@@ -934,16 +948,18 @@ impl Search {
     }
 }
 
-/// The top-level windows of the given AT-SPI applications, as read now, at
-/// most [`MAX_TOP_LEVELS`] of them. An application or window that cannot be
-/// read is counted in `search` and passed over; a failure of the bus is an
-/// error, since it would hide every application alike.
+/// The top-level windows of the given AT-SPI applications, as read now,
+/// from at most [`MAX_TOP_LEVELS`] attempted reads, whether they succeed or
+/// not. An application or window that cannot be read is counted in `search`
+/// and passed over; a failure of the bus is an error, since it would hide
+/// every application alike.
 fn top_levels(
     source: &dyn AccessibilitySource,
     application_roots: Vec<ObjectKey>,
     search: &mut Search,
 ) -> Result<Vec<(ObjectKey, RawNode)>, ProtocolError> {
     let mut top_levels = Vec::new();
+    let mut attempted = 0;
     for application_root in application_roots {
         let application = match source.read(&application_root) {
             Ok(application) => application,
@@ -954,10 +970,11 @@ fn top_levels(
             }
         };
         for child in application.children {
-            if top_levels.len() == MAX_TOP_LEVELS {
+            if attempted == MAX_TOP_LEVELS {
                 search.top_levels_bounded = true;
                 return Ok(top_levels);
             }
+            attempted += 1;
             match source.read(&child) {
                 Ok(raw) => top_levels.push((child, raw)),
                 Err(ReadError::Gone) => {}
@@ -1892,6 +1909,14 @@ mod tests {
             self.applications.push((root, pid));
         }
 
+        fn fail_reading_windows(&mut self, bus: &str) {
+            for (key, object) in &mut self.objects {
+                if key.name == bus && key.path.starts_with("/window/") {
+                    *object = None;
+                }
+            }
+        }
+
         fn fail_reading(&mut self, bus: &str) {
             self.objects.insert(
                 ObjectKey {
@@ -2147,6 +2172,47 @@ mod tests {
         assert!(snapshot.limitations[0].contains("windows beyond the first 64"));
         assert_eq!(desktop.process_lookups.get(), MAX_APPLICATIONS);
         assert_eq!(desktop.reads.get(), 1 + MAX_TOP_LEVELS);
+    }
+
+    #[test]
+    fn window_reads_that_fail_count_against_the_bound() {
+        let bounds = rect(0.0, 0.0, 300.0, 200.0);
+        let mut desktop = FakeDesktop::new();
+        let windows: Vec<(&str, LogicalRect)> = vec![("Untitled", bounds); 1000];
+        desktop.application(":1.1", Some(42), &windows);
+        desktop.fail_reading_windows(":1.1");
+
+        let snapshot = snapshot_of(&desktop, &observed(42, Some("Editor"), Some(bounds)));
+
+        assert_not_found(&snapshot, "windows beyond the first 64");
+        assert_eq!(desktop.reads.get(), 1 + MAX_TOP_LEVELS);
+    }
+
+    #[test]
+    fn a_title_is_not_taken_as_unique_from_a_search_cut_short() {
+        let bounds = rect(0.0, 0.0, 300.0, 200.0);
+        let mut desktop = FakeDesktop::new();
+        // The second window carrying the title lies beyond the bound.
+        let mut windows: Vec<(&str, LogicalRect)> = vec![("Untitled", bounds); MAX_TOP_LEVELS + 1];
+        windows[0].0 = "Editor";
+        windows[MAX_TOP_LEVELS].0 = "Editor";
+        desktop.application(":1.1", Some(42), &windows);
+
+        let snapshot = snapshot_of(&desktop, &observed(42, Some("Editor"), Some(bounds)));
+
+        assert_not_found(
+            &snapshot,
+            "the search stopped at its bound, so no accessible window of process 42 can be shown",
+        );
+
+        // Within the bound, the same title is unique and taken.
+        desktop.applications.clear();
+        desktop.objects.clear();
+        desktop.application(":1.1", Some(42), &windows[..MAX_TOP_LEVELS]);
+        assert_eq!(
+            taken_window(&desktop, &observed(42, Some("Editor"), Some(bounds))),
+            "/window/0"
+        );
     }
 
     #[test]
