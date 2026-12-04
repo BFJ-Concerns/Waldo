@@ -53,14 +53,23 @@ program that took it.
 
 Where Waldo cannot then show that the clipboard is still its own, it puts
 nothing back, because that could replace what another program has put
-there. It withdraws the paste's offer instead, so the pasted text does not
-stay on the clipboard after the lease: a clipboard that still held the
-offer is left empty, and one another program took keeps that program's
-contents. Waldo discards what it had saved to put back, and discards as
-well any clipboard a `clipboard_preserve` was keeping for the lease. The
-Stop's `cleanup_limitation` says so; tell the operator that what the
-clipboard held before the paste was not put back. The next lease can write
-to the clipboard and preserve it again.
+there. It withdraws the paste's offer instead, by closing the connection it
+served the offer from, which leaves alone what another program has put on
+the clipboard. Waldo discards what it had saved to put back, and discards
+as well any clipboard a `clipboard_preserve` was keeping for the lease.
+The next lease can write to the clipboard and preserve it again.
+
+The Stop's `cleanup_limitation` says that the earlier clipboard was not put
+back and what was discarded. It does not show what the clipboard holds
+now. Waldo closes its connection and does not wait for the compositor to
+drop the offer, nor read the clipboard afterwards: a clipboard that still
+held the offer should come to hold nothing, and the Stop can return before
+it does. Where the limitation also names a failure to withdraw the
+temporary offer, the connection could not be closed, and the pasted text
+may still be on the clipboard. So tell the operator what the limitation
+says, that what the clipboard held before the paste was not put back, and
+that Waldo tried to take the pasted text off the clipboard without
+confirming that it had gone. Do not report the clipboard as empty.
 
 A restoration during the paste that failed for a cause that can pass is
 tried again as the lease ends. Until a try succeeds, or Waldo gives the
