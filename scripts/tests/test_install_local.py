@@ -19,6 +19,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+import zlib
 
 REPO = Path(__file__).resolve().parents[2]
 # The binaries Cargo just built: under CARGO_TARGET_DIR when it is set, as
@@ -74,7 +75,18 @@ def result_event(text):
     return {"type": "result", "subtype": "success", "is_error": False, "result": text}
 
 
-PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+def png_bytes(width=4, height=2):
+    """A complete PNG of a red image, as an Observe screenshot would be."""
+    def chunk(kind, data):
+        return (len(data).to_bytes(4, "big") + kind + data
+                + (zlib.crc32(kind + data) & 0xFFFFFFFF).to_bytes(4, "big"))
+    header = width.to_bytes(4, "big") + height.to_bytes(4, "big") + bytes((8, 2, 0, 0, 0))
+    rows = b"".join(b"\x00" + b"\xff\x00\x00" * width for _ in range(height))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows))
+            + chunk(b"IEND", b""))
+
+
+PNG_BYTES = png_bytes()
 
 
 def agy_tool_step(index, tool, output, state="DONE"):
@@ -103,11 +115,15 @@ def agy_result(text):
 
 # The Antigravity CLI as the entry point drives it: --version, plugin install
 # of a directory into $HOME/.gemini/config/plugins, plugin list --json, and a
-# print-mode turn whose Observe image is saved beside its conversation.
-# FAIL_PROBE=agy fails --version; agy-proof makes the turn observe another
-# desktop.
+# print-mode turn whose Observe image is saved beside its conversation. The
+# turn is refused unless it is asked for stream-json, a sandboxed terminal and
+# settings that allow Query and Observe and deny Act and Stop. FAIL_PROBE=agy
+# fails --version; agy-proof makes the turn observe another desktop. Every
+# invocation is logged to $ENTRY/calls.
 AGY_STUB = '''import json, os, pathlib, shutil, sys
 args = sys.argv[1:]
+with open(pathlib.Path(os.environ["ENTRY"]) / "calls", "a") as log:
+    print("agy " + " ".join(args[:2] if args[:1] == ["plugin"] else args[:1]), file=log)
 home = pathlib.Path(os.environ["HOME"]) / ".gemini"
 installed = home / "config/plugins/waldo"
 probe = os.environ.get("FAIL_PROBE")
@@ -121,9 +137,16 @@ elif args[:2] == ["plugin", "list"]:
     print(json.dumps([{"name": "waldo", "enabled": True, "version": manifest["version"],
                        "source": "antigravity", "path": str(installed)}]))
 elif args[0] == "-p":
+    def value(flag):
+        return args[args.index(flag) + 1] if flag in args[:-1] else None
+    settings = json.loads(value("--settings") or "{}").get("permissions", {})
+    if (value("--output-format") != "stream-json" or "--sandbox" not in args
+            or not {"mcp(waldo_waldo/query)", "mcp(waldo_waldo/observe)"} <= set(settings.get("allow", []))
+            or not {"mcp(waldo_waldo/act)", "mcp(waldo_waldo/stop)"} <= set(settings.get("deny", []))):
+        sys.exit(65)
     media = home / "antigravity-cli/brain/c/media_0.png"
     media.parent.mkdir(parents=True, exist_ok=True)
-    media.write_bytes(b"\\x89PNG\\r\\n\\x1a\\n" + bytes(16))
+    media.write_bytes(bytes.fromhex("PNG_HEX"))
     desktop = int(os.environ["LIVE_DESKTOP_ID"]) + (1 if probe == "agy-proof" else 0)
     observed = {"type": "observed", "observation": {"id": 1, "desktop_id": desktop,
                                                      "image": {"delivered_as_content": True}}}
@@ -135,6 +158,47 @@ elif args[0] == "-p":
         {"event": "result", "result": {"status": "SUCCESS", "response": "MCP_IMAGE_PROOF_OK"}},
     ):
         print(json.dumps(event))
+else:
+    sys.exit(64)
+'''.replace("PNG_HEX", PNG_BYTES.hex())
+
+
+# The Codex CLI as the entry point drives it: --version, plugin add of the
+# waldo entry in the personal marketplace into $CODEX_HOME's plugin cache, and
+# an exec turn, refused unless it asks for JSON events in a read-only sandbox.
+# FAIL_PROBE=codex fails --version; codex-turn fails the turn itself. Every
+# invocation is logged to $ENTRY/calls.
+CODEX_STUB = '''import json, os, pathlib, shutil, sys
+args = sys.argv[1:]
+with open(pathlib.Path(os.environ["ENTRY"]) / "calls", "a") as log:
+    print("codex " + " ".join(args[:2] if args[:1] == ["plugin"] else args[:1]), file=log)
+probe = os.environ.get("FAIL_PROBE")
+home = pathlib.Path(os.environ["HOME"])
+if args == ["--version"]:
+    sys.exit(46) if probe == "codex" else print("fixture-codex")
+elif args[:2] == ["plugin", "add"]:
+    name = args[2].split("@", 1)[1]
+    marketplace = json.loads((home / ".agents/plugins/marketplace.json").read_text())
+    assert marketplace["name"] == name
+    entry = next(plugin for plugin in marketplace["plugins"] if plugin["name"] == "waldo")
+    source = pathlib.Path(entry["source"]["path"])
+    source = source if source.is_absolute() else home / source
+    version = json.loads((source / ".codex-plugin/plugin.json").read_text())["version"]
+    cached = pathlib.Path(os.environ["CODEX_HOME"]) / "plugins/cache" / name / "waldo" / version
+    shutil.rmtree(cached, ignore_errors=True)
+    shutil.copytree(source, cached)
+elif args[0] == "exec":
+    if probe == "codex-turn" or "--json" not in args or args[args.index("--sandbox") + 1] != "read-only":
+        sys.exit(1)
+    observed = {"type": "observed", "observation": {"id": 1, "desktop_id": int(os.environ["LIVE_DESKTOP_ID"]),
+                                                     "image": {"delivered_as_content": True}}}
+    for item in (
+        {"type": "mcp_tool_call", "server": "waldo", "tool": "observe", "result": {
+            "content": [{"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="}],
+            "structuredContent": observed}},
+        {"type": "agent_message", "text": "MCP_IMAGE_PROOF_OK"},
+    ):
+        print(json.dumps({"type": "item.completed", "item": item}))
 else:
     sys.exit(64)
 '''
@@ -189,7 +253,7 @@ class InstallerTests(unittest.TestCase):
         commands.mkdir(exist_ok=True)
         for name in ("bash", "python3", "jq", "realpath", "rsync", "systemctl", "id",
                      "dirname", "basename", "mktemp", "chmod", "rm", "rmdir",
-                     "stat", "cut", "date", "cmp", "diff", "ls", "env", "sleep", "ln", "od", "head", "tr"):
+                     "stat", "cut", "date", "cmp", "diff", "ls", "env", "sleep", "ln", "od", "head", "tr", "mv"):
             (commands / name).symlink_to(shutil.which(name))
         daemon = root / "daemon"
         daemon.write_text("#!/usr/bin/env python3\nimport signal\nsignal.signal(signal.SIGTERM, lambda *_: exit(0))\nsignal.pause()\n")
@@ -218,15 +282,18 @@ class InstallerTests(unittest.TestCase):
                      'install -d "$root/bin"\ninstall -m 0755 "$ENTRY/daemon" "$root/bin/waldod"\n'
                      'install -m 0755 "$ENTRY/query" "$root/bin/waldo"\n'
                      'printf binary > "$root/bin/waldo-mcp"\n',
-            "claude": '#!/bin/bash\nif [[ "$1" == --version ]]; then [[ "$FAIL_PROBE" != claude ]] || exit 41; echo fixture-version; exit; fi\n'
+            "claude": '#!/bin/bash\necho "claude $1" >> "$ENTRY/calls"\n'
+                      'if [[ "$1" == --version ]]; then [[ "$FAIL_PROBE" != claude ]] || exit 41; echo fixture-version; exit; fi\n'
+                      '[[ "$FAIL_PROBE" != claude-turn ]] || exit 1\n'
                       'while (($#)); do if [[ "$1" == --plugin-dir ]]; then plugin="$2"; fi; shift; done\n'
                       'python3 "$ENTRY/emit.py" "$plugin"\n',
             "agy": '#!/bin/bash\nexec python3 "$ENTRY/agy.py" "$@"\n',
+            "codex": '#!/bin/bash\nexec python3 "$ENTRY/codex.py" "$@"\n',
             "git": f'#!/bin/bash\nif [[ "$FAIL_PROBE" == git-status && "$*" == *status* ]] || [[ "$FAIL_PROBE" == git-head && "$*" == *rev-parse* ]]; then exit 42; fi\nexec {shlex.quote(real_git)} "$@"\n',
             "sha256sum": f'#!/bin/bash\nif [[ "$FAIL_PROBE" == checksum && "$*" == *waldo-mcp* ]]; then rm -f -- "$1"; fi\nexec {shlex.quote(real_sha)} "$@"\n',
         }
         for name, content in scripts.items():
-            if name in ("claude", "agy") and name not in agents:
+            if name in ("claude", "codex", "agy") and name not in agents:
                 continue
             command = commands / name
             command.write_text(content)
@@ -240,7 +307,9 @@ class InstallerTests(unittest.TestCase):
             'events[0]["plugins"][0].update(path=str(p), version=v)\n'
             'for event in events: print(json.dumps(event))\n')
         (root / "agy.py").write_text(AGY_STUB)
+        (root / "codex.py").write_text(CODEX_STUB)
         (root / "agy-login").write_text("fixture login")
+        (root / "codex-login.json").write_text('{"login":"fixture"}')
         install_root = root / "installation"
         runtime = runtime or root / "runtime"
         socket_parent = socket_parent or Path(runtime) / "waldo"
@@ -252,6 +321,7 @@ class InstallerTests(unittest.TestCase):
                                     "NIRI_SOCKET": str(root / "stand-in-niri.sock"),
                                     "WALDO_INSTALL_ROOT": str(install_root),
                                     "WALDO_ANTIGRAVITY_AUTH_SOURCE": str(root / "agy-login"),
+                                    "WALDO_CODEX_AUTH_SOURCE": str(root / "codex-login.json"),
                                     "LIVE_DESKTOP_ID": str(LIVE_DESKTOP_ID),
                                     "WALDO_PROFILE_FILE": str(profile_file),
                                     "WALDO_RUNTIME_DIR": str(runtime),
@@ -314,8 +384,15 @@ class InstallerTests(unittest.TestCase):
                 self.assertNotIn("source_tree_clean", profile["installation"])
                 shutil.rmtree(self.root / "entry")
 
+    def calls(self):
+        """The agent invocations the last entry-point run made, in order."""
+        log = self.root / "entry/calls"
+        return log.read_text().splitlines() if log.exists() else []
+
     def test_any_one_supported_agent_alone_is_installed_and_proved(self):
-        for agent in ("claude", "agy"):
+        # The count of images each judge records, by what its transcript shows.
+        images = {"claude": "image_results", "codex": "image_results", "agy": "saved_png_images"}
+        for agent in ("claude", "codex", "agy"):
             with self.subTest(agent=agent):
                 result, profile, install_root = self.rehearsal_entry(agents=(agent,))
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -324,8 +401,8 @@ class InstallerTests(unittest.TestCase):
                 self.assertEqual(sorted(agents), ["agy", "claude", "codex"])
                 for name, record in agents.items():
                     self.assertEqual(record["present"], name == agent, record)
-                self.assertEqual(agents[agent]["proof"]["image_results"], 1)
-                self.assertIn({"claude": "Claude Code", "agy": "Antigravity CLI"}[agent], result.stdout)
+                self.assertEqual(agents[agent]["proof"][images[agent]], 1)
+                self.assertIn({"claude": "Claude Code", "codex": "Codex CLI", "agy": "Antigravity CLI"}[agent], result.stdout)
                 shutil.rmtree(self.root / "entry")
 
     def test_every_present_agent_is_proved_and_a_failed_proof_fails_the_installation(self):
@@ -341,18 +418,29 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse((install_root / "home/.gemini/antigravity-cli/antigravity-oauth-token").is_symlink())
         shutil.rmtree(self.root / "entry")
 
-        for probe, failed, other in (("agy-proof", "Antigravity CLI", "Claude Code"),
-                                     ("claude", "Claude Code", "Antigravity CLI")):
-            with self.subTest(failed=failed):
-                result, profile, install_root = self.rehearsal_entry(failure=probe, agents=("claude", "agy"))
+        # Each failure, whichever agent's and at whichever step, fails the
+        # installation naming that agent, and every other agent's proof turn
+        # still runs. The agents run in the order claude, codex, agy.
+        turns = {"claude": "claude -p", "codex": "codex exec", "agy": "agy -p"}
+        for probe, failed, diagnostic in (
+                ("claude", "claude", "could not obtain the Claude Code version"),
+                ("claude-turn", "claude", "claude -p failed"),
+                ("codex", "codex", "could not obtain the Codex CLI version"),
+                ("codex-turn", "codex", "codex exec failed"),
+                ("agy-proof", "agy", "did not prove plugin loading")):
+            with self.subTest(probe=probe):
+                result, profile, install_root = self.rehearsal_entry(
+                    failure=probe, agents=("claude", "codex", "agy"))
+                names = {"claude": "Claude Code", "codex": "Codex CLI", "agy": "Antigravity CLI"}
                 self.assertNotEqual(result.returncode, 0, result.stdout)
-                self.assertIn(f"{failed}: ", result.stderr)
-                self.assertNotIn(f"{other}: ", result.stderr)
+                self.assertIn(f"{names[failed]}: ", result.stderr)
+                self.assertIn(diagnostic, result.stderr)
+                for other in set(names) - {failed}:
+                    self.assertNotIn(f"{names[other]}: ", result.stderr)
+                    self.assertIn(turns[other], self.calls())
                 self.assertFalse(profile["installation"]["available"])
-                self.assertIn(f"plugin installation and proof in {failed};", profile["installation"]["diagnostic"])
-                # The agent that did not fail was still installed and proved.
-                if other == "Antigravity CLI":
-                    self.assertTrue((install_root / "home/.gemini/config/plugins/waldo").is_dir())
+                self.assertIn(f"plugin installation and proof in {names[failed]};",
+                              profile["installation"]["diagnostic"])
                 shutil.rmtree(self.root / "entry")
 
     def test_an_argument_prints_usage_and_stops_before_anything_is_built(self):
@@ -641,6 +729,18 @@ class InstallerTests(unittest.TestCase):
             self.assertRegex(version, rf"^0\.1\.0\+{client}\.\d{{14}}$")
         self.assertTrue((plugin_home / "skills/desktop-control/SKILL.md").is_file())
 
+    def test_plugin_copy_carries_every_skill_file_as_the_repository_holds_it(self):
+        plugin_home = self.root / "plugins/waldo"
+        self.successful_steps('resolve_installation\ninstall_plugin_copy',
+                              WALDO_PLUGIN_HOME=str(plugin_home))
+        source = REPO / "plugins/waldo/skills"
+        files = lambda root: {path.relative_to(root): path.read_bytes()
+                              for path in root.rglob("*") if path.is_file()}
+        repository = files(source)
+        self.assertIn(Path("desktop-control/SKILL.md"), repository)
+        self.assertTrue(any(path.parts[1] == "references" for path in repository))
+        self.assertEqual(files(plugin_home / "skills"), repository)
+
     def test_claude_turn_proof_needs_an_observe_result_with_a_delivered_image(self):
         candidate = self.candidate_plugin()
         loaded = self.root / "cached-candidate"
@@ -835,24 +935,29 @@ class InstallerTests(unittest.TestCase):
         summary, proves = self.agy_summary(events)
         self.assertTrue(proves, summary)
         self.assertEqual(summary, {"observe_calls": 1, "image_paths": [str(media)], "mutating_calls": 0,
-                                   "completion_markers": 1, "image_results": 1})
+                                   "completion_markers": 1, "saved_png_images": 1})
 
     def test_agy_turn_proof_refuses_a_turn_without_a_live_desktop_image(self):
         # As for Claude Code, the model's words are never the proof.
         media = self.saved_media()
         not_png = self.saved_media("media_1.png", b"not an image")
+        signature_only = self.saved_media("media_2.png", b"\x89PNG\r\n\x1a\n" + bytes(16))
         observe = lambda output: [agy_tool_step(3, "observe", output), agy_result("MCP_IMAGE_PROOF_OK")]
         cases = {
             "no observe call": [agy_result("MCP_IMAGE_PROOF_OK")],
             "observe result without an image": observe(agy_observe_output(None)),
             "image file missing": observe(agy_observe_output(self.root / "brain/missing.png")),
             "image file not a PNG": observe(agy_observe_output(not_png)),
+            "image file a PNG signature and no header": observe(agy_observe_output(signature_only)),
             "image the observation did not deliver in-turn": observe(agy_observe_output(media, delivered=False)),
             "another desktop": observe(agy_observe_output(media, desktop_id=LIVE_DESKTOP_ID + 1)),
             "no desktop": observe(agy_observe_output(media, desktop_id=None)),
-            "failed observe": [agy_tool_step(3, "observe", None), agy_result("MCP_IMAGE_PROOF_OK")],
+            # Each of these has one Observe result that would prove on its
+            # own, so it is refused only by the rule it names.
+            "failed observe": [agy_tool_step(3, "observe", agy_observe_output(media), state="ERROR"),
+                               agy_result("MCP_IMAGE_PROOF_OK")],
             "two observe calls": [agy_tool_step(3, "observe", agy_observe_output(media)),
-                                  agy_tool_step(4, "observe", agy_observe_output(media)),
+                                  agy_tool_step(4, "observe", agy_observe_output(None)),
                                   agy_result("MCP_IMAGE_PROOF_OK")],
             "mutating call": [agy_tool_step(3, "observe", agy_observe_output(media)),
                               agy_tool_step(4, "act", "denied"), agy_result("MCP_IMAGE_PROOF_OK")],
@@ -863,6 +968,8 @@ class InstallerTests(unittest.TestCase):
             with self.subTest(case=name):
                 summary, proves = self.agy_summary(events)
                 self.assertFalse(proves, summary)
+                if name == "observe result without an image":
+                    self.assertEqual(summary["image_paths"], [])
         other_server = agy_tool_step(3, "observe", agy_observe_output(media))
         other_server["step_update"]["tool_info"]["parameters"]["ServerName"] = "other_waldo"
         summary, proves = self.agy_summary([other_server, agy_result("MCP_IMAGE_PROOF_OK")])
@@ -967,6 +1074,44 @@ class InstallerTests(unittest.TestCase):
                 self.assertFalse(proves, summary)
                 if loaded.exists():
                     shutil.rmtree(loaded)
+
+    def claude_registration_steps(self, registered="[]", failing="", **environment):
+        """Run Claude Code's registration with the CLI replaced: marketplace
+        list reports `registered`, and the subcommand named by `failing`
+        fails. Prints the verdict, the diagnostic and the name registered."""
+        script = (
+            'resolve_installation\nagent_diagnostic=""\n'
+            'claude() {\n'
+            '  echo "$*" >> "$TMPDIR/claude-calls"\n'
+            f'  if [[ "$1 $2 $3" == "plugin marketplace list" ]]; then printf "%s" {shlex.quote(registered)}; return; fi\n'
+            f'  [[ -z {shlex.quote(failing)} || "$*" != {shlex.quote(failing)}* ]]\n'
+            '}\n'
+            'if claude_registration; then verdict=registered; else verdict=refused; fi\n'
+            'printf "%s\\n%s\\n%s\\n" "$verdict" "$agent_diagnostic" "$claude_marketplace_name"')
+        return self.successful_steps(script, WALDO_PLUGIN_HOME=str(self.root / "plugins/waldo"),
+                                     **environment).splitlines()
+
+    def test_claude_registration_checks_the_name_before_writing_the_marketplace(self):
+        manifest = self.root / "plugins/.claude-plugin/marketplace.json"
+        taken = json.dumps([{"name": "waldo", "installLocation": str(self.root / "elsewhere")}])
+        verdict, diagnostic, _ = self.claude_registration_steps(registered=taken)
+        self.assertEqual(verdict, "refused")
+        self.assertIn("set WALDO_MARKETPLACE_NAME", diagnostic)
+        # Nothing was written under the refused name, so the advised retry
+        # takes the name it is given.
+        self.assertFalse(manifest.exists())
+        verdict, diagnostic, name = self.claude_registration_steps(
+            registered=taken, WALDO_MARKETPLACE_NAME="workshop")
+        self.assertEqual((verdict, name), ("registered", "workshop"), diagnostic)
+        self.assertEqual(json.loads(manifest.read_text())["name"], "workshop")
+        self.assertIn("plugin install waldo@workshop", (self.root / "claude-calls").read_text())
+
+    def test_claude_registration_names_the_command_that_failed(self):
+        for failing in ("plugin install", "plugin update"):
+            with self.subTest(failing=failing):
+                verdict, diagnostic, _ = self.claude_registration_steps(failing=failing)
+                self.assertEqual(verdict, "refused")
+                self.assertEqual(diagnostic, f"claude {failing} waldo@waldo failed")
 
     def test_a_present_agents_corrupt_marketplace_is_refused_before_installing(self):
         plugin_home = self.root / "plugins/waldo"

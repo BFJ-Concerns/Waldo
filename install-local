@@ -539,9 +539,11 @@ codex_turn_proves() {
 # step_update whose tool_info names call_mcp_tool with the server, namespaced
 # as <plugin>_<server>, and the tool. An MCP tool result reaches the
 # transcript as its text, and an image in it as a line naming the file the
-# CLI saved it to; the image counts only where that file holds a PNG.
+# CLI saved it to. The CLI gives the model that image in the same turn, but
+# the transcript shows only the saved file, so the summary counts what it
+# shows: saved files that open with a PNG signature and header chunk.
 summarise_agy_turn() {
-    local transcript="$1" live_id="$2" summary path image_results=0
+    local transcript="$1" live_id="$2" summary path saved_png_images=0
     summary="$(jq -s --argjson live_id "$live_id" '
         . as $events
         | [$events[]
@@ -573,17 +575,18 @@ summarise_agy_turn() {
                 | length)
         }' "$transcript")" || return 1
     while IFS= read -r path; do
-        if [[ "$(head -c 8 -- "$path" 2>/dev/null | od -An -tx1 | tr -d ' \n')" == 89504e470d0a1a0a ]]; then
-            image_results=$((image_results + 1))
+        if [[ "$(head -c 16 -- "$path" 2>/dev/null | od -An -tx1 | tr -d ' \n')" \
+            == 89504e470d0a1a0a????????49484452 ]]; then
+            saved_png_images=$((saved_png_images + 1))
         fi
     done < <(jq -r '.image_paths[]' <<<"$summary")
-    jq --argjson image_results "$image_results" '. + {image_results: $image_results}' <<<"$summary"
+    jq --argjson saved_png_images "$saved_png_images" '. + {saved_png_images: $saved_png_images}' <<<"$summary"
 }
 
 agy_turn_proves() {
     jq -e '
         .observe_calls == 1
-        and .image_results == 1
+        and .saved_png_images == 1
         and .mutating_calls == 0
         and .completion_markers >= 1
     ' <<<"$1" >/dev/null
@@ -607,11 +610,13 @@ begin_agent_step() {
 
 # A canonical install registers the plugin with Claude Code through the
 # directory marketplace beside the plugin home. The registered marketplace of
-# that name must be this one, or Claude Code would install another plugin.
+# that name must be this one, or Claude Code would install another plugin, and
+# that is checked before the manifest is written, so a refused name is never
+# left in it for the next attempt to read.
 claude_registration() {
     local registered_root
-    write_claude_marketplace || {
-        agent_diagnostic="could not read or write the Claude Code marketplace $claude_marketplace"
+    claude_marketplace_name="$(existing_marketplace_name "$claude_marketplace")" || {
+        agent_diagnostic="could not read the Claude Code marketplace $claude_marketplace"
         return 1
     }
     registered_root="$(claude plugin marketplace list --json \
@@ -623,6 +628,10 @@ claude_registration() {
         agent_diagnostic="Claude Code already has a marketplace named $claude_marketplace_name at $registered_root; set WALDO_MARKETPLACE_NAME to another name or WALDO_PLUGIN_HOME beneath that root"
         return 1
     fi
+    write_claude_marketplace || {
+        agent_diagnostic="could not read or write the Claude Code marketplace $claude_marketplace"
+        return 1
+    }
     if [[ -z "$registered_root" ]]; then
         claude plugin marketplace add "$claude_marketplace_root" || {
             agent_diagnostic="claude plugin marketplace add $claude_marketplace_root failed"
@@ -634,9 +643,12 @@ claude_registration() {
             return 1
         }
     fi
-    claude plugin install "waldo@$claude_marketplace_name" \
-        && claude plugin update "waldo@$claude_marketplace_name" || {
+    claude plugin install "waldo@$claude_marketplace_name" || {
         agent_diagnostic="claude plugin install waldo@$claude_marketplace_name failed"
+        return 1
+    }
+    claude plugin update "waldo@$claude_marketplace_name" || {
+        agent_diagnostic="claude plugin update waldo@$claude_marketplace_name failed"
         return 1
     }
 }
