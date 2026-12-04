@@ -7,7 +7,7 @@
 
 use std::{
     fs,
-    os::unix::fs::DirBuilderExt,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -50,6 +50,41 @@ struct RealDesktops {
 struct ReleaseRecord {
     directory: PathBuf,
     releases: AtomicUsize,
+    x11_files: Vec<X11File>,
+}
+
+struct X11File {
+    path: PathBuf,
+    identity: (u64, u64, i64, i64),
+}
+
+impl X11File {
+    fn for_display(display: &str) -> Vec<Self> {
+        let display = display.strip_prefix(':').unwrap().parse::<u32>().unwrap();
+        [
+            PathBuf::from(format!("/tmp/.X11-unix/X{display}")),
+            PathBuf::from(format!("/tmp/.X{display}-lock")),
+        ]
+        .into_iter()
+        .map(|path| Self {
+            identity: Self::identity(&path).expect("private X11 file at startup"),
+            path,
+        })
+        .collect()
+    }
+
+    fn identity(path: &Path) -> Option<(u64, u64, i64, i64)> {
+        match fs::symlink_metadata(path) {
+            Ok(info) => Some((info.dev(), info.ino(), info.ctime(), info.ctime_nsec())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => panic!("check {}: {error}", path.display()),
+        }
+    }
+
+    fn remains(&self) -> bool {
+        // Another desktop can acquire the display as soon as it is free.
+        Self::identity(&self.path) == Some(self.identity)
+    }
 }
 
 impl ActionExecutor for ReleaseRecord {
@@ -86,6 +121,10 @@ impl PrivateDesktopHost for RealDesktops {
         let record = Arc::new(ReleaseRecord {
             directory,
             releases: AtomicUsize::new(0),
+            x11_files: desktop
+                .x11_display()
+                .map(X11File::for_display)
+                .unwrap_or_default(),
         });
         self.started.lock().unwrap().push(Arc::clone(&record));
         let endpoints = desktop.endpoints().clone();
@@ -264,6 +303,7 @@ async fn a_desktop_whose_compositor_died_is_closed_and_its_owner_given_a_new_one
         .iter()
         .any(|desktop| desktop.id == first)
         || record.directory.exists()
+        || record.x11_files.iter().any(X11File::remains)
     {
         assert!(
             Instant::now() < deadline,
@@ -319,6 +359,9 @@ async fn a_desktop_whose_compositor_died_is_closed_and_its_owner_given_a_new_one
         ),
         "{ended:?}"
     );
+    for file in &host.started.lock().unwrap()[1].x11_files {
+        assert!(!file.remains(), "left {}", file.path.display());
+    }
     drop(owner);
     shutdown_tx.send(()).unwrap();
     task.await.unwrap().unwrap();
