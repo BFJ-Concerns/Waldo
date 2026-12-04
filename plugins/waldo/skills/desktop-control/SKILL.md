@@ -276,7 +276,8 @@ action:
   `{"type":"text","text":"Waldo 42!","route":"virtual_keyboard"}`;
   automatic text targets the focused element and has no element field:
   `{"type":"text","text":"Waldo 42!","route":"automatic"}` (routes are
-  `automatic`, `accessibility`, `clipboard_paste` and `virtual_keyboard`);
+  `automatic`, `accessibility`, `clipboard_paste` and `virtual_keyboard`;
+  *Text entered by clipboard paste* says what a paste's receipt means);
   a chord is `{"type":"key_chord","keys":["ctrl","a"]}`, and a single key
   held or released on its own is
   `{"type":"key","key":"shift","state":"pressed"}` then
@@ -297,7 +298,14 @@ action:
   and one logical offer with several representations is
   `{"type":"clipboard_write_offer","representations":[{"mime_type":"text/plain","data_base64":"V2FsZG8="},{"mime_type":"text/html","data_base64":"PGI+V2FsZG88L2I+"}]}`.
   They act on the clipboard of the batch's desktop: a private desktop's own,
-  or on the live desktop the operator's;
+  or on the live desktop the operator's. A read's receipt carries what was
+  read in `output`: the bytes as base64 in `output.data_base64`, and for a
+  text type the decoded string in `output.text` as well, which is the one to
+  read. Text types are `text/*` in UTF-8, US-ASCII or ISO-8859-1 (UTF-8
+  where the type names no charset) and the aliases `UTF8_STRING`, `TEXT` and
+  `STRING`. A receipt with no `text` is still a successful read: the type
+  was not text, named another encoding, or carried bytes not valid in its
+  encoding, and the bytes are in `data_base64`;
 - temporary clipboard use brackets its writes with a preservation guard, which
   is how the operator's clipboard survives work on the live desktop:
   `{"type":"clipboard_preserve"}` snapshots the desktop's current offer
@@ -367,6 +375,58 @@ change is measured against, whichever observation the new batch cites:
 Once the condition has stayed false for longer than the task could
 reasonably take, stop repeating the wait and tell the operator what you were
 waiting for.
+
+### Text entered by clipboard paste
+
+`{"type":"text","text":"Waldo 42!","route":"clipboard_paste"}` offers the
+text on the desktop's clipboard, sends the focused application the paste
+chord, and then puts back what the clipboard held before, whether or not the
+paste arrived, so it needs no preservation guard. `automatic` takes this
+route where accessibility text entry is unavailable, and a receipt's `route`
+names the route that carried the text. On the live desktop, anything of the
+operator's that reads the clipboard at each change, such as a clipboard
+manager, can take a copy of the text while it is on offer.
+
+A paste's receipt says whether the text reached the field:
+
+- `executed` means Waldo read the focused field back and found the text
+  where the paste should have put it.
+- `indeterminate` means Waldo could not establish that. The text may be in
+  the field or not: the receipt reports missing evidence, not a failed
+  paste. The batch stops at it, so no action after the paste has run, and
+  `automatic` does not go on to type the text.
+
+Waldo reads a field back through accessibility alone, so many pastes that
+arrive are still `indeterminate`. It has to know which element has focus,
+which it learns from your latest observation taken with
+`include_accessibility` true, or from an accessibility `focus` operation
+earlier in the batch, and never from a click. And that element has to be an
+editable field that lets its text be read: a terminal, a canvas, a password
+field and a field whose text would pass 512 characters give it nothing, as
+does a window whose elements were not read. Where you want a paste
+confirmed, give the field focus, observe with `include_accessibility` true,
+and then paste. The receipt's `error.message` says what was missing: nothing
+took the text from the clipboard before the deadline, the field could not be
+read back, or it was read and did not come to hold the expected text.
+
+**Look at the destination before pasting again.** A paste repeated into a
+field that took the first leaves the text there twice. Read what the field
+holds from the best evidence there is: its `text` or `value` in an
+observation taken with `include_accessibility` true, the frame, or something
+the application keeps off the screen, such as a file it saved. Then:
+
+- **The text is there, once.** The paste arrived. Send the actions that were
+  to follow it in a new batch, without the paste.
+- **The text is not there.** The paste did not arrive and can be sent again.
+  Where the receipt said nothing took the text from the clipboard, the
+  application probably does not paste on the chord Waldo sent, which is the
+  operator's setting and often not the one a terminal pastes on: the
+  `virtual_keyboard` route types the text instead.
+- **The destination does not show its text**, as a password field does not.
+  The frame usually still shows whether the field is empty and how many
+  characters it holds, which settles most cases. Where nothing settles it,
+  replace rather than add: select the field's whole contents and paste over
+  them, so the text cannot be there twice.
 
 ## Accessibility elements
 

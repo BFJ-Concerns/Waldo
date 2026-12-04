@@ -186,6 +186,45 @@ skill's JSON examples to the schema.
   what post-action evidence supports. A trustworthy non-visual check, such as
   a file, process state or accessibility value, belongs beside the screenshot
   when one exists.
+- **Clipboard reads.** A `clipboard_read` receipt carries the bytes it read
+  as base64 in `output.data_base64` and, for a text type, the decoded string
+  in `output.text` as well, which the agent reads where it is present. Text
+  types are `text/*` in UTF-8, US-ASCII or ISO-8859-1, with UTF-8 assumed
+  where the type names no charset, and the aliases `UTF8_STRING`, `TEXT` and
+  `STRING`. A receipt with no `text` is still a successful read: the type
+  was not text, named another encoding, or carried bytes not valid in its
+  encoding, and the bytes remain in `data_base64`.
+- **Pasted text.** The `clipboard_paste` text route offers the text on the
+  desktop's clipboard, sends the focused application the paste chord, and
+  puts back what the clipboard held before, whether or not the paste
+  arrived. Its receipt is `executed` only when Waldo read the focused field
+  back and found the text where the paste should have put it. Where Waldo
+  could not establish that, the receipt is `indeterminate`: the text may be
+  in the field or not, the batch stops there, and the `automatic` route does
+  not go on to type the text. Readback goes through accessibility alone.
+  Waldo has to know which element has focus, from the agent's latest
+  observation taken with `include_accessibility` or from an accessibility
+  `focus` operation earlier in the batch, and that element has to be an
+  editable field that lets its text be read. A terminal, a canvas, a
+  password field, a field whose text would pass 512 characters and a window
+  whose elements were not read all yield `indeterminate` however the paste
+  went, and the receipt's error says what was missing. On the live desktop a
+  clipboard manager, or anything else that reads the clipboard at each
+  change, can take a copy of the text while it is on offer.
+- **Checking the destination before pasting again.** A paste repeated into
+  a field that took the first leaves the text there twice, so the agent does
+  not repeat an indeterminate paste on the receipt alone. It reads what the
+  field holds from the field's `text` or `value` in an accessibility
+  observation, from the frame, or from something the application keeps off
+  the screen. Where the text is there once, it sends the actions that were
+  to follow the paste in a new batch. Where it is not there, it pastes
+  again, or uses the `virtual_keyboard` route where the receipt's error says
+  nothing took the text from the clipboard, since the application then
+  probably does not paste on the chord the operator's installation sends.
+  Where the destination hides its text, as a password field does, the frame
+  usually still shows whether the field is empty and how many characters it
+  holds. Where nothing settles it, the agent selects the field's whole
+  contents and pastes over them, so the text cannot be there twice.
 - **Grounding goes stale.** An observation belongs to one connection. Changed
   layout, geometry or focus, or a wait, invalidates coordinates planned before
   it. Tiled windows report direct capture unavailable and Observe refuses
