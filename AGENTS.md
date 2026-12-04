@@ -10,17 +10,16 @@ behaviour they describe.
 
 ## The gate
 
-`scripts/gate` is the repository's quality gate: formatting, `cargo check`,
-Clippy with warnings denied, `systemd-analyze --user verify` on the service
-file, `cargo test --workspace`, the private desktop tests, and the session
-tests, which are the live-session tests and the Python launcher tests under
-`scripts/tests`. CI runs it as `scripts/gate --all`, which runs every stage
-and reports every failure rather than stopping at the first, on every push
-and pull request, and every pull request — documentation included — is
-expected to pass it.
+`scripts/gate` checks formatting, runs `cargo check` and Clippy with
+warnings denied, verifies the service file with `systemd-analyze --user`,
+and runs the Cargo workspace, private desktop, live-session and Python
+launcher tests. CI runs `scripts/gate --all` on every push and pull
+request, including documentation changes. With `--all`, the gate
+continues through later stages after a failure and names failed stages.
+The hosted job has a 60-minute limit.
 
 The gate runs from any shell and needs no Niri login. Its environment
-decides where the session tests run:
+decides where the live-session tests run.
 
 - With `NIRI_SOCKET` and `WAYLAND_DISPLAY` both set, they run in that
   existing Niri session, the desktop the shell was opened on. A test that
@@ -28,25 +27,29 @@ decides where the session tests run:
   test also needs `DBUS_SESSION_BUS_ADDRESS`; where that is unset the gate
   omits the test and names the variable.
 - With either unset, the gate starts a disposable Niri session on Xvfb,
-  with a D-Bus session and an AT-SPI registry of its own, runs the session
+  with a D-Bus session and an AT-SPI registry of its own, runs the live-session
   tests in it and ends it. This needs Niri, Xvfb, D-Bus, AT-SPI and a
-  running systemd user manager, and a session that cannot start fails the
-  gate.
+  running systemd user manager.
+
+The Python launcher suite uses the same environment as the live-session
+tests when it is available. If the disposable session fails before the
+suite can run, `--all` records the failure and tries the Python tests
+without Niri. The installer readiness test that needs Niri is then
+skipped.
 
 The private desktop tests use neither session: those that need a compositor
 start nested ones of their own, and the gate names each test it omits and
 the prerequisite that was missing. The Python tests that open a fixture
 window give it a virtual X display of its own. `cargo test --workspace`
-alone reports the live-session and private desktop tests as ignored.
+alone reports the live-session tests and the private desktop tests that
+need a running desktop as ignored.
 
 The live clipboard tests stay outside the gate, whichever session it uses:
 the `live_` unit tests of `waldo-clipboard`, its `live_session` test target,
 and the `live_clipboard` test target of `waldo-service`. They need a live
-Niri session whose clipboard is empty, and they take that clipboard and
-replace its owner, so the gate leaves them to whoever is at that desktop,
-and a passing gate says nothing about them. The clipboard tests the gate
-does run use private desktops. [Development](docs/development.md) gives the
-commands for the live clipboard tests and for the private desktop tests.
+Niri session whose clipboard is empty. Some replace the clipboard's owner.
+The gate's clipboard tests use private desktops.
+[Development](docs/development.md) gives the commands for both sets.
 
 For fast iteration between gate runs, `scripts/gate --check` runs every
 stage but the tests and starts no session, `--private-desktops` and

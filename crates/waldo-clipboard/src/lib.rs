@@ -1028,20 +1028,21 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
 
-        let started = Instant::now();
-        let snapshot = executor.snapshot();
-        let elapsed = started.elapsed();
+        let (answer, snapshot) = std::sync::mpsc::sync_channel(1);
+        thread::spawn(move || {
+            let _ = answer.send(executor.snapshot());
+        });
+        let snapshot = snapshot.recv_timeout(Duration::from_secs(6));
         child.kill().unwrap();
         child.wait().unwrap();
         assert_eq!(desktop.end(), None);
 
         assert_eq!(
-            snapshot.unwrap().sources,
+            snapshot
+                .expect("GTK clipboard snapshot did not return within six seconds")
+                .unwrap()
+                .sources,
             [(mime.into(), text.as_bytes().to_vec())]
-        );
-        assert!(
-            elapsed < Duration::from_secs(6),
-            "GTK snapshot took {elapsed:?}"
         );
     }
 

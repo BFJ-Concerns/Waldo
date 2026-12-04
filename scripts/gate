@@ -9,7 +9,8 @@
 # the live-session and Python launcher tests.
 #
 # Without a Niri session, the gate runs the session tests on a disposable
-# desktop. Clipboard tests that borrow the operator's selection remain opt-in.
+# desktop. With --all, the Python suite still runs if that session fails
+# before the suite can run. Live clipboard tests remain opt-in.
 # The private desktop clipboard tests run when their prerequisites are met.
 set -euo pipefail
 
@@ -84,7 +85,7 @@ verify_service_file() {
     fi
     local status=0
     HOME="$scratch/home" XDG_RUNTIME_DIR="$runtime" \
-        systemd-analyze --user --man=no --generators=no \
+        bounded 1m systemd-analyze --user --man=no --generators=no \
         verify packaging/waldod.service || status=$?
     # A failed clean-up fails the stage too, keeping any earlier status.
     if ! rm -rf -- "$scratch"; then
@@ -94,10 +95,16 @@ verify_service_file() {
     return "$status"
 }
 
+bounded() {
+    local limit="$1"
+    shift
+    timeout --verbose --kill-after=5s "$limit" "$@"
+}
+
 run_one_ignored_test() {
     local name="$1" output
     shift
-    if ! output=$(cargo test --color never "$@" "$name" -- --ignored --exact); then
+    if ! output=$(bounded 5m cargo test --color never "$@" "$name" -- --ignored --exact); then
         printf '%s\n' "$output"
         return 1
     fi
@@ -156,18 +163,39 @@ test_live_session() {
         "$accessibility" -p waldo-accessibility --test live_session
 }
 
+test_python_launchers() {
+    stage "Python launcher tests" bounded 10m "${WALDO_GATE_PYTHON:-python3}" -m unittest discover -s scripts/tests -v
+}
+
 test_session() {
+    local session_done="${WALDO_GATE_SESSION_DONE:-}"
+    unset WALDO_GATE_SESSION_DONE
     if [[ "$use_disposable_session" == true ]]; then
+        if [[ -n "$session_done" ]]; then
+            printf 'Disposable session did not provide Niri and Wayland sockets.\n' >&2
+            return 1
+        fi
         local -a args=()
+        # The child writes this after reaching the end of the Python stage,
+        # including when that stage failed in --all mode.
+        local python_done="$TMPDIR/python-done"
         if [[ "$run_all" == true ]]; then
             args+=(--all)
         fi
-        stage "disposable Niri session" \
-            cargo run --quiet -p waldo-private-desktop --example gate-session -- \
+        WALDO_GATE_SESSION_DONE="$python_done" stage "disposable Niri session" \
+            bounded 20m cargo run --quiet -p waldo-private-desktop --example gate-session -- \
             "$TMPDIR/n" scripts/gate --session-tests "${args[@]}"
+        if [[ "$run_all" == true && ! -f "$python_done" ]]; then
+            # Partial session variables from the outer shell cannot stand
+            # in for the failed disposable desktop.
+            NIRI_SOCKET= WAYLAND_DISPLAY= test_python_launchers
+        fi
     else
         stage "live-session tests" test_live_session
-        stage "Python launcher tests" "${WALDO_GATE_PYTHON:-python3}" -m unittest discover -s scripts/tests -v
+        test_python_launchers
+        if [[ -n "$session_done" ]]; then
+            : >"$session_done" || return 1
+        fi
     fi
 }
 
@@ -216,7 +244,7 @@ private_desktop_bus_prerequisites() (
     fi
     # Ask a disposable bus which services it can activate without
     # activating any of them or consulting the live session.
-    if ! bus=$(dbus-daemon --session --fork --print-address=1 --print-pid=1); then
+    if ! bus=$(bounded 10s dbus-daemon --session --fork --print-address=1 --print-pid=1); then
         printf 'Could not start the prerequisite probe bus.\n' >&2
         return 1
     fi
@@ -241,7 +269,7 @@ private_desktop_bus_prerequisites() (
 
 private_desktop_gtk_prerequisites() {
     local status=0
-    python3 - <<'PYTHON' || status=$?
+    bounded 10s python3 - <<'PYTHON' || status=$?
 import sys
 
 try:
@@ -284,7 +312,7 @@ test_private_desktops() {
 
     x11=$(missing_programs Xwayland xwayland-satellite)
     if [[ -z "$runtime" && -z "$x11" ]] &&
-        ! env -u DISPLAY xwayland-satellite :65535 --test-listenfd-support >/dev/null 2>&1; then
+        ! bounded 10s env -u DISPLAY xwayland-satellite :65535 --test-listenfd-support >/dev/null 2>&1; then
         x11="xwayland-satellite does not support on-demand activation"
     fi
     if [[ "${WALDO_GATE_REQUIRE_PRIVATE_DESKTOPS:-0}" == 1 ]]; then
@@ -340,16 +368,16 @@ fi
 
 case "$mode" in
     --private-desktops) stage "private desktop tests" test_private_desktops ;;
-    --session-tests) test_session ;;
+    --session-tests) test_session || exit 1 ;;
     *)
-        stage "cargo fmt --check" cargo fmt --all --check
-        stage "cargo check" cargo check --workspace --all-targets
-        stage "clippy (warnings denied)" cargo clippy --workspace --all-targets -- -D warnings
+        stage "cargo fmt --check" bounded 5m cargo fmt --all --check
+        stage "cargo check" bounded 20m cargo check --workspace --all-targets
+        stage "clippy (warnings denied)" bounded 20m cargo clippy --workspace --all-targets -- -D warnings
         stage "systemd-analyze verify" verify_service_file
         if [[ "$mode" == full ]]; then
-            stage "cargo test" cargo test --workspace
+            stage "cargo test" bounded 20m cargo test --workspace
             stage "private desktop tests" test_private_desktops
-            test_session
+            test_session || exit 1
         fi
         ;;
 esac
