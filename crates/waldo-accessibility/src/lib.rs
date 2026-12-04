@@ -851,29 +851,24 @@ fn select_window_by_title(
     }
 }
 
-/// How far an application's accessibility coordinates must move to land on
-/// the screen, given the window's root extents and its logical bounds on
-/// the screen; `None` when the two cannot be related.
+/// How far an application's window-relative accessibility coordinates
+/// must move to land on the screen, given the window root's extents and
+/// the window's logical bounds on the screen; `None` when the two cannot be
+/// related.
 ///
-/// A toolkit may report extents relative to the window even when asked for
-/// screen coordinates, as Wayland clients cannot know where their window
-/// is. A root whose size is the window's is the window, so the offset
-/// between their origins carries every element onto the screen, and is
-/// nothing when the extents were already screen coordinates. A root of
-/// another size is trusted only where it already sits on the window's
-/// origin.
+/// Extents are read relative to the window, because a Wayland client
+/// cannot know where its window is: GTK 4 answers a request for screen
+/// coordinates with every element at the origin. A root whose size is the
+/// window's is the window, so the offset between their origins carries
+/// every element onto the screen. A root of another size, such as a
+/// surface that includes its shadow, gives no point known to coincide with
+/// the window's, so nothing is anchored.
 fn screen_offset(root: Option<LogicalRect>, window: LogicalRect) -> Option<LogicalPoint> {
     let root = root?;
-    if sizes_near(root, window, 8.0) {
-        Some(LogicalPoint {
-            x: window.origin.x - root.origin.x,
-            y: window.origin.y - root.origin.y,
-        })
-    } else if points_near(root.origin, window.origin, 8.0) {
-        Some(LogicalPoint { x: 0.0, y: 0.0 })
-    } else {
-        None
-    }
+    sizes_near(root, window, 8.0).then_some(LogicalPoint {
+        x: window.origin.x - root.origin.x,
+        y: window.origin.y - root.origin.y,
+    })
 }
 
 fn translated(bounds: LogicalRect, offset: LogicalPoint) -> LogicalRect {
@@ -943,10 +938,6 @@ fn select_window_root(
             "multiple AT-SPI windows remain for the focused process".into(),
         )),
     }
-}
-
-fn points_near(left: LogicalPoint, right: LogicalPoint, tolerance: f64) -> bool {
-    (left.x - right.x).abs() <= tolerance && (left.y - right.y).abs() <= tolerance
 }
 
 fn sizes_near(left: LogicalRect, right: LogicalRect, tolerance: f64) -> bool {
@@ -1149,7 +1140,7 @@ fn read_node(connection: &Connection, key: &ObjectKey) -> Result<RawNode, ReadEr
     let bounds = if interfaces.contains(Interface::Component) {
         optional(
             proxy(connection, key, COMPONENT)?
-                .call::<_, _, (i32, i32, i32, i32)>("GetExtents", &CoordType::Screen),
+                .call::<_, _, (i32, i32, i32, i32)>("GetExtents", &CoordType::Window),
             "read accessibility bounds",
         )?
     } else {
@@ -1717,13 +1708,11 @@ mod tests {
 
     #[test]
     fn window_relative_extents_are_carried_onto_the_window_on_screen() {
-        // A tiled window on the right half of a 2560-wide output, whose
-        // toolkit reports its root at the origin under screen coordinates.
-        let window = rect(1280.0, 0.0, 1280.0, 1440.0);
-        let offset = super::screen_offset(Some(rect(0.0, 0.0, 1280.0, 1440.0)), window)
+        // A tiled window on the right half of a 2560-wide output.
+        let tiled = rect(1280.0, 0.0, 1280.0, 1440.0);
+        let offset = super::screen_offset(Some(rect(0.0, 0.0, 1280.0, 1440.0)), tiled)
             .expect("a root the window's size is the window");
         let open_button = super::translated(rect(1214.0, 1380.0, 60.0, 30.0), offset);
-
         assert_eq!(
             open_button.origin,
             LogicalPoint {
@@ -1731,27 +1720,27 @@ mod tests {
                 y: 1380.0
             }
         );
-        assert!(rectangles_intersect(open_button, window));
-    }
 
-    #[test]
-    fn screen_extents_stay_where_they_are() {
-        let window = rect(400.0, 300.0, 800.0, 600.0);
-
-        let same_size = super::screen_offset(Some(window), window).unwrap();
-        let wider_root =
-            super::screen_offset(Some(rect(402.0, 300.0, 840.0, 640.0)), window).unwrap();
-
-        assert_eq!(same_size, LogicalPoint { x: 0.0, y: 0.0 });
-        assert_eq!(wider_root, LogicalPoint { x: 0.0, y: 0.0 });
+        // A floating window, as GTK 4 reports it relative to itself: the
+        // centred button lands on the window's centre on the screen.
+        let floating = rect(500.0, 200.0, 600.0, 400.0);
+        let offset = super::screen_offset(Some(rect(0.0, 0.0, 600.0, 400.0)), floating).unwrap();
+        let button = super::translated(rect(200.0, 150.0, 200.0, 100.0), offset);
+        assert_eq!(button.origin, LogicalPoint { x: 700.0, y: 350.0 });
     }
 
     #[test]
     fn extents_that_cannot_be_related_to_the_window_are_not_anchored() {
         let window = rect(1280.0, 0.0, 1280.0, 1440.0);
 
+        // A root of another size gives no point known to be the window's,
+        // even where its origin happens to sit on the window's.
         assert_eq!(
             super::screen_offset(Some(rect(0.0, 0.0, 1320.0, 1480.0)), window),
+            None
+        );
+        assert_eq!(
+            super::screen_offset(Some(rect(1280.0, 0.0, 1320.0, 1480.0)), window),
             None
         );
         assert_eq!(super::screen_offset(None, window), None);
