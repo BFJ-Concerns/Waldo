@@ -255,3 +255,66 @@ fn every_way_to_name_a_desktop_has_a_literal_example_in_the_skill() {
         "desktop selectors the schema accepts but the skill never shows: {missing:?}"
     );
 }
+
+/// The most of a skill's body, the text after its front matter, that the
+/// Antigravity CLI loads; it drops the rest without telling the agent.
+const ANTIGRAVITY_SKILL_BODY_BYTES: usize = 24_000;
+
+#[test]
+fn the_skill_body_fits_what_every_supported_agent_loads() {
+    let files = skill_files();
+    let (_, text) = files
+        .iter()
+        .find(|(name, _)| name == "SKILL.md")
+        .expect("the skill has a body");
+    let body = text
+        .strip_prefix("---\n")
+        .and_then(|rest| rest.split_once("\n---\n"))
+        .map(|(_, body)| body)
+        .expect("SKILL.md opens with front matter");
+    assert!(
+        body.len() <= ANTIGRAVITY_SKILL_BODY_BYTES,
+        "the skill's body is {} bytes, and the Antigravity CLI loads only the first {}: \
+         move guidance only some moments need into a file under references/",
+        body.len(),
+        ANTIGRAVITY_SKILL_BODY_BYTES
+    );
+}
+
+#[test]
+fn every_reference_the_skill_names_is_shipped_and_every_shipped_one_is_named() {
+    let files = skill_files();
+    let shipped: BTreeSet<&str> = files
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .filter(|name| *name != "SKILL.md")
+        .collect();
+    let mut named = BTreeSet::new();
+    for (_, text) in &files {
+        let mut rest = text.as_str();
+        while let Some(start) = rest.find("`references/") {
+            let after = &rest[start + 1..];
+            let Some(length) = after.find('`') else {
+                break;
+            };
+            named.insert(after[..length].to_owned());
+            rest = &after[length + 1..];
+        }
+    }
+    let missing: Vec<_> = named
+        .iter()
+        .filter(|name| !shipped.contains(name.as_str()))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "files the skill names but the plugin does not ship: {missing:?}"
+    );
+    let unnamed: Vec<_> = shipped
+        .iter()
+        .filter(|name| !named.contains(**name))
+        .collect();
+    assert!(
+        unnamed.is_empty(),
+        "files the plugin ships but nothing in the skill names, so no agent reaches them: {unnamed:?}"
+    );
+}
