@@ -1,6 +1,7 @@
 //! Focused-window AT-SPI observation and deterministic element actions.
 
 mod focused_field;
+mod introspection;
 mod paste;
 mod text_entry;
 
@@ -16,7 +17,6 @@ use std::{
 use atspi_common::{
     Action as AtspiAction, CoordType, Interface, InterfaceSet, ObjectRefOwned, StateSet,
 };
-use quick_xml::{Reader, events::Event};
 use waldo_action::{ActionExecution, ActionExecutionFailure, ActionExecutor};
 use waldo_controller::ExecutionToken;
 use waldo_endpoints::DesktopEndpoints;
@@ -28,6 +28,8 @@ use zbus::blocking::{Connection, Proxy, connection::Builder as ConnectionBuilder
 
 use crate::x11_owner::X11Owner;
 
+#[cfg(test)]
+mod read_tests;
 mod x11_owner;
 
 const MAX_NODES: usize = 256;
@@ -331,12 +333,12 @@ impl AccessibilityBackend {
             "confirm accessibility element before action",
         ))
         .map_err(ActionExecutionFailure::not_executed)?;
-        let interfaces: InterfaceSet = accessible.call("GetInterfaces", &()).map_err(|error| {
-            ActionExecutionFailure::not_executed(ProtocolError::backend_failure(
-                format!("read accessibility interfaces before action: {error}"),
-                true,
-            ))
-        })?;
+        let interfaces: InterfaceSet = confirm_resolved(required(
+            &accessible,
+            accessible.call("GetInterfaces", &()),
+            "read accessibility interfaces before action",
+        ))
+        .map_err(ActionExecutionFailure::not_executed)?;
 
         match operation {
             AccessibilityOperation::Invoke { action } => {
@@ -1334,39 +1336,14 @@ fn reports_gone(error: &zbus::Error) -> bool {
 
 /// Whether the path holds an object. An unregistered GDBus path returns
 /// an introspection node without interfaces, including when the path is
-/// an ancestor of objects. A failed probe leaves existence unknown.
+/// an ancestor of objects. An invalid document or an inconclusive probe
+/// leaves existence unknown.
 fn path_registered(result: zbus::fdo::Result<String>) -> Option<bool> {
     let xml = match result {
         Ok(xml) => xml,
         Err(error) => return reports_gone(&error.into()).then_some(false),
     };
-    let mut reader = Reader::from_str(&xml);
-    reader.config_mut().trim_text(true);
-    let mut depth = 0_usize;
-    let mut root_seen = false;
-    let mut registered = false;
-    loop {
-        let event = reader.read_event().ok()?;
-        match &event {
-            Event::Start(tag) | Event::Empty(tag) => {
-                match depth {
-                    0 if !root_seen && tag.name().as_ref() == b"node" => root_seen = true,
-                    0 => return None,
-                    1 if tag.name().as_ref() == b"interface" => registered = true,
-                    1 if tag.name().as_ref() != b"node" => return None,
-                    _ => {}
-                }
-                if matches!(event, Event::Start(_)) {
-                    depth += 1;
-                }
-            }
-            Event::End(_) => depth = depth.checked_sub(1)?,
-            Event::Decl(_) | Event::DocType(_) if !root_seen => {}
-            Event::Comment(_) => {}
-            Event::Eof => return (root_seen && depth == 0).then_some(registered),
-            _ => return None,
-        }
-    }
+    introspection::root_has_interfaces(&xml)
 }
 
 /// A required read can fail because its object went away or because the
@@ -1845,8 +1822,8 @@ fn action_error(operation: &str, error: zbus::Error) -> ActionExecutionFailure {
     )
 }
 
-/// The last read before acting on a resolved element: only an object that
-/// has gone makes the target stale; any other failure is the backend's.
+/// Classifies a pre-action read. A vanished object makes the target stale.
+/// Other read failures retain their original backend error.
 fn confirm_resolved<T>(result: Result<T, ReadError>) -> Result<T, ProtocolError> {
     match result {
         Ok(value) => Ok(value),

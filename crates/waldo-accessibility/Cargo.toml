@@ -11,7 +11,7 @@ description = "AT-SPI accessibility observation and element actions for Waldo."
 [dependencies]
 atspi-common.workspace = true
 nix.workspace = true
-quick-xml = "0.41"
+quick-xml = "0.39"
 tokio.workspace = true
 waldo-action = { path = "../waldo-action" }
 waldo-controller = { path = "../waldo-controller" }
@@ -22,3 +22,6 @@ zbus.workspace = true
 
 [lib]
 path = "src/lib.rs"
+
+[dev-dependencies]
+zbus = { workspace = true, features = ["p2p"] }
