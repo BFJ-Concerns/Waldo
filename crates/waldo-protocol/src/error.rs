@@ -65,6 +65,16 @@ impl ProtocolError {
         }
     }
 
+    /// Focus moved away from where the action was to land before it
+    /// dispatched anything; the caller observes again before repeating it.
+    pub fn focus_changed(message: impl Into<String>) -> Self {
+        Self {
+            code: ErrorCode::FocusChanged,
+            message: message.into(),
+            retryable: true,
+        }
+    }
+
     /// The batch was cancelled before or during this action; the caller
     /// decides what to repeat after observing again.
     pub fn cancelled(message: impl Into<String>) -> Self {
