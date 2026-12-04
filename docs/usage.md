@@ -15,7 +15,7 @@ client and the results they return. The
 | `query` | `include_windows`, optional `desktop` | One desktop's outputs, workspaces, focus, keyboard layout and lease state, with capabilities and the list of every desktop the controller serves |
 | `observe` | `source`, `include_accessibility`, optional `continue_from` and `desktop` | An observation identifier, coordinates, a PNG and any available accessibility state; where requested accessibility state is missing or partial (a tree cut short, a window whose tree was not found because no application was shown to be its own, element bounds that could not be placed on the screen), `accessibility_limitation` says what and why |
 | `act` | `observation_id`, ordered `actions`, `verification` predicates | Per-action receipts, the application outcome and, when available, a resulting observation. Verification runs once the actions finish: a frame-change or element predicate is judged on that resulting observation, a window predicate on a fresh inspection of the desktop's windows, and `process_exited` on whether the process still exists. An element predicate cited against an observation made without `include_accessibility`, or a frame comparison against another source, is refused before any action. An element predicate whose resulting observation has no accessibility state, because it was unavailable, fails after the actions have run |
-| `stop` | Empty object | Cancels the client's batch and releases its driving lease and any held input on every desktop it drives, and touches no desktop the client does not drive; `released_sessions` lists each driving session it ended with its `desktop_id`, and `cleanup_limitation` says what cleanup could not restore, such as a preserved clipboard |
+| `stop` | Empty object | Cancels the client's batch, withdraws each `act` sent before it that has not begun, answered `cancelled`, and releases its driving lease and any held input on every desktop it drives, and touches no desktop the client does not drive; `released_sessions` lists each driving session it ended with its `desktop_id`, and `cleanup_limitation` says what cleanup could not restore, such as a preserved clipboard |
 
 A tool result carries `isError` when the controller refuses the request,
 an `act` batch fails to complete, a `stop` leaves desktop state unrestored
@@ -86,8 +86,10 @@ answered with 2025-11-25, and an array sent as a request is refused.
   list. Each such request is a caller of its own: a Query or Observe naming
   `private`, or no desktop, starts a new private desktop, and later
   requests name it by the `desktop_id` in the result. A desktop started for
-  a request that then fails, or is cancelled, is ended; one the controller
-  will not end is left to its idle timeout.
+  a request the controller then refuses, or that is cancelled, is ended; one
+  the controller will not end is left to its idle timeout. One whose
+  observation came back but whose image could not be shown is kept, and the
+  failed result names it.
 - A request without that metadata is served under an earlier revision once
   the client has sent `initialize`, with its `protocolVersion`,
   `capabilities` and `clientInfo`, and then `notifications/initialized`.
@@ -112,11 +114,13 @@ read the whole of it.
 reader.
 
 The server sends the controller one `act` at a time, in the order their
-lines arrive. A `stop` stops the running batch and withdraws every `act`
-that arrived before it and is still waiting its turn: each is answered with
-`cancelled` and none of its actions runs, so no `act` sent before a `stop`
-reaches the desktop after that `stop` has returned. An `act` sent after the
-`stop` runs in its turn. `notifications/cancelled` naming a running `act`
+lines arrive, each after every `stop` that arrived before it. A `stop`
+stops the running batch and withdraws every `act` that arrived before it
+and is still waiting its turn: each is answered with `cancelled`, not
+retryable, even where the controller connection has since been lost, and
+none of its actions runs, so no `act` sent before a `stop` reaches the
+desktop after that `stop` has returned. An `act` sent after the `stop`
+runs in its turn. `notifications/cancelled` naming a running `act`
 stops its batch as `stop` does, releasing the server's driving lease, and
 that `act` is never answered. One naming an `act` still waiting its turn
 withdraws it unsent, and the running one carries on. A cancelled `observe`
