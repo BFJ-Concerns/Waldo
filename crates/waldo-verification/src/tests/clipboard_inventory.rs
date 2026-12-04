@@ -30,30 +30,8 @@ scenario=$2
 shift 2
 printf '%s\n' "$*" >> "$directory/calls"
 case "$1" in
-    --watch)
-        printf '%s\n' "$$" > "$directory/watcher-pid"
-        shift
-        case "$scenario" in
-            exit) exit 7 ;;
-            no-report) exec sleep 60 ;;
-            nil|clear|data|sensitive) state=$scenario ;;
-            first-state) state=nil ;;
-            invalid) state=unknown ;;
-            unset) state= ;;
-            oversized) state=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx ;;
-            *) state=data ;;
-        esac
-        CLIPBOARD_STATE="$state" "$@"
-        if [ "$scenario" = first-state ]; then
-            CLIPBOARD_STATE=data "$@"
-        fi
-        exec sleep 60
-        ;;
     --list-types)
         case "$scenario" in
-            nil|clear|first-state)
-                printf 'Keine Auswahl vorhanden\n' >&2
-                exit 1 ;;
             list-failure)
                 printf 'Verbindung fehlgeschlagen\n' >&2
                 exit 1 ;;
@@ -93,37 +71,38 @@ esac
         &self,
         scenario: &str,
     ) -> Result<Vec<RepresentationEvidence>, Box<dyn std::error::Error>> {
-        clipboard_inventory_with(&self.executable, scenario)
+        clipboard_inventory_with(&self.executable, scenario, || Ok(false))
     }
 
-    fn assert_reaped(&self) {
-        let pid = fs::read_to_string(self.root.path().join("watcher-pid")).unwrap();
-        assert!(
-            !Command::new("kill")
-                .args(["-0", pid.trim()])
-                .stderr(Stdio::null())
-                .status()
-                .unwrap()
-                .success(),
-            "watcher {pid:?} is still alive or unreaped"
-        );
+    fn calls(&self) -> Vec<String> {
+        fs::read_to_string(self.root.path().join("calls"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
     }
 }
 
 #[test]
-fn empty_selection_is_localisation_independent() {
-    for scenario in ["nil", "clear", "first-state"] {
-        let fake = FakePaste::new();
-        assert!(fake.inventory(scenario).unwrap().is_empty());
-        let calls = fs::read_to_string(fake.root.path().join("calls")).unwrap();
-        assert_eq!(
-            calls.lines().count(),
-            1,
-            "empty selection must skip MIME reads"
-        );
-        assert!(calls.starts_with("--watch "));
-        fake.assert_reaped();
-    }
+fn empty_selection_skips_external_paste() {
+    let fake = FakePaste::new();
+    assert!(
+        clipboard_inventory_with(&fake.executable, "empty", || Ok(true))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!fake.root.path().join("calls").exists());
+}
+
+#[test]
+fn failed_selection_probe_is_not_an_empty_clipboard() {
+    let fake = FakePaste::new();
+    let error = clipboard_inventory_with(&fake.executable, "unknown", || {
+        Err("the compositor disconnected".into())
+    })
+    .unwrap_err();
+    assert_eq!(error.to_string(), "the compositor disconnected");
+    assert!(!fake.root.path().join("calls").exists());
 }
 
 #[test]
@@ -145,11 +124,17 @@ fn populated_selection_preserves_mime_order_bytes_and_digests() {
             sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
         },
     ];
-    for scenario in ["data", "sensitive"] {
-        let fake = FakePaste::new();
-        assert_eq!(fake.inventory(scenario).unwrap(), expected);
-        fake.assert_reaped();
-    }
+    let fake = FakePaste::new();
+    assert_eq!(fake.inventory("data").unwrap(), expected);
+    assert_eq!(
+        fake.calls(),
+        [
+            "--list-types",
+            "--no-newline --type text/plain",
+            "--no-newline --type application/octet-stream",
+            "--no-newline --type application/x-empty",
+        ],
+    );
 }
 
 #[test]
@@ -170,39 +155,5 @@ fn failed_reads_are_errors_regardless_of_diagnostic_wording() {
     ] {
         let fake = FakePaste::new();
         assert_eq!(fake.inventory(scenario).unwrap_err().to_string(), context);
-        fake.assert_reaped();
     }
-}
-
-#[test]
-fn watcher_exiting_without_a_state_report_is_an_error() {
-    let fake = FakePaste::new();
-    let error = fake.inventory("exit").unwrap_err().to_string();
-    assert!(error.contains("wl-paste --watch"), "{error}");
-    assert!(
-        error.contains("exited") || error.contains("closed"),
-        "{error}"
-    );
-    fake.assert_reaped();
-}
-
-#[test]
-fn unknown_unset_and_oversized_states_are_errors() {
-    for scenario in ["invalid", "unset", "oversized"] {
-        let fake = FakePaste::new();
-        let error = fake.inventory(scenario).unwrap_err().to_string();
-        assert!(error.contains("wl-paste --watch"), "{error}");
-        assert!(error.contains("CLIPBOARD_STATE"), "{error}");
-        fake.assert_reaped();
-    }
-}
-
-#[test]
-fn watcher_without_a_report_times_out_and_is_reaped() {
-    let fake = FakePaste::new();
-    let start = Instant::now();
-    let error = fake.inventory("no-report").unwrap_err().to_string();
-    assert!(error.contains("wl-paste --watch timed out"), "{error}");
-    assert!(start.elapsed() < Duration::from_secs(4));
-    fake.assert_reaped();
 }

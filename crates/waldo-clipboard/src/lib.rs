@@ -36,6 +36,18 @@ pub fn regular_clipboard_seat(endpoints: &DesktopEndpoints) -> Result<String, Pr
     stable_offer::probe(endpoints).map(|seat| seat.name)
 }
 
+/// Checks for a regular selection on the named seat without requesting any
+/// MIME representation from its owner.
+pub fn regular_clipboard_is_empty(
+    endpoints: &DesktopEndpoints,
+    seat: &str,
+) -> Result<bool, ProtocolError> {
+    stable_offer::selection_is_empty(&stable_offer::Seat {
+        endpoints: endpoints.clone(),
+        name: seat.to_owned(),
+    })
+}
+
 /// Reads and owns the regular Wayland clipboard through data-control.
 #[derive(Debug)]
 pub struct ClipboardExecutor {
