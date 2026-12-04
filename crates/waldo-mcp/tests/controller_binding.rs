@@ -275,11 +275,12 @@ async fn invalid_tool_arguments_are_structured_and_do_not_touch_controller_state
 
     open_session(&mut client_writer, &mut client_reader).await;
 
-    for (id, name, arguments) in [
+    for (id, name, arguments, detail) in [
         (
             2,
             "query",
             json!({"include_windows": false, "desktop": {"type": "live"}, "future_field": true}),
+            None,
         ),
         (
             3,
@@ -289,8 +290,24 @@ async fn invalid_tool_arguments_are_structured_and_do_not_touch_controller_state
                 "actions": [{"type": "future_action"}],
                 "verification": []
             }),
+            None,
         ),
-        (4, "stop", json!({"unexpected": true})),
+        (4, "stop", json!({"unexpected": true}), None),
+        (
+            5,
+            "query",
+            json!({"include_windows": false, "desktop": {"type": "existing", "desktop_id": "rampant1-badger"}}),
+            Some((
+                "rampant1-badger",
+                "two words joined by a hyphen, such as rampant-badger",
+            )),
+        ),
+        (
+            6,
+            "query",
+            json!({"include_windows": false, "desktop": {"type": "existing", "desktop_id": "rampant-badgr"}}),
+            Some(("rampant-badgr", "its words are not Waldo's")),
+        ),
     ] {
         send(
             &mut client_writer,
@@ -313,20 +330,28 @@ async fn invalid_tool_arguments_are_structured_and_do_not_touch_controller_state
             response["result"]["structuredContent"]["error"]["retryable"],
             false
         );
+        if let Some((code, reason)) = detail {
+            let message = response["result"]["structuredContent"]["error"]["message"]
+                .as_str()
+                .unwrap();
+            for expected in [code, reason, "desktop_id", "waldo desktops"] {
+                assert!(message.contains(expected), "{message}");
+            }
+        }
     }
 
     send(
         &mut client_writer,
         json!({
             "jsonrpc": "2.0",
-            "id": 5,
+            "id": 7,
             "method": "tools/call",
             "params": {"name": "query", "arguments": {"include_windows": false, "desktop": {"type": "live"}}}
         }),
     )
     .await;
     let queried = receive(&mut client_reader).await;
-    assert_eq!(queried["id"], 5);
+    assert_eq!(queried["id"], 7);
     assert_eq!(
         queried["result"]["structuredContent"]["result"]["driving_session"],
         Value::Null
@@ -1700,6 +1725,11 @@ async fn a_stop_withdraws_every_act_read_before_it_that_had_not_reached_the_cont
             withdrawn["structuredContent"]["error"]["code"], "cancelled",
             "{withdrawn}"
         );
+        let message = withdrawn["structuredContent"]["error"]["message"]
+            .as_str()
+            .unwrap();
+        assert!(message.contains("a stop sent after this act"), "{message}");
+        assert!(message.contains("none of its actions ran"), "{message}");
         assert_eq!(
             withdrawn["structuredContent"]["error"]["retryable"], false,
             "{withdrawn}"

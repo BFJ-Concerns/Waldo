@@ -336,7 +336,12 @@ impl waldo_action::ActionExecutor for CancellableExecutor {
         _action: &waldo_protocol::Action,
         cancellation: &waldo_controller::ExecutionToken,
     ) -> Result<waldo_action::ActionExecution, waldo_action::ActionExecutionFailure> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !cancellation.is_cancelled() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "CLI never cancelled the executor"
+            );
             std::thread::sleep(Duration::from_millis(1));
         }
         self.cancelled.store(true, Ordering::Release);
@@ -372,29 +377,45 @@ async fn binary_stop_during_execution_skips_post_action_capture_and_exits_succes
             cancelled: cancelled.clone(),
             captures_after_cancellation: captures_after_cancellation.clone(),
         }),
-        Arc::new(CancellableExecutor { cancelled }),
+        Arc::new(CancellableExecutor {
+            cancelled: cancelled.clone(),
+        }),
     )
     .unwrap();
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let task = tokio::spawn(service.run_until(async {
         let _ = shutdown_rx.await;
     }));
-    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_waldo"))
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_waldo"));
+    command
+        .kill_on_drop(true)
         .arg("--socket")
         .arg(&path)
         .args(["--desktop", "live", "act"])
         .arg(&act)
         .arg("--observe")
         .arg(&observe)
-        .args(["--stop-after-ms", "100"])
-        .output()
+        .args(["--stop-after-ms", "1000"]);
+    let output = tokio::time::timeout(Duration::from_secs(10), command.output())
         .await
+        .expect("CLI must return after Stop")
         .unwrap();
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(
         value["act"]["result"]["stop_reason"], "cancelled",
         "{value}"
     );
+    assert!(
+        cancelled.load(Ordering::Acquire),
+        "the executor must observe Stop after dispatch: {value}"
+    );
+    let receipt = &value["act"]["result"]["receipts"][0];
+    assert_eq!(receipt["status"], "failed", "{value}");
+    assert_eq!(
+        receipt["error"]["message"], "cancelled during execution",
+        "{value}"
+    );
+    assert_eq!(value["stop"]["type"], "stopped", "{value}");
     assert!(
         value["act"]["result"]["completion_error"].is_null(),
         "{value}"

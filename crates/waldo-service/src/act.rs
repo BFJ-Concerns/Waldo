@@ -541,6 +541,10 @@ mod tests {
             application_outcome(StopReason::Completed, true, false, &[]),
             ApplicationOutcome::Inconclusive
         );
+        assert_eq!(
+            application_outcome(StopReason::Completed, true, true, &[]),
+            ApplicationOutcome::Inconclusive
+        );
     }
 
     #[test]
