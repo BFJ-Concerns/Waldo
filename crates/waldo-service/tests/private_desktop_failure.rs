@@ -7,7 +7,7 @@
 
 use std::{
     fs,
-    os::unix::fs::{DirBuilderExt, MetadataExt},
+    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -31,6 +31,10 @@ use waldo_screencopy::Screencopy;
 use waldo_service::{ControllerService, DesktopBackends, PrivateDesktopHost, StoodUpDesktop};
 use waldo_socket::ControllerClient;
 
+#[path = "common/x11_files.rs"]
+mod x11_files;
+use x11_files::X11File;
+
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 struct TestDirectory(PathBuf);
@@ -51,40 +55,6 @@ struct ReleaseRecord {
     directory: PathBuf,
     releases: AtomicUsize,
     x11_files: Vec<X11File>,
-}
-
-struct X11File {
-    path: PathBuf,
-    identity: (u64, u64, i64, i64),
-}
-
-impl X11File {
-    fn for_display(display: &str) -> Vec<Self> {
-        let display = display.strip_prefix(':').unwrap().parse::<u32>().unwrap();
-        [
-            PathBuf::from(format!("/tmp/.X11-unix/X{display}")),
-            PathBuf::from(format!("/tmp/.X{display}-lock")),
-        ]
-        .into_iter()
-        .map(|path| Self {
-            identity: Self::identity(&path).expect("private X11 file at startup"),
-            path,
-        })
-        .collect()
-    }
-
-    fn identity(path: &Path) -> Option<(u64, u64, i64, i64)> {
-        match fs::symlink_metadata(path) {
-            Ok(info) => Some((info.dev(), info.ino(), info.ctime(), info.ctime_nsec())),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => panic!("check {}: {error}", path.display()),
-        }
-    }
-
-    fn remains(&self) -> bool {
-        // Another desktop can acquire the display as soon as it is free.
-        Self::identity(&self.path) == Some(self.identity)
-    }
 }
 
 impl ActionExecutor for ReleaseRecord {
@@ -121,10 +91,7 @@ impl PrivateDesktopHost for RealDesktops {
         let record = Arc::new(ReleaseRecord {
             directory,
             releases: AtomicUsize::new(0),
-            x11_files: desktop
-                .x11_display()
-                .map(X11File::for_display)
-                .unwrap_or_default(),
+            x11_files: X11File::for_desktop(desktop.endpoints()),
         });
         self.started.lock().unwrap().push(Arc::clone(&record));
         let endpoints = desktop.endpoints().clone();

@@ -117,15 +117,22 @@ impl Runtime {
     }
 
     fn start_scope_process(&mut self) -> Result<(), StartError> {
+        self.tell_supervisor("start\n")?;
+        self.wait_for("desktop supervisor", |runtime| {
+            runtime.directory.join("scope-ready").exists().then_some(())
+        })
+    }
+
+    /// The supervisor stops the compositor it was told of before the rest of
+    /// the desktop when the controller dies, and removes the X11 files it
+    /// left.
+    fn tell_supervisor(&mut self, message: &str) -> Result<(), StartError> {
         self.supervisor
             .as_mut()
             .unwrap()
             .1
-            .write_all(b"start\n")
-            .map_err(|error| process_error("desktop supervisor", error))?;
-        self.wait_for("desktop supervisor", |runtime| {
-            runtime.directory.join("scope-ready").exists().then_some(())
-        })
+            .write_all(message.as_bytes())
+            .map_err(|error| process_error("desktop supervisor", error))
     }
 
     fn start_processes(&mut self, spec: &DesktopSpec) -> Result<DesktopEndpoints, StartError> {
@@ -174,7 +181,10 @@ impl Runtime {
             .env("XAUTHORITY", authority)
             .env("WINIT_UNIX_BACKEND", "x11")
             .env("WINIT_X11_SCALE_FACTOR", "1");
-        self.compositor = Some(Compositor::new(self.spawn_scoped(niri, "niri")?, started));
+        self.compositor = Some(Compositor::new(
+            self.spawn_scoped(niri, "niri", true)?,
+            started,
+        ));
         let (wayland, ipc) = self.wait_for("niri", |runtime| {
             let wayland = runtime.socket("wayland-", "")?;
             let ipc = runtime.socket("niri.", ".sock")?;
@@ -217,7 +227,7 @@ impl Runtime {
         if let Some((wayland, ipc)) = display {
             bus.env("WAYLAND_DISPLAY", wayland).env("NIRI_SOCKET", ipc);
         }
-        self.bus = Some(self.spawn_scoped(bus, "dbus-daemon")?);
+        self.bus = Some(self.spawn_scoped(bus, "dbus-daemon", false)?);
         let bus = self.wait_for("dbus-daemon", |_| {
             let address = fs::read_to_string(&address_file).ok()?;
             address
@@ -290,10 +300,14 @@ impl Runtime {
         command
     }
 
+    /// Starts `command` in the desktop's scope. With `name_to_supervisor`,
+    /// the supervisor is told its PID before it runs, so that a controller
+    /// dying at any point after leaves the supervisor able to stop it.
     fn spawn_scoped(
         &mut self,
         mut command: Command,
         program: &'static str,
+        name_to_supervisor: bool,
     ) -> Result<Child, StartError> {
         let mut child = command
             .stdin(Stdio::piped())
@@ -302,10 +316,20 @@ impl Runtime {
             .map_err(|error| process_error(program, error))?;
         let mut gate = child.stdin.take().expect("spawned with piped stdin");
         let pid = child.id();
-        if let Err(error) = self.attach(pid).and_then(|()| gate.write_all(b"start\n")) {
+        let started = if name_to_supervisor {
+            self.tell_supervisor(&format!("{program} {pid}\n"))
+        } else {
+            Ok(())
+        }
+        .and_then(|()| {
+            self.attach(pid)
+                .and_then(|()| gate.write_all(b"start\n"))
+                .map_err(|error| process_error(program, error))
+        });
+        if let Err(error) = started {
             drop(gate);
             let _ = child.wait();
-            return Err(process_error(program, error));
+            return Err(error);
         }
         Ok(child)
     }
@@ -415,17 +439,14 @@ impl Runtime {
                 "could not wait for the private desktop's supervisor: {error}"
             )),
         };
-        if let Some(mut compositor) = self.compositor.take() {
-            if limitation.is_some() {
-                compositor.kill();
-            }
-            if let Err(error) = compositor.finish(limitation.is_none()) {
-                let detail = format!("could not finish the private desktop's compositor: {error}");
-                limitation = Some(match limitation {
-                    Some(earlier) => format!("{earlier}; {detail}"),
-                    None => detail,
-                });
-            }
+        if let Some(mut compositor) = self.compositor.take()
+            && let Err(error) = compositor.finish(limitation.is_none())
+        {
+            let detail = format!("could not finish the private desktop's compositor: {error}");
+            limitation = Some(match limitation {
+                Some(earlier) => format!("{earlier}; {detail}"),
+                None => detail,
+            });
         }
         if let Some(mut bus) = self.bus.take() {
             if limitation.is_some() {
@@ -645,6 +666,13 @@ mod tests {
         assert!(limitation.contains("org.a11y.Bus"), "{limitation}");
         assert!(!unanswered.left_behind);
         assert_eq!(checks_left(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_supervisor_script_survives_systemd_run_substitution() {
+        // systemd-run replaces each braced variable in its arguments, an
+        // unknown one with nothing, before the shell sees the script.
+        assert!(!include_str!("supervise.sh").contains("${"));
     }
 
     #[test]

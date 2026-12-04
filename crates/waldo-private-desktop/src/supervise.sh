@@ -29,9 +29,51 @@ while [ ! -f "$directory/scope-ready" ] && [ ! -f "$directory/scope-exit" ]; do
     sleep 0.025
 done
 
-# The controller sends no more messages after startup. Its pipe closes
-# both when it ends this desktop and when the controller process exits.
-while read -r ignored; do :; done
+# After startup the controller names its compositor ("niri <pid>") before
+# letting it run. Whether the controller ends this desktop or dies, at
+# any point of either, what follows leaves nothing of that compositor's
+# display behind.
+# systemd-run substitutes environment variables written with braces in
+# its arguments, so this script writes no parameter expansion that way.
+compositor=
+while read -r message value; do
+    case $message in
+    niri) compositor=$value ;;
+    esac
+done
+
+in_scope() {
+    { while read -r line; do
+        case $line in
+        */"$scope" | */"$scope"/*) return 0 ;;
+        esac
+    done <"/proc/$1/cgroup"; } 2>/dev/null
+    return 1
+}
+
+running() {
+    in_scope "$1" || return 1
+    { while read -r key state _; do
+        if [ "$key" = State: ]; then
+            [ "$state" != Z ]
+            return
+        fi
+    done <"/proc/$1/status"; } 2>/dev/null
+    return 1
+}
+
+# Niri leaves its X11 socket and lock behind when its display server goes
+# first, so it is asked to stop while Xvfb still runs. A controller that
+# ends the desktop has asked already, and its Niri has usually gone.
+if [ -n "$compositor" ] && running "$compositor" &&
+    kill -TERM "$compositor" 2>/dev/null; then
+    tries=80
+    while [ "$tries" -gt 0 ] && running "$compositor"; do
+        tries=$((tries - 1))
+        sleep 0.025
+    done
+fi
+
 stop_error=$(systemctl --user stop "$scope" 2>&1)
 status=$?
 # An empty scope may already have been unloaded after a failed start.
@@ -40,4 +82,50 @@ if [ "$status" -ne 0 ] && [ "$status" -ne 5 ]; then
     exit "$status"
 fi
 wait "$scope_process" 2>/dev/null
+
+is_bound() {
+    while read -r _ _ _ _ _ _ _ name; do
+        if [ "$name" = "$1" ] || [ "$name" = "@$1" ]; then
+            return 0
+        fi
+    done </proc/net/unix
+    return 1
+}
+
+# Remove what a Niri that could not shut down left: each lock naming its
+# PID, written since it started and owned by this user, with its socket,
+# once nothing holds that socket. The socket goes first, so no other X
+# server can take the display before the lock is gone. A controller that
+# ends the desktop holds its Niri unreaped until this script has exited,
+# so the PID cannot have passed to another process; the controller then
+# removes anything still left and reports why.
+if [ -n "$compositor" ]; then
+    for lock in /tmp/.X*-lock; do
+        IFS=X- read -r _ display _ <<EOF
+$lock
+EOF
+        case $display in
+        "" | *[!0-9]*) continue ;;
+        esac
+        if [ -L "$lock" ] || [ ! -f "$lock" ] || [ ! -O "$lock" ] ||
+            [ "$directory/niri.kdl" -nt "$lock" ]; then
+            continue
+        fi
+        owner=
+        read -r owner <"$lock"
+        [ "$owner" = "$compositor" ] || continue
+        socket=/tmp/.X11-unix/X$display
+        if is_bound "$socket"; then
+            printf 'kept %s: its socket is still bound\n' "$lock" >&2
+            continue
+        fi
+        if [ -S "$socket" ] && [ ! -L "$socket" ] && [ -O "$socket" ]; then
+            rm -f -- "$socket"
+        elif [ -e "$socket" ] || [ -L "$socket" ]; then
+            printf 'kept %s: unexpected file at %s\n' "$lock" "$socket" >&2
+            continue
+        fi
+        rm -f -- "$lock"
+    done
+fi
 rm -rf -- "$directory"

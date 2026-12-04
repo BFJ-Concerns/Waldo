@@ -103,6 +103,20 @@ private_desktop_test() {
     fi
 }
 
+private_desktop_cleanup_test() {
+    local name="$1" missing="$2" x11="$3"
+    shift 3
+    local require_x11=0
+    if [[ -z "$missing" ]]; then
+        if [[ -n "$x11" ]]; then
+            printf 'Omitted X11 socket and lock cleanup check in %s (%s)\n' "$name" "$x11"
+        else
+            require_x11=1
+        fi
+    fi
+    WALDO_TEST_REQUIRE_PRIVATE_X11="$require_x11" private_desktop_test "$name" "$missing" "$@"
+}
+
 missing_programs() {
     local program
     local -a missing=()
@@ -176,7 +190,7 @@ PYTHON
 }
 
 test_private_desktops() {
-    local niri compositor bus gtk runtime gtk_runtime
+    local niri compositor bus gtk runtime gtk_runtime x11
     niri=$(missing_programs niri)
     compositor=$(missing_programs niri Xvfb)
     bus=$(missing_programs dbus-daemon systemd-run systemctl busctl)
@@ -190,6 +204,12 @@ test_private_desktops() {
     fi
     gtk_runtime="${runtime:-$gtk}"
 
+    x11=$(missing_programs Xwayland xwayland-satellite)
+    if [[ -z "$runtime" && -z "$x11" ]] &&
+        ! env -u DISPLAY xwayland-satellite :65535 --test-listenfd-support >/dev/null 2>&1; then
+        x11="xwayland-satellite does not support on-demand activation"
+    fi
+
     private_desktop_test runtime::tests::the_nested_compositor_accepts_its_configuration \
         "$niri" -p waldo-private-desktop --lib
     private_desktop_test runtime::tests::the_accessibility_check_answers_either_way_and_leaves_nothing_behind \
@@ -198,33 +218,19 @@ test_private_desktops() {
         "$gtk_runtime" -p waldo-private-desktop --test nested
     private_desktop_test failed_start_removes_its_runtime_directory \
         "$runtime" -p waldo-private-desktop --test nested
-    private_desktop_test real_backends_address_three_nested_desktops_independently \
-        "$gtk_runtime" -p waldo-service --test nested_service
+    private_desktop_cleanup_test real_backends_address_three_nested_desktops_independently \
+        "$gtk_runtime" "$x11" -p waldo-service --test nested_service
     private_desktop_test missing_x11_programs_leave_a_usable_wayland_desktop \
         "$gtk_runtime" -p waldo-service --test nested_service
     private_desktop_test daemon_idle_override_closes_the_desktop_and_its_application \
         "$gtk_runtime" -p waldo-service --test nested_service
 
-    local x11_runtime="$gtk_runtime"
-    if [[ -z "$x11_runtime" ]]; then
-        local -a missing_x11=()
-        for program in Xwayland xwayland-satellite; do
-            if ! type -P "$program" >/dev/null; then
-                missing_x11+=("$program")
-            fi
-        done
-        if (( ${#missing_x11[@]} )); then
-            x11_runtime="missing on PATH: ${missing_x11[*]}"
-        elif ! env -u DISPLAY xwayland-satellite :0 --test-listenfd-support >/dev/null 2>&1; then
-            x11_runtime="xwayland-satellite does not support on-demand activation"
-        fi
-    fi
     private_desktop_test x11_launch_opens_a_window_only_on_its_private_desktop \
-        "$x11_runtime" -p waldo-service --test nested_service
+        "${gtk_runtime:-$x11}" -p waldo-service --test nested_service
     private_desktop_test server::tests::idle_reaper_ends_the_desktop_and_its_application \
         "$runtime" -p waldo-service --lib
-    private_desktop_test a_desktop_whose_compositor_died_is_closed_and_its_owner_given_a_new_one \
-        "$runtime" -p waldo-service --test private_desktop_failure
+    private_desktop_cleanup_test a_desktop_whose_compositor_died_is_closed_and_its_owner_given_a_new_one \
+        "$runtime" "$x11" -p waldo-service --test private_desktop_failure
 }
 
 if [[ "$private_only" == true ]]; then
