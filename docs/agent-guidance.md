@@ -175,29 +175,38 @@ to the schema.
   `include_accessibility` lists the focused window's elements, each with a
   handle, role, states, actions and, where Waldo could place it on the
   screen, `bounds` in logical desktop coordinates, which a pointer position
-  uses unconverted. An element carries a name, a value or text only where
-  its application gives one, so an element with no name is ordinary.
+  uses unconverted. The agent acts on an element, by its handle as much as
+  by a pointer position, only where the frame shows it: Waldo acts only on
+  what is visible, the list holds elements that are scrolled out of view or
+  covered by something else as well as those the frame shows, and an action
+  by handle on one of those is not refused, so its `executed` receipt is no
+  sign that the element was visible. An element carries a name, a value or
+  text only where its application gives one, so an element with no name is
+  ordinary.
   `accessibility_available` says whether the elements were read, and
   `accessibility_limitation` what is missing and why; where it says the
   tree was too large to read whole, an element missing from the list is not
   thereby absent. Where the limitation says the application's coordinates
   could not be anchored to the window's place on the screen, as is usual
   for a tiled window, the elements below the window carry no bounds while
-  their handles, names, states and actions still hold. The agent acts on
-  such an element by its handle where its `actions` lists one that does
-  what a click would, and otherwise finds it in the frame and converts that
-  image point as any other. A single element with no bounds under no such
-  limitation lies outside the captured frame or has no extent: the frame
-  cannot confirm what it is, that nothing covers it, or what acting on it
-  did, so the agent brings it into a frame first, and acts on it by handle
-  unseen only where its role and name leave no doubt and the result can be
-  checked some other way. Where `accessibility_available` is false nothing
-  is known of the window's elements and the empty list is no evidence that
-  an element is absent: the agent works in that window from the frame. A
-  limitation saying the window's tree was not found means either that no
-  accessible application was shown to be the window's own, or that its
-  application was found and none of its windows could be told to be the
-  observed one.
+  their handles, names, states and actions still hold. The agent finds
+  such an element in the frame, then acts on it by its handle where its
+  `actions` lists one that does what a click would, and otherwise converts
+  that image point as any other. A single element with no bounds under no
+  such limitation lies outside the captured frame or has no extent: where
+  the agent cannot find it in the frame, it brings it into one, by
+  scrolling to it or by observing a source that includes it, before any
+  action on it. Where `accessibility_available` is false nothing is known
+  of the window's elements and the empty list is no evidence that an
+  element is absent. A limitation saying the window's tree was not found
+  means that no accessible application was shown to be the window's own,
+  that its application was found and none of its windows could be told to
+  be the observed one, or that the search was left incomplete, as when some
+  applications or windows of the window's owner could not be read, so that
+  no window could be shown to be the only one that is the observed one. The
+  last can pass, so the agent observes again before anything else; where
+  the limitation returns, and in the other two cases, it works in that
+  window from the frame.
 - **Element predicates.** `element_exists` and `element_state` are measured
   on accessibility evidence. In `verification` that is the batch's
   resulting observation, taken after the actions the way the cited one was,

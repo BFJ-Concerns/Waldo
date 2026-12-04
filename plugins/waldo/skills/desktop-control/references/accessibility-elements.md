@@ -12,6 +12,13 @@ and `accessibility_limitation` says in sentences what is missing and why.
 Read both before relying on the list. The frame stays the authority for what
 is visible.
 
+Act on an element only where the frame shows it, by its handle as much as
+by a pointer position. Waldo acts only on what is visible, and the list is
+no evidence of that: it holds elements that are scrolled out of view or
+covered by something else as well as those the frame shows. An action by
+handle reaches such an element and is not refused, so an `executed` receipt
+is no sign that the element was visible.
+
 `bounds` is a rectangle in logical desktop coordinates, the space pointer
 positions are given in, so a point inside it is used as it stands, with no
 conversion from the image: its centre is `origin.x + width / 2`,
@@ -30,7 +37,8 @@ not. The limitation then says the application's accessibility coordinates
 could not be anchored to the window's place on the screen, and every element
 below the window has no `bounds`. Those elements are still the window's own:
 their handles, names, states and actions hold, and only their positions are
-unknown. Reach one in either of two ways:
+unknown. Find one in the frame by its role and by its name, or its text
+where it has no name, and then reach it in either of two ways:
 
 - **By its handle**, where its `actions` lists one that does what a click
   would. A batch that clicks this way carries no coordinates:
@@ -40,19 +48,16 @@ unknown. Reach one in either of two ways:
   element the same way. Prefer this route where it serves: it needs no
   position, and it lands on the element the handle names or fails as stale,
   never on a neighbour.
-- **In the frame**, where no listed action serves. Find the element in the
-  image by its role and by its name, or its text where it has no name, and
-  convert that image point to a pointer position as step 3 of the control
-  loop in `SKILL.md` sets out. Its position comes from the image alone: the
-  order of the list says nothing about where an element is drawn.
+- **By a pointer position**, where no listed action serves. Convert the
+  image point where you found it to a pointer position as step 3 of the
+  control loop in `SKILL.md` sets out. Its position comes from the image
+  alone: the order of the list says nothing about where an element is
+  drawn.
 
 A single element with no `bounds`, under no such limitation, lies outside
-the captured frame or was given no extent by its application. The frame
-does not show it, so nothing you can see confirms what it is, that nothing
-covers it, or what acting on it did. Bring it into a frame first: scroll to
-it, or observe a source that includes it. Act on it by its handle while it
-is out of the frame only where its role and name leave no doubt which
-element it is, and check the result by something other than the frame.
+the captured frame or was given no extent by its application. Where you
+cannot find it in the frame, bring it into one before any action on it:
+scroll to it, or observe a source that includes it.
 
 ## A window whose elements were not read
 
@@ -61,12 +66,19 @@ When `accessibility_available` is false no elements were read, and the empty
 elements, and not that the one you want is absent. `accessibility_limitation`
 gives the cause. Where it says no window has focus, focus the window with a
 window action and observe again. Where it says the window's accessibility
-tree was not found, the rest of the sentence says which of two things
-happened: no accessible application was shown to be the window's own, or
-its application was found and none of that application's windows could be
-told to be this one, as when several carry the same title. Either way there
-are no handles to act on: work in that window from the frame, with pointer
-and keyboard input, and verify with `frame_changed` or a window predicate.
+tree was not found, the rest of the sentence says which of three things
+happened: no accessible application was shown to be the window's own; its
+application was found and none of that application's windows could be told
+to be this one, as when several carry the same title; or the search was
+left incomplete, as when some applications or windows of the window's owner
+could not be read, so that no window could be shown to be the only one that
+is this one. The third can pass, since what could not be read at one moment
+may be readable at the next: observe again with `include_accessibility`
+true before anything else, and use the elements where they are now read.
+Where the limitation returns, and under the first two causes from the
+start, there are no handles to act on: work in that window from the frame,
+with pointer and keyboard input, and verify with `frame_changed` or a
+window predicate.
 
 ## Element predicates
 
