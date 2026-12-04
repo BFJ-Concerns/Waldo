@@ -1,0 +1,12 @@
+[Unit]
+Description=Take the walkthrough's prompt and login from the seed drive
+ConditionPathExists=/dev/vdb
+Before=getty@tty1.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/walkthrough/take-seed
+
+[Install]
+WantedBy=multi-user.target

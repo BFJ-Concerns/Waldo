@@ -1,0 +1,36 @@
+#!/bin/bash
+# Run the walkthrough's agent once inside the Niri session, keep what it
+# leaves behind under /var/lib/walkthrough, take the login back out and
+# power the machine off so the host can read the record.
+set -uo pipefail
+
+record=/var/lib/walkthrough
+seed="$record/seed"
+
+cd "$HOME"
+if [[ -f "$seed/env" ]]; then
+    set -a
+    . "$seed/env"
+    set +a
+fi
+claude_args=()
+if [[ -f "$seed/claude-args" ]]; then
+    mapfile -t claude_args <"$seed/claude-args"
+fi
+
+date -u +%Y-%m-%dT%H:%M:%SZ >"$record/started-at"
+claude -p --output-format stream-json --verbose "${claude_args[@]}" \
+    <"$seed/prompt" >"$record/transcript.jsonl" 2>"$record/agent-stderr.txt"
+echo "$?" >"$record/agent-exit-status"
+date -u +%Y-%m-%dT%H:%M:%SZ >"$record/finished-at"
+
+grim "$record/end-screen.png" 2>>"$record/end-state-errors.txt"
+niri msg --json windows >"$record/end-windows.json" 2>>"$record/end-state-errors.txt"
+niri msg --json outputs >"$record/end-outputs.json" 2>>"$record/end-state-errors.txt"
+systemctl --user list-units --all --no-pager >"$record/end-user-units.txt" 2>&1
+journalctl --user -b --no-pager >"$record/user-journal.txt" 2>&1
+sudo -n journalctl -b --no-pager >"$record/system-journal.txt" 2>&1
+
+rm -f "$HOME/.claude/.credentials.json" "$seed/env" && : >"$record/login-removed"
+sync
+sudo -n systemctl poweroff
