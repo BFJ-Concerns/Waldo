@@ -63,7 +63,7 @@ pub struct ToolkitPreflight {
     /// Whether Niri names the fixture's own process, or one it started, as
     /// the window's client: a native Wayland client's window is its own,
     /// and an X11 window is the X11 bridge's. `None` where Niri named no
-    /// process.
+    /// process or the process's ancestry could not be read.
     pub window_owned_by_fixture: Option<bool>,
     pub x11_root_window_seen: Option<bool>,
     pub cleanup_complete: bool,
@@ -298,7 +298,7 @@ fn preflight_fixture(
                     match niri_window_pid(title) {
                         Ok(pid) => {
                             result.window_owned_by_fixture =
-                                pid.map(|pid| process_descends_from(pid, child.0.id()));
+                                pid.and_then(|pid| process_descends_from(pid, child.0.id()));
                         }
                         Err(error) => {
                             result.limitation =
@@ -354,10 +354,12 @@ fn preflight_fixture(
         result.limitation =
             Some("fixture became ready but no matching Niri window was observed".to_owned());
     }
-    if result.compositor_window_seen {
+    // A probe that failed has already said so; its limitation is kept, not
+    // replaced by a negative result it never reached.
+    if result.compositor_window_seen && result.limitation.is_none() {
         match (spec.display_route, result.window_owned_by_fixture) {
             (_, None) => {
-                result.limitation = Some("Niri named no client process for the fixture window, so its display route was not seen".to_owned());
+                result.limitation = Some("Niri named no client process for the fixture window, or its ancestry could not be read, so its display route was not seen".to_owned());
             }
             (DisplayRoute::NativeWayland, Some(false)) => {
                 result.limitation = Some("Niri names another process than the fixture as the window's client, so the fixture did not reach Niri as a native Wayland client".to_owned());
@@ -369,6 +371,7 @@ fn preflight_fixture(
         }
     }
     if result.compositor_window_seen
+        && result.limitation.is_none()
         && spec.display_route == DisplayRoute::Xwayland
         && result.x11_root_window_seen != Some(true)
     {
@@ -498,21 +501,23 @@ fn niri_window_pid(title: &str) -> Result<Option<i32>, String> {
 
 /// Whether `pid` is `ancestor` or a process descended from it, read from
 /// each process's parent in `/proc`. A launcher that execs keeps the pid;
-/// one that forks leaves the client a descendant.
-fn process_descends_from(pid: i32, ancestor: u32) -> bool {
+/// one that forks leaves the client a descendant. `None` where a parent
+/// could not be read, as when a process in the chain has exited, since
+/// the answer is then unknown rather than no.
+fn process_descends_from(pid: i32, ancestor: u32) -> Option<bool> {
     let mut current = pid;
     // Bounded, so a parent chain read while processes come and go cannot
     // loop.
     for _ in 0..64 {
         if u32::try_from(current) == Ok(ancestor) {
-            return true;
+            return Some(true);
         }
-        match parent_process(current) {
-            Some(parent) if parent > 1 => current = parent,
-            _ => return false,
+        match parent_process(current)? {
+            parent if parent > 1 => current = parent,
+            _ => return Some(false),
         }
     }
-    false
+    None
 }
 
 fn parent_process(pid: i32) -> Option<i32> {
@@ -1187,10 +1192,12 @@ mod tests {
         let reversed = process_descends_from(own_pid, child.id());
         child.kill().unwrap();
         child.wait().unwrap();
+        let exited = process_descends_from(child_pid, own);
 
-        assert!(descends);
-        assert!(itself);
-        assert!(!reversed);
+        assert_eq!(descends, Some(true));
+        assert_eq!(itself, Some(true));
+        assert_eq!(reversed, Some(false));
+        assert_eq!(exited, None);
     }
 
     #[test]
