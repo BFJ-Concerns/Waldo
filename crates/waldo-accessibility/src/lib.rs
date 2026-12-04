@@ -2,10 +2,11 @@
 
 mod paste;
 
-pub use paste::FocusedPaste;
+pub use paste::{FocusedPaste, PasteReadback};
 
 use std::{
     collections::{BTreeMap, VecDeque},
+    ops::ControlFlow,
     sync::Mutex,
 };
 
@@ -103,7 +104,6 @@ pub struct AccessibilityBackend {
 struct BackendState {
     connection: Connection,
     registry: HandleRegistry,
-    focused: Option<ElementHandle>,
 }
 
 /// The opaque handles issued for AT-SPI objects, each meaning the object
@@ -174,7 +174,6 @@ impl AccessibilityBackend {
             state: Mutex::new(BackendState {
                 connection,
                 registry: HandleRegistry::new(),
-                focused: None,
             }),
             endpoints: endpoints.clone(),
         })
@@ -200,17 +199,35 @@ impl AccessibilityBackend {
                 false,
             )
         })?;
-        // Text entry relies on the focus this snapshot finds; until it
-        // finishes, no earlier window's element stands in for it.
-        state.focused = None;
         let connection = state.connection.clone();
         let source = BusSource {
             connection: &connection,
             endpoints: &self.endpoints,
         };
-        let snapshot = take_snapshot(&source, &mut state.registry, window, observed_region)?;
-        state.focused = snapshot.focused.clone();
-        Ok(snapshot)
+        take_snapshot(&source, &mut state.registry, window, observed_region)
+    }
+
+    /// The element of `window`, the focused Niri window, that has focus now,
+    /// read from the accessibility bus at the call rather than taken from any
+    /// earlier observation. It is searched for in the window's tree as a
+    /// snapshot reads it, within the same node budget; otherwise the inner
+    /// error says why none was found. Only a failure of the bus is an error.
+    pub fn focused_element(
+        &self,
+        window: &WindowState,
+    ) -> Result<Result<ElementHandle, String>, ProtocolError> {
+        let mut state = self.state.lock().map_err(|_| {
+            ProtocolError::backend_failure(
+                "accessibility handle registry is poisoned".to_owned(),
+                false,
+            )
+        })?;
+        let connection = state.connection.clone();
+        let source = BusSource {
+            connection: &connection,
+            endpoints: &self.endpoints,
+        };
+        find_focus(&source, &mut state.registry, window)
     }
 
     /// Checks whether a previously issued opaque handle still resolves to
@@ -265,9 +282,12 @@ impl AccessibilityBackend {
         )
     }
 
-    /// Sets text on the focused element from the latest semantic observation.
+    /// Sets text on `element`, the element [`Self::focused_element`] found
+    /// with focus. An element that has lost focus by now refuses the entry
+    /// as a changed focus, so the text never lands where focus merely was.
     pub fn set_focused_text(
         &self,
+        element: &ElementHandle,
         text: &str,
         cancellation: &ExecutionToken,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
@@ -276,73 +296,23 @@ impl AccessibilityBackend {
                 ProtocolError::cancelled("text entry was cancelled before AT-SPI dispatch"),
             ));
         }
-        let element = self
-            .state
-            .lock()
-            .map_err(|_| {
-                ActionExecutionFailure::not_executed(ProtocolError::backend_failure(
-                    "accessibility handle registry is poisoned".to_owned(),
-                    false,
-                ))
-            })?
-            .focused
-            .clone()
-            .ok_or_else(|| {
-                ActionExecutionFailure::not_executed(ProtocolError {
-                    retryable: true,
-                    ..ProtocolError::unsupported_capability(
-                        "the latest accessibility snapshot has no focused element",
-                    )
-                })
-            })?;
-        self.require_still_focused(&element)
-            .map_err(ActionExecutionFailure::not_executed)?;
+        if !self
+            .element_state(element, "focused")
+            .map_err(ActionExecutionFailure::not_executed)?
+            .unwrap_or(false)
+        {
+            return Err(ActionExecutionFailure::not_executed(
+                ProtocolError::focus_changed(
+                    "the focused element lost focus before its text was set; no text was entered",
+                ),
+            ));
+        }
         self.execute_accessibility(
-            &element,
+            element,
             &AccessibilityOperation::SetText {
                 text: text.to_owned(),
             },
         )
-    }
-
-    /// Refuses text entry into the cached focused element unless it still
-    /// has focus and its window is still the active one: a batch may have
-    /// moved focus since the snapshot that found it.
-    fn require_still_focused(&self, element: &ElementHandle) -> Result<(), ProtocolError> {
-        let (connection, observed) = {
-            let state = self.state.lock().map_err(|_| {
-                ProtocolError::backend_failure(
-                    "accessibility handle registry is poisoned".to_owned(),
-                    false,
-                )
-            })?;
-            let observed = state
-                .registry
-                .handles
-                .get(element)
-                .cloned()
-                .ok_or_else(|| stale_target("the focused accessibility element was retired"))?;
-            (state.connection.clone(), observed)
-        };
-        let still_focused =
-            object_matches_observed_identity(&connection, &observed.key, &observed.accessible_id)?
-                && read_states(&proxy(&connection, &observed.key, ACCESSIBLE)?)
-                    .or_gone()?
-                    .is_some_and(|states| states.contains(atspi_common::State::Focused));
-        if !still_focused {
-            return Err(stale_target(
-                "the observed focused element no longer has focus; observe again",
-            ));
-        }
-        let window_active = read_states(&proxy(&connection, &observed.window_root, ACCESSIBLE)?)
-            .or_gone()?
-            .is_some_and(|states| states.contains(atspi_common::State::Active));
-        if !window_active {
-            return Err(stale_target(
-                "the observed focused element's window is no longer active; observe again",
-            ));
-        }
-        Ok(())
     }
 
     fn execute_accessibility(
@@ -462,8 +432,6 @@ impl AccessibilityBackend {
                         },
                     ));
                 }
-                // Later text entry types into the element focus moved to.
-                focus_cache(self.state.lock())?.focused = Some(element.clone());
             }
             AccessibilityOperation::Select {} => {
                 let parent: ObjectRefOwned = accessible
@@ -697,6 +665,9 @@ trait AccessibilitySource {
     /// application has left the bus.
     fn application_process(&self, application: &ObjectKey) -> Result<Option<u32>, ProtocolError>;
     fn read(&self, key: &ObjectKey) -> Result<RawNode, ReadError>;
+    /// What a search for the focused element needs of an object: whether it
+    /// has focus, its identity where it does, and its children.
+    fn read_focus(&self, key: &ObjectKey) -> Result<FocusNode, ReadError>;
     /// The process the desktop's X server records as owning `window`, where
     /// Niri shows the window through its X11 bridge.
     fn x11_owner(&self, window: &WindowState, size: Option<LogicalSize>) -> X11Owner;
@@ -722,6 +693,10 @@ impl AccessibilitySource for BusSource<'_> {
 
     fn read(&self, key: &ObjectKey) -> Result<RawNode, ReadError> {
         read_node(self.connection, key)
+    }
+
+    fn read_focus(&self, key: &ObjectKey) -> Result<FocusNode, ReadError> {
+        read_focus_node(self.connection, key)
     }
 
     fn x11_owner(&self, window: &WindowState, size: Option<LogicalSize>) -> X11Owner {
@@ -771,7 +746,10 @@ fn take_snapshot(
         MAX_NODES,
         |key| source.read(key).or_gone(),
         |raw| &raw.children,
-        |key, raw, is_root| visited.push((key, raw, is_root)),
+        |key, raw, is_root| {
+            visited.push((key, raw, is_root));
+            ControlFlow::Continue(())
+        },
     )?;
     if !complete {
         limitations.push(INCOMPLETE_TREE_LIMITATION.to_owned());
@@ -833,6 +811,62 @@ fn take_snapshot(
             TreeCoverage::CutShort
         },
         limitations,
+    })
+}
+
+/// An object as a search for the focused element reads it.
+#[derive(Clone, Debug)]
+struct FocusNode {
+    focused: bool,
+    /// Read only where the object has focus.
+    accessible_id: Option<String>,
+    children: Vec<ObjectKey>,
+}
+
+impl From<RawNode> for FocusNode {
+    fn from(node: RawNode) -> Self {
+        Self {
+            focused: node.focused,
+            accessible_id: node.accessible_id,
+            children: node.children,
+        }
+    }
+}
+
+/// The element of `window` that has focus, searched for breadth-first in
+/// the window's tree as a snapshot reads it and within the same node
+/// budget, issuing its handle from `registry`; otherwise why none was found.
+fn find_focus(
+    source: &dyn AccessibilitySource,
+    registry: &mut HandleRegistry,
+    window: &WindowState,
+) -> Result<Result<ElementHandle, String>, ProtocolError> {
+    let (root, root_node) = match find_window_tree(source, window)? {
+        Ok(found) => found,
+        Err(not_found) => return Ok(Err(format!("{TREE_NOT_FOUND}: {not_found}"))),
+    };
+    let mut focused = None;
+    let complete = bounded_walk(
+        root.clone(),
+        FocusNode::from(root_node),
+        MAX_NODES,
+        |key| source.read_focus(key).or_gone(),
+        |node| &node.children,
+        |key, node, _| {
+            if node.focused {
+                focused = Some((key, node.accessible_id));
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        },
+    )?;
+    Ok(match focused {
+        Some((key, accessible_id)) => Ok(registry.handle_for(key, root, accessible_id)),
+        None if complete => Err("no element of the focused window has focus".to_owned()),
+        None => Err(format!(
+            "no element among the first {MAX_NODES} of the focused window's accessibility tree has focus, and the rest were not inspected"
+        )),
     })
 }
 
@@ -1428,6 +1462,30 @@ fn read_node(connection: &Connection, key: &ObjectKey) -> Result<RawNode, ReadEr
     })
 }
 
+fn read_focus_node(connection: &Connection, key: &ObjectKey) -> Result<FocusNode, ReadError> {
+    let accessible = proxy(connection, key, ACCESSIBLE)?;
+    let focused = read_states(&accessible)?.contains(atspi_common::State::Focused);
+    let children: Vec<ObjectRefOwned> = optional(
+        accessible.call("GetChildren", &()),
+        "read accessibility children",
+    )?
+    .unwrap_or_default();
+    let accessible_id = if focused {
+        optional_property(
+            accessible.get_property("AccessibleId"),
+            "read accessibility identity",
+        )?
+        .and_then(non_empty)
+    } else {
+        None
+    };
+    Ok(FocusNode {
+        focused,
+        accessible_id,
+        children: children.iter().filter_map(object_key).collect(),
+    })
+}
+
 /// Whether the object still exists and, when an identity was observed,
 /// still carries it. A gone object, or one whose identity can no longer
 /// be read, does not match; a failed read is an error.
@@ -1464,16 +1522,18 @@ fn object_matches_observed_identity(
 /// Visits a tree breadth-first from its prefetched root, reading each later
 /// node with `read`, and admits at most `limit` nodes, the root included,
 /// so neither the visits nor the queue of nodes waiting to be read grows
-/// past it. Returns whether every reachable node was visited. A node `read`
-/// reports gone is skipped: an element that vanished mid-walk is simply no
-/// longer there. Any other read failure ends the walk as an error.
+/// past it. Returns whether every reachable node was visited, or, where
+/// `visit` breaks the walk off, whether no node had been left out by then.
+/// A node `read` reports gone is skipped: an element that vanished mid-walk
+/// is simply no longer there. Any other read failure ends the walk as an
+/// error.
 fn bounded_walk<K: Clone, N>(
     root: K,
     root_node: N,
     limit: usize,
     mut read: impl FnMut(&K) -> Result<Option<N>, ProtocolError>,
     children: impl Fn(&N) -> &[K],
-    mut visit: impl FnMut(K, N, bool),
+    mut visit: impl FnMut(K, N, bool) -> ControlFlow<()>,
 ) -> Result<bool, ProtocolError> {
     if limit == 0 {
         return Ok(false);
@@ -1502,7 +1562,9 @@ fn bounded_walk<K: Clone, N>(
                 .map(|child| (child, None, false)),
         );
         admitted += taken;
-        visit(key, node, is_root);
+        if visit(key, node, is_root).is_break() {
+            break;
+        }
     }
     Ok(complete)
 }
@@ -1662,20 +1724,6 @@ fn confirm_resolved<T>(result: Result<T, zbus::Error>) -> Result<(), ProtocolErr
     }
 }
 
-/// The focus cache after AT-SPI has already moved focus, so a failure to
-/// record it leaves the action's outcome indeterminate.
-fn focus_cache<T>(lock: std::sync::LockResult<T>) -> Result<T, ActionExecutionFailure> {
-    lock.map_err(|_| {
-        ActionExecutionFailure::indeterminate(
-            ActionRoute::Accessibility,
-            ProtocolError::backend_failure(
-                "focus moved, but the accessibility focus cache is poisoned so later text entry cannot target it".to_owned(),
-                false,
-            ),
-        )
-    })
-}
-
 fn stale_target(message: &str) -> ProtocolError {
     ProtocolError {
         code: ErrorCode::StaleAccessibilityTarget,
@@ -1760,24 +1808,6 @@ mod tests {
     }
 
     #[test]
-    fn a_poisoned_focus_cache_after_focus_moved_is_indeterminate() {
-        let cache = std::sync::Mutex::new(());
-        let _ = std::panic::catch_unwind(|| {
-            let _guard = cache.lock().unwrap();
-            panic!("poison the cache");
-        });
-
-        match super::focus_cache(cache.lock()) {
-            Err(waldo_action::ActionExecutionFailure::Indeterminate { route, error }) => {
-                assert_eq!(route, waldo_protocol::ActionRoute::Accessibility);
-                assert_eq!(error.code, waldo_protocol::ErrorCode::BackendFailure);
-            }
-            Err(other) => panic!("focus already moved, so the failure is indeterminate: {other:?}"),
-            Ok(_) => panic!("a poisoned cache must be reported"),
-        }
-    }
-
-    #[test]
     fn a_walk_cut_at_the_node_budget_reports_the_tree_incomplete() {
         // A root whose children are leaves: `leaves + 1` nodes in all.
         let walk = |leaves: usize| {
@@ -1788,7 +1818,10 @@ mod tests {
                 super::MAX_NODES,
                 |_| Ok(Some(Vec::new())),
                 |children: &Vec<usize>| children.as_slice(),
-                |key, _, _| visited.push(key),
+                |key, _, _| {
+                    visited.push(key);
+                    std::ops::ControlFlow::Continue(())
+                },
             )
             .unwrap();
             (complete, visited.len())
@@ -1885,7 +1918,10 @@ mod tests {
                 Ok(Some((key * 1000 + 1..=key * 1000 + 1000).collect()))
             },
             |children: &Vec<usize>| children.as_slice(),
-            |_, _, _| visited += 1,
+            |_, _, _| {
+                visited += 1;
+                std::ops::ControlFlow::Continue(())
+            },
         )
         .unwrap();
 
@@ -2011,6 +2047,10 @@ mod tests {
             }
         }
 
+        fn read_focus(&self, key: &ObjectKey) -> Result<super::FocusNode, ReadError> {
+            self.read(key).map(super::FocusNode::from)
+        }
+
         fn x11_owner(&self, _: &WindowState, _: Option<LogicalSize>) -> X11Owner {
             self.x11.clone()
         }
@@ -2091,6 +2131,81 @@ mod tests {
             "{limitation}"
         );
         assert!(limitation.contains(reason), "{limitation}");
+    }
+
+    #[test]
+    fn text_entry_finds_the_focus_the_window_holds_when_it_looks() {
+        let bounds = rect(0.0, 0.0, 300.0, 200.0);
+        let mut desktop = FakeDesktop::new();
+        desktop.application(":1.1", Some(7), &[("Editor", bounds)]);
+        let window = observed(7, Some("Editor"), Some(bounds));
+        let button = ObjectKey {
+            name: ":1.1".into(),
+            path: "/window/0/button".into(),
+        };
+        let mut registry = HandleRegistry::new();
+
+        assert_eq!(
+            super::find_focus(&desktop, &mut registry, &window).unwrap(),
+            Err("no element of the focused window has focus".to_owned())
+        );
+
+        let Some(Some(node)) = desktop.objects.get_mut(&button) else {
+            panic!("the fake window holds a button");
+        };
+        node.focused = true;
+        node.accessible_id = Some("save".into());
+        let handle = super::find_focus(&desktop, &mut registry, &window)
+            .unwrap()
+            .expect("the focused button is found");
+        assert_eq!(registry.handles[&handle].key, button);
+        assert_eq!(
+            registry.handles[&handle].accessible_id.as_deref(),
+            Some("save")
+        );
+        // The handle an observation issued for the same element is the one
+        // text entry finds, so the two never name it differently.
+        let snapshot = take_snapshot(&desktop, &mut registry, &window, SCREEN).unwrap();
+        assert_eq!(snapshot.focused, Some(handle));
+
+        let elsewhere = observed(8, Some("Editor"), Some(bounds));
+        let not_found = super::find_focus(&desktop, &mut registry, &elsewhere)
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            not_found.starts_with("the window's accessibility tree was not found: "),
+            "{not_found}"
+        );
+    }
+
+    #[test]
+    fn a_focus_search_stops_at_the_focused_element() {
+        let mut reads = 0;
+        let mut found = None;
+        // A root whose children are leaves; the third leaf has focus.
+        let complete = super::bounded_walk(
+            0_usize,
+            (1..=10).collect::<Vec<_>>(),
+            super::MAX_NODES,
+            |_| {
+                reads += 1;
+                Ok(Some(Vec::new()))
+            },
+            |children: &Vec<usize>| children.as_slice(),
+            |key, _, _| {
+                if key == 3 {
+                    found = Some(key);
+                    std::ops::ControlFlow::Break(())
+                } else {
+                    std::ops::ControlFlow::Continue(())
+                }
+            },
+        )
+        .unwrap();
+
+        assert!(complete);
+        assert_eq!(found, Some(3));
+        assert_eq!(reads, 3);
     }
 
     #[test]

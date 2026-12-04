@@ -674,6 +674,124 @@ async fn paste_keeps_serving_after_a_clipboard_watcher_reads_it() {
 
 #[tokio::test]
 #[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
+async fn text_entry_finds_the_focus_input_gave_without_observing_it() {
+    let root = TestDirectory::new("wdtext");
+    let ambient =
+        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+    let socket = root.0.join("controller.sock");
+    let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
+    let mut client = connect_daemon(&socket, "text-entry").await;
+    let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
+
+    let record = root.0.join("text-entry.json");
+    let environment = ambient.launch_environment();
+    let mut command = Command::new("python3");
+    command
+        .arg(
+            Path::new("tests/fixtures/text_entry.py")
+                .canonicalize()
+                .unwrap(),
+        )
+        .arg(&record);
+    for name in environment.unset {
+        command.env_remove(name);
+    }
+    command.envs(environment.set).env("GTK_A11Y", "atspi");
+    let mut app = Process(command.spawn().unwrap());
+    let probe = test_probe(&root, "Waldo text entry probe");
+    wait_for_window(&mut client, &desktop, &probe, &mut app).await;
+    let recorded = || -> serde_json::Value {
+        serde_json::from_str(&fs::read_to_string(&record).unwrap_or_default()).unwrap_or_default()
+    };
+    // Field A has focus in the last observation that reads accessibility.
+    let deadline = Instant::now() + FIXTURE_DEADLINE;
+    let ready = loop {
+        let frame = observe(&mut client, &desktop).await;
+        if frame.accessibility.iter().any(|node| {
+            node.name.as_deref() == Some("Waldo field A")
+                && node.states.iter().any(|state| state == "focused")
+        }) && recorded()["a"] == "alpha"
+        {
+            break frame;
+        }
+        assert!(app.0.try_wait().unwrap().is_none());
+        assert!(
+            Instant::now() < deadline,
+            "field A never had focus: {:?}",
+            frame.accessibility_limitation
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    };
+    let press = |key: &str| {
+        [InputState::Pressed, InputState::Released].map(|state| Action::Key {
+            key: key.into(),
+            state,
+        })
+    };
+
+    // Tab moves focus to field B, which no observation has seen focused,
+    // and the text lands there and nowhere else.
+    let mut actions = press("Tab").to_vec();
+    actions.push(Action::Text {
+        text: "Waldo 42!".into(),
+        route: waldo_protocol::TextRoutePreference::Automatic,
+    });
+    actions.extend(press("Return"));
+    let entered = act(&mut client, &ready, actions).await;
+    assert_eq!(
+        entered.receipts[2].route,
+        Some(waldo_protocol::ActionRoute::Accessibility),
+        "{:?}",
+        entered.receipts[2]
+    );
+    let after = eventually("field B activated", || {
+        let after = recorded();
+        (after["activated"] == "Waldo 42!").then_some(after)
+    })
+    .await;
+    assert_eq!(after["a"], "alpha");
+    assert_eq!(after["b"], "Waldo 42!");
+
+    // A paste into that field is read back there.
+    let pasted = act(
+        &mut client,
+        &entered.observation.unwrap(),
+        vec![
+            Action::KeyChord {
+                keys: vec!["ctrl".into(), "a".into()],
+            },
+            Action::Text {
+                text: "paste-λ".into(),
+                route: waldo_protocol::TextRoutePreference::ClipboardPaste,
+            },
+        ],
+    )
+    .await;
+    assert_eq!(recorded()["b"], "paste-λ");
+
+    // Text for an element that gives no text to read back is typed, not
+    // pasted.
+    let mut actions = press("Tab").to_vec();
+    actions.push(Action::Text {
+        text: "typed".into(),
+        route: waldo_protocol::TextRoutePreference::Automatic,
+    });
+    let typed = act(&mut client, &pasted.observation.unwrap(), actions).await;
+    assert_eq!(
+        typed.receipts[2].route,
+        Some(waldo_protocol::ActionRoute::VirtualKeyboard),
+        "{:?}",
+        typed.receipts[2]
+    );
+    eventually("the key sink's typing", || {
+        (recorded()["typed"] == "typed").then_some(())
+    })
+    .await;
+    assert_eq!(recorded()["b"], "paste-λ");
+}
+
+#[tokio::test]
+#[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
 async fn real_backends_address_three_nested_desktops_independently() {
     let root = TestDirectory::new("wds");
     let mut spec = DesktopSpec::in_directory(root.0.join("ambient"));

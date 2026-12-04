@@ -320,12 +320,19 @@ X11 text aliases `UTF8_STRING`, `TEXT` and `STRING`. The string is omitted
 when the encoding is unsupported, the bytes do not decode, or the JSON
 string's contents would exceed 16 MiB after escaping.
 
-The clipboard-paste route offers the text until the paste is confirmed or
-its deadline expires. Other clipboard readers can take a copy during that
-time. Waldo restores the prior clipboard and reports an indeterminate paste
-if it cannot read the expected value back from the focused field. Readback
-uses the focused element from an accessibility observation and requires a
-readable selection or caret. It checks values up to 512 characters.
+Text entry finds the element that has focus when the action runs, in the
+window Niri has focused, so it needs no earlier accessibility observation;
+focus moved by a click or a key earlier in the same batch counts. The
+clipboard-paste route offers the text until the paste is confirmed or its
+deadline expires. Other clipboard readers can take a copy during that time.
+A paste is refused before the clipboard is replaced, with nothing pasted,
+when focus has moved to another window or off the field since the action
+began. Where the paste did replace the clipboard, Waldo restores the prior
+clipboard afterwards. It reports the paste indeterminate when it cannot read
+the expected value back from the focused field, or when restoring the
+clipboard fails. Readback needs an editable field that is not a password
+field, with a readable selection or caret, and checks values up to 512
+characters; the receipt says why readback was unavailable.
 
 ## Schema majors
 
