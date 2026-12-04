@@ -203,6 +203,9 @@ fn step(
         Ok(false) => Err(indeterminate(&format!(
             "the focused field refused AT-SPI {method} after its selection was deleted"
         ))),
+        Err(error) if *changed => Err(indeterminate(&format!(
+            "AT-SPI {method} failed after the selection was deleted: {error}"
+        ))),
         Err(error) => Err(indeterminate(&format!("AT-SPI {method} failed: {error}"))),
     }
 }
