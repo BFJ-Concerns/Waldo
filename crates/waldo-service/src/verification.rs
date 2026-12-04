@@ -59,12 +59,7 @@ impl VerificationPlan {
                     }
                     // Refused before anything runs: the batch's resulting
                     // observation could carry no semantics to measure.
-                    if desktop.accessibility.is_none() {
-                        return Err(ProtocolError::unsupported_capability(format!(
-                            "element verification needs accessibility evidence, which this desktop cannot give: {}",
-                            crate::observe::no_backend_limitation(desktop)
-                        )));
-                    }
+                    require_accessibility_backend(desktop, "element verification")?;
                 }
                 Predicate::ProcessExited { pid } => validate_pid(*pid)?,
                 Predicate::WindowExists { .. } | Predicate::FocusedWindow { .. } => {}
@@ -140,6 +135,21 @@ impl VerificationPlan {
             })
             .collect()
     }
+}
+
+/// Refuses element predicates, used for `purpose`, on a desktop with no accessibility
+/// backend, which could never measure them.
+pub(crate) fn require_accessibility_backend(
+    desktop: &Desktop,
+    purpose: &str,
+) -> Result<(), ProtocolError> {
+    if desktop.accessibility.is_some() {
+        return Ok(());
+    }
+    Err(ProtocolError::unsupported_capability(format!(
+        "{purpose} needs accessibility evidence, which this desktop cannot give: {}",
+        crate::observe::no_backend_limitation(desktop)
+    )))
 }
 
 /// Refuses to measure element predicates on an observation that carries no

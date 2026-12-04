@@ -2912,6 +2912,37 @@ async fn element_verification_on_a_desktop_without_accessibility_is_refused_befo
     assert_eq!(error.code, ErrorCode::UnsupportedCapability);
     assert_eq!(dispatches.load(Ordering::SeqCst), 0);
 
+    let waited = client
+        .request(&ClientMessage::Act {
+            request_id: RequestId::new(4),
+            request: waldo_protocol::ActRequest {
+                observation_id: observation.id,
+                actions: vec![
+                    Action::Window {
+                        window_id: WindowId("41".into()),
+                        operation: waldo_protocol::WindowOperation::Focus,
+                    },
+                    Action::Wait {
+                        predicate: Predicate::ElementState {
+                            element: waldo_protocol::ElementHandle("element-1".into()),
+                            state: "focused".into(),
+                            present: true,
+                        },
+                        timeout_ms: 500,
+                    },
+                ],
+                verification: Vec::new(),
+            },
+        })
+        .await
+        .unwrap();
+    let ServerMessage::Error { error, .. } = waited else {
+        panic!("an element wait must be refused before the batch runs: {waited:?}")
+    };
+    assert_eq!(error.code, ErrorCode::UnsupportedCapability);
+    assert!(error.message.contains("element wait"), "{}", error.message);
+    assert_eq!(dispatches.load(Ordering::SeqCst), 0);
+
     drop(client);
     shutdown_tx.send(()).unwrap();
     task.await.unwrap().unwrap();
