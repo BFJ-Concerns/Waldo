@@ -198,8 +198,9 @@ fn every_json_example_in_the_skill_decodes_as_a_wire_type() {
 /// The `type` tags the skill's examples show. A tag counts wherever it
 /// appears: an action inside a request's `actions`, a predicate inside a
 /// wait or a request's `verification`, a desktop selector inside a request's
-/// `desktop`. A `source` subtree is a selector, whose `window`/`output` tags
-/// must not be credited as actions.
+/// `desktop`. A `source` subtree is a selector, and so is an example shown
+/// bare that decodes as a selector and not as an action; their
+/// `window`/`output` tags must not be credited as actions.
 fn tags_shown_in_the_skill() -> BTreeSet<String> {
     fn collect_tags(value: &Value, shown: &mut BTreeSet<String>) {
         match value {
@@ -218,11 +219,32 @@ fn tags_shown_in_the_skill() -> BTreeSet<String> {
     }
     let mut shown = BTreeSet::new();
     for (_, example) in skill_examples() {
-        if let Ok(value) = serde_json::from_str::<Value>(&example) {
+        if let Ok(value) = serde_json::from_str::<Value>(&example)
+            && !is_bare_source_selector(&value)
+        {
             collect_tags(&value, &mut shown);
         }
     }
     shown
+}
+
+/// Whether an example is a source selector on its own, such as
+/// `{"type":"window","window_id":"16"}`, rather than the action whose tag it
+/// shares.
+fn is_bare_source_selector(value: &Value) -> bool {
+    serde_json::from_value::<Action>(value.clone()).is_err()
+        && serde_json::from_value::<SourceSelector>(value.clone()).is_ok()
+}
+
+#[test]
+fn a_bare_window_selector_is_not_an_example_of_the_window_action() {
+    let selector: Value = serde_json::from_str(r#"{"type":"window","window_id":"16"}"#).unwrap();
+    let action: Value =
+        serde_json::from_str(r#"{"type":"window","window_id":"8","operation":{"type":"focus"}}"#)
+            .unwrap();
+
+    assert!(is_bare_source_selector(&selector));
+    assert!(!is_bare_source_selector(&action));
 }
 
 #[test]
