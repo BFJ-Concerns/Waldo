@@ -1029,12 +1029,16 @@ async fn running_act() -> RunningAct {
         "name":"act","arguments":{"observation_id":observation_id,"actions":[{"type":"key_chord","keys":["test"]}],"verification":[]}
     }}))
     .await;
-    tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(5)))
-        .await
-        .unwrap()
-        .unwrap();
+    let started = tokio::task::spawn_blocking(move || {
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        started_rx
+    })
+    .await
+    .unwrap();
     RunningAct {
         path,
+        observation_id,
+        started,
         finished,
         writer,
         reader,
@@ -1046,6 +1050,10 @@ async fn running_act() -> RunningAct {
 
 struct RunningAct {
     path: PathBuf,
+    /// The observation the running Act was grounded on.
+    observation_id: Value,
+    /// Signalled each time the controller begins an action.
+    started: mpsc::Receiver<()>,
     finished: Arc<AtomicBool>,
     writer: tokio::io::DuplexStream,
     reader: tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
@@ -1074,6 +1082,7 @@ async fn a_cancelled_act_is_stopped_at_the_controller_and_never_answered() {
         mcp_task,
         shutdown_tx,
         service_task,
+        ..
     } = running_act().await;
 
     send(
@@ -1112,6 +1121,71 @@ async fn a_cancelled_act_is_stopped_at_the_controller_and_never_answered() {
 }
 
 #[tokio::test]
+async fn an_act_cancelled_while_another_runs_never_runs_and_leaves_the_other_running() {
+    let RunningAct {
+        path,
+        observation_id,
+        started,
+        finished,
+        mut writer,
+        mut reader,
+        mcp_task,
+        shutdown_tx,
+        service_task,
+    } = running_act().await;
+
+    send(&mut writer, json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{
+        "name":"act","arguments":{"observation_id":observation_id,"actions":[{"type":"key_chord","keys":["test"]}],"verification":[]}
+    }}))
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    send(
+        &mut writer,
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":4}}),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !finished.load(Ordering::Acquire),
+        "cancelling the waiting Act stopped the running one"
+    );
+
+    send(
+        &mut writer,
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3}}),
+    )
+    .await;
+    wait_until(&finished).await;
+    let started_again =
+        tokio::task::spawn_blocking(move || started.recv_timeout(Duration::from_millis(500)))
+            .await
+            .unwrap();
+    assert!(
+        started_again.is_err(),
+        "the cancelled Act reached the controller and ran"
+    );
+
+    send(
+        &mut writer,
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{
+            "name":"query","arguments":{"include_windows":false,"desktop":{"type":"live"}}
+        }}),
+    )
+    .await;
+    let next = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+        .await
+        .unwrap();
+    assert_eq!(next["id"], 5, "a cancelled Act was answered: {next}");
+
+    drop(writer);
+    mcp_task.await.unwrap().unwrap();
+    assert!(reader.next_line().await.unwrap().is_none());
+    shutdown_tx.send(()).unwrap();
+    service_task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[tokio::test]
 async fn closing_stdin_ends_a_running_act_and_answers_nothing_more() {
     let RunningAct {
         path,
@@ -1121,6 +1195,7 @@ async fn closing_stdin_ends_a_running_act_and_answers_nothing_more() {
         mcp_task,
         shutdown_tx,
         service_task,
+        ..
     } = running_act().await;
 
     drop(writer);
@@ -1240,6 +1315,7 @@ async fn closing_stdin_ends_a_running_act_while_stdout_is_not_read() {
         mcp_task,
         shutdown_tx,
         service_task,
+        ..
     } = running_act().await;
 
     // Far more listings than the unread output pipe holds, so the server's
@@ -1356,6 +1432,95 @@ async fn under_2026_07_28_each_private_request_starts_a_desktop_named_by_its_id_
     )
     .await;
     assert_eq!(private_desktop_ids(&after), private_desktop_ids(&second));
+
+    drop(writer);
+    mcp_task.await.unwrap().unwrap();
+    shutdown_tx.send(()).unwrap();
+    service_task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// Private desktops that take long enough to stand up for a request to be
+/// cancelled meanwhile.
+struct SlowDesktops;
+
+impl waldo_service::PrivateDesktopHost for SlowDesktops {
+    fn capability(&self) -> waldo_protocol::BackendCapability {
+        FakeDesktops.capability()
+    }
+
+    fn stand_up(&self) -> Result<waldo_service::StoodUpDesktop, ProtocolError> {
+        std::thread::sleep(Duration::from_millis(300));
+        FakeDesktops.stand_up()
+    }
+}
+
+#[tokio::test]
+async fn under_2026_07_28_a_request_cancelled_while_its_desktop_starts_leaves_none_behind() {
+    let path = test_socket();
+    let service = ControllerService::bind_with_desktops(
+        &path,
+        Duration::from_secs(30),
+        fixed_backends(),
+        Arc::new(SlowDesktops),
+    )
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let service_task = tokio::spawn(service.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
+    let (mut writer, server_reader) = tokio::io::duplex(64 * 1024);
+    let (server_writer, reader) = tokio::io::duplex(512 * 1024);
+    let server = McpServer::new(path.clone());
+    let mcp_task = tokio::spawn(async move { server.run(server_reader, server_writer).await });
+    let mut reader = BufReader::new(reader).lines();
+
+    send(
+        &mut writer,
+        modern_call(
+            1,
+            "query",
+            json!({"include_windows": false, "desktop": {"type": "private"}}),
+        ),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    send(
+        &mut writer,
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}),
+    )
+    .await;
+    // Past the desktop's start, then until it has been ended again.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let mut id = 2;
+    let ended = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            send(
+                &mut writer,
+                modern_call(
+                    id,
+                    "query",
+                    json!({"include_windows": false, "desktop": {"type": "live"}}),
+                ),
+            )
+            .await;
+            let response = receive(&mut reader).await;
+            assert_eq!(
+                response["id"], id,
+                "the cancelled request was answered: {response}"
+            );
+            if private_desktop_ids(&response["result"]).is_empty() {
+                break;
+            }
+            id += 1;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        ended.is_ok(),
+        "the cancelled request's desktop was left running"
+    );
 
     drop(writer);
     mcp_task.await.unwrap().unwrap();

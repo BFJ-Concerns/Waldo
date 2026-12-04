@@ -12,8 +12,8 @@ use std::{
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter},
-    sync::{Mutex, mpsc},
-    task::{AbortHandle, JoinSet},
+    sync::{Mutex, mpsc, watch},
+    task::JoinSet,
 };
 use waldo_protocol::{
     ClientId, ClientMessage, DesktopId, DesktopSelector, EndDesktopRequest, ProtocolError,
@@ -43,17 +43,44 @@ pub struct McpServer {
     client_id: ClientId,
     controller: Arc<Mutex<Option<PipelinedControllerClient>>>,
     next_request_id: Arc<AtomicU64>,
+    /// Held by an Act from before it is sent until it is answered or
+    /// stopped. The controller runs one Act per connection and queues the
+    /// rest, where a Stop does not reach them, so an Act waits its turn
+    /// here, where cancelling it withdraws it unsent.
+    act_turn: Arc<Mutex<()>>,
 }
 
 /// A `tools/call` still being served, by the JSON text of its request id.
 struct InFlight {
-    task: AbortHandle,
-    tool: Tool,
+    cancel: watch::Sender<bool>,
 }
 
-/// What a served task hands back: the request it answers and the response,
-/// or nothing for work that answers no request.
-type Completion = Option<(String, Value)>;
+/// How a tool call learns that it was cancelled.
+struct Cancellation(watch::Receiver<bool>);
+
+impl Cancellation {
+    /// Resolves once the call is cancelled, and never if it is not.
+    async fn requested(&mut self) {
+        if self.0.wait_for(|cancelled| *cancelled).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// A tool call's result, and the private desktop stood up for it, which
+/// nothing but this result names.
+type ToolOutcome = (Value, Option<DesktopId>);
+
+/// What a served task hands back, or nothing for work that answers no
+/// request.
+type Completion = Option<Served>;
+
+/// A tool call's response, by the JSON text of the request id it answers.
+struct Served {
+    key: String,
+    response: Value,
+    started: Option<DesktopId>,
+}
 
 /// How a request is answered: at once, in input order, or by a tool call
 /// served alongside later input.
@@ -84,6 +111,7 @@ impl McpServer {
             client_id,
             controller: Arc::new(Mutex::new(None)),
             next_request_id: Arc::new(AtomicU64::new(2)),
+            act_turn: Arc::new(Mutex::new(())),
         }
     }
 
@@ -126,10 +154,17 @@ impl McpServer {
                 },
                 Some(completed) = tasks.join_next(), if !tasks.is_empty() => match completed {
                     // A call cancelled after it finished has left the
-                    // in-flight table, and its response is never sent.
-                    Ok(Some((key, response))) => {
-                        if in_flight.remove(&key).is_some() {
-                            queue(&responses, response);
+                    // in-flight table, and its response is never sent, so a
+                    // desktop stood up for it would never be named.
+                    Ok(Some(served)) => {
+                        if in_flight.remove(&served.key).is_some() {
+                            queue(&responses, served.response);
+                        } else if let Some(desktop_id) = served.started {
+                            let server = self.clone();
+                            tasks.spawn(async move {
+                                server.end_unclaimed_desktop(desktop_id).await;
+                                None
+                            });
                         }
                     }
                     Ok(None) => {}
@@ -176,7 +211,7 @@ impl McpServer {
             }
             match method.as_str() {
                 "notifications/initialized" => handshake.confirm(),
-                "notifications/cancelled" => self.cancel(params.as_ref(), tasks, in_flight),
+                "notifications/cancelled" => cancel(params.as_ref(), in_flight),
                 _ => {}
             }
             return None;
@@ -198,16 +233,19 @@ impl McpServer {
                     ));
                 }
                 let server = self.clone();
-                let tool = call.tool;
                 let answers = key.clone();
-                let task = tasks.spawn(async move {
-                    let result = era.complete(server.call_tool(call, era).await);
-                    Some((
-                        answers,
-                        json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                    ))
+                let (cancel, cancelled) = watch::channel(false);
+                tasks.spawn(async move {
+                    let (result, started) =
+                        server.call_tool(call, era, Cancellation(cancelled)).await?;
+                    let result = era.complete(result);
+                    Some(Served {
+                        key: answers,
+                        response: json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                        started,
+                    })
                 });
-                in_flight.insert(key, InFlight { task, tool });
+                in_flight.insert(key, InFlight { cancel });
                 None
             }
         }
@@ -262,37 +300,8 @@ impl McpServer {
         }
     }
 
-    /// Honours `notifications/cancelled` for a call still being served: its
-    /// response is never sent, and a cancelled Act is stopped at the
-    /// controller as the `stop` tool would stop it. A cancellation naming no
-    /// such call is ignored, as the protocol directs.
-    fn cancel(
-        &self,
-        params: Option<&Value>,
-        tasks: &mut JoinSet<Completion>,
-        in_flight: &mut HashMap<String, InFlight>,
-    ) {
-        let Some(request_id) = params.and_then(|params| params.get("requestId")) else {
-            return;
-        };
-        if !(request_id.is_string() || request_id.is_i64() || request_id.is_u64()) {
-            return;
-        }
-        let Some(cancelled) = in_flight.remove(&request_id.to_string()) else {
-            return;
-        };
-        cancelled.task.abort();
-        if cancelled.tool == Tool::Act {
-            let server = self.clone();
-            tasks.spawn(async move {
-                server.stop_cancelled_act().await;
-                None
-            });
-        }
-    }
-
-    /// Stops the batch a cancelled Act may have started. An Act that never
-    /// reached the controller leaves no connection to stop on.
+    /// Stops the batch a cancelled Act started. An Act that never reached
+    /// the controller leaves no connection to stop on.
     async fn stop_cancelled_act(&self) {
         let Some(controller) = self.controller.lock().await.clone() else {
             return;
@@ -320,42 +329,35 @@ impl McpServer {
     /// or Observe naming `private` or no desktop is its own caller and is
     /// served on a private desktop stood up for it alone; the result's
     /// `desktop_id` is how later requests name that desktop.
-    async fn call_tool(&self, call: ToolCall, era: Era) -> Value {
-        let request_id = self.next_controller_request_id();
-        let mut message = match call.tool {
-            Tool::Observe => ClientMessage::Observe {
-                request_id,
-                request: match decode_tool_arguments(call.arguments, "ObserveRequest") {
-                    Ok(request) => request,
-                    Err(error) => return tool_failure(error),
-                },
-            },
-            Tool::Act => ClientMessage::Act {
-                request_id,
-                request: match decode_tool_arguments(call.arguments, "ActRequest") {
-                    Ok(request) => request,
-                    Err(error) => return tool_failure(error),
-                },
-            },
-            Tool::Query => ClientMessage::Query {
-                request_id,
-                request: match decode_tool_arguments(call.arguments, "QueryRequest") {
-                    Ok(request) => request,
-                    Err(error) => return tool_failure(error),
-                },
-            },
-            Tool::Stop => ClientMessage::Stop {
-                request_id,
-                request: match decode_tool_arguments(call.arguments, "StopRequest") {
-                    Ok(request) => request,
-                    Err(error) => return tool_failure(error),
-                },
-            },
+    ///
+    /// A cancelled call is answered with nothing, and undoes what it began:
+    /// a cancelled Act is stopped at the controller as the `stop` tool would
+    /// stop it, before the next Act takes its turn, and a desktop stood up
+    /// for a cancelled call is ended.
+    async fn call_tool(
+        &self,
+        call: ToolCall,
+        era: Era,
+        mut cancel: Cancellation,
+    ) -> Option<ToolOutcome> {
+        let mut message = match self.tool_message(call) {
+            Ok(message) => message,
+            Err(failure) => return Some((failure, None)),
+        };
+        let act = matches!(message, ClientMessage::Act { .. });
+        let _turn = if act {
+            tokio::select! {
+                biased;
+                () = cancel.requested() => return None,
+                turn = self.act_turn.lock() => Some(turn),
+            }
+        } else {
+            None
         };
 
         let controller = match self.controller().await {
             Ok(controller) => controller,
-            Err(error) => return crate::result::transport_failure(error),
+            Err(error) => return Some((crate::result::transport_failure(error), None)),
         };
         let started = match era {
             Era::Modern => match self
@@ -363,24 +365,69 @@ impl McpServer {
                 .await
             {
                 Ok(started) => started,
-                Err(failure) => return failure,
+                Err(failure) => return Some((failure, None)),
             },
             Era::Handshake => None,
         };
-        let response = controller.request(message).await;
+        let response = tokio::select! {
+            biased;
+            () = cancel.requested() => {
+                if act {
+                    self.stop_cancelled_act().await;
+                }
+                if let Some(desktop_id) = started {
+                    self.end_unclaimed_desktop(desktop_id).await;
+                }
+                return None;
+            }
+            response = controller.request(message) => response,
+        };
         let failed = matches!(response, Ok(ServerMessage::Error { .. }) | Err(_));
         if response.is_err() {
             *self.controller.lock().await = None;
         }
         // A desktop stood up for a request that failed is one nobody was
         // told of, so nothing would ever name it again.
-        if failed && let Some(desktop_id) = started {
-            self.end_unclaimed_desktop(desktop_id).await;
-        }
-        match response {
+        let started = match started {
+            Some(desktop_id) if failed => {
+                self.end_unclaimed_desktop(desktop_id).await;
+                None
+            }
+            started => started,
+        };
+        let result = match response {
             Ok(response) => tool_response(response, self.model_image_max_edge),
             Err(error) => crate::result::transport_failure(error),
-        }
+        };
+        Some((result, started))
+    }
+
+    /// The controller request a tool call makes, or the tool result to
+    /// answer with when its arguments do not decode.
+    fn tool_message(&self, call: ToolCall) -> Result<ClientMessage, Value> {
+        let request_id = self.next_controller_request_id();
+        Ok(match call.tool {
+            Tool::Observe => ClientMessage::Observe {
+                request_id,
+                request: decode_tool_arguments(call.arguments, "ObserveRequest")
+                    .map_err(tool_failure)?,
+            },
+            Tool::Act => ClientMessage::Act {
+                request_id,
+                request: decode_tool_arguments(call.arguments, "ActRequest")
+                    .map_err(tool_failure)?,
+            },
+            Tool::Query => ClientMessage::Query {
+                request_id,
+                request: decode_tool_arguments(call.arguments, "QueryRequest")
+                    .map_err(tool_failure)?,
+            },
+            Tool::Stop => ClientMessage::Stop {
+                request_id,
+                request: decode_tool_arguments(call.arguments, "StopRequest")
+                    .map_err(tool_failure)?,
+            },
+        })
     }
 
     /// Where a Query or Observe names `private` or no desktop, stands a new
@@ -468,6 +515,22 @@ impl McpServer {
 
     fn next_controller_request_id(&self) -> RequestId {
         RequestId::new(self.next_request_id.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// Honours `notifications/cancelled` for a call still being served: the
+/// call is told, and its response is never sent. A cancellation naming no
+/// such call is ignored, as the protocol directs.
+fn cancel(params: Option<&Value>, in_flight: &mut HashMap<String, InFlight>) {
+    let Some(request_id) = params.and_then(|params| params.get("requestId")) else {
+        return;
+    };
+    if !(request_id.is_string() || request_id.is_i64() || request_id.is_u64()) {
+        return;
+    }
+    if let Some(cancelled) = in_flight.remove(&request_id.to_string()) {
+        // A call that has finished has no receiver left to tell.
+        let _ = cancelled.cancel.send(true);
     }
 }
 

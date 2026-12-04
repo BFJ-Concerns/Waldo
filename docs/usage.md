@@ -105,9 +105,12 @@ without the plugin can read the whole of it.
 [Guidance for driving agents](agent-guidance.md) gives the same facts for a
 reader.
 
-`notifications/cancelled` naming a running `act` stops its batch as `stop`
-does, releasing the server's driving lease, and that `act` is never
-answered; a cancelled `observe` or `query` is not answered either. When the
+The server sends the controller one `act` at a time, in the order they
+arrive. `notifications/cancelled` naming a running `act` stops its batch as
+`stop` does, releasing the server's driving lease, and that `act` is never
+answered. One naming an `act` still waiting its turn withdraws it unsent,
+and the running one carries on. A cancelled `observe` or `query` is not
+answered either, and a private desktop started for it is ended. When the
 client closes the server's standard input, the server answers nothing more
 and closes its controller connection, which ends any batch still running.
 
