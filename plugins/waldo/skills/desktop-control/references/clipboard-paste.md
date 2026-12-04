@@ -23,13 +23,10 @@ A paste's receipt says how far the paste got:
   Waldo did not paste the text, so it can be sent again once the cause is
   gone. The same holds when a pre-dispatch error refused the whole Act.
 - `failed` with the error code `focus_changed` or
-  `stale_accessibility_target` means that, before the clipboard was
-  replaced, Waldo saw focus leave the field or its window, or could no
-  longer read whether the field had focus. It sent nothing and left the
-  clipboard alone. The `accessibility` route refuses this way too, and
-  `automatic` through either of the two. `virtual_keyboard` named in the
-  action makes no such check and types into whatever has focus.
-  `references/text-entry.md` says what to do next.
+  `stale_accessibility_target` is a refusal over where focus was, made
+  before the clipboard was replaced: Waldo sent nothing and the clipboard
+  is as it was. `references/text-entry.md` says what each code means, which
+  routes refuse this way, and what to do next.
 - `indeterminate` means the paste or the clipboard restoration could not be
   confirmed. The text may already be in the field. The batch stops there.
 
@@ -71,10 +68,9 @@ missing evidence.
   single-line field does in dropping line breaks, all end here, and so does
   a paste that never arrived.
 
-**Look at the destination before sending the text again.** A paste puts its
-text at the caret, or in place of the selection, and leaves the rest of the
-field alone. Sent again into a field that took the first, it leaves the text
-there twice. Read what the field holds from the best evidence there is: its
+**Look at the destination before sending the text again.** Text sent again
+into a field that took it the first time is there twice. Read what the
+field holds from the best evidence there is: its
 `text` or `value` in an observation taken with `include_accessibility` true,
 the frame, or something the application keeps off the screen, such as a file
 it saved. Compare that with what the field held before the paste, where you

@@ -1,24 +1,20 @@
 # When your private desktop cannot serve the task
 
-A request naming `private` can fail, and its error says why. Not every
-installation can run a private desktop: where this one cannot, the request
-is refused with what is missing, and `capabilities.private_desktop` in a
-Query of the live desktop reports the same; that Query only reads, and
-disturbs nothing of the operator's. And on an installation that can run
-one, a desktop can still fail while it is starting, which the capability
-does not show.
+`SKILL.md` gives the rule: the task moves to the live desktop only on the
+operator's word. This file says what the refusal of a private desktop
+means, what to check before the live desktop is offered, what to tell the
+operator, and what counts as their word.
 
-A private desktop that is running can still lack something the task needs,
-as `references/launched-applications.md` explains: one that does not serve
-X11 cannot run a program that has no Wayland support, and an application
-launched into one has none of the operator's settings or logins.
+Not every installation can run a private desktop: where this one cannot, a
+request naming `private` is refused with what is missing, and
+`capabilities.private_desktop` in a Query of the live desktop reports the
+same; that Query only reads, and disturbs nothing of the operator's. And on
+an installation that can run one, a desktop can still fail while it is
+starting, which the capability does not show.
+`references/launched-applications.md` says how a private desktop that is
+running comes to lack X11, or the operator's settings and logins.
 
-In each of these cases the task does not move to the live desktop on your own
-decision: acting there takes over the operator's screen, pointer, keyboard
-focus and clipboard, perhaps while they are using them, so whether the task
-is worth that is theirs to say.
-
-Nor is the live desktop offered for work that nothing has shown it can do.
+The live desktop is not offered for work that nothing has shown it can do.
 It has capabilities of its own, and what your private desktop lacks it may
 lack as well: X11 on either desktop rests on the same programs on the
 machine. So where the task needs a program with no Wayland support, Query

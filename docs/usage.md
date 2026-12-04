@@ -13,7 +13,7 @@ client and the results they return. The
 | Tool | Request | Result |
 | --- | --- | --- |
 | `query` | `include_windows`, optional `desktop` | One desktop's outputs, workspaces, focus, keyboard layout and lease state, with capabilities and the list of every desktop the controller serves |
-| `observe` | `source`, `include_accessibility`, optional `continue_from` and `desktop` | An observation identifier, coordinates, a PNG and any available accessibility state; where requested accessibility state is missing or partial (a tree cut short, a window whose tree was not found because no application was shown to be its own, element bounds that could not be placed on the screen), `accessibility_limitation` says what and why |
+| `observe` | `source`, `include_accessibility`, optional `continue_from` and `desktop` | An observation identifier, coordinates, a PNG and any available accessibility state; where requested accessibility state is missing or partial (a tree cut short, a window whose tree was not found because no application was shown to be its own, its application's windows could not be told apart, or the search was left incomplete (an application or window of the owner could not be read or went away during the search, an application's process could not be learnt, or the search stopped at its bound; another observation may get past all but the bound), element bounds that could not be placed on the screen), `accessibility_limitation` says what and why |
 | `act` | `observation_id`, ordered `actions`, `verification` predicates | Per-action receipts, the application outcome and, when available, a resulting observation. Verification runs once the actions finish: a frame-change or element predicate is judged on that resulting observation, a window predicate on a fresh inspection of the desktop's windows, and `process_exited` on whether the process still exists. An element predicate cited against an observation made without `include_accessibility`, or a frame comparison against another source, is refused before any action. An element predicate whose resulting observation has no accessibility state, because it was unavailable, fails after the actions have run |
 | `stop` | Empty object | Cancels the client's batch, withdraws each `act` sent before it that has not begun, answered `cancelled`, and releases its driving lease and any held input on every desktop it drives, and touches no desktop the client does not drive; `released_sessions` lists each driving session it ended with its `desktop_id`, and `cleanup_limitation` says what cleanup could not restore, such as a preserved clipboard |
 
@@ -182,7 +182,8 @@ default: a request naming neither is refused, because the controller would
 take it as that invocation's own private desktop and leave one behind
 unasked. `--desktop private` stands up a private desktop for the
 invocation, which stays after it exits and is listed by `waldo desktops`;
-pass its identifier as `--desktop N` to keep later invocations on it.
+pass its identifier as `--desktop DESKTOP_ID`, such as
+`--desktop rampant-badger`, to keep later invocations on it.
 
 An observation and its identifier belong to the controller connection that
 requested it, so separate `waldo` invocations do not share one. `waldo act`
@@ -324,12 +325,18 @@ stale.
 
 An `executed` receipt confirms dispatch, not application completion.
 `application_outcome` and `completion_evidence` report what post-action evidence
-supports. The outcome is `inconclusive` for a batch that stopped before its
-end, for one whose screen was still changing when sampling ended, and for
-one that declared no condition. Otherwise it is `completed` when every
-verification predicate held or, in a batch that declares none, when its last
-action is a wait whose predicate held; `failed` when every verification
-predicate was false; and `inconclusive` when they disagreed.
+supports. The outcome is `inconclusive` for a batch that did not run to
+its end, whether stopped, failed, or unable to evaluate its verification;
+for one whose application frame was still changing when sampling ended,
+however it ended; and for one with an action that changes the screen (a
+pointer, key, text, accessibility, window or workspace action) where no two
+frames were compared. Otherwise the batch's condition decides: its
+`verification` predicates, or, where it declares none, a final wait. The
+outcome is `completed` when every verification predicate held, or, with
+none declared, when the last action is a wait whose predicate held;
+`failed` when every verification predicate was false; and `inconclusive`
+when they disagreed, or when the batch has neither verification nor a
+final wait that held.
 Batches
 stop at a failed or unverifiable execution boundary and do not roll back
 earlier actions. An indeterminate receipt means an action may have executed.
@@ -372,9 +379,12 @@ The accessibility and clipboard-paste routes refuse text with
 its window after the action found it, and with
 `stale_accessibility_target` when they can no longer read whether the field
 has focus. A paste makes these checks before the clipboard is replaced.
-The virtual-keyboard route, named in the action, makes none: it types into
-whatever has focus. A
-Stop during the search for the focused element, or during those checks,
+The virtual-keyboard route, named in the action, makes neither check of
+the field: it types into whatever has focus. Before any of its actions run,
+though, a batch holding a text action by any route is refused
+`focus_changed` when the focused window is no longer the one its cited
+observation recorded, as a batch with a pointer or key action is. A Stop
+during the search for the focused element, or during those checks,
 ends the action with nothing entered and the clipboard untouched.
 
 ## Schema majors
