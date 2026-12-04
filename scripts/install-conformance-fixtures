@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Install the runtime packages for the fixture-only and outside-in checks.
+set -euo pipefail
+
+case "$#:${1-}" in
+    0:|1:--noconfirm) ;;
+    *)
+        printf 'Usage: sudo %s [--noconfirm]\n' "$0" >&2
+        exit 2
+        ;;
+esac
+
+if ! command -v pacman >/dev/null; then
+    printf 'The fixture installer requires Arch Linux or an Arch-based distribution. See docs/headless-conformance.md for the runtime requirements.\n' >&2
+    exit 1
+fi
+
+exec pacman -S --needed "$@" \
+    niri mesa libxkbcommon-x11 xorg-server-xvfb xorg-xauth \
+    dbus at-spi2-core ttf-dejavu \
+    python-gobject python-cairo gtk4 pyside6 qt6-wayland electron python-wxpython \
+    xorg-xwayland xwayland-satellite xorg-xprop xorg-xwininfo \
+    wl-clipboard grim python-pillow

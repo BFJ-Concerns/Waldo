@@ -83,7 +83,12 @@ impl FixtureSpec {
                 command.env("PYTHONDONTWRITEBYTECODE", "1");
                 command
             }
-            Runner::Electron => Command::new(electron),
+            Runner::Electron => {
+                let mut command = Command::new(electron);
+                // Chromium selects Ozone before the fixture's JavaScript runs.
+                command.arg("--ozone-platform=wayland");
+                command
+            }
         };
         command
             .arg(fixture_directory.join(self.script))
@@ -116,8 +121,11 @@ impl ToolkitPreflight {
 
 #[cfg(test)]
 mod tests {
+    use std::{ffi::OsStr, path::Path};
+
     use waldo_verification::{DisplayRoute, FixtureToolkit};
 
+    use super::{Runner, SPECS};
     use crate::toolkit_preflight::ToolkitPreflight;
 
     fn preflight(toolkit: FixtureToolkit, backend: &str) -> ToolkitPreflight {
@@ -137,6 +145,27 @@ mod tests {
             limitation: None,
             evidence: Vec::new(),
         }
+    }
+
+    #[test]
+    fn electron_selects_wayland_before_loading_the_fixture() {
+        let spec = SPECS
+            .iter()
+            .find(|spec| spec.runner == Runner::Electron)
+            .unwrap();
+        let command = spec.command(
+            Path::new("fixtures"),
+            Path::new("python3"),
+            Path::new("electron"),
+            42,
+        );
+        assert_eq!(
+            command.get_args().take(2).collect::<Vec<_>>(),
+            [
+                OsStr::new("--ozone-platform=wayland"),
+                OsStr::new("fixtures/interaction_electron.js"),
+            ],
+        );
     }
 
     #[test]
