@@ -2,11 +2,19 @@
 
 `{"type":"text","text":"Waldo 42!","route":"clipboard_paste"}` offers the
 text on the desktop's clipboard, sends the focused application the paste
-chord, and attempts to restore the previous clipboard offer when it
-finishes, including after a failed paste. The receipt reports a restoration
-failure. On the live desktop, anything of the operator's that reads the
-clipboard at each change, such as a clipboard manager, can take a copy of
-the text while it is on offer.
+chord, and when it finishes, failed or not, puts back what the clipboard
+held before. It puts it back only while the clipboard still holds the
+paste's own offer: where another program took the clipboard in the
+meantime, that program's contents stay, and the receipt says nothing of
+it. A restoration that fails makes the receipt `indeterminate`. On the live
+desktop, anything of the operator's that reads the clipboard at each change,
+such as a clipboard manager, can take a copy of the text while it is on
+offer.
+
+What Waldo puts back it serves itself, from `waldod`, so it lasts only while
+`waldod` runs: once the service stops or restarts, as it does on an upgrade,
+the clipboard holds nothing unless a clipboard manager kept a copy. A
+clipboard that was empty before the paste is left empty.
 
 `automatic` can paste too, so this file covers a paste sent by either
 route. `references/text-entry.md` says when `automatic` pastes, how Waldo
@@ -16,12 +24,16 @@ finds the field the text goes into, and what the other routes check. A
 A paste's receipt says how far the paste got:
 
 - `executed` means Waldo found the expected value in the focused field and
-  restored the previous clipboard offer.
+  put back what the clipboard held before, or left the clipboard to a
+  program that took it after the chord.
 - `failed` means Waldo stopped before it sent the chord, and the receipt's
   error says why: the desktop has no clipboard or keyboard to paste with,
-  for instance, or what the clipboard held could not be kept to put back.
-  Waldo did not paste the text, so it can be sent again once the cause is
-  gone. The same holds when a pre-dispatch error refused the whole Act.
+  for instance, or what the clipboard held could not be kept to put back,
+  or another program took the clipboard after Waldo read it. A program that
+  took it before the chord keeps it, and the error is `backend_failure`,
+  marked retryable. Waldo did not paste the text, so it can be sent again
+  once the cause is gone. The same holds when a pre-dispatch error refused
+  the whole Act.
 - `failed` with the error code `focus_changed` or
   `stale_accessibility_target` is a refusal over where focus was: Waldo
   sent no chord. `references/text-entry.md` says what each code means,

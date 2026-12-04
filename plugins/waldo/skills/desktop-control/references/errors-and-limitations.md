@@ -8,9 +8,11 @@ request is right.
 ## Where an error stands
 
 - **The call fails with an error and no receipts.** The request was refused
-  whole and nothing ran. The one exception is a `backend_failure` whose
-  message says the action may have executed: the reply to an Act was lost,
-  so observe before deciding what to send.
+  whole and nothing ran, with two exceptions, both after an Act: a
+  `backend_failure` whose message says the action may have executed, where
+  the reply was lost; and `internal`, where Waldo itself failed while the
+  batch ran, perhaps after some of its actions. After either, observe before
+  deciding what to send.
 - **A receipt's `error`.** That action stopped the batch. A `failed` receipt
   means the action was not carried out, and an `indeterminate` one that it
   may have been. The actions before it ran and are not undone, and those
@@ -52,14 +54,18 @@ request is right.
   or one a `frame_changed` names: Observe again. From an Observe, it is the
   one `continue_from` names, and the same Observe is refused again: send it
   without `continue_from`, or naming an observation Waldo still keeps.
-  Where the Observe answers `unknown_desktop`, the desktop has ended, which
-  `SKILL.md` covers.
+  Where the Observe answers `unknown_desktop`, Waldo serves no desktop of
+  that code: where it is the `desktop_id` your desktop was given, the
+  desktop has ended, which `SKILL.md` covers; otherwise the code was
+  mistyped.
 - `stale_accessibility_target`: an element handle no longer resolves to the
   element it was issued for. Observe with `include_accessibility` true and
   take the element's handle from that observation. From a text action the
   code means something else, which `references/text-entry.md` gives.
-- `lease_held`: another connection is driving the desktop, or a lease on it
-  is still being released. `SKILL.md` says what to do.
+- `lease_held`: another connection is driving the desktop, a lease on it is
+  still being released, or another connection's batch is still running
+  there; your own batch still running on any desktop is refused the same
+  way. `SKILL.md` says what to do.
 - `cancelled`: as the whole answer to an Act, none of its actions ran:
   a Stop of yours withdrew it, which `SKILL.md` covers, or Waldo is
   shutting down. A batch cut short while it ran returns a result

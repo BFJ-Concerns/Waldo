@@ -11,7 +11,12 @@ pointer position outside a region or window observation is refused with
 `{"source":{"type":"region","output_id":"DP-1","region":{"origin":{"x":0,"y":0},"width":800,"height":600}},"include_accessibility":false,"desktop":{"type":"existing","desktop_id":"rampant-badger"}}`
 
 The region's `origin`, `width` and `height` are whole logical pixels, and
-its width and height are above zero.
+its width and height are above zero. The origin is in the desktop's logical
+coordinates, in which Query gives each output's `logical_bounds`, not the
+output's own: the region lies inside those bounds, and `(0, 0)` is the
+output's top-left corner only on an output whose logical origin is
+`(0, 0)`. A region reaching outside the output is refused with
+`invalid_request`.
 
 ## A single window
 

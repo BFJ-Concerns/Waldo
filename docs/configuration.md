@@ -48,6 +48,16 @@ environment — `XKB_DEFAULT_LAYOUT`, and optionally `XKB_DEFAULT_VARIANT`,
 `waldod`'s environment; with neither, Query reports the keyboard route
 unavailable and says why.
 
+A keymap the compositor sends that xkbcommon cannot compile is not replaced
+by the XKB environment. Keys, typed text and a paste's chord are refused
+with `unsupported_capability`, saying the compositor's keymap cannot be
+used, until the compositor sends a keymap that compiles; sending the
+request again does not help, and a keyboard configuration the compositor
+can describe does. Where the active layout or the keymap changes between
+Waldo planning the keys and sending them, the action is refused with a
+retryable `backend_failure` and nothing is sent: send it again and it is
+planned on the layout then active.
+
 Waldo presses the dead key and then the base key; the character arrives
 only where the receiving application composes dead keys, which not every
 application does. Clipboard paste offers the requested string directly and
