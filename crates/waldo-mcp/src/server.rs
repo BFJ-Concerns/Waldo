@@ -242,7 +242,7 @@ mod tests {
         let instructions = initialized["result"]["instructions"].as_str().unwrap();
         assert!(instructions.contains("act on the live desktop only on their word"));
         assert!(instructions.contains("answers only for the desktop queried"));
-        assert!(instructions.contains("is a new, empty desktop"));
+        assert!(instructions.contains("on the new, empty desktop launch again"));
         assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 4);
         task.await.unwrap().unwrap();
     }
