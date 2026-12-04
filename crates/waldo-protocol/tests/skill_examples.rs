@@ -5,8 +5,17 @@
 //! The skill is what a stock agent reads before its first Act, so an example
 //! that the schema rejects, or a variant the skill never shows, is a defect
 //! this test catches at the contract rather than in an agent's turn.
+//!
+//! The skill is its whole directory: `SKILL.md`, the body every session
+//! loads, and the files under `references/` that the body sends the agent to
+//! at the moment each applies. An example counts wherever in the directory
+//! it is shown.
 
-use std::{collections::BTreeSet, env, fs};
+use std::{
+    collections::BTreeSet,
+    env, fs,
+    path::{Path, PathBuf},
+};
 
 use serde_json::Value;
 use waldo_protocol::{
@@ -14,16 +23,62 @@ use waldo_protocol::{
     published_schema,
 };
 
-fn skill_text() -> String {
+/// The directory the plugin ships the skill in.
+fn skill_directory() -> PathBuf {
     // Cargo runs integration tests from the package directory.
-    let path = env::current_dir()
+    env::current_dir()
         .expect("the test has a working directory")
-        .join("../../plugins/waldo/skills/desktop-control/SKILL.md");
-    fs::read_to_string(&path)
-        .unwrap_or_else(|error| panic!("the plugin ships the skill at {}: {error}", path.display()))
+        .join("../../plugins/waldo/skills/desktop-control")
 }
 
-/// Every JSON object the skill shows: an inline backtick span, or a fenced
+/// Every file of the skill, as its path from the skill's directory (the
+/// path the body names it by) and its text, in path order.
+fn skill_files() -> Vec<(String, String)> {
+    fn collect(root: &Path, directory: &Path, files: &mut Vec<(String, String)>) {
+        let entries = fs::read_dir(directory)
+            .unwrap_or_else(|error| panic!("{} is readable: {error}", directory.display()));
+        for entry in entries {
+            let path = entry.expect("a directory entry is readable").path();
+            if path.is_dir() {
+                collect(root, &path, files);
+                continue;
+            }
+            let name = path
+                .strip_prefix(root)
+                .expect("a skill file lies under the skill's directory")
+                .to_str()
+                .expect("a skill file's path is UTF-8")
+                .to_owned();
+            let text = fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("{} is UTF-8 text: {error}", path.display()));
+            files.push((name, text));
+        }
+    }
+    let root = skill_directory();
+    let mut files = Vec::new();
+    collect(&root, &root, &mut files);
+    files.sort();
+    assert!(
+        files.iter().any(|(name, _)| name == "SKILL.md"),
+        "the plugin ships the skill's body at {}",
+        root.join("SKILL.md").display()
+    );
+    files
+}
+
+/// Every JSON object the skill shows, with the file and line it starts on.
+fn skill_examples() -> Vec<(String, String)> {
+    skill_files()
+        .iter()
+        .flat_map(|(name, text)| {
+            json_examples(text)
+                .into_iter()
+                .map(move |(line, example)| (format!("{name}:{line}"), example))
+        })
+        .collect()
+}
+
+/// Every JSON object a text shows: an inline backtick span, or a fenced
 /// `json` block, each with the line it starts on.
 fn json_examples(text: &str) -> Vec<(usize, String)> {
     let mut examples = Vec::new();
@@ -84,11 +139,11 @@ fn every_json_example_in_the_skill_decodes_as_a_wire_type() {
     let predicates = variant_tags("Predicate");
     let desktops = variant_tags("DesktopSelector");
     let mut failures = Vec::new();
-    for (line, example) in json_examples(&skill_text()) {
+    for (place, example) in skill_examples() {
         let value: Value = match serde_json::from_str(&example) {
             Ok(value) => value,
             Err(error) => {
-                failures.push(format!("line {line}: not JSON ({error}): {example}"));
+                failures.push(format!("{place}: not JSON ({error}): {example}"));
                 continue;
             }
         };
@@ -130,7 +185,7 @@ fn every_json_example_in_the_skill_decodes_as_a_wire_type() {
             None => Err("no type tag and not a recognised request shape".to_owned()),
         };
         if let Err(reason) = result {
-            failures.push(format!("line {line}: {reason}: {example}"));
+            failures.push(format!("{place}: {reason}: {example}"));
         }
     }
     assert!(
@@ -162,7 +217,7 @@ fn tags_shown_in_the_skill() -> BTreeSet<String> {
         }
     }
     let mut shown = BTreeSet::new();
-    for (_, example) in json_examples(&skill_text()) {
+    for (_, example) in skill_examples() {
         if let Ok(value) = serde_json::from_str::<Value>(&example) {
             collect_tags(&value, &mut shown);
         }
