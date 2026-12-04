@@ -442,13 +442,14 @@ impl Controller {
     }
 
     /// The private desktop stood up for this connection, while it is open
-    /// and not ending.
+    /// and not ending: the first opened, where it has several.
     pub fn private_desktop_of(&self, owner: ConnectionId) -> Option<DesktopId> {
         self.desktops
             .iter()
-            .find(|(_, slot)| {
+            .filter(|(_, slot)| {
                 slot.kind == DesktopKind::Private && slot.owner == Some(owner) && !slot.closing
             })
+            .min_by_key(|(_, slot)| slot.opened)
             .map(|(desktop, _)| *desktop)
     }
 
@@ -1088,6 +1089,19 @@ mod tests {
             .map(|state| state.id)
             .collect();
         assert_eq!(listed, opened);
+    }
+
+    #[test]
+    fn a_connections_private_desktop_is_the_first_it_was_given() {
+        for _ in 0..32 {
+            let mut controller = Controller::new(IDLE_TIMEOUT);
+            let owner = controller.connect();
+            let first = controller.open_private_desktop(owner).unwrap();
+            for _ in 0..4 {
+                controller.open_private_desktop(owner).unwrap();
+            }
+            assert_eq!(controller.private_desktop_of(owner), Some(first));
+        }
     }
 
     #[test]
