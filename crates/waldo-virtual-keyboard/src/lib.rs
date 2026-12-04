@@ -199,13 +199,14 @@ impl VirtualKeyboardExecutor {
 }
 
 impl VirtualKeyboardExecutor {
-    /// Plans after refreshing the keyboard, checks the target, then checks
-    /// that the plan's layout is still current. The final check can guard
-    /// an input dependency such as the paste offer immediately before emission.
+    /// Plans keys, prepares input dependencies, and then checks layout and
+    /// target. The final callback checks already observed state without
+    /// waiting for another backend.
     pub fn execute_after_refresh(
         &self,
         action: &Action,
         cancellation: &ExecutionToken,
+        prepare: impl FnOnce() -> Result<(), ActionExecutionFailure>,
         check_target: impl FnOnce() -> Result<(), ActionExecutionFailure>,
         confirm: impl FnOnce() -> Result<(), ActionExecutionFailure>,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
@@ -226,11 +227,18 @@ impl VirtualKeyboardExecutor {
             if cancellation.is_cancelled() {
                 return Err(ActionExecutionFailure::not_executed(cancelled()));
             }
-            check_target()?;
+            prepare()?;
             if cancellation.is_cancelled() {
                 return Err(ActionExecutionFailure::not_executed(cancelled()));
             }
             let current = (self.active_layout)().map_err(ActionExecutionFailure::not_executed)?;
+            if cancellation.is_cancelled() {
+                return Err(ActionExecutionFailure::not_executed(cancelled()));
+            }
+            check_target()?;
+            if cancellation.is_cancelled() {
+                return Err(ActionExecutionFailure::not_executed(cancelled()));
+            }
             let keymap_changed = state
                 .refresh_keymap()
                 .map_err(ActionExecutionFailure::not_executed)?;
@@ -261,7 +269,7 @@ impl ActionExecutor for VirtualKeyboardExecutor {
         action: &Action,
         cancellation: &ExecutionToken,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
-        self.execute_after_refresh(action, cancellation, || Ok(()), || Ok(()))
+        self.execute_after_refresh(action, cancellation, || Ok(()), || Ok(()), || Ok(()))
     }
 
     fn supports(&self, route: ActionRoute) -> bool {
@@ -298,6 +306,7 @@ struct KeyboardState {
     /// adopted: the tables no longer match the compositor, so every action
     /// is refused with this until a usable keymap arrives.
     stale: Option<ProtocolError>,
+    pending_upload: Option<CompiledKeymap>,
 }
 
 impl KeyboardState {
@@ -346,6 +355,7 @@ impl KeyboardState {
                 group: group.index,
                 model,
                 stale: None,
+                pending_upload: None,
             },
             origin,
         ))
@@ -353,19 +363,42 @@ impl KeyboardState {
 
     /// Adopts a replacement keymap, returning whether it changed.
     fn refresh_keymap(&mut self) -> Result<bool, ProtocolError> {
-        if let Some(text) = self.device.poll_keymap()? {
-            let keymap = match compile_compositor_keymap(&text) {
-                Ok(keymap) => keymap,
+        self.refresh_keymap_with(Device::upload_keymap)
+    }
+
+    fn refresh_keymap_with(
+        &mut self,
+        upload: impl FnOnce(&mut Device, &str) -> Result<(), ProtocolError>,
+    ) -> Result<bool, ProtocolError> {
+        if let Some(event) = self.device.poll_keymap()? {
+            // An upload that failed to flush may still have queued a map
+            // on the virtual device. Confirm the next map with an upload,
+            // even if it matches the last acknowledged one.
+            let needs_upload = self.pending_upload.take().is_some() || self.stale.is_some();
+            match event.and_then(|text| {
+                if !needs_upload
+                    && text.trim_end_matches('\0') == self.keymap.text.trim_end_matches('\0')
+                {
+                    Ok(None)
+                } else {
+                    compile_compositor_keymap(&text).map(Some)
+                }
+            }) {
+                Ok(keymap) => {
+                    self.pending_upload = keymap;
+                    self.stale = None;
+                }
                 Err(error) => {
                     self.stale = Some(error.clone());
                     return Err(error);
                 }
-            };
-            // Release held keys with the tables that recorded them before
-            // adopting the new tables.
+            }
+        }
+        if let Some(keymap) = self.pending_upload.take() {
+            // Release held keys using the tables that recorded them.
             let released = self.release_held();
-            if let Err(error) = self.device.upload_keymap(&keymap.text) {
-                self.stale = Some(error.clone());
+            if let Err(error) = upload(&mut self.device, &keymap.text) {
+                self.pending_upload = Some(keymap);
                 return Err(error);
             }
             self.model = KeyboardModel::new(
@@ -663,6 +696,104 @@ mod text_limit_tests {
 mod release_tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    #[ignore = "requires a live Niri session"]
+    fn live_dispatch_honours_refusal_and_recovers_the_keymap() {
+        let layout = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let executor = VirtualKeyboardExecutor::initialise(
+            DesktopEndpoints::from_process_environment(),
+            Arc::new({
+                let layout = Arc::clone(&layout);
+                move || {
+                    Ok(ActiveLayout {
+                        index: layout.load(std::sync::atomic::Ordering::Relaxed),
+                        name: None,
+                    })
+                }
+            }),
+        )
+        .unwrap();
+        let mut controller = waldo_controller::Controller::new(Duration::from_secs(30));
+        let connection = controller.connect();
+        let authority = controller
+            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
+            .unwrap();
+        let action = Action::Key {
+            key: "shift".into(),
+            state: InputState::Pressed,
+        };
+        let cancellation = authority.cancellation();
+        let fail = ProtocolError::focus_changed("the final check refused dispatch");
+        let refused = executor
+            .execute_after_refresh(
+                &action,
+                cancellation,
+                || Ok(()),
+                || Ok(()),
+                || Err(ActionExecutionFailure::not_executed(fail.clone())),
+            )
+            .unwrap_err();
+        assert_eq!(refused.error(), &fail);
+        let changed = executor
+            .execute_after_refresh(
+                &action,
+                cancellation,
+                || {
+                    layout.store(99, std::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                },
+                || Ok(()),
+                || Ok(()),
+            )
+            .unwrap_err();
+        assert!(
+            changed
+                .error()
+                .message
+                .contains("changed before key dispatch")
+        );
+
+        executor
+            .with_state(|state| {
+                assert!(state.model.held_keys().is_empty());
+                layout.store(0, std::sync::atomic::Ordering::Relaxed);
+
+                // Inject seat events at the same boundary the Wayland listener uses.
+                let original = state.keymap.text.clone();
+                state.device.queue_keymap_for_test(original.clone());
+                assert!(!state.refresh_keymap().unwrap());
+                state.device.queue_keymap_for_test("invalid keymap".into());
+                assert_eq!(
+                    state.refresh_keymap().unwrap_err().code,
+                    waldo_protocol::ErrorCode::UnsupportedCapability,
+                );
+                assert!(state.refresh_keymap().is_err());
+
+                let replacement = CompiledKeymap::from_names("evdev", "pc105", "us,de", "", None)
+                    .unwrap()
+                    .text;
+                assert_ne!(replacement, original);
+                state.device.queue_keymap_for_test(replacement.clone());
+                let error = state
+                    .refresh_keymap_with(|_, _| {
+                        Err(ProtocolError::backend_failure(
+                            "injected memory file failure",
+                            true,
+                        ))
+                    })
+                    .unwrap_err();
+                assert!(error.retryable);
+                assert_eq!(state.keymap.text, original);
+                assert!(state.refresh_keymap().unwrap());
+                assert_eq!(state.keymap.text, replacement);
+                assert!(!state.refresh_keymap().unwrap());
+                Ok(())
+            })
+            .unwrap();
+        executor.execute(&action, cancellation).unwrap();
+        assert_eq!(executor.release_all(), None);
+    }
 
     #[test]
     #[ignore = "requires a live Niri session"]

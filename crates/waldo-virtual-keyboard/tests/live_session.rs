@@ -116,6 +116,7 @@ fn an_active_layout_outside_the_keymap_is_a_distinct_mismatch_report() {
                 layout.store(99, Ordering::Relaxed);
                 Ok(())
             },
+            || Ok(()),
             || panic!("a changed layout must stop before the final dispatch check"),
         )
         .unwrap_err();
@@ -138,6 +139,7 @@ fn an_active_layout_outside_the_keymap_is_a_distinct_mismatch_report() {
                 authority.cancellation().cancel();
                 Ok(())
             },
+            || panic!("a Stop during preparation must prevent the target check"),
             || panic!("a Stop during the target check must prevent dispatch"),
         )
         .unwrap_err();
