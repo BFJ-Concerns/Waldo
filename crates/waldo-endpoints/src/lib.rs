@@ -175,14 +175,24 @@ impl DesktopEndpoints {
         &self,
         deadline: Instant,
     ) -> Result<Connection, WaylandConnectError> {
+        self.connect_wayland_while(deadline, |_| true)
+    }
+
+    /// Opens a compositor connection while the caller still needs it.
+    pub fn connect_wayland_while(
+        &self,
+        deadline: Instant,
+        keep_waiting: impl FnMut(bool) -> bool,
+    ) -> Result<Connection, WaylandConnectError> {
         let path = self
             .wayland_socket()
             .map_err(WaylandConnectError::Missing)?;
-        let stream =
-            connect_local_socket(path, deadline).map_err(|error| WaylandConnectError::Socket {
+        let stream = connect_local_socket_while(path, deadline, keep_waiting).map_err(|error| {
+            WaylandConnectError::Socket {
                 path: path.to_owned(),
                 error,
-            })?;
+            }
+        })?;
         Connection::from_socket(stream).map_err(WaylandConnectError::Handshake)
     }
 }
@@ -192,6 +202,17 @@ const LOCAL_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
 /// Retry a full local accept queue until the caller's deadline. The
 /// returned stream is blocking so callers can choose how to read replies.
 pub fn connect_local_socket(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
+    connect_local_socket_while(path, deadline, |_| true)
+}
+
+/// Like [`connect_local_socket`], checking before each attempt whether the
+/// caller still needs the connection. The check receives true after a full
+/// queue has delayed the connection. Refusal returns `Interrupted`.
+pub fn connect_local_socket_while(
+    path: &Path,
+    deadline: Instant,
+    mut keep_waiting: impl FnMut(bool) -> bool,
+) -> io::Result<UnixStream> {
     let address = UnixAddr::new(path)?;
     let fd = socket(
         AddressFamily::Unix,
@@ -199,7 +220,14 @@ pub fn connect_local_socket(path: &Path, deadline: Instant) -> io::Result<UnixSt
         SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK,
         None,
     )?;
+    let mut waited = false;
     loop {
+        if !keep_waiting(waited) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "local socket connect cancelled",
+            ));
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(io::Error::new(
@@ -210,7 +238,8 @@ pub fn connect_local_socket(path: &Path, deadline: Instant) -> io::Result<UnixSt
         match connect(fd.as_raw_fd(), &address) {
             Ok(()) => break,
             Err(nix::errno::Errno::EAGAIN) => {
-                thread::sleep(remaining.min(Duration::from_millis(5)))
+                waited = true;
+                thread::sleep(remaining.min(Duration::from_millis(5)));
             }
             Err(nix::errno::Errno::EINTR) => continue,
             Err(error) => return Err(error.into()),
@@ -229,13 +258,14 @@ mod tests {
         fs,
         os::unix::net::UnixListener,
         path::Path,
-        thread,
         time::{Duration, Instant},
     };
 
     use nix::sys::socket::{Backlog, listen};
 
-    use super::{DesktopEndpoints, MissingEndpoint, connect_local_socket};
+    use super::{
+        DesktopEndpoints, MissingEndpoint, connect_local_socket, connect_local_socket_while,
+    };
 
     #[test]
     fn connecting_retries_a_full_accept_queue_until_the_deadline() {
@@ -247,16 +277,26 @@ mod tests {
             connect_local_socket(&path, Instant::now() + Duration::from_secs(1)).unwrap();
         let error =
             connect_local_socket(&path, Instant::now() + Duration::from_millis(20)).unwrap_err();
-        let accept = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(25));
-            listener.accept().unwrap();
-            listener
-        });
-        let connected = connect_local_socket(&path, Instant::now() + Duration::from_secs(2));
-        let _listener = accept.join().unwrap();
+        let cancelled =
+            connect_local_socket_while(&path, Instant::now() + Duration::from_secs(2), |waited| {
+                !waited
+            })
+            .unwrap_err();
+
+        // Free the slot only when a retry follows a full queue.
+        let mut accepted = None;
+        let connected =
+            connect_local_socket_while(&path, Instant::now() + Duration::from_secs(2), |waited| {
+                if waited && accepted.is_none() {
+                    accepted = Some(listener.accept().unwrap());
+                }
+                true
+            });
         fs::remove_dir_all(root).unwrap();
 
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(cancelled.kind(), std::io::ErrorKind::Interrupted);
+        assert!(accepted.is_some());
         connected.unwrap();
     }
 

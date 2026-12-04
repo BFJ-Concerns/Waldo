@@ -1,10 +1,18 @@
 //! Wayland virtual-pointer execution with held-button containment.
 
-use std::{collections::BTreeSet, sync::Mutex, thread, time::Duration};
+use std::{
+    collections::BTreeSet,
+    sync::Mutex,
+    thread,
+    time::{Duration, Instant},
+};
 
 use waldo_action::{ActionExecution, ActionExecutionFailure, ActionExecutor, input_event_time_ms};
 use waldo_controller::ExecutionToken;
-use waldo_endpoints::DesktopEndpoints;
+use waldo_endpoints::{
+    DesktopEndpoints,
+    wayland_wait::{bind_global, roundtrip, update_globals},
+};
 use waldo_niri::NiriInspector;
 use waldo_protocol::{
     Action, ActionRoute, InputState, LogicalPoint, MAX_ACTION_DURATION_MS, OutputTransform,
@@ -12,7 +20,7 @@ use waldo_protocol::{
 };
 use wayland_client::{
     Connection, Dispatch, EventQueue, QueueHandle,
-    globals::{GlobalList, GlobalListContents, registry_queue_init},
+    globals::Global,
     protocol::{
         wl_output,
         wl_pointer::{Axis, ButtonState},
@@ -24,6 +32,7 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
     zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
 };
 
+const WAYLAND_TIMEOUT: Duration = Duration::from_secs(1);
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
@@ -109,7 +118,7 @@ impl ActionExecutor for VirtualPointerExecutor {
 
 struct PointerState {
     connection: Connection,
-    globals: GlobalList,
+    wayland_state: WaylandState,
     queue: EventQueue<WaylandState>,
     manager: ZwlrVirtualPointerManagerV1,
     pointer: ZwlrVirtualPointerV1,
@@ -120,43 +129,51 @@ struct PointerState {
 
 impl PointerState {
     fn connect(endpoints: &DesktopEndpoints) -> Result<Self, ProtocolError> {
-        let connection = endpoints.connect_wayland().map_err(|error| {
+        let deadline = Instant::now() + WAYLAND_TIMEOUT;
+        let connection = endpoints.connect_wayland_until(deadline).map_err(|error| {
             ProtocolError::backend_failure(format!("connect to Wayland: {error}"), true)
         })?;
-        let (globals, mut queue) =
-            registry_queue_init::<WaylandState>(&connection).map_err(|error| {
-                ProtocolError::backend_failure(format!("read Wayland globals: {error}"), true)
-            })?;
+        Self::connect_on(connection, deadline)
+    }
+
+    fn connect_on(connection: Connection, deadline: Instant) -> Result<Self, ProtocolError> {
+        let mut queue = connection.new_event_queue();
         let qh = queue.handle();
+        let registry = connection.display().get_registry(&qh, ());
+        let mut wayland_state = WaylandState::default();
+        roundtrip(&connection, &mut queue, &mut wayland_state, deadline).map_err(|error| {
+            ProtocolError::backend_failure(format!("read Wayland globals: {error}"), true)
+        })?;
         // Version 2 is the first that can bind a pointer to an output.
         let manager: ZwlrVirtualPointerManagerV1 =
-            globals.bind(&qh, 2..=2, ()).map_err(|error| {
+            bind_global(&registry, &wayland_state.globals, &qh, 2..=2).map_err(|error| {
                 ProtocolError::backend_failure(
                     format!("bind virtual-pointer manager version 2: {error}"),
                     false,
                 )
             })?;
-        let mut wayland_state = WaylandState::default();
         let mut too_old = None;
-        globals.contents().with_list(|list| {
-            for global in list.iter().filter(|global| global.interface == "wl_output") {
-                if global.version < OUTPUT_NAME_VERSION {
-                    too_old = Some(global.version);
-                    continue;
-                }
-                let output = globals.registry().bind::<wl_output::WlOutput, _, _>(
-                    global.name,
-                    OUTPUT_NAME_VERSION,
-                    &qh,
-                    (),
-                );
-                wayland_state.outputs.push(OutputRecord {
-                    output,
-                    global: global.name,
-                    name: None,
-                });
+        for global in wayland_state
+            .globals
+            .iter()
+            .filter(|global| global.interface == "wl_output")
+        {
+            if global.version < OUTPUT_NAME_VERSION {
+                too_old = Some(global.version);
+                continue;
             }
-        });
+            let output = registry.bind::<wl_output::WlOutput, _, _>(
+                global.name,
+                OUTPUT_NAME_VERSION,
+                &qh,
+                (),
+            );
+            wayland_state.outputs.push(OutputRecord {
+                output,
+                global: global.name,
+                name: None,
+            });
+        }
         if let Some(version) = too_old {
             return Err(ProtocolError::backend_failure(
                 format!(
@@ -165,21 +182,22 @@ impl PointerState {
                 false,
             ));
         }
-        queue.roundtrip(&mut wayland_state).map_err(|error| {
+        roundtrip(&connection, &mut queue, &mut wayland_state, deadline).map_err(|error| {
             ProtocolError::backend_failure(format!("read Wayland output names: {error}"), true)
         })?;
         let pointer = manager.create_virtual_pointer(None, &qh, ());
         connection.flush().map_err(|error| {
             ProtocolError::backend_failure(format!("create virtual pointer: {error}"), true)
         })?;
+        let outputs = std::mem::take(&mut wayland_state.outputs);
         Ok(Self {
             connection,
-            globals,
+            wayland_state,
             queue,
             manager,
             pointer,
             pointer_output: None,
-            outputs: wayland_state.outputs,
+            outputs,
             held_buttons: BTreeSet::new(),
         })
     }
@@ -244,7 +262,7 @@ impl PointerState {
         }
         self.flush_dispatched("flush virtual-pointer action")?;
         self.queue
-            .dispatch_pending(&mut WaylandState::default())
+            .dispatch_pending(&mut self.wayland_state)
             .map_err(|error| {
                 ActionExecutionFailure::indeterminate(
                     ActionRoute::VirtualPointer,
@@ -271,28 +289,33 @@ impl PointerState {
         // While a button is held the device and its outputs are kept, so
         // compare the registry's output globals, which an output removed and
         // re-added under the same name does not keep.
-        self.queue
-            .roundtrip(&mut WaylandState::default())
-            .map_err(|error| {
-                ActionExecutionFailure::indeterminate(
-                    ActionRoute::VirtualPointer,
-                    ProtocolError::backend_failure(
-                        format!("read Wayland output changes: {error}"),
-                        true,
-                    ),
-                )
-            })?;
+        roundtrip(
+            &self.connection,
+            &mut self.queue,
+            &mut self.wayland_state,
+            Instant::now() + WAYLAND_TIMEOUT,
+        )
+        .map_err(|error| {
+            ActionExecutionFailure::indeterminate(
+                ActionRoute::VirtualPointer,
+                ProtocolError::backend_failure(
+                    format!("read Wayland output changes: {error}"),
+                    true,
+                ),
+            )
+        })?;
         let known = self
             .outputs
             .iter()
             .map(|output| output.global)
             .collect::<BTreeSet<_>>();
-        let live = self.globals.contents().with_list(|list| {
-            list.iter()
-                .filter(|global| global.interface == "wl_output")
-                .map(|global| global.name)
-                .collect::<BTreeSet<_>>()
-        });
+        let live = self
+            .wayland_state
+            .globals
+            .iter()
+            .filter(|global| global.interface == "wl_output")
+            .map(|global| global.name)
+            .collect::<BTreeSet<_>>();
         if known == live {
             return Ok(());
         }
@@ -595,6 +618,7 @@ impl Drop for PointerState {
 
 #[derive(Default)]
 struct WaylandState {
+    globals: Vec<Global>,
     outputs: Vec<OutputRecord>,
 }
 
@@ -606,15 +630,16 @@ struct OutputRecord {
     name: Option<String>,
 }
 
-impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandState {
+impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
     fn event(
-        _state: &mut Self,
+        state: &mut Self,
         _proxy: &wl_registry::WlRegistry,
-        _event: wl_registry::Event,
-        _data: &GlobalListContents,
+        event: wl_registry::Event,
+        _data: &(),
         _connection: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+        update_globals(&mut state.globals, event);
     }
 }
 
@@ -790,6 +815,33 @@ mod tests {
     use waldo_protocol::{
         LogicalPoint, LogicalRect, OutputId, OutputState, OutputTransform, PointerButton,
     };
+
+    #[test]
+    fn setup_times_out_when_the_compositor_keeps_the_socket_open() {
+        use std::{
+            os::unix::net::UnixStream,
+            time::{Duration, Instant},
+        };
+
+        let (client, silent_peer) = UnixStream::pair().unwrap();
+        let connection = super::Connection::from_socket(client).unwrap();
+        let (finished, hold_open) = std::sync::mpsc::channel::<()>();
+        let peer = std::thread::spawn(move || {
+            let _ = hold_open.recv_timeout(Duration::from_secs(2));
+            drop(silent_peer);
+        });
+        let deadline = Instant::now() + Duration::from_millis(40);
+        let error = super::PointerState::connect_on(connection, deadline)
+            .err()
+            .unwrap();
+        drop(finished);
+        peer.join().unwrap();
+        assert!(error.message.contains("read Wayland globals"), "{error:?}");
+        assert!(
+            error.message.contains("reply deadline elapsed"),
+            "{error:?}"
+        );
+    }
 
     #[test]
     fn motion_and_scroll_beyond_the_fixed_point_range_are_refused() {

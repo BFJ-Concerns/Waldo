@@ -448,8 +448,11 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         let connection = Connection::from_socket(client).unwrap();
-        let deadline = Instant::now() + Duration::from_millis(800);
+        let (ready, started) = std::sync::mpsc::sync_channel(0);
+        let (begin, deadline_from_client) = std::sync::mpsc::sync_channel::<Instant>(1);
         let peer = thread::spawn(move || {
+            ready.send(()).unwrap();
+            let deadline = deadline_from_client.recv().unwrap();
             // Each wl_display request has a header and a new object ID.
             let mut requests = [0; 24];
             server.read_exact(&mut requests).unwrap();
@@ -479,6 +482,9 @@ mod tests {
             );
             send_event(&mut server, output_sync, 0, &0u32.to_ne_bytes()).unwrap();
         });
+        started.recv().unwrap();
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        begin.send(deadline).unwrap();
         let result = Screencopy::capture_on(&connection, "test", None, false, deadline);
         peer.join().unwrap();
         assert!(
