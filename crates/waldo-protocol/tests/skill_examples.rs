@@ -281,27 +281,34 @@ fn the_skill_body_fits_what_every_supported_agent_loads() {
     );
 }
 
+/// The `references/...` paths a text names in backticks.
+fn named_references(text: &str) -> BTreeSet<String> {
+    let mut named = BTreeSet::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("`references/") {
+        let after = &rest[start + 1..];
+        let Some(length) = after.find('`') else {
+            break;
+        };
+        named.insert(after[..length].to_owned());
+        rest = &after[length + 1..];
+    }
+    named
+}
+
 #[test]
-fn every_reference_the_skill_names_is_shipped_and_every_shipped_one_is_named() {
+fn every_reference_the_skill_names_is_shipped_and_the_body_names_every_shipped_one() {
     let files = skill_files();
     let shipped: BTreeSet<&str> = files
         .iter()
         .map(|(name, _)| name.as_str())
         .filter(|name| *name != "SKILL.md")
         .collect();
-    let mut named = BTreeSet::new();
-    for (_, text) in &files {
-        let mut rest = text.as_str();
-        while let Some(start) = rest.find("`references/") {
-            let after = &rest[start + 1..];
-            let Some(length) = after.find('`') else {
-                break;
-            };
-            named.insert(after[..length].to_owned());
-            rest = &after[length + 1..];
-        }
-    }
-    let missing: Vec<_> = named
+    let named_anywhere: BTreeSet<String> = files
+        .iter()
+        .flat_map(|(_, text)| named_references(text))
+        .collect();
+    let missing: Vec<_> = named_anywhere
         .iter()
         .filter(|name| !shipped.contains(name.as_str()))
         .collect();
@@ -309,12 +316,19 @@ fn every_reference_the_skill_names_is_shipped_and_every_shipped_one_is_named() {
         missing.is_empty(),
         "files the skill names but the plugin does not ship: {missing:?}"
     );
+    // An agent reads the body and nothing else unless the body sends it on,
+    // so a file named only in another reference may never be reached.
+    let (_, body) = files
+        .iter()
+        .find(|(name, _)| name == "SKILL.md")
+        .expect("the skill has a body");
+    let named_by_body = named_references(body);
     let unnamed: Vec<_> = shipped
         .iter()
-        .filter(|name| !named.contains(**name))
+        .filter(|name| !named_by_body.contains(**name))
         .collect();
     assert!(
         unnamed.is_empty(),
-        "files the plugin ships but nothing in the skill names, so no agent reaches them: {unnamed:?}"
+        "files the plugin ships but SKILL.md does not name, so no agent is sent to them: {unnamed:?}"
     );
 }
