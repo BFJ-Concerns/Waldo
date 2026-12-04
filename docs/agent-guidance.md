@@ -14,16 +14,21 @@ skill's JSON examples to the schema.
   desktop: `{"type":"private"}` for the private desktop of the agent's
   connection to the controller, which the first request naming it starts and
   later ones find as it was left; `{"type":"live"}` for the operator's live
-  desktop, chosen only when the task needs something the operator already
-  has open there; `{"type":"existing","desktop_id":N}` for one Query listed.
-  Act names none and runs on the desktop its observation was taken on.
+  desktop; `{"type":"existing","desktop_id":N}` for one Query listed. Act
+  names none and runs on the desktop its observation was taken on.
   Identifiers belong to the desktop that reported them.
+- **The live desktop needs the operator's word.** The private desktop is
+  the default. The agent works on the live desktop only on the operator's
+  word: a request that puts the work there, a standing instruction, or an
+  answer when the agent asks. Input there takes over the operator's own
+  pointer, keyboard focus and clipboard.
 - **A private desktop outlasts its connection.** Stop leaves it open, and so
   does the end of the connection that started it. An agent whose connection
   was replaced mid-task (the MCP server opens a new one after a connection
-  fails) would start a second, empty desktop by asking for `private`; it
-  finds its first desktop in Query's `desktops` by the `desktop_id` it kept,
-  and returns to it as `existing`.
+  fails) would start a second, empty desktop by asking for `private`.
+  Where Query's `desktops` lists the `desktop_id` it kept, it tries that
+  desktop as `existing`; `unknown_desktop` on that attempt means the
+  desktop has ended.
 - **Launching into a private desktop.** A private desktop starts empty: the
   agent launches each application into it from the shell with
   `waldo launch DESKTOP_ID -- COMMAND`, which becomes the program. The
@@ -33,6 +38,14 @@ skill's JSON examples to the schema.
   that keeps one instance per profile, as browsers do, may hand the launch
   to an instance already running and open nothing of its own, so the agent
   gives it a profile directory created for the task.
+- **The home of a launched program.** A program launched onto a private
+  desktop has a `HOME` made for that desktop: empty when the desktop
+  starts, and removed with everything in it when the desktop ends. The
+  agent reaches the operator's files by their full paths, saves anything
+  that must outlast the desktop outside that home, and expects each
+  application to start with none of the operator's settings or logins. A
+  task that needs those settings or logins is one the private desktop
+  cannot serve.
 - **The windows of a launched program.** A window's `pid` in Query is the
   process Niri reports for the window, which need not be the process the
   agent launched; Waldo passes on Niri's value unchanged. So the agent
@@ -42,21 +55,26 @@ skill's JSON examples to the schema.
   be the operator's, a window those do not settle is not treated as the
   agent's. The process identifier kept at launch stays the program's
   identity, for `process_exited` and for clean-up, and the process a window
-  reports is never signalled in its place. On a private desktop each new
-  window opens at the full width of the output, so windows do not share the
-  screen; the window `focus` action moves to another, and `set_size`
-  narrows windows that must be seen together. On the live desktop new
-  windows follow the operator's own Niri layout, so a window too narrow for
-  its task is widened with `set_size` before work begins in it.
+  reports is never signalled in its place.
+- **Where a new window opens.** On a private desktop a new window fills the
+  output, and each further one does the same beside the last, so the output
+  shows one at a time: the newest when it opens, then whichever was focused
+  last. The others stay open and in Query's `windows`, but an observation
+  of the output does not show them. The window `focus` action brings one
+  into view, and `set_size` gives windows that must be seen together a
+  share of the output's width; either way the agent observes again before
+  acting. A window its application gives a fixed size, as dialogs usually
+  are, opens at that size over the others. On the live desktop new windows
+  follow the operator's own Niri layout, so a window too narrow for its task
+  is widened with `set_size`, to at most the output's logical size, and
+  observed again before work begins in it.
 - **Where no private desktop starts.** A request for one fails with the
   reason. Either the installation cannot run a private desktop, which
   Query's `private_desktop` capability, read from the live desktop, also
   reports, or the installation can run one and this desktop failed while
   starting, which the capability does not show. In both cases the agent
   tells the operator what Waldo reported, and acts on the live desktop only
-  on the operator's word, given in the request, in a standing instruction
-  or in answer, because input there takes over the operator's own pointer,
-  keyboard focus and clipboard.
+  on the operator's word.
 - **X11 on a private desktop.** A private desktop always runs Wayland
   applications, and runs X11 applications where the machine has what Niri
   needs to serve them. `capabilities.x11` in a Query of the private desktop
@@ -164,9 +182,10 @@ while the old one's lease is still being released and its processes ended.
 ### Ended, or only disconnected
 
 A new `desktop_id` can also mean the agent's connection was replaced while
-its desktop still runs. Query's `desktops` tells the two apart: an ended
-desktop is absent, and one a replaced connection lost is listed and is
-reached again as `existing`.
+its desktop still runs. Where Query's `desktops` omits the old desktop, it
+has ended. Where it lists it, the agent tries it as `existing`: the desktop
+answers if it still runs, and a listed desktop whose compositor has stopped
+answers `unknown_desktop`, which means it has ended.
 
 ### Carrying on on a new desktop
 
