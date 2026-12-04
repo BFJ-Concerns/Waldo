@@ -102,10 +102,11 @@ no field, as in a terminal.
 
 A paste checks twice: before it replaces the clipboard, and again after,
 just before it sends the paste chord. A refusal at the second check comes
-after its text was on offer and the clipboard was put back, so whatever
-reads the clipboard at each change may have taken a copy; where putting
-the clipboard back failed as well, the receipt is `indeterminate`, and
-`references/clipboard-paste.md` covers it.
+after its text was on offer, so on the live desktop whatever reads the
+clipboard at each change may have taken a copy. Waldo then puts the
+earlier clipboard back; where that fails as well, the receipt is
+`indeterminate` with the same code, and `references/clipboard-paste.md`
+covers it.
 
 None of the text arrived, so sending it again cannot enter it twice: after
 either of the first two, observe again, put focus where the text belongs,

@@ -382,7 +382,8 @@ its window after the action found it, and with
 `stale_accessibility_target` when they can no longer read whether the field
 has focus. A paste checks before the clipboard is replaced and again just
 before it sends the paste chord, so a refusal at the second check comes
-after the text was on offer, with the clipboard restored. The keyboard
+after the text was on offer; Waldo then restores the clipboard, and a
+restoration that fails makes the receipt indeterminate. The keyboard
 typing for `automatic` checks the field it found in the same way. Every
 text route, the virtual-keyboard route included, refuses with
 `focus_changed` when the focused window is no longer the one the batch's
@@ -392,7 +393,7 @@ The virtual-keyboard route, named in the action, makes no check of the
 field: it types into whatever has focus in that window. A Stop
 during the search for the focused element, or during those checks,
 ends the action with nothing entered; where it comes after a paste's text
-was on offer, the clipboard is restored.
+was on offer, Waldo restores the clipboard as after a refusal.
 
 ## Schema majors
 

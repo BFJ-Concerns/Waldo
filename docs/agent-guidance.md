@@ -83,15 +83,16 @@ to the schema.
   reports is never signalled in its place.
 - **When a new window can be acted on.** A new window takes the keyboard
   focus a moment after it opens, and until then keys and text go to the
-  window focused before it. An Act is refused `focus_changed` only where
-  the focused window differs from the one its cited observation recorded,
-  so a batch planned from an observation taken after the window opened and
-  before focus moved runs, and its keys and text reach the earlier window.
-  The agent therefore waits until Query shows the new window focused
-  before it observes and acts. Where focus moves after the agent observed,
-  an Act holding a pointer, key, text, accessibility or clipboard action is
-  refused `focus_changed` before anything runs, and the agent observes
-  again and plans from the new observation.
+  window focused before it. Waldo checks the focused window against the
+  one the cited observation recorded, so a batch planned from an
+  observation taken after the window opened and before focus moved runs,
+  and its keys and text reach the earlier window. The agent therefore
+  waits until Query shows the new window focused before it observes and
+  acts. Where focus moves to another window after the agent observed, a
+  pointer, key, text, accessibility or clipboard action is refused
+  `focus_changed`: the whole Act before anything runs where the move came
+  first, or that action's receipt where it came while the batch ran. The
+  agent observes again and plans from the new observation.
 - **Where a new window opens.** On a private desktop a new window fills the
   output, and each further one does the same beside the last, so the output
   shows one at a time: the newest when it opens, then whichever was focused
@@ -392,8 +393,9 @@ to the schema.
   `automatic` types with only the window checked where it found no field,
   as in a terminal. A paste checks before it replaces the clipboard and
   again just before it sends the chord; a refusal at the second check
-  comes after the text was on offer and the clipboard was put back, so a
-  clipboard watcher may have a copy. None of the text arrived, so after
+  comes after the text was on offer, so a clipboard watcher may have a
+  copy; Waldo then restores the clipboard, and a restoration that fails
+  makes the receipt `indeterminate`. None of the text arrived, so after
   either of the first two the agent observes again, puts focus where the
   text belongs and sends the text again without risk of doubling it.
   `automatic` also tries no other route once a route is `indeterminate`: the

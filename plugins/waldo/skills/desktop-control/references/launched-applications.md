@@ -36,15 +36,17 @@ launch failed.
 ## When a new window can be acted on
 
 A new window takes the keyboard focus a moment after it opens. Until it
-has, keys and text go to the window that had focus before it. An Act is
-refused `focus_changed` only where the focused window differs from the one
-its cited observation recorded, so an observation taken after the window
-opened and before focus moved does not protect a batch: the batch runs,
-and its keys and text reach the earlier window. Nothing refuses that, so
-wait until a Query shows the new window `focused`, then observe and act.
-Where focus moves after you observed, an Act holding a pointer, key, text,
-accessibility or clipboard action is refused `focus_changed` before
-anything runs: observe again and plan from the new observation.
+has, keys and text go to the window that had focus before it. Waldo
+checks the focused window against the one the cited observation recorded,
+so an observation taken after the window opened and before focus moved
+does not protect a batch: the batch runs, and its keys and text reach the
+earlier window. Nothing refuses that, so wait until a Query shows the new
+window `focused`, then observe and act. Where focus moves to another
+window after you observed, a pointer, key, text, accessibility or
+clipboard action is refused `focus_changed`: the whole Act before anything
+runs where the move came first, or that action's receipt where it came
+while the batch ran, the earlier actions' receipts standing. Observe again
+and plan from the new observation.
 
 ## Which window an output shows
 
