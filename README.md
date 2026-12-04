@@ -254,6 +254,8 @@ need a desktop. [Development](docs/development.md) covers prerequisites,
 the live tests and verification fixtures, and [`AGENTS.md`](AGENTS.md)
 covers the crate layout. [Guidance for driving agents](docs/agent-guidance.md) lists what any
 agent driving Waldo needs to be told.
+[Headless conformance](docs/headless-conformance.md) covers provisioning and
+running the toolkit fixtures on a build machine.
 
 ## Reporting problems
 
