@@ -826,8 +826,10 @@ const TREE_NOT_FOUND: &str = "the window's accessibility tree was not found";
 
 /// The top-level accessible window that is `window`, from the applications
 /// shown to be its own; otherwise why none was found. Only a failure of the
-/// accessibility bus itself is an error: an application that cannot be read
-/// is passed over, and counted in the reason when nothing is found.
+/// accessibility bus itself is an error. An application whose process cannot
+/// be learnt is passed over, so it hides no other application's tree; an
+/// application or window of the owning process that cannot be read leaves
+/// no window shown to be the only match, so none is taken.
 fn find_window_tree(
     source: &dyn AccessibilitySource,
     window: &WindowState,
@@ -843,7 +845,7 @@ fn find_window_tree(
             // An application that left the bus since it was listed has no
             // window to offer.
             Ok(None) => {}
-            Err(_) => search.unread += 1,
+            Err(_) => search.unidentified += 1,
         }
     }
 
@@ -881,12 +883,12 @@ fn find_window_tree(
     }
 
     let candidates = top_levels(source, roots, &mut search)?;
-    // A window that was not read may carry the title or size that the
-    // chosen one shares, so a search cut short at its bound shows no window
-    // to be the observed one.
-    if search.cut_short() {
+    // A window of the owner that was not read may carry the title or size
+    // the chosen one shares, so an incomplete search shows no window to be
+    // the observed one.
+    if let Some(gap) = search.owner_gap() {
         return Ok(Err(search.explain(format!(
-            "the search stopped at its bound, so no accessible window of process {owner} can be shown to be the only one that is the observed window"
+            "{gap}, so no accessible window of process {owner} can be shown to be the only one that is the observed window"
         ))));
     }
     Ok(
@@ -909,8 +911,10 @@ fn window_size(window: &WindowState) -> Option<LogicalSize> {
 /// What a search for the window's tree passed over, which may have held it.
 #[derive(Default)]
 struct Search {
-    /// Applications, or application windows, that could not be read.
-    unread: usize,
+    /// Applications whose process could not be learnt.
+    unidentified: usize,
+    /// Applications or windows of the owning process that could not be read.
+    owner_unread: usize,
     /// Applications listed beyond the number searched.
     beyond_bound: usize,
     /// Whether top-level windows were left unread at the bound.
@@ -918,19 +922,31 @@ struct Search {
 }
 
 impl Search {
-    /// Whether the search stopped at a bound with applications or windows
-    /// it did not read.
-    fn cut_short(&self) -> bool {
-        self.beyond_bound > 0 || self.top_levels_bounded
+    /// Why the owner's windows that were read may not be all of them: the
+    /// search stopped at a bound, or some of them could not be read.
+    fn owner_gap(&self) -> Option<&'static str> {
+        if self.beyond_bound > 0 || self.top_levels_bounded {
+            Some("the search stopped at its bound")
+        } else if self.owner_unread > 0 {
+            Some("not every accessible application or window of the window's owner could be read")
+        } else {
+            None
+        }
     }
 
     /// The reason a tree was not found, with what the search passed over.
     fn explain(&self, reason: String) -> String {
         let mut explained = reason;
-        if self.unread > 0 {
+        if self.unidentified > 0 {
             explained.push_str(&format!(
-                ", and {} accessible applications or windows could not be read",
-                self.unread
+                ", and the process of {} accessible applications could not be learnt",
+                self.unidentified
+            ));
+        }
+        if self.owner_unread > 0 {
+            explained.push_str(&format!(
+                ", and {} accessible applications or windows of the window's owner could not be read",
+                self.owner_unread
             ));
         }
         if self.beyond_bound > 0 {
@@ -951,8 +967,8 @@ impl Search {
 /// The top-level windows of the given AT-SPI applications, as read now,
 /// from at most [`MAX_TOP_LEVELS`] attempted reads, whether they succeed or
 /// not. An application or window that cannot be read is counted in `search`
-/// and passed over; a failure of the bus is an error, since it would hide
-/// every application alike.
+/// and passed over, leaving the caller to judge what the gap hides; a
+/// failure of the bus is an error.
 fn top_levels(
     source: &dyn AccessibilitySource,
     application_roots: Vec<ObjectKey>,
@@ -965,7 +981,7 @@ fn top_levels(
             Ok(application) => application,
             Err(ReadError::Gone) => continue,
             Err(ReadError::Failed(_)) => {
-                search.unread += 1;
+                search.owner_unread += 1;
                 continue;
             }
         };
@@ -978,7 +994,7 @@ fn top_levels(
             match source.read(&child) {
                 Ok(raw) => top_levels.push((child, raw)),
                 Err(ReadError::Gone) => {}
-                Err(ReadError::Failed(_)) => search.unread += 1,
+                Err(ReadError::Failed(_)) => search.owner_unread += 1,
             }
         }
     }
@@ -2132,10 +2148,9 @@ mod tests {
     fn one_application_failing_to_read_does_not_hide_another() {
         let bounds = rect(0.0, 0.0, 300.0, 200.0);
         let mut desktop = FakeDesktop::new();
-        desktop.application(":1.1", None, &[]);
-        desktop.application(":1.2", Some(42), &[("Broken", bounds)]);
-        desktop.fail_reading(":1.2");
-        desktop.application(":1.3", Some(42), &[("Editor", bounds)]);
+        // An application whose process cannot be learnt.
+        desktop.application(":1.1", None, &[("Editor", bounds)]);
+        desktop.application(":1.2", Some(42), &[("Editor", bounds)]);
 
         let snapshot = snapshot_of(&desktop, &observed(42, Some("Editor"), Some(bounds)));
         assert_eq!(snapshot.coverage, TreeCoverage::Whole);
@@ -2145,11 +2160,41 @@ mod tests {
         // said, since it may have held the tree.
         let snapshot = snapshot_of(
             &desktop,
-            &observed(42, Some("Broken"), Some(rect(0.0, 0.0, 10.0, 10.0))),
+            &observed(42, Some("Other"), Some(rect(0.0, 0.0, 10.0, 10.0))),
         );
         assert_not_found(
             &snapshot,
-            "2 accessible applications or windows could not be read",
+            "the process of 1 accessible applications could not be learnt",
+        );
+    }
+
+    #[test]
+    fn a_window_of_the_owner_that_cannot_be_read_leaves_no_window_unique() {
+        let bounds = rect(0.0, 0.0, 300.0, 200.0);
+        let mut desktop = FakeDesktop::new();
+        // The observed window may be the one that cannot be read.
+        desktop.application(":1.1", Some(42), &[("Editor", bounds), ("Editor", bounds)]);
+        desktop.objects.insert(
+            ObjectKey {
+                name: ":1.1".into(),
+                path: "/window/0".into(),
+            },
+            None,
+        );
+        let window = observed(42, Some("Editor"), Some(bounds));
+        assert_not_found(
+            &snapshot_of(&desktop, &window),
+            "not every accessible application or window of the window's owner could be read, so no accessible window of process 42 can be shown",
+        );
+
+        // As may a second application of the same process.
+        let mut desktop = FakeDesktop::new();
+        desktop.application(":1.1", Some(42), &[("Editor", bounds)]);
+        desktop.fail_reading(":1.1");
+        desktop.application(":1.2", Some(42), &[("Editor", bounds)]);
+        assert_not_found(
+            &snapshot_of(&desktop, &window),
+            "1 accessible applications or windows of the window's owner could not be read",
         );
     }
 
