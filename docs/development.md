@@ -52,11 +52,12 @@ GTK 4.
 ## Private desktop tests
 
 The gate runs the private desktop tests that use fakes with the workspace
-suite. It also runs seven tests that Cargo ignores by default. The
-configuration test needs Niri. The accessibility check needs D-Bus,
-AT-SPI and a running systemd user manager. The remaining tests need
-those services plus Niri and Xvfb. Two of them also need Python 3
-with PyGObject and GTK 4.
+suite. It also runs tests that Cargo ignores by default. The configuration
+test needs Niri. The accessibility check needs D-Bus, AT-SPI and a running
+systemd user manager. The remaining tests need those services plus Niri and
+Xvfb. The GTK fixture tests also need Python 3 with PyGObject and GTK 4.
+The X11 window test needs Xwayland and xwayland-satellite with on-demand
+activation support.
 
 Run `scripts/gate --private-desktops --all` from the repository root to
 run this stage on its own. It names each omitted test and a missing
@@ -74,9 +75,14 @@ cargo test -p waldo-service --test private_desktop_failure -- --ignored
 cargo test -p waldo-service --lib idle_reaper_ends -- --ignored
 ```
 
+On a machine without X11 support, add
+`--skip x11_launch_opens_a_window_only_on_its_private_desktop` after
+`--ignored` in the `nested_service` command.
+
 These checks cover Niri configuration, the accessibility check, runtime
 startup and cleanup, routing and overlapping batches through the daemon,
-idle expiry, and the end of a desktop whose compositor died.
+X11 launch isolation, Wayland launches without X11, idle expiry through the
+daemon argument, and the end of a desktop whose compositor died.
 
 ## Outside-in verification
 

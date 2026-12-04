@@ -185,8 +185,13 @@ unavailable one, its `limitation`.
   service shows in Query within about a minute.
   Applications launched through Waldo use a disposable home directory for
   their profiles, which is removed when the desktop ends.
-- A private desktop's two-hour idle timeout starts after its last request
-  or batch finishes. Stop releases the driving lease and leaves the desktop
+- Query's `capabilities.x11` describes the desktop queried. Private
+  desktops use Niri's XWayland integration, which needs Xwayland and
+  xwayland-satellite with on-demand activation support. When X11 is available,
+  `waldo launch` gives applications that desktop's X display. Otherwise
+  Query explains the limitation and Wayland launches still work.
+- By default, a private desktop's two-hour idle timeout starts after its last
+  request or batch finishes. Stop releases the driving lease and leaves the desktop
   open. The controller checks for stopped compositors about every half
   minute and begins closing their desktops, cancelling any active batch.
   Until closing begins, the owner's requests for `private` can return retryable

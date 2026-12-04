@@ -1,4 +1,4 @@
-use std::{path::PathBuf, process::ExitCode};
+use std::{num::NonZeroU64, path::PathBuf, process::ExitCode, time::Duration};
 
 use clap::Parser;
 use tokio::signal::unix::{SignalKind, signal};
@@ -17,6 +17,10 @@ struct Arguments {
     /// left to persist ambiently.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     idle_timeout_seconds: Option<u64>,
+
+    /// Shorten private desktop expiry for a product proof.
+    #[arg(long, hide = true)]
+    private_desktop_idle_timeout_seconds: Option<NonZeroU64>,
 }
 
 #[tokio::main]
@@ -38,10 +42,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         None => settings.socket_path()?,
     };
     let idle_timeout = match arguments.idle_timeout_seconds {
-        Some(seconds) => std::time::Duration::from_secs(seconds),
+        Some(seconds) => Duration::from_secs(seconds),
         None => settings.lease_idle_timeout()?,
     };
-    let service = ControllerService::bind(&socket, idle_timeout, &settings)?;
+    let mut service = ControllerService::bind(&socket, idle_timeout, &settings)?;
+    if let Some(seconds) = arguments.private_desktop_idle_timeout_seconds {
+        service = service.with_private_desktop_idle_timeout(seconds);
+    }
 
     eprintln!("Waldo controller listening on {}", socket.display());
     let mut terminate = signal(SignalKind::terminate())?;

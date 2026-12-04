@@ -200,6 +200,27 @@ test_private_desktops() {
         "$runtime" -p waldo-private-desktop --test nested
     private_desktop_test real_backends_address_three_nested_desktops_independently \
         "$gtk_runtime" -p waldo-service --test nested_service
+    private_desktop_test missing_x11_programs_leave_a_usable_wayland_desktop \
+        "$gtk_runtime" -p waldo-service --test nested_service
+    private_desktop_test daemon_idle_override_closes_the_desktop_and_its_application \
+        "$gtk_runtime" -p waldo-service --test nested_service
+
+    local x11_runtime="$gtk_runtime"
+    if [[ -z "$x11_runtime" ]]; then
+        local -a missing_x11=()
+        for program in Xwayland xwayland-satellite; do
+            if ! type -P "$program" >/dev/null; then
+                missing_x11+=("$program")
+            fi
+        done
+        if (( ${#missing_x11[@]} )); then
+            x11_runtime="missing on PATH: ${missing_x11[*]}"
+        elif ! env -u DISPLAY xwayland-satellite :0 --test-listenfd-support >/dev/null 2>&1; then
+            x11_runtime="xwayland-satellite does not support on-demand activation"
+        fi
+    fi
+    private_desktop_test x11_launch_opens_a_window_only_on_its_private_desktop \
+        "$x11_runtime" -p waldo-service --test nested_service
     private_desktop_test server::tests::idle_reaper_ends_the_desktop_and_its_application \
         "$runtime" -p waldo-service --lib
     private_desktop_test a_desktop_whose_compositor_died_is_closed_and_its_owner_given_a_new_one \

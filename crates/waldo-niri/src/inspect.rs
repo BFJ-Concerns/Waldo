@@ -70,6 +70,11 @@ pub fn active_keyboard_layout(
 /// Read-only desktop discovery seam used by the controller service.
 pub trait SessionInspector: Send + Sync {
     fn inspect(&self, include_windows: bool) -> Result<NiriSnapshot, InspectionError>;
+
+    /// Inspects the live desktop for Query, including its current X11 support.
+    fn inspect_for_query(&self, include_windows: bool) -> Result<NiriSnapshot, InspectionError> {
+        self.inspect(include_windows)
+    }
 }
 
 /// Direct inspector for one desktop's Niri IPC socket and Wayland registry.
@@ -135,6 +140,24 @@ impl NiriInspector {
 impl SessionInspector for NiriInspector {
     fn inspect(&self, include_windows: bool) -> Result<NiriSnapshot, InspectionError> {
         Self::inspect(self, include_windows)
+    }
+
+    fn inspect_for_query(&self, include_windows: bool) -> Result<NiriSnapshot, InspectionError> {
+        let mut snapshot = self.inspect(include_windows)?;
+        snapshot.capabilities.x11 = match self.endpoints.niri_x11_display() {
+            Ok(Some(_)) => BackendCapability {
+                available: true,
+                version: None,
+                limitation: None,
+            },
+            Ok(None) => BackendCapability::unavailable(
+                "Niri has no X11 listener for this desktop; it needs xwayland-satellite with on-demand activation support",
+            ),
+            Err(error) => BackendCapability::unavailable(format!(
+                "could not discover Niri's X11 display: {error}"
+            )),
+        };
+        Ok(snapshot)
     }
 }
 
@@ -248,6 +271,7 @@ fn discovered_capabilities(version: &str, protocols: &[ProtocolAdvertisement]) -
         private_desktop: BackendCapability::unavailable(
             "reported by the controller, not by a desktop's inspection",
         ),
+        x11: BackendCapability::unavailable("X11 support has not been probed"),
         physical_input_detection: BackendCapability::unavailable(
             "physical device distinction has not been verified",
         ),

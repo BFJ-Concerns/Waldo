@@ -38,6 +38,13 @@ pub struct Capabilities {
     /// It is a fact about the controller's machine, the same whichever
     /// desktop the rest of this record describes.
     pub private_desktop: BackendCapability,
+    /// Whether the desktop queried has an XWayland display for X11 clients.
+    #[serde(default = "x11_unreported")]
+    pub x11: BackendCapability,
+}
+
+fn x11_unreported() -> BackendCapability {
+    BackendCapability::unavailable("X11 support was not reported")
 }
 
 impl Capabilities {
@@ -62,6 +69,7 @@ impl Capabilities {
                 "no driving-indicator backend is implemented",
             ),
             private_desktop: limitation(),
+            x11: limitation(),
         }
     }
 }
@@ -134,7 +142,23 @@ pub struct CompatibilityProfile {
 
 #[cfg(test)]
 mod tests {
-    use super::Capabilities;
+    use super::{BackendCapability, Capabilities};
+
+    #[test]
+    fn capabilities_without_x11_decode_as_unreported() {
+        let expected = Capabilities::unavailable();
+        let mut wire = serde_json::to_value(&expected).unwrap();
+        wire.as_object_mut().unwrap().remove("x11").unwrap();
+        let decoded: Capabilities = serde_json::from_value(wire).unwrap();
+
+        assert_eq!(
+            decoded,
+            Capabilities {
+                x11: BackendCapability::unavailable("X11 support was not reported"),
+                ..expected
+            }
+        );
+    }
 
     #[test]
     fn an_unimplemented_indicator_does_not_claim_an_initialisation_failure() {

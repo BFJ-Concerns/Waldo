@@ -139,6 +139,11 @@ pub struct StoodUpDesktop {
 
 /// The processes of one private desktop, for as long as it runs.
 pub trait RunningPrivateDesktop: Send + Sync {
+    /// Whether a launch into this desktop can be given its own X11 display.
+    fn x11_capability(&self) -> BackendCapability {
+        BackendCapability::unavailable("this private desktop has no X11 display")
+    }
+
     /// Whether the processes needed to serve this desktop are still running.
     fn is_running(&mut self) -> bool {
         true
@@ -158,6 +163,17 @@ pub trait RunningPrivateDesktop: Send + Sync {
 }
 
 impl RunningPrivateDesktop for PrivateDesktop {
+    fn x11_capability(&self) -> BackendCapability {
+        match self.x11_display() {
+            Ok(_) => BackendCapability {
+                available: true,
+                version: None,
+                limitation: None,
+            },
+            Err(reason) => BackendCapability::unavailable(reason),
+        }
+    }
+
     fn is_running(&mut self) -> bool {
         PrivateDesktop::is_running(self)
     }
@@ -333,6 +349,9 @@ impl Desktop {
                     "desktop inspection failed at start-up: {error}"
                 ))
             });
+        if let Some(running) = &running {
+            capabilities.x11 = running.x11_capability();
+        }
         enable_capture_capability(&mut capabilities, capturer.as_ref());
         enable_action_capabilities(&mut capabilities, executor.as_ref());
         if accessibility.is_some() {
@@ -423,7 +442,7 @@ impl Drop for DesktopUse {
 
 // A desktop survives a long break in an agent's work, but an abandoned one
 // does not keep its processes for the rest of the working day.
-const PRIVATE_DESKTOP_IDLE_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+pub(crate) const PRIVATE_DESKTOP_IDLE_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// The live desktop and every private desktop currently served.
 pub(crate) struct Desktops {
@@ -670,11 +689,11 @@ impl ServiceState {
     /// Ends every private desktop that has gone unused for the idle
     /// timeout or whose processes have stopped, each through the same
     /// ordered end as [`ServiceState::end_private_desktop`].
-    pub(crate) async fn reap_unused_desktops(&self) {
+    pub(crate) async fn reap_unused_desktops(&self, timeout: Duration) {
         let unused = {
             let mut controller = self.controller.lock().await;
             self.desktops
-                .take_unused(Instant::now(), PRIVATE_DESKTOP_IDLE_TIMEOUT)
+                .take_unused(Instant::now(), timeout)
                 .into_iter()
                 .map(|desktop| {
                     let ending = controller.begin_desktop_end(desktop.id).ok().flatten();
