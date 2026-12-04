@@ -41,10 +41,9 @@ pub trait ActionExecutor: Send + Sync {
         cancellation: &ExecutionToken,
     ) -> Result<ActionExecution, ActionExecutionFailure>;
 
-    /// Passes the observation's focused window to executors that check text
-    /// grounding. The default delegates to ordinary execution without a
-    /// window check.
-    fn execute_grounded_text(
+    /// Passes the focused window from the observation to the executor so
+    /// it can check input grounding at dispatch.
+    fn execute_with_focus(
         &self,
         action: &Action,
         _window: Option<&WindowId>,
