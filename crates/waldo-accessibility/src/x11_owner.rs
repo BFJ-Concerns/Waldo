@@ -7,7 +7,7 @@
 //! that client's process from the connection itself, not from anything the
 //! client claims.
 
-use std::{error::Error, fs, path::Path};
+use std::{error::Error, fs, path::Path, time::Duration};
 
 use waldo_endpoints::DesktopEndpoints;
 use waldo_protocol::{LogicalSize, WindowState};
@@ -18,8 +18,12 @@ use x11rb::{
         res::{self, ClientIdMask, ClientIdSpec, ConnectionExt as _},
         xproto::{AtomEnum, ConnectionExt as _, MapState, Window},
     },
-    rust_connection::RustConnection,
+    rust_connection::{RustConnection, Stream},
 };
+
+mod deadline;
+
+const X11_OWNER_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The program Niri runs to show X11 windows among its own.
 const BRIDGE_EXECUTABLE: &str = "xwayland-satellite";
@@ -86,14 +90,14 @@ fn ask_server(
     let display = endpoints
         .niri_x11_display()?
         .ok_or("Niri serves no X display")?;
-    let (connection, screen) = RustConnection::connect(Some(&display))?;
+    let (connection, screen) = deadline::connect(&display, X11_OWNER_TIMEOUT)?;
     owner_on_server(&connection, screen, bridge, title, size)
 }
 
 /// The process owning the one X11 window on `connection`'s server that is
 /// the window titled `title`, which the bridge process `bridge` shows.
 fn owner_on_server(
-    connection: &RustConnection,
+    connection: &RustConnection<impl Stream>,
     screen: usize,
     bridge: u32,
     title: &str,
@@ -144,7 +148,10 @@ fn owner_on_server(
 
 /// The processes of the X clients `client` selects: the client owning that
 /// resource, or every client for 0.
-fn client_processes(connection: &RustConnection, client: u32) -> Result<Vec<u32>, Box<dyn Error>> {
+fn client_processes(
+    connection: &RustConnection<impl Stream>,
+    client: u32,
+) -> Result<Vec<u32>, Box<dyn Error>> {
     let pid_mask = u32::from(ClientIdMask::LOCAL_CLIENT_PID);
     Ok(connection
         .res_query_client_ids(&[ClientIdSpec {
@@ -173,7 +180,7 @@ struct X11Window {
 /// have been the observed window, so the rest show no window to be the
 /// only one carrying its title.
 fn viewable_windows(
-    connection: &RustConnection,
+    connection: &RustConnection<impl Stream>,
     children: &[Window],
 ) -> Result<Option<Vec<X11Window>>, Box<dyn Error>> {
     let net_wm_name = connection
@@ -377,7 +384,8 @@ mod tests {
             return;
         }
         let server = XServer::start();
-        let (connection, screen) = RustConnection::connect(Some(&server.display)).unwrap();
+        let (connection, screen) =
+            super::deadline::connect(&server.display, super::X11_OWNER_TIMEOUT).unwrap();
         // The test's own connection stands in for the bridge, which must be
         // a client of the server.
         let bridge = std::process::id();
@@ -416,6 +424,26 @@ mod tests {
         assert!(viewable_windows(&connection, &children).unwrap().is_some());
         children.push(connection.generate_id().unwrap());
         assert!(viewable_windows(&connection, &children).unwrap().is_none());
+
+        let (connection, screen) =
+            super::deadline::connect(&server.display, super::X11_OWNER_TIMEOUT).unwrap();
+        assert!(
+            Command::new("kill")
+                .args(["-STOP", &server.process.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let error = match owner_on_server(&connection, screen, bridge, "Notes", None) {
+            Err(error) => error,
+            Ok(_) => panic!("an unresponsive X server should time out"),
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("X11 ownership reply deadline elapsed"),
+            "{error}"
+        );
     }
 
     /// A private X server, ended when dropped.
