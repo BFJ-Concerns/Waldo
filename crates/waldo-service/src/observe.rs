@@ -469,15 +469,13 @@ pub(crate) fn frame_fingerprint(png: &[u8]) -> u64 {
     hasher.finish()
 }
 
-/// Converts a client-supplied desktop region into the output-local whole
-/// pixels screencopy takes. A region the client could not have meant is an
-/// invalid request; output geometry the compositor reported in fractional
-/// pixels is a backend fault the client cannot repair by rewording.
-fn region_coordinates(
+fn whole(value: f64) -> bool {
+    value.is_finite() && value.fract() == 0.0
+}
+
+pub(crate) fn validate_region_shape(
     region: waldo_protocol::LogicalRect,
-    output: waldo_protocol::LogicalRect,
-) -> Result<(i32, i32, i32, i32), ProtocolError> {
-    let whole = |value: f64| value.is_finite() && value.fract() == 0.0;
+) -> Result<(), ProtocolError> {
     if ![
         region.origin.x,
         region.origin.y,
@@ -485,7 +483,8 @@ fn region_coordinates(
         region.height,
     ]
     .iter()
-    .all(|value| whole(*value))
+    .copied()
+    .all(whole)
     {
         return Err(ProtocolError::invalid_request(
             "capture region must use finite whole logical pixels",
@@ -496,6 +495,23 @@ fn region_coordinates(
             "capture region must have a positive width and height",
         ));
     }
+    if region.width > f64::from(i32::MAX) || region.height > f64::from(i32::MAX) {
+        return Err(ProtocolError::invalid_request(
+            "capture region coordinate exceeds the protocol range",
+        ));
+    }
+    Ok(())
+}
+
+/// Converts a client-supplied desktop region into the output-local whole
+/// pixels screencopy takes. A region the client could not have meant is an
+/// invalid request; output geometry the compositor reported in fractional
+/// pixels is a backend fault the client cannot repair by rewording.
+fn region_coordinates(
+    region: waldo_protocol::LogicalRect,
+    output: waldo_protocol::LogicalRect,
+) -> Result<(i32, i32, i32, i32), ProtocolError> {
+    validate_region_shape(region)?;
     if ![
         output.origin.x,
         output.origin.y,
@@ -503,7 +519,8 @@ fn region_coordinates(
         output.height,
     ]
     .iter()
-    .all(|value| whole(*value))
+    .copied()
+    .all(whole)
     {
         return Err(ProtocolError::backend_failure(
             "the selected output's logical geometry is not whole pixels, so a region cannot be captured",

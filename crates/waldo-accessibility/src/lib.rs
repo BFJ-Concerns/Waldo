@@ -409,7 +409,7 @@ impl AccessibilityBackend {
                     .set_property("CurrentValue", value)
                     .map_err(|error| action_error("set accessibility value", error.into()))?;
             }
-            AccessibilityOperation::Focus => {
+            AccessibilityOperation::Focus {} => {
                 require_interface(&interfaces, Interface::Component, "component focus")?;
                 let states: StateSet = accessible.call("GetState", &()).map_err(|error| {
                     ActionExecutionFailure::not_executed(ProtocolError::backend_failure(
@@ -450,7 +450,7 @@ impl AccessibilityBackend {
                 // Later text entry types into the element focus moved to.
                 focus_cache(self.state.lock())?.focused = Some(element.clone());
             }
-            AccessibilityOperation::Select => {
+            AccessibilityOperation::Select {} => {
                 let parent: ObjectRefOwned = accessible
                     .get_property("Parent")
                     .map_err(|error| action_error("resolve selection parent", error))?;

@@ -112,7 +112,7 @@ async fn query_private(client: &mut ControllerClient) -> Result<Box<QueryResult>
             request_id: RequestId::new(2),
             request: QueryRequest {
                 include_windows: true,
-                desktop: Some(DesktopSelector::Private),
+                desktop: Some(DesktopSelector::Private {}),
             },
         })
         .await
@@ -208,7 +208,7 @@ async fn a_desktop_whose_compositor_died_is_closed_and_its_owner_given_a_new_one
                 },
                 continue_from: None,
                 include_accessibility: false,
-                desktop: Some(DesktopSelector::Private),
+                desktop: Some(DesktopSelector::Private {}),
             },
         })
         .await
