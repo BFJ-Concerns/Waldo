@@ -163,16 +163,31 @@ pub(crate) async fn capture_observation(
         accessibility_limitation,
     ) = if include_accessibility {
         match (&desktop.accessibility, focused_window_state) {
-            (Some(backend), Some(window)) if window.pid.is_some() => {
+            (None, _) => (
+                Vec::new(),
+                None,
+                false,
+                false,
+                Some(no_backend_limitation(desktop)),
+            ),
+            (Some(_), None) => (
+                Vec::new(),
+                None,
+                false,
+                false,
+                Some(NO_FOCUSED_WINDOW_LIMITATION.to_owned()),
+            ),
+            (Some(_), Some(window)) if window.pid.is_none() => (
+                Vec::new(),
+                None,
+                false,
+                false,
+                Some(UNKNOWN_PROCESS_LIMITATION.to_owned()),
+            ),
+            (Some(backend), Some(window)) => {
                 let backend = std::sync::Arc::clone(backend);
-                let pid = window.pid.expect("guarded by is_some");
-                let window_id = window.id;
-                let application_id = window.application_id;
-                let window_title = window.title;
-                match tokio::task::spawn_blocking(move || {
-                    backend.snapshot(pid, window_id, application_id, window_title, logical_bounds)
-                })
-                .await
+                match tokio::task::spawn_blocking(move || backend.snapshot(&window, logical_bounds))
+                    .await
                 {
                     Ok(Ok(snapshot)) => snapshot_evidence(snapshot),
                     Ok(Err(error)) if error.code == ErrorCode::AmbiguousTarget => {
@@ -194,7 +209,6 @@ pub(crate) async fn capture_observation(
                     ),
                 }
             }
-            _ => (Vec::new(), None, false, false, None),
         }
     } else {
         (Vec::new(), None, false, false, None)
@@ -236,8 +250,8 @@ pub(crate) async fn capture_observation(
 }
 
 /// The observation's accessibility evidence from a snapshot that was taken:
-/// nodes, focus, availability, completeness, and the limitation sentence
-/// that tells the agent when the tree was cut short.
+/// nodes, focus, availability, completeness, and the limitation sentences
+/// that tell the agent what the snapshot could not establish.
 fn snapshot_evidence(
     snapshot: waldo_accessibility::AccessibilitySnapshot,
 ) -> (
@@ -247,7 +261,7 @@ fn snapshot_evidence(
     bool,
     Option<String>,
 ) {
-    let limitation = (!snapshot.complete).then(|| INCOMPLETE_TREE_LIMITATION.to_owned());
+    let limitation = (!snapshot.limitations.is_empty()).then(|| snapshot.limitations.join("; "));
     (
         snapshot.nodes,
         snapshot.focused,
@@ -257,8 +271,24 @@ fn snapshot_evidence(
     )
 }
 
-/// Tells the agent that elements missing from a cut-short tree may exist.
-const INCOMPLETE_TREE_LIMITATION: &str = "the accessibility tree was too large to read whole; elements and focus beyond the nodes listed were not inspected";
+/// Why a desktop has no accessibility backend: its initialisation failure,
+/// where it had one.
+pub(crate) fn no_backend_limitation(desktop: &Desktop) -> String {
+    desktop
+        .capabilities
+        .accessibility
+        .limitation
+        .clone()
+        .unwrap_or_else(|| "this desktop has no accessibility backend".to_owned())
+}
+
+/// Tells the agent why an observation with no focused window has no
+/// semantics: they are read for the focused window alone.
+const NO_FOCUSED_WINDOW_LIMITATION: &str =
+    "no window has focus, and accessibility semantics are read for the focused window";
+
+/// Tells the agent why the focused window's semantics were not read.
+const UNKNOWN_PROCESS_LIMITATION: &str = "Niri does not report the focused window's process, so its accessible application could not be identified";
 
 pub(crate) struct CapturedFrame {
     pub(crate) focused_window: Option<WindowId>,
@@ -520,29 +550,35 @@ mod tests {
         SourceSelector, WindowId, WindowState, WorkspaceId, WorkspaceState,
     };
 
-    use super::{
-        INCOMPLETE_TREE_LIMITATION, region_coordinates, resolve_capture_source, snapshot_evidence,
-    };
+    use super::{region_coordinates, resolve_capture_source, snapshot_evidence};
 
     #[test]
-    fn a_cut_short_snapshot_is_marked_incomplete_and_explained_to_the_agent() {
-        let snapshot = |complete| waldo_accessibility::AccessibilitySnapshot {
-            nodes: Vec::new(),
-            focused: None,
-            complete,
-        };
+    fn what_a_snapshot_could_not_establish_is_explained_to_the_agent() {
+        let snapshot =
+            |complete, limitations: &[&str]| waldo_accessibility::AccessibilitySnapshot {
+                nodes: Vec::new(),
+                focused: None,
+                complete,
+                limitations: limitations.iter().map(|&line| line.to_owned()).collect(),
+            };
 
-        let (_, _, available, complete, limitation) = snapshot_evidence(snapshot(false));
+        let (_, _, available, complete, limitation) = snapshot_evidence(snapshot(
+            false,
+            &[
+                waldo_accessibility::UNANCHORED_BOUNDS_LIMITATION,
+                waldo_accessibility::INCOMPLETE_TREE_LIMITATION,
+            ],
+        ));
         assert!(available);
         assert!(!complete);
         let limitation = limitation.expect("a cut-short tree must be explained");
-        assert_eq!(limitation, INCOMPLETE_TREE_LIMITATION);
         assert!(
             limitation.contains("too large to read whole"),
             "{limitation}"
         );
+        assert!(limitation.contains("could not be anchored"), "{limitation}");
 
-        let (_, _, available, complete, limitation) = snapshot_evidence(snapshot(true));
+        let (_, _, available, complete, limitation) = snapshot_evidence(snapshot(true, &[]));
         assert!(available);
         assert!(complete);
         assert_eq!(limitation, None);

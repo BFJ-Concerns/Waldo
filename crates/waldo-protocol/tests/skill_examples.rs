@@ -6,7 +6,7 @@
 //! that the schema rejects, or a variant the skill never shows, is a defect
 //! this test catches at the contract rather than in an agent's turn.
 
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{collections::BTreeSet, env, fs};
 
 use serde_json::Value;
 use waldo_protocol::{
@@ -15,7 +15,9 @@ use waldo_protocol::{
 };
 
 fn skill_text() -> String {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+    // Cargo runs integration tests from the package directory.
+    let path = env::current_dir()
+        .expect("the test has a working directory")
         .join("../../plugins/waldo/skills/desktop-control/SKILL.md");
     fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("the plugin ships the skill at {}: {error}", path.display()))

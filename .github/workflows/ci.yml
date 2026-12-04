@@ -1,6 +1,6 @@
 # The quality gate on every push and pull request. It runs scripts/gate, the
 # same command a contributor runs locally, with --all so every stage reports.
-# Live-session tests skip themselves here: the runner has no Niri session.
+# The gate reports live-session tests as omitted on this headless runner.
 name: CI
 
 on:
