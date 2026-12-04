@@ -234,8 +234,12 @@ run_proof() {
     else
         status=$?
     fi
+    local timeout_diagnostic
+    timeout_diagnostic=$(<"$timeout_log")
+    # GNU timeout can identify itself by name or by its executable path.
     if [[ ( "$status" == 124 || "$status" == 137 ) &&
-        $(<"$timeout_log") == "timeout: sending signal TERM to command "* ]]; then
+        ( "$timeout_diagnostic" == "timeout: sending signal TERM to command "* ||
+          "$timeout_diagnostic" == /*"/timeout: sending signal TERM to command "* ) ]]; then
         agent_diagnostic="proof timed out after ${proof_deadline}s ($command)"
     else
         agent_diagnostic="$command failed (exit $status)"

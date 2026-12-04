@@ -211,7 +211,7 @@ elif args[:2] == ["plugin", "add"]:
     shutil.rmtree(cached, ignore_errors=True)
     shutil.copytree(source, cached)
 elif args[0] == "exec":
-    if probe == "codex-timeout":
+    if probe in ("codex-timeout", "codex-path-timeout"):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         signal.pause()
     if probe == "codex-exit-124":
@@ -330,9 +330,17 @@ class InstallerTests(unittest.TestCase):
         real_timeout = shlex.quote(shutil.which("timeout"))
         scripts = {
             "timeout": '#!/bin/bash\n'
-                       'if [[ "$FAIL_PROBE" == codex-timeout && " $* " == *" codex exec "* ]]; then\n'
+                       'if [[ "$FAIL_PROBE" == codex-*timeout && " $* " == *" codex exec "* ]]; then\n'
                        '  [[ "$1 $2 $3" == "--verbose --kill-after=5s 300" ]] || exit 68\n'
                        '  shift 3\n'
+                       '  if [[ "$FAIL_PROBE" == codex-path-timeout ]]; then\n'
+                       f'    {{ {real_timeout} --verbose --kill-after=0.1s 0.5s "$@"; status=$?; }} 2>"$ENTRY/timeout-diagnostic"\n'
+                       '    while IFS= read -r line; do\n'
+                       '      if [[ "$line" == timeout:* ]]; then line="/usr/bin/$line"; fi\n'
+                       '      printf "%s\\n" "$line" >&2\n'
+                       '    done < "$ENTRY/timeout-diagnostic"\n'
+                       '    exit "$status"\n'
+                       '  fi\n'
                        f'  exec {real_timeout} --verbose --kill-after=0.1s 0.5s "$@"\n'
                        'fi\n'
                        f'exec {real_timeout} "$@"\n',
@@ -544,6 +552,11 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse((install_root / "codex/auth.json").exists())
         self.assertFalse((install_root / "home/.gemini/antigravity-cli/antigravity-oauth-token").exists())
         self.assertFalse((self.root / "entry/runtime").exists())
+
+    def test_timed_out_proof_accepts_a_path_qualified_monitor_diagnostic(self):
+        result, _, _ = self.rehearsal_entry(failure="codex-path-timeout", agents=("codex",))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Codex CLI: proof timed out after 300s (codex exec)", result.stderr)
 
     def test_agent_failure_before_the_deadline_is_reported_by_status(self):
         for failure, status in (("codex-exit-124", 124), ("codex-killed", 137)):
