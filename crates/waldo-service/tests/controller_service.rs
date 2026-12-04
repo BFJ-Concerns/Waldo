@@ -1899,6 +1899,7 @@ struct SamplingCancellationProbe {
     resume_sample: Mutex<mpsc::Receiver<()>>,
     captures: AtomicUsize,
     sample_returned: AtomicBool,
+    fail_sample: bool,
     released: AtomicBool,
 }
 
@@ -1943,6 +1944,9 @@ impl ScreenCapturer for SamplingCancellationProbe {
                 .recv_timeout(Duration::from_secs(5))
                 .unwrap();
             self.sample_returned.store(true, Ordering::SeqCst);
+            if self.fail_sample {
+                return Err(CaptureError::CompositorFailed);
+            }
         }
         FixedCapturer.capture_output(output_name)
     }
@@ -1961,6 +1965,20 @@ impl ScreenCapturer for SamplingCancellationProbe {
 
 #[tokio::test]
 async fn stop_during_sampling_waits_for_the_in_flight_capture_then_releases_input() {
+    let result = stop_during_sampling(false).await;
+    assert!(result.completion_error.is_none());
+}
+
+#[tokio::test]
+async fn stop_during_sampling_preserves_an_in_flight_backend_failure() {
+    let result = stop_during_sampling(true).await;
+    assert_eq!(
+        result.completion_error.unwrap().code,
+        ErrorCode::BackendFailure
+    );
+}
+
+async fn stop_during_sampling(fail_sample: bool) -> ActResult {
     let path = test_socket();
     let (started_tx, started_rx) = oneshot::channel();
     let (resume_tx, resume_rx) = mpsc::channel();
@@ -1970,6 +1988,7 @@ async fn stop_during_sampling_waits_for_the_in_flight_capture_then_releases_inpu
         resume_sample: Mutex::new(resume_rx),
         captures: AtomicUsize::new(0),
         sample_returned: AtomicBool::new(false),
+        fail_sample,
         released: AtomicBool::new(false),
     });
     let service = ControllerService::bind_with_all_backends(
@@ -2038,6 +2057,7 @@ async fn stop_during_sampling_waits_for_the_in_flight_capture_then_releases_inpu
     shutdown_tx.send(()).unwrap();
     task.await.unwrap().unwrap();
     let _ = fs::remove_dir_all(path.parent().unwrap());
+    result
 }
 
 #[tokio::test]

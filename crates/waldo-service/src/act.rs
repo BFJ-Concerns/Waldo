@@ -330,14 +330,17 @@ async fn capture_post_action_observation(
             Some(cancellation),
         )
         .await;
-        if cancellation.is_cancelled() {
-            break;
-        }
+        let cancelled = cancellation.is_cancelled();
         let captured = match capture {
-            Ok(captured) => captured,
+            Ok(captured) if !cancelled => captured,
+            Ok(_) => break,
             Err(error) => {
-                result.captured = None;
-                result.completion_error = Some(error);
+                if !cancelled {
+                    result.captured = None;
+                }
+                if error.code != ErrorCode::Cancelled {
+                    result.completion_error = Some(error);
+                }
                 break;
             }
         };
