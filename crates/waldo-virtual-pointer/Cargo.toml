@@ -16,3 +16,6 @@ waldo-niri = { path = "../waldo-niri" }
 waldo-protocol = { path = "../waldo-protocol" }
 wayland-client.workspace = true
 wayland-protocols-wlr.workspace = true
+
+[dev-dependencies]
+waldo-endpoints = { path = "../waldo-endpoints", features = ["scripted-compositor"] }

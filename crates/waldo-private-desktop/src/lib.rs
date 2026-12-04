@@ -447,7 +447,7 @@ impl PrivateDesktop {
     /// available, then stops the desktop's process scope and cleans up its
     /// files. Returns a payload-free reason when cleanup is incomplete.
     pub fn end(self) -> Option<String> {
-        self.runtime.end()
+        self.runtime.end().problems()
     }
 }
 

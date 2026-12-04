@@ -18,7 +18,7 @@ use waldo_verification::{PrivacyScan, scan_private_root};
 use crate::outside_in::{
     McpClient, Options, RuntimeHarness, accessibility_action, accessibility_handle_with_role,
     focused_output, observe_accessibility, observe_accessibility_transient,
-    observe_without_accessibility, write_json,
+    observe_without_accessibility, require_stop, write_json,
 };
 
 const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
@@ -235,18 +235,43 @@ impl Drop for ClipboardRecovery {
 pub fn run(options: Options) -> Result<ClipboardSummary, Box<dyn std::error::Error>> {
     let mut recovery = ClipboardRecovery::capture()?;
     let result = run_recoverable(options, &mut recovery);
-    if result.is_err() && recovery.snapshot.is_some() {
-        let restoration = recovery.restore();
-        recovery.discharge();
-        return result.map_err(|error| match restoration {
-            Ok(()) => error,
-            Err(restoration) => {
-                format!("{error}; restoring the operator's clipboard also failed: {restoration}")
-                    .into()
-            }
-        });
+    let Err(error) = result else {
+        return result;
+    };
+    after_checks(Err(error), "restoring the operator's clipboard", || {
+        restore_pending(&mut recovery.snapshot, |snapshot| {
+            recovery
+                .executor
+                .restore_temporary(snapshot)
+                .map_err(|error| format!("restore clipboard recovery: {}", error.message).into())
+        })
+    })
+}
+
+fn restore_pending<T: Clone>(
+    pending: &mut Option<T>,
+    restore: impl FnOnce(T) -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(snapshot) = pending.as_ref() {
+        restore(snapshot.clone())?;
+        *pending = None;
     }
-    result
+    Ok(())
+}
+
+/// Run cleanup even when a check fails, retaining both errors when needed.
+fn after_checks<T>(
+    checks: Result<T, Box<dyn std::error::Error>>,
+    operation: &str,
+    cleanup: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<T, Box<dyn std::error::Error>> {
+    match (checks, cleanup()) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+        (Err(error), Err(cleanup)) => {
+            Err(format!("{error}; {operation} also failed: {cleanup}").into())
+        }
+    }
 }
 
 fn run_recoverable(
@@ -355,7 +380,9 @@ fn run_recoverable(
     )?;
     let invalid_refused =
         is_invalid_request(&invalid) && clipboard_inventory(&seat)? == atomic_inventory;
-    write_stage(&options.evidence_directory, "invalid_offer_refused")?;
+    if invalid_refused {
+        write_stage(&options.evidence_directory, "invalid_offer_refused")?;
+    }
 
     let utf8 = format!("Grüße £ {:x}", options.seed);
     let binary = b"A\0B\0C".to_vec();
@@ -405,7 +432,9 @@ fn run_recoverable(
             &mut clipboard_observation_id,
             "application/x-waldo-boundary",
         )? == maximum_digest;
-    write_stage(&options.evidence_directory, "size_boundary_verified")?;
+    if maximum_exact && over_refused {
+        write_stage(&options.evidence_directory, "size_boundary_verified")?;
+    }
 
     let atomic_again = act_chained(
         &mut harness.mcp,
@@ -968,84 +997,78 @@ impl CleanupContext<'_> {
             &format!("clipboard-cleanup-{label}"),
         )?;
         let mut observation_id = observation.id;
-        let preserve = act_chained(
-            &mut harness.mcp,
-            &mut observation_id,
-            vec![json!({"type": "clipboard_preserve"})],
-            Vec::new(),
-        )?;
-        require_receipt(&preserve, "executed")?;
-        let mime_type = format!("application/x-waldo-cleanup-{label}");
-        let write = act_chained(
-            &mut harness.mcp,
-            &mut observation_id,
-            vec![clipboard_write(&mime_type, payload)],
-            Vec::new(),
-        )?;
-        require_receipt(&write, "executed")?;
-        let provisional = evidence_for(&[(mime_type.as_str(), payload)])?;
-        wait_for_clipboard(self.seat, &provisional)?;
+        let checks = (|| {
+            let preserve = act_chained(
+                &mut harness.mcp,
+                &mut observation_id,
+                vec![json!({"type": "clipboard_preserve"})],
+                Vec::new(),
+            )?;
+            require_receipt(&preserve, "executed")?;
+            let mime_type = format!("application/x-waldo-cleanup-{label}");
+            let write = act_chained(
+                &mut harness.mcp,
+                &mut observation_id,
+                vec![clipboard_write(&mime_type, payload)],
+                Vec::new(),
+            )?;
+            require_receipt(&write, "executed")?;
+            let provisional = evidence_for(&[(mime_type.as_str(), payload)])?;
+            wait_for_clipboard(self.seat, &provisional)?;
 
-        match exit {
-            CleanupExit::StopAfterSuccess => {
-                let read = act_chained(
-                    &mut harness.mcp,
-                    &mut observation_id,
-                    vec![json!({"type": "clipboard_read", "mime_type": mime_type})],
-                    Vec::new(),
-                )?;
-                require_receipt(&read, "executed")?;
-                harness
-                    .mcp
-                    .call_with_timeout(
-                        "tools/call",
-                        json!({"name": "stop", "arguments": {}}),
-                        Duration::from_secs(10),
-                    )?
-                    .ok_or("successful cleanup Stop exceeded verifier deadline")?;
-            }
-            CleanupExit::StopAfterFailure => {
-                let failed = act_chained(
-                    &mut harness.mcp,
-                    &mut observation_id,
-                    // The request is valid but the provisional offer has no
-                    // such representation, so this fails during execution.
-                    vec![json!({
-                        "type": "clipboard_read",
-                        "mime_type": "application/x-waldo-absent"
-                    })],
-                    Vec::new(),
-                )?;
-                // MCP marks an execution failure as a tool error but
-                // still carries the Act result with its receipt.
-                let failure = result(&failed);
-                if first_status(&failed) != "failed"
-                    || failure["stop_reason"] != "execution_failed"
-                    || failure["receipts"][0]["error"]["code"] != "backend_failure"
-                {
-                    return Err("guarded read did not fail during clipboard execution".into());
+            match exit {
+                CleanupExit::StopAfterSuccess => {
+                    let read = act_chained(
+                        &mut harness.mcp,
+                        &mut observation_id,
+                        vec![json!({"type": "clipboard_read", "mime_type": mime_type})],
+                        Vec::new(),
+                    )?;
+                    require_receipt(&read, "executed")?;
                 }
-                if clipboard_inventory(self.seat)? != provisional {
-                    return Err("failed guarded action changed the provisional clipboard".into());
+                CleanupExit::StopAfterFailure => {
+                    let failed = act_chained(
+                        &mut harness.mcp,
+                        &mut observation_id,
+                        // A valid read for a type the provisional offer does not have.
+                        vec![json!({
+                            "type": "clipboard_read",
+                            "mime_type": "application/x-waldo-absent"
+                        })],
+                        Vec::new(),
+                    )?;
+                    let failure = result(&failed);
+                    if first_status(&failed) != "failed"
+                        || failure["stop_reason"] != "execution_failed"
+                        || failure["receipts"][0]["error"]["code"] != "backend_failure"
+                    {
+                        return Err("guarded read did not fail during clipboard execution".into());
+                    }
+                    if clipboard_inventory(self.seat)? != provisional {
+                        return Err(
+                            "failed guarded action changed the provisional clipboard".into()
+                        );
+                    }
                 }
-                harness
-                    .mcp
-                    .call_with_timeout(
-                        "tools/call",
-                        json!({"name": "stop", "arguments": {}}),
-                        Duration::from_secs(10),
-                    )?
-                    .ok_or("failed-action cleanup Stop exceeded verifier deadline")?;
+                CleanupExit::Disconnect => {}
             }
-            CleanupExit::Disconnect => harness.restart_mcp(&self.options.mcp)?,
-        }
+            Ok(())
+        })();
 
-        wait_for_clipboard(self.seat, self.baseline)?;
+        after_checks(checks, "clipboard session cleanup", || {
+            match exit {
+                CleanupExit::StopAfterSuccess | CleanupExit::StopAfterFailure => {
+                    require_stop(&mut harness.mcp)?
+                }
+                CleanupExit::Disconnect => harness.restart_mcp(&self.options.mcp)?,
+            }
+            wait_for_clipboard(self.seat, self.baseline)
+        })?;
         write_stage(
             &self.options.evidence_directory,
             &format!("{label}_cleanup_verified"),
         )?;
-        Ok(clipboard_inventory(self.seat)? == self.baseline)
+        Ok(true)
     }
 }
 
@@ -1220,31 +1243,37 @@ fn read_representations(
 fn clipboard_inventory(
     seat: &str,
 ) -> Result<Vec<RepresentationEvidence>, Box<dyn std::error::Error>> {
-    clipboard_inventory_with(Path::new("wl-paste"), seat, || {
-        waldo_clipboard::regular_clipboard_is_empty(
-            &DesktopEndpoints::from_process_environment(),
-            seat,
-        )
-        .map_err(|error| format!("inspect regular clipboard selection: {}", error.message).into())
-    })
+    clipboard_inventory_with(Path::new("wl-paste"), seat)
 }
 
 fn clipboard_inventory_with(
     wl_paste: &Path,
     seat: &str,
-    selection_is_empty: impl FnOnce() -> Result<bool, Box<dyn std::error::Error>>,
 ) -> Result<Vec<RepresentationEvidence>, Box<dyn std::error::Error>> {
-    // wl-paste --watch requests a transfer even when its callback ignores
-    // stdin. Determine emptiness through selection metadata instead.
-    if selection_is_empty()? {
-        return Ok(Vec::new());
-    }
+    // wl-paste --list-types reads the offer metadata without requesting a
+    // payload. Its no-selection diagnostic is distinct from other failures.
     let listed = Command::new(wl_paste)
+        .env("LC_ALL", "C")
         .args(["--seat", seat, "--list-types"])
-        .output()?;
+        .output()
+        .map_err(|error| format!("could not run {} --list-types: {error}", wl_paste.display()))?;
     if !listed.status.success() {
         let stderr = String::from_utf8_lossy(&listed.stderr);
-        return Err(format!("wl-paste --list-types failed: {}", stderr.trim()).into());
+        if listed.status.code() == Some(1)
+            && listed.stdout.is_empty()
+            && stderr.trim() == "Nothing is copied"
+        {
+            return Ok(Vec::new());
+        }
+        return Err(format!(
+            "wl-paste --list-types failed ({}): {}",
+            listed.status,
+            stderr.trim()
+        )
+        .into());
+    }
+    if listed.stdout.is_empty() {
+        return Err("wl-paste --list-types advertised no MIME types for the selection".into());
     }
     let mut evidence = Vec::new();
     for mime_type in String::from_utf8(listed.stdout)?.lines() {

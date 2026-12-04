@@ -181,6 +181,7 @@ def verify_publication_failure(reason):
 
         if reason == "clipboard_publication_timed_out":
             check.assertGreaterEqual(elapsed, 10)
+            check.assertLess(elapsed, 15, "The fixture should time out near ten seconds")
             check.assertTrue(any(len(call.args) == 2 for call in intercepted.call_args_list),
                              "The fixture should map before timing out")
         else:
