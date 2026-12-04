@@ -1,0 +1,10 @@
+[[ -f ~/.bashrc ]] && . ~/.bashrc
+
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+
+# Log in on the first console straight into the Niri session. Only the
+# interactive login does: niri-session runs a login shell of its own, and
+# `-l` says this one already is.
+if [[ $- == *i* && -z "${WAYLAND_DISPLAY:-}" && "$(tty)" == /dev/tty1 ]]; then
+    exec niri-session -l
+fi

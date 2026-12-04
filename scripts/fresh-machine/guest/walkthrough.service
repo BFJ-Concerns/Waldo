@@ -1,0 +1,7 @@
+[Unit]
+Description=Run the walkthrough's agent in the Niri session
+ConditionPathExists=/var/lib/walkthrough/seed/prompt
+
+[Service]
+Type=exec
+ExecStart=/bin/bash -l /usr/local/lib/walkthrough/run-walkthrough

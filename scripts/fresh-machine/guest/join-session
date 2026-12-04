@@ -1,0 +1,9 @@
+#!/bin/sh
+# Spawned by Niri at startup, so it holds the session's environment: publish
+# it to the user's services and D-Bus as `niri --session` would, then start
+# the walkthrough when this run was given one.
+export XDG_CURRENT_DESKTOP=niri XDG_SESSION_TYPE=wayland
+variables="WAYLAND_DISPLAY DISPLAY NIRI_SOCKET XDG_CURRENT_DESKTOP XDG_SESSION_TYPE"
+systemctl --user import-environment $variables
+dbus-update-activation-environment --systemd $variables
+systemctl --user start --no-block walkthrough.service

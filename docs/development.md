@@ -1,5 +1,5 @@
 ---
-description: Building Waldo, running the gate, and the live, private desktop and outside-in tests
+description: Building Waldo, running the gate, the live, private desktop and outside-in tests, and a newcomer's walkthrough on a fresh machine
 ---
 
 # Development
@@ -109,3 +109,70 @@ clipboard circuit also needs wl-clipboard (`wl-copy` and `wl-paste`, with
 `--watch` and `CLIPBOARD_STATE` support) and a POSIX shell (`sh`).
 `scripts/verify-transformed-output.py` starts a disposable nested Niri to
 check captures and pointer input on a transformed output.
+
+## A newcomer's walkthrough on a fresh machine
+
+`scripts/fresh-machine/fresh-machine` tries the README the way a newcomer
+meets it: on a machine that has a Niri session, Claude Code and the
+toolchain the README names, and nothing else of anyone's. It needs Docker
+and `/dev/kvm`, and no graphical session, so it runs on a headless build
+machine.
+
+```sh
+scripts/fresh-machine/fresh-machine build
+scripts/fresh-machine/fresh-machine run --out RUN_DIR --prompt PROMPT_FILE \
+    --claude-credentials ~/.claude/.credentials.json
+```
+
+`build` builds the image: an Arch Linux guest whose user, `user`, logs in on
+the first console straight into a Niri session, with Claude Code installed
+and not logged in, passwordless `sudo`, and Niri's default configuration.
+The machine has no GPU, and Niri's console backend refuses a software
+renderer, so the session's Niri runs as a window on a virtual X display,
+as a private desktop's does, and its one output is Niri's 1280×800 `winit`
+output. It writes the image to `~/.cache/waldo-fresh-machine`
+(`--image` names another directory). Building again reuses Docker's cache;
+`--refresh` takes current packages and Claude Code instead. Rebuilding
+replaces the image, after which earlier runs' disks can no longer be read.
+
+`run` starts a throwaway machine on a copy-on-write disk over the image, so
+the image itself is never changed and every run starts from the same
+machine. Once the Niri session is up, the machine runs one headless
+`claude -p` turn in it with the prompt file's text, as from a terminal in
+that session, then records its end state and powers off. The run stops the
+machine after `--timeout` minutes (120 by default) if it has not stopped
+itself.
+
+The login is handed to the machine as it starts and is never part of the
+image: `--claude-credentials` gives a Claude Code credentials file, and
+`--env NAME` passes a variable such as `ANTHROPIC_API_KEY` from your
+environment to the agent. Both are removed from the machine's disk once it
+stops, whether it powered itself off or the run stopped it. Whatever the
+agent printed of them stays in its transcript.
+
+`--revision REV` serves that commit of your clone at the clone URL the
+README gives, so a walkthrough can try a change before it is public. Git in
+the machine is configured to rewrite that URL, which the agent can see.
+The agent runs with `--dangerously-skip-permissions`; arguments after `--`
+replace it.
+
+Once the machine has stopped, `RUN_DIR` holds:
+
+- `walkthrough/transcript.jsonl`: the agent's turn as stream JSON, and
+  `agent-stderr.txt` and `agent-exit-status` beside it.
+- `walkthrough/end-screen.png`, `end-windows.json` and `end-outputs.json`:
+  the Niri session as the agent left it.
+- `walkthrough/user-journal.txt`, `system-journal.txt` and
+  `end-user-units.txt`: the machine's logs and the user's services.
+- `console.log`: the machine's serial console, and `machine.json`: how and
+  when it stopped.
+- `end-state.qcow2`: the machine's disk. Where the machine powered itself
+  off it holds only what the run changed and reads through the image;
+  where the run stopped it, it is a whole copy of the disk.
+
+Copy anything else out of the stopped machine with `read`, for example the
+user's installed Waldo profile:
+
+```sh
+scripts/fresh-machine/fresh-machine read RUN_DIR /home/user/.local/state/waldo --to DEST
+```
