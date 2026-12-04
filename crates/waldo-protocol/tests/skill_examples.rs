@@ -282,8 +282,14 @@ fn every_way_to_name_a_desktop_has_a_literal_example_in_the_skill() {
 /// Antigravity CLI loads; it drops the rest without telling the agent.
 const ANTIGRAVITY_SKILL_BODY_BYTES: usize = 24_000;
 
+/// The most the skill's body is let grow to, as the repository's `AGENTS.md`
+/// sets it: far enough under [`ANTIGRAVITY_SKILL_BODY_BYTES`] that a fact can
+/// be added without the body being rearranged to fit it.
+const SKILL_BODY_CEILING_BYTES: usize = 20_000;
+
 #[test]
-fn the_skill_body_fits_what_every_supported_agent_loads() {
+fn the_skill_body_stays_within_its_ceiling() {
+    const _: () = assert!(SKILL_BODY_CEILING_BYTES < ANTIGRAVITY_SKILL_BODY_BYTES);
     let files = skill_files();
     let (_, text) = files
         .iter()
@@ -295,10 +301,11 @@ fn the_skill_body_fits_what_every_supported_agent_loads() {
         .map(|(_, body)| body)
         .expect("SKILL.md opens with front matter");
     assert!(
-        body.len() <= ANTIGRAVITY_SKILL_BODY_BYTES,
-        "the skill's body is {} bytes, and the Antigravity CLI loads only the first {}: \
-         move guidance only some moments need into a file under references/",
+        body.len() <= SKILL_BODY_CEILING_BYTES,
+        "the skill's body is {} bytes, over its ceiling of {} (the Antigravity CLI loads only \
+         the first {}): move guidance only some moments need into a file under references/",
         body.len(),
+        SKILL_BODY_CEILING_BYTES,
         ANTIGRAVITY_SKILL_BODY_BYTES
     );
 }
