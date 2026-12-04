@@ -5,11 +5,11 @@
 Waldo lets a coding agent see and use graphical applications on a Niri
 Wayland machine. With Waldo installed, a Claude Code session works on a
 private desktop of its own beside your session, launching the applications
-its task needs there, or, when the task needs something you already have
-open, on your live desktop. On either it can take screenshots of outputs and
-windows, read an application's accessibility tree, and drive the pointer,
-keyboard, clipboard, windows and workspaces — then check what actually
-happened before it carries on.
+its task needs there, or, when you tell it to, on your live desktop. On
+either it can take screenshots of outputs and windows, read an
+application's accessibility tree, and drive the pointer, keyboard,
+clipboard, windows and workspaces — then check what actually happened
+before it carries on.
 
 ![Claude Code asks Waldo to rename a folder in the Files app, then confirms the new name on screen and on disk](docs/images/demo.gif)
 
@@ -54,8 +54,9 @@ Waldo talks to each desktop through Niri's IPC socket, the wlr screencopy,
 virtual-pointer, virtual-keyboard and data-control Wayland protocols, and the
 AT-SPI accessibility bus. Each desktop has one driver at a time: the first
 client to act on it holds that desktop's driving lease until it stops,
-disconnects or goes idle. Leases on different desktops are independent, so
-one client can drive its private desktop while another drives the live one.
+hands the lease over, disconnects or goes idle. Leases on different
+desktops are independent, so one client can drive its private desktop while
+another drives the live one.
 
 ### Design
 
@@ -71,7 +72,13 @@ one client can drive its private desktop while another drives the live one.
   sampling; `completion_evidence` says whether the application settled, so
   the agent checks what actually happened.
 - **One protocol, two clients.** The CLI and the MCP server speak one
-  versioned wire schema, which `waldo schema` prints.
+  versioned wire schema, which `waldo schema` prints. The tests decode
+  every JSON example in the shipped skill against it and require an
+  example of every action, so the skill's examples cannot drift from the
+  code.
+- **Tested from the outside in.** Beyond unit and live-session tests,
+  `waldo-verification` drives the real binaries against disposable GTK, Qt
+  and Electron applications and checks what each application received.
 
 ## Requirements
 
@@ -79,8 +86,8 @@ one client can drive its private desktop while another drives the live one.
   systemd user manager (`systemctl --user` must work), which runs `waldod`.
 - A Rust toolchain with Cargo (Rust 1.88 or later) and the libxkbcommon
   development headers.
-- [Claude Code](https://docs.anthropic.com/en/docs/claude-code), installed
-  as `claude` and logged in.
+- [Claude Code](https://docs.anthropic.com/en/docs/claude-code) 2.1.259 or
+  later, installed as `claude` and logged in.
 - Git, jq, realpath, rsync, sha256sum and systemctl on `PATH`.
 - For private desktops: Xvfb, dbus-daemon with the AT-SPI bus service,
   `systemd-run` and `busctl`. Without them Waldo still serves your live
@@ -124,9 +131,10 @@ Open a calculator, work out 17 × 23 with its buttons, and tell me what it shows
 
 The agent loads the desktop-control skill, starts its private desktop,
 launches the application there, observes it, acts in grounded batches, and
-calls Stop when it has finished. It works on your live desktop only when the
-task needs something you already have open there. Your usual Claude Code
-permission prompts apply to Waldo's tools.
+calls Stop when it has finished. The private desktop is the default: the
+agent works on your live desktop only when you tell it to, in your request
+or in an instruction you have given it. Your usual Claude Code permission
+prompts apply to Waldo's tools.
 
 To check the controller yourself, use the command-line client from Cargo's
 bin directory (`~/.cargo/bin` by default):
@@ -144,7 +152,8 @@ command-line client, image coordinates and what Waldo's results mean.
 
 ### Taking back control
 
-Interrupt the agent so that it plans no further actions. When no batch is running, the agent's driving lease lapses 30
+Press Esc in Claude Code to interrupt the agent so that it plans no further
+actions. When no batch is running, the agent's driving lease lapses 30
 seconds after its last action (`WALDO_LEASE_IDLE_TIMEOUT_SECONDS`) and any
 held keys or buttons are released.
 A batch that is still running keeps its lease, and only the connection that
@@ -189,7 +198,7 @@ installer's.
 
 ## Limitations
 
-- Niri is the only supported compositor.
+- Niri is the only supported compositor so far (see [Roadmap](#roadmap)).
   The installer requires Claude Code and proves the plugin in it; it also
   installs and proves the plugin in Codex where Codex is present, and a
   Codex failure does not fail the installation.
@@ -201,6 +210,18 @@ installer's.
   workstation, and there are no packaged releases yet.
 
 [Scope and limits](docs/usage.md#scope-and-limits) has the details.
+
+## Roadmap
+
+Waldo is meant for the Linux desktop as a whole, not for one compositor.
+Niri is where it starts, because no existing tool let a coding agent work on
+a Niri desktop.
+
+Most of what Waldo relies on is not specific to Niri. Screen capture,
+virtual input and the clipboard use the wlr Wayland protocols, which other
+compositors implement too, and accessibility goes through AT-SPI, which
+works across desktops. Niri's IPC supplies the desktop model: outputs,
+windows, workspaces and the keyboard layout.
 
 ## Development
 
