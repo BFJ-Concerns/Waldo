@@ -379,9 +379,12 @@ The accessibility and clipboard-paste routes refuse text with
 its window after the action found it, and with
 `stale_accessibility_target` when they can no longer read whether the field
 has focus. A paste makes these checks before the clipboard is replaced.
-The virtual-keyboard route, named in the action, makes none: it types into
-whatever has focus. A
-Stop during the search for the focused element, or during those checks,
+The virtual-keyboard route, named in the action, makes neither check of
+the field: it types into whatever has focus. Before any of its actions run,
+though, a batch holding a text action by any route is refused
+`focus_changed` when the focused window is no longer the one its cited
+observation recorded, as a batch with a pointer or key action is. A Stop
+during the search for the focused element, or during those checks,
 ends the action with nothing entered and the clipboard untouched.
 
 ## Schema majors
