@@ -7,7 +7,7 @@ use std::{
 use niri_ipc::{Action as NiriAction, Reply, Request, Response, SizeChange, WorkspaceReferenceArg};
 use waldo_action::{ActionExecution, ActionExecutionFailure, ActionExecutor};
 use waldo_controller::ExecutionToken;
-use waldo_endpoints::{DesktopEndpoints, connect_local_socket};
+use waldo_endpoints::{DesktopEndpoints, connect_local_socket_while};
 use waldo_protocol::{Action, ActionRoute, ProtocolError, WindowOperation, WorkspaceOperation};
 
 /// Executes the Waldo actions Niri can target positively: window actions by
@@ -29,8 +29,17 @@ impl ActionExecutor for NiriActionExecutor {
         action: &Action,
         cancellation: &ExecutionToken,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
+        self.execute_grounded_niri(action, cancellation, &|| Ok(()))
+    }
+
+    fn execute_grounded_niri(
+        &self,
+        action: &Action,
+        cancellation: &ExecutionToken,
+        revalidate: &dyn Fn() -> Result<(), ActionExecutionFailure>,
+    ) -> Result<ActionExecution, ActionExecutionFailure> {
         execute_with(action, cancellation, |request, cancellation| {
-            send_to_niri(&self.endpoints, request, cancellation)
+            send_to_niri(&self.endpoints, request, cancellation, revalidate)
         })
     }
 
@@ -120,6 +129,7 @@ fn send_to_niri(
     endpoints: &DesktopEndpoints,
     request: Request,
     cancellation: &ExecutionToken,
+    revalidate: &dyn Fn() -> Result<(), ActionExecutionFailure>,
 ) -> Result<Reply, ActionExecutionFailure> {
     let path = endpoints.niri_socket().map_err(|error| {
         ActionExecutionFailure::not_executed(ProtocolError::backend_failure(
@@ -127,10 +137,29 @@ fn send_to_niri(
             true,
         ))
     })?;
-    let mut stream =
-        connect_local_socket(path, Instant::now() + Duration::from_secs(1)).map_err(|error| {
-            ActionExecutionFailure::not_executed(transport_failure("connect to Niri", error))
+    let mut waited = false;
+    let stream =
+        connect_local_socket_while(path, Instant::now() + Duration::from_secs(1), |retrying| {
+            waited = retrying;
+            !cancellation.is_cancelled()
+        })
+        .map_err(|error| {
+            ActionExecutionFailure::not_executed(if cancellation.is_cancelled() {
+                cancelled()
+            } else {
+                transport_failure("connect to Niri", error)
+            })
         })?;
+    dispatch(stream, request, cancellation, waited, revalidate)
+}
+
+fn dispatch(
+    mut stream: UnixStream,
+    request: Request,
+    cancellation: &ExecutionToken,
+    waited: bool,
+    revalidate: &dyn Fn() -> Result<(), ActionExecutionFailure>,
+) -> Result<Reply, ActionExecutionFailure> {
     stream
         .set_write_timeout(Some(Duration::from_secs(1)))
         .map_err(|error| {
@@ -146,9 +175,15 @@ fn send_to_niri(
         ))
     })?;
     message.push(b'\n');
+    let grounding = if waited && !cancellation.is_cancelled() {
+        revalidate()
+    } else {
+        Ok(())
+    };
     if cancellation.is_cancelled() {
         return Err(ActionExecutionFailure::not_executed(cancelled()));
     }
+    grounding?;
     stream.write_all(&message).map_err(|error| {
         ActionExecutionFailure::not_executed(transport_failure("send the Niri action", error))
     })?;
@@ -540,6 +575,27 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_that_waited_sends_nothing_if_grounding_changed() {
+        use std::{io::Read, os::unix::net::UnixStream};
+
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let failure = ActionExecutionFailure::not_executed(
+            waldo_protocol::ProtocolError::backend_failure("grounding changed", false),
+        );
+        let result = super::dispatch(
+            client,
+            Request::Action(NiriAction::FocusWindow { id: 42 }),
+            &test_token(),
+            true,
+            &|| Err(failure.clone()),
+        );
+        let mut bytes = Vec::new();
+        server.read_to_end(&mut bytes).unwrap();
+        assert_eq!(result.unwrap_err(), failure);
+        assert!(bytes.is_empty(), "unexpected Niri request: {bytes:?}");
+    }
+
+    #[test]
     fn a_stalled_post_dispatch_reply_becomes_indeterminate() {
         let (client, _server) = std::os::unix::net::UnixStream::pair().unwrap();
 
@@ -561,7 +617,8 @@ mod tests {
             super::send_to_niri(
                 &super::DesktopEndpoints::from_process_environment(),
                 Request::Version,
-                &test_token()
+                &test_token(),
+                &|| Ok(()),
             ),
             Ok(Ok(Response::Version(_)))
         ));

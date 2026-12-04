@@ -286,6 +286,11 @@ impl ActionExecutor for BatchActionExecutor {
                         self.grounding.focused_window.as_ref(),
                         cancellation,
                     )?
+                } else if matches!(action, Action::Window { .. } | Action::Workspace { .. }) {
+                    self.desktop
+                        .execute_grounded_niri(action, cancellation, &|| {
+                            self.validate_before_dispatch(action)
+                        })?
                 } else {
                     self.desktop.execute(action, cancellation)?
                 };

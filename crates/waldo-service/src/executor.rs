@@ -622,6 +622,16 @@ impl<C: PasteClipboard, K: PasteKeyboard> ActionExecutor for DesktopActionExecut
         }
     }
 
+    fn execute_grounded_niri(
+        &self,
+        action: &Action,
+        cancellation: &ExecutionToken,
+        revalidate: &dyn Fn() -> Result<(), ActionExecutionFailure>,
+    ) -> Result<ActionExecution, ActionExecutionFailure> {
+        self.niri
+            .execute_grounded_niri(action, cancellation, revalidate)
+    }
+
     fn supports(&self, route: ActionRoute) -> bool {
         match route {
             ActionRoute::VirtualPointer => self
