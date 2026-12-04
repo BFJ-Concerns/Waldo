@@ -424,13 +424,10 @@ impl Runtime {
     }
 
     fn close(&mut self) -> Option<String> {
-        let (mut supervisor, mut keep_open) = self.supervisor.take()?;
+        let (mut supervisor, keep_open) = self.supervisor.take()?;
         if let Some(compositor) = &self.compositor {
             compositor.request_stop();
         }
-        // The compositor is this process's to finish. A supervisor that
-        // has already gone needs no word.
-        let _ = keep_open.write_all(b"end\n");
         drop(keep_open);
         let stopped = supervisor.wait();
         let mut limitation = match stopped {

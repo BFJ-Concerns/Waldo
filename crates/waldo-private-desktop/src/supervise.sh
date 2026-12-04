@@ -29,17 +29,16 @@ while [ ! -f "$directory/scope-ready" ] && [ ! -f "$directory/scope-exit" ]; do
     sleep 0.025
 done
 
-# After startup the controller names its compositor ("niri <pid>") and,
-# when it ends this desktop in order, says "end" before closing its pipe.
-# A pipe that closes without "end" means the controller has died.
+# After startup the controller names its compositor ("niri <pid>") before
+# letting it run. Whether the controller ends this desktop or dies, at
+# any point of either, what follows leaves nothing of that compositor's
+# display behind.
 # systemd-run substitutes environment variables written with braces in
 # its arguments, so this script writes no parameter expansion that way.
 compositor=
-ended=
 while read -r message value; do
     case $message in
     niri) compositor=$value ;;
-    end) ended=1 ;;
     esac
 done
 
@@ -64,9 +63,9 @@ running() {
 }
 
 # Niri leaves its X11 socket and lock behind when its display server goes
-# first, so it is asked to stop while Xvfb still runs, as the controller
-# does when it ends a desktop in order.
-if [ -z "$ended" ] && [ -n "$compositor" ] && running "$compositor" &&
+# first, so it is asked to stop while Xvfb still runs. A controller that
+# ends the desktop has asked already, and its Niri has usually gone.
+if [ -n "$compositor" ] && running "$compositor" &&
     kill -TERM "$compositor" 2>/dev/null; then
     tries=80
     while [ "$tries" -gt 0 ] && running "$compositor"; do
@@ -96,8 +95,11 @@ is_bound() {
 # Remove what a Niri that could not shut down left: each lock naming its
 # PID, written since it started and owned by this user, with its socket,
 # once nothing holds that socket. The socket goes first, so no other X
-# server can take the display before the lock is gone.
-if [ -z "$ended" ] && [ -n "$compositor" ]; then
+# server can take the display before the lock is gone. A controller that
+# ends the desktop holds its Niri unreaped until this script has exited,
+# so the PID cannot have passed to another process; the controller then
+# removes anything still left and reports why.
+if [ -n "$compositor" ]; then
     for lock in /tmp/.X*-lock; do
         IFS=X- read -r _ display _ <<EOF
 $lock
