@@ -234,24 +234,19 @@ impl Drop for ClipboardRecovery {
 
 pub fn run(options: Options) -> Result<ClipboardSummary, Box<dyn std::error::Error>> {
     let mut recovery = ClipboardRecovery::capture()?;
-    match run_recoverable(options, &mut recovery) {
-        Ok(summary) => Ok(summary),
-        // The operator's clipboard is restored on every failure, and a
-        // failed restoration is reported beside the failure that caused it.
-        Err(error) => match recovery.restore() {
-            Ok(()) => {
-                recovery.discharge();
-                Err(error)
-            }
+    let result = run_recoverable(options, &mut recovery);
+    if result.is_err() && recovery.snapshot.is_some() {
+        let restoration = recovery.restore();
+        recovery.discharge();
+        return result.map_err(|error| match restoration {
+            Ok(()) => error,
             Err(restoration) => {
-                recovery.discharge();
-                Err(format!(
-                    "{error}; restoring the operator's clipboard also failed: {restoration}"
-                )
-                .into())
+                format!("{error}; restoring the operator's clipboard also failed: {restoration}")
+                    .into()
             }
-        },
+        });
     }
+    result
 }
 
 fn run_recoverable(
