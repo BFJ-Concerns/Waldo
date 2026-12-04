@@ -35,9 +35,10 @@ class Container(unittest.TestCase):
         self.assertFalse(any(argument.startswith("--device") for argument in command))
         self.assertIn("--cgroupns=private", command)
 
-    def test_the_checkout_is_read_only_and_only_the_evidence_parent_writable(self):
-        command = tool.container_command("c", [Path("/src"), Path("/git")], Path("/out"))
-        self.assertEqual(volumes(command), ["/src:/src:ro", "/git:/git:ro", "/out:/evidence"])
+    def test_the_checkout_is_read_only_and_only_the_staging_directory_writable(self):
+        command = tool.container_command("c", [Path("/src"), Path("/git")], Path("/out/.e.x"))
+        self.assertEqual(volumes(command),
+                         ["/src:/src:ro", "/git:/git:ro", "/out/.e.x:/evidence"])
 
     def test_evidence_beside_a_container_mount_gets_a_destination_of_its_own(self):
         # /tmp is the container's own tmpfs, and the checkout is mounted
@@ -66,6 +67,12 @@ class Build(unittest.TestCase):
                     if argument == "-p"}
         self.assertEqual(packages, {"waldo-private-desktop"})
 
+    def test_every_build_writes_where_the_campaign_runs_from(self):
+        for command in tool.BUILD_COMMANDS:
+            index = command.index("--target-dir")
+            self.assertEqual(command[index + 1], str(tool.TARGET))
+        self.assertTrue(tool.campaign_command(Path("/e"), [])[0].startswith(str(tool.TARGET)))
+
     def test_every_binary_the_campaign_runs_is_built(self):
         packages = {command[index + 1] for command in tool.BUILD_COMMANDS
                     if "--example" not in command
@@ -87,6 +94,50 @@ class Refusals(unittest.TestCase):
             finally:
                 tool.build_waldo = original
             self.assertEqual(built, [])
+
+    def test_root_is_refused_before_anything_is_built(self):
+        with tempfile.TemporaryDirectory() as parent, \
+                mock.patch.object(tool.os, "getuid", return_value=0), \
+                mock.patch.object(tool, "build_waldo") as build:
+            with self.assertRaises(tool.Refusal):
+                tool.run(tool.parse_options([str(Path(parent, "evidence"))]))
+            build.assert_not_called()
+            self.assertEqual(list(Path(parent).iterdir()), [])
+
+
+class Launch(unittest.TestCase):
+    def test_a_launch_builds_runs_the_campaign_and_removes_the_container(self):
+        commands = []
+
+        def docker(command, **_options):
+            commands.append(command)
+            if command[:2] == ["docker", "exec"] and "final-campaign" in command:
+                # The campaign writes its evidence through the staging mount.
+                staged = Path(command[command.index("final-campaign") + 1])
+                staging = Path(next(volume for run in commands if run[:2] == ["docker", "run"]
+                                    for volume in volumes(run) if volume.endswith(":/evidence"))
+                               .split(":")[0])
+                (staging / staged.name).mkdir()
+                (staging / staged.name / "summary.json").write_text("{}")
+                return subprocess.CompletedProcess(command, 1)
+            elif command[:2] == ["git", "-C"]:
+                return subprocess.CompletedProcess(command, 0, stdout="")
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as parent, \
+                mock.patch.object(tool.subprocess, "run", side_effect=docker), \
+                mock.patch.object(tool.os, "getuid", return_value=1000), \
+                mock.patch.object(tool.os, "getgid", return_value=1000):
+            evidence = Path(parent, "evidence")
+            status = tool.run(tool.parse_options([str(evidence)]))
+
+            self.assertEqual(status, 1)
+            self.assertEqual(sorted(path.name for path in Path(parent).iterdir()), ["evidence"])
+            self.assertTrue((evidence / "summary.json").exists())
+        self.assertEqual(commands[:2], list(tool.BUILD_COMMANDS))
+        campaign = next(command for command in commands if "final-campaign" in command)
+        self.assertIn("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus", campaign)
+        self.assertEqual(commands[-1][:3], ["docker", "rm", "--force"])
 
 
 class Housekeeping(unittest.TestCase):

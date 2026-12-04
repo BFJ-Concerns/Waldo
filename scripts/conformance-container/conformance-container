@@ -8,9 +8,10 @@ installs, boots it with systemd, and runs final-campaign there in a
 disposable Niri session, as the calling user, against this checkout. The
 evidence is written to the directory named, which must not exist yet.
 
-Needs Docker, Git and the Rust toolchain on the host. The container gets
-SYS_ADMIN in its own cgroup namespace, which systemd needs to manage its
-cgroups, and no device of the host's.
+Needs Docker, Git, Python 3 and the Rust toolchain on the host, and runs
+as the user who owns the checkout. The container's root gets SYS_ADMIN,
+which systemd needs to manage the container's cgroups, and no device of
+the host's.
 """
 
 import argparse
@@ -20,17 +21,22 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
 HERE = Path(__file__).resolve().parent
 REPOSITORY = HERE.parents[1]
+# Pinned, so a CARGO_TARGET_DIR elsewhere cannot leave the campaign running
+# binaries other than the ones just built.
+TARGET = REPOSITORY / "target"
 IMAGE_TAG = "waldo-conformance"
 BINARIES = ("waldod", "waldo-mcp", "waldo", "waldo-verification")
 CONTAINER_TMP = "/tmp/w"
-# The evidence directory's parent is mounted here rather than at its own
-# path, which may be /tmp, the checkout or another path the container
-# already mounts, and Docker refuses two mounts at one destination.
+# A private staging directory beside the evidence directory is mounted
+# here, rather than the evidence directory's parent at its own path: the
+# parent may be the caller's home, and its own path may be /tmp, the
+# checkout or another path the container already mounts.
 EVIDENCE_MOUNT = Path("/evidence")
 USER = "conformance"
 
@@ -80,7 +86,7 @@ def read_only_mounts():
     return sorted(read_only)
 
 
-def container_command(name, read_only, evidence_parent):
+def container_command(name, read_only, staging):
     command = [
         "docker", "run", "--detach", "--name", name,
         "--cgroupns=private", "--cap-add", "SYS_ADMIN",
@@ -89,7 +95,7 @@ def container_command(name, read_only, evidence_parent):
     ]
     for path in read_only:
         command += ["--volume", f"{path}:{path}:ro"]
-    command += ["--volume", f"{evidence_parent}:{EVIDENCE_MOUNT}"]
+    command += ["--volume", f"{staging}:{EVIDENCE_MOUNT}"]
     # Docker mounts the cgroup tree read-only; in the container's own
     # namespace systemd may write it once remounted.
     return command + [IMAGE_TAG, "sh", "-c",
@@ -97,7 +103,7 @@ def container_command(name, read_only, evidence_parent):
 
 
 def campaign_command(evidence, campaign_args):
-    target = REPOSITORY / "target" / "debug"
+    target = TARGET / "debug"
     return [
         str(target / "examples" / "gate-session"), f"{CONTAINER_TMP}/desktop",
         str(target / "waldo-verification"), "final-campaign", str(evidence),
@@ -125,9 +131,10 @@ def user_environment(uid):
 # Two builds: a target filter such as --example narrows every package named
 # beside it to that target, so one command would leave the binaries unbuilt.
 BUILD_COMMANDS = (
-    ["cargo", "build", "--locked", "-p", "waldo-private-desktop", "--example", "gate-session"],
-    ["cargo", "build", "--locked", "-p", "waldo-verification", "-p", "waldo-service",
-     "-p", "waldo-mcp", "-p", "waldo-cli"],
+    ["cargo", "build", "--locked", "--target-dir", str(TARGET),
+     "-p", "waldo-private-desktop", "--example", "gate-session"],
+    ["cargo", "build", "--locked", "--target-dir", str(TARGET),
+     "-p", "waldo-verification", "-p", "waldo-service", "-p", "waldo-mcp", "-p", "waldo-cli"],
 )
 
 
@@ -172,19 +179,40 @@ def prepare_user(name, uid, gid):
 
 
 def run(options):
+    uid, gid = os.getuid(), os.getgid()
+    if uid == 0:
+        raise Refusal("run as the user who owns the checkout, not as root")
     evidence = options.evidence.absolute()
     if evidence.exists():
         raise Refusal(f"{evidence} exists; name a directory the campaign can create")
     evidence.parent.mkdir(parents=True, exist_ok=True)
     build_waldo()
     build_image(options.refresh)
-    uid, gid = os.getuid(), os.getgid()
-    if uid == 0:
-        raise Refusal("run as the user who owns the checkout, not as root")
+    staging = Path(tempfile.mkdtemp(prefix=f".{evidence.name}.", dir=evidence.parent))
+    try:
+        return run_container(options, staging / evidence.name, uid, gid)
+    finally:
+        collect_evidence(staging, evidence)
+
+
+def collect_evidence(staging, evidence):
+    """Moves what the campaign wrote out of its staging directory to the
+    directory the caller named, and removes the staging directory."""
+    written = staging / evidence.name
+    try:
+        if written.exists():
+            written.rename(evidence)
+        staging.rmdir()
+    except OSError as error:
+        print(f"conformance-container: the evidence was left in {staging}: {error}",
+              file=sys.stderr)
+
+
+def run_container(options, staged_evidence, uid, gid):
     name = f"waldo-conformance-{uuid.uuid4().hex[:12]}"
     try:
-        subprocess.run(container_command(name, read_only_mounts(), evidence.parent), check=True,
-                       stdout=subprocess.DEVNULL)
+        subprocess.run(container_command(name, read_only_mounts(), staged_evidence.parent),
+                       check=True, stdout=subprocess.DEVNULL)
         wait_until(name, "systemctl is-system-running 2>/dev/null | grep -qE 'running|degraded'",
                    "system manager")
         prepare_user(name, uid, gid)
@@ -194,7 +222,7 @@ def run(options):
         return subprocess.run(
             ["docker", "exec", "--user", f"{uid}:{gid}", "--workdir", str(REPOSITORY),
              *environment, name,
-             *campaign_command(EVIDENCE_MOUNT / evidence.name, options.campaign_args)],
+             *campaign_command(EVIDENCE_MOUNT / staged_evidence.name, options.campaign_args)],
         ).returncode
     finally:
         remove_container(name)
