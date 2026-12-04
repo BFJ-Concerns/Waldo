@@ -6,10 +6,12 @@ mod execution_token;
 #[path = "support/owner.rs"]
 mod owner;
 
+use std::{sync::mpsc, time::Duration};
+
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use execution_token::token;
 use waldo_action::ActionExecutor;
-use waldo_clipboard::ClipboardExecutor;
+use waldo_clipboard::{ClipboardExecutor, regular_clipboard_is_empty, regular_clipboard_seat};
 use waldo_private_desktop::{DesktopSpec, PrivateDesktop};
 use waldo_protocol::{Action, ActionOutput};
 
@@ -200,5 +202,40 @@ fn paste_leaves_a_new_clipboard_owner_in_place() {
     };
     assert_eq!(BASE64.decode(data_base64).unwrap(), b"replacement");
     drop((replacement, previous));
+    assert_eq!(desktop.end(), None);
+}
+
+#[test]
+#[ignore = "requires Niri, Xvfb, AT-SPI and a systemd user manager"]
+fn checking_selection_does_not_request_a_transfer() {
+    let root = desktop_directory::DesktopDirectory::new();
+    let desktop = PrivateDesktop::start(&DesktopSpec::in_directory(root.desktop_path())).unwrap();
+    let endpoints = desktop.endpoints();
+    let seat = regular_clipboard_seat(endpoints).unwrap();
+    assert!(regular_clipboard_is_empty(endpoints, &seat).unwrap());
+
+    let executor = ClipboardExecutor::initialise(endpoints).unwrap();
+    let owner = owner::Owner::start(
+        endpoints.connect_wayland().unwrap(),
+        Some(b"probe did not consume this".to_vec()),
+        true,
+    );
+    assert!(!regular_clipboard_is_empty(endpoints, &seat).unwrap());
+    assert_eq!(owner.transfers.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert!(
+        executor
+            .execute(
+                &Action::ClipboardRead {
+                    mime_type: owner::MIME.into(),
+                },
+                &token(),
+            )
+            .is_ok()
+    );
+    owner
+        .transfers
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the explicit read requested a transfer");
+    drop(owner);
     assert_eq!(desktop.end(), None);
 }

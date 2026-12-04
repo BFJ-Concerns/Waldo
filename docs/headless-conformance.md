@@ -58,8 +58,10 @@ A toolkit is admitted only where its display route was seen from outside
 the fixture. A native Wayland fixture is admitted only when Niri names
 the fixture's process or one of its descendants as the window's client
 (`window_owned_by_fixture`). The XWayland fixture is admitted only when
-Niri names a client outside that process tree and the X server's client
-list shows the window (`x11_root_window_seen`).
+Niri names a client outside that process tree and the X server shows the
+window in its client list or root window tree (`x11_root_window_seen`).
+The three legacy GTK circuits and the coherent Act use the GTK admission
+result. Their cells are unavailable when that preflight cannot admit GTK.
 `runtime_backend` is what the fixture reports. GTK and Qt read theirs from the connection they made
 (`GdkWaylandDisplay`, `wayland`, `xcb`). Electron's `ozone-wayland` is the
 platform it was asked for.
@@ -81,7 +83,8 @@ sandbox. The X11 row uses Qt's XCB
 backend, XWayland, xwayland-satellite with on-demand activation, and
 `xprop` and `xwininfo` for independent window checks. The desktop uses
 Niri, Mesa, Xvfb, a D-Bus session daemon and AT-SPI. The clipboard circuit
-uses `wl-copy` and `wl-paste`. The transformed-output check also uses
+uses `wl-copy` and `wl-paste`. It checks for an empty selection using
+`wl-paste --list-types`, which requests no clipboard payload. The transformed-output check also uses
 wxPython, Pillow and Grim.
 
 Run the checks as an ordinary user with a running systemd user manager

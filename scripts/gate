@@ -331,6 +331,8 @@ test_private_desktops() {
         "$gtk_runtime" -p waldo-private-desktop --test nested
     test_with_prerequisites a_read_keeps_completed_bytes_when_the_offer_is_withdrawn \
         "$runtime" -p waldo-clipboard --test private_desktop
+    test_with_prerequisites checking_selection_does_not_request_a_transfer \
+        "$runtime" -p waldo-clipboard --test private_desktop
     test_with_prerequisites paste_leaves_a_new_clipboard_owner_in_place \
         "$runtime" -p waldo-clipboard --test private_desktop
     test_with_prerequisites executor::tests::a_paste_replaced_after_publication_sends_no_keys_and_leaves_the_new_owner \

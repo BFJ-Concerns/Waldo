@@ -925,28 +925,21 @@ pub fn run_accessibility(
             "desktop": {"type": "live"}
         }
     });
-    let ambiguous_response = harness.mcp.call("tools/call", ambiguous_request)?;
-    let response_path = directory.join("ambiguity-response.json");
-    let shared_title_limited_accessibility = if tool_succeeded(&ambiguous_response, "observed") {
-        let observation = parse_observation(&ambiguous_response, &directory, "ambiguity")?;
-        write_redacted_response(response_path, &ambiguous_response, &observation)?;
-        let structured = &ambiguous_response["result"]["structuredContent"]["observation"];
-        observation.accessibility.is_empty()
-            && structured["accessibility_available"] == false
-            && structured["accessibility_limitation"]
-                .as_str()
-                .is_some_and(|reason| {
-                    reason.contains("several accessible windows of process")
-                        && reason.contains("carry the window's title")
-                })
-    } else {
-        write_json(response_path, &ambiguous_response)?;
-        false
-    };
+    let shared_title_limited_accessibility = harness
+        .mcp
+        .call("tools/call", ambiguous_request)
+        .and_then(|response| {
+            record_shared_title_observation(
+                &response,
+                &directory,
+                directory.join("ambiguity-response.json"),
+            )
+        });
 
-    require_stop(&mut harness.mcp)?;
-    fixture.terminate_checked()?;
-    let (identity, controller_socket_removed) = harness.shutdown()?;
+    // Finish privacy handling even when the response cannot be decoded.
+    let stop = require_stop(&mut harness.mcp);
+    let termination = fixture.terminate_checked();
+    let shutdown = harness.shutdown();
     redact_sensitive_evidence(
         &options.evidence_directory,
         &[
@@ -961,6 +954,17 @@ pub fn run_accessibility(
             ("accessibility-refused-text", refused_text.as_bytes()),
         ],
     )?;
+    write_json(
+        options.evidence_directory.join("privacy-scan.json"),
+        &privacy_scan,
+    )?;
+    if !privacy_scan.leaks.is_empty() {
+        return Err("accessibility evidence retained raw or Base64 sensitive text".into());
+    }
+    let shared_title_limited_accessibility = shared_title_limited_accessibility?;
+    stop?;
+    termination?;
+    let (identity, controller_socket_removed) = shutdown?;
     let summary = AccessibilitySummary {
         identity,
         invoke_reached_application: initial.invoke_count == 0 && invoked.invoke_count == 1,
@@ -978,14 +982,50 @@ pub fn run_accessibility(
         privacy_scan: privacy_scan.clone(),
     };
     write_json(options.evidence_directory.join("summary.json"), &summary)?;
-    write_json(
-        options.evidence_directory.join("privacy-scan.json"),
-        &privacy_scan,
-    )?;
-    if !privacy_scan.leaks.is_empty() {
-        return Err("accessibility evidence retained raw or Base64 sensitive text".into());
-    }
     Ok(summary)
+}
+
+fn record_shared_title_observation(
+    response: &Value,
+    directory: &Path,
+    response_path: PathBuf,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    if !tool_succeeded(response, "observed") {
+        write_json(response_path, response)?;
+        return Ok(false);
+    }
+    let observation = parse_observation(response, directory, "ambiguity")?;
+    write_redacted_response(response_path, response, &observation)?;
+    let structured = &response["result"]["structuredContent"]["observation"];
+    Ok(shared_title_is_limited(
+        &observation.accessibility,
+        structured,
+    ))
+}
+
+fn shared_title_is_limited(accessibility: &[Value], observation: &Value) -> bool {
+    accessibility.is_empty()
+        && observation["accessibility_available"] == false
+        && observation["accessibility_limitation"]
+            .as_str()
+            .is_some_and(|reason| {
+                reason.contains("several accessible windows of process")
+                    && reason.contains("carry the window's title")
+            })
+}
+
+#[cfg(test)]
+#[test]
+fn shared_title_with_elements_fails_the_accessibility_check() {
+    let observation = json!({
+        "accessibility_available": false,
+        "accessibility_limitation": "several accessible windows of process 42 carry the window's title"
+    });
+    assert!(shared_title_is_limited(&[], &observation));
+    assert!(!shared_title_is_limited(
+        &[json!({"role": "button"})],
+        &observation
+    ));
 }
 
 struct DelayedRun {
@@ -1621,7 +1661,7 @@ fn tool_succeeded(response: &Value, expected_type: &str) -> bool {
 /// Stops the driving session between circuits, failing the run when Stop
 /// does not succeed, since a later circuit would start on an uncancelled
 /// batch.
-fn require_stop(mcp: &mut McpClient) -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) fn require_stop(mcp: &mut McpClient) -> Result<(), Box<dyn std::error::Error>> {
     let response = mcp.call("tools/call", json!({"name": "stop", "arguments": {}}))?;
     if tool_succeeded(&response, "stopped") {
         Ok(())

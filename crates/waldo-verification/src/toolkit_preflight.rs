@@ -337,14 +337,19 @@ fn preflight_fixture(
                 result.event_log_sha256 = Some(crate::digest::sha256_file(&events)?);
             }
             Err(error) => {
-                result.limitation = Some(format!("fixture event log is invalid: {error}"));
+                result
+                    .limitation
+                    .get_or_insert_with(|| format!("fixture event log is invalid: {error}"));
             }
         },
         Err(error) => {
-            result.limitation = Some(format!("fixture event log could not be read: {error}"));
+            result
+                .limitation
+                .get_or_insert_with(|| format!("fixture event log could not be read: {error}"));
         }
     }
-    if result.final_consumer_ready && !result.compositor_window_seen {
+    if result.limitation.is_none() && result.final_consumer_ready && !result.compositor_window_seen
+    {
         result.limitation =
             Some("fixture became ready but no matching Niri window was observed".to_owned());
     }
@@ -369,15 +374,17 @@ fn preflight_fixture(
         && spec.display_route == DisplayRoute::Xwayland
         && result.x11_root_window_seen != Some(true)
     {
-        result.limitation =
-            Some("the X server's client list did not show the fixture window".to_owned());
+        result.limitation = Some(
+            "the X server's client list and window tree did not show the fixture window".to_owned(),
+        );
     }
-    if spec.display_route == DisplayRoute::Xwayland
-        && result.runtime_backend.as_deref() != Some("xcb")
+    if result.limitation.is_none()
+        && spec.display_route == DisplayRoute::Xwayland
+        && let Some(backend) = &result.runtime_backend
+        && backend != "xcb"
     {
         result.limitation = Some(format!(
-            "the XWayland fixture used runtime backend {:?} instead of xcb",
-            result.runtime_backend
+            "the XWayland fixture used runtime backend {backend} instead of xcb"
         ));
     }
     evidence.write_json(format!("{evidence_prefix}/result.json"), &result)?;
@@ -388,18 +395,24 @@ fn preflight_fixture(
 }
 
 fn probe_descriptor(options: &Options, spec: FixtureSpec) -> Result<FixtureDescriptor, String> {
-    let output = spec
-        .command(
-            &options.fixture_directory,
-            &options.python,
-            &options.electron,
-            options.seed,
-        )
+    let mut command = spec.command(
+        &options.fixture_directory,
+        &options.python,
+        &options.electron,
+        options.seed,
+    );
+    let output = command
         .arg("--probe-api")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .map_err(|error| format!("could not run API probe: {error}"))?;
+        .map_err(|error| {
+            format!(
+                "could not run the {:?} fixture API probe with {}: {error}",
+                spec.toolkit,
+                command.get_program().to_string_lossy()
+            )
+        })?;
     if !output.status.success() {
         return Err(format!(
             "API probe exited {}: {}",
@@ -1120,6 +1133,52 @@ mod tests {
             scale: 1.0,
             transform: TopologyTransform::Normal,
         }
+    }
+
+    #[test]
+    fn missing_electron_is_unavailable_in_the_matrix_and_its_journey() {
+        let root = PrivateRoot::create_scratch("missing-electron").unwrap();
+        let evidence = PrivateRoot::create_scratch("missing-electron-evidence").unwrap();
+        let spec = SPECS
+            .into_iter()
+            .find(|spec| spec.toolkit == FixtureToolkit::Electron)
+            .unwrap();
+        let electron = root.path().join("missing-electron");
+        let options = Options {
+            evidence_directory: evidence.path().to_owned(),
+            fixture_directory: root.path().to_owned(),
+            python: "python3".into(),
+            electron: electron.clone(),
+            seed: 0,
+            probe_only: false,
+        };
+        let preflight = preflight_fixture(&options, &evidence, &root, spec).unwrap();
+        let reason = preflight.limitation.as_deref().unwrap();
+        assert!(reason.contains(&format!(
+            "Electron fixture API probe with {}",
+            electron.display()
+        )));
+        assert!(reason.contains("No such file or directory"));
+        assert!(!preflight.graphical_launch_attempted);
+        let matrix = matrix_cells(std::slice::from_ref(&preflight), None, None);
+        let cell = matrix
+            .iter()
+            .find(|cell| cell.dimension == "toolkit" && cell.value == "electron")
+            .unwrap();
+        assert_eq!(cell.outcome, AdmissionOutcome::Unavailable);
+        assert_eq!(cell.reason.as_deref(), Some(reason));
+        let journey = crate::final_campaign::toolkit_journey_cell(spec, Some(&preflight));
+        assert_eq!(
+            journey.outcome,
+            waldo_verification::CampaignOutcome::Unavailable
+        );
+        assert_eq!(journey.reason.as_deref(), Some(reason));
+        let result =
+            fs::read_to_string(evidence.path().join("toolkits/electron/result.json")).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&result).unwrap()["limitation"],
+            reason
+        );
     }
 
     #[test]
