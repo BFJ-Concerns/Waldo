@@ -957,6 +957,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_client_reads_the_whole_skill_over_stdio_under_either_revision() {
+        let skill = include_str!("../../../plugins/waldo/skills/desktop-control/SKILL.md");
+        let uri = "skill://desktop-control/SKILL.md";
+        let responses = exchange(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "resources/read", "params": {"_meta": modern_meta(), "uri": uri}}),
+            initialize(2),
+            initialized(),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": uri}}),
+        ])
+        .await;
+        let [modern, _, handshake] = responses.as_slice() else {
+            panic!("{responses:?}");
+        };
+
+        for read in [modern, handshake] {
+            let contents = read["result"]["contents"].as_array().unwrap();
+            assert_eq!(contents.len(), 1, "{read}");
+            assert_eq!(contents[0]["uri"], uri);
+            assert_eq!(contents[0]["text"].as_str().unwrap(), skill);
+        }
+    }
+
+    #[tokio::test]
     async fn a_malformed_initialized_notification_leaves_the_handshake_open() {
         let responses = exchange(&[
             initialize(1),

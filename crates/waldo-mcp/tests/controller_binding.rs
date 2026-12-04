@@ -1440,17 +1440,25 @@ async fn under_2026_07_28_each_private_request_starts_a_desktop_named_by_its_id_
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }
 
-/// Private desktops that take long enough to stand up for a request to be
-/// cancelled meanwhile.
-struct SlowDesktops;
+/// Private desktops whose start waits until the test lets it finish, so a
+/// request can be cancelled while its desktop starts.
+struct HeldDesktops {
+    starting: Mutex<mpsc::Sender<()>>,
+    finish: Mutex<mpsc::Receiver<()>>,
+}
 
-impl waldo_service::PrivateDesktopHost for SlowDesktops {
+impl waldo_service::PrivateDesktopHost for HeldDesktops {
     fn capability(&self) -> waldo_protocol::BackendCapability {
         FakeDesktops.capability()
     }
 
     fn stand_up(&self) -> Result<waldo_service::StoodUpDesktop, ProtocolError> {
-        std::thread::sleep(Duration::from_millis(300));
+        self.starting.lock().unwrap().send(()).unwrap();
+        self.finish
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
         FakeDesktops.stand_up()
     }
 }
@@ -1458,11 +1466,16 @@ impl waldo_service::PrivateDesktopHost for SlowDesktops {
 #[tokio::test]
 async fn under_2026_07_28_a_request_cancelled_while_its_desktop_starts_leaves_none_behind() {
     let path = test_socket();
+    let (starting_tx, starting) = mpsc::channel();
+    let (finish, finish_rx) = mpsc::channel();
     let service = ControllerService::bind_with_desktops(
         &path,
         Duration::from_secs(30),
         fixed_backends(),
-        Arc::new(SlowDesktops),
+        Arc::new(HeldDesktops {
+            starting: Mutex::new(starting_tx),
+            finish: Mutex::new(finish_rx),
+        }),
     )
     .unwrap();
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -1484,14 +1497,29 @@ async fn under_2026_07_28_a_request_cancelled_while_its_desktop_starts_leaves_no
         ),
     )
     .await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::task::spawn_blocking(move || starting.recv_timeout(Duration::from_secs(5)).unwrap())
+        .await
+        .unwrap();
     send(
         &mut writer,
         json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}),
     )
     .await;
-    // Past the desktop's start, then until it has been ended again.
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    // Input is read in order, so the cancellation has been acted on once a
+    // request sent after it is answered.
+    send(
+        &mut writer,
+        json!({"jsonrpc":"2.0","id":"after","method":"tools/list","params":{"_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {}
+        }}}),
+    )
+    .await;
+    let listed = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+        .await
+        .unwrap();
+    assert_eq!(listed["id"], "after", "{listed}");
+    finish.send(()).unwrap();
     let mut id = 2;
     let ended = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -1521,6 +1549,69 @@ async fn under_2026_07_28_a_request_cancelled_while_its_desktop_starts_leaves_no
         ended.is_ok(),
         "the cancelled request's desktop was left running"
     );
+
+    drop(writer);
+    mcp_task.await.unwrap().unwrap();
+    shutdown_tx.send(()).unwrap();
+    service_task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[tokio::test]
+async fn under_2026_07_28_each_observe_naming_private_or_no_desktop_starts_one_of_its_own() {
+    let path = test_socket();
+    let service = ControllerService::bind_with_desktops(
+        &path,
+        Duration::from_secs(30),
+        fixed_backends(),
+        Arc::new(FakeDesktops),
+    )
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let service_task = tokio::spawn(service.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
+    let (mut writer, server_reader) = tokio::io::duplex(64 * 1024);
+    let (server_writer, reader) = tokio::io::duplex(512 * 1024);
+    let server = McpServer::new(path.clone());
+    let mcp_task = tokio::spawn(async move { server.run(server_reader, server_writer).await });
+    let mut reader = BufReader::new(reader).lines();
+    let mut call = async |id: u64, name: &str, arguments: Value| {
+        send(&mut writer, modern_call(id, name, arguments)).await;
+        let response = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+            .await
+            .unwrap();
+        assert_eq!(response["id"], id);
+        assert_ne!(response["result"]["isError"], true, "{response}");
+        response["result"].clone()
+    };
+    let source = json!({"type": "output", "output_id": "DP-1"});
+
+    let named = call(
+        1,
+        "observe",
+        json!({"source": source, "include_accessibility": false, "desktop": {"type": "private"}}),
+    )
+    .await;
+    let unnamed = call(
+        2,
+        "observe",
+        json!({"source": source, "include_accessibility": false}),
+    )
+    .await;
+    let named_id = named["structuredContent"]["observation"]["desktop_id"].clone();
+    let unnamed_id = unnamed["structuredContent"]["observation"]["desktop_id"].clone();
+    assert!(named_id.is_u64(), "{named}");
+    assert!(unnamed_id.is_u64(), "{unnamed}");
+    assert_ne!(named_id, unnamed_id, "each observe is a caller of its own");
+
+    let listed = call(
+        3,
+        "query",
+        json!({"include_windows": false, "desktop": {"type": "live"}}),
+    )
+    .await;
+    assert_eq!(private_desktop_ids(&listed), [named_id, unnamed_id]);
 
     drop(writer);
     mcp_task.await.unwrap().unwrap();
