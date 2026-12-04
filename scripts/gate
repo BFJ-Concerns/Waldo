@@ -5,33 +5,49 @@
 # end, which is how CI runs it so one red stage never hides another. Pass
 # --check to run the static stages only (everything but the test suite), the
 # minutes-cheap check to repeat while iterating on a change. Pass
-# --private-desktops to run only the disposable private desktop tests.
+# --private-desktops for the private desktop tests or --session-tests for
+# the live-session and Python launcher tests.
 #
-# The gate runs live-session tests when their session variables are set.
-# The clipboard tests are opt-in because some take clipboard ownership.
+# Without a Niri session, the gate runs the session tests on a disposable
+# desktop. Clipboard tests that borrow the operator's selection remain opt-in.
+# The private desktop clipboard tests run when their prerequisites are met.
 set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
 run_all=false
-check_only=false
-private_only=false
+mode=full
+
+usage() {
+    printf 'usage: scripts/gate [--all] [--check | --private-desktops | --session-tests]\n' >&2
+    exit 2
+}
+
 for arg in "$@"; do
     case "$arg" in
         --all) run_all=true ;;
-        --check) check_only=true ;;
-        --private-desktops) private_only=true ;;
-        *)
-            printf 'usage: scripts/gate [--all] [--check | --private-desktops]\n' >&2
-            exit 2
+        --check|--private-desktops|--session-tests)
+            [[ "$mode" == full || "$mode" == "$arg" ]] || usage
+            mode="$arg"
             ;;
+        *) usage ;;
     esac
 done
 
-if [[ "$check_only" == true && "$private_only" == true ]]; then
-    printf 'usage: scripts/gate [--all] [--check | --private-desktops]\n' >&2
-    exit 2
+use_disposable_session=false
+if [[ -z "${NIRI_SOCKET:-}" || -z "${WAYLAND_DISPLAY:-}" ]]; then
+    use_disposable_session=true
 fi
+
+short_test_directory() {
+    local LC_ALL=C parent="${TMPDIR:-/tmp}"
+    # Leave room for controller test paths, their private desktop runtime
+    # directories and the compositor's Unix socket names (108 bytes total).
+    if [[ "$parent" != /* || ${#parent} -gt 22 ]]; then
+        parent=/tmp
+    fi
+    mktemp -d "$parent/wg.XXXXXX"
+}
 
 failed=()
 stage() {
@@ -140,6 +156,21 @@ test_live_session() {
         "$accessibility" -p waldo-accessibility --test live_session
 }
 
+test_session() {
+    if [[ "$use_disposable_session" == true ]]; then
+        local -a args=()
+        if [[ "$run_all" == true ]]; then
+            args+=(--all)
+        fi
+        stage "disposable Niri session" \
+            cargo run --quiet -p waldo-private-desktop --example gate-session -- \
+            "$TMPDIR/n" scripts/gate --session-tests "${args[@]}"
+    else
+        stage "live-session tests" test_live_session
+        stage "Python launcher tests" "${WALDO_GATE_PYTHON:-python3}" -m unittest discover -s scripts/tests -v
+    fi
+}
+
 private_desktop_cleanup_test() {
     local name="$1" missing="$2" x11="$3"
     shift 3
@@ -226,6 +257,16 @@ PYTHON
     esac
 }
 
+require_private_desktop_prerequisites() {
+    local missing
+    for missing in "$@"; do
+        if [[ -n "$missing" ]]; then
+            printf 'Required private desktop prerequisite: %s\n' "$missing" >&2
+        fi
+    done
+    [[ -z "$1" && -z "$2" ]]
+}
+
 test_private_desktops() {
     local niri compositor bus gtk runtime gtk_runtime x11
     niri=$(missing_programs niri)
@@ -246,6 +287,9 @@ test_private_desktops() {
         ! env -u DISPLAY xwayland-satellite :65535 --test-listenfd-support >/dev/null 2>&1; then
         x11="xwayland-satellite does not support on-demand activation"
     fi
+    if [[ "${WALDO_GATE_REQUIRE_PRIVATE_DESKTOPS:-0}" == 1 ]]; then
+        stage "private desktop prerequisites" require_private_desktop_prerequisites "$gtk_runtime" "$x11"
+    fi
 
     test_with_prerequisites runtime::tests::the_nested_compositor_accepts_its_configuration \
         "$niri" -p waldo-private-desktop --lib
@@ -254,7 +298,7 @@ test_private_desktops() {
     test_with_prerequisites independent_desktops_have_a_seat_output_and_buses_and_end_their_applications \
         "$gtk_runtime" -p waldo-private-desktop --test nested
     test_with_prerequisites a_read_keeps_completed_bytes_when_the_offer_is_withdrawn \
-        "$runtime" -p waldo-clipboard --test live_session
+        "$runtime" -p waldo-clipboard --test private_desktop
     test_with_prerequisites tests::snapshot_reads_a_gtk_offer_within_its_deadline \
         "$gtk_runtime" -p waldo-clipboard --lib
     test_with_prerequisites failed_start_removes_its_runtime_directory \
@@ -278,29 +322,49 @@ test_private_desktops() {
         "$runtime" "$x11" -p waldo-service --test private_desktop_failure
 }
 
-if [[ "$private_only" == true ]]; then
-    stage "private desktop tests" test_private_desktops
-else
-    stage "cargo fmt --check" cargo fmt --all --check
-    stage "cargo check" cargo check --workspace --all-targets
-    stage "clippy (warnings denied)" cargo clippy --workspace --all-targets -- -D warnings
-    stage "systemd-analyze verify" verify_service_file
-    if [[ "$check_only" == false ]]; then
-        stage "cargo test" cargo test --workspace
-        stage "live-session tests" test_live_session
-        stage "private desktop tests" test_private_desktops
-        stage "Python launcher tests" "${WALDO_GATE_PYTHON:-python3}" -m unittest discover -s scripts/tests -v
+if [[ "$mode" != --check ]]; then
+    # A child running session tests already has its parent's short TMPDIR.
+    if [[ "$mode" != --session-tests || "$use_disposable_session" == true ]]; then
+        test_directory=$(short_test_directory)
+        trap 'rm -rf -- "$test_directory"' EXIT
+        export TMPDIR="$test_directory"
+    fi
+    # A headless login can have a user manager without exporting its path.
+    if [[ -z "${XDG_RUNTIME_DIR:-}" && -S "/run/user/$UID/bus" ]]; then
+        export XDG_RUNTIME_DIR="/run/user/$UID"
+    fi
+    if [[ "$use_disposable_session" == true ]]; then
+        export LIBGL_ALWAYS_SOFTWARE=1
     fi
 fi
+
+case "$mode" in
+    --private-desktops) stage "private desktop tests" test_private_desktops ;;
+    --session-tests) test_session ;;
+    *)
+        stage "cargo fmt --check" cargo fmt --all --check
+        stage "cargo check" cargo check --workspace --all-targets
+        stage "clippy (warnings denied)" cargo clippy --workspace --all-targets -- -D warnings
+        stage "systemd-analyze verify" verify_service_file
+        if [[ "$mode" == full ]]; then
+            stage "cargo test" cargo test --workspace
+            stage "private desktop tests" test_private_desktops
+            test_session
+        fi
+        ;;
+esac
 
 if [[ ${#failed[@]} -gt 0 ]]; then
     printf '\nGate failed at: %s\n' "${failed[*]}" >&2
     exit 1
 fi
-if [[ "$check_only" == true ]]; then
-    printf '\nCheck stages passed; the test suite was not run.\n'
-elif [[ "$private_only" == true ]]; then
-    printf '\nPrivate desktop stage passed.\n'
-else
-    printf '\nGate passed.\n'
-fi
+case "$mode" in
+    --check) printf '\nCheck stages passed; the test suite was not run.\n' ;;
+    --private-desktops) printf '\nPrivate desktop stage passed.\n' ;;
+    --session-tests)
+        if [[ "$use_disposable_session" == false ]]; then
+            printf '\nSession test stages passed.\n'
+        fi
+        ;;
+    full) printf '\nGate passed.\n' ;;
+esac

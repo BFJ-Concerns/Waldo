@@ -24,39 +24,47 @@ This needs Rust 1.88 or later and the libxkbcommon development headers.
 - Clippy with warnings denied
 - `systemd-analyze --user verify` on the service file
 - `cargo test --workspace`
-- live-session tests with available prerequisites
 - private desktop tests with available prerequisites
+- live-session tests on Niri
 - the Python tests under `scripts/tests`
 
 `scripts/gate --check` runs every stage except the tests. CI runs
 `scripts/gate --all`, which reports every failing stage instead of stopping
 at the first.
 
-The hosted gate installs Xvfb, xauth and GTK 4 with PyGObject for the
-fixture window tests. It sets `WALDO_GATE_PYTHON` to the system interpreter
-so the Python test suite can import the installed GTK bindings. The
-Python test suite uses `python3` by default and names each skipped fixture
-window test with its missing prerequisite. The hosted gate sets
-`WALDO_GATE_REQUIRE_FIXTURE_WINDOWS=1` so missing prerequisites fail those
-tests.
+On a machine without a Niri session, run `scripts/gate --all` from the
+repository root. The gate starts a disposable Niri on Xvfb with its own
+D-Bus session and AT-SPI registry, then closes it after the session tests
+finish. It needs Niri, Xvfb, D-Bus, AT-SPI and a running systemd user
+manager. A failure to start the session fails the gate. The full gate
+keeps temporary test files under a short path so nested desktop sockets
+fit Linux's Unix socket limit. The gate uses `TMPDIR` as the parent when
+it is absolute and at most 22 bytes, and uses `/tmp` otherwise.
+
+The hosted gate provisions these prerequisites plus Xwayland,
+xwayland-satellite, xauth and GTK 4 with PyGObject. It uses the system
+interpreter via `WALDO_GATE_PYTHON`. The Python suite defaults to
+`python3` and names each skipped fixture window test and its missing
+prerequisite. CI sets `WALDO_GATE_REQUIRE_FIXTURE_WINDOWS=1` and
+`WALDO_GATE_REQUIRE_PRIVATE_DESKTOPS=1` so missing fixture window or
+private desktop prerequisites fail the gate.
 
 ## Tests that need a live desktop
 
 Cargo reports the live-session tests as ignored in the workspace suite.
-The gate runs them in a separate stage. The Niri IPC round-trip test
-needs only `NIRI_SOCKET`. The other tests also need `WAYLAND_DISPLAY`,
-and the AT-SPI test needs `DBUS_SESSION_BUS_ADDRESS` as well. The gate
-names each omitted test and its missing variables. Run the gate inside
-a Niri session to exercise these tests, or run individual targets with
-`--ignored` after Cargo's `--`.
+The gate uses your Niri session when both `NIRI_SOCKET` and
+`WAYLAND_DISPLAY` are set. The AT-SPI test also needs
+`DBUS_SESSION_BUS_ADDRESS`. The gate names any missing variables for
+an omitted test. Run `scripts/gate --session-tests --all` to run the
+live-session and Python launcher tests on their own, or run individual
+Cargo targets with `--ignored` after Cargo's `--`.
 
 The live clipboard tests are ignored by default. Run them inside the Niri
 session with an empty clipboard:
 
 ```sh
 cargo test -p waldo-clipboard --lib live_ -- --ignored
-cargo test -p waldo-clipboard --test live_session -- \
-  --ignored --skip a_read_keeps_completed_bytes_when_the_offer_is_withdrawn
+cargo test -p waldo-clipboard --test live_session -- --ignored
 cargo test -p waldo-service --test live_clipboard -- --ignored
 ```
 
@@ -88,7 +96,7 @@ without a live Niri session. To run them directly, use these commands.
 cargo test -p waldo-private-desktop --lib -- --ignored
 cargo test -p waldo-private-desktop --test nested -- --ignored
 cargo test -p waldo-clipboard --lib snapshot_reads_a_gtk_offer -- --ignored
-cargo test -p waldo-clipboard --test live_session a_read_keeps_completed_bytes -- --ignored
+cargo test -p waldo-clipboard --test private_desktop -- --ignored
 cargo test -p waldo-service --test nested_service -- --ignored
 cargo test -p waldo-service --test private_desktop_failure -- --ignored
 cargo test -p waldo-service --lib idle_reaper_ends -- --ignored

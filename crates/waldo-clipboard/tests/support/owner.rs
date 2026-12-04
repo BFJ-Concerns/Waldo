@@ -12,7 +12,6 @@ use std::{
     thread::{self, JoinHandle},
     time::Duration,
 };
-use waldo_endpoints::DesktopEndpoints;
 use wayland_client::{
     Connection, Dispatch, QueueHandle,
     globals::{GlobalListContents, registry_queue_init},
@@ -32,15 +31,7 @@ pub struct Owner {
 }
 
 impl Owner {
-    pub fn start(payload: Option<Vec<u8>>) -> Self {
-        Self::serve(Connection::connect_to_env().unwrap(), payload, false)
-    }
-
-    pub fn once(endpoints: &DesktopEndpoints, payload: Vec<u8>) -> Self {
-        Self::serve(endpoints.connect_wayland().unwrap(), Some(payload), true)
-    }
-
-    fn serve(connection: Connection, payload: Option<Vec<u8>>, withdraw: bool) -> Self {
+    pub fn start(connection: Connection, payload: Option<Vec<u8>>, withdraw: bool) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = Arc::clone(&stop);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
