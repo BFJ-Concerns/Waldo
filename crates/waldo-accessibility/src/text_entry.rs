@@ -13,7 +13,6 @@ use waldo_protocol::{ActionRoute, ElementHandle, ErrorCode, ProtocolError};
 
 use super::{
     ACCESSIBLE, AccessibilityBackend, EDITABLE_TEXT, ObservedElement, TEXT,
-    focused_field::focus_held,
     focused_field::{FieldPlace, PlaceUnread, edited_value, read_place, read_range, text_proxy},
     stale_target,
 };
@@ -71,26 +70,15 @@ impl AccessibilityBackend {
                 "the focused accessibility element was retired",
             ))
         })?;
-        let (place, editable) = prepare_edit(
-            async {
-                let place = read_place(&connection, &element)
-                    .await
-                    .map_err(|unread| ActionExecutionFailure::not_executed(refusal(unread)))?;
-                let editable = editable_proxy(&connection, &element).await?;
-                match focus_held(&connection, &element).await {
-                    Some(true) => Ok((place, editable)),
-                    Some(false) => Err(ActionExecutionFailure::not_executed(
-                        ProtocolError::focus_changed(
-                            "the focused field lost focus before text dispatch",
-                        ),
-                    )),
-                    None => Err(ActionExecutionFailure::not_executed(refusal(
-                        PlaceUnread::FocusUnknown,
-                    ))),
-                }
-            },
+        let (editable, place) = prepare_edit(
+            editable_proxy(&connection, &element),
             cancellation,
             check_window,
+            || async {
+                read_place(&connection, &element)
+                    .await
+                    .map_err(|unread| ActionExecutionFailure::not_executed(refusal(unread)))
+            },
         )
         .await?;
         tokio::time::timeout(
@@ -120,21 +108,21 @@ impl AccessibilityBackend {
     }
 }
 
-async fn prepare_edit<T>(
+async fn prepare_edit<T, P>(
     preparing: impl Future<Output = Result<T, ActionExecutionFailure>>,
     cancellation: &ExecutionToken,
     check_window: impl FnOnce() -> Result<(), ActionExecutionFailure>,
-) -> Result<T, ActionExecutionFailure> {
+    read_place: impl AsyncFnOnce() -> Result<P, ActionExecutionFailure>,
+) -> Result<(T, P), ActionExecutionFailure> {
+    let timed_out = |_| ActionExecutionFailure::not_executed(refusal(PlaceUnread::FocusUnknown));
     let prepared = tokio::time::timeout(PLACE_TIMEOUT, preparing).await;
     refuse_cancelled(cancellation)?;
-    let prepared = prepared.unwrap_or_else(|_| {
-        Err(ActionExecutionFailure::not_executed(refusal(
-            PlaceUnread::FocusUnknown,
-        )))
-    })?;
+    let prepared = prepared.map_err(timed_out)??;
     check_window()?;
     refuse_cancelled(cancellation)?;
-    Ok(prepared)
+    let place = tokio::time::timeout(PLACE_TIMEOUT, read_place()).await;
+    refuse_cancelled(cancellation)?;
+    Ok((prepared, place.map_err(timed_out)??))
 }
 
 fn refuse_cancelled(cancellation: &ExecutionToken) -> Result<(), ActionExecutionFailure> {
@@ -202,7 +190,8 @@ async fn editable_proxy<'a>(
         .ok_or_else(unsupported)
 }
 
-/// Once mutation starts, completes the selection replacement as one edit.
+/// A replacement deletes the selection before inserting. If insertion
+/// fails after deletion, the field may have been left without the selection.
 async fn dispatch(
     connection: &Connection,
     element: &ObservedElement,
@@ -344,11 +333,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn edit_uses_the_selection_read_after_the_window_check() {
+        use std::{cell::Cell, time::Duration};
+        use waldo_controller::Controller;
+
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let connection = controller.connect();
+        let authority = controller
+            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
+            .unwrap();
+        let selection = Cell::new(0..2);
+        let (_, range) = prepare_edit(
+            async { Ok(()) },
+            authority.cancellation(),
+            || {
+                selection.set(3..5);
+                Ok(())
+            },
+            async || Ok(selection.take()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(range, 3..5);
+    }
+
+    #[tokio::test]
     async fn stop_during_the_field_or_window_check_leaves_no_prepared_edit() {
         use std::time::Duration;
         use waldo_controller::Controller;
 
-        for stop_during_field_check in [true, false] {
+        for stop_at in 0..3 {
             let mut controller = Controller::new(Duration::from_secs(30));
             let connection = controller.connect();
             let authority = controller
@@ -357,14 +371,21 @@ mod tests {
             let cancellation = authority.cancellation();
             let failure = prepare_edit(
                 async {
-                    if stop_during_field_check {
+                    if stop_at == 0 {
                         cancellation.cancel();
                     }
                     Ok(())
                 },
                 cancellation,
                 || {
-                    assert!(!stop_during_field_check);
+                    assert_ne!(stop_at, 0);
+                    if stop_at == 1 {
+                        cancellation.cancel();
+                    }
+                    Ok(())
+                },
+                async || {
+                    assert_eq!(stop_at, 2);
                     cancellation.cancel();
                     Ok(())
                 },

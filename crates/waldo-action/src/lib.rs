@@ -41,7 +41,9 @@ pub trait ActionExecutor: Send + Sync {
         cancellation: &ExecutionToken,
     ) -> Result<ActionExecution, ActionExecutionFailure>;
 
-    /// Dispatches text using the window from the batch's validated observation.
+    /// Passes the observation's focused window to executors that check text
+    /// grounding. The default delegates to ordinary execution without a
+    /// window check.
     fn execute_grounded_text(
         &self,
         action: &Action,

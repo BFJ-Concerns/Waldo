@@ -2282,6 +2282,23 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_during_window_lookup_ends_the_focus_search() {
+        let bounds = rect(0.0, 0.0, 300.0, 200.0);
+        let mut desktop = FakeDesktop::new();
+        desktop.application(":1.1", Some(7), &[("Editor", bounds)]);
+        let window = observed(7, Some("Editor"), Some(bounds));
+        let mut registry = HandleRegistry::new();
+        let stopped = super::find_focus(&desktop, &mut registry, &window, far(), &|| {
+            desktop.process_lookups.get() > 0
+        })
+        .unwrap_err();
+        assert_eq!(stopped.code, waldo_protocol::ErrorCode::Cancelled);
+        assert_eq!(desktop.process_lookups.get(), 1);
+        assert_eq!(desktop.focus_reads.get(), 0);
+        assert!(registry.handles.is_empty());
+    }
+
+    #[test]
     fn a_focus_read_answered_after_cancellation_cannot_issue_a_handle() {
         let bounds = rect(0.0, 0.0, 300.0, 200.0);
         let mut desktop = FakeDesktop::new();
