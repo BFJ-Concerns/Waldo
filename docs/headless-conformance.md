@@ -9,7 +9,7 @@ command runs the campaign in a container that brings them.
 
 The host needs Docker, Git and the Rust toolchain with the native build
 prerequisites described in [Development](development.md). From the root of
-a Git checkout, run:
+a clean, committed Git checkout, run:
 
 ```sh
 scripts/conformance-container/conformance-container /path/to/evidence
@@ -21,9 +21,12 @@ installs. It boots the image with systemd and runs `final-campaign` there,
 as you, against this checkout. Waldo's binaries and the checkout are
 mounted read-only. The container gets no device of the host's, and gets
 `SYS_ADMIN` only in its own cgroup namespace, which systemd needs. The
-evidence directory must not exist yet; the campaign creates it, and its
-exit status is the script's. Options after `--` go to `final-campaign`,
-for example `-- --skip-legacy`. `--refresh` rebuilds the image from a
+evidence directory must not exist yet; the campaign creates it. Keep it
+outside the checkout: the campaign fails when the checkout has uncommitted
+changes, and evidence written inside it would be one. The script exits
+with the campaign's status, which is non-zero when the campaign fails, and
+non-zero of its own when the campaign cannot be run. Options after `--` go
+to `final-campaign`, for example `-- --skip-legacy`. `--refresh` rebuilds the image from a
 freshly pulled base.
 
 The binaries are built against the host's C library. The image is a
@@ -41,9 +44,9 @@ A toolkit is admitted only where its display route was seen from outside
 the fixture. A native Wayland fixture is admitted only when Niri names
 the fixture's own process as the window's client
 (`window_owned_by_fixture`). The XWayland fixture is admitted only when
-Niri names another process, the X11 bridge, and the X server's client list
-shows the window (`x11_root_window_seen`). `runtime_backend` is what
-the fixture reports. GTK and Qt read theirs from the connection they made
+Niri names a process outside the fixture's own, which XWayland's bridge is,
+and the X server's client list shows the window (`x11_root_window_seen`).
+`runtime_backend` is what the fixture reports. GTK and Qt read theirs from the connection they made
 (`GdkWaylandDisplay`, `wayland`, `xcb`). Electron's `ozone-wayland` is the
 platform it was asked for.
 
