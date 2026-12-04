@@ -4,12 +4,13 @@ without installing.
 
 The installer's steps are sourced into a private environment and run one at
 a time; nothing here registers a plugin, starts the user service or runs an
-agent. The readiness cases start the real controller from target/debug, so
-build waldo-service and waldo-cli first (pass --binaries when the debug
-binaries live elsewhere); they need the Niri session and skip without it.
+agent. The readiness cases build the real daemon and CLI with Cargo when needed.
+Use --binaries to supply an explicit debug binary directory. The successful
+readiness case needs a live Niri session.
 """
 
 import argparse
+from functools import cache
 import json
 import os
 from pathlib import Path
@@ -21,16 +22,31 @@ import time
 import unittest
 
 REPO = Path(__file__).resolve().parents[2]
-# The binaries Cargo just built: under CARGO_TARGET_DIR when it is set, as
-# Cargo resolves it, else the checkout's target directory. --binaries
-# overrides this when the file is run directly.
-BINARIES = Path(os.environ.get("CARGO_TARGET_DIR") or REPO / "target").resolve() / "debug"
+BINARIES = None
 # Resolved once so a case may hand the installer a PATH of stub commands.
 BASH = shutil.which("bash")
 SESSION = all(os.environ.get(name) for name in ("XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "NIRI_SOCKET"))
 
 OBSERVE_TOOL = "mcp__plugin_waldo_waldo__observe"
 QUERY_TOOL = "mcp__plugin_waldo_waldo__query"
+
+
+@cache
+def readiness_binaries():
+    if BINARIES is not None:
+        return {name: BINARIES / name for name in ("waldo", "waldod")}
+    # Cargo reports the paths after resolving the workspace's target settings.
+    build = subprocess.run(
+        ["cargo", "build", "-p", "waldo-cli", "--bin", "waldo",
+         "-p", "waldo-service", "--bin", "waldod", "--message-format=json-render-diagnostics"],
+        cwd=REPO, check=True, stdout=subprocess.PIPE, text=True,
+    )
+    binaries = {}
+    for line in build.stdout.splitlines():
+        message = json.loads(line)
+        if message["reason"] == "compiler-artifact" and message["executable"]:
+            binaries[message["target"]["name"]] = Path(message["executable"])
+    return binaries
 
 
 def init_event(plugin_source, plugin_path, server_status="connected", version="0.1.0"):
@@ -738,6 +754,7 @@ class InstallerTests(unittest.TestCase):
 
     @unittest.skipUnless(SESSION, "needs the Niri session to answer the readiness query")
     def test_readiness_queries_real_controller_via_environment_and_settings_file(self):
+        binaries = readiness_binaries()
         for source in ("environment", "file"):
             with self.subTest(source=source):
                 socket = self.root / f"{source}/controller.sock"
@@ -752,7 +769,7 @@ class InstallerTests(unittest.TestCase):
                 else:
                     (config / "waldo/settings").write_text(f"WALDO_SOCKET_PATH={socket}\n")
                 with open(self.root / f"{source}-daemon.log", "w") as log:
-                    controller = subprocess.Popen([str(BINARIES / "waldod")], env=environment,
+                    controller = subprocess.Popen([str(binaries["waldod"])], env=environment,
                                                   stdout=log, stderr=log)
                     try:
                         deadline = time.monotonic() + 5
@@ -761,7 +778,7 @@ class InstallerTests(unittest.TestCase):
                         self.assertTrue(socket.is_socket(), "real controller did not bind the test socket")
                         query = self.root / f"{source}-query.json"
                         result = self.steps(
-                            f'resolve_installation\nwaldo_bin={shlex.quote(str(BINARIES / "waldo"))}\n'
+                            f'resolve_installation\nwaldo_bin={shlex.quote(str(binaries["waldo"]))}\n'
                             f'wait_for_controller {shlex.quote(str(query))}', **environment)
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertEqual(json.loads(query.read_text())["type"], "queried")
@@ -773,13 +790,13 @@ class InstallerTests(unittest.TestCase):
                 self.assertFalse(socket.exists(), "real controller left its socket behind")
 
     def test_backend_error_reply_is_not_readiness(self):
-        self.assertTrue((BINARIES / "waldod").is_file(), f"build waldo-service first ({BINARIES})")
+        binaries = readiness_binaries()
         socket = self.root / "error/controller.sock"
         socket.parent.mkdir(mode=0o700)
         environment = self.env | {"WALDO_SOCKET_PATH": str(socket),
                                   "WAYLAND_DISPLAY": str(self.root / "missing-wayland")}
         with open(self.root / "error-daemon.log", "w") as log:
-            controller = subprocess.Popen([str(BINARIES / "waldod")], env=environment,
+            controller = subprocess.Popen([str(binaries["waldod"])], env=environment,
                                           stdout=log, stderr=log)
             try:
                 deadline = time.monotonic() + 5
@@ -788,7 +805,7 @@ class InstallerTests(unittest.TestCase):
                 self.assertTrue(socket.is_socket(), "real controller did not bind the test socket")
                 query = self.root / "error-query.json"
                 result = self.steps(
-                    f'resolve_installation\nwaldo_bin={shlex.quote(str(BINARIES / "waldo"))}\n'
+                    f'resolve_installation\nwaldo_bin={shlex.quote(str(binaries["waldo"]))}\n'
                     f'wait_for_controller {shlex.quote(str(query))}', **environment)
                 self.assertNotEqual(result.returncode, 0, "backend failure was accepted as readiness")
                 self.assertEqual(json.loads(query.read_text())["type"], "error")
@@ -800,7 +817,8 @@ class InstallerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binaries", type=Path, default=BINARIES)
+    parser.add_argument("--binaries", type=Path)
     options, remaining = parser.parse_known_args()
-    BINARIES = options.binaries.resolve()
+    if options.binaries is not None:
+        BINARIES = options.binaries.resolve()
     unittest.main(argv=[__file__, *remaining], verbosity=2)
