@@ -23,10 +23,10 @@ A paste's receipt says how far the paste got:
   Waldo did not paste the text, so it can be sent again once the cause is
   gone. The same holds when a pre-dispatch error refused the whole Act.
 - `failed` with the error code `focus_changed` or
-  `stale_accessibility_target` is a refusal over where focus was, made
-  before the clipboard was replaced: Waldo sent nothing and the clipboard
-  is as it was. `references/text-entry.md` says what each code means, which
-  routes refuse this way, and what to do next.
+  `stale_accessibility_target` is a refusal over where focus was: Waldo
+  sent no chord. `references/text-entry.md` says what each code means,
+  which routes refuse this way, when the refusal comes after the text was
+  on offer, and what to do next.
 - `indeterminate` means the paste or the clipboard restoration could not be
   confirmed. The text may already be in the field. The batch stops there.
 

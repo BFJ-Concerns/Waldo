@@ -301,7 +301,8 @@ or a launch that exits at once. Two rules hold throughout:
 
 - A program launched with `waldo launch` has a home directory made for that
   desktop and deleted with it. So the application starts without the
-  operator's settings, profiles or logins, the operator's files are reached
+  operator's settings, profiles or logins, unless its command line or a
+  variable your shell exports names them, the operator's files are reached
   by their full paths, and what must outlast the desktop is saved by full
   path outside that home.
 - The process identifier you kept is the program's identity: the `pid` a

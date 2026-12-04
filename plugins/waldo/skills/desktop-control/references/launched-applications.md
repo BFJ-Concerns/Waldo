@@ -6,12 +6,16 @@ A launched program's window appears in Query's `windows` once the program
 has opened it. Find it by what the launch changed: Query the windows before
 launching and again after, and take the entry that is new and whose
 `application_id` and `title` fit the program. On a private desktop every
-window comes from a program launched into it, so the new entry is that
-program's window. On the live desktop a new window may equally be the
-operator's, and its appearing proves nothing: where `application_id` and
-`title` do not tell yours from one of theirs, the window is not established
-as yours, which the ownership rule under *Applications you launch* in
-`SKILL.md` covers.
+window comes from a program you launched into it, so the new entry is a
+window of yours, though not always of the program you just launched: a
+program launched earlier can open a window meanwhile, and a second launch
+of an application that keeps one instance opens its window in the first
+(*Applications that keep one instance per profile*). The window points you
+to a process you recorded, and the ownership rule under *Applications you
+launch* in `SKILL.md` still goes by that record. On the live desktop a new
+window may equally be the operator's, and its appearing proves nothing:
+where `application_id` and `title` do not tell yours from one of theirs,
+the window is not established as yours.
 
 Do not look for the window by its `pid`. That names the process holding the
 window's connection to the compositor, which is not always the process you
@@ -31,11 +35,17 @@ launch failed.
 
 ## When a new window can be acted on
 
-A new window takes the keyboard focus a moment after it opens. An
-observation taken before then records the focus as it was, and an Act
-citing it that holds a pointer, key, text, accessibility or clipboard
-action is refused `focus_changed` before anything runs. So observe once a
-Query shows the new window `focused`, and after that refusal observe again
+A new window takes the keyboard focus a moment after it opens. Until it
+has, keys and text go to the window that had focus before it. Waldo
+checks the focused window against the one the cited observation recorded,
+so an observation taken after the window opened and before focus moved
+does not protect a batch: the batch runs, and its keys and text reach the
+earlier window. Nothing refuses that, so wait until a Query shows the new
+window `focused`, then observe and act. Where focus moves to another
+window after you observed, a pointer, key, text, accessibility or
+clipboard action is refused `focus_changed`: the whole Act before anything
+runs where the move came first, or that action's receipt where it came
+while the batch ran, the earlier actions' receipts standing. Observe again
 and plan from the new observation.
 
 ## Which window an output shows
@@ -75,12 +85,15 @@ path. In applying the rules `SKILL.md` gives:
   directory the task names, or one you recorded for the task's output, and
   confirm from the shell that the file is there.
 - **Settings and logins.** The application starts as on a first run, then
-  with whatever earlier launches into the desktop left in the home. Any
+  with whatever earlier launches into the desktop left in the home. Waldo
+  also gives the program the desktop's own display, compositor and session
+  bus, and removes the variables that would reach another session's. Every
   other variable your shell exports reaches the program unchanged, so one
-  naming the application's own profile or configuration still points it
-  there. A task that needs the operator's settings or logins in the
-  application is one your private desktop cannot serve, which
-  `references/private-desktop-cannot-serve.md` covers.
+  naming the application's own profile or configuration would point it at
+  the operator's: launch with it removed, as in `waldo launch <desktop_id>
+  -- env -u <variable> <program>`. A task that needs the operator's
+  settings or logins in the application is one your private desktop cannot
+  serve, which `references/private-desktop-cannot-serve.md` covers.
 
 ## X11 programs
 
