@@ -29,7 +29,9 @@ jobs:
       - name: Install native build and check dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libx11-data systemd jq rsync
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libx11-data systemd jq rsync \
+            xvfb xauth python3-gi gir1.2-gtk-4.0
 
       - name: Cache cargo registry and build output
         uses: actions/cache@v4
@@ -42,4 +44,6 @@ jobs:
           restore-keys: cargo-${{ runner.os }}-
 
       - name: Run the gate
+        env:
+          WALDO_GATE_PYTHON: /usr/bin/python3
         run: scripts/gate --all
