@@ -346,20 +346,35 @@ earlier actions. An indeterminate receipt means an action may have executed.
 ## Accessibility limitations
 
 Where an observation asked for accessibility state and it is missing or
-partial, `accessibility_limitation` says which of these happened:
+partial, `accessibility_limitation` says why.
 
-- The tree was too large to read whole and was cut short, so an element
-  missing from the list is not thereby absent.
-- The window's tree was not found, because no accessible application was
-  shown to be the window's own, because its application was found but
-  none of its windows could be told to be the observed one, or because the
+No accessibility state was read, and `accessibility_available` is false,
+where:
+
+- the desktop has no accessibility backend, for the reason Query's
+  `capabilities.accessibility` gives;
+- no window has focus, since the elements are read for the focused window
+  alone;
+- Niri does not report the focused window's process, so its accessible
+  application could not be identified;
+- the window's tree was not found, because no accessible application was
+  shown to be the window's own, because its application was found but none
+  of its windows could be told to be the observed one, or because the
   search was left incomplete: an application or window of the owner could
   not be read or went away during the search, an application's process
   could not be learnt, or the search stopped at its bound. Another
   observation may get past an incomplete search, but not one that stopped
-  at its bound.
-- Element bounds could not be placed on the screen, so the elements carry
+  at its bound;
+- the accessibility snapshot failed, with the reason it gave.
+
+The elements were read but are partial where:
+
+- the tree was too large to read whole and was cut short, so an element
+  missing from the list is not thereby absent;
+- element bounds could not be placed on the screen, so the elements carry
   no `bounds` while their other fields still hold.
+
+Where both apply, the limitation gives each, separated by a semicolon.
 
 ## Clipboard reads
 
