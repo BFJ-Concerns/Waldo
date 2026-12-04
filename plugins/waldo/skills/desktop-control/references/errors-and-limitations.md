@@ -54,10 +54,8 @@ request is right.
   or one a `frame_changed` names: Observe again. From an Observe, it is the
   one `continue_from` names, and the same Observe is refused again: send it
   without `continue_from`, or naming an observation Waldo still keeps.
-  Where the Observe answers `unknown_desktop`, Waldo serves no desktop of
-  that code: where it is the `desktop_id` your desktop was given, the
-  desktop has ended, which `SKILL.md` covers; otherwise the code was
-  mistyped.
+  Where the Observe answers `unknown_desktop`, `SKILL.md` says what that
+  means under *Naming the desktop*.
 - `stale_accessibility_target`: an element handle no longer resolves to the
   element it was issued for. Observe with `include_accessibility` true and
   take the element's handle from that observation. From a text action the
