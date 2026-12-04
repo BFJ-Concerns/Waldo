@@ -554,9 +554,40 @@ codex_registration_and_proof() {
     }
 }
 
+# The usage text needs no external command, so it prints whatever is on PATH.
+read -r -d '' usage_text <<'USAGE' || true
+Usage: ./install-local
+
+Run from a terminal inside your Niri session. Builds and installs waldod,
+waldo and waldo-mcp, installs and restarts the waldod user service, registers
+the Waldo plugin with Claude Code, and proves it in one real turn that sends a
+screenshot of one of your live outputs to Claude; where Codex is on PATH it
+installs and proves the plugin there too, sending one to OpenAI.
+
+It takes no arguments. Settings are environment variables, listed in
+docs/configuration.md under "Installer settings"; WALDO_INSTALL_ROOT
+rehearses an installation in a disposable directory.
+USAGE
+
+print_usage() {
+    printf '%s\n' "$usage_text"
+}
+
 # Installation entry point. Sourcing exposes only the steps above.
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
     return 0
+fi
+
+# The installer takes no arguments, and anything given one stops here, before
+# it builds, restarts the service or sends a screenshot anywhere.
+if (($# > 0)); then
+    if [[ $# -eq 1 && ( "$1" == --help || "$1" == -h ) ]]; then
+        print_usage
+        exit 0
+    fi
+    printf 'install-local takes no arguments.\n\n' >&2
+    print_usage >&2
+    exit 2
 fi
 
 require_commands

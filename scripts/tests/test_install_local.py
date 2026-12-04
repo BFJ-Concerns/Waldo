@@ -106,7 +106,8 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
 
-    def rehearsal_entry(self, failure="", runtime=None, socket_parent=None, service_file=None, profile_file=None):
+    def rehearsal_entry(self, failure="", runtime=None, socket_parent=None, service_file=None, profile_file=None,
+                        arguments=()):
         """Run the real entry point; external builds and agent turns are isolated.
 
         No rehearsal step reaches the desktop session, so the entry point's
@@ -171,7 +172,7 @@ class InstallerTests(unittest.TestCase):
         runtime = runtime or root / "runtime"
         socket_parent = socket_parent or Path(runtime) / "waldo"
         profile_file = profile_file or install_root / "state/waldo/environment.json"
-        result = subprocess.run([BASH, str(REPO / "install-local")], text=True,
+        result = subprocess.run([BASH, str(REPO / "install-local"), *arguments], text=True,
                                 capture_output=True, timeout=30, env=self.env | {
                                     "PATH": str(commands), "ENTRY": str(root), "FAIL_PROBE": failure,
                                     "WAYLAND_DISPLAY": str(root / "stand-in-wayland"),
@@ -181,7 +182,8 @@ class InstallerTests(unittest.TestCase):
                                     "WALDO_RUNTIME_DIR": str(runtime),
                                     "WALDO_SERVICE_FILE": str(service_file or install_root / "home/.config/systemd/user/waldod.service"),
                                     "WALDO_SOCKET_PATH": str(socket_parent / "controller.sock")})
-        self.assertTrue(profile_file.is_file(), f"the installer recorded no profile:\n{result.stderr}")
+        if not profile_file.is_file():
+            return result, None, install_root
         profile = json.loads(profile_file.read_text())
         return result, profile, install_root
 
@@ -235,6 +237,17 @@ class InstallerTests(unittest.TestCase):
                 self.assertFalse(profile["installation"]["available"])
                 self.assertIn("verified environment recording", profile["installation"]["diagnostic"])
                 self.assertNotIn("source_tree_clean", profile["installation"])
+                shutil.rmtree(self.root / "entry")
+
+    def test_an_argument_prints_usage_and_stops_before_anything_is_built(self):
+        for arguments, status, stream in ((("--help",), 0, "stdout"), (("-h",), 0, "stdout"),
+                                          (("--frob",), 2, "stderr"), (("--help", "x"), 2, "stderr")):
+            with self.subTest(arguments=arguments):
+                result, profile, install_root = self.rehearsal_entry(arguments=arguments)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertIn("Usage: ./install-local", getattr(result, stream))
+                self.assertIsNone(profile)
+                self.assertFalse(install_root.exists())
                 shutil.rmtree(self.root / "entry")
 
     def test_paths_every_binding_must_agree_on_are_made_absolute_or_refused(self):
