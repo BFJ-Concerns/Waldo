@@ -28,9 +28,12 @@ A completed batch with an inconclusive application outcome is successful.
 `desktop` names the desktop a Query or an Observe is about:
 
 - `{"type":"live"}` is the live desktop.
-- `{"type":"private"}` is the private desktop of the caller's connection to
-  the controller. The first request that names it starts it, and later
-  requests on the same connection find it as it was left.
+- `{"type":"private"}` is the caller's private desktop. The first request
+  that names it starts it, and later requests from the same caller find it
+  as it was left. Over the controller socket a caller is a connection; how
+  MCP requests map onto callers is under
+  [Other MCP clients](#other-mcp-clients). An agent sends `private` once and
+  names the desktop by its `desktop_id` from then on.
 - `{"type":"existing","desktop_id":N}` is a desktop Query listed, by its
   identifier. It never starts a desktop; an identifier the controller no
   longer serves is refused with `unknown_desktop`.
@@ -46,11 +49,9 @@ one included, each with its `kind`, its `owner` connection and the
 connection driving it. Each run of the controller numbers its desktops
 from a randomly drawn starting point, so in practice an identifier kept from
 an earlier run names no desktop. A private desktop outlasts a Stop and the end of its owner's
-connection. The MCP server keeps one connection for its session and, if
-that connection fails, opens a new one at the next tool call; `private`
-then starts a new desktop. The earlier one can be tried as `existing` while
-`desktops` lists it: a listed desktop whose compositor has stopped answers
-`unknown_desktop`, which means it has ended.
+connection, so its `desktop_id` keeps naming it until it ends. The MCP
+server keeps one connection to the controller and, if that connection
+fails, opens a new one at the next tool call.
 
 An observation source is a whole output, a window, or a region of an output.
 Actions are tagged by `type`, for example:
@@ -79,21 +80,33 @@ The server speaks MCP 2026-07-28 and, beside it, the earlier revisions
   no handshake. `server/discover` returns the supported version, the
   server's capabilities and the driving guidance as `instructions`. A
   request naming another version is refused with `-32022` and the supported
-  list.
+  list. Each such request is a caller of its own: a Query or Observe naming
+  `private`, or no desktop, starts a new private desktop, and later
+  requests name it by the `desktop_id` in the result. A desktop started for
+  a request that then fails is ended.
 - A request without that metadata is served under an earlier revision once
   the client has sent `initialize`, with its `protocolVersion`,
   `capabilities` and `clientInfo`, and then `notifications/initialized`.
   Until then every request but `initialize` and `ping` is refused with
-  `-32602`. The `initialize` result carries the same instructions.
+  `-32602`. The `initialize` result carries the same instructions. The
+  process is then one session and one caller: every `private` reaches its
+  one private desktop.
 
-The instructions are the driving guidance a client without the plugin gets:
-which desktop to work on, how to launch programs onto a private desktop and
-what to do when one ends. They name the `desktop-control` skill, which
-carries the rest; [Guidance for driving agents](agent-guidance.md) gives the
-same facts for a reader.
+Under either, the driving lease is held by the server's one controller
+connection, and `stop` releases it on every desktop the server drives.
+
+The instructions are the driving guidance a client without the plugin gets
+before its first tool call: which desktop to work on, how to launch
+programs onto a private desktop and what to do when one ends. They name the
+`desktop-control` skill, which carries the rest, and the server serves the
+skill itself as the resource `skill://desktop-control/SKILL.md`
+(`resources/list` and `resources/read`, under both revisions), so a client
+without the plugin can read the whole of it.
+[Guidance for driving agents](agent-guidance.md) gives the same facts for a
+reader.
 
 `notifications/cancelled` naming a running `act` stops its batch as `stop`
-does, releasing the session's driving lease, and that `act` is never
+does, releasing the server's driving lease, and that `act` is never
 answered; a cancelled `observe` or `query` is not answered either. When the
 client closes the server's standard input, the server answers nothing more
 and closes its controller connection, which ends any batch still running.
