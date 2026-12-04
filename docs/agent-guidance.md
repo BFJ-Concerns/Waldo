@@ -26,32 +26,29 @@ skill's JSON examples to the schema.
   and returns to it as `existing`.
 - **Launching into a private desktop.** A private desktop starts empty: the
   agent launches each application into it from the shell with
-  `waldo launch DESKTOP_ID -- COMMAND`, which becomes the program, and a
-  program started any other way opens on the live desktop. An application
+  `waldo launch DESKTOP_ID -- COMMAND`, which becomes the program. The
+  program, and anything it starts in turn, runs in the private desktop's
+  environment; a program the agent starts from its own shell, which has the
+  live desktop's environment, opens on the live desktop. An application
   that keeps one instance per profile, as browsers do, may hand the launch
   to an instance already running and open nothing of its own, so the agent
   gives it a profile directory created for the task.
-- **The windows of a launched program.** A window's `pid` in Query names
-  the process holding its connection to the compositor. For a program that
-  draws through Wayland that is normally the launched process itself. For
-  an X11 program it never is: one process serves X11 for a desktop, and
-  every X11 window there carries that process's `pid`. So the agent matches
-  a window to its launch by the entry that appeared in Query's `windows`
-  after the launch and by its `application_id` and `title`; on the live
-  desktop, where a new window may be the operator's, a window those do not
-  settle is not treated as the agent's. The process identifier kept at
-  launch stays the program's identity, for `process_exited` and for
-  clean-up, and the process a window reports is never signalled in its
-  place: stopping the one that serves X11 closes every X11 window on that
-  desktop. On a private desktop a new window fills the output and each
-  further one does the same beside it, so the output shows one at a time,
-  the newest and then whichever was focused last; the window `focus` action
-  brings another into view, `set_size` narrows windows that must be seen
-  together, and a window its application gives a fixed size, as dialogs
-  usually are, opens at that size over the others. On the live desktop Niri
-  opens a new window at a preset column width, often half the output, so a
-  window too narrow for its task is widened with `set_size` before work
-  begins in it.
+- **The windows of a launched program.** A window's `pid` in Query is the
+  process Niri reports for the window, which need not be the process the
+  agent launched. An X11 program's windows reach the compositor through
+  xwayland-satellite, which serves the desktop's X display, so their `pid`
+  is not the program's. So the agent matches a window to its launch by the
+  entry that appeared in Query's `windows` after the launch and by its
+  `application_id` and `title`; on the live desktop, where a new window may
+  be the operator's, a window those do not settle is not treated as the
+  agent's. The process identifier kept at launch stays the program's
+  identity, for `process_exited` and for clean-up, and the process a window
+  reports is never signalled in its place. On a private desktop each new
+  window opens at the full width of the output, so windows do not share the
+  screen; the window `focus` action moves to another, and `set_size`
+  narrows windows that must be seen together. On the live desktop new
+  windows follow the operator's own Niri layout, so a window too narrow for
+  its task is widened with `set_size` before work begins in it.
 - **Where no private desktop starts.** A request for one fails with the
   reason. Either the installation cannot run a private desktop, which
   Query's `private_desktop` capability, read from the live desktop, also
@@ -85,45 +82,9 @@ skill's JSON examples to the schema.
   program would run there: where the live desktop has no X11 it would exit
   at start, and a failed Query shows nothing either way. The same check comes before the live desktop
   where no private desktop started and the task needs such a program.
-- **Where a private desktop ends.** A private desktop can end while a task
-  still needs it: its compositor stops, the operator ends it, or it goes
-  unused past its idle timeout. Everything launched in it ends with it.
-  For its owner's requests the desktop has ended once the controller begins
-  closing it, not once the closing is finished: from then no request
-  reaches it, Query's `desktops` omits it, and the next request for
-  `private` starts a new desktop, which can answer while the old one's
-  lease is still being released and its processes ended. The agent learns
-  of the end in one of two ways. The controller looks for stopped desktops
-  about every half minute and begins closing each one it finds; until that
-  begins, the owner's requests for `private` are refused with
-  `unknown_desktop`, retryable, "your private desktop N has ended" (a
-  request made just as the compositor stops may get a retryable
-  `backend_failure`). The agent repeats the request at intervals. The
-  refusal stops when the closing begins, so it seldom outlasts the half
-  minute, and a slow closing does not prolong it; where it lasts minutes
-  the closing has not begun, and the agent tells the operator, who can
-  begin it with `waldo end-desktop`. That command answers `unknown_desktop`
-  for a desktop whose closing has already begun, which means the desktop
-  has ended and not that ending it failed. A desktop whose closing began
-  between two of the agent's requests is replaced with no refusal at all:
-  the next request for `private` starts a new, empty desktop, an Act citing
-  an observation of the old one fails with `stale_observation`, and the
-  changed `desktop_id` is the only sign, so the agent compares it on every
-  result. Query's `desktops` tells an ended desktop, which is absent, from
-  one that a replaced connection lost, which is listed and reached again
-  as `existing`. On the new desktop the agent launches its applications
-  again and redoes the work that existed only in the old one, drops the old
-  desktop's processes from its launch record and never signals them, since
-  the controller ends them and their identifiers may be reused, and stays
-  off the live desktop. An old process may for a short while still hold
-  something outside the desktop, such as a port or a file lock, after the
-  new desktop answers; an application that fails on that when launched
-  again is launched again after a wait.
-  An act that would happen twice if repeated, such as a form submitted as
-  the desktop ended, is not repeated on a guess: the agent looks for
-  evidence that outlived the desktop, and where none settles whether the
-  act took effect it asks the operator and waits for the answer, unless the
-  operator's request already said what to do.
+- **Where a private desktop ends.** The agent recognises the end, tells an
+  ended desktop from a lost connection, and recovers as
+  [When a private desktop ends](#when-a-private-desktop-ends) describes.
 - **The control loop.** Query, then Observe, then one coherent Act batch that
   cites the observation it was planned from, then inspect every receipt and
   the returned image, then ground the next batch on fresh evidence — the
@@ -172,3 +133,57 @@ skill's JSON examples to the schema.
   one desktop serialise driving; each desktop has one driver at a time.
 - **Defect reporting.** A problem attributable to Waldo itself is reported
   with what was attempted, what Waldo returned and why the fault is Waldo's.
+
+## When a private desktop ends
+
+A private desktop can end while a task still needs it: its compositor
+stops, the operator ends it, or it goes unused past its idle timeout.
+Everything launched in it ends with it. For its owner's requests the desktop
+has ended once the controller begins closing it, not once the closing is
+finished: from then no request reaches it, Query's `desktops` omits it, and
+the next request for `private` starts a new, empty desktop, which can answer
+while the old one's lease is still being released and its processes ended.
+
+### What the agent sees
+
+- **A retryable `unknown_desktop`, "your private desktop N has ended".** The
+  compositor has stopped but closing has not begun. (A request made just as
+  the compositor stops may instead get a retryable `backend_failure`.) The
+  controller looks for stopped desktops about every half minute and begins
+  closing each one it finds, and the refusal stops when closing begins, so
+  the agent repeats the request at intervals. Where the refusal lasts
+  minutes, closing has not begun: the agent tells the operator, who can
+  begin it with `waldo end-desktop`. That command answers `unknown_desktop`
+  for a desktop whose closing has already begun, which means the desktop
+  has ended, not that ending it failed.
+- **A different `desktop_id` on a result for `private`.** Closing began
+  between two of the agent's requests, and the request started a new desktop
+  with no refusal at all. An Act citing an observation of the old desktop
+  fails with `stale_observation`. The changed `desktop_id` is the only sign,
+  so the agent compares it on every result.
+
+### Ended, or only disconnected
+
+A new `desktop_id` can also mean the agent's connection was replaced while
+its desktop still runs. Query's `desktops` tells the two apart: an ended
+desktop is absent, and one a replaced connection lost is listed and is
+reached again as `existing`.
+
+### Carrying on on a new desktop
+
+On the new desktop the agent launches its applications again and redoes the
+work that existed only in the old one. It drops the old desktop's processes
+from its launch record and never signals them, since the controller ends
+them and their identifiers may be reused, and it stays off the live
+desktop. An old process may for a short while still hold something outside
+the desktop, such as a port or a file lock, after the new desktop answers;
+an application that fails on that when launched again is launched again
+after a wait.
+
+### An action that may have taken effect
+
+An act that would happen twice if repeated, such as a form submitted as the
+desktop ended, is not repeated on a guess. The agent looks for evidence that
+outlived the desktop, and where none settles whether the act took effect it
+asks the operator and waits for the answer, unless the operator's request
+already said what to do.

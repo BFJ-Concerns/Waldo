@@ -4,8 +4,8 @@ description: Every runtime and installer setting, with its default and effect, a
 
 # Configuration
 
-Anything that differs between machines or people is a setting; nothing else
-needs a source edit.
+This page lists the settings Waldo's programs read at run time, how the
+keyboard layout is found, and the settings `./install-local` reads.
 
 ## Runtime settings
 
@@ -49,10 +49,8 @@ environment — `XKB_DEFAULT_LAYOUT`, and optionally `XKB_DEFAULT_VARIANT`,
 unavailable and says why.
 
 Waldo presses the dead key and then the base key; the character arrives
-only where the receiving application composes dead keys. GTK 4 on Wayland
-composes them only with a running input method or
-`GTK_IM_MODULE=gtk-im-context-simple`. Where exact text matters and
-composition is uncertain, use the clipboard-paste route, which delivers
+only where the receiving application composes dead keys, which not every
+application does. Where exact text matters and composition is uncertain, use the clipboard-paste route, which delivers
 the string exactly. The automatic route tries accessibility text
 replacement on the focused element first, then clipboard paste, then the
 keyboard, moving on when a route is unavailable, so its receipt names the

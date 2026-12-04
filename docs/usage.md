@@ -13,8 +13,8 @@ client and the results they return. The
 | Tool | Request | Result |
 | --- | --- | --- |
 | `query` | `include_windows`, optional `desktop` | One desktop's outputs, workspaces, focus, keyboard layout and lease state, with capabilities and the list of every desktop the controller serves |
-| `observe` | `source`, `include_accessibility`, optional `continue_from` and `desktop` | An observation identifier, coordinates, a PNG and any available accessibility state; `accessibility_limitation` says why requested accessibility state is missing |
-| `act` | `observation_id`, ordered `actions`, `verification` predicates | Per-action receipts, the application outcome and, when available, a resulting observation. Verification is judged on that resulting observation, so a predicate it cannot measure — an element predicate without accessibility, a frame comparison against another source — is refused before any action |
+| `observe` | `source`, `include_accessibility`, optional `continue_from` and `desktop` | An observation identifier, coordinates, a PNG and any available accessibility state; where requested accessibility state is missing, `accessibility_limitation` gives the reason when one is known |
+| `act` | `observation_id`, ordered `actions`, `verification` predicates | Per-action receipts, the application outcome and, when available, a resulting observation. Verification is judged on that resulting observation. An element predicate cited against an observation made without `include_accessibility`, or a frame comparison against another source, is refused before any action. An element predicate whose resulting observation has no accessibility state, because it was unavailable, fails after the actions have run |
 | `stop` | Empty object | Cancels the client's batch and releases its driving lease and any held input on every desktop it drives, and touches no desktop the client does not drive; `released_sessions` lists each driving session it ended with its `desktop_id`, and `cleanup_limitation` says what cleanup could not restore, such as a preserved clipboard |
 
 A tool result carries `isError` when the controller refuses the request,
@@ -107,17 +107,26 @@ An observation and its identifier belong to the controller connection that
 requested it, so separate `waldo` invocations do not share one. `waldo act`
 therefore takes an observe document as well as the act document: it captures
 fresh grounding on its own connection and substitutes that observation's
-identifier before dispatch. With `observe.json` containing:
+identifier before dispatch. For example, to click on a private desktop
+that `waldo desktops` lists as `DESKTOP_ID`, write `observe.json`:
 
 ```json
 {"source":{"type":"output","output_id":"OUTPUT_NAME"},"include_accessibility":false}
 ```
 
-where `OUTPUT_NAME` is an output identifier from `waldo --desktop live query`, and `act.json`
-holding `observation_id`, `actions` and `verification`, run:
+and `act.json`:
+
+```json
+{"observation_id":0,"actions":[{"type":"pointer_click","position":{"x":200,"y":150},"button":"primary","count":1}],"verification":[]}
+```
+
+`OUTPUT_NAME` is an output identifier from `waldo --desktop DESKTOP_ID query`,
+and the click position, in desktop-logical coordinates, must lie within that
+output. The `observation_id` can be any number: `waldo act` replaces it with
+the identifier of the observation it takes. Then run:
 
 ```sh
-waldo --desktop live act act.json --observe observe.json
+waldo --desktop DESKTOP_ID act act.json --observe observe.json
 ```
 
 The driving lease belongs to the connection that acquired it, so stopping

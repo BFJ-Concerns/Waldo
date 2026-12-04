@@ -60,22 +60,18 @@ one client can drive its private desktop while another drives the live one.
 ### Design
 
 - **Actions are grounded.** Every Act batch names the observation it was
-  planned from, and before each action Waldo checks that desktop's current
-  state against it. If the output geometry, the focused window or the target
-  has changed, the action is refused rather than landing somewhere else.
+  planned from, and before each action other than a wait or a capture,
+  Waldo checks that desktop's current state against it. If the observed
+  output's geometry has changed, the window or workspace an action targets
+  has gone, or, for an action that depends on focus, the focused window has
+  changed, the action is refused rather than landing somewhere else.
 - **Results are evidence, not assumptions.** A receipt says whether an
   action was dispatched, which is not the same as the application acting on
   it. After visual actions, Waldo returns a fresh observation from bounded
   sampling; `completion_evidence` says whether the application settled, so
   the agent checks what actually happened.
 - **One protocol, two clients.** The CLI and the MCP server speak one
-  versioned wire schema, which `waldo schema` prints. The tests decode
-  every JSON example in the shipped skill against it and require an
-  example of every action, so the skill's examples cannot drift from the
-  code.
-- **Tested from the outside in.** Beyond unit and live-session tests,
-  `waldo-verification` drives the real binaries against disposable GTK, Qt
-  and Electron applications and checks what each application received.
+  versioned wire schema, which `waldo schema` prints.
 
 ## Requirements
 
@@ -83,8 +79,8 @@ one client can drive its private desktop while another drives the live one.
   systemd user manager (`systemctl --user` must work), which runs `waldod`.
 - A Rust toolchain with Cargo (Rust 1.88 or later) and the libxkbcommon
   development headers.
-- [Claude Code](https://docs.anthropic.com/en/docs/claude-code) 2.1.259 or
-  later, installed as `claude` and logged in.
+- [Claude Code](https://docs.anthropic.com/en/docs/claude-code), installed
+  as `claude` and logged in.
 - Git, jq, realpath, rsync, sha256sum and systemctl on `PATH`.
 - For private desktops: Xvfb, dbus-daemon with the AT-SPI bus service,
   `systemd-run` and `busctl`. Without them Waldo still serves your live
@@ -148,8 +144,7 @@ command-line client, image coordinates and what Waldo's results mean.
 
 ### Taking back control
 
-Press Esc in Claude Code to interrupt the agent so that it plans no further
-actions. When no batch is running, the agent's driving lease lapses 30
+Interrupt the agent so that it plans no further actions. When no batch is running, the agent's driving lease lapses 30
 seconds after its last action (`WALDO_LEASE_IDLE_TIMEOUT_SECONDS`) and any
 held keys or buttons are released.
 A batch that is still running keeps its lease, and only the connection that
@@ -194,7 +189,7 @@ installer's.
 
 ## Limitations
 
-- Niri is the only supported compositor so far (see [Roadmap](#roadmap)).
+- Niri is the only supported compositor.
   The installer requires Claude Code and proves the plugin in it; it also
   installs and proves the plugin in Codex where Codex is present, and a
   Codex failure does not fail the installation.
@@ -206,18 +201,6 @@ installer's.
   workstation, and there are no packaged releases yet.
 
 [Scope and limits](docs/usage.md#scope-and-limits) has the details.
-
-## Roadmap
-
-Waldo is meant for the Linux desktop as a whole, not for one compositor.
-Niri is where it starts, because no existing tool let a coding agent work on
-a Niri desktop.
-
-Most of what Waldo relies on is not specific to Niri. Screen capture,
-virtual input and the clipboard use the wlr Wayland protocols, which other
-compositors implement too, and accessibility goes through AT-SPI, which
-works across desktops. Niri's IPC supplies the desktop model: outputs,
-windows, workspaces and the keyboard layout.
 
 ## Development
 

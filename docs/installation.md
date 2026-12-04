@@ -7,6 +7,10 @@ description: What ./install-local does, how it proves the installation, rehearsa
 Run `./install-local` from a terminal inside your Niri session; the
 [README](../README.md#requirements) lists what it needs.
 
+Before you run it, clear anything sensitive from your screen. The
+installer's proof turn sends a screenshot of one of your live outputs to
+Claude, and where Codex is installed, its proof turn sends one to OpenAI.
+
 The installer:
 
 1. builds and installs `waldod`, `waldo` and `waldo-mcp` with `cargo install`
@@ -37,9 +41,7 @@ reported version and manifest and skill bytes match the candidate, its MCP
 server connected, and exactly one Observe call, whose result carries an
 image of the live desktop, with no Act or Stop call. The model's reply
 supplies a completion marker. The installer requires the transcript proof
-before it records the installation as available. The turn sends a
-screenshot of one of your live outputs to Claude, so clear anything
-sensitive from the screen before running the installer.
+before it records the installation as available.
 
 The installed plugin starts `waldo-mcp` by its absolute path, so agent
 sessions need no extra `PATH` setup. To check the controller afterwards with
@@ -81,8 +83,7 @@ Codex support is best-effort. When `codex` is on `PATH`, the installer also
 registers the plugin in Codex's marketplace and proves it with its own turn,
 given the same request as Claude Code's: `codex exec` in a read-only sandbox
 must make exactly one Observe call, whose result carries an image of the
-live desktop, and no Act or Stop call. That turn sends a screenshot of one
-of your live outputs to OpenAI. The installed plugin must have the
+live desktop, and no Act or Stop call. The installed plugin must have the
 candidate's exact version and matching plugin and MCP manifest bytes. A Codex failure is reported and
 recorded under `installation.agents.codex` in the environment file but never fails the
 installation; when Codex is absent, it is recorded as `{"present": false}`. A
