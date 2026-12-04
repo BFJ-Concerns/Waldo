@@ -903,18 +903,20 @@ mod tests {
         .unwrap();
         drop(client);
 
+        let error = super::handle_connection(server, Arc::clone(&state))
+            .await
+            .unwrap_err();
         assert!(
-            super::handle_connection(server, Arc::clone(&state))
-                .await
-                .is_err()
+            matches!(
+                &error,
+                super::ServiceError::Transport(waldo_socket::TransportError::Io(error))
+                    if error.kind() == std::io::ErrorKind::BrokenPipe
+            ),
+            "{error:?}"
         );
-        assert!(
-            !state
-                .controller
-                .lock()
-                .await
-                .is_connected(ConnectionId::new(1))
-        );
+        let mut controller = state.controller.lock().await;
+        assert!(!controller.is_connected(ConnectionId::new(1)));
+        assert_eq!(controller.connect(), ConnectionId::new(2));
     }
 
     mod stop_order {
