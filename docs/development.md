@@ -234,13 +234,14 @@ and not logged in, passwordless `sudo`, and Niri's default configuration.
 The machine has no GPU, and Niri's console backend refuses a software
 renderer, so the session's Niri runs as a window on a virtual X display,
 as a private desktop's does, and its one output is Niri's 1280×800 `winit`
-output. It writes the image to `~/.cache/waldo-fresh-machine`
-(`--image` names another directory). Building again reuses Docker's cache;
-`--refresh` takes current packages and Claude Code instead. The destination
-must be a new path or a directory containing only the files from a
-previous build. A successful rebuild replaces that image. Earlier runs
-whose disks read through the old image then become unreadable. Standalone
-disks remain readable.
+output. It writes the image to `$XDG_CACHE_HOME/waldo-fresh-machine` when
+`XDG_CACHE_HOME` is set and non-empty, and to `~/.cache/waldo-fresh-machine`
+otherwise. `--image` names another directory. Building again reuses
+Docker's cache unless you pass `--refresh` to take current packages and
+Claude Code. The destination must be a new path or a directory containing
+only the files from a previous build. A successful rebuild replaces that
+image. Earlier runs that kept an overlay of the old image then become
+unreadable. Standalone disks remain readable.
 
 `run` starts a throwaway machine on a copy-on-write disk over the image, so
 the image itself is never changed and every run starts from the same
@@ -250,15 +251,22 @@ that session, then records its end state and powers off. If the guest
 cannot load the seed drive or apply what it contains, it powers off
 before starting the agent and the launcher reports a failed run. The
 run stops the machine after `--timeout` minutes (120 by default) if it
-has not stopped itself.
+has not stopped itself. If it times out during seed loading, the stop
+reason is still `timed-out`.
 
 The login is handed to the machine as it starts and is never part of the
 image: `--claude-credentials` gives a Claude Code credentials file, and
 `--env NAME` passes a variable such as `ANTHROPIC_API_KEY` from your
-environment to the agent. The launcher keeps a disk only when login removal
-succeeds. If collection fails, it removes the overlay and any intermediate
-disk copies and records the failure in `machine.json`. Whatever the agent
-printed of the login can still appear in its transcript.
+environment to the agent. `--out` takes a new or empty directory and
+restricts it to the calling user. The host removes the supplied login
+files and discards free blocks from the disk copy before keeping it. If
+collection fails, the launcher deletes the uncollected disk and any
+intermediate copies. A login the agent printed can still appear in the
+transcript.
+
+During a run, SIGTERM or Ctrl+C makes the launcher stop the active
+container, remove the seed files and any uncollected disks, and write
+the run record.
 
 `--revision REV` serves that commit of your clone at the clone URL the
 README gives, so a walkthrough can try a change before it is public. Git in
@@ -267,8 +275,10 @@ The agent runs with `--dangerously-skip-permissions`; arguments after `--`
 replace it.
 
 After a run, `RUN_DIR/machine.json` records how and when it stopped and
-whether disk collection succeeded. `console.log` holds the machine's
-serial console if QEMU opened it. A collected run can also hold:
+the collection result (`not-attempted`, `failed`, `interrupted` or
+`complete`). `interrupted_by` records SIGTERM or SIGINT when the launcher
+is interrupted. `console.log` holds the machine's serial console if QEMU
+opened it. A collected run can also hold:
 
 - `walkthrough/transcript.jsonl` and `agent-stderr.txt` once the agent
   starts, and `agent-exit-status` once it exits.
@@ -276,9 +286,8 @@ serial console if QEMU opened it. A collected run can also hold:
   if the runner could capture the Niri session.
 - `walkthrough/user-journal.txt`, `system-journal.txt` and
   `end-user-units.txt` from the runner's final checks.
-- `end-state.qcow2` if disk collection succeeded. If the guest removed its
-  login and powered itself off, the disk holds only what the run changed
-  and reads through the image. Otherwise it is a standalone copy.
+- `end-state.qcow2` if disk collection succeeded. This standalone copy
+  stays readable after the base image is rebuilt.
 
 An interrupted or failed walkthrough can leave only some of the
 `walkthrough/` files. Run `fresh-machine build` after changing the

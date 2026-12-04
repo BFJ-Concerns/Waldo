@@ -22,6 +22,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -44,6 +45,11 @@ KERNEL_ARGS = "root=/dev/vda rw console=ttyS0 systemd.firstboot=off"
 
 class Refusal(Exception):
     """A request this tool will not carry out, with the reason to print."""
+
+
+class RunInterrupted(Exception):
+    def __init__(self, signum):
+        self.signum = signum
 
 
 def default_image_dir():
@@ -115,11 +121,10 @@ def docker_build(args):
 
 
 def tools_command(command, read_only=(), writable=(), name=None):
-    """A `docker run` of the tools image as the calling user, with each
-    directory mounted at its own host path so qcow2 backing paths agree."""
-    docker = ["docker", "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}"]
-    if name:
-        docker += ["--name", name]
+    """Run the tools image as the calling user, or create a named container
+    to start later. Mount directories at their host paths for qcow2 backing files."""
+    docker = ["docker", "create", "--name", name] if name else ["docker", "run", "--rm"]
+    docker += ["--user", f"{os.getuid()}:{os.getgid()}"]
     if Path("/dev/kvm").exists():
         docker += ["--device", "/dev/kvm", "--group-add", str(os.stat("/dev/kvm").st_gid)]
     for path in read_only:
@@ -127,6 +132,33 @@ def tools_command(command, read_only=(), writable=(), name=None):
     for path in writable:
         docker += ["-v", f"{path}:{path}"]
     return docker + [TOOLS_TAG, *command]
+
+
+def run_tools(command, *, read_only=(), writable=(), timeout=None, check=True):
+    # Create before starting. Removing by name then also prevents a delayed
+    # start from opening the run files after the launcher has cleaned up.
+    name = f"waldo-fresh-machine-{uuid.uuid4().hex[:12]}"
+    create = tools_command(command, read_only, writable, name=name)
+    created = False
+    try:
+        subprocess.run(create, check=True, stdout=subprocess.DEVNULL, start_new_session=True)
+        created = True
+        return subprocess.run(["docker", "start", "--attach", name], timeout=timeout,
+                              check=check, start_new_session=True)
+    finally:
+        try:
+            remove_tool_container(name, created)
+        except RunInterrupted:
+            # The first signal can arrive during removal itself.
+            remove_tool_container(name, created)
+            raise
+
+
+def remove_tool_container(name, created):
+    removal = subprocess.run(["docker", "rm", "--force", name], capture_output=True,
+                             text=True, start_new_session=True)
+    if created and removal.returncode and "No such container:" not in removal.stderr:
+        raise Refusal(f"could not remove tool container {name}: {removal.stderr.strip()}")
 
 
 def ensure_tools():
@@ -195,7 +227,7 @@ def directory_lock(path):
     descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(descriptor, fcntl.LOCK_EX)
-        yield
+        yield descriptor
     finally:
         os.close(descriptor)
 
@@ -296,14 +328,14 @@ def qemu_option(path):
     return str(path).replace(",", ",,")
 
 
-def settle_command(image, run_dir):
+def settle_script(run_dir):
     """Copy a stopped machine's disk out of its overlay, scrub the login from
     the copy and copy the walkthrough's record out of it. Removing a file
     only frees its blocks, so the check after the removal discards every
     free block, which in a raw disk file punches a hole that reads as zeros."""
     work = shlex.quote(str(run_dir / SETTLE_RAW))
     scrub = "\n".join(scrub_login(path, work) for path in GUEST_LOGIN_FILES)
-    script = f"""
+    return f"""
 set -e
 umask 077
 qemu-img convert -O raw {shlex.quote(str(run_dir / 'disk.qcow2'))} {work}
@@ -320,7 +352,6 @@ check_disk
 check_disk -E discard
 {rdump(GUEST_RECORD, run_dir, run_dir / SETTLE_RAW)}
 """
-    return tools_command(["sh", "-c", script], read_only=[image], writable=[run_dir])
 
 
 def scrub_login(path, work):
@@ -337,25 +368,12 @@ esac
 """
 
 
-def settle(image, run_dir, machine):
-    """Leave the stopped machine's disk as `end-state.qcow2` with no login on it.
+def settle(image, run_dir):
+    """Collect the record and convert the host-scrubbed disk to standalone qcow2."""
+    run_tools(["sh", "-c", settle_script(run_dir)], read_only=[image], writable=[run_dir])
+    run_tools(["qemu-img", "convert", "-O", "qcow2", str(run_dir / SETTLE_RAW),
+               str(run_dir / END_STATE)], writable=[run_dir])
 
-    A machine that powered itself off after its runner removed the login
-    keeps its overlay, which holds only what the run changed and reads
-    through the image. Any other keeps the scrubbed copy, whole."""
-    subprocess.run(settle_command(image, run_dir), check=True)
-    work = run_dir / SETTLE_RAW
-    removed_in_guest = (run_dir / "walkthrough" / "login-removed").exists()
-    if machine["stopped"] == "powered-off" and removed_in_guest:
-        (run_dir / "disk.qcow2").rename(run_dir / END_STATE)
-        work.unlink()
-        return "overlay"
-    subprocess.run(tools_command(
-        ["qemu-img", "convert", "-O", "qcow2", str(work), str(run_dir / END_STATE)],
-        writable=[run_dir]), check=True)
-    work.unlink()
-    (run_dir / "disk.qcow2").unlink()
-    return "standalone"
 
 
 def prepare_run_dir(path):
@@ -370,38 +388,70 @@ def prepare_run_dir(path):
 def run(options):
     image, manifest = load_image(options.image)
     run_dir = prepare_run_dir(options.out)
-    with directory_lock(run_dir):
+    with directory_lock(run_dir) as descriptor:
         if any(run_dir.iterdir()):
             raise Refusal(f"{run_dir} is not empty; give each run a new directory")
-        run_machine(options, image, manifest, run_dir)
+        os.fchmod(descriptor, 0o700)
+        with run_signals() as interruption:
+            run_machine(options, image, manifest, run_dir, interruption)
 
 
-def run_machine(options, image, manifest, run_dir):
+@contextmanager
+def run_signals():
+    interruption = {"signal": None, "finishing": False}
+
+    def interrupt(signum, _frame):
+        if interruption["signal"] is None:
+            interruption["signal"] = signum
+            if not interruption["finishing"]:
+                raise RunInterrupted(signum)
+
+    previous = {signum: signal.signal(signum, interrupt)
+                for signum in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        yield interruption
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
+def run_machine(options, image, manifest, run_dir, interruption):
     machine = {"image": manifest["id"], "image_dir": str(image), "started_at": now(),
-               "stopped": "not-started"}
+               "stopped": "not-started", "collection": "not-attempted"}
     try:
         ensure_tools()
         start_machine(options, image, run_dir, machine)
         machine["stopped_at"] = now()
+        (run_dir / "seed.img").unlink()
         machine["collection"] = "failed"
         try:
-            machine["end_state"] = settle(image, run_dir, machine)
+            settle(image, run_dir)
+        except RunInterrupted:
+            machine["collection"] = "interrupted"
+            raise
         except subprocess.CalledProcessError as failure:
             raise Refusal(f"disk collection failed with status {failure.returncode}; "
                           f"see {run_dir / 'machine.json'}") from failure
         machine["collection"] = "complete"
-        if (run_dir / "walkthrough" / "seed-failed").is_file():
+        if machine["stopped"] == "powered-off" and (run_dir / "walkthrough" / "seed-failed").is_file():
             machine["stopped"] = "seed-failed"
     finally:
+        interruption["finishing"] = True
         try:
-            # The overlay, raw copy and any incomplete conversion can contain
-            # the login until collection succeeds.
-            for name in ("disk.qcow2", SETTLE_RAW, END_STATE):
-                if name != END_STATE or "end_state" not in machine:
+            # Delete the sources of credentials and any incomplete conversion.
+            shutil.rmtree(run_dir / "seed", ignore_errors=True)
+            for name in ("seed.img", "disk.qcow2", SETTLE_RAW, END_STATE):
+                if name != END_STATE or machine["collection"] != "complete":
                     (run_dir / name).unlink(missing_ok=True)
         finally:
+            if machine["collection"] == "complete":
+                machine["end_state"] = "standalone"
             machine.setdefault("stopped_at", now())
+            if interruption["signal"] is not None:
+                machine["interrupted_by"] = signal.Signals(interruption["signal"]).name
             (run_dir / "machine.json").write_text(json.dumps(machine, indent=2) + "\n")
+    if interruption["signal"] is not None:
+        raise RunInterrupted(interruption["signal"])
     report_run(run_dir, machine)
     if machine["stopped"] == "seed-failed":
         raise Refusal(f"the guest could not take its seed; see {run_dir / 'console.log'}")
@@ -410,32 +460,23 @@ def run_machine(options, image, manifest, run_dir):
 def start_machine(options, image, run_dir, machine):
     seed = run_dir / "seed"
     seed_image = run_dir / "seed.img"
+    machine["revision"] = write_seed(options, seed, os.environ)
+    seed_image.touch(mode=0o600, exist_ok=False)
+    run_tools(["mke2fs", "-q", "-t", "ext4", "-L", "walkseed", "-d", str(seed),
+               str(seed_image), f"{seed_size_kib(seed)}k"], writable=[run_dir])
+    shutil.rmtree(seed)
+    run_tools(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2",
+               "-b", str(image / "disk.qcow2"), str(run_dir / "disk.qcow2")],
+              read_only=[image], writable=[run_dir])
+    print(f"Started the machine; its console is {run_dir / 'console.log'}", flush=True)
     try:
-        machine["revision"] = write_seed(options, seed, os.environ)
-        subprocess.run(tools_command(
-            ["mke2fs", "-q", "-t", "ext4", "-L", "walkseed", "-d", str(seed),
-             str(seed_image), f"{seed_size_kib(seed)}k"], writable=[run_dir]), check=True)
-        shutil.rmtree(seed)
-        subprocess.run(tools_command(
-            ["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2",
-             "-b", str(image / "disk.qcow2"), str(run_dir / "disk.qcow2")],
-            read_only=[image], writable=[run_dir]), check=True)
-        container = f"waldo-fresh-machine-{uuid.uuid4().hex[:12]}"
-        qemu = tools_command(qemu_command(options, image, run_dir),
-                             read_only=[image], writable=[run_dir], name=container)
-        print(f"Started the machine; its console is {run_dir / 'console.log'}", flush=True)
-        try:
-            machine["stopped"] = "qemu-interrupted"
-            exit_code = subprocess.run(qemu, timeout=options.timeout * 60).returncode
-            machine["stopped"] = "powered-off" if exit_code == 0 else f"qemu-exit-{exit_code}"
-        except subprocess.TimeoutExpired:
-            machine["stopped"] = "timed-out"
-        finally:
-            subprocess.run(["docker", "kill", container],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    finally:
-        shutil.rmtree(seed, ignore_errors=True)
-        seed_image.unlink(missing_ok=True)
+        machine["stopped"] = "qemu-interrupted"
+        exit_code = run_tools(qemu_command(options, image, run_dir), read_only=[image],
+                              writable=[run_dir], timeout=options.timeout * 60,
+                              check=False).returncode
+        machine["stopped"] = "powered-off" if exit_code == 0 else f"qemu-exit-{exit_code}"
+    except subprocess.TimeoutExpired:
+        machine["stopped"] = "timed-out"
 
 
 def report_run(run_dir, machine):
@@ -530,6 +571,10 @@ def main(argv=None):
     options = parse_options(sys.argv[1:] if argv is None else argv)
     try:
         {"build": build, "run": run, "read": read}[options.command](options)
+    except RunInterrupted as interruption:
+        signum = interruption.signum
+        print(f"fresh-machine: interrupted by {signal.Signals(signum).name}", file=sys.stderr)
+        return 128 + signum
     except Refusal as refusal:
         print(f"fresh-machine: {refusal}", file=sys.stderr)
         return 1
