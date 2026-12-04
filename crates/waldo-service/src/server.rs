@@ -11,6 +11,7 @@ use std::{
 
 use nix::{sys::socket, unistd::Uid};
 use tokio::{
+    io::{AsyncWrite, AsyncWriteExt},
     net::{UnixListener, UnixStream},
     sync::{Mutex, Notify, watch},
     task::JoinSet,
@@ -459,7 +460,7 @@ async fn handle_connection(
                 schema_major,
                 ..
             }) => {
-                write_message(
+                write_unless_shutdown(
                     &mut stream,
                     &ServerMessage::Error {
                         request_id: Some(request_id),
@@ -468,40 +469,44 @@ async fn handle_connection(
                             schema_major,
                         ),
                     },
+                    &mut shutdown,
                 )
                 .await?;
                 return Ok(());
             }
             IncomingMessage::Valid(other) => {
-                write_message(
-                    &mut stream,
-                    &invalid_request_response(
-                        Some(other.request_id()),
-                        "the first message must be hello",
-                    ),
-                )
-                .await?;
+                let response = invalid_request_response(
+                    Some(other.request_id()),
+                    "the first message must be hello",
+                );
+                if !write_unless_shutdown(&mut stream, &response, &mut shutdown).await? {
+                    return Ok(());
+                }
             }
             IncomingMessage::Invalid(response) => {
-                write_message(&mut stream, &response).await?;
+                if !write_unless_shutdown(&mut stream, &response, &mut shutdown).await? {
+                    return Ok(());
+                }
             }
         }
     };
 
     let capabilities = state.connected_capabilities(&state.desktops.live()).await;
     let connection_id = state.controller.lock().await.connect();
-    let connected = write_message(
+    let connected = write_unless_shutdown(
         &mut stream,
         &ServerMessage::Connected {
             request_id,
             connection_id,
             capabilities,
         },
+        &mut shutdown,
     )
     .await;
 
     let result = match connected {
-        Ok(()) => connection_loop(stream, Arc::clone(&state), connection_id, peer_process).await,
+        Ok(true) => connection_loop(stream, Arc::clone(&state), connection_id, peer_process).await,
+        Ok(false) => Ok(()),
         Err(error) => Err(error.into()),
     };
     let _ = state.controller.lock().await.disconnect(connection_id);
@@ -514,6 +519,23 @@ async fn connection_loop(
     connection_id: waldo_protocol::ConnectionId,
     peer_process: u32,
 ) -> Result<(), ServiceError> {
+    let mut active_act = None;
+    let result =
+        serve_connection(stream, &state, connection_id, peer_process, &mut active_act).await;
+    quiesce_connection(&state, connection_id, &mut active_act).await;
+    result
+}
+
+/// Serves one connection's requests until it closes, fails or the
+/// controller shuts down, leaving any Act still running in `active_act`
+/// for the caller to quiesce.
+async fn serve_connection(
+    stream: UnixStream,
+    state: &Arc<ServiceState>,
+    connection_id: waldo_protocol::ConnectionId,
+    peer_process: u32,
+    active_act: &mut Option<tokio::task::JoinHandle<Result<(), TransportError>>>,
+) -> Result<(), ServiceError> {
     let (reader, writer) = stream.into_split();
     let writer = Arc::new(Mutex::new(writer));
     // Reading a frame is not cancel-safe: a frame half read when another
@@ -524,48 +546,37 @@ async fn connection_loop(
     let _reader_task = AbortOnDrop(reader_task);
     let mut shutdown = state.shutdown.subscribe();
     let mut queued = VecDeque::new();
-    let mut active_act: Option<tokio::task::JoinHandle<Result<(), TransportError>>> = None;
 
     loop {
         if *shutdown.borrow() {
-            quiesce_connection(&state, connection_id, &mut active_act).await;
             return Ok(());
         }
-        if active_act.is_none() {
+        let Some(active) = active_act.as_mut() else {
             let message = if let Some(message) = queued.pop_front() {
                 message
             } else {
                 tokio::select! {
-                    _ = shutdown.changed() => {
-                        quiesce_connection(&state, connection_id, &mut active_act).await;
-                        return Ok(());
-                    }
+                    _ = shutdown.changed() => return Ok(()),
                     message = next_message(&mut incoming) => match message {
                         Ok(IncomingMessage::Valid(message)) => message,
                         Ok(IncomingMessage::Invalid(response)) => {
-                            if let Err(error) = write_message(&mut *writer.lock().await, &response).await {
-                                quiesce_connection(&state, connection_id, &mut active_act).await;
-                                return Err(error.into());
+                            if !write_unless_shutdown(&mut *writer.lock().await, &response, &mut shutdown).await? {
+                                return Ok(());
                             }
                             continue;
                         }
-                        Err(TransportError::ConnectionClosed) => {
-                            quiesce_connection(&state, connection_id, &mut active_act).await;
-                            return Ok(());
-                        }
-                        Err(error) => {
-                            quiesce_connection(&state, connection_id, &mut active_act).await;
-                            return Err(error.into());
-                        }
+                        Err(TransportError::ConnectionClosed) => return Ok(()),
+                        Err(error) => return Err(error.into()),
                     }
                 }
             };
 
             if matches!(&message, ClientMessage::Act { .. }) {
                 let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-                let request_state = Arc::clone(&state);
+                let request_state = Arc::clone(state);
                 let request_writer = Arc::clone(&writer);
-                active_act = Some(tokio::spawn(async move {
+                let mut request_shutdown = state.shutdown.subscribe();
+                *active_act = Some(tokio::spawn(async move {
                     let response = dispatch(
                         message,
                         &request_state,
@@ -574,39 +585,36 @@ async fn connection_loop(
                         Some(ready_tx),
                     )
                     .await;
-                    write_message(&mut *request_writer.lock().await, &response).await
+                    write_unless_shutdown(
+                        &mut *request_writer.lock().await,
+                        &response,
+                        &mut request_shutdown,
+                    )
+                    .await
+                    .map(drop)
                 }));
                 // Do not accept a later Stop until the earlier Act has either
                 // established its cancellation boundary or failed preflight.
                 let _ = ready_rx.await;
             } else {
-                let response = dispatch(message, &state, connection_id, peer_process, None).await;
-                if let Err(error) = write_message(&mut *writer.lock().await, &response).await {
-                    quiesce_connection(&state, connection_id, &mut active_act).await;
-                    return Err(error.into());
+                let response = dispatch(message, state, connection_id, peer_process, None).await;
+                if !write_unless_shutdown(&mut *writer.lock().await, &response, &mut shutdown)
+                    .await?
+                {
+                    return Ok(());
                 }
             }
             continue;
-        }
+        };
 
-        let active = active_act.as_mut().expect("active Act was checked above");
         tokio::select! {
-            _ = shutdown.changed() => {
-                quiesce_connection(&state, connection_id, &mut active_act).await;
-                return Ok(());
-            }
+            _ = shutdown.changed() => return Ok(()),
             completed = active => {
-                active_act = None;
+                *active_act = None;
                 match completed {
                     Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        quiesce_connection(&state, connection_id, &mut active_act).await;
-                        return Err(error.into());
-                    }
-                    Err(error) => {
-                        quiesce_connection(&state, connection_id, &mut active_act).await;
-                        return Err(ServiceError::ConnectionTask(error.to_string()));
-                    }
+                    Ok(Err(error)) => return Err(error.into()),
+                    Err(error) => return Err(ServiceError::ConnectionTask(error.to_string())),
                 }
             }
             message = next_message(&mut incoming) => {
@@ -625,32 +633,55 @@ async fn connection_loop(
                         // Authority-ending operations may overtake an Act to
                         // cancel it, but cannot respond until it has quiesced.
                         responses.push(
-                            dispatch(message, &state, connection_id, peer_process, None).await,
+                            dispatch(message, state, connection_id, peer_process, None).await,
                         );
                         for response in responses {
-                            if let Err(error) = write_message(&mut *writer.lock().await, &response).await {
-                                quiesce_connection(&state, connection_id, &mut active_act).await;
-                                return Err(error.into());
+                            if !write_unless_shutdown(&mut *writer.lock().await, &response, &mut shutdown).await? {
+                                return Ok(());
                             }
                         }
                     }
                     Ok(IncomingMessage::Valid(message)) => queued.push_back(message),
                     Ok(IncomingMessage::Invalid(response)) => {
-                        if let Err(error) = write_message(&mut *writer.lock().await, &response).await {
-                            quiesce_connection(&state, connection_id, &mut active_act).await;
-                            return Err(error.into());
+                        if !write_unless_shutdown(&mut *writer.lock().await, &response, &mut shutdown).await? {
+                            return Ok(());
                         }
                     }
-                    Err(TransportError::ConnectionClosed) => {
-                        quiesce_connection(&state, connection_id, &mut active_act).await;
-                        return Ok(());
-                    }
-                    Err(error) => {
-                        quiesce_connection(&state, connection_id, &mut active_act).await;
-                        return Err(error.into());
-                    }
+                    Err(TransportError::ConnectionClosed) => return Ok(()),
+                    Err(error) => return Err(error.into()),
                 }
             }
+        }
+    }
+}
+
+/// Writes one message to a client unless the controller shuts down first,
+/// and says whether it was written.
+///
+/// A client that has stopped reading would otherwise hold its connection,
+/// and with it the controller's shutdown, for as long as it chose. A write
+/// it blocks is abandoned once shutdown begins, and the stream's write side
+/// is shut so that no later frame follows the unfinished one. A write that
+/// can finish without waiting still finishes, so a client that is reading
+/// receives its answers during shutdown.
+async fn write_unless_shutdown<W>(
+    writer: &mut W,
+    message: &ServerMessage,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<bool, TransportError>
+where
+    W: AsyncWrite + Unpin,
+{
+    let written = tokio::select! {
+        biased;
+        written = write_message(&mut *writer, message) => Some(written),
+        _ = shutdown.wait_for(|shutdown| *shutdown) => None,
+    };
+    match written {
+        Some(written) => written.map(|()| true),
+        None => {
+            let _ = writer.shutdown().await;
+            Ok(false)
         }
     }
 }

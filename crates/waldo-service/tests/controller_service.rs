@@ -2423,6 +2423,57 @@ async fn service_shutdown_does_not_wait_for_an_idle_pre_handshake_peer() {
 }
 
 #[tokio::test]
+async fn service_shutdown_does_not_wait_for_a_peer_that_stopped_reading() {
+    let path = test_socket();
+    let service = bind_test_service(&path);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(service.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
+    let mut stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+    write_message(
+        &mut stream,
+        &ClientMessage::Hello {
+            request_id: RequestId::new(1),
+            schema_major: SCHEMA_MAJOR_VERSION,
+            client_id: ClientId::new("non-reader").unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    let connected: ServerMessage = read_message(&mut stream).await.unwrap();
+    assert!(matches!(connected, ServerMessage::Connected { .. }));
+    let (_reader, mut writer) = stream.into_split();
+    // Far more answers than the socket's buffers hold, none of them read,
+    // leave the controller blocked writing one.
+    let flood = tokio::spawn(async move {
+        for id in 2..20_000 {
+            let query = ClientMessage::Query {
+                request_id: RequestId::new(id),
+                request: QueryRequest {
+                    include_windows: true,
+                    desktop: Some(DesktopSelector::Live {}),
+                },
+            };
+            if write_message(&mut writer, &query).await.is_err() {
+                return;
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    shutdown_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("a peer that stopped reading prevented service shutdown")
+        .unwrap()
+        .unwrap();
+
+    flood.abort();
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[tokio::test]
 async fn abnormal_client_disconnect_waits_for_executor_quiescence() {
     let path = test_socket();
     let (started_tx, started_rx) = mpsc::channel();
