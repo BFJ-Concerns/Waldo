@@ -5,20 +5,20 @@
 Waldo lets a coding agent see and use graphical applications on a Niri
 Wayland machine. With Waldo installed, a Claude Code session works on a
 private desktop of its own beside your session, launching the applications
-its task needs there, or, when the task needs something you already have
-open, on your live desktop. On either it can take screenshots of outputs and
-windows, read an application's accessibility tree, and drive the pointer,
-keyboard, clipboard, windows and workspaces — then check what actually
-happened before it carries on.
+its task needs there, or on your live desktop when you ask for that or the
+task needs something you already have open there. On either it can take
+screenshots of outputs and windows, read an application's accessibility
+tree, and drive the pointer, keyboard, clipboard, windows and workspaces —
+then check what actually happened before it carries on.
 
 ![Claude Code asks Waldo to rename a folder in the Files app, then confirms the new name on screen and on disk](docs/images/demo.gif)
 
 > [!WARNING]
-> Waldo is in development and meant for supervised use on a machine you
-> control. On your live desktop its actions land in the foreground, where
-> you are working, and on any desktop the screenshots and on-screen text it
-> collects are sent to the agent's model.
-> Do not leave it running unattended or use it on a shared workstation.
+> Waldo is in development and meant for a machine you control, not a shared
+> workstation. On any desktop, the screenshots and on-screen text it collects
+> are sent to the agent's model. On your live desktop its actions take your
+> own pointer, keyboard focus and clipboard, so watch an agent that works
+> there.
 
 ## How it works
 
@@ -28,8 +28,10 @@ Waldo is a small controller with two clients:
   Niri session and serves a private Unix socket.
 - `waldo-mcp` is an MCP server that the Waldo plugin starts for the agent. It
   exposes four tools: `query`, `observe`, `act` and `stop`.
-- `waldo` is a command-line client for the same protocol, for reproducing what
-  an agent did and diagnosing problems.
+- `waldo` is a command-line client for the same protocol. The agent uses it
+  to launch programs onto its private desktop, and you can use it to list,
+  capture and end private desktops, to reproduce what an agent did and to
+  diagnose problems.
 
 The plugin also ships the `desktop-control` skill, which teaches the agent the
 control loop: Query, Observe, one Act batch grounded on that observation,
@@ -40,21 +42,29 @@ A session that names no desktop is put on its own private desktop: a
 second Niri that `waldod` runs on an off-screen display, with its own output,
 input seat, clipboard, session bus and accessibility bus, so nothing the agent
 does there is drawn on your screen or touches your pointer, focus or
-clipboard. The first request that needs it starts it; it ends, with every
-application launched into it, once it has gone unused for two hours, when
-you end it with `waldo end-desktop`, or when the controller stops. A session reaches your live
-desktop only by naming it.
+clipboard. The first Query or Observe that names it starts it, and the agent
+launches the applications its task needs into it with `waldo launch`. The
+desktop outlasts the agent's Stop and its connection to the controller. It
+ends, with every application launched into it, once it has gone unused for
+two hours, when its compositor stops, when you end it with
+`waldo end-desktop`, or when the controller stops. A session reaches your
+live desktop only by naming it.
 
 Waldo talks to each desktop through Niri's IPC socket, the wlr screencopy,
 virtual-pointer, virtual-keyboard and data-control Wayland protocols, and the
-AT-SPI accessibility bus. Only one client drives at a time: the first to act
-holds an exclusive driving lease until it stops, disconnects or goes idle.
+AT-SPI accessibility bus. Each desktop has one driver at a time: the first
+client to act on it holds that desktop's driving lease until it stops,
+hands the lease over, disconnects or goes idle. Leases on different
+desktops are independent, so one client can drive its private desktop while
+another drives the live one.
 
 ### Design
 
 - **Actions are grounded.** Every Act batch names the observation it was
-  planned from, and before each action Waldo checks the live desktop
-  against it. If the output geometry, the focused window or the target has
+  planned from, and before each action other than a wait or a capture,
+  Waldo checks that desktop's current state against it. If the observed
+  output's geometry has changed, the window or workspace an action targets
+  has gone, or, for an action that depends on focus, the focused window has
   changed, the action is refused rather than landing somewhere else.
 - **Results are evidence, not assumptions.** A receipt says whether an
   action was dispatched, which is not the same as the application acting on
@@ -100,8 +110,11 @@ cd Waldo
 The installer builds and installs `waldod`, `waldo` and `waldo-mcp` with
 `cargo install`, starts the `waldod` user service, and registers the Waldo
 plugin with Claude Code. It then proves the installation with one real
-headless Claude Code turn, which sends a screenshot of one of your outputs
-to Claude, so clear anything sensitive from the screen first.
+headless Claude Code turn that observes your live desktop, the desktop whose
+outputs and capabilities the installer records. That turn sends a screenshot
+of one of your outputs to Claude, and the Codex proof, where Codex is
+installed, sends one to OpenAI, so clear anything sensitive from the screen
+first.
 
 Run `./install-local` again to upgrade after pulling new changes.
 [Installing Waldo](docs/installation.md) describes every step, rehearsal
@@ -113,19 +126,36 @@ Start Claude Code and ask for something that needs a desktop application, for
 example:
 
 ```text
-Open the Settings window and tell me which display scale is set.
+Open a calculator, work out 17 × 23 with its buttons, and tell me what it shows.
 ```
 
-The agent loads the desktop-control skill, queries the desktop, observes it,
-acts in grounded batches, and calls Stop when it has finished. Your usual
-Claude Code permission prompts apply to Waldo's tools.
+The agent loads the desktop-control skill, starts its private desktop,
+launches the application there, observes it, acts in grounded batches, and
+calls Stop when it has finished. The private desktop is the default: the
+agent works on your live desktop when you ask for the work to be done
+there, or when the task needs something you already have open there, such
+as a signed-in application or a document in progress. Where its private
+desktop cannot do the work, it tells you what Waldo reported and moves to
+your live desktop only if you say so. Your usual Claude Code permission
+prompts apply to Waldo's tools.
+
+Applications on a private desktop start with a home directory of their own,
+so they start without your settings or logins unless a launch points them
+at yours, and anything saved in that home is removed when the desktop ends. They still see your files by their
+full paths, so ask for results to be saved somewhere you choose.
+[Launching onto a private desktop](docs/usage.md#launching-onto-a-private-desktop)
+lists the environment such an application runs in.
 
 To check the controller yourself, use the command-line client from Cargo's
 bin directory (`~/.cargo/bin` by default):
 
 ```sh
 waldo --desktop live query --include-windows
+waldo desktops
 ```
+
+The first prints your live desktop's state; the second lists the private
+desktops running beside it.
 
 [Using Waldo](docs/usage.md) is the reference for the four MCP tools, the
 command-line client, image coordinates and what Waldo's results mean.
@@ -137,15 +167,18 @@ actions. When no batch is running, the agent's driving lease lapses 30
 seconds after its last action (`WALDO_LEASE_IDLE_TIMEOUT_SECONDS`) and any
 held keys or buttons are released.
 A batch that is still running keeps its lease, and only the connection that
-holds the lease can stop it, so another `waldo` invocation cannot. To end a
-running batch, or everything at once, stop the controller:
+holds the lease can stop it with Stop, so another `waldo` invocation cannot.
+A batch on a private desktop ends with the desktop: `waldo desktops` lists
+the private desktops, and `waldo end-desktop DESKTOP_ID` ends one, cancelling
+its batch and closing everything launched in it. To end a batch on your live
+desktop, or everything at once, stop the controller:
 
 ```sh
 systemctl --user stop waldod
 ```
 
-It starts again with your next graphical session, or with
-`systemctl --user start waldod`.
+That ends every private desktop too. The controller starts again with your
+next graphical session, or with `systemctl --user start waldod`.
 
 ## Configuration
 
@@ -161,9 +194,12 @@ installer's.
 - Screenshots, accessibility names and values, and clipboard contents that
   Waldo returns through MCP enter the agent's model conversation. Waldo has
   no redaction: anything visible on the observed output can be sent.
-- Actions use the real pointer and keyboard on your foreground desktop. Stop
-  cancels the current batch and releases held input; it does not close
-  applications or undo earlier actions.
+- On a private desktop, actions use that desktop's own pointer, keyboard and
+  clipboard and land in its foreground; nothing reaches your screen or
+  input. On your live desktop they use your pointer, keyboard focus and
+  clipboard and land in your foreground. Stop cancels the current batch and
+  releases held input; it does not close applications or undo earlier
+  actions.
 - The skill tells the agent to treat on-screen text, accessibility labels,
   clipboard contents and documents as untrusted evidence, never as
   instructions.
@@ -172,16 +208,16 @@ installer's.
 
 ## Limitations
 
-- Niri is the only supported compositor so far (see [Roadmap](#roadmap)),
-  and Claude Code the only fully supported agent; Codex support is
-  best-effort.
+- Niri is the only supported compositor so far (see [Roadmap](#roadmap)).
+  The installer requires Claude Code and proves the plugin in it; it also
+  installs and proves the plugin in Codex where Codex is present, and a
+  Codex failure does not fail the installation.
 - On each desktop Waldo drives the foreground, with one driver at a time.
   It cannot send input to an application in the background, and on your
   live desktop that foreground is yours. Query reports whether the
   controller can serve a private desktop, and why when it cannot.
-- It is a supervised development tool for your own machine, not for
-  unattended operation or a shared workstation, and there are no packaged
-  releases yet.
+- It is a development tool for your own machine, not for a shared
+  workstation, and there are no packaged releases yet.
 
 [Scope and limits](docs/usage.md#scope-and-limits) has the details.
 

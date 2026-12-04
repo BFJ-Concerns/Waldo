@@ -1,7 +1,11 @@
+---
+description: Every runtime and installer setting, with its default and effect, and how the keyboard layout is found
+---
+
 # Configuration
 
-Anything that differs between machines or people is a setting; nothing else
-needs a source edit.
+This page lists the settings Waldo's programs read at run time, how the
+keyboard layout is found, and the settings `./install-local` reads.
 
 ## Runtime settings
 
@@ -26,7 +30,7 @@ launched. Restart `waldod` after changing a value it reads.
 | Setting | Default | Effect |
 | --- | --- | --- |
 | `WALDO_SOCKET_PATH` | `$XDG_RUNTIME_DIR/waldo/controller.sock` | The private controller socket `waldod` serves and both clients connect to. An absolute path; a relative one is refused, and a relative `XDG_RUNTIME_DIR` counts as unset. |
-| `WALDO_LEASE_IDLE_TIMEOUT_SECONDS` | `30` | Seconds after the driver's last action before a driving lease lapses and held input is released. Query and Observe do not count as activity, and a lease is never lapsed while a batch is running. Whole seconds, at least 1; the timeout cannot be disabled. |
+| `WALDO_LEASE_IDLE_TIMEOUT_SECONDS` | `30` | Seconds after the driver's last action on a desktop before that desktop's driving lease lapses and its held input is released. Query and Observe do not count as activity, and a lease is never lapsed while a batch is running. Whole seconds, at least 1; the timeout cannot be disabled. |
 | `WALDO_CLIPBOARD_PASTE_CHORD` | `ctrl+v` | Clipboard-paste key names separated by `+`; whitespace around each name is trimmed and empty names are refused at start-up. Key names use the virtual keyboard vocabulary and are checked against the active layout at paste time; an unavailable key fails without a default-chord fallback. |
 | `WALDO_MODEL_IMAGE_MAX_EDGE` | `2048` | Maximum longest edge in pixels for MCP images. A positive whole number; smaller images are delivered unscaled. Restart the MCP process after changing it. |
 
@@ -45,10 +49,8 @@ environment — `XKB_DEFAULT_LAYOUT`, and optionally `XKB_DEFAULT_VARIANT`,
 unavailable and says why.
 
 Waldo presses the dead key and then the base key; the character arrives
-only where the receiving application composes dead keys. GTK 4 on Wayland
-composes them only with a running input method or
-`GTK_IM_MODULE=gtk-im-context-simple`. Where exact text matters and
-composition is uncertain, use the clipboard-paste route, which delivers
+only where the receiving application composes dead keys, which not every
+application does. Where exact text matters and composition is uncertain, use the clipboard-paste route, which delivers
 the string exactly. The automatic route tries accessibility text
 replacement on the focused element first, then clipboard paste, then the
 keyboard, moving on when a route is unavailable, so its receipt names the
@@ -81,7 +83,7 @@ child so they cannot connect to the live controller.
 | `WALDO_MARKETPLACE_OWNER` | your login name | Owner name given to a marketplace manifest the installer creates. |
 | `WALDO_PLUGIN_HOME` | `${XDG_DATA_HOME:-~/.local/share}/waldo/plugins/waldo` | Where the plugin source is copied for the agents' marketplaces. Each install replaces the directory's contents, so it must be absent, empty or an earlier Waldo plugin copy, and outside the checkout. Its parent directory is the Claude Code marketplace, whose manifest `<parent>/.claude-plugin/marketplace.json` keeps any other plugins it lists. |
 | `WALDO_MARKETPLACE` | `~/.agents/plugins/marketplace.json` | The Codex marketplace file the plugin is registered in; other plugins it lists are kept. |
-| `WALDO_SERVICE_FILE` | `${XDG_CONFIG_HOME:-~/.config}/systemd/user/waldod.service` | Where the user service file is written. It must be named `waldod.service`, since the installer enables and restarts the unit by that name, and be the file the user manager resolves that name to; the installer checks both and stops otherwise. |
+| `WALDO_SERVICE_FILE` | `$XDG_CONFIG_HOME/systemd/user/waldod.service` where `XDG_CONFIG_HOME` is an absolute path, else `~/.config/systemd/user/waldod.service` | Where the user service file is written. It must be named `waldod.service`, since the installer enables and restarts the unit by that name, and be the file the user manager resolves that name to; the installer checks both and stops otherwise. |
 | `WALDO_PROFILE_FILE` | `${XDG_STATE_HOME:-~/.local/state}/waldo/environment.json` | Where the recorded installation environment is written. |
 | `WALDO_CODEX_HOME` | `<install root>/codex` | Rehearsal installs with `codex` present only: the Codex home used for the best-effort Codex proof. |
 | `WALDO_CODEX_AUTH_SOURCE` | `${CODEX_HOME:-~/.codex}/auth.json` | Rehearsal installs with `codex` present only: the existing Codex login linked into that home. |
