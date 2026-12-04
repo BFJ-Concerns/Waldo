@@ -450,6 +450,11 @@ fn normalise(value: &mut Value, observed_desktop: u64) {
         Value::Object(object) => {
             object.remove("request_id");
             object.remove("captured_at_unix_ms");
+            // Sampling runs on each controller's clock. The two runs can
+            // compare different numbers of frames.
+            if let Some(count) = object.get_mut("frames_compared") {
+                *count = Value::Bool(count.as_u64().expect("numeric frame count") > 0);
+            }
             for field in [
                 "driving_session",
                 "previous_session",

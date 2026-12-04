@@ -197,28 +197,63 @@ to the schema.
   what post-action evidence supports. A trustworthy non-visual check, such as
   a file, process state or accessibility value, belongs beside the screenshot
   when one exists.
+- **What the outcome claims.** `application_outcome` reports on the
+  condition the batch declared and on nothing else: its `verification`
+  predicates or, where it has none, the `wait` that is its last action.
+  `completed` means every such predicate held, which shows what the
+  predicates measure and no more: a `frame_changed` that held shows a
+  change, not the intended one. `failed` means every `verification`
+  predicate was false when measured, once, shortly after the last action;
+  the actions ran all the same, so the agent reads the image before sending
+  anything again and waits for an effect that is only late. `inconclusive`
+  means the evidence settles nothing, and is not a failure: it is what a
+  batch that declared no condition returns however well it went, and also
+  the result where the batch stopped before its end, where `frame_state` is
+  `changing`, where no frames could be compared after an action that can
+  change the screen, where the predicates disagreed
+  (`verification_agreement` is `contradictory`), and where they could not
+  be measured, which `completion_error` explains. It is never by itself a
+  reason to send an action again.
 - **What the frame evidence compares.** `completion_evidence.frame_state`
   describes the source the result's observation shows: the cited
   observation's source, or the one the batch's last `capture` action named.
   After a batch holding an action that can change the screen, Act samples
-  that source for a bounded time and compares successive frames: `settled`
-  is a change that then held still, `changing` one still under way when
-  the time ran out, `cursor_only` a change in the pointer's image alone,
-  and `unchanged` no difference between any two frames compared. Where the
-  result shows the cited source, the comparison starts from the cited
-  observation, so `unchanged` means the application's pixels there are as
-  that observation showed them. Where a `capture` made the result show
-  another source, the comparison starts from the first frame taken after
-  the batch: `unchanged` means only that the source held still while Act
-  watched it, `settled` that it was still changing after the batch and has
-  stopped, and neither says what the batch changed there. The agent judges
-  that from the image, from a non-visual check, or from a `frame_changed`
-  verification predicate naming an earlier observation of that same
-  source; one naming an observation of any other source, as the cited
-  observation then is, has the batch refused before anything runs. A batch of only
-  waits, clipboard actions and captures is given one frame, and
-  `unchanged` there reports that nothing was compared. In no case does
-  `unchanged` show that the application finished.
+  that source for a bounded time and compares successive frames, and
+  `frames_compared` counts the comparisons: `settled` is a change that then
+  held still, `changing` one still under way when the time ran out,
+  `cursor_only` a change in the pointer's image alone, and `unchanged` no
+  difference between any two frames compared. Where `frames_compared` is 0,
+  `unchanged` reports that nothing was compared: a batch of only waits,
+  clipboard actions and captures is given one frame, a result may carry no
+  observation, and the first frame of a newly captured source can take all
+  the sampling time. Where the result shows the cited source, the
+  comparison starts from the cited observation, so `unchanged` means the
+  application's pixels there were, at each sample, as that observation
+  showed them: the batch changed nothing visible, its effect has yet to
+  appear, or its effect came and went between samples. Where a `capture`
+  made the result show another source, the comparison starts from the first
+  frame taken after the batch: `unchanged` means only that the source held
+  still while Act watched it, `settled` that it was still changing after
+  the batch and has stopped, and neither says what the batch changed there.
+  The agent judges that from the image, from a non-visual check, or from a
+  `frame_changed` verification predicate naming an earlier observation of
+  that same source. In no case does `unchanged` show that the application
+  finished, or that nothing happened.
+- **Frame predicates.** A `frame_changed` predicate compares frames of its
+  own, apart from `frame_state`, and like it does not count a change in the
+  pointer's image alone. In `verification` it compares the result's
+  observation with the one its `from` names, which must be of the source
+  the result will show. In a `wait` it captures the source of the
+  observation its `from` names, whichever that is, until the application's
+  pixels differ or the timeout passes, and the wait's receipt carries the
+  result as `predicate_result`. So a batch of waits and captures alone can
+  show a change through one although its `frame_state` compared nothing. A
+  `from` that cannot serve has the batch refused before anything runs: with
+  `invalid_request` where a verification names an observation of another
+  source, as the cited observation is once a `capture` names a different
+  one, and with `stale_observation` where the controller holds no such
+  observation for the connection on the batch's desktop, because it was
+  taken on another desktop or is no longer kept.
 - **Clipboard reads.** A `clipboard_read` receipt carries the bytes it read
   as base64 in `output.data_base64` and, for a text type, the decoded string
   in `output.text` as well, which the agent reads where it is present. Text

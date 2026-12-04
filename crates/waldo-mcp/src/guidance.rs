@@ -98,6 +98,12 @@ pub(crate) const SKILL_FILES: &[(&str, &str)] = &[
         ),
     ),
     (
+        "references/outcome-and-frame-evidence.md",
+        include_str!(
+            "../../../plugins/waldo/skills/desktop-control/references/outcome-and-frame-evidence.md"
+        ),
+    ),
+    (
         "references/private-desktop-cannot-serve.md",
         include_str!(
             "../../../plugins/waldo/skills/desktop-control/references/private-desktop-cannot-serve.md"
