@@ -5,11 +5,11 @@
 Waldo lets a coding agent see and use graphical applications on a Niri
 Wayland machine. With Waldo installed, a Claude Code session works on a
 private desktop of its own beside your session, launching the applications
-its task needs there, or, when you tell it to, on your live desktop. On
-either it can take screenshots of outputs and windows, read an
-application's accessibility tree, and drive the pointer, keyboard,
-clipboard, windows and workspaces — then check what actually happened
-before it carries on.
+its task needs there, or on your live desktop when you ask for that or the
+task needs something you already have open there. On either it can take
+screenshots of outputs and windows, read an application's accessibility
+tree, and drive the pointer, keyboard, clipboard, windows and workspaces —
+then check what actually happened before it carries on.
 
 ![Claude Code asks Waldo to rename a folder in the Files app, then confirms the new name on screen and on disk](docs/images/demo.gif)
 
@@ -132,8 +132,11 @@ Open a calculator, work out 17 × 23 with its buttons, and tell me what it shows
 The agent loads the desktop-control skill, starts its private desktop,
 launches the application there, observes it, acts in grounded batches, and
 calls Stop when it has finished. The private desktop is the default: the
-agent works on your live desktop only when you tell it to, in your request
-or in an instruction you have given it. Your usual Claude Code permission
+agent works on your live desktop when you ask for the work to be done
+there, or when the task needs something you already have open there, such
+as a signed-in application or a document in progress. Where its private
+desktop cannot do the work, it tells you what Waldo reported and moves to
+your live desktop only if you say so. Your usual Claude Code permission
 prompts apply to Waldo's tools.
 
 Applications on a private desktop start with a home directory of their own,

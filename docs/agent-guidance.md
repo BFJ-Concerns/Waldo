@@ -17,11 +17,15 @@ skill's JSON examples to the schema.
   desktop; `{"type":"existing","desktop_id":N}` for one Query listed. Act
   names none and runs on the desktop its observation was taken on.
   Identifiers belong to the desktop that reported them.
-- **The live desktop needs the operator's word.** The private desktop is
-  the default. The agent works on the live desktop only on the operator's
-  word: a request that puts the work there, a standing instruction, or an
-  answer when the agent asks. Input there takes over the operator's own
-  pointer, keyboard focus and clipboard.
+- **When the live desktop is used.** The private desktop is the default.
+  The agent chooses the live desktop when the task needs something the
+  operator already has open there, such as a window, a signed-in
+  application or a document in progress, which a private desktop cannot
+  reach, or when the operator has asked for the work to be done there.
+  Where a private desktop cannot do the work, the task moves to the live
+  desktop only on the operator's word: a request that puts the work there,
+  a standing instruction, or an answer when the agent asks. Input there
+  takes over the operator's own pointer, keyboard focus and clipboard.
 - **A private desktop outlasts its connection.** Stop leaves it open, and so
   does the end of the connection that started it. An agent whose connection
   was replaced mid-task (the MCP server opens a new one after a connection
@@ -43,11 +47,14 @@ skill's JSON examples to the schema.
   starts, and removed with everything in it when the desktop ends. The
   agent reaches the operator's files by their full paths, saves anything
   that must outlast the desktop outside that home, and expects each
-  application to start with none of the operator's settings or logins. An
-  application reaches them only where its launch command names the
-  operator's own profile or settings directory, and an instance of the
-  operator's that already uses that profile may then take the launch and
-  open nothing on the private desktop, as the item above describes.
+  application to start with none of the operator's settings or logins
+  where it looks for them under `HOME` or the XDG directories. Only the
+  variables [Launching onto a private desktop](usage.md#launching-onto-a-private-desktop)
+  lists are changed: a launch command that names the operator's own
+  profile or settings directory, or a variable inherited from the agent's
+  shell that names one, still leads the application to it, and an instance
+  of the operator's already using that profile may then take the launch
+  and open nothing on the private desktop, as the item above describes.
 - **The windows of a launched program.** A window's `pid` in Query is the
   process Niri reports for the window, which need not be the process the
   agent launched; Waldo passes on Niri's value unchanged. So the agent
