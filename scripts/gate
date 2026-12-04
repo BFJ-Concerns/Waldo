@@ -157,6 +157,8 @@ test_live_session() {
         "$niri" -p waldo-virtual-keyboard --test live_session
     test_with_prerequisites live_modifier_cleanup_reports_no_limitation_on_a_healthy_connection \
         "$niri" -p waldo-virtual-keyboard --test live_session
+    test_with_prerequisites release_tests::live_dispatch_honours_refusal_and_recovers_the_keymap \
+        "$niri" -p waldo-virtual-keyboard --lib
     test_with_prerequisites release_tests::live_release_flush_failure_is_reported_by_explicit_cleanup \
         "$niri" -p waldo-virtual-keyboard --lib
     test_with_prerequisites accessibility_backend_connects_to_the_live_session_bus \
@@ -333,6 +335,8 @@ test_private_desktops() {
         "$runtime" -p waldo-clipboard --test private_desktop
     test_with_prerequisites executor::tests::a_paste_replaced_after_publication_sends_no_keys_and_leaves_the_new_owner \
         "$runtime" -p waldo-service --lib
+    test_with_prerequisites executor::tests::text_dispatch_refuses_when_focus_moves_within_the_window \
+        "$gtk_runtime" -p waldo-service --lib
     test_with_prerequisites tests::snapshot_reads_a_gtk_offer_within_its_deadline \
         "$gtk_runtime" -p waldo-clipboard --lib
     test_with_prerequisites failed_start_removes_its_runtime_directory \

@@ -135,7 +135,9 @@ impl Device {
 
     /// Reads any events the compositor has sent since the last call and
     /// returns a keymap the seat reported in the meantime.
-    pub(crate) fn poll_keymap(&mut self) -> Result<Option<String>, ProtocolError> {
+    pub(crate) fn poll_keymap(
+        &mut self,
+    ) -> Result<Option<Result<String, ProtocolError>>, ProtocolError> {
         self.connection.flush().map_err(|error| {
             ProtocolError::backend_failure(format!("flush Wayland connection: {error}"), true)
         })?;
@@ -159,7 +161,7 @@ impl Device {
             .map_err(|error| {
                 ProtocolError::backend_failure(format!("dispatch Wayland events: {error}"), true)
             })?;
-        self.state.pending_keymap.take().transpose()
+        Ok(self.state.pending_keymap.take())
     }
 
     pub(crate) fn key(&self, keycode: u32, pressed: bool) {
@@ -172,6 +174,11 @@ impl Device {
 
     pub(crate) fn modifiers(&self, depressed: u32, latched: u32, locked: u32, group: u32) {
         self.keyboard.modifiers(depressed, latched, locked, group);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_keymap_for_test(&mut self, text: String) {
+        self.state.pending_keymap = Some(Ok(text));
     }
 
     #[cfg(test)]

@@ -6,7 +6,7 @@ use std::{
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
-        mpsc::{Receiver, Sender, SyncSender, channel, sync_channel},
+        mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel},
     },
     thread,
     time::{Duration, Instant},
@@ -260,15 +260,17 @@ enum DataControlDevice {
 
 /// Empties the clipboard on `seat`, so that it offers nothing.
 pub(crate) fn clear(seat: &Seat) -> Result<(), ProtocolError> {
-    clear_if(seat, |_| Ok(true))
+    clear_if(seat, None, |_| Ok(true))
 }
 
-pub(crate) fn clear_if(
+fn clear_if(
     seat: &Seat,
+    cancellation: Option<&ExecutionToken>,
     before_claim: impl FnOnce(Instant) -> Result<bool, ProtocolError>,
 ) -> Result<(), ProtocolError> {
     let deadline = Instant::now() + SNAPSHOT_TIMEOUT;
-    let (mut discovered, device) = open_device(seat, deadline, "open clipboard to clear it", None)?;
+    let (mut discovered, device) =
+        open_device(seat, deadline, "open clipboard to clear it", cancellation)?;
     if !before_claim(deadline)? {
         return Ok(());
     }
@@ -465,19 +467,44 @@ pub(crate) fn publish(
     seat: &Seat,
     representations: Vec<(String, Vec<u8>)>,
 ) -> Result<Publication, ProtocolError> {
-    publish_offer(seat, representations, false, |_| Ok(true))?
+    publish_offer(seat, representations, false, None, |_| Ok(true))?
         .ok_or_else(|| ProtocolError::internal("unguarded clipboard publication was skipped"))
 }
 
-/// Restores an offer only if the temporary source still owns the clipboard.
-pub(crate) fn publish_if_owned(
+/// Restores the previous offer only while the temporary source still owns
+/// the clipboard. A failed acknowledgement leaves the change uncertain.
+pub(crate) fn restore_if_owned(
     seat: &Seat,
-    representations: Representations,
-    owner: Publication,
-) -> Result<Option<Publication>, ProtocolError> {
-    publish_offer(seat, representations, false, move |deadline| {
-        owner.owns_selection(deadline)
-    })
+    representations: &[(String, Vec<u8>)],
+    owner: &Publication,
+    cancellation: Option<&ExecutionToken>,
+) -> Result<Option<Publication>, (ProtocolError, bool)> {
+    if owner.selection_lost() {
+        return Ok(None);
+    }
+    let attempted = Arc::new(AtomicBool::new(false));
+    let mark = Arc::clone(&attempted);
+    let owner = owner.clone();
+    let claim_cancellation = cancellation.cloned();
+    let before_claim = move |deadline| {
+        let owned = owner.owns_selection(deadline, claim_cancellation.as_ref())?;
+        require_not_cancelled(claim_cancellation.as_ref())?;
+        require_deadline(deadline, "restore the clipboard")?;
+        mark.store(owned, Ordering::Release);
+        Ok(owned)
+    };
+    let result = if representations.is_empty() {
+        clear_if(seat, cancellation, before_claim).map(|()| None)
+    } else {
+        publish_offer(
+            seat,
+            representations.to_vec(),
+            false,
+            cancellation,
+            before_claim,
+        )
+    };
+    result.map_err(|error| (error, attempted.load(Ordering::Acquire)))
 }
 
 /// Serves every reader while the paste holds its publication handle.
@@ -489,13 +516,20 @@ pub(crate) fn publish_temporary(
 ) -> Result<Publication, (ProtocolError, bool)> {
     let attempted = Arc::new(AtomicBool::new(false));
     let marking = Arc::clone(&attempted);
-    let cancellation = cancellation.clone();
-    publish_offer(seat, representations, true, move |deadline| {
-        selection.confirm(deadline, &cancellation)?;
-        require_not_cancelled(Some(&cancellation))?;
-        marking.store(true, Ordering::Release);
-        Ok(true)
-    })
+    let claim_cancellation = cancellation.clone();
+    publish_offer(
+        seat,
+        representations,
+        true,
+        Some(cancellation),
+        move |deadline| {
+            selection.confirm(deadline, &claim_cancellation)?;
+            require_deadline(deadline, "publish temporary clipboard offer")?;
+            require_not_cancelled(Some(&claim_cancellation))?;
+            marking.store(true, Ordering::Release);
+            Ok(true)
+        },
+    )
     .and_then(|publication| {
         publication.ok_or_else(|| ProtocolError::internal("temporary publication was skipped"))
     })
@@ -506,14 +540,17 @@ fn publish_offer(
     seat: &Seat,
     representations: Representations,
     temporary: bool,
+    cancellation: Option<&ExecutionToken>,
     before_claim: impl FnOnce(Instant) -> Result<bool, ProtocolError> + Send + 'static,
 ) -> Result<Option<Publication>, ProtocolError> {
     let seat = seat.clone();
+    let cancellation = cancellation.cloned();
     let (probe_tx, probe_rx) = channel();
     let publication = Publication {
         failure: Arc::new(Mutex::new(None)),
         transferred: Arc::new(AtomicBool::new(false)),
         selection_lost: Arc::new(AtomicBool::new(false)),
+        worker_ended: Arc::new(AtomicBool::new(false)),
         scope: temporary.then(|| Arc::new(())),
         probe: temporary.then_some(probe_tx),
     };
@@ -521,6 +558,7 @@ fn publish_offer(
     let failure = Arc::clone(&publication.failure);
     let transferred = Arc::clone(&publication.transferred);
     let selection_lost = Arc::clone(&publication.selection_lost);
+    let worker_ended = Arc::clone(&publication.worker_ended);
     let claimed = coordinate_publication(
         SNAPSHOT_TIMEOUT,
         move |deadline| {
@@ -534,6 +572,7 @@ fn publish_offer(
                 },
                 deadline,
                 temporary,
+                cancellation.as_ref(),
                 before_claim,
             )
         },
@@ -545,6 +584,7 @@ fn publish_offer(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
             }
+            worker_ended.store(true, Ordering::Release);
         },
     )?;
     Ok(claimed.then_some(publication))
@@ -627,12 +667,13 @@ pub(crate) struct Publication {
     scope: Option<Arc<()>>,
     selection_lost: Arc<AtomicBool>,
     probe: Option<Sender<OwnershipProbe>>,
+    worker_ended: Arc<AtomicBool>,
 }
 
-#[derive(Debug)]
 struct OwnershipProbe {
     deadline: Instant,
     answer: SyncSender<Result<bool, ProtocolError>>,
+    cancellation: Option<ExecutionToken>,
 }
 
 impl Publication {
@@ -650,22 +691,49 @@ impl Publication {
 
     /// Synchronises with the compositor on the source's connection, so
     /// a cancellation queued at the worker is observed before dispatch.
-    pub(crate) fn owns_selection(&self, deadline: Instant) -> Result<bool, ProtocolError> {
-        let lost = || self.selection_lost.load(Ordering::Acquire);
-        if lost() {
+    fn owns_selection(
+        &self,
+        deadline: Instant,
+        cancellation: Option<&ExecutionToken>,
+    ) -> Result<bool, ProtocolError> {
+        require_not_cancelled(cancellation)?;
+        if self.selection_lost() {
             return Ok(false);
         }
         let probe = self.probe.as_ref().ok_or_else(|| {
             ProtocolError::internal("clipboard ownership check requires a temporary publication")
         })?;
         let (answer, result) = sync_channel(1);
-        if probe.send(OwnershipProbe { deadline, answer }).is_ok()
-            && let Ok(result) =
-                result.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        if probe
+            .send(OwnershipProbe {
+                deadline,
+                answer,
+                cancellation: cancellation.cloned(),
+            })
+            .is_ok()
         {
-            return if lost() { Ok(false) } else { result };
+            loop {
+                require_not_cancelled(cancellation)?;
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let wait = if cancellation.is_some() {
+                    remaining.min(Duration::from_millis(50))
+                } else {
+                    remaining
+                };
+                match result.recv_timeout(wait) {
+                    Ok(result) => {
+                        return if self.selection_lost() {
+                            Ok(false)
+                        } else {
+                            result
+                        };
+                    }
+                    Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+                    Err(_) => break,
+                }
+            }
         }
-        if lost() {
+        if self.selection_lost() {
             return Ok(false);
         }
         Err(self.failure().unwrap_or_else(|| {
@@ -676,21 +744,48 @@ impl Publication {
         }))
     }
 
-    pub(crate) fn confirm_temporary(&self) -> Result<(), ProtocolError> {
-        if self.owns_selection(Instant::now() + SNAPSHOT_TIMEOUT)? {
-            if let Some(error) = self.failure() {
-                return Err(error);
-            }
-            return Ok(());
+    fn selection_lost(&self) -> bool {
+        self.selection_lost.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn ownership_unrecoverable(&self) -> bool {
+        self.worker_ended.load(Ordering::Acquire) && !self.selection_lost()
+    }
+
+    pub(crate) fn confirm_temporary(
+        &self,
+        cancellation: &ExecutionToken,
+    ) -> Result<(), ProtocolError> {
+        if !self.owns_selection(Instant::now() + SNAPSHOT_TIMEOUT, Some(cancellation))? {
+            return Err(offer_replaced());
         }
-        Err(ProtocolError::backend_failure(
-            "clipboard ownership changed before paste dispatch",
-            true,
-        ))
+        self.check_temporary()
+    }
+
+    pub(crate) fn check_temporary(&self) -> Result<(), ProtocolError> {
+        if self.selection_lost() {
+            return Err(offer_replaced());
+        }
+        if let Some(error) = self.failure() {
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub(crate) fn is_temporary(&self) -> bool {
         self.scope.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replaced_for_test() -> Self {
+        Self {
+            failure: Arc::default(),
+            transferred: Arc::default(),
+            scope: Some(Arc::new(())),
+            selection_lost: Arc::new(AtomicBool::new(true)),
+            probe: None,
+            worker_ended: Arc::new(AtomicBool::new(true)),
+        }
     }
 
     #[cfg(test)]
@@ -701,8 +796,13 @@ impl Publication {
             scope: None,
             selection_lost: Arc::default(),
             probe: None,
+            worker_ended: Arc::new(AtomicBool::new(true)),
         }
     }
+}
+
+fn offer_replaced() -> ProtocolError {
+    ProtocolError::backend_failure("clipboard ownership changed before paste dispatch", true)
 }
 
 fn serve_owned_publication(
@@ -731,10 +831,11 @@ fn serve_owned_publication(
         {
             return Ok(());
         }
+        discovered.require_live_device("serve ordered clipboard publication")?;
         if let Ok(probe) = probes.try_recv() {
             let operation = "confirm ownership of the temporary clipboard offer";
             let result = discovered
-                .roundtrip(probe.deadline, operation, None)
+                .roundtrip(probe.deadline, operation, probe.cancellation.as_ref())
                 .and_then(|()| discovered.require_live_device(operation))
                 .map(|()| !discovered.state.publication_cancelled);
             let _ = probe.answer.send(result);
@@ -813,6 +914,7 @@ fn prepare_publication(
     state: OfferState,
     deadline: Instant,
     temporary: bool,
+    cancellation: Option<&ExecutionToken>,
     before_claim: impl FnOnce(Instant) -> Result<bool, ProtocolError>,
 ) -> Result<Option<Discovered>, ProtocolError> {
     let mut discovered = discover(
@@ -820,7 +922,7 @@ fn prepare_publication(
         state,
         deadline,
         "for clipboard publication",
-        None,
+        cancellation,
     )?;
     let seat_name = &seat.name;
     let seat = discovered.seat(seat_name).ok_or_else(|| {
@@ -1464,6 +1566,41 @@ mod tests {
         fn drop(&mut self) {
             self.0.store(false, Ordering::Release);
         }
+    }
+
+    #[test]
+    fn stop_interrupts_an_unanswered_ownership_probe() {
+        let mut controller = waldo_controller::Controller::new(Duration::from_secs(30));
+        let connection = controller.connect();
+        let authority = controller
+            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
+            .unwrap();
+        let cancellation = authority.cancellation();
+        let (probe, probes) = super::channel();
+        let publication = super::Publication {
+            failure: Arc::default(),
+            transferred: Arc::default(),
+            scope: Some(Arc::new(())),
+            selection_lost: Arc::default(),
+            probe: Some(probe),
+            worker_ended: Arc::default(),
+        };
+        thread::scope(|scope| {
+            let (finished, result) = super::sync_channel(1);
+            scope.spawn(move || {
+                finished
+                    .send(publication.confirm_temporary(cancellation))
+                    .unwrap();
+            });
+            let waiting = probes.recv_timeout(Duration::from_secs(1)).unwrap();
+            cancellation.cancel();
+            assert!(waiting.cancellation.as_ref().unwrap().is_cancelled());
+            let failure = result
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(failure.code, waldo_protocol::ErrorCode::Cancelled);
+        });
     }
 
     #[test]

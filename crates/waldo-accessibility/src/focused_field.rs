@@ -42,7 +42,6 @@ pub(crate) async fn read_place(
     connection: &Connection,
     element: &ObservedElement,
 ) -> Result<FieldPlace, PlaceUnread> {
-    let unread = |_| PlaceUnread::NoPlace(UNREADABLE);
     let accessible = text_proxy(connection, &element.key, ACCESSIBLE)
         .await
         .ok_or(PlaceUnread::NoPlace(UNREADABLE))?;
@@ -63,6 +62,22 @@ pub(crate) async fn read_place(
     } else {
         read_whole_text(&text, characters).await
     };
+    let place = read_offsets(&text, characters).await;
+    require_focus(connection, element).await?;
+    let (start, end) = place?;
+    Ok(FieldPlace {
+        start,
+        end,
+        characters,
+        password,
+        text: value,
+    })
+}
+
+pub(crate) async fn require_focus(
+    connection: &Connection,
+    element: &ObservedElement,
+) -> Result<(), PlaceUnread> {
     match focus_held(connection, element).await {
         Some(true) => {}
         Some(false) => {
@@ -72,6 +87,14 @@ pub(crate) async fn read_place(
         }
         None => return Err(PlaceUnread::FocusUnknown),
     }
+    Ok(())
+}
+
+fn unread(_: zbus::Error) -> PlaceUnread {
+    PlaceUnread::NoPlace(UNREADABLE)
+}
+
+async fn read_offsets(text: &Proxy<'_>, characters: i32) -> Result<(i32, i32), PlaceUnread> {
     let (start, end) = match text
         .call::<_, _, i32>("GetNSelections", &())
         .await
@@ -91,13 +114,7 @@ pub(crate) async fn read_place(
     if !(0 <= start && start <= end && end <= characters) {
         return Err(PlaceUnread::NoPlace(UNPLACED));
     }
-    Ok(FieldPlace {
-        start,
-        end,
-        characters,
-        password,
-        text: value,
-    })
+    Ok((start, end))
 }
 
 const UNPLACED: &str = "the focused field's caret or selection lies outside its text";
@@ -106,10 +123,6 @@ const UNPLACED: &str = "the focused field's caret or selection lies outside its 
 /// with, in a window that is active; `None` where that could not be read.
 pub(crate) async fn focus_held(connection: &Connection, element: &ObservedElement) -> Option<bool> {
     let accessible = text_proxy(connection, &element.key, ACCESSIBLE).await?;
-    let states: StateSet = accessible.call("GetState", &()).await.ok()?;
-    if !states.contains(State::Focused) {
-        return Some(false);
-    }
     if let Some(expected_id) = &element.accessible_id
         && accessible
             .get_property::<String>("AccessibleId")
@@ -121,7 +134,11 @@ pub(crate) async fn focus_held(connection: &Connection, element: &ObservedElemen
     }
     let window = text_proxy(connection, &element.window_root, ACCESSIBLE).await?;
     let states: StateSet = window.call("GetState", &()).await.ok()?;
-    Some(states.contains(State::Active))
+    if !states.contains(State::Active) {
+        return Some(false);
+    }
+    let states: StateSet = accessible.call("GetState", &()).await.ok()?;
+    Some(states.contains(State::Focused))
 }
 
 /// A proxy for `interface` on `key` that reads every property afresh.
