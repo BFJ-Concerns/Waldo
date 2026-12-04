@@ -383,6 +383,7 @@ pub(crate) fn capture_frame(
         None => capturer.capture_application_output(&output.name),
     }
     .map_err(|error| ProtocolError::backend_failure(error.to_string(), true))?;
+    check_capture_cancellation(cancellation)?;
 
     Ok(CapturedFrame {
         focused_window,

@@ -372,6 +372,9 @@ mod tests {
             "rampant_badger",
             "rampant-badger-hill",
             "rampant-",
+            "-badger",
+            "rampant1-badger",
+            "rampant-badger1",
         ] {
             let message = value.parse::<DesktopId>().unwrap_err().to_string();
             assert!(
