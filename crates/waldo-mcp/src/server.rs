@@ -23,12 +23,13 @@ use crate::{
     jsonrpc::{
         INVALID_REQUEST, JsonRpcMessage, METHOD_NOT_FOUND, RpcFailure, parse_message, rpc_error,
     },
+    resources,
     result::{tool_failure, tool_response},
     revision::{
         Era, Handshake, check_modern_request, discover, discovery_needs_metadata,
         no_revision_established,
     },
-    tools::{Tool, ToolCall, check_list_params, tools},
+    tools::{Tool, ToolCall, tools},
 };
 
 /// One MCP process and its persistent connection to the session controller.
@@ -219,7 +220,13 @@ impl McpServer {
                 "initialize" => return Answer::Now(handshake.initialize(params)),
                 "ping" => return Answer::Now(Ok(json!({}))),
                 "server/discover" => return Answer::Now(Err(discovery_needs_metadata())),
-                "tools/list" | "tools/call" if !handshake.is_established() => {
+                "tools/list"
+                | "tools/call"
+                | "resources/list"
+                | "resources/templates/list"
+                | "resources/read"
+                    if !handshake.is_established() =>
+                {
                     return Answer::Now(Err(no_revision_established()));
                 }
                 _ => {}
@@ -231,6 +238,13 @@ impl McpServer {
                 check_list_params(params)
                     .map(|()| era.complete(era.cacheable(json!({ "tools": tools() })))),
             ),
+            "resources/list" => {
+                Answer::Now(check_list_params(params).map(|()| resources::list(era)))
+            }
+            "resources/templates/list" => {
+                Answer::Now(check_list_params(params).map(|()| resources::templates(era)))
+            }
+            "resources/read" => Answer::Now(resources::read(era, params)),
             "tools/call" => match ToolCall::from_params(params) {
                 Ok(call) => Answer::Call(call),
                 Err(failure) => Answer::Now(Err(failure)),
@@ -373,6 +387,19 @@ fn decode_tool_arguments<T: serde::de::DeserializeOwned>(
         ),
         retryable: false,
     })
+}
+
+/// Checks a listing's parameters. Every listing is served whole in one
+/// page, so the server never issues a cursor and none it is sent is valid.
+fn check_list_params(params: Option<&Value>) -> Result<(), RpcFailure> {
+    match params {
+        None => Ok(()),
+        Some(Value::Object(params)) if params.contains_key("cursor") => Err(
+            RpcFailure::invalid_params("every listing is served whole, so no cursor is valid"),
+        ),
+        Some(Value::Object(_)) => Ok(()),
+        Some(_) => Err(RpcFailure::invalid_params("params must be an object")),
+    }
 }
 
 /// How long responses made before stdin closed may take to reach a client
@@ -540,12 +567,14 @@ mod tests {
             json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
             json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
             json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "stop"}}),
+            json!({"jsonrpc": "2.0", "id": 10, "method": "resources/list"}),
             initialize(4),
             json!({"jsonrpc": "2.0", "id": 5, "method": "tools/list"}),
             initialized(),
             initialize(6),
             json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}),
-            json!({"jsonrpc": "2.0", "id": 8, "method": "resources/list"}),
+            json!({"jsonrpc": "2.0", "id": 8, "method": "prompts/list"}),
+            json!({"jsonrpc": "2.0", "id": 9, "method": "resources/read", "params": {"uri": "skill://desktop-control/SKILL.md"}}),
         ])
         .await;
         let outcome = |id: u64| {
@@ -559,12 +588,14 @@ mod tests {
         assert_eq!(outcome(1), 0);
         assert_eq!(outcome(2), -32602);
         assert_eq!(outcome(3), -32602);
+        assert_eq!(outcome(10), -32602);
         assert_eq!(outcome(4), 0);
         assert_eq!(outcome(5), -32602);
         assert_eq!(outcome(6), -32600);
         assert_eq!(outcome(7), 0);
         assert_eq!(outcome(8), -32601);
-        assert_eq!(responses.len(), 8, "{responses:?}");
+        assert_eq!(outcome(9), 0);
+        assert_eq!(responses.len(), 10, "{responses:?}");
     }
 
     #[tokio::test]
@@ -639,5 +670,17 @@ mod tests {
         assert_eq!(response["error"]["code"], -32600);
         assert!(response.get("result").is_none());
         task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_listing_takes_no_cursor_and_object_params_only() {
+        assert!(super::check_list_params(None).is_ok());
+        assert!(super::check_list_params(Some(&json!({"_meta": {}}))).is_ok());
+        for params in [json!({"cursor": "next"}), json!("invalid"), json!([1])] {
+            assert_eq!(
+                super::check_list_params(Some(&params)).unwrap_err().code,
+                -32602
+            );
+        }
     }
 }

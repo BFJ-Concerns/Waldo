@@ -42,6 +42,24 @@ pub(crate) const SERVER_INSTRUCTIONS: &str = concat!(
 /// to cut text of this length short.
 pub(crate) const INSTRUCTIONS_ROOM: usize = 2048;
 
+// The binary does not build with instructions longer than their room.
+const _: () = assert!(char_count(SERVER_INSTRUCTIONS) <= INSTRUCTIONS_ROOM);
+
+/// The characters in a UTF-8 text: every byte but a continuation byte
+/// starts one.
+const fn char_count(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut count = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] & 0xC0 != 0x80 {
+            count += 1;
+        }
+        index += 1;
+    }
+    count
+}
+
 /// The desktop-control skill as the plugin ships it, byte for byte.
 pub(crate) const SKILL: &str =
     include_str!("../../../plugins/waldo/skills/desktop-control/SKILL.md");

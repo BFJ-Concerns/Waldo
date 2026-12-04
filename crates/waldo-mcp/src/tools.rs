@@ -64,21 +64,6 @@ impl ToolCall {
     }
 }
 
-/// Checks `tools/list` parameters. Every tool is listed in one page, so the
-/// server never issues a cursor and none it is sent is valid.
-pub(crate) fn check_list_params(params: Option<&Value>) -> Result<(), RpcFailure> {
-    match params {
-        None => Ok(()),
-        Some(Value::Object(params)) if params.contains_key("cursor") => Err(
-            RpcFailure::invalid_params("tools/list lists every tool at once and issues no cursor"),
-        ),
-        Some(Value::Object(_)) => Ok(()),
-        Some(_) => Err(RpcFailure::invalid_params(
-            "tools/list params must be an object",
-        )),
-    }
-}
-
 #[derive(Debug, Serialize)]
 pub(crate) struct ToolResult {
     pub content: Vec<Value>,
@@ -151,7 +136,7 @@ fn tool<T: JsonSchema>(
 mod tests {
     use serde_json::json;
 
-    use super::{Tool, ToolCall, check_list_params, tools};
+    use super::{Tool, ToolCall, tools};
 
     #[test]
     fn tool_list_exposes_the_four_operations_and_risk_hints() {
@@ -208,15 +193,6 @@ mod tests {
                 -32602,
                 "{params:?}"
             );
-        }
-    }
-
-    #[test]
-    fn a_listing_takes_no_cursor_and_object_params_only() {
-        assert!(check_list_params(None).is_ok());
-        assert!(check_list_params(Some(&json!({"_meta": {}}))).is_ok());
-        for params in [json!({"cursor": "next"}), json!("invalid"), json!([1])] {
-            assert_eq!(check_list_params(Some(&params)).unwrap_err().code, -32602);
         }
     }
 }

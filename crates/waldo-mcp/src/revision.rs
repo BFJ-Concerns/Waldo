@@ -11,8 +11,8 @@
 use serde_json::{Map, Value, json};
 
 use crate::{
-    jsonrpc::{INVALID_REQUEST, RpcFailure},
     guidance::SERVER_INSTRUCTIONS,
+    jsonrpc::{INVALID_REQUEST, RpcFailure},
 };
 
 /// The revision that carries version and capabilities on every request.
@@ -138,7 +138,7 @@ pub(crate) fn discovery_needs_metadata() -> RpcFailure {
 pub(crate) fn discover() -> Value {
     Era::Modern.complete(Era::Modern.cacheable(json!({
         "supportedVersions": [MODERN_PROTOCOL_VERSION],
-        "capabilities": { "tools": {} },
+        "capabilities": { "tools": {}, "resources": {} },
         "instructions": SERVER_INSTRUCTIONS,
     })))
 }
@@ -194,7 +194,7 @@ impl Handshake {
         *self = Self::Answered;
         Ok(json!({
             "protocolVersion": protocol_version,
-            "capabilities": { "tools": {} },
+            "capabilities": { "tools": {}, "resources": {} },
             "serverInfo": server_info(),
             "instructions": SERVER_INSTRUCTIONS
         }))
@@ -371,7 +371,10 @@ mod tests {
         let discovered = discover();
         assert_eq!(discovered["resultType"], "complete");
         assert_eq!(discovered["supportedVersions"], json!(["2026-07-28"]));
-        assert_eq!(discovered["capabilities"], json!({"tools": {}}));
+        assert_eq!(
+            discovered["capabilities"],
+            json!({"tools": {}, "resources": {}})
+        );
         assert_eq!(discovered["cacheScope"], "public");
         assert!(discovered["ttlMs"].as_u64().is_some());
         assert_eq!(
