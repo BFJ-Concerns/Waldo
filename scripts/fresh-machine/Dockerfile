@@ -3,7 +3,7 @@
 # `fresh-machine build` builds the `image` stage into a directory and the
 # `tools` stage as the local image that boots and reads the guest's disks.
 
-# qemu and the ext4 tools, so the host needs only Docker and /dev/kvm.
+# QEMU and the ext4 tools stay in the tools image.
 FROM archlinux:base AS tools
 RUN pacman -Syu --noconfirm --needed qemu-base e2fsprogs \
     && pacman -Scc --noconfirm

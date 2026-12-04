@@ -8,8 +8,8 @@ login, lets one headless Claude Code turn work in the Niri session, and
 reads the transcript and the end-state record back once the machine has
 powered off. `read` copies anything else out of a stopped run's disk.
 
-Everything runs through Docker, so a headless build machine needs only
-Docker and /dev/kvm.
+The disk tools and guest run in Docker. The launcher needs Python 3,
+Docker and /dev/kvm, with Git on the host for --revision.
 """
 
 import argparse
@@ -302,20 +302,39 @@ def settle_command(image, run_dir):
     only frees its blocks, so the check after the removal discards every
     free block, which in a raw disk file punches a hole that reads as zeros."""
     work = shlex.quote(str(run_dir / SETTLE_RAW))
-    # A login file the guest already removed is not there to remove.
-    scrub = "\n".join(
-        f"debugfs -w -R {shlex.quote('rm ' + debugfs_argument(path))} {work} "
-        ">/dev/null 2>&1 || true"
-        for path in GUEST_LOGIN_FILES)
+    scrub = "\n".join(scrub_login(path, work) for path in GUEST_LOGIN_FILES)
     script = f"""
 set -e
+umask 077
 qemu-img convert -O raw {shlex.quote(str(run_dir / 'disk.qcow2'))} {work}
-e2fsck -fy {work} >/dev/null 2>&1 || [ $? -lt 4 ]
+check_disk() {{
+    status=0
+    said=$(e2fsck -fy "$@" {work} 2>&1) || status=$?
+    if [ "$status" -ge 4 ]; then
+        printf '%s\\n' "$said" >&2
+        return "$status"
+    fi
+}}
+check_disk
 {scrub}
-e2fsck -fy -E discard {work} >/dev/null 2>&1 || [ $? -lt 4 ]
+check_disk -E discard
 {rdump(GUEST_RECORD, run_dir, run_dir / SETTLE_RAW)}
 """
     return tools_command(["sh", "-c", script], read_only=[image], writable=[run_dir])
+
+
+def scrub_login(path, work):
+    # debugfs can report a failed request while exiting successfully.
+    remove = shlex.quote("rm " + debugfs_argument(path))
+    check = shlex.quote("stat " + debugfs_argument(path))
+    return f"""
+debugfs -w -R {remove} {work} >/dev/null 2>&1
+said=$(debugfs -R {check} {work} 2>&1)
+case "$said" in
+    *': File not found by ext2_lookup'|*': File not found by ext2_lookup ') ;;
+    *) printf '%s\\n' 'Could not confirm removal of {path}' >&2; exit 1 ;;
+esac
+"""
 
 
 def settle(image, run_dir, machine):
@@ -344,17 +363,53 @@ def prepare_run_dir(path):
     check_host_path(run_dir)
     if run_dir.exists() and any(run_dir.iterdir()):
         raise Refusal(f"{run_dir} is not empty; give each run a new directory")
-    run_dir.mkdir(parents=True, exist_ok=True)
+    run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     return run_dir
 
 
 def run(options):
     image, manifest = load_image(options.image)
     run_dir = prepare_run_dir(options.out)
-    ensure_tools()
+    with directory_lock(run_dir):
+        if any(run_dir.iterdir()):
+            raise Refusal(f"{run_dir} is not empty; give each run a new directory")
+        run_machine(options, image, manifest, run_dir)
+
+
+def run_machine(options, image, manifest, run_dir):
+    machine = {"image": manifest["id"], "image_dir": str(image), "started_at": now(),
+               "stopped": "not-started"}
+    try:
+        ensure_tools()
+        start_machine(options, image, run_dir, machine)
+        machine["stopped_at"] = now()
+        machine["collection"] = "failed"
+        try:
+            machine["end_state"] = settle(image, run_dir, machine)
+        except subprocess.CalledProcessError as failure:
+            raise Refusal(f"disk collection failed with status {failure.returncode}; "
+                          f"see {run_dir / 'machine.json'}") from failure
+        machine["collection"] = "complete"
+        if (run_dir / "walkthrough" / "seed-failed").is_file():
+            machine["stopped"] = "seed-failed"
+    finally:
+        try:
+            # The overlay, raw copy and any incomplete conversion can contain
+            # the login until collection succeeds.
+            for name in ("disk.qcow2", SETTLE_RAW, END_STATE):
+                if name != END_STATE or "end_state" not in machine:
+                    (run_dir / name).unlink(missing_ok=True)
+        finally:
+            machine.setdefault("stopped_at", now())
+            (run_dir / "machine.json").write_text(json.dumps(machine, indent=2) + "\n")
+    report_run(run_dir, machine)
+    if machine["stopped"] == "seed-failed":
+        raise Refusal(f"the guest could not take its seed; see {run_dir / 'console.log'}")
+
+
+def start_machine(options, image, run_dir, machine):
     seed = run_dir / "seed"
     seed_image = run_dir / "seed.img"
-    machine = {"image": manifest["id"], "image_dir": str(image), "started_at": now()}
     try:
         machine["revision"] = write_seed(options, seed, os.environ)
         subprocess.run(tools_command(
@@ -370,6 +425,7 @@ def run(options):
                              read_only=[image], writable=[run_dir], name=container)
         print(f"Started the machine; its console is {run_dir / 'console.log'}", flush=True)
         try:
+            machine["stopped"] = "qemu-interrupted"
             exit_code = subprocess.run(qemu, timeout=options.timeout * 60).returncode
             machine["stopped"] = "powered-off" if exit_code == 0 else f"qemu-exit-{exit_code}"
         except subprocess.TimeoutExpired:
@@ -380,11 +436,6 @@ def run(options):
     finally:
         shutil.rmtree(seed, ignore_errors=True)
         seed_image.unlink(missing_ok=True)
-    machine["stopped_at"] = now()
-    if (run_dir / "disk.qcow2").exists():
-        machine["end_state"] = settle(image, run_dir, machine)
-    (run_dir / "machine.json").write_text(json.dumps(machine, indent=2) + "\n")
-    report_run(run_dir, machine)
 
 
 def report_run(run_dir, machine):
@@ -395,8 +446,11 @@ def report_run(run_dir, machine):
         print(f"The agent exited with status {status.read_text().strip()}")
     else:
         print("The agent left no exit status; it did not finish")
-    print(f"Record: {record}")
-    print(f"Transcript: {record / 'transcript.jsonl'}")
+    if record.is_dir():
+        print(f"Record: {record}")
+    transcript = record / "transcript.jsonl"
+    if transcript.is_file():
+        print(f"Transcript: {transcript}")
     print(f"End-state disk: {run_dir / END_STATE} "
           f"(read with `fresh-machine read {shlex.quote(str(run_dir))} PATH --to DIR`)")
 

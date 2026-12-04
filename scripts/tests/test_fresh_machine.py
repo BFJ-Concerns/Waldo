@@ -1,6 +1,7 @@
 """Exercise the fresh-machine tool's parsing, seed and command assembly without Docker."""
 from importlib.machinery import SourceFileLoader
 import importlib.util
+import json
 import unittest.mock
 from pathlib import Path
 import os
@@ -150,13 +151,17 @@ class Settling(unittest.TestCase):
         self.assertEqual(kept, "standalone")
 
 
-@unittest.skipUnless(shutil.which("mke2fs") and shutil.which("debugfs")
-                     and shutil.which("e2fsck"), "needs e2fsprogs")
 class DiskScripts(unittest.TestCase):
     """Run the settle and read scripts against a real ext4 disk, with only
     qemu-img stood in for, under paths holding spaces."""
 
     SECRET = "fresh-machine-login-7f3a91c2"
+
+    @classmethod
+    def setUpClass(cls):
+        missing = [name for name in ("mke2fs", "debugfs", "e2fsck") if not shutil.which(name)]
+        if missing:
+            raise RuntimeError(f"Install e2fsprogs for the disk tests (missing {', '.join(missing)})")
 
     def setUp(self):
         self.scratch = Path(tempfile.mkdtemp(prefix="fresh-machine test "))
@@ -175,6 +180,7 @@ class DiskScripts(unittest.TestCase):
                         str(self.run_dir / "disk.qcow2"), "8M"], check=True)
         stubs = self.scratch / "stubs"
         stubs.mkdir()
+        self.stubs = stubs
         qemu_img = stubs / "qemu-img"
         # `qemu-img convert -O raw SOURCE TARGET`: the test disk is raw already.
         qemu_img.write_text('#!/bin/sh\ncp "$4" "$5"\n')
@@ -197,10 +203,21 @@ class DiskScripts(unittest.TestCase):
         self.assertEqual((record / "transcript.jsonl").read_text(), "{}\n")
         self.assertFalse((record / "seed" / "env").exists())
         work = self.run_dir / tool.SETTLE_RAW
-        for path in tool.GUEST_LOGIN_FILES:
+        for path in ("/home/user/.claude/.credentials.json", "/var/lib/walkthrough/seed/env"):
             self.assertFalse(self.guest_has(work, path), path)
         self.assertNotIn(self.SECRET.encode(), work.read_bytes())
         self.assertTrue(self.guest_has(work, "/var/lib/walkthrough/transcript.jsonl"))
+
+    def test_unconfirmed_login_removal_fails_before_the_record_is_copied(self):
+        debugfs = self.stubs / "debugfs"
+        debugfs.write_text(
+            '#!/bin/sh\nif [ "$1" = -w ]; then exit 0; fi\n'
+            f'exec "{shutil.which("debugfs")}" "$@"\n')
+        debugfs.chmod(0o755)
+        settled = self.sh(tool.settle_command(Path("/image"), self.run_dir)[-1])
+        self.assertNotEqual(settled.returncode, 0)
+        self.assertIn("Could not confirm removal", settled.stderr)
+        self.assertFalse((self.run_dir / "walkthrough").exists())
 
     def test_reading_copies_into_a_destination_with_a_space(self):
         destination = self.scratch / "read with space"
@@ -333,6 +350,73 @@ class Build(unittest.TestCase):
                 tool.build(self.options)
         self.assertEqual(tool.load_image(self.image)[1]["id"], first)
         self.assertEqual(list(self.root.iterdir()), [self.image])
+
+
+class RunFailures(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(prefix="fresh-machine-run-")
+        self.addCleanup(scratch.cleanup)
+        self.out = Path(scratch.name) / "run"
+        self.args = ["run", "--out", str(self.out), "--prompt", "unused"]
+        for method, replacement in [
+            ("load_image", unittest.mock.Mock(return_value=(Path("/image"), {"id": "base"}))),
+            ("ensure_tools", unittest.mock.Mock()),
+            ("start_machine", self.stopped_machine),
+        ]:
+            patcher = unittest.mock.patch.object(tool, method, replacement)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def stopped_machine(self, options, image, run_dir, machine):
+        (run_dir / "disk.qcow2").write_text("login")
+        (run_dir / "console.log").write_text("serial console")
+        machine["stopped"] = "powered-off"
+
+    def test_failed_collection_removes_every_disk_and_records_the_stop(self):
+        for stage in ("scrub", "qcow2-conversion"):
+            with self.subTest(stage=stage):
+                out = self.out.with_name(stage)
+                args = ["run", "--out", str(out), "--prompt", "unused"]
+
+                def fail(command, **kwargs):
+                    if command[-1] == str(out / tool.END_STATE):
+                        (out / tool.END_STATE).write_text("partial conversion")
+                    else:
+                        (out / tool.SETTLE_RAW).write_text("unscrubbed copy")
+                        if stage == "qcow2-conversion":
+                            return subprocess.CompletedProcess(command, 0)
+                    raise subprocess.CalledProcessError(1, [stage])
+
+                with unittest.mock.patch.object(tool.subprocess, "run", fail):
+                    self.assertEqual(tool.main(args), 1)
+                self.assertEqual(sorted(p.name for p in out.iterdir()),
+                                 ["console.log", "machine.json"])
+                machine = json.loads((out / "machine.json").read_text())
+                self.assertEqual(machine["stopped"], "powered-off")
+                self.assertEqual(machine["collection"], "failed")
+                self.assertIn("stopped_at", machine)
+                self.assertNotIn("end_state", machine)
+
+    def test_the_host_records_a_run_that_could_not_start(self):
+        with unittest.mock.patch.object(tool, "ensure_tools", side_effect=OSError("no Docker")):
+            self.assertEqual(tool.main(self.args), 1)
+        machine = json.loads((self.out / "machine.json").read_text())
+        self.assertEqual(machine["stopped"], "not-started")
+        self.assertNotIn("end_state", machine)
+
+    def test_the_host_reports_guest_seed_failure_and_keeps_the_scrubbed_disk(self):
+        def collect(image, out, machine):
+            (out / "walkthrough").mkdir()
+            (out / "walkthrough" / "seed-failed").touch()
+            (out / tool.END_STATE).write_text("scrubbed copy")
+            return "standalone"
+
+        with unittest.mock.patch.object(tool, "settle", collect):
+            self.assertEqual(tool.main(self.args), 1)
+        machine = json.loads((self.out / "machine.json").read_text())
+        self.assertEqual(machine["stopped"], "seed-failed")
+        self.assertEqual(machine["end_state"], "standalone")
+        self.assertFalse((self.out / "disk.qcow2").exists())
 
 
 class Directories(unittest.TestCase):

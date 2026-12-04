@@ -197,9 +197,10 @@ check captures and pointer input on a transformed output.
 
 `scripts/fresh-machine/fresh-machine` tries the README the way a newcomer
 meets it: on a machine that has a Niri session, Claude Code and the
-toolchain the README names, and nothing else of anyone's. It needs Docker
-and `/dev/kvm`, and no graphical session, so it runs on a headless build
-machine.
+toolchain the README names, and nothing else of anyone's. The host needs
+`python3`, Docker and access to `/dev/kvm`. Using `--revision` also requires
+`git` on the host. A headless build machine can run the walkthrough. The
+launcher's disk tests also need `e2fsprogs` on the host.
 
 ```sh
 scripts/fresh-machine/fresh-machine build
@@ -225,16 +226,19 @@ disks remain readable.
 the image itself is never changed and every run starts from the same
 machine. Once the Niri session is up, the machine runs one headless
 `claude -p` turn in it with the prompt file's text, as from a terminal in
-that session, then records its end state and powers off. The run stops the
-machine after `--timeout` minutes (120 by default) if it has not stopped
-itself.
+that session, then records its end state and powers off. If the guest
+cannot load the seed drive or apply what it contains, it powers off
+before starting the agent and the launcher reports a failed run. The
+run stops the machine after `--timeout` minutes (120 by default) if it
+has not stopped itself.
 
 The login is handed to the machine as it starts and is never part of the
 image: `--claude-credentials` gives a Claude Code credentials file, and
 `--env NAME` passes a variable such as `ANTHROPIC_API_KEY` from your
-environment to the agent. Both are removed from the machine's disk once it
-stops, whether it powered itself off or the run stopped it. Whatever the
-agent printed of them stays in its transcript.
+environment to the agent. The launcher keeps a disk only when login removal
+succeeds. If collection fails, it removes the overlay and any intermediate
+disk copies and records the failure in `machine.json`. Whatever the agent
+printed of the login can still appear in its transcript.
 
 `--revision REV` serves that commit of your clone at the clone URL the
 README gives, so a walkthrough can try a change before it is public. Git in
@@ -242,19 +246,23 @@ the machine is configured to rewrite that URL, which the agent can see.
 The agent runs with `--dangerously-skip-permissions`; arguments after `--`
 replace it.
 
-Once the machine has stopped, `RUN_DIR` holds:
+After a run, `RUN_DIR/machine.json` records how and when it stopped and
+whether disk collection succeeded. `console.log` holds the machine's
+serial console if QEMU opened it. A collected run can also hold:
 
-- `walkthrough/transcript.jsonl`: the agent's turn as stream JSON, and
-  `agent-stderr.txt` and `agent-exit-status` beside it.
-- `walkthrough/end-screen.png`, `end-windows.json` and `end-outputs.json`:
-  the Niri session as the agent left it.
+- `walkthrough/transcript.jsonl` and `agent-stderr.txt` once the agent
+  starts, and `agent-exit-status` once it exits.
+- `walkthrough/end-screen.png`, `end-windows.json` and `end-outputs.json`
+  if the runner could capture the Niri session.
 - `walkthrough/user-journal.txt`, `system-journal.txt` and
-  `end-user-units.txt`: the machine's logs and the user's services.
-- `console.log`: the machine's serial console, and `machine.json`: how and
-  when it stopped.
-- `end-state.qcow2`: the machine's disk. Where the machine powered itself
-  off it holds only what the run changed and reads through the image;
-  where the run stopped it, it is a whole copy of the disk.
+  `end-user-units.txt` from the runner's final checks.
+- `end-state.qcow2` if disk collection succeeded. If the guest removed its
+  login and powered itself off, the disk holds only what the run changed
+  and reads through the image. Otherwise it is a standalone copy.
+
+An interrupted or failed walkthrough can leave only some of the
+`walkthrough/` files. Run `fresh-machine build` after changing the
+guest's startup scripts so the image uses them.
 
 Copy anything else out of the stopped machine with `read`, for example the
 user's installed Waldo profile:
