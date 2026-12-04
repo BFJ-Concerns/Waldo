@@ -156,6 +156,8 @@ class DiskScripts(unittest.TestCase):
     """Run the settle and read scripts against a real ext4 disk, with only
     qemu-img stood in for, under paths holding spaces."""
 
+    SECRET = "fresh-machine-login-7f3a91c2"
+
     def setUp(self):
         self.scratch = Path(tempfile.mkdtemp(prefix="fresh-machine test "))
         self.addCleanup(subprocess.run, ["rm", "-rf", str(self.scratch)])
@@ -163,9 +165,10 @@ class DiskScripts(unittest.TestCase):
         record = tree / "var/lib/walkthrough"
         (record / "seed").mkdir(parents=True)
         (record / "transcript.jsonl").write_text("{}\n")
-        (record / "seed" / "env").write_text("TOKEN=secret\n")
+        (record / "seed" / "env").write_text(f"TOKEN={self.SECRET}\n")
         (tree / "home/user/.claude").mkdir(parents=True)
-        (tree / "home/user/.claude/.credentials.json").write_text("{}")
+        (tree / "home/user/.claude/.credentials.json").write_text(
+            f'{{"accessToken": "{self.SECRET}"}}')
         self.run_dir = self.scratch / "run with space"
         self.run_dir.mkdir()
         subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-d", str(tree),
@@ -196,6 +199,7 @@ class DiskScripts(unittest.TestCase):
         work = self.run_dir / tool.SETTLE_RAW
         for path in tool.GUEST_LOGIN_FILES:
             self.assertFalse(self.guest_has(work, path), path)
+        self.assertNotIn(self.SECRET.encode(), work.read_bytes())
         self.assertTrue(self.guest_has(work, "/var/lib/walkthrough/transcript.jsonl"))
 
     def test_reading_copies_into_a_destination_with_a_space(self):
@@ -240,7 +244,7 @@ class Directories(unittest.TestCase):
     def test_a_qemu_drive_path_doubles_its_commas(self):
         options = tool.parse_options(["run", "--out", "o", "--prompt", "p"])
         command = tool.qemu_command(options, Path("/image"), Path("/a,b"))
-        self.assertIn("file=/a,,b/disk.qcow2,if=virtio,format=qcow2", command)
+        self.assertIn("file=/a,,b/disk.qcow2,if=virtio,format=qcow2,discard=unmap", command)
 
     def test_an_unbuilt_image_is_refused_with_the_build_command(self):
         with self.assertRaisesRegex(tool.Refusal, "fresh-machine build"):

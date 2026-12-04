@@ -31,6 +31,17 @@ systemctl --user list-units --all --no-pager >"$record/end-user-units.txt" 2>&1
 journalctl --user -b --no-pager >"$record/user-journal.txt" 2>&1
 sudo -n journalctl -b --no-pager >"$record/system-journal.txt" 2>&1
 
-rm -f "$HOME/.claude/.credentials.json" "$seed/env" && : >"$record/login-removed"
+# Take the login off the disk, not just out of the directory: overwrite the
+# files in place, then discard every free block, which also holds any copy
+# the agent's tools left behind when they replaced a file. The disk discards
+# into the run's overlay, so the overlay keeps none of it.
+login=()
+for file in "$HOME/.claude/.credentials.json" "$seed/env"; do
+    [[ -e "$file" ]] && login+=("$file")
+done
+if { [[ ${#login[@]} -eq 0 ]] || shred --remove "${login[@]}"; } \
+    && sync && sudo -n fstrim / 2>>"$record/end-state-errors.txt"; then
+    : >"$record/login-removed"
+fi
 sync
 sudo -n systemctl poweroff

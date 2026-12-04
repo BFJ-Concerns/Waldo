@@ -225,7 +225,8 @@ def qemu_command(options, image, run_dir):
         "-smp", str(options.cpus), "-m", options.memory,
         "-kernel", str(image / "vmlinuz"), "-initrd", str(image / "initramfs.img"),
         "-append", KERNEL_ARGS,
-        "-drive", f"file={qemu_option(run_dir / 'disk.qcow2')},if=virtio,format=qcow2",
+        "-drive", f"file={qemu_option(run_dir / 'disk.qcow2')},if=virtio,format=qcow2,"
+                  "discard=unmap",
         "-drive", f"file={qemu_option(run_dir / 'seed.img')},if=virtio,format=raw,readonly=on",
         "-nic", "user,model=virtio-net-pci",
         "-vga", "std", "-display", "none",
@@ -242,7 +243,9 @@ def qemu_option(path):
 
 def settle_command(image, run_dir):
     """Copy a stopped machine's disk out of its overlay, scrub the login from
-    the copy and copy the walkthrough's record out of it."""
+    the copy and copy the walkthrough's record out of it. Removing a file
+    only frees its blocks, so the check after the removal discards every
+    free block, which in a raw disk file punches a hole that reads as zeros."""
     work = shlex.quote(str(run_dir / SETTLE_RAW))
     # A login file the guest already removed is not there to remove.
     scrub = "\n".join(
@@ -254,6 +257,7 @@ set -e
 qemu-img convert -O raw {shlex.quote(str(run_dir / 'disk.qcow2'))} {work}
 e2fsck -fy {work} >/dev/null 2>&1 || [ $? -lt 4 ]
 {scrub}
+e2fsck -fy -E discard {work} >/dev/null 2>&1 || [ $? -lt 4 ]
 {rdump(GUEST_RECORD, run_dir, run_dir / SETTLE_RAW)}
 """
     return tools_command(["sh", "-c", script], read_only=[image], writable=[run_dir])
