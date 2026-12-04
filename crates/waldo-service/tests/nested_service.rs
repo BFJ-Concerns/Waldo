@@ -803,6 +803,17 @@ async fn real_backends_address_three_nested_desktops_independently() {
         .collect();
     assert_eq!(remaining.len(), 2);
     let ambient_x11 = X11File::for_desktop(ambient.endpoints());
+    // Niri starts the program that serves X11 when a client first
+    // connects, and an agent's desktop may stand with one when its
+    // controller dies.
+    let x11_app = if remaining.iter().any(|files| !files.is_empty()) {
+        let probe = test_probe(&root, "Waldo X11 probe at controller death");
+        let mut app = probe.launch(&ambient, &socket, &one, "x11");
+        wait_for_window(&mut first, &one, &probe, &mut app).await;
+        Some(app)
+    } else {
+        None
+    };
 
     // A SIGKILL bypasses the daemon's orderly shutdown. The runtime
     // supervisor still has to close its remaining private desktops.
@@ -810,6 +821,9 @@ async fn real_backends_address_three_nested_desktops_independently() {
     assert!(!daemon.wait().await.success());
     assert!(!app_a.wait().await.success());
     assert!(!app_c.wait().await.success());
+    if let Some(mut app) = x11_app {
+        assert!(!app.wait().await.success());
+    }
     eventually(
         "private runtime directories and detached applications to go",
         || {

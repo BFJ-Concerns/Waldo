@@ -117,15 +117,22 @@ impl Runtime {
     }
 
     fn start_scope_process(&mut self) -> Result<(), StartError> {
+        self.tell_supervisor("start\n")?;
+        self.wait_for("desktop supervisor", |runtime| {
+            runtime.directory.join("scope-ready").exists().then_some(())
+        })
+    }
+
+    /// The supervisor stops the compositor it was told of before the rest of
+    /// the desktop when the controller dies, and removes the X11 files it
+    /// left.
+    fn tell_supervisor(&mut self, message: &str) -> Result<(), StartError> {
         self.supervisor
             .as_mut()
             .unwrap()
             .1
-            .write_all(b"start\n")
-            .map_err(|error| process_error("desktop supervisor", error))?;
-        self.wait_for("desktop supervisor", |runtime| {
-            runtime.directory.join("scope-ready").exists().then_some(())
-        })
+            .write_all(message.as_bytes())
+            .map_err(|error| process_error("desktop supervisor", error))
     }
 
     fn start_processes(&mut self, spec: &DesktopSpec) -> Result<DesktopEndpoints, StartError> {
@@ -174,7 +181,10 @@ impl Runtime {
             .env("XAUTHORITY", authority)
             .env("WINIT_UNIX_BACKEND", "x11")
             .env("WINIT_X11_SCALE_FACTOR", "1");
-        self.compositor = Some(Compositor::new(self.spawn_scoped(niri, "niri")?, started));
+        let niri = self.spawn_scoped(niri, "niri")?;
+        let announced = self.tell_supervisor(&format!("niri {}\n", niri.id()));
+        self.compositor = Some(Compositor::new(niri, started));
+        announced?;
         let (wayland, ipc) = self.wait_for("niri", |runtime| {
             let wayland = runtime.socket("wayland-", "")?;
             let ipc = runtime.socket("niri.", ".sock")?;
@@ -400,10 +410,13 @@ impl Runtime {
     }
 
     fn close(&mut self) -> Option<String> {
-        let (mut supervisor, keep_open) = self.supervisor.take()?;
+        let (mut supervisor, mut keep_open) = self.supervisor.take()?;
         if let Some(compositor) = &self.compositor {
             compositor.request_stop();
         }
+        // The compositor is this process's to finish. A supervisor that
+        // has already gone needs no word.
+        let _ = keep_open.write_all(b"end\n");
         drop(keep_open);
         let stopped = supervisor.wait();
         let mut limitation = match stopped {
@@ -415,17 +428,14 @@ impl Runtime {
                 "could not wait for the private desktop's supervisor: {error}"
             )),
         };
-        if let Some(mut compositor) = self.compositor.take() {
-            if limitation.is_some() {
-                compositor.kill();
-            }
-            if let Err(error) = compositor.finish(limitation.is_none()) {
-                let detail = format!("could not finish the private desktop's compositor: {error}");
-                limitation = Some(match limitation {
-                    Some(earlier) => format!("{earlier}; {detail}"),
-                    None => detail,
-                });
-            }
+        if let Some(mut compositor) = self.compositor.take()
+            && let Err(error) = compositor.finish(limitation.is_none())
+        {
+            let detail = format!("could not finish the private desktop's compositor: {error}");
+            limitation = Some(match limitation {
+                Some(earlier) => format!("{earlier}; {detail}"),
+                None => detail,
+            });
         }
         if let Some(mut bus) = self.bus.take() {
             if limitation.is_some() {
@@ -645,6 +655,13 @@ mod tests {
         assert!(limitation.contains("org.a11y.Bus"), "{limitation}");
         assert!(!unanswered.left_behind);
         assert_eq!(checks_left(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_supervisor_script_survives_systemd_run_substitution() {
+        // systemd-run replaces each braced variable in its arguments, an
+        // unknown one with nothing, before the shell sees the script.
+        assert!(!include_str!("supervise.sh").contains("${"));
     }
 
     #[test]

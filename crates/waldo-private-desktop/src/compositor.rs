@@ -58,24 +58,42 @@ impl Compositor {
         }
     }
 
-    pub(super) fn kill(&mut self) {
-        let _ = self.child.kill();
+    /// Ends the compositor if it still runs and reaps it, first removing
+    /// the X11 files it left. `scope_stopped` says the desktop's scope was
+    /// stopped, which should already have ended it.
+    pub(super) fn finish(&mut self, scope_stopped: bool) -> io::Result<()> {
+        self.finish_in(Path::new("/tmp"), scope_stopped)
     }
 
-    pub(super) fn finish(&mut self, scope_stopped: bool) -> io::Result<()> {
-        let cleanup = if scope_stopped {
-            match self.exit_status() {
-                Ok(Some(_)) => remove_x11_files(Path::new("/tmp"), self.pid(), self.started),
-                Ok(None) => {
-                    self.kill();
-                    Err(io::Error::other(
-                        "the compositor was still running after its scope stopped",
-                    ))
-                }
-                Err(error) => Err(error),
+    fn finish_in(&mut self, x11_root: &Path, scope_stopped: bool) -> io::Result<()> {
+        let running = match self.exit_status() {
+            Ok(status) => status.is_none(),
+            Err(error) => {
+                // Without its status the PID cannot be held for the
+                // cleanup, so the files stay.
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                return Err(error);
             }
+        };
+        if running {
+            let _ = self.child.kill();
+        }
+        let cleanup = waitid(
+            Id::Pid(self.pid()),
+            WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT,
+        )
+        .map_err(io::Error::from)
+        .and_then(|_| remove_x11_files(x11_root, self.pid(), self.started));
+        let cleanup = if running && scope_stopped {
+            let error =
+                io::Error::other("the compositor was still running after its scope stopped");
+            Err(match cleanup {
+                Ok(()) => error,
+                Err(cleanup) => io::Error::other(format!("{error}; {cleanup}")),
+            })
         } else {
-            Ok(())
+            cleanup
         };
         let reaped = self.child.wait().map(|_| ());
         cleanup.and(reaped)
@@ -185,6 +203,46 @@ mod tests {
     use std::{os::unix::net::UnixListener, process::Command, time::UNIX_EPOCH};
 
     use super::*;
+
+    #[test]
+    fn finishing_a_running_compositor_ends_it_and_releases_its_display() {
+        let root = nix::unistd::mkdtemp(&std::env::temp_dir().join("wxf-XXXXXX")).unwrap();
+        let sockets = root.join(".X11-unix");
+        fs::create_dir(&sockets).unwrap();
+        let leave = |compositor: &Compositor, display: u32| {
+            let lock = root.join(format!(".X{display}-lock"));
+            let socket = sockets.join(format!("X{display}"));
+            fs::write(&lock, format!("{:>10}\n", compositor.pid().as_raw())).unwrap();
+            drop(UnixListener::bind(&socket).unwrap());
+            [lock, socket]
+        };
+
+        // A failed supervisor stopped nothing: the controller ends Niri
+        // itself and still gives its display back.
+        let mut after_failure =
+            Compositor::new(Command::new("sleep").arg("30").spawn().unwrap(), UNIX_EPOCH);
+        let failure_files = leave(&after_failure, 4);
+        let after_failure = after_failure.finish_in(&root, false);
+        let failure_left = failure_files.map(|path| path.exists());
+
+        // A stopped scope should have ended it, which is reported, but its
+        // display is given back all the same.
+        let mut outliving =
+            Compositor::new(Command::new("sleep").arg("30").spawn().unwrap(), UNIX_EPOCH);
+        let outliving_files = leave(&outliving, 5);
+        let outliving = outliving.finish_in(&root, true);
+        let outliving_left = outliving_files.map(|path| path.exists());
+
+        fs::remove_dir_all(root).unwrap();
+        after_failure.unwrap();
+        assert_eq!(failure_left, [false, false]);
+        let error = outliving.unwrap_err().to_string();
+        assert!(
+            error.contains("still running after its scope stopped"),
+            "{error}"
+        );
+        assert_eq!(outliving_left, [false, false]);
+    }
 
     #[test]
     fn cleanup_releases_the_dead_compositors_display_and_preserves_a_live_display() {

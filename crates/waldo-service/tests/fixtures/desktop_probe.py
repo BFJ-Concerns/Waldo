@@ -40,7 +40,7 @@ def probe():
 
     gi.require_version("Gtk", "4.0")
     gi.require_version("Gdk", "4.0")
-    from gi.repository import Gdk, GLib, Gtk
+    from gi.repository import Gdk, Gio, GLib, Gtk
 
     marker, red, green, blue, log_name = sys.argv[2:]
     log = Path(log_name)
@@ -96,7 +96,11 @@ def probe():
 
         GLib.timeout_add(20, read_clipboard)
 
-    application = Gtk.Application(application_id="org.example.WaldoDesktopProbe")
+    # Each probe opens its own window, even beside another on its desktop.
+    application = Gtk.Application(
+        application_id="org.example.WaldoDesktopProbe",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
     application.connect("activate", activate)
     application.run([])
 
