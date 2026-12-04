@@ -7,6 +7,7 @@
 mod action;
 mod capability;
 mod desktop;
+mod desktop_code_words;
 mod diagnostic;
 mod error;
 mod geometry;
@@ -64,4 +65,4 @@ pub use selector::*;
 /// major under *Schema majors* in `docs/usage.md` tells an operator what to
 /// change in a request document they kept. Everything else reads this
 /// constant.
-pub const SCHEMA_MAJOR_VERSION: u16 = 4;
+pub const SCHEMA_MAJOR_VERSION: u16 = 5;

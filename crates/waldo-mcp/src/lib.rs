@@ -17,7 +17,7 @@
 //!   identifier the client passes. So each request is a caller of its own:
 //!   `private`, or no desktop, stands up a new private desktop every time,
 //!   and the `desktop_id` in the result is the identifier later requests
-//!   pass as `{"type":"existing","desktop_id":N}`. Nothing a request means
+//!   pass as `{"type":"existing","desktop_id":"ID"}`. Nothing a request means
 //!   is read from an earlier request.
 //!
 //! The rest is the same under every revision, and already explicit. Act

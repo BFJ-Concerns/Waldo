@@ -1401,15 +1401,17 @@ async fn under_2026_07_28_each_private_request_starts_a_desktop_named_by_its_id_
     let second = call(2, "query", json!({"include_windows": false})).await;
     let first_id = first["structuredContent"]["result"]["desktop_id"].clone();
     let second_id = second["structuredContent"]["result"]["desktop_id"].clone();
-    assert!(first_id.is_u64(), "{first}");
+    assert!(first_id.is_string(), "{first}");
     assert_ne!(first_id, second_id, "each request is a caller of its own");
     assert_eq!(private_desktop_ids(&second), [first_id.clone(), second_id]);
 
-    // Named by its identifier, the first desktop is found again.
+    // Named by its identifier, in whatever letter case, the first desktop
+    // is found again.
+    let typed = first_id.as_str().unwrap().to_uppercase();
     let observed = call(
         3,
         "observe",
-        json!({"source": {"type": "output", "output_id": "DP-1"}, "include_accessibility": false, "desktop": {"type": "existing", "desktop_id": first_id}}),
+        json!({"source": {"type": "output", "output_id": "DP-1"}, "include_accessibility": false, "desktop": {"type": "existing", "desktop_id": typed}}),
     )
     .await;
     assert_eq!(
@@ -1601,8 +1603,8 @@ async fn under_2026_07_28_each_observe_naming_private_or_no_desktop_starts_one_o
     .await;
     let named_id = named["structuredContent"]["observation"]["desktop_id"].clone();
     let unnamed_id = unnamed["structuredContent"]["observation"]["desktop_id"].clone();
-    assert!(named_id.is_u64(), "{named}");
-    assert!(unnamed_id.is_u64(), "{unnamed}");
+    assert!(named_id.is_string(), "{named}");
+    assert!(unnamed_id.is_string(), "{unnamed}");
     assert_ne!(named_id, unnamed_id, "each observe is a caller of its own");
 
     let listed = call(

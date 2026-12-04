@@ -287,7 +287,7 @@ mod tests {
             request_id: waldo_protocol::RequestId::new(9),
             result: waldo_protocol::StopResult {
                 released_sessions: vec![waldo_protocol::ReleasedSession {
-                    desktop_id: waldo_protocol::DesktopId::new(1),
+                    desktop_id: waldo_protocol::DesktopId::from_index(1).unwrap(),
                     driving_session: waldo_protocol::DrivingSessionId::new(3),
                 }],
                 cleanup_limitation: cleanup_limitation.map(str::to_owned),
@@ -318,7 +318,7 @@ mod tests {
     fn an_end_or_handover_with_unfinished_cleanup_is_a_tool_error() {
         let edge = std::num::NonZeroU32::new(64).unwrap();
         for mut response in [
-            json!({"type": "desktop_ended", "request_id": 9, "result": {"desktop_id": 2}}),
+            json!({"type": "desktop_ended", "request_id": 9, "result": {"desktop_id": "rampant-badger"}}),
             json!({"type": "handed_over", "request_id": 9, "result": {
                 "previous_session": 3, "driving_session": 4, "owner": 5
             }}),
@@ -338,7 +338,7 @@ mod tests {
     fn an_unpresentable_image_keeps_the_receipts_and_withholds_only_the_image() {
         let observation = json!({
             "id": 7,
-            "desktop_id": 1,
+            "desktop_id": "rampant-badger",
             "captured_at_unix_ms": 1,
             "source": {"type": "output", "output_id": "fixture"},
             "stable_output_id": "fixture",
@@ -390,7 +390,7 @@ mod tests {
             .write_to(&mut encoded, ImageFormat::Png)
             .unwrap();
         let mut observation = Observation {
-            desktop_id: waldo_protocol::DesktopId::new(1),
+            desktop_id: waldo_protocol::DesktopId::from_index(1).unwrap(),
             id: ObservationId::new(7),
             captured_at_unix_ms: 1,
             source: SourceSelector::Output {

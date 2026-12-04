@@ -26,7 +26,7 @@ def launch():
                                  schema_major=int(schema), client_id="desktop-probe"))
             assert hello["type"] == "connected", hello
             prepared = request(dict(type="prepare_launch", request_id=2,
-                                    request=dict(desktop_id=int(desktop))))
+                                    request=dict(desktop_id=desktop)))
             assert prepared["type"] == "launch_prepared", prepared
     environment = os.environ.copy()
     for name in prepared["result"]["unset"]:

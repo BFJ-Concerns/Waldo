@@ -44,16 +44,16 @@ every one, so that which desktop a request reaches never rests on a default: a
 request with no `desktop` is taken as `private`, and can start a desktop.
 
 - `{"type":"private"}` starts your private desktop. Send it once, in the Query
-  that opens the task, and keep the `desktop_id` in its result: that number is
+  that opens the task, and keep the `desktop_id` in its result: that code is
   how you name the desktop from then on. Do not send `private` again while
   that desktop serves you. Depending on how your client connects to Waldo, a
   second `private` reaches the same desktop or starts another, empty one, and
   nothing in the request lets you choose which.
-- `{"type":"existing","desktop_id":7}` is a desktop by its `desktop_id`: your
-  private desktop in every request after the one that started it, and a
-  desktop the operator points you to. It never starts one, and
-  `unknown_desktop` means that desktop has ended (*When your private desktop
-  ends*).
+- `{"type":"existing","desktop_id":"rampant-badger"}` is a desktop by its
+  `desktop_id`: your private desktop in every request after the one that
+  started it, and a desktop the operator points you to. It never starts one,
+  and `unknown_desktop` means that desktop has ended (*When your private
+  desktop ends*).
 - `{"type":"live"}` is the operator's live desktop.
 
 Act names no desktop: a batch runs on the desktop its observation was taken
@@ -107,7 +107,7 @@ anything showed whether it took effect.
    identifiers, and the window identifiers and per-window `capture`
    availability the later steps rely on. A later Query of that desktop names
    it by the `desktop_id`,
-   `{"include_windows":true,"desktop":{"type":"existing","desktop_id":7}}`,
+   `{"include_windows":true,"desktop":{"type":"existing","desktop_id":"rampant-badger"}}`,
    and for the live desktop it is
    `{"include_windows":true,"desktop":{"type":"live"}}`. When the private
    Query fails, *When your private desktop cannot serve the task* says what
@@ -118,9 +118,9 @@ anything showed whether it took effect.
 2. On a private desktop, launch the applications the task needs (below): it
    starts empty.
 3. Observe the relevant output, visible foreground window or region:
-   `{"source":{"type":"output","output_id":"DP-1"},"include_accessibility":true,"desktop":{"type":"existing","desktop_id":7}}`.
+   `{"source":{"type":"output","output_id":"DP-1"},"include_accessibility":true,"desktop":{"type":"existing","desktop_id":"rampant-badger"}}`.
    A region of an output is
-   `{"source":{"type":"region","output_id":"DP-1","region":{"origin":{"x":0,"y":0},"width":800,"height":600}},"include_accessibility":false,"desktop":{"type":"existing","desktop_id":7}}`,
+   `{"source":{"type":"region","output_id":"DP-1","region":{"origin":{"x":0,"y":0},"width":800,"height":600}},"include_accessibility":false,"desktop":{"type":"existing","desktop_id":"rampant-badger"}}`,
    and a visible foreground window whose Query `capture` is available is
    `{"source":{"type":"window","window_id":"16"},"include_accessibility":true,"desktop":{"type":"live"}}`.
    Accessibility element handles exist only in an observation taken with
