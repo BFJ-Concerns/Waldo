@@ -84,7 +84,27 @@ stopped (*A batch that an action stopped*).
   image shows a change under way. Sampling stops when its time runs out,
   and sooner where a Stop or a capture that failed ends it.
 - `cursor_only`: only the pointer's own image changed.
-- `unchanged`: no frame differed from the one it was compared with.
+- `unchanged`: no difference between frames was taken for a change: none
+  differed from the one it was compared with, or only as narrowly as a
+  caret and never shown to be a change.
+
+A text caret's blink is not counted as a change. A field with the focus
+blinks its caret for some seconds after its last input, so a difference
+between two frames that lies within a strip no wider than a caret and no
+taller than a line of large text is not taken for a change at once: it is a blink once its pixels have turned back
+the way they came, as a caret's do, and a change where they are still
+going one way a second after the first such difference, as a fill that
+grows, text drawn a sliver at a time or a thin line whose colour keeps
+moving are. Until then the frame is not `settled`, and Waldo goes on
+starting captures until a second and one capture after the first such
+difference to see which it is, and the last of them may end later. A batch that types into a
+field is therefore `settled` once the text holds still, and one after
+which only the caret blinked is `unchanged`. Anything wider that goes on
+changing still counts: a terminal's block cursor that blinks, a spinner or
+a clock keeps the frame `changing`, and the outcome `inconclusive`. A thin
+element that changes once and then holds still is never shown to be either
+and keeps the frame from `settled`; one that pulses in place is taken for a
+blink.
 
 `settle_deadline_reached` is true where sampling ended because that time
 had passed without a change settling, and false where it ended for any
@@ -153,7 +173,8 @@ and plan the next batch from that observation.
 
 A `frame_changed` predicate makes a comparison of its own, apart from the
 one behind `frame_state`. Like that one, it does not count a change in the
-pointer's image alone.
+pointer's image alone, and it holds only where the application's pixels
+differ by more than a caret's strip, so a caret's blink never makes it hold.
 
 - **In `verification`** it compares the result's observation with the
   observation its `from` names, which must be one of the source the result
@@ -173,6 +194,8 @@ runs, and the error's code says what to change:
   observation 55 would be in the example above. Name an observation of
   that source.
 - `stale_observation`: Waldo holds no observation of that number for you on
-  the batch's desktop. It was taken on another desktop, or is no longer
-  kept. Observe the source on the batch's desktop and name that
-  observation.
+  the batch's desktop, or holds it without its pixels. It was taken on
+  another desktop, or is no longer kept; and Waldo keeps the pixels of only
+  the eight newest observations your connection made, whatever other
+  sessions observe meanwhile. Observe the
+  source on the batch's desktop and name that observation.

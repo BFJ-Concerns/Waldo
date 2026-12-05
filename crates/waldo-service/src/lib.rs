@@ -2,6 +2,7 @@
 
 mod act;
 mod batch;
+mod caret;
 mod desktop;
 mod dispatch;
 mod error;

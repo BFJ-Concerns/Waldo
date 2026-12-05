@@ -19,8 +19,9 @@ use waldo_protocol::{
 use waldo_screencopy::ScreenCapturer;
 
 use crate::{
+    caret::changed_beyond_caret,
     observe::capture_frame,
-    verification::{process_exited, window_exists, window_focused},
+    verification::{frame_change_pixels, process_exited, window_exists, window_focused},
 };
 
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -75,14 +76,13 @@ impl BatchActionExecutor {
             if cancellation.is_cancelled() {
                 return Err(cancelled());
             }
-            let held = self
-                .predicate(predicate, cancellation)
-                .map_err(ActionExecutionFailure::not_executed)?;
+            let held = self.predicate(predicate, cancellation);
             // A Stop that arrived while the predicate was read ends the wait
             // whatever the read answered, so the receipt agrees with the Act.
             if cancellation.is_cancelled() {
                 return Err(cancelled());
             }
+            let held = held.map_err(ActionExecutionFailure::not_executed)?;
             if held {
                 return Ok(ActionRoute::ControllerWait.into());
             }
@@ -123,7 +123,14 @@ impl BatchActionExecutor {
                     false,
                     Some(cancellation),
                 )?;
-                Ok(frame.application_frame_fingerprint != grounding.application_frame_fingerprint)
+                if frame.application_frame_fingerprint == grounding.application_frame_fingerprint {
+                    return Ok(false);
+                }
+                let earlier = frame_change_pixels(grounding, *from)?.png();
+                changed_beyond_caret(&earlier, &frame.application_png, frame.output.scale, || {
+                    cancellation.is_cancelled()
+                })
+                .ok_or_else(|| ProtocolError::cancelled("a Stop interrupted the frame comparison"))
             }
             Predicate::WindowExists { window_id } => {
                 Ok(window_exists(&self.snapshot_windows()?, window_id))
@@ -763,6 +770,7 @@ mod tests {
             cursor_position: Some(LogicalPoint { x: 10.0, y: 10.0 }),
             frame_fingerprint: 0,
             application_frame_fingerprint: 0,
+            application_pixels: None,
         }
     }
 

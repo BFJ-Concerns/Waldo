@@ -183,7 +183,11 @@ agent needs it.
   before it, which have already run; a pointer action cannot follow a wait
   in one batch, so one that was to follow goes in a later batch planned
   from an observation taken once the wait has held. A repeated `frame_changed` wait keeps
-  citing the frame it first compared against. Once the condition has stayed
+  citing the frame it first compared against until that frame loses its
+  pixels: each batch adds an observation, and once eight newer ones of the
+  connection's own are kept, the wait is refused with `stale_observation`.
+  The agent then looks for the change in the newest image and, where it
+  has not come, waits from that observation. Once the condition has stayed
   false for longer than the task could take, the agent stops and tells the
   operator what it was waiting for.
 - **Coordinate conversion.** The linear image-to-logical formula in
@@ -377,7 +381,20 @@ agent needs it.
   `frames_compared` counts those comparisons. `settled` is a change that then
   held still, `changing` one still under way when sampling stopped,
   `cursor_only` a change in the pointer's image alone, and `unchanged` no
-  difference between any two frames compared. Sampling stops when its time
+  difference between two frames compared that was taken for a change:
+  none, or only one as narrow as a caret never shown to be a change. A
+  field with the focus blinks its caret for some seconds after its last
+  input, so a difference no wider than a text caret, and no taller than a
+  line of large text, is no change at once: it is a blink once its
+  pixels have turned back the way they came, and a change where they still
+  go one way a second after the first such difference, as a growing fill,
+  text drawn a sliver at a time or a thin line whose colour keeps moving
+  do; until then the frame is not `settled`, and Act goes on starting
+  captures until a second and one capture after the first such difference
+  to see which it is, and the last of them may end later. Typing then settles once the
+  text holds still, a key after which only the caret blinked leaves the
+  frame `unchanged`, and something wider that keeps changing, such as a
+  terminal's block cursor or a spinner, keeps it `changing`. Sampling stops when its time
   runs out, which `settle_deadline_reached` reports; sooner, as usually
   happens, once a frame that changed has held still for a short quiet
   period, which `settled` reports; and sooner still where a Stop or a
@@ -407,7 +424,9 @@ agent needs it.
   finished, or that nothing happened.
 - **Frame predicates.** A `frame_changed` predicate compares frames of its
   own, apart from `frame_state`, and like it does not count a change in the
-  pointer's image alone. In `verification` it compares the result's
+  pointer's image alone; it holds only where the application's pixels
+  differ by more than a caret's strip, so a caret's blink never makes it
+  hold. In `verification` it compares the result's
   observation with the one its `from` names, which must be of the source
   the result will show. In a `wait` it captures the source of the
   observation its `from` names, whichever that is, until the application's
@@ -419,7 +438,8 @@ agent needs it.
   source, as the cited observation is once a `capture` names a different
   one, and with `stale_observation` where the controller holds no such
   observation for the connection on the batch's desktop, because it was
-  taken on another desktop or is no longer kept.
+  taken on another desktop or is no longer kept, or holds it without its
+  pixels, which only the connection's eight newest observations keep.
 ## Text entry and the clipboard
 
 - **Clipboard reads.** A `clipboard_read` receipt carries the bytes it read
