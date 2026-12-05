@@ -1053,6 +1053,46 @@ mod tests {
         assert_eq!(received, response);
     }
 
+    #[tokio::test]
+    async fn abandoning_a_partial_reply_closes_the_write_half() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+        use waldo_protocol::RequestId;
+
+        let (mut peer, mut writer) = duplex(32);
+        let (begin_shutdown, mut shutdown) = super::watch::channel(false);
+        let reply = super::invalid_request_response(Some(RequestId::new(1)), "invalid request");
+        {
+            let mut write = std::pin::pin!(super::write_unless_shutdown(
+                &mut writer,
+                &reply,
+                &mut shutdown,
+            ));
+            tokio::select! {
+                biased;
+                result = &mut write => panic!("reply fit in the buffer: {result:?}"),
+                () = async {} => {}
+            }
+            begin_shutdown.send_replace(true);
+            assert!(!write.await.unwrap());
+        }
+
+        // Keep the writer alive so only explicit shutdown can make the
+        // peer see EOF after the partial reply.
+        let mut partial = [0; 32];
+        peer.read_exact(&mut partial).await.unwrap();
+        let payload_size = u32::from_be_bytes(partial[..4].try_into().unwrap()) as usize;
+        assert!(payload_size > partial.len() - 4);
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), peer.read_u8())
+                .await
+                .expect("the write half stayed open")
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        assert!(writer.write_u8(0).await.is_err());
+    }
+
     mod lease_timing {
         use std::{
             sync::{Arc, Mutex, mpsc},
