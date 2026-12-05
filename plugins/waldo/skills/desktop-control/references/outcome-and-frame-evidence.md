@@ -93,8 +93,8 @@ What `unchanged` tells you depends on what was compared:
 - **`frames_compared` is 0.** This is the count after a batch holding no
   action that can change the screen, only waits, clipboard actions and
   captures, for which Waldo takes one frame; after a batch that an action
-  other than a timed-out `wait` stopped, for which it also takes one; in a
-  and in a result whose first capture failed, so that it carries no
+  other than a timed-out `wait` stopped, for which it also takes one; and
+  in a result whose first capture failed, so that it carries no
   observation. A capture that fails later also leaves the result with
   no observation, but keeps the count and the `frame_state` of the frames
   before it.
