@@ -914,6 +914,26 @@ impl Controller {
         self.connections.clear();
     }
 
+    /// Records a request from the desktop's driver while its lease is
+    /// current. A request cannot acquire a lease or revive an expired one.
+    pub fn record_lease_request(
+        &mut self,
+        desktop: DesktopId,
+        connection: ConnectionId,
+        now: Duration,
+    ) {
+        if self.shutting_down || self.idle_lease_expired(desktop, now) {
+            return;
+        }
+        if let Ok(slot) = self.slot_mut(desktop)
+            && slot.ending.is_none()
+            && let Some(session) = &mut slot.driving_session
+            && session.owner == connection
+        {
+            session.last_activity = now;
+        }
+    }
+
     /// Reports expiry without releasing the lease which excludes cleanup races.
     pub fn idle_lease_expired(&self, desktop: DesktopId, now: Duration) -> bool {
         self.desktops.get(&desktop).is_some_and(|slot| {

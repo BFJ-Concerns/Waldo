@@ -171,7 +171,9 @@ Interrupt the agent in its own session, with whatever its client provides
 for that, so that it plans no further actions. When the agent's driving lease has been idle for 30 seconds
 (`WALDO_LEASE_IDLE_TIMEOUT_SECONDS`), it lapses and Waldo releases any held
 keys or buttons. A running batch keeps its lease. The idle interval starts
-when the batch ends. Only the connection that holds the lease can end it
+when the lease is acquired or handed over. It restarts when a batch ends
+or Waldo handles a request from the holder for that desktop, including
+Query or Observe. Only the connection that holds the lease can end it
 with Stop.
 A batch on a private desktop ends with the desktop: `waldo desktops` lists
 the private desktops, and `waldo end-desktop DESKTOP_ID` ends one, cancelling

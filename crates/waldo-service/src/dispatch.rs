@@ -1,8 +1,8 @@
-use waldo_controller::LeaseError;
+use waldo_controller::{Controller, LeaseError};
 use waldo_protocol::{
-    ClientMessage, ConnectionId, DesktopKind, EndDesktopResult, ErrorCode, HandoverResult,
-    ProtocolError, QueryResult, ReleasedSession, RequestId, ServerMessage, StartDesktopResult,
-    StopResult,
+    ClientMessage, ConnectionId, DesktopId, DesktopKind, DesktopSelector, EndDesktopResult,
+    ErrorCode, HandoverResult, ProtocolError, QueryResult, ReleasedSession, RequestId,
+    ServerMessage, StartDesktopResult, StopResult,
 };
 
 use crate::{
@@ -22,6 +22,12 @@ pub(crate) async fn dispatch(
 ) -> ServerMessage {
     let request_id = message.request_id();
     if !matches!(message, ClientMessage::ListDesktops { .. }) {
+        {
+            let mut controller = state.controller.lock().await;
+            if let Some(desktop) = activity_desktop(&message, &controller, connection_id) {
+                controller.record_lease_request(desktop, connection_id, state.elapsed());
+            }
+        }
         state.cleanup_expired_lease().await;
     }
     match message {
@@ -207,6 +213,42 @@ pub(crate) async fn dispatch(
                 Err(error) => error_response(request_id, error),
             }
         }
+    }
+}
+
+/// Identifies the lease a request can keep before dispatch does any
+/// inspection, starts a private desktop, or awaits expiry cleanup.
+fn activity_desktop(
+    message: &ClientMessage,
+    controller: &Controller,
+    connection: ConnectionId,
+) -> Option<DesktopId> {
+    let selector = match message {
+        ClientMessage::Observe { request, .. } => request.desktop,
+        ClientMessage::Query { request, .. } => request.desktop,
+        ClientMessage::Act { request, .. } => {
+            return controller.observation_desktop(connection, request.observation_id);
+        }
+        ClientMessage::Handover { request, .. } => match request.desktop {
+            Some(selector) => Some(selector),
+            None => {
+                return match controller.desktops_driven_by(connection).as_slice() {
+                    [desktop] => Some(*desktop),
+                    _ => None,
+                };
+            }
+        },
+        ClientMessage::PrepareLaunch { request, .. } => return Some(request.desktop_id),
+        ClientMessage::Hello { .. }
+        | ClientMessage::Stop { .. }
+        | ClientMessage::ListDesktops { .. }
+        | ClientMessage::StartDesktop { .. }
+        | ClientMessage::EndDesktop { .. } => return None,
+    };
+    match selector {
+        None | Some(DesktopSelector::Private {}) => controller.private_desktop_of(connection),
+        Some(DesktopSelector::Live {}) => Some(controller.live_desktop()),
+        Some(DesktopSelector::Existing { desktop_id }) => Some(desktop_id),
     }
 }
 
