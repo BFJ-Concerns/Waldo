@@ -348,8 +348,11 @@ pub struct StartDesktopResult {
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 pub struct EndDesktopResult {
     pub desktop_id: DesktopId,
-    /// Payload-free reason the desktop's processes could not all be ended;
-    /// absent when nothing of it is left running.
+    /// Payload-free reason something was left behind: desktop state the
+    /// clean-up of the desktop's driving lease could not restore, or
+    /// processes of the desktop that could not all be ended. Absent when
+    /// the lease's clean-up completed and nothing of the desktop is left
+    /// running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleanup_limitation: Option<String>,
 }
