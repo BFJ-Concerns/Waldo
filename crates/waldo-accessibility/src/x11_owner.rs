@@ -546,7 +546,7 @@ mod tests {
             let mut process = Command::new("sh")
                 .args([
                     "-c",
-                    r#"exec Xvfb -displayfd 3 -nolisten tcp -screen 0 1280x1024x24 -auth "$1" 3>&1 1>/dev/null 2>/dev/null"#,
+                    r#"exec Xvfb -displayfd 3 -nolisten tcp -screen 0 1280x1024x24 -auth "$1" 3>&1 1>&2"#,
                     "_",
                 ])
                 .arg(authority)
@@ -558,7 +558,9 @@ mod tests {
                 process,
                 display: String::new(),
             };
-            let number = wait_for_readiness(&mut stdout, |line| line.parse::<u16>().ok());
+            let number = wait_for_readiness("Xvfb display allocation", &mut stdout, |line| {
+                line.parse::<u16>().ok()
+            });
             server.display = format!(":{number}");
             server
         }
@@ -578,7 +580,8 @@ mod tests {
                 .unwrap();
             let mut stdout = BufReader::new(process.stdout.take().unwrap());
             let mut holder = WindowHolder { process, window: 0 };
-            holder.window = wait_for_readiness(&mut stdout, |line| {
+            let fixture = format!("X11 window holder {title:?} ({width}x{height})");
+            holder.window = wait_for_readiness(&fixture, &mut stdout, |line| {
                 line.strip_prefix("ready ")?.parse().ok()
             });
             holder
@@ -588,37 +591,46 @@ mod tests {
     /// Reads fixture readiness through an absolute deadline, including when
     /// the test harness prefixes output or a child writes a partial line.
     fn wait_for_readiness<T>(
+        fixture: &str,
         stdout: &mut BufReader<std::process::ChildStdout>,
         parse: impl Fn(&str) -> Option<T>,
     ) -> T {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut line = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut output = Vec::new();
+        let mut line_start = 0;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            assert!(!remaining.is_zero(), "fixture readiness timed out");
+            assert!(
+                !remaining.is_zero(),
+                "{fixture} readiness timed out. Readiness output: {:?}",
+                String::from_utf8_lossy(&output)
+            );
             if stdout.buffer().is_empty() {
                 let mut fds = [PollFd::new(stdout.get_ref().as_fd(), PollFlags::POLLIN)];
                 match poll(&mut fds, PollTimeout::try_from(remaining).unwrap()) {
                     Ok(0) | Err(Errno::EINTR) => continue,
                     Ok(_) => {}
-                    Err(error) => panic!("cannot read fixture readiness: {error}"),
+                    Err(error) => panic!("cannot wait for {fixture} readiness: {error}"),
                 }
             }
             let bytes = stdout.fill_buf().unwrap();
             assert!(
                 !bytes.is_empty(),
-                "fixture exited before reporting readiness"
+                "{fixture} closed its readiness pipe. Readiness output: {:?}",
+                String::from_utf8_lossy(&output)
             );
             if let Some(newline) = bytes.iter().position(|byte| *byte == b'\n') {
-                line.extend_from_slice(&bytes[..newline]);
+                output.extend_from_slice(&bytes[..=newline]);
                 stdout.consume(newline + 1);
-                if let Some(ready) = parse(std::str::from_utf8(&line).unwrap()) {
+                let line_end = output.len() - 1;
+                if let Some(ready) = parse(&String::from_utf8_lossy(&output[line_start..line_end]))
+                {
                     return ready;
                 }
-                line.clear();
+                line_start = output.len();
             } else {
                 let read = bytes.len();
-                line.extend_from_slice(bytes);
+                output.extend_from_slice(bytes);
                 stdout.consume(read);
             }
         }
