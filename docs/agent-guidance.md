@@ -446,8 +446,9 @@ agent needs it.
   accessibility action's `set_text` operation on the field's handle, or
   selects what is to go and sends the text over the selection. `set_text`
   reads the field back: it is `executed` only once the field is seen to
-  hold the text and nothing else. Waldo starts no further read once a
-  second has passed, though a read under way can end later, and the
+  hold the text and nothing else. Waldo reads for about a second: it
+  checks the deadline after each read, so the last read can start as the
+  second ends and confirm the text after it. The
   operation is `indeterminate` with `verification_failed` when the field
   gives no text to read, does not hold exactly the text by then, or the
   batch is stopped between reads; a Stop that gives up a read under way

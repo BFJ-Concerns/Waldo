@@ -740,12 +740,14 @@ reports which backends are available and, for each unavailable one, its
   exits without ending them, a separate supervisor for each desktop stops
   its processes and removes its runtime directory, the home directory
   launched applications used included.
-- On each desktop, operation is foreground-only and single-driver. One
-  connection holds a desktop's driving lease, and pointer, keyboard and
-  clipboard input land on that desktop's foreground; only window and
-  workspace operations can target an unfocused window by its ID. Background
-  application input and an independent seat on the live desktop are not
-  supported.
+- On each desktop, operation is single-driver: one connection holds a
+  desktop's driving lease. Pointer, keyboard and clipboard input land on
+  that desktop's foreground. Window and workspace operations can target an
+  unfocused window by its ID, and an accessibility action by an element's
+  handle, which may come from an earlier observation of another window,
+  reaches that element whichever window has focus. Pointer or keyboard
+  input to an application in the background and an independent seat on
+  the live desktop are not supported.
 - Niri is the only supported compositor. The installer installs and proves
   the plugin in each of Claude Code, the Codex CLI and the Antigravity CLI
   that is on `PATH`, needs at least one, and fails if any of their proofs

@@ -220,8 +220,10 @@ installer's.
   The installer installs and proves the plugin in each supported agent on
   `PATH`, and any agent's failure fails the installation.
 - On each desktop Waldo drives the foreground, with one driver at a time.
-  It cannot send input to an application in the background, and on your
-  live desktop that foreground is yours. Query reports whether the
+  Its pointer, keyboard and clipboard input go to the application in the
+  foreground, and on your live desktop that foreground is yours. An
+  accessibility action by an element's handle reaches that element
+  whichever window has focus. Query reports whether the
   controller can serve a private desktop, and why when it cannot.
 - It is a development tool for your own machine, not for a shared
   workstation.
