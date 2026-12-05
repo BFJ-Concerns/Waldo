@@ -687,36 +687,32 @@ fn matrix_cells(
         &layout_evidence,
     ));
 
-    for (dimension, value, environment_name, reason) in [
+    for (dimension, value, reason) in [
         (
             "layout_change",
             "hot_plug",
-            "WALDO_VERIFICATION_SAFE_HOTPLUG",
-            "no safely authorised disposable hot-plug provider is configured",
+            "preflight has no probe for a disposable hot-plug provider",
         ),
         (
             "clipboard",
             "manager_present",
-            "WALDO_VERIFICATION_CLIPBOARD_MANAGER",
-            "no deterministic clipboard-manager fixture is configured",
+            "preflight has no probe for a deterministic clipboard manager",
         ),
         (
             "accessibility",
             "successful_focus",
-            "WALDO_VERIFICATION_ATSPI_FOCUS_FIXTURE",
-            "no deterministic consumer that accepts AT-SPI Focus is configured",
+            "preflight has no probe for an AT-SPI consumer that accepts Focus",
         ),
         (
             "lifecycle",
             "disruptive_session",
-            "WALDO_VERIFICATION_DISPOSABLE_SESSION",
-            "no safely authorised disposable desktop session is configured",
+            "preflight has no probe for a disposable desktop session",
         ),
     ] {
         cells.push(admission(
             dimension,
             value,
-            declared_available(environment_name),
+            false,
             reason,
             &["environment.json".to_owned()],
         ));
@@ -1106,15 +1102,6 @@ fn program_path(
                 metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
             })
         }))
-}
-
-fn declared_available(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes"
-        )
-    })
 }
 
 fn generated_at() -> Result<String, std::time::SystemTimeError> {
