@@ -17,7 +17,9 @@
 //! values it has taken since. A narrow difference whose pixels have still
 //! not turned back once [`CARET_TURN`] has passed since the first such
 //! difference is a change, and so is each one like it after; a change
-//! leaves nothing undecided, so it settles once it stops. A frame that
+//! leaves nothing undecided, so it settles once it stops. A blink settles
+//! nothing while pixels an earlier narrow difference changed have still
+//! not turned back. A frame that
 //! matches the one before decides nothing, so a caret sampled more slowly
 //! than it blinks, and seen off twice running, is not taken for a change.
 //!
@@ -180,7 +182,11 @@ impl CaretBlinks {
                     blink &= self.blinks(pixel);
                 }
                 if blink {
-                    self.unturned = Unturned::None;
+                    // Pixels an earlier narrow difference changed that have
+                    // not turned back are still what they were taken for.
+                    if self.pixels.values().all(|history| history.turned) {
+                        self.unturned = Unturned::None;
+                    }
                     return Verdict::NoChange;
                 }
                 let since = match self.unturned {

@@ -611,6 +611,28 @@ mod tests {
     }
 
     #[test]
+    fn a_caret_blink_after_a_separate_narrow_update_does_not_settle_the_frame() {
+        // After the typed text, the caret blinks once, a thin line beside it
+        // darkens once and holds, and the caret goes on blinking.
+        let caret = [230, 0, 230, 230]
+            .into_iter()
+            .chain([0, 0, 0, 230, 230, 230].into_iter().cycle());
+        let line = [250, 250, 250, 200]
+            .into_iter()
+            .chain(std::iter::repeat(200));
+        let (settling, _) = sample_pixels(
+            field(false, 230, 250),
+            caret
+                .zip(line)
+                .map(|(caret, line)| field(true, caret, line)),
+        );
+
+        // The line never turns back, so it is never shown to be a blink.
+        assert_eq!(settling.frame_state, ApplicationFrameState::Changing);
+        assert!(settling.deadline_reached);
+    }
+
+    #[test]
     fn a_narrow_difference_undecided_at_the_window_end_holds_it_open_until_decided() {
         // The caret holds solid for most of the second, then begins to fade
         // just before the window closes and turns well after it.
