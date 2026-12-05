@@ -290,6 +290,30 @@ PYTHON
     esac
 }
 
+private_desktop_french_glib_prerequisites() {
+    local status=0
+    bounded 10s env LC_ALL=fr_FR.UTF-8 LANGUAGE=fr python3 - <<'PYTHON' || status=$?
+import locale
+import sys
+
+from gi.repository import GLib
+
+try:
+    locale.setlocale(locale.LC_ALL, "")
+except locale.Error:
+    sys.exit(3)
+message = "Object does not exist at path “%s”"
+if GLib.dgettext("glib20", message) == message:
+    sys.exit(4)
+PYTHON
+    case "$status" in
+        0) ;;
+        3) printf 'fr_FR.UTF-8 locale unavailable' ;;
+        4) printf 'French GLib translations unavailable' ;;
+        *) return "$status" ;;
+    esac
+}
+
 require_private_desktop_prerequisites() {
     local missing result=0
     for missing in "$@"; do
@@ -303,6 +327,7 @@ require_private_desktop_prerequisites() {
 
 test_private_desktops() {
     local niri compositor manager bus gtk runtime gtk_runtime x11
+    local french_glib=
     niri=$(missing_programs niri)
     compositor=$(missing_programs niri Xvfb)
     manager=$(missing_programs systemd-run systemctl busctl timeout)
@@ -322,6 +347,9 @@ test_private_desktops() {
         gtk=$(private_desktop_gtk_prerequisites) || return 1
     fi
     gtk_runtime="${runtime:-$gtk}"
+    if [[ -z "$gtk_runtime" ]]; then
+        french_glib=$(private_desktop_french_glib_prerequisites) || return 1
+    fi
 
     x11=$(missing_programs Xwayland xwayland-satellite)
     if [[ -z "$runtime" && -z "$x11" ]] &&
@@ -333,7 +361,7 @@ test_private_desktops() {
         cgroup="no cgroup v2 hierarchy"
     fi
     if [[ "${WALDO_GATE_REQUIRE_PRIVATE_DESKTOPS:-0}" == 1 ]]; then
-        stage "private desktop prerequisites" require_private_desktop_prerequisites "$gtk_runtime" "$x11" "$cgroup"
+        stage "private desktop prerequisites" require_private_desktop_prerequisites "$gtk_runtime" "$french_glib" "$x11" "$cgroup"
     fi
 
     test_with_prerequisites runtime::tests::the_nested_compositor_accepts_its_configuration \
@@ -346,6 +374,8 @@ test_private_desktops() {
         "${manager:-$cgroup}" -p waldo-private-desktop --lib
     test_with_prerequisites x11_owner::tests::the_x_server_names_the_process_that_created_the_window \
         "$(missing_programs Xvfb)" -p waldo-accessibility --lib
+    test_with_prerequisites read_tests::gtk::a_removed_gtk_element_is_stale_with_a_french_dbus_reply \
+        "${gtk_runtime:-$french_glib}" -p waldo-accessibility --lib
     test_with_prerequisites independent_desktops_have_a_seat_output_and_buses_and_end_their_applications \
         "$gtk_runtime" -p waldo-private-desktop --test nested
     test_with_prerequisites a_read_keeps_completed_bytes_when_the_offer_is_withdrawn \

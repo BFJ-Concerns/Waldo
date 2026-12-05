@@ -26,4 +26,5 @@ zbus.workspace = true
 path = "src/lib.rs"
 
 [dev-dependencies]
+waldo-private-desktop = { path = "../waldo-private-desktop" }
 zbus = { workspace = true, features = ["p2p"] }

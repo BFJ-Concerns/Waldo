@@ -13,6 +13,8 @@ use zbus::{
 use super::*;
 use crate::bus::CALL_LIMIT;
 
+mod gtk;
+
 const NAME: &str = ":1.42";
 const PATH: &str = "/org/a11y/atspi/accessible/42";
 const INTROSPECTABLE: &str = "org.freedesktop.DBus.Introspectable";
