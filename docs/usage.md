@@ -339,9 +339,10 @@ none declared, when the last action is a wait whose predicate held;
 `failed` when every verification predicate was false; and `inconclusive`
 when they disagreed, or when the batch has neither verification nor a
 final wait that held.
-Batches
-stop at a failed or unverifiable execution boundary and do not roll back
-earlier actions. An indeterminate receipt means an action may have executed.
+Batches stop at a failed or unverifiable execution boundary. Earlier actions
+keep their effects. After a dispatch refusal, Act attempts one fresh observation
+and returns its receipts. An indeterminate receipt means an action may have
+executed.
 
 ## Accessibility limitations
 

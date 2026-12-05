@@ -2732,6 +2732,98 @@ async fn final_wait_reports_its_receipt_and_explicit_verification_still_runs() {
 }
 
 #[tokio::test]
+async fn a_refused_pointer_action_returns_one_fresh_observation_without_stop() {
+    struct RefusePath;
+
+    impl ActionExecutor for RefusePath {
+        fn execute(
+            &self,
+            action: &Action,
+            _cancellation: &ExecutionToken,
+        ) -> Result<ActionExecution, ActionExecutionFailure> {
+            if matches!(action, Action::PointerPath { .. }) {
+                return Err(ActionExecutionFailure::not_executed(
+                    ProtocolError::invalid_request(
+                        "a pointer drag cannot cross an output boundary",
+                    ),
+                ));
+            }
+            Ok(ActionRoute::VirtualPointer.into())
+        }
+    }
+
+    let path = test_socket();
+    let captures = Arc::new(AtomicUsize::new(0));
+    let service = ControllerService::bind_with_all_backends(
+        &path,
+        Duration::from_secs(30),
+        Arc::new(FixedInspector),
+        Arc::new(CountingCapturer {
+            calls: Arc::clone(&captures),
+        }),
+        Arc::new(RefusePath),
+    )
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(service.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
+    let mut stream = start_act(&path, "refused-pointer-path", |_| {
+        let position = LogicalPoint { x: 300.0, y: 400.0 };
+        let button = |state| Action::PointerButton {
+            button: waldo_protocol::PointerButton::Primary,
+            state,
+        };
+        vec![
+            Action::PointerMoveAbsolute { position },
+            button(waldo_protocol::InputState::Pressed),
+            Action::PointerPath {
+                points: vec![position],
+                duration_ms: 20_000,
+            },
+            button(waldo_protocol::InputState::Released),
+        ]
+    })
+    .await;
+    let response = tokio::time::timeout(Duration::from_secs(5), read_message(&mut stream))
+        .await
+        .expect("refused batch did not return")
+        .unwrap();
+    let ServerMessage::Acted { result, .. } = response else {
+        panic!("Act failed: {response:?}");
+    };
+    assert_eq!(result.stop_reason, StopReason::ExecutionFailed);
+    assert_eq!(
+        result
+            .receipts
+            .iter()
+            .map(|receipt| receipt.status)
+            .collect::<Vec<_>>(),
+        [
+            ReceiptStatus::Executed,
+            ReceiptStatus::Executed,
+            ReceiptStatus::Failed,
+            ReceiptStatus::NotExecuted,
+        ]
+    );
+    assert_eq!(
+        result.receipts[2].error.as_ref().unwrap().code,
+        ErrorCode::InvalidRequest
+    );
+    assert_eq!(result.first_not_executed, Some(2));
+    assert!(result.observation.is_some());
+    assert_eq!(result.completion_evidence.frames_compared, Some(0));
+    assert!(!result.completion_evidence.settle_deadline_reached);
+    // One Observe and one post-action observation, each with and without the cursor.
+    assert_eq!(captures.load(Ordering::SeqCst), 4);
+
+    drop(stream);
+    shutdown_tx.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[tokio::test]
 async fn final_capture_failure_preserves_receipts_for_executed_actions() {
     let path = test_socket();
     let service = ControllerService::bind_with_all_backends(

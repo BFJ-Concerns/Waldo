@@ -212,6 +212,13 @@ pub(crate) async fn act(
             return error_response(request_id, ErrorCode::Internal, &error.to_string(), true);
         }
     };
+    // A dispatch refusal still gets a fresh observation. A timed-out wait
+    // retains frame evidence about the actions it followed.
+    let settle_frames = expect_visual_change
+        && matches!(
+            execution.stop_reason,
+            StopReason::Completed | StopReason::WaitFailed
+        );
     let PostActionObservation {
         captured,
         frame_state,
@@ -221,7 +228,7 @@ pub(crate) async fn act(
     } = capture_post_action_observation(
         result_source,
         &grounding,
-        expect_visual_change,
+        settle_frames,
         state,
         &desktop,
         connection_id,

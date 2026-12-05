@@ -364,6 +364,8 @@ test_private_desktops() {
         "$runtime" -p waldo-private-desktop --test nested
     private_desktop_cleanup_test real_backends_address_three_nested_desktops_independently \
         "$gtk_runtime" "$x11" -p waldo-service --test nested_service
+    test_with_prerequisites a_held_pointer_moves_and_is_released_in_the_application \
+        "$gtk_runtime" -p waldo-service --test nested_service
     test_with_prerequisites paste_keeps_serving_after_a_clipboard_watcher_reads_it \
         "$gtk_runtime" -p waldo-service --test nested_service
     test_with_prerequisites text_entry_finds_the_focus_input_gave_without_observing_it \
