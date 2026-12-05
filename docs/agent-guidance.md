@@ -404,7 +404,12 @@ to the schema.
   selection, and the rest of the field stays. Text sent into a field that
   holds text adds to it. To replace what a field holds, the agent uses the
   accessibility action's `set_text` operation on the field's handle, or
-  selects what is to go and sends the text over the selection.
+  selects what is to go and sends the text over the selection. `set_text`
+  reads the field back: it is `executed` only once the field is seen to
+  hold the text and nothing else, within a second, and `indeterminate`
+  with `verification_failed` when the field gives no text to read, does
+  not hold exactly the text by then, or the batch is stopped first. A
+  field that masks or reformats its text is `indeterminate` every time.
 - **Where entered text lands.** Waldo finds the field, and reads its caret
   and selection, as the text action runs, in the window that has focus
   then, so the agent need not observe with `include_accessibility` first.
@@ -506,6 +511,13 @@ to the schema.
   plans any keys: the compositor's active layout and its keymap disagree,
   and the refusal lasts until they agree, so sending the action again can
   meet it again. Where it returns, the agent tells the operator.
+- **Text over held keys.** Typed text presses and releases every key it
+  types with. While an earlier action holds a modifier or a lock, all typed
+  text is refused with `unsupported_capability`; while it holds any other
+  key, text typed with that key is refused the same way, before any key is
+  sent, and text that needs none of the held keys still goes out. The agent
+  releases the held key, or presses a lock's key again, before sending the
+  text.
 - **Pasted text.** The `clipboard_paste` text route offers the text on the
   desktop's clipboard, sends the focused application the paste chord, and
   when it finishes, failed or not, puts back what the clipboard held
