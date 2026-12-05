@@ -2863,20 +2863,30 @@ async fn a_refused_pointer_action_returns_one_fresh_observation_without_stop() {
         refused: AtomicBool,
     }
 
+    impl RefusePath {
+        fn capture(&self, output: &str, after_refusal: &[u8]) -> Result<Capture, CaptureError> {
+            self.captures.fetch_add(1, Ordering::SeqCst);
+            let mut capture = FixedCapturer.capture_output(output)?;
+            capture.png = if self.refused.load(Ordering::SeqCst) {
+                after_refusal.to_vec()
+            } else {
+                b"before refusal".to_vec()
+            };
+            Ok(capture)
+        }
+    }
+
     impl ScreenCapturer for RefusePath {
         fn available(&self) -> bool {
             true
         }
 
         fn capture_output(&self, output: &str) -> Result<Capture, CaptureError> {
-            self.captures.fetch_add(1, Ordering::SeqCst);
-            let mut capture = FixedCapturer.capture_output(output)?;
-            capture.png = if self.refused.load(Ordering::SeqCst) {
-                b"after refusal".to_vec()
-            } else {
-                b"before refusal".to_vec()
-            };
-            Ok(capture)
+            self.capture(output, b"after refusal with cursor")
+        }
+
+        fn capture_application_output(&self, output: &str) -> Result<Capture, CaptureError> {
+            self.capture(output, b"after refusal without cursor")
         }
 
         fn capture_region(
@@ -2971,8 +2981,8 @@ async fn a_refused_pointer_action_returns_one_fresh_observation_without_stop() {
         .expect("refusal must return an observation");
     assert_eq!(
         BASE64.decode(&observation.image.data_base64).unwrap(),
-        b"after refusal",
-        "the returned image must be the post-action frame"
+        b"after refusal with cursor",
+        "the returned image must be the post-action frame with the cursor"
     );
     assert_eq!(result.completion_evidence.frames_compared, Some(0));
     assert!(!result.completion_evidence.settle_deadline_reached);
