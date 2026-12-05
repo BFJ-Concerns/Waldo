@@ -411,12 +411,16 @@ fn process_gone(pid: u32) -> bool {
 }
 
 fn daemon_command(socket: &Path, ambient: &PrivateDesktop) -> Command {
+    daemon_with_lease_timeout(socket, ambient, "60")
+}
+
+fn daemon_with_lease_timeout(socket: &Path, ambient: &PrivateDesktop, seconds: &str) -> Command {
     let endpoints = ambient.endpoints();
     let mut daemon = Command::new(env!("CARGO_BIN_EXE_waldod"));
     daemon
         .arg("--socket")
         .arg(socket)
-        .args(["--idle-timeout-seconds", "60"])
+        .args(["--idle-timeout-seconds", seconds])
         .env("WAYLAND_DISPLAY", endpoints.wayland_socket().unwrap())
         .env("NIRI_SOCKET", endpoints.niri_socket().unwrap())
         .env("DBUS_SESSION_BUS_ADDRESS", endpoints.session_bus().unwrap())
@@ -547,6 +551,110 @@ async fn missing_programs_are_explained_and_prevent_private_startup() {
         "{reason}"
     );
     assert!(error.message.contains("Xvfb"), "{error:?}");
+}
+
+#[tokio::test]
+#[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
+async fn a_held_pointer_moves_and_is_released_in_the_application() {
+    let root = TestDirectory::new("wdp");
+    let ambient =
+        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+    let socket = root.0.join("controller.sock");
+    let _daemon = Process(
+        daemon_with_lease_timeout(&socket, &ambient, "8")
+            .spawn()
+            .unwrap(),
+    );
+    let mut owner = connect_daemon(&socket, "pointer-owner").await;
+    let desktop = query(&mut owner, None).await;
+    let probe = Probe {
+        position: LogicalPoint { x: 320.0, y: 330.0 },
+        ..test_probe(&root, "Waldo probe held pointer")
+    };
+    let _app = probe.launch(&ambient, &socket, &desktop, "wayland");
+    let before = ready_frame(&mut owner, &desktop, &probe).await;
+    let point = |x| LogicalPoint {
+        x,
+        y: probe.position.y,
+    };
+    let button = |state| Action::PointerButton {
+        button: PointerButton::Primary,
+        state,
+    };
+    let to = point(460.0);
+    let drag = vec![
+        Action::PointerMoveAbsolute {
+            position: probe.position,
+        },
+        button(InputState::Pressed),
+        Action::PointerPath {
+            points: vec![point(390.0), to],
+            duration_ms: 180,
+        },
+        button(InputState::Released),
+    ];
+    let result = act(&mut owner, &before, drag).await;
+    assert_eq!(result.stop_reason, waldo_protocol::StopReason::Completed);
+    eventually("application to record motion while held", || {
+        fs::read_to_string(probe.log.with_extension("drag"))
+            .ok()
+            .filter(|motions| motions.lines().any(|line| line == "460 330"))
+    })
+    .await;
+    eventually("application release at drag destination", || {
+        probe.input().contains("release 1 460 330").then_some(())
+    })
+    .await;
+
+    let mut first_driver = Some(owner);
+    for (index, ending) in ["stop", "disconnect", "idle expiry"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut driver = match first_driver.take() {
+            Some(driver) => driver,
+            None => connect_daemon(&socket, &ending.replace(' ', "-")).await,
+        };
+        let before = observe(&mut driver, &desktop).await;
+        // Space the presses out so GTK does not merge their click counts.
+        let position = point(500.0 + index as f64 * 100.0);
+        act(
+            &mut driver,
+            &before,
+            vec![
+                Action::PointerMoveAbsolute { position },
+                button(InputState::Pressed),
+            ],
+        )
+        .await;
+        let press = format!("press 1 {:.0} {:.0}", position.x, position.y);
+        let release = format!("release 1 {:.0} {:.0}", position.x, position.y);
+        eventually("application press before ending the lease", || {
+            probe.input().contains(&press).then_some(())
+        })
+        .await;
+        assert!(!probe.input().contains(&release), "{ending}");
+        match ending {
+            "stop" => {
+                let response = request(
+                    &mut driver,
+                    ClientMessage::Stop {
+                        request_id: RequestId::new(5),
+                        request: waldo_protocol::StopRequest {},
+                    },
+                )
+                .await;
+                let ServerMessage::Stopped { result, .. } = response else {
+                    panic!("Stop failed: {response:?}");
+                };
+                assert_eq!(result.released_sessions.len(), 1);
+                assert_eq!(result.cleanup_limitation, None);
+            }
+            "disconnect" => drop(driver),
+            _ => {}
+        }
+        eventually(ending, || probe.input().contains(&release).then_some(())).await;
+    }
 }
 
 #[tokio::test]

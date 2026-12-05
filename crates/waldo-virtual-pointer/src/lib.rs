@@ -77,10 +77,12 @@ impl VirtualPointerExecutor {
                     .map_err(ActionExecutionFailure::not_executed)?,
             );
         }
-        let result = operation(guard.as_mut().expect("pointer state was initialised"));
-        if matches!(result, Err(ActionExecutionFailure::Indeterminate { .. })) {
-            // Closing the device is the only honest recovery after the socket
-            // can no longer tell us which queued requests reached Niri.
+        let state = guard.as_mut().expect("pointer state was initialised");
+        let result = operation(state);
+        if matches!(result, Err(ActionExecutionFailure::Indeterminate { .. }))
+            && state.held_buttons.is_empty()
+        {
+            // Keep any held buttons with their device for lease cleanup.
             guard.take();
         }
         result
@@ -105,14 +107,17 @@ impl ActionExecutor for VirtualPointerExecutor {
     }
 
     fn release_all(&self) -> Option<String> {
-        // Destroying the virtual device is the compositor-owned release-all
-        // boundary, including after an interrupted explicit press; a poisoned
-        // lock still holds the device, so recover the guard to drop it.
-        self.state
+        // A poisoned lock still holds the device and its buttons.
+        let mut guard = self
+            .state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        None
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = guard.take()?;
+        state.release_held().err().map(|error| {
+            format!(
+                "virtual-pointer release did not complete, so buttons may still be held: {error}"
+            )
+        })
     }
 }
 
@@ -208,7 +213,15 @@ impl PointerState {
         action: &Action,
         cancellation: &ExecutionToken,
     ) -> Result<(), ActionExecutionFailure> {
-        self.refresh_output_inventory(endpoints)?;
+        if !matches!(
+            action,
+            Action::PointerButton {
+                state: InputState::Released,
+                ..
+            }
+        ) {
+            self.refresh_output_inventory(endpoints)?;
+        }
         let prepared = PreparedAction::from_action(action, endpoints)
             .map_err(ActionExecutionFailure::not_executed)?;
         cancelled_before_dispatch(cancellation)?;
@@ -219,7 +232,13 @@ impl PointerState {
                 self.pointer.motion(input_event_time_ms(), x, y);
                 self.pointer.frame();
             }
-            PreparedAction::Button { button, state } => self.button(button, state),
+            PreparedAction::Button { button, state } => match state {
+                InputState::Pressed => self.press_button(button),
+                InputState::Released => {
+                    self.send_button(button_code(button), ButtonState::Released);
+                    return self.confirm_button_release(button);
+                }
+            },
             PreparedAction::Click {
                 point,
                 button,
@@ -227,9 +246,10 @@ impl PointerState {
             } => {
                 self.send_absolute(&point)?;
                 for _ in 0..count {
-                    self.button(button, InputState::Pressed);
-                    self.button(button, InputState::Released);
+                    self.press_button(button);
+                    self.send_button(button_code(button), ButtonState::Released);
                 }
+                return self.confirm_button_release(button);
             }
             PreparedAction::Drag {
                 points,
@@ -237,15 +257,19 @@ impl PointerState {
                 delay,
             } => {
                 let first = points.first().expect("prepared drag is non-empty");
+                require_path_output(Some(&first.output), &points)?;
                 self.send_absolute(first)?;
-                self.button(button, InputState::Pressed);
+                self.press_button(button);
                 self.flush_dispatched("start virtual-pointer drag")?;
                 let result = self.follow_prepared_path(&points[1..], delay, cancellation, true);
-                self.button(button, InputState::Released);
-                self.flush_dispatched("release virtual-pointer drag button")?;
-                result?;
+                self.send_button(button_code(button), ButtonState::Released);
+                self.confirm_button_release(button)?;
+                return result;
             }
             PreparedAction::Path { points, delay } => {
+                if !self.held_buttons.is_empty() {
+                    require_path_output(self.pointer_output.as_deref(), &points)?;
+                }
                 self.follow_prepared_path(&points, delay, cancellation, false)?;
                 return Ok(());
             }
@@ -279,32 +303,24 @@ impl PointerState {
         &mut self,
         endpoints: &DesktopEndpoints,
     ) -> Result<(), ActionExecutionFailure> {
-        if self.held_buttons.is_empty() {
-            // A fresh device binds the compositor's current wl_output objects, including
-            // remove-and-readd mutations which reuse an output name.
-            *self = Self::connect(endpoints).map_err(ActionExecutionFailure::not_executed)?;
-            return Ok(());
-        }
-
         if self.output_globals_unchanged(Instant::now() + WAYLAND_TIMEOUT)? {
             return Ok(());
         }
+        if !self.held_buttons.is_empty() {
+            return Err(ActionExecutionFailure::not_executed(
+                ProtocolError::backend_failure(
+                    "output topology changed while a pointer button was held; release the button before moving the pointer again",
+                    true,
+                ),
+            ));
+        }
 
-        let refreshed = Self::connect(endpoints).map_err(ActionExecutionFailure::not_executed)?;
-        *self = refreshed;
-        Err(ActionExecutionFailure::indeterminate(
-            ActionRoute::VirtualPointer,
-            ProtocolError::backend_failure(
-                "output topology changed while a pointer button was held; Waldo released the virtual device before refusing further dispatch",
-                true,
-            ),
-        ))
+        *self = Self::connect(endpoints).map_err(ActionExecutionFailure::not_executed)?;
+        Ok(())
     }
 
-    /// Whether the registry still advertises the output globals this
-    /// device bound. While a button is held the device and its outputs are
-    /// kept, so this compares the registry's output globals, which an
-    /// output removed and re-added under the same name does not keep.
+    /// Compare registry identities so a removed and re-added output with the
+    /// same name cannot reuse the old device binding.
     fn output_globals_unchanged(
         &mut self,
         deadline: Instant,
@@ -357,10 +373,7 @@ impl PointerState {
             return Ok(());
         }
         if !self.held_buttons.is_empty() {
-            return Err(ActionExecutionFailure::indeterminate(
-                ActionRoute::VirtualPointer,
-                ProtocolError::invalid_request("a pointer drag cannot cross an output boundary"),
-            ));
+            return Err(cross_output_drag());
         }
         let output = self
             .outputs
@@ -384,21 +397,53 @@ impl PointerState {
         Ok(())
     }
 
-    fn button(&mut self, button: PointerButton, state: InputState) {
-        let code = button_code(button);
-        let wayland_state = match state {
-            InputState::Pressed => {
-                self.held_buttons.insert(code);
-                ButtonState::Pressed
-            }
-            InputState::Released => {
-                self.held_buttons.remove(&code);
-                ButtonState::Released
-            }
-        };
-        self.pointer
-            .button(input_event_time_ms(), code, wayland_state);
+    fn send_button(&self, code: u32, state: ButtonState) {
+        self.pointer.button(input_event_time_ms(), code, state);
         self.pointer.frame();
+    }
+
+    fn press_button(&mut self, button: PointerButton) {
+        let code = button_code(button);
+        self.held_buttons.insert(code);
+        self.send_button(code, ButtonState::Pressed);
+    }
+
+    fn confirm_button_release(
+        &mut self,
+        button: PointerButton,
+    ) -> Result<(), ActionExecutionFailure> {
+        self.confirm_dispatch().map_err(|error| {
+            ActionExecutionFailure::indeterminate(
+                ActionRoute::VirtualPointer,
+                ProtocolError::backend_failure(
+                    format!("confirm virtual-pointer release: {error}"),
+                    true,
+                ),
+            )
+        })?;
+        self.held_buttons.remove(&button_code(button));
+        Ok(())
+    }
+
+    fn confirm_dispatch(&mut self) -> std::io::Result<()> {
+        roundtrip(
+            &self.connection,
+            &mut self.queue,
+            &mut self.wayland_state,
+            Instant::now() + WAYLAND_TIMEOUT,
+        )
+    }
+
+    fn release_held(&mut self) -> std::io::Result<()> {
+        if self.held_buttons.is_empty() {
+            return Ok(());
+        }
+        for code in std::mem::take(&mut self.held_buttons) {
+            self.send_button(code, ButtonState::Released);
+        }
+        // A flush alone leaves requests unread if the connection closes
+        // before the compositor services it.
+        self.confirm_dispatch()
     }
 
     fn follow_prepared_path(
@@ -612,13 +657,29 @@ impl PreparedPoint {
     }
 }
 
+fn require_path_output(
+    output: Option<&str>,
+    points: &[PreparedPoint],
+) -> Result<(), ActionExecutionFailure> {
+    if points
+        .iter()
+        .all(|point| Some(point.output.as_str()) == output)
+    {
+        Ok(())
+    } else {
+        Err(cross_output_drag())
+    }
+}
+
+fn cross_output_drag() -> ActionExecutionFailure {
+    ActionExecutionFailure::not_executed(ProtocolError::invalid_request(
+        "a pointer drag cannot cross an output boundary",
+    ))
+}
+
 impl Drop for PointerState {
     fn drop(&mut self) {
-        for button in std::mem::take(&mut self.held_buttons) {
-            self.pointer
-                .button(input_event_time_ms(), button, ButtonState::Released);
-        }
-        self.pointer.frame();
+        let _ = self.release_held();
         self.pointer.destroy();
         let _ = self.connection.flush();
     }

@@ -145,12 +145,11 @@ to the schema.
 ## The control loop and actions
 
 - **The control loop.** Query, then Observe, then one coherent Act batch that
-  cites the observation it was planned from, then inspect every receipt and
-  the returned image, then ground the next batch on fresh evidence — the
-  fresh post-action observation Act returned from bounded sampling when it
-  shows the needed source, otherwise a new Observe — then Stop when the
-  desktop work is finished, abandoned or handed back to the user.
-  `completion_evidence` says whether the application settled.
+  cites the observation it was planned from. Inspect every receipt and the
+  returned image. Ground the next batch on the returned observation when
+  it shows the needed source and the frame evidence below supports using
+  it. Use a new Observe when more evidence is needed. Stop when the desktop
+  work is finished, abandoned or handed back to the user.
 - **Exact action shapes.** Agents invent variants and fields: a `focus_window`
   action, a generic `pointer` action with a nested operation, `target`,
   `handle` or `condition` fields. The skill carries literal JSON examples of
@@ -256,14 +255,17 @@ to the schema.
   unless it answers an Act with a `backend_failure` whose message says the
   action may have executed, or with `internal`, where Waldo failed while
   the batch ran, perhaps after some of its actions; after either the agent
-  observes before sending anything again. A receipt's `error` belongs to the action that stopped the
-  batch: `failed` means it was not carried out, `indeterminate` that it may
-  have been, the actions before it ran, and those after it are
-  `not_executed`; MCP marks such a result as an error, and its receipts
-  still stand. `completion_error` reports something after the actions: the
-  result's observation could not be taken, or `verification` could not be
-  measured or was false. `retryable` true means the cause can pass, not
-  that the same request is right: after `focus_changed`,
+  observes before sending anything again. A receipt's `error` belongs to
+  the action that stopped the batch: `failed` means it was not carried out,
+  `indeterminate` that it may have been, the actions before it ran, and
+  those after it are `not_executed`. MCP marks such a result as an error,
+  and its receipts still stand. After a dispatch refusal, Act attempts one
+  fresh observation with the receipts. If any action ran or may have run,
+  Observe again before planning from the desktop state, since the frame
+  may precede its effects. `completion_error` reports a problem after the
+  actions. The observation could not be taken, `verification` could not be
+  measured, or the condition was false. When `retryable` is true, the
+  cause can pass. After `focus_changed`,
   `geometry_changed`, `target_lost` or `stale_observation` the agent
   observes again and plans the batch anew. A batch brings those on itself
   where a pointer, key, text or accessibility action follows a window or
@@ -294,17 +296,18 @@ to the schema.
   relied on whether they held or not. It is never by itself a reason to
   send an action again.
 - **How the condition is measured.** `verification` is measured once, after
-  post-action sampling ends: `frame_changed` and the element predicates on
-  the result's observation, `window_exists` and `focused_window` on an
-  inspection of the desktop's windows made just after it, and
+  collecting the post-action observation. Act measures `frame_changed`
+  and the element predicates on that observation, `window_exists` and
+  `focused_window` on a desktop inspection just after it, and
   `process_exited` on the process itself. A `wait` is measured repeatedly
   until its predicate holds or its timeout passes.
 - **What the frame evidence compares.** `completion_evidence.frame_state`
   describes the source the result's observation shows: the cited
   observation's source, or the one the batch's last `capture` action named.
-  After a batch holding an action that can change the screen, Act samples
-  that source for a bounded time and compares successive frames, and
-  `frames_compared` counts the comparisons: `settled` is a change that then
+  When a batch holds an action that can change the screen and either runs
+  to its end or stops at a `wait` with `wait_failed`, Act samples that
+  source for a bounded time and compares successive frames.
+  `frames_compared` counts those comparisons. `settled` is a change that then
   held still, `changing` one still under way when sampling stopped,
   `cursor_only` a change in the pointer's image alone, and `unchanged` no
   difference between any two frames compared. Sampling stops when its time
@@ -313,12 +316,15 @@ to the schema.
   period, which `settled` reports; and sooner still where a Stop or a
   failed capture ends it; a capture that fails after others leaves the
   result with no observation, but with the count and `frame_state` of the
-  frames before it. Where `frames_compared` is 0,
-  `unchanged` reports that nothing was compared: a batch of only waits,
-  clipboard actions and captures is given one frame, a result whose first
-  capture failed carries no observation, and the first frame of a newly captured source can take all
-  the sampling time. Where the result shows the cited source, the
-  comparison starts from the cited observation, so `unchanged` means the
+  frames before it. After a dispatch refusal, Act attempts one capture
+  with no settling period. `frames_compared` is 0, `frame_state` is
+  `unchanged` and `settle_deadline_reached` is false. If the capture fails,
+  the result has no observation and `completion_error` gives the cause.
+  A batch of only waits, clipboard actions and captures also gets one
+  frame. The first frame of a newly captured source can take all the
+  sampling time. Whenever `frames_compared` is 0, `unchanged` reports
+  that nothing was compared. When samples show the cited source, Act
+  starts from the cited observation, so `unchanged` means the
   application's pixels there were, at each sample, as that observation
   showed them: the batch changed nothing visible, its effect has yet to
   appear, or its effect came and went between samples. Where a `capture`
