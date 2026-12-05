@@ -2547,8 +2547,8 @@ async fn a_new_source_whose_first_sample_outlasts_a_second_is_still_compared() {
 
     assert_eq!(result.stop_reason, StopReason::Completed);
     assert_eq!(result.verification, vec![true]);
-    // The window widened to the slow capture, so frames after the baseline
-    // were compared, and held still.
+    // The window stays open until a frame after the baseline has been
+    // compared, and that frame held still.
     assert!(result.completion_evidence.frames_compared >= Some(1));
     assert_eq!(
         result.completion_evidence.frame_state,

@@ -13,7 +13,7 @@ use crate::{
     batch::BatchActionExecutor,
     desktop::Desktop,
     dispatch::lease_error,
-    observe::{CapturedObservation, capture_observation, validate_region_shape},
+    observe::{CapturedObservation, record_sampled_frame, sample_frame, validate_region_shape},
     server::ServiceState,
     settle::{FrameSettling, Next, SETTLE_POLL_INTERVAL},
     verification::{VerificationPlan, failed_verification, validate_predicate_shape},
@@ -312,26 +312,26 @@ async fn capture_post_action_observation(
         grounding.application_frame_fingerprint,
     ));
     let mut settling = FrameSettling::new(Instant::now(), baseline);
-    let mut captured_frame = None;
+    let mut last_frame = None;
     let mut completion_error = None;
+    // Frames are sampled bare; accessibility state is read once, for the
+    // frame that is returned, so an application that stopped answering holds
+    // up the result once rather than at every sample.
     while !cancellation.is_cancelled() {
-        let capture_started = Instant::now();
-        let capture = capture_observation(
-            source.clone(),
+        let sample = sample_frame(
+            &source,
             grounding.include_accessibility,
-            state,
             desktop,
-            connection_id,
             Some(cancellation),
         )
         .await;
         let cancelled = cancellation.is_cancelled();
-        let captured = match capture {
-            Ok(captured) if !cancelled => captured,
+        let sampled = match sample {
+            Ok(sampled) if !cancelled => sampled,
             Ok(_) => break,
             Err(error) => {
                 if !cancelled {
-                    captured_frame = None;
+                    last_frame = None;
                 }
                 if error.code != ErrorCode::Cancelled {
                     completion_error = Some(error);
@@ -340,19 +340,41 @@ async fn capture_post_action_observation(
             }
         };
         let frame = (
-            captured.frame_fingerprint,
-            captured.application_frame_fingerprint,
+            sampled.frame_fingerprint,
+            sampled.application_frame_fingerprint(),
         );
-        captured_frame = Some(captured);
-        if !expect_visual_change
-            || settling.observe(capture_started, Instant::now(), frame) == Next::Stop
+        let duration = sampled.duration;
+        last_frame = Some(sampled);
+        if !expect_visual_change || settling.observe(Instant::now(), duration, frame) == Next::Stop
         {
             break;
         }
         tokio::time::sleep(SETTLE_POLL_INTERVAL).await;
     }
+    let captured = match last_frame {
+        Some(sampled) => match record_sampled_frame(
+            source,
+            sampled,
+            grounding.include_accessibility,
+            state,
+            desktop,
+            connection_id,
+            Some(cancellation),
+        )
+        .await
+        {
+            Ok(captured) => Some(captured),
+            Err(error) => {
+                if error.code != ErrorCode::Cancelled {
+                    completion_error = Some(error);
+                }
+                None
+            }
+        },
+        None => None,
+    };
     PostActionObservation {
-        captured: captured_frame,
+        captured,
         frame_state: settling.frame_state,
         frames_compared: settling.frames_compared,
         settle_deadline_reached: settling.deadline_reached,

@@ -3,11 +3,14 @@
 //! Act captures its result source repeatedly and compares each frame with the
 //! one before it. A frame that changed is `settled` once a later frame matches
 //! it after a short quiet period, and `changing` where the sampling window
-//! closes first. The window is one second, or longer where captures are slow:
-//! it always leaves room for [`SETTLE_WINDOW_CAPTURES`] of the slowest capture
-//! seen, so a change can be seen and then confirmed by a later frame however
-//! long one capture takes on the machine. The window still closes on a frame
-//! that never stops changing.
+//! closes first. The window is one second, and it never closes before a frame
+//! has been compared with one before it. Once a change has been seen it is
+//! longer where frames are slow to capture: it leaves room for
+//! [`SETTLE_WINDOW_CAPTURES`] of the slowest frame capture seen, so a change
+//! can be confirmed by a later frame however long capturing one takes on the
+//! machine. A frame that has not changed is waited on for no longer than a
+//! second, as on a fast machine, and the window still closes on a frame that
+//! never stops changing.
 
 use std::time::{Duration, Instant};
 
@@ -16,10 +19,11 @@ use waldo_protocol::ApplicationFrameState;
 /// The least time the sampling window lasts, from just before the first
 /// capture.
 pub(crate) const MIN_SETTLE_WINDOW: Duration = Duration::from_secs(1);
-/// How many of the slowest capture seen the sampling window lasts at least,
-/// so that it lets that many captures be taken: for a source the batch did not cite, one to set a baseline, one to see a
-/// change and one to see it hold still, with one to spare for a change still
-/// under way at the second.
+/// How many of the slowest frame capture seen the sampling window lasts at
+/// least once a change has been seen, so that it lets that many captures be
+/// taken: for a source the batch did not cite, one to set a baseline, one to
+/// see a change and one to see it hold still, with one to spare for a change
+/// still under way at the second.
 pub(crate) const SETTLE_WINDOW_CAPTURES: u32 = 4;
 /// The pause between one capture's end and the next one's start.
 pub(crate) const SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -43,7 +47,7 @@ pub(crate) enum Next {
 #[derive(Debug)]
 pub(crate) struct FrameSettling {
     started: Instant,
-    longest_capture: Duration,
+    slowest_frame_capture: Duration,
     last_change: Instant,
     previous: Option<Fingerprints>,
     pub(crate) frame_state: ApplicationFrameState,
@@ -57,7 +61,7 @@ impl FrameSettling {
     pub(crate) fn new(started: Instant, baseline: Option<Fingerprints>) -> Self {
         Self {
             started,
-            longest_capture: Duration::ZERO,
+            slowest_frame_capture: Duration::ZERO,
             last_change: started,
             previous: baseline,
             frame_state: ApplicationFrameState::Unchanged,
@@ -66,17 +70,15 @@ impl FrameSettling {
         }
     }
 
-    /// Takes into account a frame whose capture began at `capture_started`
-    /// and ended at `now`, and says whether to capture again.
+    /// Takes into account a frame returned at `now` whose pixels took
+    /// `frame_capture` to capture, and says whether to capture again.
     pub(crate) fn observe(
         &mut self,
-        capture_started: Instant,
         now: Instant,
+        frame_capture: Duration,
         frame: Fingerprints,
     ) -> Next {
-        self.longest_capture = self
-            .longest_capture
-            .max(now.saturating_duration_since(capture_started));
+        self.slowest_frame_capture = self.slowest_frame_capture.max(frame_capture);
         if let Some((previous_frame, previous_application_frame)) = self.previous.replace(frame) {
             self.frames_compared += 1;
             if frame.1 != previous_application_frame {
@@ -94,16 +96,21 @@ impl FrameSettling {
             self.frame_state = ApplicationFrameState::Settled;
             return Next::Stop;
         }
-        if now >= self.deadline() {
+        if self.frames_compared > 0 && now >= self.deadline() {
             self.deadline_reached = true;
             return Next::Stop;
         }
         Next::Capture
     }
 
-    /// When the sampling window closes, given the captures seen so far.
+    /// When the sampling window closes, given what has been seen so far.
     fn deadline(&self) -> Instant {
-        self.started + MIN_SETTLE_WINDOW.max(self.longest_capture * SETTLE_WINDOW_CAPTURES)
+        let window = if self.frame_state == ApplicationFrameState::Changing {
+            MIN_SETTLE_WINDOW.max(self.slowest_frame_capture * SETTLE_WINDOW_CAPTURES)
+        } else {
+            MIN_SETTLE_WINDOW
+        };
+        self.started + window
     }
 }
 
@@ -130,7 +137,7 @@ mod tests {
         let mut capture_started = started;
         for (taken, frame) in frames.into_iter().enumerate() {
             let now = capture_started + capture;
-            if settling.observe(capture_started, now, frame) == Next::Stop {
+            if settling.observe(now, now - capture_started, frame) == Next::Stop {
                 return (settling, taken + 1);
             }
             capture_started = now + SETTLE_POLL_INTERVAL;
@@ -201,7 +208,7 @@ mod tests {
         let mut stopped_at = None;
         for frame in changing_frames().take(1_000) {
             let now = capture_started + Duration::from_millis(30);
-            if settling.observe(capture_started, now, frame) == Next::Stop {
+            if settling.observe(now, now - capture_started, frame) == Next::Stop {
                 stopped_at = Some(now);
                 break;
             }
@@ -230,18 +237,60 @@ mod tests {
         let started = Instant::now();
         let mut settling = FrameSettling::new(started, Some(CITED));
         let fast_end = started + Duration::from_millis(100);
-        assert_eq!(settling.observe(started, fast_end, CHANGED), Next::Capture);
+        assert_eq!(
+            settling.observe(fast_end, fast_end - started, CHANGED),
+            Next::Capture
+        );
         let slow_start = fast_end + SETTLE_POLL_INTERVAL;
         let slow_end = slow_start + Duration::from_millis(1_500);
         assert_eq!(
-            settling.observe(slow_start, slow_end, (3, 3)),
+            settling.observe(slow_end, slow_end - slow_start, (3, 3)),
             Next::Capture
         );
         let last_start = slow_end + SETTLE_POLL_INTERVAL;
         let last_end = last_start + Duration::from_millis(1_500);
 
-        assert_eq!(settling.observe(last_start, last_end, (3, 3)), Next::Stop);
+        assert_eq!(
+            settling.observe(last_end, last_end - last_start, (3, 3)),
+            Next::Stop
+        );
         assert_eq!(settling.frame_state, ApplicationFrameState::Settled);
+    }
+
+    #[test]
+    fn time_between_frames_beyond_their_capture_does_not_widen_the_window() {
+        let started = Instant::now();
+        let mut settling = FrameSettling::new(started, Some(CITED));
+        let returned = started + Duration::from_millis(2_100);
+
+        assert_eq!(
+            settling.observe(returned, Duration::from_millis(100), CHANGED),
+            Next::Stop
+        );
+        assert_eq!(settling.frame_state, ApplicationFrameState::Changing);
+        assert!(settling.deadline_reached);
+    }
+
+    #[test]
+    fn an_unchanged_frame_on_slow_captures_is_waited_on_for_one_comparison() {
+        let (settling, taken) = sample(
+            Some(CITED),
+            Duration::from_secs(2),
+            std::iter::repeat(CITED),
+        );
+
+        assert_eq!(settling.frame_state, ApplicationFrameState::Unchanged);
+        assert!(settling.deadline_reached);
+        assert_eq!((settling.frames_compared, taken), (1, 1));
+    }
+
+    #[test]
+    fn another_sources_unchanged_frame_on_slow_captures_gets_one_comparison() {
+        let (settling, taken) = sample(None, Duration::from_secs(2), std::iter::repeat(CITED));
+
+        assert_eq!(settling.frame_state, ApplicationFrameState::Unchanged);
+        assert!(settling.deadline_reached);
+        assert_eq!((settling.frames_compared, taken), (1, 2));
     }
 
     #[test]
@@ -262,7 +311,11 @@ mod tests {
         let mut settling = FrameSettling::new(started, None);
 
         assert_eq!(
-            settling.observe(started, started + Duration::from_secs(2), CITED),
+            settling.observe(
+                started + Duration::from_secs(2),
+                started + Duration::from_secs(2) - started,
+                CITED
+            ),
             Next::Capture
         );
         assert_eq!(settling.frames_compared, 0);

@@ -331,7 +331,6 @@ mod tests {
                 accessibility_limitation: None,
                 continuation: None,
             },
-            frame_fingerprint: 0,
             application_frame_fingerprint: 0,
             accessibility_complete: complete,
         }
