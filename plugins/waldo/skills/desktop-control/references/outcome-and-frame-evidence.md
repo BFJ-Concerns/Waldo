@@ -87,14 +87,17 @@ stopped (*A batch that an action stopped*).
 - `unchanged`: no frame differed from the one it was compared with.
 
 A text caret's blink is not counted as a change. A field with the focus
-blinks its caret for some seconds after its last input, so where two frames
-differ only within a strip as narrow as a caret, in the place the last such
-difference took, Waldo takes it for the blink. A batch that types into a
-field is therefore `settled` once the text holds still. Anything wider that
-goes on changing still counts, and so does a narrow change that moves: a
-terminal's block cursor that blinks, a spinner, a clock or text drawn a
-sliver at a time keeps the frame `changing`, and the outcome
-`inconclusive`.
+blinks its caret for some seconds after its last input, so a difference
+between two frames that lies within a strip as narrow as a caret is not a
+change by itself; it counts as one only where it reaches pixels that the
+narrow differences since the last wider one did not, as a narrow fill that
+grows or text drawn a sliver at a time does at every step. A batch that
+types into a field is therefore `settled` once the text holds still, and
+one after which only the caret blinked is `unchanged`. Anything wider that
+goes on changing still counts: a terminal's block cursor that blinks, a
+spinner or a clock keeps the frame `changing`, and the outcome
+`inconclusive`. A narrow element that changes over and over in the same
+place, as a thin line fading in, is taken for a blink.
 
 `settle_deadline_reached` is true where sampling ended because that time
 had passed without a change settling, and false where it ended for any
@@ -159,7 +162,8 @@ observation.
 
 A `frame_changed` predicate makes a comparison of its own, apart from the
 one behind `frame_state`. Like that one, it does not count a change in the
-pointer's image alone.
+pointer's image alone, and it holds only where the application's pixels
+differ by more than a caret's strip, so a caret's blink never makes it hold.
 
 - **In `verification`** it compares the result's observation with the
   observation its `from` names, which must be one of the source the result
@@ -179,6 +183,7 @@ runs, and the error's code says what to change:
   observation 55 would be in the example above. Name an observation of
   that source.
 - `stale_observation`: Waldo holds no observation of that number for you on
-  the batch's desktop. It was taken on another desktop, or is no longer
-  kept. Observe the source on the batch's desktop and name that
-  observation.
+  the batch's desktop, or holds it without its pixels. It was taken on
+  another desktop, or is no longer kept; and Waldo keeps the pixels of only
+  its eight newest observations, all connections' together. Observe the
+  source on the batch's desktop and name that observation.
