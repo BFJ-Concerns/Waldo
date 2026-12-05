@@ -952,23 +952,31 @@ mod tests {
         let (finished, hold_open) = std::sync::mpsc::channel::<()>();
         let started = Instant::now();
         let deadline = started + Duration::from_secs(2);
-        // Late, so that the output names' wait given a deadline of its own
-        // would end no sooner than three seconds in, and early enough that
-        // a peer thread started late still answers within the deadline.
-        let answer_at = started + Duration::from_secs(1);
+        // Leave time for both rounds to start, then answer the second
+        // after the shared deadline but within a fresh WAYLAND_TIMEOUT.
+        let first_reply = started + Duration::from_millis(1500);
+        let second_reply = deadline + Duration::from_millis(250);
         let peer = std::thread::spawn(move || {
-            answer_setup(&mut compositor, false, answer_at);
-            let unanswered = compositor.read_until_sync().unwrap();
-            let _ = hold_open.recv_timeout(Duration::from_secs(5));
-            unanswered
+            use std::sync::mpsc::RecvTimeoutError;
+            use waldo_endpoints::scripted_compositor::push_string;
+
+            answer_setup(&mut compositor, false, first_reply);
+            let outputs = compositor.read_until_sync().unwrap();
+            let output = outputs.bound("wl_output").expect("client bound its output");
+            if hold_open.recv_timeout(second_reply.saturating_duration_since(Instant::now()))
+                == Err(RecvTimeoutError::Timeout)
+            {
+                let mut name = Vec::new();
+                push_string(&mut name, "WL-1");
+                compositor.event(output, 4, &name).unwrap();
+                compositor.done(&outputs).unwrap();
+                let _ = hold_open.recv_timeout(Duration::from_secs(2));
+            }
         });
-        let error = super::PointerState::connect_on(connection, deadline)
-            .err()
-            .unwrap();
-        let took = started.elapsed();
+        let result = super::PointerState::connect_on(connection, deadline);
         drop(finished);
-        let unanswered = peer.join().unwrap();
-        assert!(unanswered.bound("wl_output").is_some());
+        peer.join().unwrap();
+        let error = result.err().expect("accepted a late output names reply");
         assert!(
             error.message.contains("read Wayland output names"),
             "{error:?}"
@@ -977,7 +985,6 @@ mod tests {
             error.message.contains("reply deadline elapsed"),
             "{error:?}"
         );
-        assert!(took < Duration::from_millis(2500), "took {took:?}");
     }
 
     #[test]
