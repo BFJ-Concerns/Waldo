@@ -3217,6 +3217,135 @@ async fn a_failed_handover_leaves_the_session_executable_and_reports_its_cleanup
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }
 
+/// Holds Shift through an Act on a virtual keyboard whose compositor
+/// records what it is sent, optionally cuts the keyboard's transport, and
+/// returns Stop's `cleanup_limitation` with the keys the compositor saw.
+async fn stop_after_holding_shift(
+    disconnect: bool,
+) -> (
+    Option<String>,
+    Vec<waldo_virtual_keyboard::scripted::SentInput>,
+    u32,
+) {
+    use waldo_virtual_keyboard::scripted::ScriptedKeyboard;
+
+    let keyboard = ScriptedKeyboard::start("us");
+    let shift = keyboard.keycode("shift");
+    let path = test_socket();
+    let service = ControllerService::bind_with_all_backends(
+        &path,
+        Duration::from_secs(30),
+        Arc::new(FixedInspector),
+        Arc::new(FixedCapturer),
+        keyboard.executor(),
+    )
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(service.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
+    let mut client = ControllerClient::connect(&path, ClientId::new("keyboard-stop").unwrap())
+        .await
+        .unwrap();
+    let ServerMessage::Observed { observation, .. } = client
+        .request(&ClientMessage::Observe {
+            request_id: RequestId::new(2),
+            request: ObserveRequest {
+                source: SourceSelector::Output {
+                    output_id: OutputId("DP-1".into()),
+                },
+                continue_from: None,
+                include_accessibility: false,
+                desktop: Some(DesktopSelector::Live {}),
+            },
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("test observation failed")
+    };
+    let acted = client
+        .request(&ClientMessage::Act {
+            request_id: RequestId::new(3),
+            request: waldo_protocol::ActRequest {
+                observation_id: observation.id,
+                actions: vec![Action::Key {
+                    key: "shift".into(),
+                    state: waldo_protocol::InputState::Pressed,
+                }],
+                verification: Vec::new(),
+            },
+        })
+        .await
+        .unwrap();
+    let ServerMessage::Acted { result, .. } = &acted else {
+        panic!("the Act did not answer: {acted:?}")
+    };
+    assert_eq!(
+        result.receipts[0].status,
+        ReceiptStatus::Executed,
+        "{acted:?}"
+    );
+    if disconnect {
+        keyboard.disconnect();
+    }
+
+    let stopped = client
+        .request(&ClientMessage::Stop {
+            request_id: RequestId::new(4),
+            request: StopRequest::default(),
+        })
+        .await
+        .unwrap();
+    let ServerMessage::Stopped { result, .. } = stopped else {
+        panic!("Stop did not answer")
+    };
+    drop(client);
+    shutdown_tx.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+    let sent = tokio::task::spawn_blocking(move || keyboard.finish())
+        .await
+        .unwrap();
+    (result.cleanup_limitation, sent, shift)
+}
+
+#[tokio::test]
+async fn stop_releases_a_key_an_act_held_and_reports_no_limitation() {
+    use waldo_virtual_keyboard::scripted::SentInput;
+
+    let (limitation, sent, shift) = stop_after_holding_shift(false).await;
+    assert_eq!(limitation, None);
+    let keys: Vec<_> = sent
+        .iter()
+        .filter(|input| matches!(input, SentInput::Key { .. }))
+        .copied()
+        .collect();
+    assert_eq!(
+        keys,
+        vec![
+            SentInput::Key {
+                keycode: shift,
+                pressed: true
+            },
+            SentInput::Key {
+                keycode: shift,
+                pressed: false
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn stop_reports_keys_whose_release_did_not_reach_the_compositor() {
+    let (limitation, _, _) = stop_after_holding_shift(true).await;
+    let limitation = limitation.expect("a release that could not be flushed is reported");
+    assert!(
+        limitation.contains("keys may still be held"),
+        "{limitation}"
+    );
+}
+
 #[tokio::test]
 async fn stop_reports_cleanup_that_left_state_unrestored() {
     let path = test_socket();
