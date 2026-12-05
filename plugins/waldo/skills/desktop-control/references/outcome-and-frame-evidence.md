@@ -139,11 +139,15 @@ actions before the one that stopped the batch ran, and that one may have
 run too where its receipt is `indeterminate`, so the image can show their
 effect complete, part way or not yet begun, and nothing in the frame
 evidence says which. Only where the batch stopped at its first action,
-with a `failed` receipt, has the batch sent nothing. Waldo takes the
-frame once that refusal has come back, so the image then shows the desktop
-just after the action was refused, and the next batch can be planned from
-it. In every other case Observe again, and plan the next batch from that
-observation.
+with a `failed` receipt, was no action of the batch carried out. Waldo
+takes the frame once that refusal has come back, so the image then shows
+the desktop just after the action was refused, and the next batch can be
+planned from it. Even then Waldo may have sent something. An element or a
+field asked to act through accessibility that answered no was asked, and
+its receipt is `failed`. A keyboard action refused after Waldo took up a
+new keymap was refused with the keys an earlier batch held already let
+up, as `references/text-entry.md` says. In every other case Observe again,
+and plan the next batch from that observation.
 
 ## `frame_changed` predicates
 

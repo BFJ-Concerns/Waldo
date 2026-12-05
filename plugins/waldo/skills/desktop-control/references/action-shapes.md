@@ -29,11 +29,12 @@ A single key held or released on its own is
 `{"type":"key","key":"shift","state":"pressed"}` then
 `{"type":"key","key":"shift","state":"released"}`. Key names are those a
 chord takes. A key left `pressed` stays down through the actions and batches
-that follow, until an action releases it or the driving lease ends. A chord
-sent meanwhile presses and releases only its other keys. Release the key
-before a text action: `references/text-entry.md` says, under *A receipt
-that is not `executed`*, which typed text Waldo refuses while a key is held,
-and what a paste does with one.
+that follow, until an action releases it, the driving lease ends, or Waldo
+takes up a keymap the compositor has newly sent, which lets every held key
+up. A chord sent meanwhile presses and releases only its other keys. Release
+the key before a text action: `references/text-entry.md` says, under *A
+receipt that is not `executed`*, which typed text Waldo refuses while a key
+is held, what a paste does with one, and when a new keymap is taken up.
 
 ## Windows and workspaces
 
@@ -80,7 +81,11 @@ and when a handle serves better than a pointer position.
   is here, is also answered from that type offered as `charset=utf-8`, which
   is how many applications offer text. `output.mime_type` is the type the
   bytes were offered under. A read of a type the clipboard does not offer is
-  `failed`, and its error lists the types on offer: read one of those. Text
+  `failed`, and its error's message names the types on offer: at most
+  sixteen of them, followed by a count of the rest, with a name longer
+  than 96 bytes cut there and marked `…`. Read one of those it names in
+  full. A cut name cannot be asked for, and the list does not show that a
+  type beyond the sixteen is absent. Text
   types are `text/*` in UTF-8, US-ASCII or ISO-8859-1 (UTF-8
   where the type names no charset) and the aliases `UTF8_STRING`, `TEXT` and
   `STRING`. A successful read always carries its original bytes in
@@ -102,7 +107,20 @@ and when a handle serves better than a pointer position.
   it is, so contents another program put there since are replaced. Send
   `clipboard_keep` before the lease ends where they are to stay. What
   Waldo puts back lasts as long as `references/clipboard-paste.md` says a
-  restored clipboard does.
+  restored clipboard does. Two things leave a guard unrestored as the
+  lease ends, and the Stop's `cleanup_limitation` says which:
+  - a paste whose own clipboard could not be put back takes the guard with
+    it. Waldo discards the guard's snapshot unrestored, as
+    `references/clipboard-paste.md` says under *When the clipboard is not
+    put back during the paste*;
+  - where Waldo cannot put the guard's snapshot on the clipboard, the guard
+    stays, though its lease has gone. Clipboard writes, pastes and
+    `clipboard_preserve` on that desktop are then refused with
+    `unsupported_capability`, in later leases too, and a Query shows
+    `capabilities.clipboard` unavailable with the reason in its
+    `limitation`. No later lease can restore or keep the guard, which is
+    not its own. Waldo tries the restoration again each time a lease on
+    the desktop ends, and the refusals stop once it succeeds.
 
 ## Capture
 

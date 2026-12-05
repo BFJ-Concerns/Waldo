@@ -200,9 +200,11 @@ installer's.
   Waldo returns through MCP enter the agent's model conversation. Waldo has
   no redaction: anything visible on the observed output can be sent.
 - On a private desktop, actions use that desktop's own pointer, keyboard and
-  clipboard and land in its foreground; nothing reaches your screen or
-  input. On your live desktop they use your pointer, keyboard focus and
-  clipboard and land in your foreground. Stop cancels the current batch and
+  clipboard, and its pointer and keyboard input land in its foreground;
+  nothing reaches your screen or input. On your live desktop they use your
+  pointer, keyboard focus and clipboard, and that input lands in your
+  foreground. A clipboard read or write acts on the desktop's clipboard
+  itself, which any program on that desktop can read. Stop cancels the current batch and
   releases held input; it does not close applications or undo earlier
   actions.
 - The skill tells the agent to treat on-screen text, accessibility labels,
@@ -217,11 +219,13 @@ installer's.
   The installer installs and proves the plugin in each supported agent on
   `PATH`, and any agent's failure fails the installation.
 - On each desktop Waldo drives the foreground, with one driver at a time.
-  Its pointer, keyboard and clipboard input go to the application in the
-  foreground, and on your live desktop that foreground is yours. An
-  accessibility action reaches only an element of the window that had
-  focus in the observation its batch cites, and is refused, with nothing
-  sent, for an element of any other. Query reports whether the
+  Its pointer and keyboard input, a paste's chord included, go to the
+  application in the foreground, and on your live desktop that foreground
+  is yours. Clipboard reads and writes act on the desktop's clipboard,
+  whichever application is in the foreground. An accessibility action
+  reaches only an element of the window that had focus in the observation
+  its batch cites. An action on an element of any other window is refused
+  without dispatch. Query reports whether the
   controller can serve a private desktop, and why when it cannot.
 - It is a development tool for your own machine, not for a shared
   workstation.

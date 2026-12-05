@@ -19,14 +19,18 @@ into a field that already holds text therefore adds to it.
 `set_text` is receipted on what the field then holds. Once the application
 has accepted the text, Waldo reads the field for up to a second, and
 `executed` means it saw the field hold that text and nothing else. Where it
-did not see that, the receipt is `indeterminate` with the code
-`verification_failed`, and its message says which of three things happened:
+did not see that, the receipt is `indeterminate`, and its code and message
+say what happened:
 
-- the field gives no text to read;
-- the field did not hold exactly the text within the second, which a field
-  that shows its text otherwise than it was given, masked or reformatted,
-  never does;
-- the batch was stopped before the field showed the text.
+- `verification_failed`: the field gives no text to read; or it did not
+  hold exactly the text within the second, which a field that shows its
+  text otherwise than it was given, masked or reformatted, never does; or
+  the batch was stopped between two reads of the field;
+- `cancelled`: the batch was stopped while a read of the field was
+  unanswered;
+- `backend_failure`: a read of the field failed, or, marked retryable,
+  went unanswered, which `references/errors-and-limitations.md` covers
+  under *An application that has stopped answering*.
 
 The batch stops there, and the field may hold the text, something else, or
 what it held before. Read what it holds before sending anything more:
@@ -189,7 +193,10 @@ compositor has newly sent, Waldo releases every key an earlier `key`
 action left `pressed`, and it takes one up as a keyboard action begins and
 when it reads the keymap again. So after either refusal such a key
 may be up: where the action you send again needs it down, press it again
-in the same batch.
+in the same batch. A keymap taken up as an action begins brings no refusal
+by itself: the action is planned on the new keymap and sent with those
+keys up, and its receipt can be `executed`. So where an action needs a key
+that an earlier batch pressed, press the key in that action's own batch.
 
 One more refusal is typed text's alone, and comes from what earlier actions,
 in this batch or one before it, left the keyboard holding. Typing presses
@@ -219,7 +226,9 @@ afterwards where later actions need it down.
 **`indeterminate`** means the text may be in the field. The batch stops
 there, and `automatic` tries no other route. By the `accessibility` route
 it is the receipt for every entry into a password field, which shows no
-text to read, and for a field that did not show the text within a second.
+text to read, for a field that did not show the text within a second, and
+for one that did not answer the entry within a second, which may not have
+taken it.
 An entry that was to replace a selection can have removed the selection
 and not entered the text, and the message says so. Look at the field
 before sending anything again: `references/clipboard-paste.md`, from *Look

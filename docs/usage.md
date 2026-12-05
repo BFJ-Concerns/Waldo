@@ -360,7 +360,9 @@ capture whose last frame the Stop overtook, or keys not yet queued. It is
 `indeterminate` with `cancelled` where something may have reached the
 application, such as keyboard events already queued, a pointer path under
 way or an accessibility call already sent. The actions after it are
-`not_executed`. Four cases differ:
+`not_executed`. A Stop that arrives between two actions interrupts
+neither: the rest are `not_executed`, and no receipt is `failed` or
+`indeterminate` on its account. Four cases differ:
 
 - A `set_text` the application has accepted, stopped while Waldo reads
   the field back, is `indeterminate`: with `verification_failed` where the
@@ -375,7 +377,8 @@ way or an accessibility call already sent. The actions after it are
   its chord was sent, as
   [When text entry refuses](#when-text-entry-refuses) describes.
 - A Stop that arrives once every action has run, while Act takes its
-  closing observation, leaves the receipts as they were, all `executed`.
+  closing observation, leaves the receipts as they were: `executed`, or
+  for a final wait whose timeout had passed `failed` with `wait_failed`.
 
 The result of a batch the Stop interrupted carries no observation. One
 whose closing observation the Stop interrupted carries the last frame
@@ -513,7 +516,8 @@ interface and leaves the caret after the text, as a paste or typing would;
 it enters ASCII text only, since toolkits count the length of other text
 differently, and is unavailable for text holding any other character. It reads the field back
 and receipts the entry `indeterminate` when it cannot: in a password field,
-or when the field does not show the text before the deadline. Setting a
+when the field does not show the text before the deadline, or when it
+does not answer the edit within a second and so may not have taken it. Setting a
 whole field is the accessibility action's `set_text` operation instead. It
 too reads the field back, and receipts the operation `indeterminate` where
 the field gives no text to read, or does not hold the text and nothing else
@@ -649,7 +653,12 @@ release the key first.
 A Stop during keyboard preparation leaves the action's keys unsent.
 If Stop interrupts dispatch after keyboard events have been queued,
 the receipt is indeterminate with code `cancelled`: some events may
-already have reached the application. Stop releases keys held by the
+already have reached the application. Waldo looks for a Stop once more
+after it queues the last key, and one seen there gives the same receipt.
+Only a Stop that arrives after that last look leaves the action the
+receipt it earned,
+`executed` or indeterminate with the keyboard's own error, and the batch's
+`stop_reason` is `cancelled` all the same. Stop releases keys held by the
 batch or by earlier actions in the lease, and reports any release
 failure in `cleanup_limitation`.
 
@@ -741,13 +750,16 @@ reports which backends are available and, for each unavailable one, its
   its processes and removes its runtime directory, the home directory
   launched applications used included.
 - On each desktop, operation is single-driver: one connection holds a
-  desktop's driving lease. Pointer, keyboard and clipboard input land on
-  that desktop's foreground. Window and workspace operations can target an
-  unfocused window by its ID. An accessibility action reaches only an
-  element of the window that had focus in the observation its batch cites:
-  a handle kept from an observation of another window is refused with
-  `stale_accessibility_target` and nothing is sent, so the agent focuses
-  that window and observes it again. Pointer or keyboard
+  desktop's driving lease. Pointer and keyboard input, a paste's chord
+  included, land on that desktop's foreground. `clipboard_read`,
+  `clipboard_write` and `clipboard_write_offer` act on the desktop's
+  selection, which any program on the desktop can read, whichever window
+  has focus. Window and workspace operations can target an unfocused
+  window by its ID. An accessibility action reaches only an element of the
+  window that had focus in the observation its batch cites. A handle from
+  another window is refused with `stale_accessibility_target` before
+  dispatch. Focus that window and observe it again to get its handle.
+  Pointer or keyboard
   input to an application in the background and an independent seat on
   the live desktop are not supported.
 - Niri is the only supported compositor. The installer installs and proves
