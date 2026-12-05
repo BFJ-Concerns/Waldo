@@ -292,10 +292,11 @@ impl ActionExecutor for BatchActionExecutor {
                         cancellation,
                     )?
                 } else if matches!(action, Action::Window { .. } | Action::Workspace { .. }) {
-                    self.desktop
-                        .execute_grounded_niri(action, cancellation, &|| {
-                            self.validate_before_dispatch(action)
-                        })?
+                    self.desktop.execute_with_recheck(
+                        action,
+                        &|| self.validate_before_dispatch(action),
+                        cancellation,
+                    )?
                 } else {
                     self.desktop.execute(action, cancellation)?
                 };
@@ -462,6 +463,84 @@ mod tests {
                 .iter()
                 .all(|receipt| receipt.status == ReceiptStatus::Executed)
         );
+    }
+
+    #[test]
+    fn window_and_workspace_operations_are_rechecked_against_the_desktop_at_dispatch() {
+        /// Answers the batch's check before dispatch with the window and
+        /// the workspace present, and every later inspection with both gone.
+        struct TargetsGo(AtomicUsize);
+
+        impl SessionInspector for TargetsGo {
+            fn inspect(&self, _include_windows: bool) -> Result<NiriSnapshot, InspectionError> {
+                let mut current = snapshot();
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    current.workspaces = vec![waldo_protocol::WorkspaceState {
+                        id: waldo_protocol::WorkspaceId::new(1),
+                        index: 1,
+                        name: None,
+                        output_id: Some(OutputId("DP-1".into())),
+                        focused: true,
+                        active: true,
+                    }];
+                } else {
+                    current.windows.clear();
+                    current.focused_window = None;
+                }
+                Ok(current)
+            }
+        }
+
+        /// Waits as though for a place in a full queue, then rechecks.
+        struct QueuedDispatch;
+
+        impl ActionExecutor for QueuedDispatch {
+            fn execute(
+                &self,
+                _: &Action,
+                _: &ExecutionToken,
+            ) -> Result<ActionExecution, ActionExecutionFailure> {
+                panic!("a window or workspace operation must be dispatched with its recheck")
+            }
+
+            fn execute_with_recheck(
+                &self,
+                _: &Action,
+                recheck: &dyn Fn() -> Result<(), ActionExecutionFailure>,
+                _: &ExecutionToken,
+            ) -> Result<ActionExecution, ActionExecutionFailure> {
+                recheck()?;
+                Ok(ActionRoute::NiriIpc.into())
+            }
+        }
+
+        for action in [
+            Action::Window {
+                window_id: WindowId("17".into()),
+                operation: WindowOperation::Focus {},
+            },
+            Action::Workspace {
+                workspace_id: waldo_protocol::WorkspaceId::new(1),
+                operation: WorkspaceOperation::Focus {},
+            },
+        ] {
+            let inspector = Arc::new(TargetsGo(AtomicUsize::new(0)));
+            let executor = BatchActionExecutor::new(
+                Arc::new(QueuedDispatch),
+                inspector.clone(),
+                Arc::new(UnavailableCapturer),
+                None,
+                grounding(),
+                BTreeMap::new(),
+            );
+            let execution = execute_batch(&executor, std::slice::from_ref(&action), &test_token());
+            assert_eq!(inspector.0.load(Ordering::SeqCst), 2, "{action:?}");
+            assert_ne!(
+                execution.receipts[0].status,
+                ReceiptStatus::Executed,
+                "{action:?}"
+            );
+        }
     }
 
     #[test]

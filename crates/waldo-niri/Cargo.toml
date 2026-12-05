@@ -16,5 +16,8 @@ waldo-controller = { path = "../waldo-controller" }
 waldo-endpoints = { path = "../waldo-endpoints" }
 waldo-protocol = { path = "../waldo-protocol" }
 
+[dev-dependencies]
+nix.workspace = true
+
 [lib]
 path = "src/lib.rs"

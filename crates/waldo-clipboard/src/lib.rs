@@ -111,7 +111,10 @@ struct PendingPasteRestore {
 
 impl PreservationState {
     /// Records a successful restoration of `snapshot`, published by
-    /// `publication` when it was not empty.
+    /// `publication` when it was not empty. The restored clipboard replaces
+    /// whatever a paste left to restore, so that restoration is dropped with
+    /// its temporary offer rather than tried again, or reported, at the
+    /// lease's end.
     fn record_restoration(
         &mut self,
         snapshot: ClipboardSnapshot,
@@ -119,6 +122,7 @@ impl PreservationState {
     ) {
         self.guard = None;
         self.fallback_restore = None;
+        self.pending_paste_restore = None;
         self.published_restore = publication.as_ref().map(|_| snapshot);
         self.publication = publication;
         self.failure = None;
@@ -1095,6 +1099,63 @@ mod tests {
             seat: unreachable_seat("waldo-test-seat-that-does-not-exist"),
             preservation: Mutex::new(PreservationState::default()),
         }
+    }
+
+    #[test]
+    fn a_stop_while_a_read_waits_on_a_full_wayland_queue_reports_the_read_cancelled() {
+        use nix::sys::socket::{Backlog, listen};
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let directory =
+            nix::unistd::mkdtemp(&std::env::temp_dir().join("waldo-clipboard-queue-XXXXXX"))
+                .unwrap();
+        let display = directory.join("wayland-0");
+        let listener = UnixListener::bind(&display).unwrap();
+        listen(&listener, Backlog::new(0).unwrap()).unwrap();
+        let _queued = UnixStream::connect(&display).unwrap();
+        let executor = ClipboardExecutor {
+            seat: super::stable_offer::Seat {
+                endpoints: DesktopEndpoints::new(
+                    display,
+                    directory.join("niri.sock"),
+                    String::new(),
+                ),
+                name: "seat0".into(),
+            },
+            preservation: Mutex::new(PreservationState::default()),
+        };
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let connection = controller.connect();
+        let authority = controller
+            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
+            .unwrap();
+        let token = authority.cancellation().clone();
+        let stop = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            token.cancel();
+        });
+        let started = std::time::Instant::now();
+
+        let result = executor.execute(
+            &Action::ClipboardRead {
+                mime_type: "text/plain".into(),
+            },
+            authority.cancellation(),
+        );
+        let took = started.elapsed();
+        stop.join().unwrap();
+        drop(listener);
+        std::fs::remove_dir_all(directory).unwrap();
+
+        assert!(
+            matches!(
+                &result,
+                Err(ActionExecutionFailure::NotExecuted { error })
+                    if error.code == ErrorCode::Cancelled
+            ),
+            "{result:?}"
+        );
+        assert!(took < Duration::from_millis(500), "took {took:?}");
     }
 
     #[test]
@@ -2109,6 +2170,50 @@ mod tests {
             Err(ActionExecutionFailure::NotExecuted { error })
                 if error.code == ErrorCode::InvalidRequest
         ));
+    }
+
+    #[test]
+    fn a_restored_guard_leaves_no_limitation_for_a_paste_that_failed_to_restore() {
+        let executor = guarded_executor(ConnectionId::new(1), DrivingSessionId::new(1));
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let owner = controller.connect();
+        let authority = controller
+            .begin_execution(controller.live_desktop(), owner, Duration::ZERO)
+            .unwrap();
+        {
+            let mut state = executor.preservation.lock().unwrap();
+            state.pending_paste_restore = Some(super::PendingPasteRestore {
+                snapshot: ClipboardSnapshot {
+                    seat: executor.seat.clone(),
+                    sources: vec![("text/plain".into(), b"before the paste".to_vec())],
+                },
+                owner: Ok(super::stable_offer::Publication::replaced_for_test()),
+            });
+            ClipboardExecutor::restore_pending_paste(
+                &mut state,
+                Some(authority.cancellation()),
+                |_, _, _, _| {
+                    Err((
+                        ProtocolError::backend_failure("paste restoration failed", true),
+                        true,
+                    ))
+                },
+            )
+            .unwrap_err();
+        }
+        assert!(executor.limitation().is_some());
+
+        executor
+            .restore_guard_with(
+                ClipboardPreservationId::new(1),
+                authority.cancellation(),
+                |_| Ok(None),
+            )
+            .unwrap();
+
+        assert_eq!(executor.limitation(), None);
+        assert_eq!(executor.release_all(), None);
+        assert!(executor.ensure_mutation_allowed().is_ok());
     }
 
     fn representation(mime_type: &str, data: &[u8]) -> ClipboardRepresentation {

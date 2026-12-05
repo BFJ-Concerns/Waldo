@@ -31,14 +31,14 @@ impl ActionExecutor for NiriActionExecutor {
         action: &Action,
         cancellation: &ExecutionToken,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
-        self.execute_grounded_niri(action, cancellation, &|| Ok(()))
+        self.execute_with_recheck(action, &|| Ok(()), cancellation)
     }
 
-    fn execute_grounded_niri(
+    fn execute_with_recheck(
         &self,
         action: &Action,
+        recheck: &dyn Fn() -> Result<(), ActionExecutionFailure>,
         cancellation: &ExecutionToken,
-        revalidate: &dyn Fn() -> Result<(), ActionExecutionFailure>,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
         // A translated resize changes its own grounding once the width is
         // applied. Keep its IPC connection so the height has no second
@@ -52,7 +52,7 @@ impl ActionExecutor for NiriActionExecutor {
                     (empty.insert(stream), waited)
                 }
             };
-            dispatch(stream, request, cancellation, waited, revalidate)
+            dispatch(stream, request, cancellation, waited, recheck)
         })
     }
 
@@ -169,7 +169,7 @@ fn dispatch(
     request: Request,
     cancellation: &ExecutionToken,
     waited: bool,
-    revalidate: &dyn Fn() -> Result<(), ActionExecutionFailure>,
+    recheck: &dyn Fn() -> Result<(), ActionExecutionFailure>,
 ) -> Result<Reply, ActionExecutionFailure> {
     let message = ipc::encode_request(&request).map_err(|error| {
         ActionExecutionFailure::not_executed(ProtocolError::backend_failure(
@@ -178,7 +178,7 @@ fn dispatch(
         ))
     })?;
     let grounding = if waited && !cancellation.is_cancelled() {
-        revalidate()
+        recheck()
     } else {
         Ok(())
     };
@@ -675,6 +675,129 @@ mod tests {
         server.read_to_end(&mut bytes).unwrap();
         assert_eq!(result.unwrap_err(), failure);
         assert!(bytes.is_empty(), "unexpected Niri request: {bytes:?}");
+    }
+
+    /// A Niri socket in a fresh directory whose accept queue is full: the
+    /// directory, the listener, the connection that fills the queue, and an
+    /// executor that reaches the socket.
+    fn full_niri_queue() -> (
+        std::path::PathBuf,
+        std::os::unix::net::UnixListener,
+        std::os::unix::net::UnixStream,
+        super::NiriActionExecutor,
+    ) {
+        use nix::sys::socket::{Backlog, listen};
+
+        let directory =
+            nix::unistd::mkdtemp(&std::env::temp_dir().join("waldo-niri-queue-XXXXXX")).unwrap();
+        let path = directory.join("niri.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        listen(&listener, Backlog::new(0).unwrap()).unwrap();
+        let queued = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        let executor = super::NiriActionExecutor::new(super::DesktopEndpoints::new(
+            Default::default(),
+            path,
+            String::new(),
+        ));
+        (directory, listener, queued, executor)
+    }
+
+    #[test]
+    fn a_connection_that_waited_on_a_full_queue_rechecks_before_sending() {
+        use std::{
+            io::{ErrorKind, Read},
+            sync::atomic::{AtomicBool, Ordering},
+            thread,
+            time::{Duration, Instant},
+        };
+        use waldo_action::ActionExecutor;
+
+        let (directory, listener, queued, executor) = full_niri_queue();
+        // Frees the queue once the executor has waited on it, then takes
+        // the executor's connection and keeps whatever it sends.
+        let peer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            let (_first, _) = listener.accept().unwrap();
+            drop(queued);
+            listener.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "the executor never connected");
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("accept the executor: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut sent = Vec::new();
+            stream.read_to_end(&mut sent).unwrap();
+            sent
+        });
+        let failure = ActionExecutionFailure::not_executed(
+            waldo_protocol::ProtocolError::backend_failure("grounding changed", false),
+        );
+        let rechecked = AtomicBool::new(false);
+
+        let result = executor.execute_with_recheck(
+            &window(WindowOperation::Focus {}),
+            &|| {
+                rechecked.store(true, Ordering::SeqCst);
+                Err(failure.clone())
+            },
+            &test_token(),
+        );
+        let sent = peer.join().unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+
+        assert!(rechecked.load(Ordering::SeqCst), "{result:?}");
+        assert_eq!(result.unwrap_err(), failure);
+        assert!(sent.is_empty(), "unexpected Niri request: {sent:?}");
+    }
+
+    #[test]
+    fn a_stop_while_waiting_on_a_full_queue_ends_the_wait_unsent() {
+        use std::{
+            thread,
+            time::{Duration, Instant},
+        };
+        use waldo_action::ActionExecutor;
+
+        let (directory, _listener, _queued, executor) = full_niri_queue();
+        let token = test_token();
+        let stop = {
+            let token = token.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(50));
+                token.cancel();
+            })
+        };
+        let started = Instant::now();
+
+        let result = executor.execute_with_recheck(
+            &window(WindowOperation::Focus {}),
+            &|| panic!("a stopped action must not be rechecked"),
+            &token,
+        );
+        let took = started.elapsed();
+        stop.join().unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+
+        assert!(
+            matches!(
+                &result,
+                Err(ActionExecutionFailure::NotExecuted { error })
+                    if error.code == ErrorCode::Cancelled
+            ),
+            "{result:?}"
+        );
+        // The connect's own deadline is a second away.
+        assert!(took < Duration::from_millis(500), "took {took:?}");
     }
 
     #[test]
