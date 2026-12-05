@@ -90,7 +90,7 @@ pub(crate) trait PasteKeyboard: ActionExecutor + Sized {
         action: &Action,
         cancellation: &ExecutionToken,
         prepare: impl FnOnce() -> Result<(), ActionExecutionFailure>,
-        check: impl FnOnce() -> Result<(), ActionExecutionFailure>,
+        check: impl Fn() -> Result<(), ActionExecutionFailure>,
         confirm: impl FnOnce() -> Result<(), ActionExecutionFailure>,
     ) -> Result<ActionExecution, ActionExecutionFailure>;
 }
@@ -108,7 +108,7 @@ impl PasteKeyboard for VirtualKeyboardExecutor {
         action: &Action,
         cancellation: &ExecutionToken,
         prepare: impl FnOnce() -> Result<(), ActionExecutionFailure>,
-        check: impl FnOnce() -> Result<(), ActionExecutionFailure>,
+        check: impl Fn() -> Result<(), ActionExecutionFailure>,
         confirm: impl FnOnce() -> Result<(), ActionExecutionFailure>,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
         self.execute_after_refresh(action, cancellation, prepare, check, confirm)
@@ -207,7 +207,7 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
         action: &Action,
         cancellation: &ExecutionToken,
         prepare: impl FnOnce() -> Result<(), ActionExecutionFailure>,
-        check: impl FnOnce() -> Result<(), ActionExecutionFailure>,
+        check: impl Fn() -> Result<(), ActionExecutionFailure>,
         confirm: impl FnOnce() -> Result<(), ActionExecutionFailure>,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
         self.with_keyboard(|keyboard| {
@@ -223,17 +223,18 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
         grounded_window: Option<Option<&WindowId>>,
         cancellation: &ExecutionToken,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
-        if route == TextRoutePreference::VirtualKeyboard && grounded_window.is_none() {
-            return self.virtual_keyboard_text(text, cancellation, || Ok(()));
+        if route == TextRoutePreference::VirtualKeyboard {
+            let window = self.focused_window()?;
+            if let Some(expected) = grounded_window {
+                require_same_window(expected, window.as_ref())?;
+            }
+            return self.virtual_keyboard_text(text, cancellation, || {
+                self.require_window_held(window.as_ref())
+            });
         }
-        let snapshot = self.inspect_text_focus(route != TextRoutePreference::VirtualKeyboard)?;
+        let snapshot = self.inspect_text_focus()?;
         if let Some(expected) = grounded_window {
             require_same_window(expected, snapshot.focused_window.as_ref())?;
-        }
-        if route == TextRoutePreference::VirtualKeyboard {
-            return self.virtual_keyboard_text(text, cancellation, || {
-                self.require_window_held(snapshot.focused_window.as_ref())
-            });
         }
 
         let window = snapshot
@@ -267,11 +268,8 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
         }
     }
 
-    fn inspect_text_focus(
-        &self,
-        windows: bool,
-    ) -> Result<waldo_niri::NiriSnapshot, ActionExecutionFailure> {
-        self.inspector.inspect(windows).map_err(|error| {
+    fn inspect_text_focus(&self) -> Result<waldo_niri::NiriSnapshot, ActionExecutionFailure> {
+        self.inspector.inspect(true).map_err(|error| {
             ActionExecutionFailure::not_executed(ProtocolError::backend_failure(
                 format!("could not inspect Niri for the focused window before text entry: {error}"),
                 true,
@@ -344,7 +342,7 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
         &self,
         text: &str,
         cancellation: &ExecutionToken,
-        check: impl FnOnce() -> Result<(), ActionExecutionFailure>,
+        check: impl Fn() -> Result<(), ActionExecutionFailure>,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
         let action = Action::Text {
             text: text.to_owned(),
@@ -389,7 +387,7 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
     fn focused_window(&self) -> Result<Option<WindowId>, ActionExecutionFailure> {
         self.inspector.focused_window().map_err(|error| {
             ActionExecutionFailure::not_executed(ProtocolError::backend_failure(
-                format!("could not read Niri's focused window before text dispatch: {error}"),
+                format!("could not read Niri's focused window before input dispatch: {error}"),
                 true,
             ))
         })
@@ -519,7 +517,7 @@ fn require_same_window(
 ) -> Result<(), ActionExecutionFailure> {
     if expected != current {
         return Err(ActionExecutionFailure::not_executed(
-            ProtocolError::focus_changed("focus moved to another window before text dispatch"),
+            ProtocolError::focus_changed("focus moved to another window before input dispatch"),
         ));
     }
     Ok(())
@@ -835,9 +833,11 @@ mod tests {
 
     #[derive(Default)]
     struct TestClipboard {
+        late_offer_loss: bool,
         restore_failure: Option<ProtocolError>,
         release_limitation: Option<String>,
         offered: AtomicBool,
+        confirmed: AtomicBool,
         restored: AtomicBool,
     }
 
@@ -874,9 +874,17 @@ mod tests {
             _: &(),
             _: &waldo_controller::ExecutionToken,
         ) -> Result<(), ProtocolError> {
+            self.confirmed.store(true, Ordering::Relaxed);
             Ok(())
         }
         fn check_paste_offer(&self, _: &()) -> Result<(), ProtocolError> {
+            if self.late_offer_loss {
+                assert!(self.confirmed.load(Ordering::Relaxed));
+                return Err(ProtocolError::backend_failure(
+                    "clipboard ownership changed after the probe",
+                    true,
+                ));
+            }
             Ok(())
         }
         fn temporary_paste_transferred(&self) -> Result<bool, ProtocolError> {
@@ -941,10 +949,11 @@ mod tests {
             action: &waldo_protocol::Action,
             cancellation: &waldo_controller::ExecutionToken,
             prepare: impl FnOnce() -> Result<(), ActionExecutionFailure>,
-            check: impl FnOnce() -> Result<(), ActionExecutionFailure>,
+            check: impl Fn() -> Result<(), ActionExecutionFailure>,
             confirm: impl FnOnce() -> Result<(), ActionExecutionFailure>,
         ) -> Result<ActionExecution, ActionExecutionFailure> {
             prepare()?;
+            check()?;
             check()?;
             confirm()?;
             waldo_action::ActionExecutor::execute(self, action, cancellation)
@@ -1278,6 +1287,58 @@ mod tests {
     }
 
     #[test]
+    fn losing_the_paste_offer_after_the_probe_prevents_the_chord() {
+        use waldo_action::ActionExecutor;
+        use waldo_protocol::{Action, TextRoutePreference};
+
+        let settings = waldo_settings::Settings::from_sources(None, [], None).unwrap();
+        let mut controller = waldo_controller::Controller::new(std::time::Duration::from_secs(30));
+        let connection = controller.connect();
+        let authority = controller
+            .begin_execution(
+                controller.live_desktop(),
+                connection,
+                std::time::Duration::ZERO,
+            )
+            .unwrap();
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let executor = super::DesktopActionExecutor::with_backends(
+            waldo_endpoints::DesktopEndpoints::from_process_environment(),
+            focused_on("17"),
+            None,
+            Arc::new(|| panic!("the injected keyboard needs no layout discovery")),
+            &settings,
+            Err(ProtocolError::internal("this test needs no pointer")),
+            Ok(TestKeyboard {
+                observed: observed.clone(),
+                refusal: None,
+                release_limitation: None,
+            }),
+            Ok(TestClipboard {
+                late_offer_loss: true,
+                ..TestClipboard::default()
+            }),
+        )
+        .unwrap();
+
+        let result = executor.execute(
+            &Action::Text {
+                text: "temporary".into(),
+                route: TextRoutePreference::ClipboardPaste,
+            },
+            authority.cancellation(),
+        );
+        let Err(ActionExecutionFailure::NotExecuted { error }) = result else {
+            panic!("late ownership loss must refuse dispatch: {result:?}");
+        };
+        assert!(error.message.contains("ownership changed after the probe"));
+        assert!(observed.lock().unwrap().is_empty());
+        let clipboard = executor.clipboard.as_ref().unwrap();
+        assert!(clipboard.offered.load(Ordering::Relaxed));
+        assert!(clipboard.restored.load(Ordering::Relaxed));
+    }
+
+    #[test]
     fn a_paste_whose_window_lost_focus_sends_nothing() {
         use waldo_action::ActionExecutor;
         let settings = waldo_settings::Settings::from_sources(
@@ -1362,7 +1423,7 @@ mod tests {
     }
 
     #[test]
-    fn keys_and_chords_refuse_when_the_window_moves() {
+    fn keyboard_input_refuses_when_the_window_moves() {
         use waldo_action::ActionExecutor;
         use waldo_protocol::{Action, InputState};
 
@@ -1384,6 +1445,10 @@ mod tests {
             },
             Action::KeyChord {
                 keys: vec!["shift".into()],
+            },
+            Action::Text {
+                text: "text".into(),
+                route: waldo_protocol::TextRoutePreference::VirtualKeyboard,
             },
         ] {
             for grounded in [false, true] {
@@ -1574,8 +1639,15 @@ mod tests {
             command.env_remove(name);
         }
         command.envs(environment.set).env("GTK_A11Y", "atspi");
-        // The desktop's supervisor reaps the fixture when the desktop ends.
-        let mut application = command.spawn().unwrap();
+        struct Fixture(std::process::Child);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.try_wait();
+            }
+        }
+        let mut application = Fixture(command.spawn().unwrap());
+        desktop.adopt_launched(application.0.id()).unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -1610,7 +1682,7 @@ mod tests {
                 {
                     break window;
                 }
-                assert!(application.try_wait().unwrap().is_none());
+                assert!(application.0.try_wait().unwrap().is_none());
                 assert!(
                     Instant::now() < deadline,
                     "the first field never gained focus"
@@ -1618,6 +1690,48 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(20));
             }
         };
+
+        let move_focus = {
+            let accessibility = Arc::clone(&accessibility);
+            let cancellation = cancellation.clone();
+            let focus_driver = Arc::clone(&focus_driver);
+            move |original: &waldo_protocol::ElementHandle, keys: &[&str]| {
+                focus_driver
+                    .execute(
+                        &Action::KeyChord {
+                            keys: keys.iter().map(|key| (*key).into()).collect(),
+                        },
+                        &cancellation,
+                    )
+                    .unwrap();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while accessibility.element_state(original, "focused").unwrap() != Some(false) {
+                    assert!(Instant::now() < deadline, "Tab did not move focus");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        };
+
+        let first = accessibility
+            .focused_element(&window, cancellation)
+            .unwrap()
+            .unwrap();
+        let edit =
+            runtime.block_on(
+                accessibility.enter_focused_text(&first, "abc", cancellation, || {
+                    move_focus(&first, &["Tab"]);
+                    Ok(())
+                }),
+            );
+        let Err(ActionExecutionFailure::NotExecuted { error }) = edit else {
+            panic!("an edit must refuse when the field lost focus: {edit:?}");
+        };
+        assert_eq!(error.code, ErrorCode::FocusChanged);
+        let second = accessibility
+            .focused_element(&window, cancellation)
+            .unwrap()
+            .unwrap();
+        move_focus(&second, &["shift", "Tab"]);
 
         for route in [
             TextRoutePreference::ClipboardPaste,
@@ -1648,31 +1762,18 @@ mod tests {
                 .focused_element(&window, cancellation)
                 .unwrap()
                 .unwrap();
-            let reads = AtomicUsize::new(0);
+            let move_focus = move_focus.clone();
+            let reads = Arc::new(AtomicUsize::new(0));
             let layout: ActiveLayoutSource = Arc::new({
-                let accessibility = Arc::clone(&accessibility);
-                let cancellation = cancellation.clone();
-                let focus_driver = Arc::clone(&focus_driver);
+                let reads = Arc::clone(&reads);
                 move || {
+                    // Initialisation and planning each read once. Move focus
+                    // during the final read, after the first target check.
                     if reads.fetch_add(1, Ordering::Relaxed) == 2 {
-                        focus_driver
-                            .execute(
-                                &Action::KeyChord {
-                                    keys: if route == TextRoutePreference::Automatic {
-                                        vec!["shift".into(), "Tab".into()]
-                                    } else {
-                                        vec!["Tab".into()]
-                                    },
-                                },
-                                &cancellation,
-                            )
-                            .unwrap();
-                        let deadline = Instant::now() + Duration::from_secs(2);
-                        while accessibility.element_state(&original, "focused").unwrap()
-                            != Some(false)
-                        {
-                            assert!(Instant::now() < deadline, "Tab did not move focus");
-                            std::thread::sleep(Duration::from_millis(10));
+                        if route == TextRoutePreference::Automatic {
+                            move_focus(&original, &["shift", "Tab"]);
+                        } else {
+                            move_focus(&original, &["Tab"]);
                         }
                     }
                     read_layout()
@@ -1709,6 +1810,7 @@ mod tests {
                 "{failure:?}"
             );
             assert_eq!(failure.error().code, ErrorCode::FocusChanged, "{failure:?}");
+            assert_eq!(reads.load(Ordering::Relaxed), 3);
             assert_eq!(
                 inspector.inspect(false).unwrap().focused_window,
                 Some(window.id.clone())
@@ -1718,8 +1820,16 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
         assert_eq!(fields["a"], "alpha");
         assert_eq!(fields["b"], "");
+        assert_eq!(fields["typed"], "");
         assert_eq!(desktop.end(), None);
-        application.wait().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while application.0.try_wait().unwrap().is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "the private desktop left its fixture running"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]

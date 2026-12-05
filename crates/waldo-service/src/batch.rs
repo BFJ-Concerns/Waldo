@@ -412,6 +412,57 @@ mod tests {
     }
 
     #[test]
+    fn keys_and_chords_pass_the_observed_window_to_dispatch() {
+        struct GroundedKeyboard;
+
+        impl ActionExecutor for GroundedKeyboard {
+            fn execute(
+                &self,
+                _: &Action,
+                _: &ExecutionToken,
+            ) -> Result<ActionExecution, ActionExecutionFailure> {
+                panic!("keyboard dispatch must receive the observation's focused window")
+            }
+
+            fn execute_with_focus(
+                &self,
+                _: &Action,
+                window: Option<&WindowId>,
+                _: &ExecutionToken,
+            ) -> Result<ActionExecution, ActionExecutionFailure> {
+                assert_eq!(window, Some(&WindowId("17".into())));
+                Ok(ActionRoute::VirtualKeyboard.into())
+            }
+        }
+
+        let executor = BatchActionExecutor::new(
+            Arc::new(GroundedKeyboard),
+            Arc::new(FixedInspector(snapshot())),
+            Arc::new(UnavailableCapturer),
+            None,
+            grounding(),
+            BTreeMap::new(),
+        );
+        let actions = [
+            Action::Key {
+                key: "shift".into(),
+                state: InputState::Pressed,
+            },
+            Action::KeyChord {
+                keys: vec!["shift".into()],
+            },
+        ];
+        let result = execute_batch(&executor, &actions, &test_token());
+        assert_eq!(result.receipts.len(), actions.len());
+        assert!(
+            result
+                .receipts
+                .iter()
+                .all(|receipt| receipt.status == ReceiptStatus::Executed)
+        );
+    }
+
+    #[test]
     fn executed_absolute_motion_grounds_following_button_and_scroll_dispatch() {
         let desktop = Arc::new(RecordingExecutor::default());
         let mut recorded = grounding();

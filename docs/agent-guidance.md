@@ -411,18 +411,22 @@ to the schema.
   field still had focus; and `cancelled`, where the batch was stopped while
   the action looked for the field or checked its focus. Every route checks
   the focused window, `virtual_keyboard` included: it has to be the one
-  the cited observation recorded, as before a pointer or key action, and
-  it is read again just before the route sends anything. The field, found
+  the cited observation recorded, or the one focused as the action began
+  without an observation. An accessibility edit checks the window before
+  reading the selection and checks field focus after reading the offsets.
+  Keyboard input checks focus before and after the final layout and keymap
+  read. The field, found
   as the action began, is checked by every route that found one: the
   accessibility and clipboard-paste routes, and `automatic` whichever of
   the three it takes. `virtual_keyboard` named in the action looks for no
   field and types into whatever has focus within that window, and
   `automatic` types with only the window checked where it found no field,
   as in a terminal. A paste checks the field and the window before it
-  replaces the clipboard. Once its text is on offer, it asks whether the
-  clipboard still holds that offer, then reads the layout, the field and
-  the window a last time, and just before it sends the chord checks that
-  it has not seen another program take the clipboard since. A refusal
+  replaces the clipboard. Once its text is on offer, Waldo reads the
+  caret and selection, probes ownership of the offer, and checks the
+  field and window before and after the final layout and keymap read.
+  It checks for ownership loss the clipboard worker has already observed
+  before sending the chord. A refusal
   after the text was on offer comes when a clipboard watcher may already
   have a copy. Waldo then puts the earlier clipboard back where the
   clipboard still holds the paste's offer, and leaves the offer of a
@@ -443,7 +447,9 @@ to the schema.
   to the `XKB_DEFAULT_*` settings, and keys come back once the compositor
   sends a keymap that compiles, so the agent enters the text by the
   accessibility route where the field takes it and otherwise tells the
-  operator. Two retryable `backend_failure` refusals send nothing. One
+  operator. Two retryable `backend_failure` refusals withhold the action's
+  planned keys. Adopting a replacement keymap releases held keys, so
+  include any required presses again in the retrying batch. One
   saying the keyboard layout changed before key dispatch means the layout
   or the keymap changed between Waldo planning the keys and sending them;
   the agent sends the action again, and it is planned on the layout then
@@ -467,22 +473,18 @@ to the schema.
   failed before it began to write the clipboard, and Waldo can still tell
   whether the clipboard holds the paste's offer, Waldo tries it again when
   the driving lease ends, and the refusals last until a restoration
-  succeeds; a Stop that interrupts a paste leaves its restoration to the
-  lease's end this way. Where the restoration had begun writing the
-  clipboard and failed, or Waldo can no longer tell whether the clipboard
-  holds the paste's offer, nothing is tried again: the refusals last until
-  the driving lease ends, and then Waldo leaves the clipboard as it is,
-  gives up the contents it saved and any clipboard a `clipboard_preserve`
-  was holding, and says so in the Stop's `cleanup_limitation`; the next
-  lease can write and preserve again. A retry at the lease's end that
-  begins and fails ends the same way. The clipboard's `limitation` in
-  Query says which refusal holds. A clipboard another program has taken by
-  the lease's end is left to it. A `clipboard_restore` of a preservation
-  the lease holds still runs while the refusals last, and lifts them where
-  it succeeds. Waldo
-  serves what it put back from `waldod`, so it lasts only while `waldod`
-  runs, unless a clipboard manager kept a copy. On the live
-  desktop a clipboard manager or another clipboard watcher can copy the
+  succeeds or Waldo gives up at lease end. A Stop that interrupts a
+  paste defers its restoration to the end of the lease. If restoration
+  began writing and failed, or the final attempt fails, Waldo tries to
+  disconnect only its temporary source and discards the saved contents
+  and any preservation guard. Stop reports this in `cleanup_limitation`,
+  which gives no confirmation of the contents now on offer. Tell the
+  operator if withdrawal failed, since the text may still be on offer.
+  The next lease can write and preserve again. A `clipboard_restore` of
+  a preservation the lease holds still runs while the refusals last and
+  lifts them where it succeeds. Waldo serves what it put back from
+  `waldod`, so it lasts only while `waldod` runs, unless a clipboard
+  manager kept a copy. On the live desktop a clipboard watcher can copy the
   text while it is on offer. `automatic` can paste too, so the agent reads
   a paste sent by either route this way. A `failed` paste receipt means
   Waldo stopped before sending the chord, at times after the text was on

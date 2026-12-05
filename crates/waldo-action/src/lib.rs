@@ -42,7 +42,8 @@ pub trait ActionExecutor: Send + Sync {
     ) -> Result<ActionExecution, ActionExecutionFailure>;
 
     /// Passes the focused window from the observation to the executor so
-    /// it can check input grounding at dispatch.
+    /// it can check input grounding at dispatch. The default forwards to
+    /// `execute` without checking the window.
     fn execute_with_focus(
         &self,
         action: &Action,
