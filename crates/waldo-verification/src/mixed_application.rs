@@ -17,7 +17,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use niri_ipc::{Action as NiriAction, PositionChange, Request, Response, socket::Socket};
+use niri_ipc::{
+    Action as NiriAction, PositionChange, Request, Response, SizeChange, socket::Socket,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 use waldo_verification::{CampaignCell, CampaignOutcome, FixtureState, FixtureToolkit};
@@ -534,6 +536,7 @@ fn staleness_steps(
     xwayland: &RunningFixture,
 ) -> Result<(StepRecord, StepRecord), Box<dyn std::error::Error>> {
     let marker = format!("mixed-restored-{:04x}", xwayland.seed & 0xffff);
+    fit_window(xwayland.window_id)?;
     let (observation, targets) = observe(harness, xwayland, "stale")?;
     move_window(xwayland.window_id)?;
     let actions = |targets: (f64, f64)| {
@@ -712,30 +715,119 @@ fn read_state(path: &Path) -> Option<FixtureState> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
-/// Moves the floating window by 48 logical pixels, towards the larger
-/// space beside it, and waits until Niri places it there.
+/// A window's tile as Niri places it: its position and size, in the
+/// workspace view's logical pixels.
+type Tile = ((f64, f64), (f64, f64));
+
+/// Where Niri places a window's tile, while it has a place.
+fn window_tile(window_id: u64) -> Result<Option<Tile>, Box<dyn std::error::Error>> {
+    let mut socket = Socket::connect()?;
+    let Response::Windows(windows) = socket.send(Request::Windows)?? else {
+        return Err("Niri returned an unexpected response to Windows".into());
+    };
+    Ok(windows
+        .iter()
+        .find(|window| window.id == window_id)
+        .and_then(|window| {
+            window
+                .layout
+                .tile_pos_in_workspace_view
+                .map(|position| (position, window.layout.tile_size))
+        }))
+}
+
+/// Shrinks the floating window to three quarters of the output each way
+/// and places it in the middle, so that it can be moved and still lie wholly on the
+/// output, where Waldo can capture it: an X11 window can open filling
+/// the output.
+fn fit_window(window_id: u64) -> Result<(), Box<dyn std::error::Error>> {
+    let mut socket = Socket::connect()?;
+    let Response::FocusedOutput(Some(output)) = socket.send(Request::FocusedOutput)?? else {
+        return Err("Niri reported no focused output".into());
+    };
+    let logical = output
+        .logical
+        .ok_or("the focused output has no logical size")?;
+    let output_size = (f64::from(logical.width), f64::from(logical.height));
+    for action in [
+        NiriAction::SetWindowWidth {
+            id: Some(window_id),
+            change: SizeChange::SetProportion(75.0),
+        },
+        NiriAction::SetWindowHeight {
+            id: Some(window_id),
+            change: SizeChange::SetProportion(75.0),
+        },
+    ] {
+        niri_action(action)?;
+    }
+    // The window is placed once Niri has resized it, since a place taken
+    // from the old size would leave it where it was.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let size = loop {
+        let tile = window_tile(window_id)?;
+        if let Some((_, size)) =
+            tile.filter(|(_, size)| size.0 < output_size.0 && size.1 < output_size.1)
+        {
+            break size;
+        }
+        if Instant::now() >= deadline {
+            return Err(
+                format!("Niri did not resize the XWayland fixture window: tile {tile:?}").into(),
+            );
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+    niri_action(NiriAction::MoveFloatingWindow {
+        id: Some(window_id),
+        x: PositionChange::SetFixed(((output_size.0 - size.0) / 2.0).floor()),
+        y: PositionChange::SetFixed(((output_size.1 - size.1) / 2.0).floor()),
+    })?;
+    let margin = 48.0;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let fits = window_tile(window_id)?.is_some_and(|((x, y), (width, height))| {
+            x >= margin
+                && y >= 0.0
+                && x + width + margin <= output_size.0
+                && y + height <= output_size.1
+        });
+        if fits {
+            thread::sleep(Duration::from_millis(200));
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "the XWayland fixture window did not fit inside the output with a {margin}-pixel margin: tile {:?}",
+                window_tile(window_id)?
+            )
+            .into());
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn niri_action(action: NiriAction) -> Result<(), Box<dyn std::error::Error>> {
+    let mut socket = Socket::connect()?;
+    match socket.send(Request::Action(action))?? {
+        Response::Handled => Ok(()),
+        _ => Err("Niri did not acknowledge an action on the XWayland fixture window".into()),
+    }
+}
+
+/// Moves the floating window 48 logical pixels left, or right where it
+/// lies nearer the left edge, and waits until Niri places it there.
 fn move_window(window_id: u64) -> Result<(), Box<dyn std::error::Error>> {
     let position = || -> Result<Option<(f64, f64)>, Box<dyn std::error::Error>> {
-        let mut socket = Socket::connect()?;
-        let Response::Windows(windows) = socket.send(Request::Windows)?? else {
-            return Err("Niri returned an unexpected response to Windows".into());
-        };
-        Ok(windows
-            .iter()
-            .find(|window| window.id == window_id)
-            .and_then(|window| window.layout.tile_pos_in_workspace_view))
+        Ok(window_tile(window_id)?.map(|(position, _)| position))
     };
     let start = position()?.ok_or("Niri gives the XWayland fixture window no position")?;
     let delta = if start.0 >= 48.0 { -48.0 } else { 48.0 };
-    let mut socket = Socket::connect()?;
-    let reply = socket.send(Request::Action(NiriAction::MoveFloatingWindow {
+    niri_action(NiriAction::MoveFloatingWindow {
         id: Some(window_id),
         x: PositionChange::AdjustFixed(delta),
         y: PositionChange::AdjustFixed(0.0),
-    }))??;
-    if !matches!(reply, Response::Handled) {
-        return Err("Niri did not acknowledge moving the XWayland fixture window".into());
-    }
+    })?;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if position()?.is_some_and(|now| (now.0 - start.0).abs() >= 24.0) {
