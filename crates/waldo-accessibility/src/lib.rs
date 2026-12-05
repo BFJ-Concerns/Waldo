@@ -1284,7 +1284,8 @@ fn translated(bounds: LogicalRect, offset: LogicalPoint) -> LogicalRect {
 /// only where every other of them has a known size that is not the
 /// window's: one whose size is unknown may be the observed window. A window
 /// nothing else identifies is taken only as the application's sole window,
-/// and only where no name of its own contradicts the title.
+/// and only where neither a name of its own contradicts the title nor a
+/// known size of its own the window's.
 fn select_window_root(
     mut candidates: Vec<(ObjectKey, RawNode)>,
     window_title: Option<&str>,
@@ -1331,12 +1332,15 @@ fn select_window_root(
         _ => {}
     }
 
-    // The process's only accessible window is taken unless its name
-    // contradicts the observed one: a matching size would have selected it
-    // above, so nothing else identifies it, and it may be another window of
-    // the process than the one observed.
+    // The process's only accessible window is taken unless its name or its
+    // size contradicts the observed one: a matching size would have
+    // selected it above, so nothing else identifies it. Where the observed
+    // window is not in the tree at all, another window of the process may
+    // be the only one that is, and its name or size is what tells them
+    // apart.
     if let [(_, node)] = candidates.as_slice()
         && named_as_observed(node)
+        && fits(node) != Some(false)
     {
         return Ok(candidates.swap_remove(0));
     }
@@ -3010,7 +3014,7 @@ mod tests {
     }
 
     #[test]
-    fn the_sole_window_of_the_window_own_application_is_taken_unless_its_name_differs() {
+    fn the_sole_window_of_the_window_own_application_is_taken_unless_its_name_or_size_differs() {
         let mut desktop = FakeDesktop::new();
         desktop.application(
             ":1.1",
@@ -3023,8 +3027,14 @@ mod tests {
             &snapshot_of(&desktop, &observed(42, Some("Editor"), Some(frame))),
             "none of the accessible windows of process 42 is shown to be the observed window",
         );
+        // An untitled window is not given a sole window of another size: the
+        // observed window may be one the application leaves out of the tree.
+        assert_not_found(
+            &snapshot_of(&desktop, &observed(42, None, Some(frame))),
+            "none of the accessible windows of process 42 is shown to be the observed window",
+        );
         assert_eq!(
-            snapshot_of(&desktop, &observed(42, None, Some(frame))).coverage,
+            snapshot_of(&desktop, &observed(42, None, None)).coverage,
             TreeCoverage::Whole
         );
         // A size that matches does not make a window named otherwise the
@@ -3034,11 +3044,20 @@ mod tests {
             &snapshot_of(&desktop, &matching),
             "none of the accessible windows of process 42 is shown to be the observed window",
         );
-        // A sole window with no name of its own is taken.
+        // A sole window with no name of its own is taken where its size
+        // is the window's or one of the two is unknown, and not otherwise.
         desktop.unname(":1.1", 0);
         assert_eq!(
-            snapshot_of(&desktop, &observed(42, Some("Editor"), Some(frame))).coverage,
+            snapshot_of(&desktop, &matching).coverage,
             TreeCoverage::Whole
+        );
+        assert_eq!(
+            snapshot_of(&desktop, &observed(42, Some("Editor"), None)).coverage,
+            TreeCoverage::Whole
+        );
+        assert_not_found(
+            &snapshot_of(&desktop, &observed(42, Some("Editor"), Some(frame))),
+            "none of the accessible windows of process 42 is shown to be the observed window",
         );
     }
 }
