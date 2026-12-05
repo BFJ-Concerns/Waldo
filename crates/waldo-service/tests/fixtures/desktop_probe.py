@@ -72,6 +72,15 @@ def probe():
         click.connect("released", lambda _, count, x, y: record(f"release {count} {x:.0f} {y:.0f}"))
         drawing.add_controller(click)
 
+        def motion(controller, x, y):
+            if controller.get_current_event_state() & Gdk.ModifierType.BUTTON1_MASK:
+                with log.with_suffix(".drag").open("a") as output:
+                    print(f"{x:.0f} {y:.0f}", file=output)
+
+        pointer = Gtk.EventControllerMotion()
+        pointer.connect("motion", motion)
+        drawing.add_controller(pointer)
+
         def key_pressed(_controller, keyval, _keycode, _state):
             record(f"key {Gdk.keyval_name(keyval)}")
             return False
