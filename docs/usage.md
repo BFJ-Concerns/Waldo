@@ -451,7 +451,10 @@ it enters ASCII text only, since toolkits count the length of other text
 differently, and is unavailable for text holding any other character. It reads the field back
 and receipts the entry `indeterminate` when it cannot: in a password field,
 or when the field does not show the text before the deadline. Setting a
-whole field is the accessibility action's `set_text` operation instead.
+whole field is the accessibility action's `set_text` operation instead. It
+too reads the field back, and receipts the operation `indeterminate` where
+the field gives no text to read, or does not hold the text and nothing else
+before the deadline.
 
 ### Clipboard paste
 

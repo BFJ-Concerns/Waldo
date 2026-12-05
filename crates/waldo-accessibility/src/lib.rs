@@ -11,6 +11,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     ops::ControlFlow,
     sync::Mutex,
+    thread,
     time::{Duration, Instant},
 };
 
@@ -41,6 +42,9 @@ const MAX_APPLICATIONS: usize = 128;
 /// How many top-level windows of the window's applications a snapshot reads.
 const MAX_TOP_LEVELS: usize = 64;
 const MAX_TEXT_CHARACTERS: usize = 512;
+/// How long a field set through `SetTextContents` has to show its text.
+const SET_TEXT_READBACK_DEADLINE: Duration = Duration::from_secs(1);
+const SET_TEXT_READBACK_POLL: Duration = Duration::from_millis(20);
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 const ACTION: &str = "org.a11y.atspi.Action";
 const COMPONENT: &str = "org.a11y.atspi.Component";
@@ -402,6 +406,7 @@ impl AccessibilityBackend {
                     proxy.call("SetTextContents", &(text.as_str())),
                     "set accessibility text",
                 )?;
+                confirm_text_held(&bus, &key, &interfaces, text, cancellation)?;
             }
             AccessibilityOperation::SetValue { value } => {
                 require_interface(&interfaces, Interface::Value, "numeric value")?;
@@ -1807,6 +1812,61 @@ fn require_true(
         )),
         Err(error) => Err(action_error(operation, error)),
     }
+}
+
+/// Reads a field back until it holds `text` and nothing else, so that
+/// setting its text is receipted on what the field shows and not on the
+/// application's answer alone. A field that gives no text to read, or does
+/// not show the text by the deadline, leaves the action indeterminate.
+fn confirm_text_held(
+    bus: &Bus<'_>,
+    key: &ObjectKey,
+    interfaces: &InterfaceSet,
+    text: &str,
+    cancellation: &ExecutionToken,
+) -> Result<(), ActionExecutionFailure> {
+    if !interfaces.contains(Interface::Text) {
+        return Err(text_unconfirmed(
+            "the application accepted the text, but the field gives no text to read it back",
+        ));
+    }
+    let field = proxy(bus, key, TEXT).map_err(|error| {
+        ActionExecutionFailure::indeterminate(ActionRoute::Accessibility, error)
+    })?;
+    // One character beyond the text, so that a field holding more shows it.
+    let end = i32::try_from(text.chars().count().saturating_add(1)).unwrap_or(i32::MAX);
+    let deadline = Instant::now() + SET_TEXT_READBACK_DEADLINE;
+    loop {
+        let held: String = field
+            .call("GetText", &(0_i32, end))
+            .map_err(|error| after_dispatch("read back accessibility text", error))?;
+        if held == text {
+            return Ok(());
+        }
+        if cancellation.is_cancelled() {
+            return Err(text_unconfirmed(
+                "the application accepted the text, but the batch was stopped before the field showed it",
+            ));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(text_unconfirmed(
+                "the application accepted the text, but the field did not hold it, and nothing else, before the deadline",
+            ));
+        }
+        thread::sleep(SET_TEXT_READBACK_POLL.min(deadline - now));
+    }
+}
+
+fn text_unconfirmed(message: &str) -> ActionExecutionFailure {
+    ActionExecutionFailure::indeterminate(
+        ActionRoute::Accessibility,
+        ProtocolError {
+            code: ErrorCode::VerificationFailed,
+            message: message.to_owned(),
+            retryable: false,
+        },
+    )
 }
 
 fn focus_element(result: Result<bool, zbus::Error>) -> Result<(), ActionExecutionFailure> {
