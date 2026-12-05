@@ -288,12 +288,14 @@ agent needs it.
   no longer as the observation had it: Waldo does not know the handle, the
   element no longer resolves or no longer resolves to one element, as when
   its application has removed it, or the handle was retired or changed
-  while Waldo refreshed it; or, for a selection, the element's place in its
-  parent is no longer as observed, because it has no selectable parent, no
-  current selection index, or is no longer in the parent it was observed
-  in. The agent observes again with `include_accessibility` and takes the
-  handle from that observation; where the element was never selectable, a
-  fresh handle does not help a selection. From a text action the code means
+  while Waldo refreshed it; or, for a selection, the element as Waldo
+  reads it when the action runs has no parent, no index in its parent, or
+  is not the child its parent holds at that index. Waldo compares none of
+  this with the observation. The agent observes again with
+  `include_accessibility` and takes the handle from that observation;
+  where the element has no parent or index to be selected by, a fresh
+  handle does not help a selection. A parent that does not offer selection
+  is answered `unsupported_capability` instead. From a text action the code means
   what *Text entry that refuses* says. A limitation says
   why something is unavailable, partial or not put back: `limitation` on
   each backend under Query's `capabilities` and on a window's `capture`,
@@ -425,8 +427,9 @@ agent needs it.
   match, which encodings decode and the size limits. For text the agent
   asks for `text/plain`, which GTK's `charset=utf-8` offer also answers;
   `output.mime_type` is the type the bytes were offered under. Where `text`
-  is missing, the bytes are binary, in an encoding Waldo does not decode or
-  too large to give as a string, and the agent works from `data_base64` or
+  is missing, the bytes are binary, in an encoding Waldo does not decode,
+  not valid in the encoding their type names, or too large to give as a
+  string, and the agent works from `data_base64` or
   tells the operator. A read of a type the clipboard does not offer is
   `failed`, and its error names up to sixteen of the types on offer, so the
   agent asks for one the message names whole: a name it cut, marked `…`,
@@ -452,12 +455,17 @@ agent needs it.
   operation is `indeterminate` with `verification_failed` when the field
   gives no text to read, does not hold exactly the text by then, or the
   batch is stopped between reads; a Stop that gives up a read under way
-  leaves it `indeterminate` with `cancelled`. What is tested is only
-  whether the field gives back exactly the text sent, so the operation is
-  `indeterminate` whenever it gives back anything else: always for a
-  field that masks its text, and for a field that reformats, whenever it
-  changes the value sent; a value already in the field's format comes
-  back unchanged and is `executed`.
+  leaves it `indeterminate` with `cancelled`, and a read that fails, or
+  that the application does not answer, leaves it `indeterminate` with
+  `backend_failure`, marked retryable where it went unanswered. Each read
+  first asks the field how many characters it holds, and reads the text
+  only where that is the length of the text sent; what is then tested is
+  whether the field gives back exactly that text. So the operation is
+  `indeterminate` whenever the field reports another length or gives back
+  anything else: always for a field that masks its text, and for a field that
+  reformats, whenever it changes
+  the value sent; a value already in the field's format comes back
+  unchanged and is `executed`.
 - **Where entered text lands.** Waldo finds the field, and reads its caret
   and selection, as the text action runs, in the window that has focus
   then, so the agent need not observe with `include_accessibility` first.
@@ -576,8 +584,11 @@ agent needs it.
   other keys once and leaves the held keys held. A Stop during a keyboard
   action leaves it `failed` with `cancelled` where none of its keys had
   been queued, and `indeterminate` with `cancelled` where some had, since
-  those may have reached the application; the Stop then releases every key
-  the lease holds.
+  those may have reached the application. One that comes after the action
+  has queued its last key leaves it the receipt it earned, `executed` or
+  `indeterminate` with the keyboard's own error, in a batch whose
+  `stop_reason` is `cancelled` all the same. The Stop then releases every
+  key the lease holds.
 - **Pasted text.** The `clipboard_paste` text route offers the text on the
   desktop's clipboard, sends the focused application the paste chord, and
   when it finishes, failed or not, puts back what the clipboard held
@@ -733,7 +744,10 @@ agent needs it.
   `unsupported_capability` where the field refused the edit before
   changing anything, or `indeterminate` with `verification_failed`; a paste whose text is on offer is `indeterminate`,
   as *Text entry that refuses* says; and a Stop that comes once every
-  action has run leaves every receipt `executed`. Such a result carries no
+  action has run leaves every receipt as it was, `executed` or, for a
+  final wait whose timeout had passed, `failed` with `wait_failed`. A Stop
+  that comes between two actions leaves the rest `not_executed` and no
+  receipt `failed` or `indeterminate`. Such a result carries no
   observation; where the Stop came during the closing observation, it
   carries the last frame read whole before it, unless accessibility state
   was to be read from the focused window's application, and where it came during

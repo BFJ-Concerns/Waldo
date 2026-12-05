@@ -123,7 +123,8 @@ and each receipt says what became of its own action:
   two actions leaves the rest `not_executed` and no receipt `failed` or
   `indeterminate`.
 
-So observe before deciding what to send again.
+A batch cut short among its actions returns no `observation`, so Observe
+before deciding what to send again.
 
 ## An application that has stopped answering
 

@@ -56,7 +56,10 @@ request again does not help, and a keyboard configuration the compositor
 can describe does. Where the active layout or the keymap changes between
 Waldo planning the keys and sending them, the action is refused with a
 retryable `backend_failure` and none of its keys are sent: send it again
-and it is planned on the layout then active. Taking up a replacement
+and it is planned on the layout then active. Where the keymap that
+replaced the planned one is one Waldo cannot use, the refusal is the
+`unsupported_capability` above instead, and sending the action again
+meets it for as long as that keymap stays. Taking up a replacement
 keymap releases keys that earlier actions were holding, so a retry that
 depended on a held key presses it again. Where the compositor's active layout is
 not one of the keymap's layouts, the action is refused before any keys are
