@@ -366,34 +366,26 @@ mod ipc_tests {
     #[test]
     fn a_later_reply_cannot_restart_the_inspection_deadline() {
         let (client, mut server) = UnixStream::pair().unwrap();
-        let started = Instant::now();
-        let deadline = started + Duration::from_millis(300);
+        // Queue both replies before starting the budget. The second can
+        // succeed immediately if the inspection accidentally starts a
+        // fresh deadline for that exchange.
+        server
+            .write_all(b"{\"Ok\":{\"Version\":\"fixture\"}}\n{\"Ok\":{\"Outputs\":{}}}\n")
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
         let mut socket = InspectSocket {
             stream: BufReader::new(client),
             deadline,
         };
-        // The first reply comes late, so that the next request goes out
-        // with only a third of the time left. Its reply comes after the
-        // deadline, and before a deadline begun afresh at that request.
-        let replies = std::thread::spawn(move || {
-            let at = |offset| {
-                std::thread::sleep((started + offset).saturating_duration_since(Instant::now()));
-            };
-            at(Duration::from_millis(200));
-            server
-                .write_all(b"{\"Ok\":{\"Version\":\"fixture\"}}\n")
-                .unwrap();
-            at(Duration::from_millis(400));
-            let _ = server.write_all(b"{\"Ok\":{\"Outputs\":{}}}\n");
-            server
-        });
         assert_eq!(
             response_version(socket.send(Request::Version).unwrap()).unwrap(),
             "fixture"
         );
+        while Instant::now() < deadline {
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        }
+
         let result = socket.send(Request::Outputs);
-        let finished = Instant::now();
-        drop(replies.join().unwrap());
         assert!(
             matches!(
                 &result,
@@ -401,7 +393,6 @@ mod ipc_tests {
             ),
             "{result:?}"
         );
-        assert!(finished < deadline + Duration::from_millis(100));
     }
 
     #[test]

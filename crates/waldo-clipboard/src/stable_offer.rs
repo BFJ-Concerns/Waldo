@@ -76,7 +76,11 @@ fn discover(
     cancellation: Option<&ExecutionToken>,
 ) -> Result<Discovered, ProtocolError> {
     let connection = endpoints
-        .connect_wayland_while(deadline, |_| {
+        .connect_wayland_while(deadline, |_retrying| {
+            #[cfg(test)]
+            if _retrying && let Some(callback) = ON_FULL_QUEUE.take() {
+                callback();
+            }
             !cancellation.is_some_and(ExecutionToken::is_cancelled)
         })
         .or_else(|error| {
@@ -1172,6 +1176,9 @@ enum Transfer {
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static ON_FULL_QUEUE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const {
+        std::cell::Cell::new(None)
+    };
     pub(crate) static LOSE_SELECTION_ACKNOWLEDGEMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 

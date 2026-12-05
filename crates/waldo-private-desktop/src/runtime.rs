@@ -1185,15 +1185,10 @@ rm() {{
     /// A `PATH` on which `systemctl` answers nothing, as from a user
     /// manager that has stalled, while the rest of the manager's tools are
     /// the real ones.
-    fn stalled_manager_path(root: &Path) -> std::ffi::OsString {
-        use std::os::unix::fs::PermissionsExt;
-
-        let tools = root.join("stalled-manager");
-        fs::create_dir(&tools).unwrap();
-        let systemctl = tools.join("systemctl");
-        fs::write(&systemctl, "#!/bin/sh\nexec sleep 60\n").unwrap();
-        fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
-        let mut path = tools.into_os_string();
+    fn stalled_manager_path() -> std::ffi::OsString {
+        let mut path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/stalled-manager")
+            .into_os_string();
         path.push(":");
         path.push(std::env::var_os("PATH").unwrap_or_default());
         path
@@ -1238,7 +1233,7 @@ rm() {{
 
         let root =
             nix::unistd::mkdtemp(&std::env::temp_dir().join("waldo-recover-XXXXXX")).unwrap();
-        let stalled = stalled_manager_path(&root);
+        let stalled = stalled_manager_path();
         // With the scope's group known, the kernel empties it while the
         // user manager answers nothing. Without it, the manager is asked.
         for (signal, group_kept) in [
@@ -1289,7 +1284,7 @@ rm() {{
             nix::unistd::mkdtemp(&std::env::temp_dir().join("waldo-stalled-XXXXXX")).unwrap();
         let directory = root.join("desktop");
         let mut runtime = Runtime::new(directory.clone());
-        runtime.manager_path = Some(stalled_manager_path(&root));
+        runtime.manager_path = Some(stalled_manager_path());
         let events = start_sleeping_scope(&mut runtime);
 
         // The supervisor's own stop outlasts its bound on the manager and

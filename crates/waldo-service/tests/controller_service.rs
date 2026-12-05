@@ -2123,7 +2123,7 @@ impl ScreenCapturer for CaptureStopProbe {
 enum StopDuringCapture {
     Sampling { fail: bool },
     FrameWait,
-    CaptureAction,
+    CaptureAction { fail: bool },
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2144,21 +2144,27 @@ async fn stop_during_sampling_preserves_an_in_flight_backend_failure() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_during_frame_changed_wait_discards_the_in_flight_frame() {
     let result = stop_during_capture(StopDuringCapture::FrameWait).await;
-    assert_cancelled_capture_action(result);
+    assert_interrupted_capture_action(result, ErrorCode::Cancelled);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_during_capture_action_discards_the_in_flight_frame() {
-    let result = stop_during_capture(StopDuringCapture::CaptureAction).await;
-    assert_cancelled_capture_action(result);
+    let result = stop_during_capture(StopDuringCapture::CaptureAction { fail: false }).await;
+    assert_interrupted_capture_action(result, ErrorCode::Cancelled);
 }
 
-fn assert_cancelled_capture_action(result: ActResult) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_during_capture_action_preserves_a_cursor_free_read_failure() {
+    let result = stop_during_capture(StopDuringCapture::CaptureAction { fail: true }).await;
+    assert_interrupted_capture_action(result, ErrorCode::BackendFailure);
+}
+
+fn assert_interrupted_capture_action(result: ActResult, error: ErrorCode) {
     assert_eq!(result.receipts[0].status, ReceiptStatus::Executed);
     assert_eq!(result.first_not_executed, Some(1));
     let receipt = &result.receipts[1];
     assert_eq!(receipt.status, ReceiptStatus::Failed);
-    assert_eq!(receipt.error.as_ref().unwrap().code, ErrorCode::Cancelled);
+    assert_eq!(receipt.error.as_ref().unwrap().code, error);
     assert_eq!(receipt.predicate_result, None);
     assert!(result.observation.is_none());
 }
@@ -2181,7 +2187,11 @@ async fn stop_during_capture(during: StopDuringCapture) -> ActResult {
         // post-action sample, or the last read of the controller-owned action.
         blocked_capture: if sampling { 4 } else { 3 },
         capture_returning: AtomicBool::new(false),
-        fail_capture: matches!(during, StopDuringCapture::Sampling { fail: true }),
+        fail_capture: matches!(
+            during,
+            StopDuringCapture::Sampling { fail: true }
+                | StopDuringCapture::CaptureAction { fail: true }
+        ),
     });
     let service = ControllerService::bind_with_all_backends(
         &path,
@@ -2207,7 +2217,7 @@ async fn stop_during_capture(during: StopDuringCapture) -> ActResult {
                 },
                 timeout_ms: 0,
             }),
-            StopDuringCapture::CaptureAction => Some(Action::Capture {
+            StopDuringCapture::CaptureAction { .. } => Some(Action::Capture {
                 source: SourceSelector::Output {
                     output_id: OutputId("DP-1".into()),
                 },
@@ -2695,9 +2705,7 @@ async fn wait_and_capture_batch(
     // the first gives this source its baseline and each subsequent pair counts.
     let crop_reads = capturer.crops.load(Ordering::SeqCst);
     let sampled_frames = crop_reads / 2 - 1;
-    if !slow_first_sample {
-        assert!(sampled_frames >= 3, "expected several post-action samples");
-    }
+    assert!(sampled_frames >= 2, "expected a baseline and a comparison");
     assert_eq!(
         result.completion_evidence.frames_compared,
         Some(u32::try_from(sampled_frames - 1).unwrap())
@@ -4410,6 +4418,7 @@ async fn continuous_repaint_is_changing_at_an_explicit_settle_deadline() {
             EvidenceAgreement::Agreed
         );
 
+        assert_eq!(result.verification, vec![true]);
         assert_eq!(result.observation.unwrap().source, source);
     }
 

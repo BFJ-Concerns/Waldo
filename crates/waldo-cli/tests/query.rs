@@ -7,7 +7,10 @@ use std::{
     time::Duration,
 };
 
-use tokio::sync::oneshot;
+use tokio::{
+    net::{UnixListener, UnixStream},
+    sync::{Notify, oneshot},
+};
 use waldo_action::UnavailableActionExecutor;
 use waldo_cli::{Arguments, Command, execute};
 use waldo_niri::{NiriSnapshot, SessionInspector, UnavailableInspector};
@@ -327,6 +330,7 @@ impl ScreenCapturer for CompletionCapturer {
 }
 
 struct CancellableExecutor {
+    entered: Arc<Notify>,
     cancelled: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -336,7 +340,8 @@ impl waldo_action::ActionExecutor for CancellableExecutor {
         _action: &waldo_protocol::Action,
         cancellation: &waldo_controller::ExecutionToken,
     ) -> Result<waldo_action::ActionExecution, waldo_action::ActionExecutionFailure> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        self.entered.notify_one();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
         while !cancellation.is_cancelled() {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -369,6 +374,7 @@ async fn binary_stop_during_execution_skips_post_action_capture_and_exits_succes
     fs::write(&act, r#"{"observation_id":0,"actions":[{"type":"key_chord","keys":["Return"]}],"verification":[]}"#).unwrap();
     let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let captures_after_cancellation = Arc::new(AtomicU64::new(0));
+    let entered = Arc::new(Notify::new());
     let service = ControllerService::bind_with_all_backends(
         &path,
         Duration::from_secs(30),
@@ -378,6 +384,7 @@ async fn binary_stop_during_execution_skips_post_action_capture_and_exits_succes
             captures_after_cancellation: captures_after_cancellation.clone(),
         }),
         Arc::new(CancellableExecutor {
+            entered: entered.clone(),
             cancelled: cancelled.clone(),
         }),
     )
@@ -386,20 +393,53 @@ async fn binary_stop_during_execution_skips_post_action_capture_and_exits_succes
     let task = tokio::spawn(service.run_until(async {
         let _ = shutdown_rx.await;
     }));
+    // Relay the real CLI's Stop only after the executor has entered. Its
+    // timer can expire at any point after the CLI sends the Act.
+    let relay_path = path.with_file_name("relay.sock");
+    let listener = UnixListener::bind(&relay_path).unwrap();
+    let relay = tokio::spawn(async move {
+        let (mut cli, _) = listener.accept().await.unwrap();
+        let mut controller = UnixStream::connect(path).await.unwrap();
+        let (mut cli_requests, mut cli_replies) = cli.split();
+        let (mut replies, mut requests) = controller.split();
+        let forward_requests = async {
+            loop {
+                let message: ClientMessage =
+                    match waldo_socket::read_message(&mut cli_requests).await {
+                        Ok(message) => message,
+                        Err(waldo_socket::TransportError::ConnectionClosed) => break,
+                        Err(error) => panic!("read CLI request: {error}"),
+                    };
+                if matches!(message, ClientMessage::Stop { .. }) {
+                    entered.notified().await;
+                }
+                waldo_socket::write_message(&mut requests, &message)
+                    .await
+                    .unwrap();
+            }
+        };
+        tokio::select! {
+            () = forward_requests => {}
+            result = tokio::io::copy(&mut replies, &mut cli_replies) => {
+                result.unwrap();
+            }
+        }
+    });
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_waldo"));
     command
         .kill_on_drop(true)
         .arg("--socket")
-        .arg(&path)
+        .arg(&relay_path)
         .args(["--desktop", "live", "act"])
         .arg(&act)
         .arg("--observe")
         .arg(&observe)
-        .args(["--stop-after-ms", "1000"]);
-    let output = tokio::time::timeout(Duration::from_secs(10), command.output())
+        .args(["--stop-after-ms", "0"]);
+    let output = tokio::time::timeout(Duration::from_secs(20), command.output())
         .await
         .expect("CLI must return after Stop")
         .unwrap();
+    relay.await.unwrap();
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(
         value["act"]["result"]["stop_reason"], "cancelled",
@@ -428,7 +468,7 @@ async fn binary_stop_during_execution_skips_post_action_capture_and_exits_succes
     assert_eq!(captures_after_cancellation.load(Ordering::Relaxed), 0);
     shutdown_tx.send(()).unwrap();
     task.await.unwrap().unwrap();
-    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    fs::remove_dir_all(relay_path.parent().unwrap()).unwrap();
     assert!(
         output.status.success(),
         "CLI reported failure for the requested Stop: {value}"

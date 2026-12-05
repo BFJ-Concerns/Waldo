@@ -1,6 +1,6 @@
 use std::{
     env, fs,
-    io::Write as _,
+    io::{BufRead as _, BufReader, Write as _},
     path::PathBuf,
     process::{Child, Command, Stdio},
 };
@@ -32,6 +32,7 @@ fn a_removed_gtk_element_is_stale_with_a_french_dbus_reply() {
             .env("LC_ALL", "fr_FR.UTF-8")
             .env("LANGUAGE", "fr")
             .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .spawn()
             .expect("start the French GTK fixture"),
     );
@@ -85,9 +86,25 @@ fn a_removed_gtk_element_is_stale_with_a_french_dbus_reply() {
         Some("org.freedesktop.DBus.Error.UnknownMethod"),
         "{error:?}"
     );
+    // A removed widget can leave a path without the Accessible interface,
+    // or leave no path at all. Use GLib's catalogue for either reply.
+    let [missing_object, missing_interface] = fixture.translations();
+    assert_ne!(
+        missing_object, "Object does not exist at path “%s”",
+        "the fixture must load French GLib messages"
+    );
+    let path = button.path.as_str();
+    let expected = [
+        missing_object.replace("%1$s", path).replace("%s", path),
+        missing_interface
+            .replace("%1$s", ACCESSIBLE)
+            .replace("%2$s", path)
+            .replacen("%s", ACCESSIBLE, 1)
+            .replacen("%s", path, 1),
+    ];
     assert!(
-        error.to_string().contains("n’existe pas"),
-        "GLib must answer in French: {error}"
+        matches!(&error, zbus::Error::MethodError(_, Some(reply), _) if expected.contains(reply)),
+        "expected one of GLib's catalogue replies {expected:?}, got {error:?}"
     );
     assert_eq!(
         peer_pid(&bus, &application.name).unwrap(),
@@ -123,6 +140,12 @@ impl Fixture {
             .unwrap()
             .write_all(b"remove\n")
             .unwrap();
+    }
+
+    fn translations(&mut self) -> [String; 2] {
+        let output = self.0.stdout.take().unwrap();
+        let mut lines = BufReader::new(output).lines();
+        std::array::from_fn(|_| lines.next().expect("GLib catalogue reply").unwrap())
     }
 
     fn until<T>(&mut self, step: &str, mut ready: impl FnMut() -> Option<T>) -> T {
