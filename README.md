@@ -168,14 +168,11 @@ command-line client, image coordinates and what Waldo's results mean.
 ### Taking back control
 
 Interrupt the agent in its own session, with whatever its client provides
-for that, so that it plans no further actions. The agent's driving lease
-lapses once no batch is running and 30 seconds
-(`WALDO_LEASE_IDLE_TIMEOUT_SECONDS`) have passed since its latest batch
-began, and any held keys or buttons are then released: a batch that ran
-for 20 seconds leaves 10, and one that ran longer than 30 is followed by
-the lapse as soon as it ends.
-A batch that is still running keeps its lease, and only the connection that
-holds the lease can stop it with Stop, so another `waldo` invocation cannot.
+for that, so that it plans no further actions. When the agent's driving lease has been idle for 30 seconds
+(`WALDO_LEASE_IDLE_TIMEOUT_SECONDS`), it lapses and Waldo releases any held
+keys or buttons. A running batch keeps its lease. The idle interval starts
+when the batch ends. Only the connection that holds the lease can end it
+with Stop.
 A batch on a private desktop ends with the desktop: `waldo desktops` lists
 the private desktops, and `waldo end-desktop DESKTOP_ID` ends one, cancelling
 its batch and closing everything launched in it. To end a batch on your live

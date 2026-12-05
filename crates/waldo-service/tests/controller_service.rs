@@ -254,8 +254,10 @@ impl ScreenCapturer for CountingCapturer {
     }
 
     fn capture_output(&self, _output_name: &str) -> Result<Capture, CaptureError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        FixedCapturer.capture_output("fixture")
+        let index = self.calls.fetch_add(1, Ordering::SeqCst);
+        let mut capture = FixedCapturer.capture_output("fixture")?;
+        capture.png = format!("capture {}", index + 1).into_bytes();
+        Ok(capture)
     }
 
     fn capture_region(
@@ -2425,53 +2427,108 @@ async fn service_shutdown_does_not_wait_for_an_idle_pre_handshake_peer() {
 }
 
 #[tokio::test]
-async fn service_shutdown_does_not_wait_for_a_peer_that_stopped_reading() {
+async fn service_shutdown_abandons_blocked_query_and_act_replies() {
+    struct LargePostActionCapture(AtomicUsize);
+
+    impl ScreenCapturer for LargePostActionCapture {
+        fn available(&self) -> bool {
+            true
+        }
+
+        fn capture_output(&self, output: &str) -> Result<Capture, CaptureError> {
+            let mut capture = FixedCapturer.capture_output(output)?;
+            // The initial Observe must fit before the client sends Act.
+            if self.0.fetch_add(1, Ordering::Relaxed) >= 2 {
+                capture.png = vec![0; 2 * 1024 * 1024];
+            }
+            Ok(capture)
+        }
+
+        fn capture_region(
+            &self,
+            output: &str,
+            _x: i32,
+            _y: i32,
+            _width: i32,
+            _height: i32,
+        ) -> Result<Capture, CaptureError> {
+            self.capture_output(output)
+        }
+    }
+
     let path = test_socket();
-    let service = bind_test_service(&path);
+    let mut snapshot = FixedInspector.inspect(true).unwrap();
+    snapshot.windows[0].title = Some("w".repeat(2 * 1024 * 1024));
+    let service = ControllerService::bind_with_all_backends(
+        &path,
+        Duration::from_secs(30),
+        Arc::new(MutableInspector {
+            snapshot: Arc::new(Mutex::new(snapshot)),
+        }),
+        Arc::new(LargePostActionCapture(AtomicUsize::new(0))),
+        Arc::new(SuccessfulExecutor),
+    )
+    .unwrap();
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let task = tokio::spawn(service.run_until(async {
         let _ = shutdown_rx.await;
     }));
-    let mut stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+
+    let mut act_peer = start_act(&path, "act-non-reader", |_| Vec::new()).await;
+    let mut query_peer = tokio::net::UnixStream::connect(&path).await.unwrap();
     write_message(
-        &mut stream,
+        &mut query_peer,
         &ClientMessage::Hello {
             request_id: RequestId::new(1),
             schema_major: SCHEMA_MAJOR_VERSION,
-            client_id: ClientId::new("non-reader").unwrap(),
+            client_id: ClientId::new("query-non-reader").unwrap(),
         },
     )
     .await
     .unwrap();
-    let connected: ServerMessage = read_message(&mut stream).await.unwrap();
+    let connected: ServerMessage = read_message(&mut query_peer).await.unwrap();
     assert!(matches!(connected, ServerMessage::Connected { .. }));
-    let (_reader, mut writer) = stream.into_split();
-    // Far more answers than the socket's buffers hold, none of them read,
-    // leave the controller blocked writing one.
-    let flood = tokio::spawn(async move {
-        for id in 2..20_000 {
-            let query = ClientMessage::Query {
-                request_id: RequestId::new(id),
-                request: QueryRequest {
-                    include_windows: true,
-                    desktop: Some(DesktopSelector::Live {}),
-                },
-            };
-            if write_message(&mut writer, &query).await.is_err() {
-                return;
-            }
-        }
-    });
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    write_message(
+        &mut query_peer,
+        &ClientMessage::Query {
+            request_id: RequestId::new(2),
+            request: QueryRequest {
+                include_windows: true,
+                desktop: Some(DesktopSelector::Live {}),
+            },
+        },
+    )
+    .await
+    .unwrap();
+
+    // A frame header shows the server has started the reply. Leave the
+    // payload in the socket so the server cannot finish the write.
+    let mut replies = Vec::new();
+    for (name, peer) in [("Query", &mut query_peer), ("Act", &mut act_peer)] {
+        let payload_len = tokio::time::timeout(Duration::from_secs(5), peer.read_u32())
+            .await
+            .unwrap_or_else(|_| panic!("{name} reply never started"))
+            .unwrap() as usize;
+        assert!(payload_len >= 2 * 1024 * 1024, "{name} reply was too small");
+        replies.push((name, peer, payload_len));
+    }
 
     shutdown_tx.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(2), task)
         .await
-        .expect("a peer that stopped reading prevented service shutdown")
+        .expect("a blocked reply prevented service shutdown")
         .unwrap()
         .unwrap();
 
-    flood.abort();
+    for (name, peer, payload_len) in replies {
+        let mut received = Vec::new();
+        peer.read_to_end(&mut received).await.unwrap();
+        assert!(
+            !received.is_empty() && received.len() < payload_len,
+            "{name} reply was not interrupted: {} of {payload_len} bytes",
+            received.len(),
+        );
+    }
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }
 
@@ -2870,7 +2927,14 @@ async fn a_refused_pointer_action_returns_one_fresh_observation_without_stop() {
         ErrorCode::InvalidRequest
     );
     assert_eq!(result.first_not_executed, Some(2));
-    assert!(result.observation.is_some());
+    let observation = result
+        .observation
+        .expect("refusal must return an observation");
+    assert_eq!(
+        BASE64.decode(&observation.image.data_base64).unwrap(),
+        b"capture 3",
+        "the returned image must be the post-action frame"
+    );
     assert_eq!(result.completion_evidence.frames_compared, Some(0));
     assert!(!result.completion_evidence.settle_deadline_reached);
     // One Observe and one post-action observation, each with and without the cursor.
