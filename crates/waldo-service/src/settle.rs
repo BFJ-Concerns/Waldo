@@ -643,6 +643,30 @@ mod tests {
     }
 
     #[test]
+    fn a_thin_line_whose_green_climbs_while_its_red_alternates_does_not_settle() {
+        // After the typed text, a line one pixel wide at x 100 takes red by
+        // turns 200 and 100 while its green climbs every other frame.
+        let line = |red: u8, green: u8| {
+            let mut image = field(true, 230, 250);
+            for y in 10..50 {
+                image.put_pixel(100, y, image::Rgba([red, green, 0, 255]));
+            }
+            image
+        };
+        let frames = (0..).map(|step: u32| {
+            let red = if step.is_multiple_of(2) { 200 } else { 100 };
+            line(red, (100 + 4 * (step / 2)).min(250) as u8)
+        });
+        let (settling, _) = sample_pixels(line(200, 100), {
+            let mut first = Some(field(false, 230, 250));
+            std::iter::from_fn(move || first.take()).chain(frames)
+        });
+
+        assert_eq!(settling.frame_state, ApplicationFrameState::Changing);
+        assert!(settling.deadline_reached);
+    }
+
+    #[test]
     fn a_caret_first_fading_late_in_a_window_widened_by_slow_captures_is_followed() {
         // Captures of 400 ms end at 0.4, 0.82, 1.24, 1.66 and 2.08 seconds:
         // the text changes at the first two, the caret first fades at the

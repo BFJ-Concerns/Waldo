@@ -12,8 +12,8 @@
 //! than [`CARET_MAX_HEIGHT`] logical pixels. Such a difference is neither a
 //! change nor a blink until the pixels show which. A caret turns back, so a
 //! narrow difference is a blink once every pixel it changes has turned back,
-//! some channel of it moving the way it came, at least once since the last
-//! wider difference and stays within the
+//! each channel of it that has moved having moved back the way it came,
+//! at least once since the last wider difference, and stays within the
 //! values it has taken since. A narrow difference whose pixels have still
 //! not turned back once [`CARET_TURN`] has passed since the first such
 //! difference is a change, and so is each later one that moves a pixel of
@@ -156,8 +156,8 @@ struct PixelHistory {
     greatest: [u8; 4],
     /// Which way each channel last moved.
     last_move: [Option<Ordering>; 4],
-    /// Whether any channel has moved back the way it came.
-    turned: bool,
+    /// Whether each channel has moved back the way it came.
+    channel_turned: [bool; 4],
     /// Whether the pixel went on without turning back for as long as a
     /// caret's would take to, and so is part of a change.
     changed: bool,
@@ -190,7 +190,7 @@ impl CaretBlinks {
                     if self
                         .pixels
                         .values()
-                        .all(|history| history.turned || history.changed)
+                        .all(|history| history.turned() || history.changed)
                     {
                         self.undecided_since = None;
                     }
@@ -203,7 +203,7 @@ impl CaretBlinks {
                     && at.saturating_duration_since(since) >= CARET_TURN
                 {
                     for history in self.pixels.values_mut() {
-                        history.changed |= !history.turned;
+                        history.changed |= !history.turned();
                     }
                     self.undecided_since = None;
                     return Verdict::Change;
@@ -230,7 +230,7 @@ impl CaretBlinks {
             least: pixel.before,
             greatest: pixel.before,
             last_move: [None; 4],
-            turned: false,
+            channel_turned: [false; 4],
             changed: false,
         });
         let within = (0..4).all(|channel| {
@@ -243,7 +243,7 @@ impl CaretBlinks {
             }
             let last = &mut history.last_move[channel];
             if last.is_some_and(|last| last != direction) {
-                history.turned = true;
+                history.channel_turned[channel] = true;
             }
             *last = Some(direction);
         }
@@ -251,7 +251,16 @@ impl CaretBlinks {
             history.least[channel] = history.least[channel].min(pixel.after[channel]);
             history.greatest[channel] = history.greatest[channel].max(pixel.after[channel]);
         }
-        (history.turned && within, history.changed)
+        (history.turned() && within, history.changed)
+    }
+}
+
+impl PixelHistory {
+    /// Whether every channel that has moved has turned back the way it came:
+    /// one that has only ever moved one way is no caret's, whichever other
+    /// channel of the pixel has turned.
+    fn turned(&self) -> bool {
+        (0..4).all(|channel| self.last_move[channel].is_none() || self.channel_turned[channel])
     }
 }
 
@@ -612,6 +621,40 @@ mod tests {
         let verdicts = verdicts(&frames);
         assert_eq!(&verdicts[..2], [Undecided, NoChange]);
         change_follows(&verdicts[2..]);
+    }
+
+    #[test]
+    fn a_channel_that_climbs_while_another_alternates_is_no_blink() {
+        // Red turns back at every frame; green climbs every other frame and
+        // never turns, so the red-only frames between must not clear it.
+        let line = |red: u8, green: u8| {
+            let mut image = RgbaImage::from_pixel(200, 60, BACKGROUND);
+            for y in 10..50 {
+                image.put_pixel(100, y, Rgba([red, green, 0, 255]));
+            }
+            image
+        };
+        let frames: Vec<_> = (0..30u8)
+            .map(|step| {
+                line(
+                    if step.is_multiple_of(2) { 200 } else { 100 },
+                    100 + 4 * (step / 2),
+                )
+            })
+            .collect();
+        let started = Instant::now();
+        let mut blinks = CaretBlinks::default();
+        for (index, pair) in frames.windows(2).enumerate() {
+            let at = started + STEP * (index as u32 + 1);
+            blinks.classify(measure(&pair[0], &pair[1], 1.0), at);
+            if at < started + CARET_TURN {
+                assert_eq!(
+                    blinks.undecided_since(),
+                    Some(started + STEP),
+                    "frame {index}"
+                );
+            }
+        }
     }
 
     #[test]
