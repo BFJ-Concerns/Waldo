@@ -66,7 +66,11 @@ class ConsumerFilter(QObject):
                 self.fixture.key_event(event, "key_pressed")
             elif event.type() == QEvent.Type.KeyRelease:
                 self.fixture.key_event(event, "key_released")
+            elif event.type() == QEvent.Type.MouseButtonPress:
+                self.fixture.oracle.count("pointer_presses")
+                self.fixture.oracle.record("pointer_pressed", "text-entry")
             elif event.type() == QEvent.Type.MouseButtonRelease:
+                self.fixture.oracle.count("pointer_releases")
                 self.fixture.oracle.count("entry_clicks")
                 self.fixture.oracle.record("pointer_released", "text-entry")
             elif event.type() == QEvent.Type.FocusIn:

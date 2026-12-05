@@ -985,24 +985,31 @@ mod tests {
             "counters": waldo_verification::FixtureCounters::default()
         }))
         .unwrap();
-        let build = |code, after| {
+        let build = |code, after: &FixtureState| {
             record_stale_act(&root, refused(code), &before, after, Vec::new()).unwrap()
         };
         assert!(build("geometry_changed", &before).passed);
         assert!(!build("focus_changed", &before).passed);
 
-        let mut after = before.clone();
-        after.counters.key_presses = 1;
-        let record = build("geometry_changed", &after);
-        assert!(!record.passed);
-        for (path, state) in record.evidence.iter().zip([before, after]) {
-            let saved = fs::read(root.path().join(path)).unwrap();
-            assert_eq!(
-                serde_json::from_slice::<FixtureState>(&saved).unwrap(),
-                state
-            );
+        for change in [
+            |state: &mut FixtureState| state.counters.pointer_presses += 1,
+            |state: &mut FixtureState| state.counters.pointer_releases += 1,
+            |state: &mut FixtureState| state.counters.key_presses += 1,
+            |state: &mut FixtureState| state.counters.key_releases += 1,
+        ] {
+            let mut after = before.clone();
+            change(&mut after);
+            let record = build("geometry_changed", &after);
+            assert!(!record.passed, "{:?}", after.counters);
+            assert_eq!(record.evidence.len(), 2);
+            for (path, state) in record.evidence.iter().zip([&before, &after]) {
+                let saved = fs::read(root.path().join(path)).unwrap();
+                assert_eq!(
+                    &serde_json::from_slice::<FixtureState>(&saved).unwrap(),
+                    state
+                );
+            }
         }
-        assert_eq!(record.evidence.len(), 2);
     }
 
     #[test]
