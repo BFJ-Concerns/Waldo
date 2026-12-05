@@ -239,14 +239,15 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
 
         let window = snapshot
             .windows
-            .into_iter()
+            .iter()
             .find(|window| Some(&window.id) == snapshot.focused_window.as_ref());
         if snapshot.focused_window.is_some() && window.is_none() {
             return Err(ActionExecutionFailure::not_executed(
                 ProtocolError::focus_changed("the focused window disappeared before text dispatch"),
             ));
         }
-        let focus = self.text_focus(snapshot.focused_window, window.as_ref(), cancellation)?;
+        let window = window.map(|window| (window, snapshot.windows_of_process(window)));
+        let focus = self.text_focus(snapshot.focused_window.clone(), window, cancellation)?;
         match route {
             TextRoutePreference::Accessibility => {
                 self.accessibility_text(&focus, text, cancellation)
@@ -277,20 +278,21 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
         })
     }
 
-    /// Where text entry lands, read as the action runs. A cancellation
-    /// during the search for the focused element ends the action with
-    /// nothing entered.
+    /// Where text entry lands, read as the action runs: `window` is the
+    /// focused window with how many windows Niri shows its process to have.
+    /// A cancellation during the search for the focused element ends the
+    /// action with nothing entered.
     fn text_focus(
         &self,
         window_id: Option<WindowId>,
-        window: Option<&WindowState>,
+        window: Option<(&WindowState, usize)>,
         cancellation: &ExecutionToken,
     ) -> Result<TextFocus, ActionExecutionFailure> {
         let element = match (&self.accessibility, window) {
             (None, _) => Err("this desktop has no accessibility backend".to_owned()),
             (Some(_), None) => Err("no window has focus".to_owned()),
-            (Some(accessibility), Some(window)) => {
-                match accessibility.focused_element(window, cancellation) {
+            (Some(accessibility), Some((window, process_windows))) => {
+                match accessibility.focused_element(window, process_windows, cancellation) {
                     Ok(found) => found,
                     Err(error) if error.code == ErrorCode::Cancelled => {
                         return Err(ActionExecutionFailure::not_executed(error));
@@ -676,7 +678,12 @@ impl<C: PasteClipboard, K: PasteKeyboard> ActionExecutor for DesktopActionExecut
                         ..ProtocolError::unsupported_capability("AT-SPI backend is unavailable")
                     })
                 })?
-                .execute_with_focus(action, window, cancellation),
+                .execute_in_window(
+                    action,
+                    window,
+                    &|| self.require_window_held(window),
+                    cancellation,
+                ),
             _ => self.execute(action, cancellation),
         }
     }
@@ -1732,6 +1739,8 @@ mod tests {
         let focus_driver = Arc::new(
             VirtualKeyboardExecutor::initialise(endpoints.clone(), Arc::new(read_layout)).unwrap(),
         );
+        // The probe's window is the only one its process opens.
+        let process_windows = 1;
         let window = {
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
@@ -1739,7 +1748,8 @@ mod tests {
                 if let Some(window) = snapshot.windows.into_iter().find(|w| {
                     Some(&w.id) == snapshot.focused_window.as_ref()
                         && w.title.as_deref() == Some("Waldo text entry probe")
-                }) && let Ok(Ok(_)) = accessibility.focused_element(&window, cancellation)
+                }) && let Ok(Ok(_)) =
+                    accessibility.focused_element(&window, process_windows, cancellation)
                 {
                     break window;
                 }
@@ -1778,7 +1788,7 @@ mod tests {
         };
 
         let first = accessibility
-            .focused_element(&window, cancellation)
+            .focused_element(&window, process_windows, cancellation)
             .unwrap()
             .unwrap();
         let edit =
@@ -1793,7 +1803,7 @@ mod tests {
         };
         assert_eq!(error.code, ErrorCode::FocusChanged);
         let second = accessibility
-            .focused_element(&window, cancellation)
+            .focused_element(&window, process_windows, cancellation)
             .unwrap()
             .unwrap();
         move_focus(&second, &["shift", "Tab"]);
@@ -1806,7 +1816,7 @@ mod tests {
                 // The paste case moved A to B. Move on to the non-editable
                 // key sink so automatic selects the virtual keyboard.
                 let second = accessibility
-                    .focused_element(&window, cancellation)
+                    .focused_element(&window, process_windows, cancellation)
                     .unwrap()
                     .unwrap();
                 focus_driver
@@ -1828,7 +1838,7 @@ mod tests {
                 }
             }
             let original = accessibility
-                .focused_element(&window, cancellation)
+                .focused_element(&window, process_windows, cancellation)
                 .unwrap()
                 .unwrap();
             let move_focus = move_focus.clone();

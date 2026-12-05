@@ -289,14 +289,15 @@ agent needs it.
   element no longer resolves or no longer resolves to one element, as when
   its application has removed it, or the handle was retired or changed
   while Waldo refreshed it. For a selection, the code also means the
-  element currently has no parent, no index in its parent, or no longer
-  matches the child at that index. A parent without selection support yields
-  `unsupported_capability`. The stale target code also covers an element
-  whose window did not have focus in the observation the batch cites. In
-  that case the message names the element's window, and nothing is sent.
-  Focus that window if needed, observe again with `include_accessibility`,
-  and take the handle from the new observation. A fresh handle does not
-  make an element selectable if it still has no parent or selection index.
+  child at the element's current index in its current parent is no longer
+  the element. A selection whose element has no parent, or gives no index
+  in its parent, yields `unsupported_capability`, as does a parent without
+  selection support; a fresh handle does not change either, so the agent
+  uses the pointer or keyboard instead. The stale target code also covers
+  an element whose window did not have focus in the observation the batch
+  cites. In that case the message names the element's window, and nothing
+  is sent. Focus that window if needed, observe again with
+  `include_accessibility`, and take the handle from the new observation.
   From a text action the code means
   what *Text entry that refuses* says. A limitation says
   why something is unavailable, partial or not put back: `limitation` on
