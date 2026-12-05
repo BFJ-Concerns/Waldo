@@ -225,7 +225,11 @@ session with Stop.
 
 The controller checks each action's request shape before running the batch.
 Pointer drags, pointer paths and waits accept durations up to 60,000
-milliseconds. Inputs that depend on desktop state are checked during
+milliseconds. A pointer action (a move, button, click, drag, path or
+scroll) cannot follow a wait in the same batch: such a batch is refused
+whole before anything runs, with a retryable `invalid_request`, and the
+pointer action goes in a new batch planned from a fresh observation.
+Inputs that depend on desktop state are checked during
 execution against the current desktop.
 
 When an action may change the screen, Act samples the returned source for
