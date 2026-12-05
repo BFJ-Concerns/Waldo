@@ -316,13 +316,16 @@ fn preflight_fixture(
         Ok(None) => {}
         Err(error) => record_limitation(&mut result, format!("fixture cleanup failed: {error}")),
     }
+    // Once reaped, a writer cannot finish a partial line. Hash the same
+    // bytes that were checked so the count and digest describe one journal.
     if result.cleanup_complete {
         match fs::read_to_string(&events) {
-            Ok(contents) => match complete_fixture_events(&contents) {
-                Ok(events_parsed) => {
+            Ok(contents) => match finished_fixture_events(&contents) {
+                Ok(count) => {
                     result.event_log_valid = true;
-                    result.event_count = events_parsed.len() as u64;
-                    result.event_log_sha256 = Some(crate::digest::sha256_file(&events)?);
+                    result.event_count = count as u64;
+                    result.event_log_sha256 =
+                        Some(crate::digest::sha256_bytes(contents.as_bytes())?);
                 }
                 Err(error) => record_limitation(
                     &mut result,
@@ -397,6 +400,13 @@ fn finish_fixture(child: &mut ChildGuard, grace: Duration) -> std::io::Result<Op
         }
         thread::sleep(Duration::from_millis(25));
     }
+}
+
+fn finished_fixture_events(contents: &str) -> Result<usize, Box<dyn std::error::Error>> {
+    if !contents.is_empty() && !contents.ends_with('\n') {
+        return Err("journal ends with an unterminated event line".into());
+    }
+    Ok(complete_fixture_events(contents)?.len())
 }
 
 fn record_limitation(result: &mut ToolkitPreflight, problem: String) {
@@ -1161,6 +1171,19 @@ mod tests {
         let problem = finish_fixture(&mut child, Duration::ZERO).unwrap().unwrap();
         assert!(problem.contains("was terminated"));
         assert!(child.0.try_wait().unwrap().is_some());
+    }
+
+    #[test]
+    fn an_unterminated_event_is_allowed_only_while_the_journal_can_grow() {
+        let truncated = "{\"schema_version\":";
+        assert!(complete_fixture_events(truncated).unwrap().is_empty());
+        assert!(
+            finished_fixture_events(truncated)
+                .unwrap_err()
+                .to_string()
+                .contains("unterminated")
+        );
+        assert_eq!(finished_fixture_events("").unwrap(), 0);
     }
 
     #[test]
