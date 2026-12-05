@@ -14,8 +14,8 @@ use waldo_action::{ActionExecution, ActionExecutionFailure, ActionExecutor};
 use waldo_controller::ExecutionToken;
 use waldo_endpoints::DesktopEndpoints;
 use waldo_protocol::{
-    Action, ActionOutput, ActionRoute, ClipboardPreservationId, ClipboardRepresentation,
-    ConnectionId, DrivingSessionId, ErrorCode, ProtocolError, TextRoutePreference,
+    Action, ActionOutput, ActionRoute, ClipboardPreservationId, ConnectionId, DrivingSessionId,
+    ErrorCode, ProtocolError, TextRoutePreference,
 };
 
 const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
@@ -110,6 +110,35 @@ struct PendingPasteRestore {
 }
 
 impl PreservationState {
+    /// The active guard, where `preservation_id` names it and the batch
+    /// asking is its owner's, in the driving session that took it, and has
+    /// not been stopped. Restoring and keeping a guard take this one rule.
+    fn authorised_guard(
+        &self,
+        preservation_id: ClipboardPreservationId,
+        cancellation: &ExecutionToken,
+    ) -> Result<&PreservationGuard, ActionExecutionFailure> {
+        let guard = self.guard.as_ref().ok_or_else(|| {
+            ActionExecutionFailure::not_executed(ProtocolError::invalid_request(
+                "no clipboard preservation guard is active",
+            ))
+        })?;
+        if guard.id != preservation_id
+            || guard.owner != cancellation.owner()
+            || guard.session != cancellation.driving_session()
+        {
+            return Err(ActionExecutionFailure::not_executed(ProtocolError {
+                code: ErrorCode::NotLeaseOwner,
+                message: "clipboard preservation guard belongs to another driving session".into(),
+                retryable: false,
+            }));
+        }
+        if cancellation.is_cancelled() {
+            return Err(ActionExecutionFailure::not_executed(cancelled()));
+        }
+        Ok(guard)
+    }
+
     /// Records a successful restoration of `snapshot`, published by
     /// `publication` when it was not empty. The restored clipboard replaces
     /// whatever a paste left to restore, so that restoration is dropped with
@@ -416,35 +445,11 @@ impl ClipboardExecutor {
         })
     }
 
-    fn write(
+    /// Publishes a clipboard write's representations, in order, as Waldo's
+    /// own offer. A single-type write is the same offer with one entry.
+    fn write<'a>(
         &self,
-        mime_type: &str,
-        data_base64: &str,
-    ) -> Result<ActionExecution, ActionExecutionFailure> {
-        self.ensure_mutation_allowed()
-            .map_err(ActionExecutionFailure::not_executed)?;
-        let data =
-            decode_value(mime_type, data_base64).map_err(ActionExecutionFailure::not_executed)?;
-        let publication = stable_offer::publish(&self.seat, vec![(mime_type.to_owned(), data)])
-            .map_err(|error| {
-                ActionExecutionFailure::indeterminate(
-                    ActionRoute::Clipboard,
-                    ProtocolError::backend_failure(
-                        format!("write Wayland clipboard: {}", error.message),
-                        error.retryable,
-                    ),
-                )
-            })?;
-        self.replace_publication(Some(publication), None)
-            .map_err(|error| {
-                ActionExecutionFailure::indeterminate(ActionRoute::Clipboard, error)
-            })?;
-        Ok(ActionRoute::Clipboard.into())
-    }
-
-    fn write_offer(
-        &self,
-        representations: &[ClipboardRepresentation],
+        representations: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
         self.ensure_mutation_allowed()
             .map_err(ActionExecutionFailure::not_executed)?;
@@ -454,10 +459,7 @@ impl ClipboardExecutor {
             ActionExecutionFailure::indeterminate(
                 ActionRoute::Clipboard,
                 ProtocolError::backend_failure(
-                    format!(
-                        "write ordered atomic Wayland clipboard offer: {}",
-                        error.message
-                    ),
+                    format!("write Wayland clipboard: {}", error.message),
                     error.retryable,
                 ),
             )
@@ -555,25 +557,10 @@ impl ClipboardExecutor {
                 "clipboard preservation state lock is poisoned",
             ))
         })?;
-        let guard = state.guard.as_ref().ok_or_else(|| {
-            ActionExecutionFailure::not_executed(ProtocolError::invalid_request(
-                "no clipboard preservation guard is active",
-            ))
-        })?;
-        if guard.id != preservation_id
-            || guard.owner != cancellation.owner()
-            || guard.session != cancellation.driving_session()
-        {
-            return Err(ActionExecutionFailure::not_executed(ProtocolError {
-                code: ErrorCode::NotLeaseOwner,
-                message: "clipboard preservation guard belongs to another driving session".into(),
-                retryable: false,
-            }));
-        }
-        if cancellation.is_cancelled() {
-            return Err(ActionExecutionFailure::not_executed(cancelled()));
-        }
-        let snapshot = guard.snapshot.clone();
+        let snapshot = state
+            .authorised_guard(preservation_id, cancellation)?
+            .snapshot
+            .clone();
         let result = restore(&snapshot);
         match result {
             Ok(publication) => {
@@ -601,24 +588,7 @@ impl ClipboardExecutor {
             ))
         })?;
         Self::promote_publication_failure(&mut state);
-        let guard = state.guard.as_ref().ok_or_else(|| {
-            ActionExecutionFailure::not_executed(ProtocolError::invalid_request(
-                "no clipboard preservation guard is active",
-            ))
-        })?;
-        if guard.id != preservation_id
-            || guard.owner != cancellation.owner()
-            || guard.session != cancellation.driving_session()
-        {
-            return Err(ActionExecutionFailure::not_executed(ProtocolError {
-                code: ErrorCode::NotLeaseOwner,
-                message: "clipboard preservation guard belongs to another driving session".into(),
-                retryable: false,
-            }));
-        }
-        if cancellation.is_cancelled() {
-            return Err(ActionExecutionFailure::not_executed(cancelled()));
-        }
+        state.authorised_guard(preservation_id, cancellation)?;
         if let Some(error) = &state.failure {
             return Err(ActionExecutionFailure::not_executed(blocked_by_restore(
                 error,
@@ -805,11 +775,9 @@ impl ActionExecutor for ClipboardExecutor {
         }
         match action {
             Action::ClipboardRead { mime_type } => self.read(mime_type, cancellation),
-            Action::ClipboardWrite {
-                mime_type,
-                data_base64,
-            } => self.write(mime_type, data_base64),
-            Action::ClipboardWriteOffer { representations } => self.write_offer(representations),
+            Action::ClipboardWrite { .. } | Action::ClipboardWriteOffer { .. } => {
+                self.write(written_representations(action).unwrap_or_default())
+            }
             Action::ClipboardPreserve {} => self.preserve(cancellation),
             Action::ClipboardRestore { preservation_id } => {
                 self.restore_guard(*preservation_id, cancellation)
@@ -887,14 +855,32 @@ pub fn validate_action_shape(action: &Action) -> Result<(), ProtocolError> {
             route: TextRoutePreference::ClipboardPaste,
         } => validate_temporary_text(text).map(|_| ()),
         Action::ClipboardRead { mime_type } => validate_mime_type(mime_type),
+        _ => written_representations(action).map_or(Ok(()), |representations| {
+            decode_representations(representations, MAX_CLIPBOARD_BYTES).map(|_| ())
+        }),
+    }
+}
+
+/// The MIME types and base64 data a clipboard write offers, in order, or
+/// `None` for an action that writes nothing.
+fn written_representations(action: &Action) -> Option<Vec<(&str, &str)>> {
+    match action {
         Action::ClipboardWrite {
             mime_type,
             data_base64,
-        } => decode_value(mime_type, data_base64).map(|_| ()),
-        Action::ClipboardWriteOffer { representations } => {
-            decode_representations(representations, MAX_CLIPBOARD_BYTES).map(|_| ())
-        }
-        _ => Ok(()),
+        } => Some(vec![(mime_type.as_str(), data_base64.as_str())]),
+        Action::ClipboardWriteOffer { representations } => Some(
+            representations
+                .iter()
+                .map(|representation| {
+                    (
+                        representation.mime_type.as_str(),
+                        representation.data_base64.as_str(),
+                    )
+                })
+                .collect(),
+        ),
+        _ => None,
     }
 }
 
@@ -960,54 +946,37 @@ fn decode_clipboard_text(mime_type: &str, data: &[u8]) -> Option<String> {
     }
 }
 
-fn decode_value(mime_type: &str, data_base64: &str) -> Result<Vec<u8>, ProtocolError> {
-    validate_mime_type(mime_type)?;
-    let data = BASE64.decode(data_base64).map_err(|error| {
-        ProtocolError::invalid_request(format!("clipboard data is not valid base64: {error}"))
-    })?;
-    if data.len() > MAX_CLIPBOARD_BYTES {
-        return Err(ProtocolError::invalid_request(format!(
-            "clipboard value exceeds Waldo's {MAX_CLIPBOARD_BYTES}-byte transfer limit"
-        )));
-    }
-    Ok(data)
-}
-
-fn decode_representations(
-    representations: &[ClipboardRepresentation],
+fn decode_representations<'a>(
+    representations: impl IntoIterator<Item = (&'a str, &'a str)>,
     max_bytes: usize,
 ) -> Result<Vec<(String, Vec<u8>)>, ProtocolError> {
-    if representations.is_empty() {
-        return Err(ProtocolError::invalid_request(
-            "an atomic clipboard offer requires at least one MIME representation",
-        ));
-    }
-    let mut mime_types = HashSet::with_capacity(representations.len());
-    let mut decoded = Vec::with_capacity(representations.len());
+    let mut mime_types = HashSet::new();
+    let mut decoded = Vec::new();
     let mut total = 0_usize;
-    for representation in representations {
-        validate_mime_type(&representation.mime_type)?;
-        if !mime_types.insert(representation.mime_type.as_str()) {
+    for (mime_type, data_base64) in representations {
+        validate_mime_type(mime_type)?;
+        if !mime_types.insert(mime_type) {
             return Err(ProtocolError::invalid_request(format!(
-                "atomic clipboard offer repeats MIME type {}",
-                representation.mime_type
+                "atomic clipboard offer repeats MIME type {mime_type}"
             )));
         }
-        let data = BASE64
-            .decode(&representation.data_base64)
-            .map_err(|error| {
-                ProtocolError::invalid_request(format!(
-                    "clipboard data for {} is not valid base64: {error}",
-                    representation.mime_type
-                ))
-            })?;
+        let data = BASE64.decode(data_base64).map_err(|error| {
+            ProtocolError::invalid_request(format!(
+                "clipboard data for {mime_type} is not valid base64: {error}"
+            ))
+        })?;
         total = total.saturating_add(data.len());
         if total > max_bytes {
             return Err(ProtocolError::invalid_request(format!(
-                "clipboard representations exceed Waldo's {max_bytes}-byte transfer limit"
+                "clipboard data exceeds Waldo's {max_bytes}-byte transfer limit"
             )));
         }
-        decoded.push((representation.mime_type.clone(), data));
+        decoded.push((mime_type.to_owned(), data));
+    }
+    if decoded.is_empty() {
+        return Err(ProtocolError::invalid_request(
+            "an atomic clipboard offer requires at least one MIME representation",
+        ));
     }
     Ok(decoded)
 }
@@ -1596,8 +1565,30 @@ mod tests {
 
     #[test]
     fn oversized_temporary_text_is_refused_before_publication() {
+        let executor = unused_seat_executor();
+        // A snapshot with no selection left: a paste that went on past the
+        // size check would fail on it, or on the unreachable seat, instead.
+        let mut snapshot = super::PasteSnapshot {
+            contents: ClipboardSnapshot {
+                seat: executor.seat.clone(),
+                sources: Vec::new(),
+            },
+            selection: None,
+            publication: None,
+        };
         let text = "x".repeat(super::MAX_CLIPBOARD_BYTES / super::TEXT_MIME_TYPES.len() + 1);
-        let error = super::temporary_text_representations(&text).unwrap_err();
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let connection = controller.connect();
+        let authority = controller
+            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
+            .unwrap();
+        let failure = executor
+            .offer_paste_text(&text, &mut snapshot, authority.cancellation())
+            .unwrap_err();
+        let ActionExecutionFailure::NotExecuted { error } = failure else {
+            panic!("an oversized paste is refused before it acts: {failure:?}");
+        };
+        assert!(snapshot.publication.is_none());
         assert_eq!(error.code, ErrorCode::UnsupportedCapability);
         assert!(
             error.message.contains("byte transfer limit"),
@@ -1872,7 +1863,7 @@ mod tests {
         ];
 
         assert_eq!(
-            decode_representations(&representations, 1024).unwrap(),
+            decode_offer(&representations, 1024).unwrap(),
             [
                 ("text/html".into(), b"<b>html</b>".to_vec()),
                 ("text/plain".into(), b"plain".to_vec()),
@@ -1883,11 +1874,11 @@ mod tests {
     #[test]
     fn atomic_offer_validation_rejects_the_complete_invalid_set_before_dispatch() {
         assert_eq!(
-            decode_representations(&[], 1024).unwrap_err().code,
+            decode_offer(&[], 1024).unwrap_err().code,
             ErrorCode::InvalidRequest
         );
         assert_eq!(
-            decode_representations(
+            decode_offer(
                 &[
                     representation("text/plain", b"one"),
                     representation("text/plain", b"two"),
@@ -1899,7 +1890,7 @@ mod tests {
             ErrorCode::InvalidRequest
         );
         assert_eq!(
-            decode_representations(
+            decode_offer(
                 &[
                     representation("text/plain", b"one"),
                     ClipboardRepresentation {
@@ -1914,7 +1905,7 @@ mod tests {
             ErrorCode::InvalidRequest
         );
         assert_eq!(
-            decode_representations(
+            decode_offer(
                 &[
                     representation("text/html", b"1234"),
                     representation("text/plain", b"56"),
@@ -1924,6 +1915,39 @@ mod tests {
             .unwrap_err()
             .code,
             ErrorCode::InvalidRequest
+        );
+    }
+
+    #[test]
+    fn a_single_type_write_is_held_to_the_offers_rules() {
+        let write = |mime_type: &str, data_base64: String| Action::ClipboardWrite {
+            mime_type: mime_type.into(),
+            data_base64,
+        };
+        assert_eq!(
+            super::written_representations(&write("text/plain", BASE64.encode("one"))),
+            Some(vec![("text/plain", "b25l")])
+        );
+        for refused in [
+            write("", BASE64.encode("one")),
+            write("text/plain", "not base64".into()),
+            write(
+                "text/plain",
+                BASE64.encode(vec![0; super::MAX_CLIPBOARD_BYTES + 1]),
+            ),
+        ] {
+            assert_eq!(
+                super::validate_action_shape(&refused).unwrap_err().code,
+                ErrorCode::InvalidRequest,
+                "{refused:?}"
+            );
+        }
+        assert!(
+            super::validate_action_shape(&write(
+                "text/plain",
+                BASE64.encode(vec![0; super::MAX_CLIPBOARD_BYTES])
+            ))
+            .is_ok()
         );
     }
 
@@ -2207,6 +2231,16 @@ mod tests {
         assert_eq!(executor.limitation(), None);
         assert_eq!(executor.release_all(), None);
         assert!(executor.ensure_mutation_allowed().is_ok());
+    }
+
+    fn decode_offer(
+        representations: &[ClipboardRepresentation],
+        max_bytes: usize,
+    ) -> Result<Vec<(String, Vec<u8>)>, ProtocolError> {
+        let offer = Action::ClipboardWriteOffer {
+            representations: representations.to_vec(),
+        };
+        decode_representations(super::written_representations(&offer).unwrap(), max_bytes)
     }
 
     fn representation(mime_type: &str, data: &[u8]) -> ClipboardRepresentation {
