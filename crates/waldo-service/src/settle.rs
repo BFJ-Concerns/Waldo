@@ -595,6 +595,22 @@ mod tests {
     }
 
     #[test]
+    fn a_narrow_line_that_darkens_for_over_a_second_then_holds_still_settles() {
+        // The line darkens one step a frame until just after it has gone on
+        // for as long as a caret takes to turn, then holds still.
+        let line = (1..=22)
+            .map(|step| 250 - 2 * step)
+            .chain(std::iter::repeat(206));
+        let (settling, _) = sample_pixels(
+            field(true, 230, 250),
+            line.map(|line| field(true, 230, line)),
+        );
+
+        assert_eq!(settling.frame_state, ApplicationFrameState::Settled);
+        assert!(!settling.deadline_reached);
+    }
+
+    #[test]
     fn a_narrow_difference_undecided_at_the_window_end_holds_it_open_until_decided() {
         // The caret holds solid for most of the second, then begins to fade
         // just before the window closes and turns well after it.

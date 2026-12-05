@@ -16,7 +16,8 @@
 //! wider difference and stays within the
 //! values it has taken since. A narrow difference whose pixels have still
 //! not turned back once [`CARET_TURN`] has passed since the first such
-//! difference is a change, and so is each one like it after. A frame that
+//! difference is a change, and so is each one like it after; a change
+//! leaves nothing undecided, so it settles once it stops. A frame that
 //! matches the one before decides nothing, so a caret sampled more slowly
 //! than it blinks, and seen off twice running, is not taken for a change.
 //!
@@ -133,9 +134,22 @@ pub(crate) struct CaretBlinks {
     /// What each pixel a narrow difference changed has done since the last
     /// wider difference.
     pixels: BTreeMap<(u32, u32), PixelHistory>,
-    /// When the first of the narrow differences not yet shown to be a blink
-    /// was seen.
-    undecided: Option<Instant>,
+    /// What the narrow differences since the last blink or wider difference
+    /// have been taken for.
+    unturned: Unturned,
+}
+
+/// What the narrow differences not shown to be a blink have been taken for.
+#[derive(Clone, Copy, Debug, Default)]
+enum Unturned {
+    /// There have been none.
+    #[default]
+    None,
+    /// Nothing yet, since the first of them.
+    Undecided { since: Instant },
+    /// A change: their pixels went on without turning back for as long as
+    /// a caret's would take to.
+    Change,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -157,7 +171,7 @@ impl CaretBlinks {
             Difference::None => Verdict::NoChange,
             Difference::Wider => {
                 self.pixels.clear();
-                self.undecided = None;
+                self.unturned = Unturned::None;
                 Verdict::Change
             }
             Difference::CaretSized(changed) => {
@@ -166,23 +180,31 @@ impl CaretBlinks {
                     blink &= self.blinks(pixel);
                 }
                 if blink {
-                    self.undecided = None;
+                    self.unturned = Unturned::None;
                     return Verdict::NoChange;
                 }
-                let first = *self.undecided.get_or_insert(at);
-                if at.saturating_duration_since(first) >= CARET_TURN {
+                let since = match self.unturned {
+                    Unturned::None => at,
+                    Unturned::Undecided { since } => since,
+                    Unturned::Change => return Verdict::Change,
+                };
+                if at.saturating_duration_since(since) >= CARET_TURN {
+                    self.unturned = Unturned::Change;
                     Verdict::Change
                 } else {
+                    self.unturned = Unturned::Undecided { since };
                     Verdict::Undecided
                 }
             }
         }
     }
 
-    /// When the first narrow difference not yet shown to be a blink was
-    /// seen.
+    /// When the first of the narrow differences still undecided was seen.
     pub(crate) fn undecided_since(&self) -> Option<Instant> {
-        self.undecided
+        match self.unturned {
+            Unturned::Undecided { since } => Some(since),
+            Unturned::None | Unturned::Change => None,
+        }
     }
 
     /// Records the pixel's move and says whether it is a caret's: one that
@@ -621,7 +643,10 @@ mod tests {
             Undecided
         );
         assert_eq!(step(&mut blinks, 100, 50, started + CARET_TURN), Change);
+        // A change leaves nothing undecided, and the next like it is one too.
+        assert_eq!(blinks.undecided_since(), None);
         assert_eq!(step(&mut blinks, 50, 40, started + CARET_TURN * 2), Change);
+        assert_eq!(blinks.undecided_since(), None);
         // Turning back shows a blink, and nothing is undecided after it.
         assert_eq!(
             step(&mut blinks, 40, 120, started + CARET_TURN * 3),
