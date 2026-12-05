@@ -569,6 +569,17 @@ mod tests {
     }
 
     #[test]
+    fn a_pointer_path_waits_for_the_screen_to_settle() {
+        assert!(actions_expect_visual_change(&[Action::PointerPath {
+            points: vec![
+                LogicalPoint { x: 10.0, y: 20.0 },
+                LogicalPoint { x: 30.0, y: 40.0 },
+            ],
+            duration_ms: 100,
+        }]));
+    }
+
+    #[test]
     fn visual_coordinates_cannot_cross_a_wait_boundary() {
         let actions = [
             Action::Wait {

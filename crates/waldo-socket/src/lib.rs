@@ -43,6 +43,10 @@ pub enum TransportError {
     Handshake(String),
     /// A request was not dispatched on a failed connection.
     ConnectionFailed(String),
+    /// A request was not dispatched because another request with its id is
+    /// still awaiting a response. Only that request is refused: the
+    /// connection, and every request already sent on it, carries on.
+    DuplicateRequestId(RequestId),
     ResponseMismatch {
         expected: RequestId,
         received: Option<RequestId>,
@@ -79,6 +83,11 @@ impl fmt::Display for TransportError {
             Self::ConnectionFailed(message) => {
                 write!(formatter, "controller connection failed: {message}")
             }
+            Self::DuplicateRequestId(request_id) => write!(
+                formatter,
+                "request id {} is already awaiting a response on this connection",
+                request_id.get()
+            ),
             Self::ResponseMismatch { expected, received } => write!(
                 formatter,
                 "controller response id {received:?} does not match request {}",
@@ -375,10 +384,7 @@ async fn write_requests<W: AsyncWrite + Unpin>(
                 std::collections::hash_map::Entry::Occupied(_) => {
                     let _ = request
                         .response
-                        .send(Err(TransportError::ConnectionFailed(format!(
-                            "request id {} is already awaiting a response on this connection",
-                            request_id.get()
-                        ))));
+                        .send(Err(TransportError::DuplicateRequestId(request_id)));
                     continue;
                 }
                 std::collections::hash_map::Entry::Vacant(slot) => {
@@ -758,9 +764,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_duplicate_in_flight_request_id_is_refused() {
-        // The controller never answers, so the first request stays in flight.
-        let (path, _peer) = scripted_controller(|_| None).await;
+    async fn a_duplicate_in_flight_request_id_is_refused_alone() {
+        // The controller never answers request 2, so it stays in flight, and
+        // answers any other. It counts the request 2s that reach it.
+        let twos = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (path, _peer) = scripted_controller({
+            let twos = std::sync::Arc::clone(&twos);
+            move |request| {
+                if request.request_id() == waldo_protocol::RequestId::new(2) {
+                    twos.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                (request.request_id() != waldo_protocol::RequestId::new(2)).then(|| {
+                    waldo_protocol::ServerMessage::Error {
+                        request_id: Some(request.request_id()),
+                        error: waldo_protocol::ProtocolError::invalid_request("answered"),
+                    }
+                })
+            }
+        })
+        .await;
         let client = super::PipelinedControllerClient::connect(
             &path,
             waldo_protocol::ClientId::new("duplicate-id-test").unwrap(),
@@ -780,9 +802,22 @@ mod tests {
                 .unwrap_err();
 
         assert!(
-            error.to_string().contains("already awaiting a response"),
+            matches!(&error, TransportError::DuplicateRequestId(id) if id.get() == 2),
             "{error}"
         );
+        assert!(!client.has_failed());
+        let answered =
+            tokio::time::timeout(std::time::Duration::from_secs(5), client.request(query(3)))
+                .await
+                .expect("a distinct request must still be answered")
+                .unwrap();
+        assert_eq!(
+            answered.request_id(),
+            Some(waldo_protocol::RequestId::new(3))
+        );
+        // Requests reach the controller in order, so request 3's answer
+        // shows that the refused duplicate was never written.
+        assert_eq!(twos.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert!(!first.is_finished());
         first.abort();
         let _ = std::fs::remove_dir_all(path.parent().unwrap());

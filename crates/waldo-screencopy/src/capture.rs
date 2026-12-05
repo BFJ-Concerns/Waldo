@@ -222,9 +222,19 @@ impl State {
         }
     }
 
+    /// Records how the capture ended. The first ending stands: an event
+    /// arriving after it, in the same dispatch, cannot replace the
+    /// diagnostic that ended the capture.
+    fn finish(&mut self, result: Result<Capture, CaptureError>) {
+        self.result.get_or_insert(result);
+    }
+
     fn begin_copy(&mut self, queue: &QueueHandle<Self>) {
+        if self.result.is_some() {
+            return;
+        }
         let Some(offer) = self.offer.take() else {
-            self.result = Some(Err(CaptureError::UnsupportedFormat(
+            self.finish(Err(CaptureError::UnsupportedFormat(
                 "compositor offered no wl_shm format".into(),
             )));
             return;
@@ -243,8 +253,22 @@ impl State {
                 }
                 self.buffer = Some(buffer);
             }
-            Err(error) => self.result = Some(Err(error)),
+            Err(error) => self.finish(Err(error)),
         }
+    }
+}
+
+/// Whether the frame's rows arrive bottom-up. The manager is bound at
+/// version 3 at most, where y-invert is the only flag; a bit beyond it has
+/// no meaning this capture knows, so the image's orientation cannot be
+/// established and the capture is refused rather than guessed.
+fn y_inverted(flags: WEnum<zwlr_screencopy_frame_v1::Flags>) -> Result<bool, CaptureError> {
+    match flags {
+        WEnum::Value(flags) => Ok(flags.contains(zwlr_screencopy_frame_v1::Flags::YInvert)),
+        WEnum::Unknown(bits) => Err(CaptureError::Wayland(format!(
+            "the compositor sent screencopy frame flags {bits:#x}, which include bits \
+             whose effect on the image's orientation is unknown"
+        ))),
     }
 }
 
@@ -337,22 +361,24 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for State {
                     }
                 }
                 WEnum::Value(other) => {
-                    state.result = Some(Err(CaptureError::UnsupportedFormat(format!("{other:?}"))));
+                    state.finish(Err(CaptureError::UnsupportedFormat(format!("{other:?}"))));
                 }
                 WEnum::Unknown(value) => {
-                    state.result = Some(Err(CaptureError::UnsupportedFormat(value.to_string())));
+                    state.finish(Err(CaptureError::UnsupportedFormat(value.to_string())));
                 }
             },
             zwlr_screencopy_frame_v1::Event::BufferDone => state.begin_copy(queue),
-            zwlr_screencopy_frame_v1::Event::Flags { flags } => {
-                state.y_inverted = match flags {
-                    WEnum::Value(flags) => flags.contains(zwlr_screencopy_frame_v1::Flags::YInvert),
-                    WEnum::Unknown(_) => false,
-                };
-            }
+            zwlr_screencopy_frame_v1::Event::Flags { flags } => match y_inverted(flags) {
+                Ok(inverted) => state.y_inverted = inverted,
+                Err(error) => state.finish(Err(error)),
+            },
             zwlr_screencopy_frame_v1::Event::Damage { .. } => {
                 // Damage is change metadata, not a crop. The compositor copies into
                 // the complete offered buffer and Ready always encodes that full extent.
+            }
+            zwlr_screencopy_frame_v1::Event::Ready { .. } if state.result.is_some() => {
+                // The capture has already ended; its frame is not encoded.
+                proxy.destroy();
             }
             zwlr_screencopy_frame_v1::Event::Ready { .. } => {
                 // Timestamp the completed frame before PNG encoding. Encoding can be
@@ -378,11 +404,11 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for State {
                     )),
                 };
                 proxy.destroy();
-                state.result = Some(result);
+                state.finish(result);
             }
             zwlr_screencopy_frame_v1::Event::Failed => {
                 proxy.destroy();
-                state.result = Some(Err(CaptureError::CompositorFailed));
+                state.finish(Err(CaptureError::CompositorFailed));
             }
             _ => {}
         }
@@ -421,6 +447,8 @@ mod tests {
         thread,
     };
 
+    use waldo_endpoints::scripted_compositor::{ScriptedCompositor, push_string};
+
     use super::*;
 
     /// Sends a native-endian Wayland message on the test compositor's socket.
@@ -439,6 +467,123 @@ mod tests {
         words.resize(words.len().next_multiple_of(4), 0);
         words.extend_from_slice(&1u32.to_ne_bytes());
         send_event(socket, registry, 0, &words).unwrap();
+    }
+
+    const FRAME_BUFFER: u16 = 0;
+    const FRAME_FLAGS: u16 = 1;
+    const FRAME_READY: u16 = 2;
+    const FRAME_BUFFER_DONE: u16 = 6;
+    const FRAME_COPY: u16 = 0;
+    const SHM_XRGB8888: u32 = 1;
+    const SHM_ABGR8888: u32 = 0x3432_4241;
+
+    fn words(args: &[u32]) -> Vec<u8> {
+        args.iter().flat_map(|arg| arg.to_ne_bytes()).collect()
+    }
+
+    /// Runs a capture of output "test" against a compositor that offers
+    /// version 3 screencopy and one named output, and hands the frame the
+    /// capture requests to `frame`, which plays the rest of the protocol.
+    fn capture_against(
+        frame: impl FnOnce(&mut ScriptedCompositor, u32) + Send + 'static,
+    ) -> Result<Capture, CaptureError> {
+        let (connection, mut compositor) =
+            ScriptedCompositor::pair(Duration::from_secs(5)).unwrap();
+        let peer = thread::spawn(move || {
+            let registry = compositor.read_until_sync().unwrap();
+            let id = registry.registry().unwrap();
+            compositor.global(id, 1, "wl_shm", 1).unwrap();
+            compositor
+                .global(id, 2, "zwlr_screencopy_manager_v1", 3)
+                .unwrap();
+            compositor.global(id, 3, "wl_output", 4).unwrap();
+            compositor.done(&registry).unwrap();
+
+            let outputs = compositor.read_until_sync().unwrap();
+            let manager = outputs.bound("zwlr_screencopy_manager_v1").unwrap();
+            let output = outputs.bound("wl_output").unwrap();
+            let mut geometry = words(&[0, 0, 0, 0, 0]);
+            push_string(&mut geometry, "make");
+            push_string(&mut geometry, "model");
+            geometry.extend_from_slice(&0i32.to_ne_bytes());
+            compositor.event(output, 0, &geometry).unwrap();
+            let mut name = Vec::new();
+            push_string(&mut name, "test");
+            compositor.event(output, 4, &name).unwrap();
+            compositor.done(&outputs).unwrap();
+
+            let capture = loop {
+                let request = compositor.read_request().unwrap();
+                if request.object == manager && request.opcode == 0 {
+                    break request;
+                }
+            };
+            frame(&mut compositor, capture.word(0));
+            // The client may still be writing when the frame ends.
+            compositor
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let result = Screencopy::capture_on(&connection, "test", None, false, deadline);
+        drop(peer.join().unwrap());
+        result
+    }
+
+    #[test]
+    fn an_unsupported_format_is_reported_when_buffer_done_follows_it() {
+        let result = capture_against(|compositor, frame| {
+            compositor
+                .events_together(&[
+                    (frame, FRAME_BUFFER, &words(&[SHM_ABGR8888, 2, 2, 8])),
+                    (frame, FRAME_BUFFER_DONE, &[]),
+                ])
+                .unwrap();
+        });
+
+        match result {
+            Err(CaptureError::UnsupportedFormat(format)) => {
+                assert_eq!(format, "Abgr8888");
+            }
+            other => panic!("expected the offered format to be reported, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_frame_flags_refuse_the_capture() {
+        let result = capture_against(|compositor, frame| {
+            compositor
+                .events_together(&[
+                    (frame, FRAME_BUFFER, &words(&[SHM_XRGB8888, 2, 2, 8])),
+                    (frame, FRAME_BUFFER_DONE, &[]),
+                ])
+                .unwrap();
+            while !matches!(
+                compositor.read_request().unwrap(),
+                request if request.object == frame && request.opcode == FRAME_COPY
+            ) {}
+            // y-invert with a bit no bound version defines, then the frame.
+            compositor
+                .events_together(&[
+                    (frame, FRAME_FLAGS, &words(&[3])),
+                    (frame, FRAME_READY, &words(&[0, 0, 0])),
+                ])
+                .unwrap();
+        });
+
+        match result {
+            Err(CaptureError::Wayland(message)) => {
+                assert!(message.contains("0x3"), "{message}");
+            }
+            other => panic!("expected unknown flags to refuse the capture, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn known_frame_flags_set_the_orientation() {
+        use zwlr_screencopy_frame_v1::Flags;
+
+        assert!(y_inverted(WEnum::Value(Flags::YInvert)).unwrap());
+        assert!(!y_inverted(WEnum::Value(Flags::empty())).unwrap());
+        assert!(y_inverted(WEnum::Unknown(3)).is_err());
     }
 
     #[test]
@@ -495,8 +640,6 @@ mod tests {
 
     #[test]
     fn a_frame_answered_after_the_deadline_is_not_taken() {
-        use waldo_endpoints::scripted_compositor::{ScriptedCompositor, push_string};
-
         let (connection, mut compositor) =
             ScriptedCompositor::pair(Duration::from_secs(5)).unwrap();
         let started = Instant::now();
