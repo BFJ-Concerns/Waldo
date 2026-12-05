@@ -355,7 +355,13 @@ to the schema.
 
 - **Clipboard reads.** A `clipboard_read` receipt carries the bytes it read
   as base64 in `output.data_base64` and, for a text type, the decoded string
-  in `output.text` as well, which the agent reads where it is present. Text
+  in `output.text` as well, which the agent reads where it is present. A
+  read takes the type it names as the clipboard offers it, and a `text/*`
+  type named without a parameter, such as `text/plain`, is also answered
+  from that type offered as `charset=utf-8`, as GTK applications offer
+  text; `output.mime_type` is the type the bytes were offered under. A read
+  of a type the clipboard does not offer is `failed`, and its error lists
+  the types on offer, so the agent reads one of those. Text
   types are `text/*` in UTF-8, US-ASCII or ISO-8859-1, with UTF-8 assumed
   where the type names no charset, and the aliases `UTF8_STRING`, `TEXT` and
   `STRING`. A successful read always carries its original bytes in

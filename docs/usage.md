@@ -382,8 +382,14 @@ Where both apply, the limitation gives each, separated by a semicolon.
 
 ## Clipboard reads
 
-A `clipboard_read` receipt returns the requested MIME type and its original
-bytes in `data_base64`. Supported text representations also provide a
+A `clipboard_read` takes the MIME type it names as the clipboard offers
+it. A `text/*` type named without a parameter, such as `text/plain`, is
+also answered from the same type offered as `charset=utf-8` and nothing
+else, which is how GTK applications offer text; no other charset stands
+in. A read of a type the clipboard does not offer fails with a retryable
+`backend_failure` whose message lists the types on offer, at most sixteen
+of them. The receipt returns the MIME type the bytes were offered under
+and the original bytes in `data_base64`. Supported text representations also provide a
 decoded `text` string. Waldo supports UTF-8, US-ASCII and ISO-8859-1 for
 `text/*`, assumes UTF-8 if no charset is given, and decodes the Wayland and
 X11 text aliases `UTF8_STRING`, `TEXT` and `STRING`. The string is omitted
