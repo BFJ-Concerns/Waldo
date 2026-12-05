@@ -108,7 +108,7 @@ impl ScreenCapturer for FixedCapturer {
 /// The crop always differs from the full output, even when nothing moves.
 struct DifferentCropCapturer {
     crops: AtomicUsize,
-    slow_final_sample: bool,
+    slow_first_sample: bool,
 }
 
 impl ScreenCapturer for DifferentCropCapturer {
@@ -129,8 +129,10 @@ impl ScreenCapturer for DifferentCropCapturer {
         height: i32,
     ) -> Result<Capture, CaptureError> {
         let index = self.crops.fetch_add(1, Ordering::SeqCst);
-        if self.slow_final_sample && index == 2 {
-            // The capture action takes two crops before Act samples its result.
+        if self.slow_first_sample && index == 2 {
+            // The capture action takes two crops before Act samples its
+            // result, so this is the first sample, slower than the least
+            // settle window.
             std::thread::sleep(Duration::from_millis(1100));
         }
         Ok(Capture {
@@ -2534,7 +2536,7 @@ async fn wait_and_capture_actions_return_predicate_and_selected_frame_evidence()
 }
 
 #[tokio::test]
-async fn a_new_source_with_only_one_sample_is_inconclusive_even_when_verification_holds() {
+async fn a_new_source_whose_first_sample_outlasts_a_second_is_still_compared() {
     let result = wait_and_capture_batch(
         true,
         vec![Predicate::FocusedWindow {
@@ -2545,19 +2547,25 @@ async fn a_new_source_with_only_one_sample_is_inconclusive_even_when_verificatio
 
     assert_eq!(result.stop_reason, StopReason::Completed);
     assert_eq!(result.verification, vec![true]);
-    assert_eq!(result.application_outcome, ApplicationOutcome::Inconclusive);
-    assert_eq!(result.completion_evidence.frames_compared, Some(0));
+    // The window widened to the slow capture, so frames after the baseline
+    // were compared, and held still.
+    assert!(result.completion_evidence.frames_compared >= Some(1));
+    assert_eq!(
+        result.completion_evidence.frame_state,
+        ApplicationFrameState::Unchanged
+    );
     assert!(result.completion_evidence.settle_deadline_reached);
+    assert_eq!(result.application_outcome, ApplicationOutcome::Completed);
 }
 
 async fn wait_and_capture_batch(
-    slow_final_sample: bool,
+    slow_first_sample: bool,
     verification: Vec<Predicate>,
 ) -> ActResult {
     let path = test_socket();
     let capturer = Arc::new(DifferentCropCapturer {
         crops: AtomicUsize::new(0),
-        slow_final_sample,
+        slow_first_sample,
     });
     let service = ControllerService::bind_with_all_backends(
         &path,
@@ -2630,7 +2638,7 @@ async fn wait_and_capture_batch(
     // the first gives this source its baseline and each subsequent pair counts.
     let crop_reads = capturer.crops.load(Ordering::SeqCst);
     let sampled_frames = crop_reads / 2 - 1;
-    if !slow_final_sample {
+    if !slow_first_sample {
         assert!(sampled_frames >= 3, "expected several post-action samples");
     }
     assert_eq!(

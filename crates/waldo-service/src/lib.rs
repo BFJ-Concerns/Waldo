@@ -8,6 +8,7 @@ mod error;
 mod executor;
 mod observe;
 mod server;
+mod settle;
 mod socket_path;
 mod verification;
 

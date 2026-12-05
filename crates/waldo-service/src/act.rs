@@ -1,8 +1,4 @@
-use std::{
-    collections::BTreeMap,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
 use tokio::sync::oneshot;
 use waldo_action::{execute_batch, validate_grounding};
@@ -19,12 +15,9 @@ use crate::{
     dispatch::lease_error,
     observe::{CapturedObservation, capture_observation, validate_region_shape},
     server::ServiceState,
+    settle::{FrameSettling, Next, SETTLE_POLL_INTERVAL},
     verification::{VerificationPlan, failed_verification, validate_predicate_shape},
 };
-
-const POST_ACTION_FRAME_TIMEOUT: Duration = Duration::from_secs(1);
-const POST_ACTION_FRAME_POLL_INTERVAL: Duration = Duration::from_millis(20);
-const POST_ACTION_FRAME_QUIET_PERIOD: Duration = Duration::from_millis(150);
 
 pub(crate) async fn act(
     request_id: RequestId,
@@ -301,7 +294,7 @@ pub(crate) async fn act(
 }
 
 /// Observes `source` after a batch, sampling until the application's frame
-/// settles when a visual change is expected. Only frames of the returned
+/// settles or its sampling window closes, when a visual change is expected. Only frames of the returned
 /// source can serve as its baseline, and `frames_compared` counts the frames
 /// that had one. The grounding determines whether to read accessibility
 /// state.
@@ -314,20 +307,15 @@ async fn capture_post_action_observation(
     connection_id: ConnectionId,
     cancellation: &ExecutionToken,
 ) -> PostActionObservation {
-    let mut previous = (source == grounding.source).then_some((
+    let baseline = (source == grounding.source).then_some((
         grounding.frame_fingerprint,
         grounding.application_frame_fingerprint,
     ));
-    let deadline = Instant::now() + POST_ACTION_FRAME_TIMEOUT;
-    let mut last_change = Instant::now();
-    let mut result = PostActionObservation {
-        captured: None,
-        frame_state: ApplicationFrameState::Unchanged,
-        frames_compared: 0,
-        settle_deadline_reached: false,
-        completion_error: None,
-    };
+    let mut settling = FrameSettling::new(Instant::now(), baseline);
+    let mut captured_frame = None;
+    let mut completion_error = None;
     while !cancellation.is_cancelled() {
+        let capture_started = Instant::now();
         let capture = capture_observation(
             source.clone(),
             grounding.include_accessibility,
@@ -343,47 +331,33 @@ async fn capture_post_action_observation(
             Ok(_) => break,
             Err(error) => {
                 if !cancelled {
-                    result.captured = None;
+                    captured_frame = None;
                 }
                 if error.code != ErrorCode::Cancelled {
-                    result.completion_error = Some(error);
+                    completion_error = Some(error);
                 }
                 break;
             }
         };
-        let now = Instant::now();
-        let frame = captured.frame_fingerprint;
-        let application_frame = captured.application_frame_fingerprint;
-        result.captured = Some(captured);
-        if !expect_visual_change {
-            break;
-        }
-        if let Some((previous_frame, previous_application_frame)) =
-            previous.replace((frame, application_frame))
+        let frame = (
+            captured.frame_fingerprint,
+            captured.application_frame_fingerprint,
+        );
+        captured_frame = Some(captured);
+        if !expect_visual_change
+            || settling.observe(capture_started, Instant::now(), frame) == Next::Stop
         {
-            result.frames_compared += 1;
-            if application_frame != previous_application_frame {
-                last_change = now;
-                result.frame_state = ApplicationFrameState::Changing;
-            } else if result.frame_state == ApplicationFrameState::Unchanged
-                && frame != previous_frame
-            {
-                result.frame_state = ApplicationFrameState::CursorOnly;
-            }
-        }
-        if result.frame_state == ApplicationFrameState::Changing
-            && now.duration_since(last_change) >= POST_ACTION_FRAME_QUIET_PERIOD
-        {
-            result.frame_state = ApplicationFrameState::Settled;
             break;
         }
-        if now >= deadline {
-            result.settle_deadline_reached = true;
-            break;
-        }
-        tokio::time::sleep(POST_ACTION_FRAME_POLL_INTERVAL).await;
+        tokio::time::sleep(SETTLE_POLL_INTERVAL).await;
     }
-    result
+    PostActionObservation {
+        captured: captured_frame,
+        frame_state: settling.frame_state,
+        frames_compared: settling.frames_compared,
+        settle_deadline_reached: settling.deadline_reached,
+        completion_error,
+    }
 }
 
 struct PostActionObservation {
