@@ -133,15 +133,29 @@ impl KeyboardModel {
                 }
             }
             PreparedKeyboardAction::Text(sequences) => {
-                for stroke in sequences.into_iter().flatten() {
-                    check_stopped()?;
-                    for held in &stroke.held {
-                        self.push_key(&mut transitions, *held, InputState::Pressed);
-                    }
-                    self.push_key(&mut transitions, stroke.keycode, InputState::Pressed);
-                    self.push_key(&mut transitions, stroke.keycode, InputState::Released);
-                    for held in stroke.held.iter().rev() {
-                        self.push_key(&mut transitions, *held, InputState::Released);
+                let mut shift_held = false;
+                for (index, sequence) in sequences.iter().enumerate() {
+                    // Compose sequences get their own complete strokes.
+                    let keep_shift = matches!(
+                        (sequence.as_slice(), sequences.get(index + 1).map(Vec::as_slice)),
+                        ([stroke], Some([next]))
+                            if stroke.can_share_shift && next.can_share_shift && stroke.held == next.held
+                    );
+                    for stroke in sequence {
+                        check_stopped()?;
+                        if !shift_held {
+                            for &held in &stroke.held {
+                                self.push_key(&mut transitions, held, InputState::Pressed);
+                            }
+                        }
+                        self.push_key(&mut transitions, stroke.keycode, InputState::Pressed);
+                        self.push_key(&mut transitions, stroke.keycode, InputState::Released);
+                        if !keep_shift {
+                            for &held in stroke.held.iter().rev() {
+                                self.push_key(&mut transitions, held, InputState::Released);
+                            }
+                        }
+                        shift_held = keep_shift;
                     }
                 }
             }
@@ -390,10 +404,12 @@ mod tests {
         let euro = vec![KeyStroke {
             keycode: four,
             held: vec![level3],
+            can_share_shift: false,
         }];
         let plain = vec![KeyStroke {
             keycode: four,
             held: Vec::new(),
+            can_share_shift: false,
         }];
         let transitions = model
             .plan(PreparedKeyboardAction::Text(vec![euro, plain]), || Ok(()))
@@ -433,6 +449,7 @@ mod tests {
             vec![KeyStroke {
                 keycode,
                 held: Vec::new(),
+                can_share_shift: false,
             }]
         };
 
@@ -641,6 +658,40 @@ mod tests {
         text.chars()
             .map(|character| table.sequences[&crate::names::text_keysym(character).raw()].clone())
             .collect()
+    }
+
+    #[test]
+    fn shift_runs_type_exactly_through_plain_altgr_and_compose_boundaries() {
+        let keymap = keymap("gb,us(intl)");
+        for (group, text, shift_presses) in [(0, "AAa€BB", 2), (1, "AAêBB", 3)] {
+            let mut model = model(&keymap, group);
+            let transitions = model
+                .plan(
+                    PreparedKeyboardAction::Text(text_plan(&keymap, group, text)),
+                    || Ok(()),
+                )
+                .unwrap();
+            let shift = keymap.level_keys.shift.unwrap();
+            assert_eq!(
+                transitions
+                    .iter()
+                    .filter(|&&event| event == pressed(shift))
+                    .count(),
+                shift_presses,
+                "{transitions:?}"
+            );
+            assert_eq!(
+                transitions
+                    .iter()
+                    .filter(|&&event| event == released(shift))
+                    .count(),
+                shift_presses,
+                "{transitions:?}"
+            );
+            assert_eq!(Consumer::new(&keymap).consume(&transitions), text);
+            assert!(model.held_keys().is_empty());
+            assert!(!model.has_active_modifiers());
+        }
     }
 
     #[test]

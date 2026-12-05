@@ -837,6 +837,97 @@ mod recorded_dispatch_tests {
     }
 
     #[test]
+    fn shifted_text_reuses_one_shift_press_and_release_on_the_wire() {
+        let keyboard = ScriptedKeyboard::start("us");
+        let (shift, a, b) = (
+            keyboard.keycode("shift"),
+            keyboard.keycode("a"),
+            keyboard.keycode("b"),
+        );
+        let text = Action::Text {
+            text: "AAB".into(),
+            route: TextRoutePreference::VirtualKeyboard,
+        };
+        let mut controller = Controller::new(Duration::from_secs(30));
+        keyboard
+            .executor()
+            .execute(&text, &token(&mut controller))
+            .unwrap();
+        let sent = keyboard.checkpoint();
+        assert_eq!(
+            keys(&sent),
+            [
+                (shift, true),
+                (a, true),
+                (a, false),
+                (a, true),
+                (a, false),
+                (b, true),
+                (b, false),
+                (shift, false),
+            ]
+        );
+        let depressed: Vec<_> = sent
+            .iter()
+            .filter_map(|input| match input {
+                SentInput::Modifiers { depressed, .. } => Some(*depressed),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            matches!(depressed.as_slice(), [0, mask, 0] if *mask != 0),
+            "{sent:?}"
+        );
+    }
+
+    #[test]
+    fn a_stop_during_shifted_text_leaves_only_the_delivered_prefix_for_cleanup() {
+        let keyboard = ScriptedKeyboard::start("us");
+        let (shift, a, b) = (
+            keyboard.keycode("shift"),
+            keyboard.keycode("a"),
+            keyboard.keycode("b"),
+        );
+        let executor = keyboard.executor();
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let stop = token(&mut controller);
+        executor
+            .with_state(|state| {
+                let stop = stop.clone();
+                state.device.on_key = Some(Box::new(move |key, pressed| {
+                    if key == a && !pressed {
+                        stop.cancel();
+                    }
+                }));
+                Ok(())
+            })
+            .unwrap();
+        let text = Action::Text {
+            text: "AB".into(),
+            route: TextRoutePreference::VirtualKeyboard,
+        };
+        let interrupted = executor.execute(&text, &stop).unwrap_err();
+        assert!(matches!(
+            interrupted,
+            ActionExecutionFailure::Indeterminate { error, .. } if error.code == ErrorCode::Cancelled
+        ));
+        let prefix = keyboard.checkpoint();
+        assert_eq!(keys(&prefix), [(shift, true), (a, true), (a, false)]);
+        assert_eq!(executor.release_all(), None);
+        let sent = keyboard.finish();
+        assert_eq!(sent[..prefix.len()], prefix);
+        assert_eq!(
+            keys(&sent[prefix.len()..]),
+            [(shift, false)],
+            "the later key {b} must stay up"
+        );
+        assert!(matches!(
+            sent.last(),
+            Some(SentInput::Modifiers { depressed: 0, .. })
+        ));
+    }
+
+    #[test]
     fn switching_between_valid_layouts_refuses_and_replans_on_retry() {
         let layout = Arc::new(AtomicU32::new(0));
         let keyboard = ScriptedKeyboard::with_layout_source(
