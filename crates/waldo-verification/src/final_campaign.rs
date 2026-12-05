@@ -1,8 +1,9 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{ChildStdin, Command, Stdio},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -395,6 +396,7 @@ pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error:
         &runtime_identity,
     )?;
 
+    link_failed_cell_replies(&options.evidence_directory, &mut cells)?;
     let coverage = FinalCampaignRecord {
         schema_version: CONFORMANCE_SCHEMA_VERSION,
         evidence_maturity: EvidenceMaturity::Final,
@@ -580,6 +582,10 @@ fn verdict(record: &FinalCampaignRecord, failed: bool, problems: &[&str]) -> Str
     text
 }
 
+fn legacy_evidence_directory(name: &str) -> String {
+    format!("legacy/{name}")
+}
+
 fn run_legacy_circuits(
     options: &Options,
     evidence: &PrivateRoot,
@@ -619,7 +625,7 @@ fn run_legacy_circuits(
             cells.push(cell);
             continue;
         }
-        let relative = format!("legacy/{name}");
+        let relative = legacy_evidence_directory(name);
         let run_options = outside_in::Options {
             evidence_directory: options.evidence_directory.join(&relative),
             waldod: options.waldod.clone(),
@@ -1083,10 +1089,18 @@ fn run_coherent_act(
         paths,
     )?;
 
-    let mut wait_process = wait_command().spawn()?;
-    let wait_pid = wait_process.id();
-    let wait_reaper = thread::spawn(move || wait_process.wait());
-    let sent = (|| {
+    let mut wait_process = ChildGuard(wait_command().spawn()?);
+    let wait_trigger = wait_process
+        .0
+        .stdin
+        .take()
+        .ok_or("wait process has no stdin")?;
+    let wait_pid = wait_process.0.id();
+    let wait_reaper = thread::spawn(move || {
+        let status = wait_process.0.wait()?;
+        Ok::<_, std::io::Error>((status, Instant::now()))
+    });
+    let sent = (|mut trigger: ChildStdin| {
         let request = template.request(&observation, targets, wait_pid)?;
         let saved_document = format!(
             "saved/{}/coherent-act-exact.json",
@@ -1095,13 +1109,15 @@ fn run_coherent_act(
         let saved_path = harness.evidence().write_json(&saved_document, &request)?;
         let saved_document_sha256 = crate::digest::sha256_bytes(&fs::read(&saved_path)?)?;
         let prior_events = complete_fixture_events(&fs::read_to_string(&paths.events)?)?.len();
-        let response = harness
+        let sent_at = Instant::now();
+        let id = harness
             .mcp
-            .call_with_timeout(
-                "tools/call",
-                json!({"name": "act", "arguments": request}),
-                Duration::from_secs(45),
-            )?
+            .send("tools/call", json!({"name": "act", "arguments": request}))?;
+        trigger.write_all(b"\n")?;
+        drop(trigger);
+        let (response, received_at) = harness
+            .mcp
+            .receive_timed(id, Duration::from_secs(45))?
             .ok_or("coherent Act exceeded the 45-second campaign limit")?;
         write_redacted_response(directory.join("act-response.json"), &response)?;
         Ok((
@@ -1109,16 +1125,20 @@ fn run_coherent_act(
             saved_document,
             saved_document_sha256,
             prior_events,
+            sent_at,
+            received_at,
         ))
-    })();
-    let (response, saved_document, saved_document_sha256, prior_events) =
+    })(wait_trigger);
+    let mut reaped_at = None;
+    let (response, saved_document, saved_document_sha256, prior_events, sent_at, received_at) =
         outside_in::after_checks(sent, "reaping the coherent Act wait process", || {
-            let status = wait_reaper
+            let (status, observed_at) = wait_reaper
                 .join()
                 .map_err(|_| "wait-process reaper thread panicked")??;
             if !status.success() {
                 return Err(format!("coherent Act wait process exited with {status}").into());
             }
+            reaped_at = Some(observed_at);
             Ok(())
         })?;
     let final_observation = parse_observation(&response, &directory, "act-result")?;
@@ -1131,12 +1151,19 @@ fn run_coherent_act(
     harness
         .evidence()
         .write_json("coherent-act/final-state.json", &state)?;
-    let mut events = complete_fixture_events(&fs::read_to_string(&paths.events)?)?;
-    if events.len() < prior_events {
-        return Err("GTK fixture event journal shrank during the coherent Act".into());
-    }
-    let events = events.split_off(prior_events);
-    let pointer_move_distinctive = standalone_move_seen(&events, targets);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (events, pointer_move_distinctive) = loop {
+        let mut events = complete_fixture_events(&fs::read_to_string(&paths.events)?)?;
+        if events.len() < prior_events {
+            return Err("GTK fixture event journal shrank during the coherent Act".into());
+        }
+        let events = events.split_off(prior_events);
+        let move_seen = standalone_move_seen(&events, targets);
+        if move_seen || Instant::now() >= deadline {
+            break (events, move_seen);
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
     harness
         .evidence()
         .write_json("coherent-act/events.json", &events)?;
@@ -1148,9 +1175,7 @@ fn run_coherent_act(
         drag_distinctive: state.counters.drags >= 1,
         click_distinctive: state.counters.entry_clicks >= 1,
         text_distinctive: state.text_sha256.as_deref() == Some(text_digest.as_str()),
-        // The Wait's own receipt must report its predicate met; the
-        // verifier reaping the process proves only that it exited at all.
-        wait_process_exited: receipt(&response, 4)["predicate_result"] == true,
+        wait_process_exited: confirmed_exit(&response, sent_at, reaped_at, received_at),
         // The explicit Capture has its own screencopy receipt, apart from
         // the observation every Act returns.
         capture_returned: receipt(&response, 5)["route"] == "screencopy"
@@ -1161,6 +1186,18 @@ fn run_coherent_act(
         final_image_sha256: final_observation.image_digest().to_owned(),
         fixture_process_removed: false,
     })
+}
+
+/// The Wait must report success and the verifier must have reaped the process
+/// during the Act. Once reaped, the PID no longer appears in the process table.
+fn confirmed_exit(
+    response: &Value,
+    sent_at: Instant,
+    reaped_at: Option<Instant>,
+    received_at: Instant,
+) -> bool {
+    receipt(response, 4)["predicate_result"] == true
+        && reaped_at.is_some_and(|reaped_at| sent_at < reaped_at && reaped_at < received_at)
 }
 
 /// GTK's journal uses the painted region as its origin, as do the
@@ -1749,6 +1786,64 @@ fn toolkit_consumers(name: &str) -> Vec<String> {
     ]
 }
 
+/// Includes retained replies even when parsing failed before a segment or step
+/// returned its evidence list.
+pub(crate) fn link_failed_cell_replies(
+    root: &Path,
+    cells: &mut [CampaignCell],
+) -> Result<(), Box<dyn std::error::Error>> {
+    for cell in cells
+        .iter_mut()
+        .filter(|cell| cell.outcome == CampaignOutcome::Failed)
+    {
+        let directory = match cell.id.as_str() {
+            mixed_application::CELL_ID => Some(mixed_application::DIRECTORY.to_owned()),
+            "coherent-act" => Some(cell.id.clone()),
+            id => id
+                .strip_prefix("toolkit-")
+                .and_then(|name| name.strip_suffix("-journey"))
+                .map(|name| format!("toolkits/{name}"))
+                .or_else(|| id.strip_prefix("legacy-").map(legacy_evidence_directory)),
+        };
+        if let Some(directory) = directory {
+            let mut replies = Vec::new();
+            retained_replies(root, Path::new(&directory), &mut replies)?;
+            replies.sort();
+            replies.retain(|reply| !cell.evidence.contains(reply));
+            cell.evidence.extend(replies);
+        }
+    }
+    Ok(())
+}
+
+fn retained_replies(
+    root: &Path,
+    directory: &Path,
+    replies: &mut Vec<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let entries = match fs::read_dir(root.join(directory)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let relative = directory.join(&name);
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            retained_replies(root, &relative, replies)?;
+        } else if kind.is_file()
+            && name.to_str().is_some_and(|name| {
+                name.ends_with("-response.json") || name == outside_in::POST_STOP_HEALTH_REPLY
+            })
+        {
+            replies.push(path_text(&relative)?.to_owned());
+        }
+    }
+    Ok(())
+}
+
 fn verify_evidence_pointers(
     root: &Path,
     cells: &[CampaignCell],
@@ -1807,14 +1902,20 @@ fn path_text(path: &Path) -> Result<&str, Box<dyn std::error::Error>> {
 }
 
 fn wait_command() -> Command {
-    let mut command = Command::new("sleep");
-    command.arg("2").stdout(Stdio::null()).stderr(Stdio::null());
+    // A newline arms the delay. EOF alone cancels it when preparation or
+    // dispatch fails. exec preserves the PID cited by the Wait.
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", "if IFS= read -r trigger; then exec sleep 2; fi"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     command
 }
 
 #[cfg(test)]
-#[path = "tests/sleep_defaults.rs"]
-mod sleep_defaults;
+#[path = "tests/wait_process.rs"]
+mod wait_process;
 
 #[cfg(test)]
 mod corpus_tests {
@@ -2115,6 +2216,86 @@ mod targeting_tests {
             final_image_sha256: String::new(),
             fixture_process_removed: true,
         }
+    }
+
+    #[test]
+    fn the_wait_receipt_requires_the_process_to_be_reaped_during_the_act() {
+        use std::time::{Duration, Instant};
+
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        let response = serde_json::json!({"result": {"structuredContent": {"result": {
+            "receipts": [{}, {}, {}, {}, {"predicate_result": true}]
+        }}}});
+        assert!(!super::confirmed_exit(
+            &response,
+            at(10),
+            Some(at(30)),
+            at(20)
+        ));
+        assert!(!super::confirmed_exit(
+            &response,
+            at(10),
+            Some(at(5)),
+            at(20)
+        ));
+        assert!(super::confirmed_exit(
+            &response,
+            at(10),
+            Some(at(15)),
+            at(20)
+        ));
+        assert!(!super::confirmed_exit(
+            &serde_json::Value::Null,
+            at(10),
+            Some(at(15)),
+            at(20)
+        ));
+    }
+
+    #[test]
+    fn a_failed_cell_links_the_replies_in_its_own_directory() {
+        let root = PrivateRoot::create_scratch("failed-cell-replies").unwrap();
+        let reply = "toolkits/gtk/act-response.json";
+        root.write_json(reply, &serde_json::json!({})).unwrap();
+        root.write_json("toolkits/gtk/request.json", &serde_json::json!({}))
+            .unwrap();
+        root.write_json("toolkits/qt/act-response.json", &serde_json::json!({}))
+            .unwrap();
+        let mut cell = super::toolkit_journey_cell(crate::toolkit_fixtures::SPECS[0], None);
+        assert_eq!(cell.id, "toolkit-gtk-journey");
+        cell.outcome = CampaignOutcome::Failed;
+        cell.evidence.clear();
+        super::link_failed_cell_replies(root.path(), std::slice::from_mut(&mut cell)).unwrap();
+        assert_eq!(cell.evidence, [reply]);
+        verify_evidence_pointers(root.path(), &[cell]).unwrap();
+    }
+
+    #[test]
+    fn a_failed_legacy_cell_links_its_nested_replies() {
+        let root = PrivateRoot::create_scratch("legacy-cell-replies").unwrap();
+        let failure = "failures/legacy-coordinate-completion.json";
+        let act = "legacy/coordinate-completion/delayed/act-response.json";
+        let observe = "legacy/coordinate-completion/delayed/observe-response.json";
+        let health = "legacy/coordinate-completion/transparent-interception/post-stop-health.json";
+        for path in [
+            failure,
+            act,
+            observe,
+            health,
+            "legacy/coordinate-completion/delayed/observe-request.json",
+            "legacy/accessibility/accessibility/invoke-response.json",
+        ] {
+            root.write_json(path, &serde_json::json!({})).unwrap();
+        }
+        let mut cell = super::coherent_act_candidate(None);
+        cell.id = "legacy-coordinate-completion".to_owned();
+        cell.outcome = CampaignOutcome::Failed;
+        cell.evidence = vec![failure.to_owned()];
+
+        super::link_failed_cell_replies(root.path(), std::slice::from_mut(&mut cell)).unwrap();
+        assert_eq!(cell.evidence, [failure, act, observe, health]);
+        verify_evidence_pointers(root.path(), &[cell]).unwrap();
     }
 
     #[test]
