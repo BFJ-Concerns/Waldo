@@ -1,7 +1,7 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use waldo_accessibility::TreeCoverage;
-use waldo_controller::{ExecutionToken, ObservationGrounding};
+use waldo_controller::{ExecutionToken, FramePixels, ObservationGrounding};
 use waldo_protocol::{
     CaptureProvenance, CaptureRoute, CoordinateMapping, ErrorCode, FocusState, ImageData,
     LogicalPoint, LogicalRect, Observation, ObservationContinuation, ObservationId, OutputState,
@@ -100,6 +100,8 @@ pub(crate) async fn observe(
 pub(crate) struct CapturedObservation {
     pub(crate) observation: Observation,
     pub(crate) application_frame_fingerprint: u64,
+    /// The frame without the pointer's own image, as a PNG.
+    pub(crate) application_png: std::sync::Arc<[u8]>,
     /// Whether the accessibility snapshot covered the whole window tree;
     /// false when it was cut short or no snapshot was taken.
     pub(crate) accessibility_complete: bool,
@@ -117,6 +119,16 @@ pub(crate) struct SampledFrame {
 impl SampledFrame {
     pub(crate) fn application_frame_fingerprint(&self) -> u64 {
         self.frame.application_frame_fingerprint
+    }
+
+    /// The frame without the pointer's own image, as a PNG.
+    pub(crate) fn application_png(&self) -> std::sync::Arc<[u8]> {
+        std::sync::Arc::clone(&self.frame.application_png)
+    }
+
+    /// How many physical pixels of the frame make a logical pixel.
+    pub(crate) fn scale(&self) -> f64 {
+        self.frame.output.scale
     }
 }
 
@@ -201,6 +213,7 @@ pub(crate) async fn record_sampled_frame(
                 provenance,
                 capture,
                 application_frame_fingerprint,
+                application_png,
             },
         frame_fingerprint,
         ..
@@ -220,6 +233,7 @@ pub(crate) async fn record_sampled_frame(
             cursor_position: None,
             frame_fingerprint,
             application_frame_fingerprint,
+            application_pixels: Some(FramePixels::new(std::sync::Arc::clone(&application_png))),
         },
     );
     // A desktop whose end began while it was being captured grounds nothing.
@@ -332,6 +346,7 @@ pub(crate) async fn record_sampled_frame(
     Ok(CapturedObservation {
         observation,
         application_frame_fingerprint,
+        application_png,
         accessibility_complete,
     })
 }
@@ -389,6 +404,8 @@ pub(crate) struct CapturedFrame {
     pub(crate) provenance: CaptureProvenance,
     pub(crate) capture: Capture,
     pub(crate) application_frame_fingerprint: u64,
+    /// The frame without the pointer's own image.
+    pub(crate) application_png: std::sync::Arc<[u8]>,
 }
 
 fn check_capture_cancellation(cancellation: Option<&ExecutionToken>) -> Result<(), ProtocolError> {
@@ -471,6 +488,7 @@ pub(crate) fn capture_frame(
         },
         capture,
         application_frame_fingerprint: frame_fingerprint(&application_capture.png),
+        application_png: application_capture.png.into(),
     })
 }
 

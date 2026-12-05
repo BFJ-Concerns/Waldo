@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use niri_ipc::{Action as NiriAction, Request, Response, socket::Socket};
+use niri_ipc::{Action as NiriAction, Request, Response, Workspace, socket::Socket};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use waldo_protocol::{
@@ -27,8 +27,8 @@ use crate::{
     mixed_application::{self, MixedApplicationTask},
     outside_in::{
         self, ChildGuard, RuntimeHarness, ToolObservation, focus_niri_window,
-        observe_window_without_accessibility, parse_observation, write_json,
-        write_redacted_response,
+        observe_window_without_accessibility, observe_without_accessibility, parse_observation,
+        write_json, write_redacted_response,
     },
     toolkit_fixtures::{FixtureSpec, SPECS},
     toolkit_preflight,
@@ -255,12 +255,10 @@ pub(crate) struct LogicalTargets {
 struct FixtureSegmentEvidence {
     state: FixtureState,
     explicit_keys_seen: bool,
+    surface_buttons_seen: bool,
     event_count: usize,
-    /// Every Act in the segment returned one executed receipt per action,
-    /// in action order.
+    /// The input Act returned one executed receipt per action, in action order.
     receipts_complete: bool,
-    window_focused: bool,
-    workspace_focused: bool,
 }
 
 pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error::Error>> {
@@ -329,8 +327,7 @@ pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error:
         ) {
             Ok(segment) => {
                 let passed = segment.state.counters.pointer_moves >= 4
-                    && segment.state.counters.pointer_presses >= 3
-                    && segment.state.counters.pointer_releases >= 3
+                    && segment.surface_buttons_seen
                     && segment.state.counters.clicks >= 2
                     && segment.state.counters.entry_clicks >= 1
                     && segment.state.counters.drags >= 1
@@ -340,16 +337,17 @@ pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error:
                     && segment.explicit_keys_seen
                     && segment.state.text_length > 0
                     && segment.event_count >= 16
-                    && segment.receipts_complete
-                    && segment.window_focused
-                    && segment.workspace_focused;
+                    && segment.receipts_complete;
                 let evidence_paths = vec![
                     format!("toolkits/{}/request.json", spec.name),
                     format!("toolkits/{}/final-state.json", spec.name),
                     format!("toolkits/{}/events.json", spec.name),
                     format!("toolkits/{}/act-response.json", spec.name),
-                    format!("toolkits/{}/window-focus-response.json", spec.name),
+                    format!("toolkits/{}/focus-origin-observe-response.json", spec.name),
                     format!("toolkits/{}/workspace-focus-response.json", spec.name),
+                    format!("toolkits/{}/workspace-focus-state.json", spec.name),
+                    format!("toolkits/{}/window-focus-response.json", spec.name),
+                    format!("toolkits/{}/window-focus-state.json", spec.name),
                 ];
                 cell.outcome = if passed {
                     CampaignOutcome::Passed
@@ -357,11 +355,14 @@ pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error:
                     CampaignOutcome::Failed
                 };
                 cell.reason = (!passed).then(|| {
-                    if segment.explicit_keys_seen {
-                        "one or more action families lacked distinctive application/compositor evidence"
+                    if !segment.surface_buttons_seen {
+                        "the surface journal did not show three pointer presses and three releases"
+                            .to_owned()
+                    } else if !segment.explicit_keys_seen {
+                        "the entry journal did not show the explicit key press, release and chord in order"
                             .to_owned()
                     } else {
-                        "the entry journal did not show the explicit key press, release and chord in order"
+                        "one or more action families lacked distinctive application evidence"
                             .to_owned()
                     }
                 });
@@ -732,6 +733,20 @@ fn explicit_keys_seen(events: &[FixtureEvent]) -> Result<bool, Box<dyn std::erro
     }))
 }
 
+/// The explicit button pair, click and drag each press and release on the
+/// interaction surface. The text-entry click has its own oracle.
+fn surface_buttons_seen(events: &[FixtureEvent]) -> bool {
+    ["pointer_pressed", "pointer_released"]
+        .into_iter()
+        .all(|kind| {
+            events
+                .iter()
+                .filter(|event| event.control == "interaction-surface" && event.kind == kind)
+                .count()
+                >= 3
+        })
+}
+
 fn run_fixture_checks(
     harness: &mut RuntimeHarness,
     spec: FixtureSpec,
@@ -787,14 +802,7 @@ fn run_fixture_checks(
         )?
         .ok_or("toolkit Act exceeded the 45-second campaign limit")?;
     write_redacted_response(directory.join("act-response.json"), &response)?;
-    let final_observation = parse_observation(&response, &directory, "act-result")?;
-    let (window_response, workspace_response) = run_compositor_actions(
-        &mut harness.mcp,
-        &directory,
-        &final_observation,
-        window_id,
-        workspace_id,
-    )?;
+    parse_observation(&response, &directory, "act-result")?;
     let digest = crate::digest::sha256_bytes(marker.as_bytes())?;
     let state = wait_for_fixture_state(&paths.state, |state| {
         state.text_sha256.as_deref() == Some(digest.as_str())
@@ -813,78 +821,135 @@ fn run_fixture_checks(
     harness
         .evidence()
         .write_json(format!("toolkits/{}/events.json", spec.name), &events)?;
-    let (window_focused, workspace_focused) = final_compositor_state(window_id, workspace_id)?;
     let act_events = events
         .get(prior_events..)
         .ok_or("fixture event journal shrank during the toolkit Act")?;
+    run_compositor_actions(
+        &mut harness.mcp,
+        &directory,
+        &initial.descriptor.title,
+        window_id,
+        workspace_id,
+    )?;
     Ok(FixtureSegmentEvidence {
         state,
         explicit_keys_seen: explicit_keys_seen(act_events)?,
+        surface_buttons_seen: surface_buttons_seen(act_events),
         event_count: events.len(),
         receipts_complete: receipts_executed_in_order(
             &response,
             request["actions"].as_array().map_or(0, Vec::len),
-        ) && receipts_executed_in_order(&window_response, 1)
-            && receipts_executed_in_order(&workspace_response, 1),
-        window_focused,
-        workspace_focused,
+        ),
     })
 }
 
 fn run_compositor_actions(
     mcp: &mut outside_in::McpClient,
     directory: &Path,
-    observation: &ToolObservation,
+    fixture_title: &str,
     window_id: u64,
     workspace_id: u64,
-) -> Result<(Value, Value), Box<dyn std::error::Error>> {
-    let window_response = mcp
+) -> Result<(), Box<dyn std::error::Error>> {
+    // An output observation can still be captured after switching to an empty workspace.
+    let output = outside_in::focused_output()?;
+    let observation =
+        observe_without_accessibility(mcp, &output, fixture_title, directory, "focus-origin")?;
+    let workspaces = niri_workspaces()?;
+    let before_workspace = focused_workspace(&workspaces);
+    let destination = workspaces
+        .iter()
+        .find(|workspace| {
+            workspace.id != workspace_id
+                && workspace.output.as_deref() == Some(output.as_str())
+                && !workspace.is_focused
+        })
+        .ok_or("the toolkit journey needs another workspace on the fixture output")?;
+    let workspace_observation = run_focus_act(
+        mcp,
+        directory,
+        "workspace-focus",
+        &observation,
+        json!({
+            "type": "workspace",
+            "workspace_id": destination.id,
+            "operation": {"type": "focus"}
+        }),
+    )?;
+    check_focus_change(
+        directory,
+        "workspace-focus",
+        before_workspace,
+        focused_workspace(&niri_workspaces()?),
+        destination.id,
+    )?;
+
+    let before_window = niri_focused_window()?;
+    run_focus_act(
+        mcp,
+        directory,
+        "window-focus",
+        &workspace_observation,
+        json!({
+            "type": "window",
+            "window_id": window_id.to_string(),
+            "operation": {"type": "focus"}
+        }),
+    )?;
+    check_focus_change(
+        directory,
+        "window-focus",
+        before_window,
+        niri_focused_window()?,
+        window_id,
+    )
+}
+
+fn run_focus_act(
+    mcp: &mut outside_in::McpClient,
+    directory: &Path,
+    label: &str,
+    observation: &ToolObservation,
+    action: Value,
+) -> Result<ToolObservation, Box<dyn std::error::Error>> {
+    let response = mcp
         .call_with_timeout(
             "tools/call",
             json!({
                 "name": "act",
                 "arguments": {
                     "observation_id": observation.id,
-                    "actions": [{
-                        "type": "window",
-                        "window_id": window_id.to_string(),
-                        "operation": {"type": "focus"}
-                    }],
+                    "actions": [action],
                     "verification": []
                 }
             }),
             Duration::from_secs(30),
         )?
-        .ok_or("window-focus Act exceeded the 30-second campaign limit")?;
-    write_redacted_response(
-        directory.join("window-focus-response.json"),
-        &window_response,
+        .ok_or_else(|| format!("{label} Act exceeded the 30-second campaign limit"))?;
+    write_redacted_response(directory.join(format!("{label}-response.json")), &response)?;
+    let observation = parse_observation(&response, directory, label)?;
+    if !receipts_executed_in_order(&response, 1) {
+        return Err(format!("{label} Act did not return one executed receipt").into());
+    }
+    Ok(observation)
+}
+
+fn check_focus_change(
+    directory: &Path,
+    label: &str,
+    before: Option<u64>,
+    after: Option<u64>,
+    target: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    write_json(
+        directory.join(format!("{label}-state.json")),
+        &json!({"before": before, "after": after, "target": target}),
     )?;
-    let window_observation = parse_observation(&window_response, directory, "window-focus")?;
-    let workspace_response = mcp
-        .call_with_timeout(
-            "tools/call",
-            json!({
-                "name": "act",
-                "arguments": {
-                    "observation_id": window_observation.id,
-                    "actions": [{
-                        "type": "workspace",
-                        "workspace_id": workspace_id,
-                        "operation": {"type": "focus"}
-                    }],
-                    "verification": []
-                }
-            }),
-            Duration::from_secs(30),
-        )?
-        .ok_or("workspace-focus Act exceeded the 30-second campaign limit")?;
-    write_redacted_response(
-        directory.join("workspace-focus-response.json"),
-        &workspace_response,
-    )?;
-    parse_observation(&workspace_response, directory, "workspace-focus")?;
-    Ok((window_response, workspace_response))
+    if before == Some(target) || after != Some(target) {
+        return Err(format!(
+            "{label} expected focus to move to {target}. Niri reported {before:?} before and {after:?} after"
+        ).into());
+    }
+    Ok(())
 }
 
 fn mark_unavailable(
@@ -1492,25 +1557,27 @@ pub(crate) fn fixture_window(title: &str) -> Result<(u64, u64), Box<dyn std::err
     Ok((window.id, workspace_id))
 }
 
-fn final_compositor_state(
-    window_id: u64,
-    workspace_id: u64,
-) -> Result<(bool, bool), Box<dyn std::error::Error>> {
+fn niri_focused_window() -> Result<Option<u64>, Box<dyn std::error::Error>> {
     let mut socket = Socket::connect()?;
-    let Response::Windows(windows) = socket.send(Request::Windows)?? else {
-        return Err("Niri returned an unexpected response to Windows".into());
+    let Response::FocusedWindow(window) = socket.send(Request::FocusedWindow)?? else {
+        return Err("Niri returned an unexpected response to FocusedWindow".into());
     };
-    let window_focused = windows
-        .iter()
-        .any(|window| window.id == window_id && window.is_focused);
+    Ok(window.map(|window| window.id))
+}
+
+fn niri_workspaces() -> Result<Vec<Workspace>, Box<dyn std::error::Error>> {
     let mut socket = Socket::connect()?;
     let Response::Workspaces(workspaces) = socket.send(Request::Workspaces)?? else {
         return Err("Niri returned an unexpected response to Workspaces".into());
     };
-    let workspace_focused = workspaces
+    Ok(workspaces)
+}
+
+fn focused_workspace(workspaces: &[Workspace]) -> Option<u64> {
+    workspaces
         .iter()
-        .any(|workspace| workspace.id == workspace_id && workspace.is_focused);
-    Ok((window_focused, workspace_focused))
+        .find(|workspace| workspace.is_focused)
+        .map(|workspace| workspace.id)
 }
 
 pub(crate) fn make_window_floating(window_id: u64) -> Result<(), Box<dyn std::error::Error>> {
@@ -2152,6 +2219,35 @@ mod targeting_tests {
         // A displaced drag fails even though the final move is in place.
         journal[0].y = Some(54.0);
         assert!(!standalone_move_seen(&journal, planned));
+    }
+
+    #[test]
+    fn entry_events_cannot_replace_a_surface_press_or_release() {
+        let mut journal = Vec::new();
+        for kind in ["pointer_pressed", "pointer_released"] {
+            journal.extend((0..3).map(|_| event(kind, "interaction-surface", None, None)));
+            journal.push(event(kind, "text-entry", None, None));
+        }
+        assert!(super::surface_buttons_seen(&journal));
+        for index in [0, 4] {
+            let mut missing = journal.clone();
+            missing.remove(index);
+            assert!(!super::surface_buttons_seen(&missing));
+        }
+    }
+
+    #[test]
+    fn a_focus_receipt_requires_niri_to_change_focus_to_the_target() {
+        let evidence = PrivateRoot::create_scratch("focus-transition").unwrap();
+        let check = |before, after| {
+            super::check_focus_change(evidence.path(), "test-focus", before, after, 2)
+        };
+        assert!(check(Some(1), Some(2)).is_ok());
+        assert!(check(None, Some(2)).is_ok());
+        assert!(check(Some(2), Some(2)).is_err());
+        assert!(check(Some(1), Some(1)).is_err());
+        assert!(check(Some(1), Some(3)).is_err());
+        assert!(check(Some(1), None).is_err());
     }
 
     #[test]
