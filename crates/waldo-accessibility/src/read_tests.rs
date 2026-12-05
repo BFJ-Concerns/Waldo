@@ -13,6 +13,8 @@ use zbus::{
 use super::*;
 use crate::bus::CALL_LIMIT;
 
+mod gtk;
+
 const NAME: &str = ":1.42";
 const PATH: &str = "/org/a11y/atspi/accessible/42";
 const INTROSPECTABLE: &str = "org.freedesktop.DBus.Introspectable";
@@ -132,8 +134,9 @@ fn an_element_lost_after_confirmation_is_stale_before_action() {
             (
                 ACCESSIBLE,
                 "GetInterfaces",
-                Err(fdo::Error::UnknownObject("removed".into())),
+                Err(fdo::Error::UnknownMethod("Méthode inconnue".into())),
             ),
+            (INTROSPECTABLE, "Introspect", Ok("<node/>")),
         ],
         |connection| {
             let (backend, handle) = backend(connection);
@@ -181,6 +184,69 @@ fn unknown_method_probes_the_same_object_in_required_and_optional_reads() {
             };
             assert_eq!(error.code, ErrorCode::BackendFailure);
             assert!(error.message.contains("Méthode inconnue"));
+        },
+    );
+}
+
+#[test]
+fn an_unknown_object_from_the_probe_means_the_element_is_gone() {
+    with_peer(
+        [
+            (
+                ACCESSIBLE,
+                "GetRoleName",
+                Err(fdo::Error::UnknownMethod("Méthode inconnue".into())),
+            ),
+            (
+                INTROSPECTABLE,
+                "Introspect",
+                Err(fdo::Error::UnknownObject("removed".into())),
+            ),
+        ],
+        |connection| {
+            let key = key();
+            let bus = Bus::uncancelled(&connection);
+            let object = proxy(&bus, &key, ACCESSIBLE).unwrap();
+            assert!(matches!(
+                required(
+                    &object,
+                    object.call::<_, _, String>("GetRoleName", &()),
+                    "read role",
+                ),
+                Err(ReadError::Gone)
+            ));
+        },
+    );
+}
+
+#[test]
+fn an_inconclusive_dbus_probe_preserves_the_original_read_error() {
+    with_peer(
+        [
+            (
+                ACCESSIBLE,
+                "GetRoleName",
+                Err(fdo::Error::UnknownMethod("Méthode inconnue".into())),
+            ),
+            (
+                INTROSPECTABLE,
+                "Introspect",
+                Err(fdo::Error::Timeout("probe timed out".into())),
+            ),
+        ],
+        |connection| {
+            let key = key();
+            let bus = Bus::uncancelled(&connection);
+            let object = proxy(&bus, &key, ACCESSIBLE).unwrap();
+            let Err(ReadError::Failed(error)) = required(
+                &object,
+                object.call::<_, _, String>("GetRoleName", &()),
+                "read role",
+            ) else {
+                panic!("an inconclusive probe must preserve the original error");
+            };
+            assert_eq!(error.code, ErrorCode::BackendFailure);
+            assert!(error.message.contains("Méthode inconnue"), "{error:?}");
         },
     );
 }
