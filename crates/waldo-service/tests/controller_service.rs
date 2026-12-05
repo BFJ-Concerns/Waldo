@@ -2638,6 +2638,28 @@ async fn act_on_scripted_frames(capturer: ScriptedFrameCapturer) -> ActResult {
     result
 }
 
+#[tokio::test]
+async fn a_slow_capture_that_changes_and_then_holds_still_settles() {
+    // Each frame takes longer than the second the window lasts on a fast
+    // machine, and the change is still under way at the second frame, so
+    // only a window that follows the capture's length sees the third.
+    let result = act_on_scripted_frames(ScriptedFrameCapturer {
+        frames: vec![b"before".to_vec(), b"during".to_vec(), b"after".to_vec()],
+        capture: Duration::from_millis(1_100),
+        taken: AtomicUsize::new(0),
+    })
+    .await;
+
+    assert_eq!(
+        result.completion_evidence.frame_state,
+        ApplicationFrameState::Settled,
+        "{:?}",
+        result.completion_evidence
+    );
+    assert!(!result.completion_evidence.settle_deadline_reached);
+    assert_eq!(result.completion_evidence.frames_compared, Some(3));
+}
+
 /// A text field, with `text` columns of ink in it and, where `caret` is
 /// set, a caret `width` pixels wide after them.
 fn text_field_png(text: u32, caret: bool, width: u32) -> Vec<u8> {
