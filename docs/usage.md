@@ -363,7 +363,9 @@ way or an accessibility call already sent. The actions after it are
 `not_executed`. Four cases differ:
 
 - A `set_text` the application has accepted, stopped while Waldo reads
-  the field back, is `indeterminate` with `verification_failed`.
+  the field back, is `indeterminate`: with `verification_failed` where the
+  Stop came between reads, and with `cancelled` where it gave up a read
+  under way.
 - Text the accessibility route has already sent finishes without looking
   at the Stop, within about two seconds. Its receipt is `executed` where
   the field shows the text, `failed` with `unsupported_capability` where
@@ -377,7 +379,11 @@ way or an accessibility call already sent. The actions after it are
 
 The result of a batch the Stop interrupted carries no observation. One
 whose closing observation the Stop interrupted carries the last frame
-read whole before it, or none where the Stop came during the first.
+read whole before it, or none where the Stop came during the first. Where
+the cited observation asked for accessibility state and Waldo was to read
+it from the focused window's application, that state is read once
+sampling ends, and a Stop then or earlier in the closing observation
+leaves the result with no observation.
 Verification is skipped unless it had already begun; a Stop that comes
 during verification leaves the closing observation in the result.
 

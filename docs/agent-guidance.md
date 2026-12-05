@@ -378,7 +378,9 @@ agent needs it.
   happens, once a frame that changed has held still for a short quiet
   period, which `settled` reports; and sooner still where a Stop or a
   failed capture ends it. A Stop leaves the result the last frame read
-  whole before it, or none where it came during the first; a capture that
+  whole before it, or none where it came during the first, or where the
+  cited observation asked for accessibility state from the focused
+  window's application, which is read once sampling ends; a capture that
   fails after others leaves the result with no observation, but with the
   count and `frame_state` of the frames before it. After a dispatch refusal, Act attempts one capture
   with no settling period. `frames_compared` is 0, `frame_state` is
@@ -444,9 +446,12 @@ agent needs it.
   accessibility action's `set_text` operation on the field's handle, or
   selects what is to go and sends the text over the selection. `set_text`
   reads the field back: it is `executed` only once the field is seen to
-  hold the text and nothing else, within a second, and `indeterminate`
-  with `verification_failed` when the field gives no text to read, does
-  not hold exactly the text by then, or the batch is stopped first. A
+  hold the text and nothing else. Waldo starts no further read once a
+  second has passed, though a read under way can end later, and the
+  operation is `indeterminate` with `verification_failed` when the field
+  gives no text to read, does not hold exactly the text by then, or the
+  batch is stopped between reads; a Stop that gives up a read under way
+  leaves it `indeterminate` with `cancelled`. A
   field that masks or reformats its text is `indeterminate` every time.
 - **Where entered text lands.** Waldo finds the field, and reads its caret
   and selection, as the text action runs, in the window that has focus
@@ -717,14 +722,16 @@ agent needs it.
   `indeterminate` with `cancelled` where something may have reached the
   application. Four receipts read otherwise: a `set_text` the application
   has accepted and the Stop overtook during its read-back is
-  `indeterminate` with `verification_failed`; text the accessibility route
+  `indeterminate`, with `verification_failed` or, where the Stop gave up a
+  read under way, `cancelled`; text the accessibility route
   has already sent finishes, `executed`, `failed` with
   `unsupported_capability` where the field refused the edit before
   changing anything, or `indeterminate` with `verification_failed`; a paste whose text is on offer is `indeterminate`,
   as *Text entry that refuses* says; and a Stop that comes once every
   action has run leaves every receipt `executed`. Such a result carries no
   observation; where the Stop came during the closing observation, it
-  carries the last frame read whole before it, and where it came during
+  carries the last frame read whole before it, unless accessibility state
+  was to be read from the focused window's application, and where it came during
   verification, the closing observation. Either way the agent observes
   before planning.
   When the operator asks for control, stop and wait for them to hand it
