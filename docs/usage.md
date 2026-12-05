@@ -743,9 +743,11 @@ reports which backends are available and, for each unavailable one, its
 - On each desktop, operation is single-driver: one connection holds a
   desktop's driving lease. Pointer, keyboard and clipboard input land on
   that desktop's foreground. Window and workspace operations can target an
-  unfocused window by its ID, and an accessibility action by an element's
-  handle, which may come from an earlier observation of another window,
-  reaches that element whichever window has focus. Pointer or keyboard
+  unfocused window by its ID. An accessibility action reaches only an
+  element of the window that had focus in the observation its batch cites:
+  a handle kept from an observation of another window is refused with
+  `stale_accessibility_target` and nothing is sent, so the agent focuses
+  that window and observes it again. Pointer or keyboard
   input to an application in the background and an independent seat on
   the live desktop are not supported.
 - Niri is the only supported compositor. The installer installs and proves

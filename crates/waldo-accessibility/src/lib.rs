@@ -23,7 +23,7 @@ use waldo_controller::ExecutionToken;
 use waldo_endpoints::DesktopEndpoints;
 use waldo_protocol::{
     AccessibilityNode, AccessibilityOperation, Action, ActionRoute, ElementHandle, ErrorCode,
-    LogicalPoint, LogicalRect, LogicalSize, ProtocolError, WindowState,
+    LogicalPoint, LogicalRect, LogicalSize, ProtocolError, WindowId, WindowState,
 };
 use zbus::blocking::Connection;
 
@@ -137,6 +137,8 @@ struct ObjectKey {
 struct ObservedElement {
     key: ObjectKey,
     window_root: ObjectKey,
+    /// The Niri window whose tree the element was read from.
+    window: WindowId,
     accessible_id: Option<String>,
 }
 
@@ -335,6 +337,7 @@ impl AccessibilityBackend {
         &self,
         element: &ElementHandle,
         operation: &AccessibilityOperation,
+        grounded_window: Option<&WindowId>,
         cancellation: &ExecutionToken,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
         let state = self.state.lock().map_err(|_| {
@@ -345,14 +348,8 @@ impl AccessibilityBackend {
         })?;
         let observed = state
             .registry
-            .handles
-            .get(element)
-            .cloned()
-            .ok_or_else(|| {
-                ActionExecutionFailure::not_executed(stale_target(
-                    "accessibility handle is unknown",
-                ))
-            })?;
+            .observed_for_action(element, grounded_window)
+            .map_err(ActionExecutionFailure::not_executed)?;
         let connection = state.connection.clone();
         drop(state);
         let cancelled = || cancellation.is_cancelled();
@@ -584,10 +581,38 @@ impl HandleRegistry {
         }
     }
 
+    /// The element an action names, where its handle was issued for an
+    /// element of `grounded_window`: the window that had focus in the
+    /// observation the action's batch cites. An element of any other
+    /// window, or an action grounded on no focused window, is refused, so
+    /// Waldo never acts in a window the operator may not be able to see.
+    fn observed_for_action(
+        &self,
+        element: &ElementHandle,
+        grounded_window: Option<&WindowId>,
+    ) -> Result<ObservedElement, ProtocolError> {
+        let observed = self
+            .handles
+            .get(element)
+            .ok_or_else(|| stale_target("accessibility handle is unknown"))?;
+        if grounded_window != Some(&observed.window) {
+            return Err(ProtocolError {
+                code: ErrorCode::StaleAccessibilityTarget,
+                message: format!(
+                    "the element is in window {}, which was not the focused window in the cited observation; nothing was sent. Focus that window, observe it with accessibility, and act on the handle that observation gives",
+                    observed.window.0
+                ),
+                retryable: false,
+            });
+        }
+        Ok(observed.clone())
+    }
+
     fn handle_for(
         &mut self,
         key: ObjectKey,
         window_root: ObjectKey,
+        window: &WindowId,
         accessible_id: Option<String>,
     ) -> ElementHandle {
         if let Some(handle) = self.reverse_handles.get(&key).cloned() {
@@ -599,7 +624,7 @@ impl HandleRegistry {
                 (Some(previous), Some(current)) => previous == current,
                 _ => true,
             };
-            if same_identity && observed.window_root == window_root {
+            if same_identity && observed.window_root == window_root && observed.window == *window {
                 if accessible_id.is_some() {
                     observed.accessible_id = accessible_id;
                 }
@@ -621,6 +646,7 @@ impl HandleRegistry {
             ObservedElement {
                 key: key.clone(),
                 window_root,
+                window: window.clone(),
                 accessible_id,
             },
         );
@@ -630,9 +656,23 @@ impl HandleRegistry {
 }
 
 impl ActionExecutor for AccessibilityBackend {
+    /// Refuses every action: an accessibility action reaches only the
+    /// window its batch is grounded on, which `execute_with_focus` names.
     fn execute(
         &self,
         action: &Action,
+        cancellation: &ExecutionToken,
+    ) -> Result<ActionExecution, ActionExecutionFailure> {
+        self.execute_with_focus(action, None, cancellation)
+    }
+
+    /// Acts on an element of `grounded_window`, the focused window of the
+    /// observation the batch cites, and refuses an element of any other
+    /// before anything is sent.
+    fn execute_with_focus(
+        &self,
+        action: &Action,
+        grounded_window: Option<&WindowId>,
         cancellation: &ExecutionToken,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
         if cancellation.is_cancelled() {
@@ -647,7 +687,7 @@ impl ActionExecutor for AccessibilityBackend {
                 ProtocolError::unsupported_capability("this action has no accessibility route"),
             ));
         };
-        self.execute_accessibility(element, operation, cancellation)
+        self.execute_accessibility(element, operation, grounded_window, cancellation)
     }
 
     fn supports(&self, route: ActionRoute) -> bool {
@@ -760,8 +800,12 @@ fn take_snapshot(
     let handles: BTreeMap<ObjectKey, ElementHandle> = visited
         .iter()
         .map(|(key, raw, _)| {
-            let handle =
-                registry.handle_for(key.clone(), window_root.clone(), raw.accessible_id.clone());
+            let handle = registry.handle_for(
+                key.clone(),
+                window_root.clone(),
+                &window.id,
+                raw.accessible_id.clone(),
+            );
             (key.clone(), handle)
         })
         .collect();
@@ -918,7 +962,7 @@ fn find_focus_until(
     }
     let complete = walked?;
     Ok(match focused {
-        Some((key, accessible_id)) => Ok(registry.handle_for(key, root, accessible_id)),
+        Some((key, accessible_id)) => Ok(registry.handle_for(key, root, &window.id, accessible_id)),
         None if complete => Err("no element of the focused window has focus".to_owned()),
         None => Err(format!(
             "no element among the first {MAX_NODES} of the focused window's accessibility tree has focus, and the rest were not inspected"
@@ -2016,10 +2060,12 @@ mod tests {
             path: "/org/a11y/atspi/accessible/1".into(),
         };
 
-        let first = registry.handle_for(key.clone(), window.clone(), Some("save".into()));
-        let again = registry.handle_for(key.clone(), window.clone(), Some("save".into()));
-        let unidentified = registry.handle_for(key.clone(), window.clone(), None);
-        let replaced = registry.handle_for(key.clone(), window, Some("delete".into()));
+        let id = WindowId("7".into());
+
+        let first = registry.handle_for(key.clone(), window.clone(), &id, Some("save".into()));
+        let again = registry.handle_for(key.clone(), window.clone(), &id, Some("save".into()));
+        let unidentified = registry.handle_for(key.clone(), window.clone(), &id, None);
+        let replaced = registry.handle_for(key.clone(), window, &id, Some("delete".into()));
 
         assert_eq!(again, first);
         assert_eq!(unidentified, first);
