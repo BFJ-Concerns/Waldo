@@ -1652,7 +1652,9 @@ fn service_health_check(
 /// response: neither a JSON-RPC error nor a tool error.
 fn tool_succeeded(response: &Value, expected_type: &str) -> bool {
     response.get("error").is_none()
-        && response["result"]["isError"].as_bool() != Some(true)
+        && response["result"]
+            .get("isError")
+            .is_none_or(|flag| flag.as_bool() == Some(false))
         && response["result"]["structuredContent"]["type"] == expected_type
 }
 
@@ -1661,10 +1663,14 @@ fn tool_succeeded(response: &Value, expected_type: &str) -> bool {
 /// batch.
 pub(crate) fn require_stop(mcp: &mut McpClient) -> Result<(), Box<dyn std::error::Error>> {
     let response = mcp.call("tools/call", json!({"name": "stop", "arguments": {}}))?;
-    if tool_succeeded(&response, "stopped") {
+    check_stop_response(&response)
+}
+
+pub(crate) fn check_stop_response(response: &Value) -> Result<(), Box<dyn std::error::Error>> {
+    if tool_succeeded(response, "stopped") {
         Ok(())
     } else {
-        Err(format!("Stop between circuits failed: {response}").into())
+        Err(format!("Stop failed: {response}").into())
     }
 }
 
@@ -2488,13 +2494,21 @@ mod tests {
 
         let stopped = json!({"result": {"structuredContent": {"type": "stopped"}}});
         let tool_error =
-            json!({"result": {"isError": true, "structuredContent": {"type": "error"}}});
+            json!({"result": {"isError": true, "structuredContent": {"type": "stopped"}}});
         let rpc_error = json!({"error": {"code": -32603, "message": "internal"}});
 
-        assert!(super::tool_succeeded(&stopped, "stopped"));
-        assert!(!super::tool_succeeded(&stopped, "queried"));
-        assert!(!super::tool_succeeded(&tool_error, "stopped"));
-        assert!(!super::tool_succeeded(&rpc_error, "queried"));
+        assert!(super::check_stop_response(&stopped).is_ok());
+        assert!(super::check_stop_response(&tool_error).is_err());
+        let mut malformed_flag = stopped.clone();
+        malformed_flag["result"]["isError"] = json!("true");
+        assert!(super::check_stop_response(&malformed_flag).is_err());
+        assert!(super::check_stop_response(&rpc_error).is_err());
+        assert!(
+            super::check_stop_response(
+                &json!({"result": {"structuredContent": {"type": "queried"}}})
+            )
+            .is_err()
+        );
     }
     #[test]
     fn selected_seeded_target_stays_well_inside_its_expected_cell() {
