@@ -68,9 +68,11 @@ request is right.
   case the message names the element's window and nothing is sent. Focus
   the named window before observing again. Observe with
   `include_accessibility` true and take the element's handle from that
-  observation. A `select` answers with the same code where the element now
-  has no parent or no place in its parent to be selected by. If a fresh
-  handle yields the same selection refusal, use the pointer or keyboard.
+  observation. A `select` answers with the same code where the child at
+  the element's current index in its current parent is no longer the
+  element. A `select` whose element has no parent, or gives no index in
+  its parent, is refused `unsupported_capability` instead, which a fresh
+  handle cannot change: use the pointer or keyboard.
   From a text action the code means something else, which
   `references/text-entry.md` gives.
 - `lease_held`: another connection is driving the desktop, a lease on it is

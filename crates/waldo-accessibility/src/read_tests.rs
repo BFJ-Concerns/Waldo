@@ -32,6 +32,18 @@ enum Reply {
     /// The same length to this property read and every later call of the
     /// same method, until the client goes: a field that keeps what it holds.
     RepeatedCount(i32),
+    /// A plain `i32` return value.
+    Int(i32),
+    /// The element's actions, as `GetActions` answers: each a name, a
+    /// description and a key binding.
+    Actions(&'static [(&'static str, &'static str, &'static str)]),
+    /// The element's states, as `GetState` answers.
+    States(StateSet),
+    /// A reference to the peer's own object, as a method returns it.
+    Itself,
+    /// The object's properties, as `GetAll` answers, with the peer's own
+    /// object as its `Parent`.
+    ItselfAsParent,
     /// No answer at all, as from an application stopped by SIGSTOP.
     Silence,
     /// Cancel only after the peer has received the expected call.
@@ -55,6 +67,11 @@ fn with_peer<const N: usize, R: Into<Reply> + Send>(
     script: [(&str, &str, R); N],
     read: impl FnOnce(Connection),
 ) {
+    with_script(Vec::from(script), read);
+}
+
+/// [`with_peer`] for a script assembled as it runs.
+fn with_script<R: Into<Reply> + Send>(script: Vec<(&str, &str, R)>, read: impl FnOnce(Connection)) {
     let (client, server) = UnixStream::pair().unwrap();
     thread::scope(|scope| {
         let server = scope.spawn(move || {
@@ -92,6 +109,17 @@ fn with_peer<const N: usize, R: Into<Reply> + Send>(
                             connection.reply(&header, &value).unwrap();
                         }
                     }
+                    Reply::Int(value) => connection.reply(&header, &value).unwrap(),
+                    Reply::Actions(actions) => connection.reply(&header, &actions).unwrap(),
+                    Reply::States(states) => connection.reply(&header, &states).unwrap(),
+                    Reply::Itself => connection.reply(&header, &itself()).unwrap(),
+                    Reply::ItselfAsParent => {
+                        let properties = std::collections::HashMap::from([(
+                            "Parent",
+                            zbus::zvariant::Value::from(itself()),
+                        )]);
+                        connection.reply(&header, &properties).unwrap();
+                    }
                     Reply::Silence => {}
                     Reply::Cancel(cancellation) => cancellation.cancel(),
                 }
@@ -108,6 +136,14 @@ fn with_peer<const N: usize, R: Into<Reply> + Send>(
         read(client);
         server.join().unwrap();
     });
+}
+
+/// The peer's object as AT-SPI refers to an object: its bus name and path.
+fn itself() -> (String, zbus::zvariant::ObjectPath<'static>) {
+    (
+        NAME.to_owned(),
+        zbus::zvariant::ObjectPath::from_static_str(PATH).unwrap(),
+    )
 }
 
 fn key() -> ObjectKey {
@@ -161,6 +197,7 @@ fn an_element_of_a_window_the_batch_is_not_grounded_on_is_refused_before_any_cal
         for operation in [
             invoke(),
             set_text(),
+            AccessibilityOperation::SetValue { value: "1".into() },
             AccessibilityOperation::Select {},
             AccessibilityOperation::Focus {},
         ] {
@@ -171,7 +208,7 @@ fn an_element_of_a_window_the_batch_is_not_grounded_on_is_refused_before_any_cal
                     operation,
                 };
                 let error = backend
-                    .execute_with_focus(&action, grounded, &token())
+                    .execute_in_window(&action, grounded, &|| Ok(()), &token())
                     .unwrap_err();
                 assert!(matches!(error, ActionExecutionFailure::NotExecuted { .. }));
                 assert_eq!(error.error().code, ErrorCode::StaleAccessibilityTarget);
@@ -211,7 +248,7 @@ fn an_element_lost_after_confirmation_is_stale_before_action() {
         |connection| {
             let (backend, handle) = backend(connection);
             let error = backend
-                .execute_accessibility(&handle, &invoke(), Some(&window()), &token())
+                .execute_accessibility(&handle, &invoke(), Some(&window()), &|| Ok(()), &token())
                 .unwrap_err();
             assert!(matches!(error, ActionExecutionFailure::NotExecuted { .. }));
             assert_eq!(error.error().code, ErrorCode::StaleAccessibilityTarget);
@@ -355,7 +392,7 @@ fn an_application_that_does_not_answer_refuses_the_action_at_the_limit() {
             let (backend, handle) = backend(connection);
             let started = Instant::now();
             let error = backend
-                .execute_accessibility(&handle, &invoke(), Some(&window()), &token())
+                .execute_accessibility(&handle, &invoke(), Some(&window()), &|| Ok(()), &token())
                 .unwrap_err();
             let waited = started.elapsed();
             assert!(matches!(error, ActionExecutionFailure::NotExecuted { .. }));
@@ -384,7 +421,13 @@ fn a_cancelled_batch_gives_up_an_unanswered_call_without_waiting_for_it() {
         |connection| {
             let (backend, handle) = backend(connection);
             let error = backend
-                .execute_accessibility(&handle, &invoke(), Some(&window()), &cancellation)
+                .execute_accessibility(
+                    &handle,
+                    &invoke(),
+                    Some(&window()),
+                    &|| Ok(()),
+                    &cancellation,
+                )
                 .unwrap_err();
             assert!(matches!(error, ActionExecutionFailure::NotExecuted { .. }));
             assert_eq!(error.error().code, ErrorCode::Cancelled);
@@ -438,7 +481,13 @@ fn a_cancelled_dbus_probe_reports_that_the_probe_was_cancelled() {
         |connection| {
             let (backend, handle) = backend(connection);
             let error = backend
-                .execute_accessibility(&handle, &invoke(), Some(&window()), &cancellation)
+                .execute_accessibility(
+                    &handle,
+                    &invoke(),
+                    Some(&window()),
+                    &|| Ok(()),
+                    &cancellation,
+                )
                 .unwrap_err();
             assert!(matches!(error, ActionExecutionFailure::NotExecuted { .. }));
             assert_eq!(
@@ -469,7 +518,7 @@ fn a_failed_read_ahead_of_the_action_leaves_it_not_executed() {
         |connection| {
             let (backend, handle) = backend(connection);
             let error = backend
-                .execute_accessibility(&handle, &invoke(), Some(&window()), &token())
+                .execute_accessibility(&handle, &invoke(), Some(&window()), &|| Ok(()), &token())
                 .unwrap_err();
             assert!(
                 matches!(error, ActionExecutionFailure::NotExecuted { .. }),
@@ -520,6 +569,86 @@ fn set_text_script(
     ]
 }
 
+/// The calls a peer expects, in order, each with its answer.
+type Script = Vec<(&'static str, &'static str, Reply)>;
+
+/// The reads each operation makes of the peer's object before the one call
+/// that changes it, which the peer is never asked for. A selection reads
+/// the element's parent, which the peer answers with the element itself:
+/// the peer is one object, and the selection only asks that the parent's
+/// child at the element's index is the element.
+fn reads_before_the_change() -> Vec<(AccessibilityOperation, Script)> {
+    let confirmed = |interfaces: &'static [&'static str]| {
+        vec![
+            (ACCESSIBLE, "GetRoleName", Reply::Text("button")),
+            (ACCESSIBLE, "GetRoleName", Reply::Text("button")),
+            (ACCESSIBLE, "GetInterfaces", Reply::Names(interfaces)),
+        ]
+    };
+    let mut invoke_reads = confirmed(&[ACCESSIBLE, ACTION]);
+    invoke_reads.push((
+        ACTION,
+        "GetActions",
+        Reply::Actions(&[("click", "Clicks the button", "")]),
+    ));
+    let mut focus_reads = confirmed(&[ACCESSIBLE, COMPONENT]);
+    focus_reads.push((
+        ACCESSIBLE,
+        "GetState",
+        Reply::States(StateSet::new(atspi_common::State::Focusable)),
+    ));
+    let mut select_reads = confirmed(&[ACCESSIBLE, SELECTION]);
+    select_reads.extend([
+        (PROPERTIES, "GetAll", Reply::ItselfAsParent),
+        (ACCESSIBLE, "GetIndexInParent", Reply::Int(0)),
+        (
+            ACCESSIBLE,
+            "GetInterfaces",
+            Reply::Names(&[ACCESSIBLE, SELECTION]),
+        ),
+        (ACCESSIBLE, "GetChildAtIndex", Reply::Itself),
+    ]);
+    let [role, confirm, interfaces, _] = set_text_script(&[ACCESSIBLE, EDITABLE_TEXT, TEXT]);
+    let [value_role, value_confirm, value_interfaces, _] = set_text_script(&[ACCESSIBLE, VALUE]);
+    vec![
+        (invoke(), invoke_reads),
+        (set_text(), vec![role, confirm, interfaces]),
+        (
+            AccessibilityOperation::SetValue { value: "1".into() },
+            vec![value_role, value_confirm, value_interfaces],
+        ),
+        (AccessibilityOperation::Focus {}, focus_reads),
+        (AccessibilityOperation::Select {}, select_reads),
+    ]
+}
+
+#[test]
+fn focus_that_leaves_the_window_while_the_element_is_read_sends_nothing() {
+    for (operation, reads) in reads_before_the_change() {
+        // The peer answers the reads and receives nothing after them.
+        with_script(reads, |connection| {
+            let (backend, handle) = backend(connection);
+            let checks = std::cell::Cell::new(0);
+            let window_held = || {
+                checks.set(checks.get() + 1);
+                Err(ActionExecutionFailure::not_executed(
+                    ProtocolError::focus_changed("focus moved to another window"),
+                ))
+            };
+            let action = Action::Accessibility {
+                element: handle,
+                operation,
+            };
+            let error = backend
+                .execute_in_window(&action, Some(&window()), &window_held, &token())
+                .unwrap_err();
+            assert!(matches!(error, ActionExecutionFailure::NotExecuted { .. }));
+            assert_eq!(error.error().code, ErrorCode::FocusChanged);
+            assert_eq!(checks.get(), 1);
+        });
+    }
+}
+
 #[test]
 fn set_text_is_executed_when_the_field_holds_the_text() {
     let [role, confirm, interfaces, set] = set_text_script(&[ACCESSIBLE, EDITABLE_TEXT, TEXT]);
@@ -535,7 +664,7 @@ fn set_text_is_executed_when_the_field_holds_the_text() {
         |connection| {
             let (backend, handle) = backend(connection);
             let execution = backend
-                .execute_accessibility(&handle, &set_text(), Some(&window()), &token())
+                .execute_accessibility(&handle, &set_text(), Some(&window()), &|| Ok(()), &token())
                 .unwrap();
             assert_eq!(execution.route, ActionRoute::Accessibility);
         },
@@ -559,7 +688,13 @@ fn set_text_accepted_but_not_held_is_indeterminate_at_the_deadline() {
                 let (backend, handle) = backend(connection);
                 let started = Instant::now();
                 let error = backend
-                    .execute_accessibility(&handle, &set_text(), Some(&window()), &token())
+                    .execute_accessibility(
+                        &handle,
+                        &set_text(),
+                        Some(&window()),
+                        &|| Ok(()),
+                        &token(),
+                    )
                     .unwrap_err();
                 let waited = started.elapsed();
                 assert!(
@@ -584,7 +719,7 @@ fn set_text_on_a_field_that_gives_no_text_is_indeterminate() {
         |connection| {
             let (backend, handle) = backend(connection);
             let error = backend
-                .execute_accessibility(&handle, &set_text(), Some(&window()), &token())
+                .execute_accessibility(&handle, &set_text(), Some(&window()), &|| Ok(()), &token())
                 .unwrap_err();
             assert!(
                 matches!(error, ActionExecutionFailure::Indeterminate { .. }),
@@ -596,7 +731,7 @@ fn set_text_on_a_field_that_gives_no_text_is_indeterminate() {
 }
 
 #[test]
-fn set_text_on_a_field_holding_other_text_of_its_length_is_not_executed() {
+fn set_text_accepted_by_a_field_holding_other_text_of_its_length_is_indeterminate() {
     let [role, confirm, interfaces, set] = set_text_script(&[ACCESSIBLE, EDITABLE_TEXT, TEXT]);
     with_peer(
         [
@@ -611,7 +746,7 @@ fn set_text_on_a_field_holding_other_text_of_its_length_is_not_executed() {
         |connection| {
             let (backend, handle) = backend(connection);
             let error = backend
-                .execute_accessibility(&handle, &set_text(), Some(&window()), &token())
+                .execute_accessibility(&handle, &set_text(), Some(&window()), &|| Ok(()), &token())
                 .unwrap_err();
             assert!(
                 matches!(error, ActionExecutionFailure::Indeterminate { .. }),
