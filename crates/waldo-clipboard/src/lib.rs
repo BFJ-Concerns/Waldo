@@ -1099,6 +1099,63 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_while_a_read_waits_on_a_full_wayland_queue_reports_the_read_cancelled() {
+        use nix::sys::socket::{Backlog, listen};
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let directory =
+            nix::unistd::mkdtemp(&std::env::temp_dir().join("waldo-clipboard-queue-XXXXXX"))
+                .unwrap();
+        let display = directory.join("wayland-0");
+        let listener = UnixListener::bind(&display).unwrap();
+        listen(&listener, Backlog::new(0).unwrap()).unwrap();
+        let _queued = UnixStream::connect(&display).unwrap();
+        let executor = ClipboardExecutor {
+            seat: super::stable_offer::Seat {
+                endpoints: DesktopEndpoints::new(
+                    display,
+                    directory.join("niri.sock"),
+                    String::new(),
+                ),
+                name: "seat0".into(),
+            },
+            preservation: Mutex::new(PreservationState::default()),
+        };
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let connection = controller.connect();
+        let authority = controller
+            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
+            .unwrap();
+        let token = authority.cancellation().clone();
+        let stop = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            token.cancel();
+        });
+        let started = std::time::Instant::now();
+
+        let result = executor.execute(
+            &Action::ClipboardRead {
+                mime_type: "text/plain".into(),
+            },
+            authority.cancellation(),
+        );
+        let took = started.elapsed();
+        stop.join().unwrap();
+        drop(listener);
+        std::fs::remove_dir_all(directory).unwrap();
+
+        assert!(
+            matches!(
+                &result,
+                Err(ActionExecutionFailure::NotExecuted { error })
+                    if error.code == ErrorCode::Cancelled
+            ),
+            "{result:?}"
+        );
+        assert!(took < Duration::from_millis(500), "took {took:?}");
+    }
+
+    #[test]
     fn an_unacknowledged_paste_claim_is_indeterminate_and_reported_at_stop() {
         let executor = unused_seat_executor();
         let mut controller = Controller::new(Duration::from_secs(30));
