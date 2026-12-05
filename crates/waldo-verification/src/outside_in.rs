@@ -247,7 +247,7 @@ struct ContradictoryStateResult {
     act_external_deadline_reached: bool,
     receipt_status: Option<String>,
     application_outcome: Option<String>,
-    verification_results: Vec<bool>,
+    verification_results: Option<[bool; 2]>,
     verification_agreement: Option<String>,
     fixture_clicks: u64,
     fixture_phase: u64,
@@ -1574,7 +1574,7 @@ fn run_contradictory_state(
             act_external_deadline_reached: true,
             receipt_status: None,
             application_outcome: None,
-            verification_results: Vec::new(),
+            verification_results: None,
             verification_agreement: None,
             fixture_clicks: state.click_count,
             fixture_phase: state.phase,
@@ -1588,15 +1588,13 @@ fn run_contradictory_state(
     })?;
     let receipt_status = first_receipt_status(&acted_response);
     let application_outcome = result_text(&acted_response, "application_outcome");
-    let verification_results =
-        acted_response["result"]["structuredContent"]["result"]["verification"]
-            .as_array()
-            .map(|results| results.iter().filter_map(Value::as_bool).collect())
-            .unwrap_or_default();
+    let verification_results = decode_verification_results(
+        &acted_response["result"]["structuredContent"]["result"]["verification"],
+    );
     let verification_agreement = completion_text(&acted_response, "verification_agreement");
     let passed = receipt_status.as_deref() == Some("executed")
         && application_outcome.as_deref() == Some("inconclusive")
-        && verification_results == [true, false]
+        && verification_results == Some([true, false])
         && verification_agreement.as_deref() == Some("contradictory")
         && state.click_count == 1
         && state.phase >= 1;
@@ -1614,6 +1612,10 @@ fn run_contradictory_state(
         fixture_phase: state.phase,
         stop_completed_within_limit: stop,
     })
+}
+
+fn decode_verification_results(results: &Value) -> Option<[bool; 2]> {
+    <[bool; 2]>::deserialize(results).ok()
 }
 
 fn stop_and_record(
@@ -2486,6 +2488,29 @@ mod tests {
             std::process::id(),
             unix_ns().unwrap()
         ))
+    }
+
+    #[test]
+    fn contradictory_state_requires_exactly_two_boolean_results() {
+        use serde_json::json;
+
+        assert_eq!(
+            super::decode_verification_results(&json!([true, false])),
+            Some([true, false])
+        );
+        for malformed in [
+            json!([true, "invalid", false]),
+            json!([true, "invalid"]),
+            json!([true]),
+            json!([true, false, true]),
+            json!(null),
+        ] {
+            assert_eq!(
+                super::decode_verification_results(&malformed),
+                None,
+                "{malformed}"
+            );
+        }
     }
 
     #[test]
