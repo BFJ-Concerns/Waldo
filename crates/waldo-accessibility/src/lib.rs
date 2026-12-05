@@ -1,6 +1,7 @@
 //! Focused-window AT-SPI observation and deterministic element actions.
 
 mod focused_field;
+mod introspection;
 mod paste;
 mod text_entry;
 
@@ -27,6 +28,8 @@ use zbus::blocking::{Connection, Proxy, connection::Builder as ConnectionBuilder
 
 use crate::x11_owner::X11Owner;
 
+#[cfg(test)]
+mod read_tests;
 mod x11_owner;
 
 const MAX_NODES: usize = 256;
@@ -324,14 +327,18 @@ impl AccessibilityBackend {
         )?;
         let accessible =
             proxy(&connection, &key, ACCESSIBLE).map_err(ActionExecutionFailure::not_executed)?;
-        confirm_resolved(accessible.call::<_, _, String>("GetRoleName", &()))
-            .map_err(ActionExecutionFailure::not_executed)?;
-        let interfaces: InterfaceSet = accessible.call("GetInterfaces", &()).map_err(|error| {
-            ActionExecutionFailure::not_executed(ProtocolError::backend_failure(
-                format!("read accessibility interfaces before action: {error}"),
-                true,
-            ))
-        })?;
+        confirm_resolved(required(
+            &accessible,
+            accessible.call::<_, _, String>("GetRoleName", &()),
+            "confirm accessibility element before action",
+        ))
+        .map_err(ActionExecutionFailure::not_executed)?;
+        let interfaces: InterfaceSet = confirm_resolved(required(
+            &accessible,
+            accessible.call("GetInterfaces", &()),
+            "read accessibility interfaces before action",
+        ))
+        .map_err(ActionExecutionFailure::not_executed)?;
 
         match operation {
             AccessibilityOperation::Invoke { action } => {
@@ -1066,7 +1073,7 @@ impl Search {
 /// from at most [`MAX_TOP_LEVELS`] attempted reads, whether they succeed or
 /// not. An application or window that cannot be read, or that has gone, is
 /// counted in `search` and passed over, leaving the caller to judge what
-/// the gap hides; a failure of the bus is an error.
+/// the gap hides.
 fn top_levels(
     source: &dyn AccessibilitySource,
     application_roots: Vec<ObjectKey>,
@@ -1266,17 +1273,18 @@ fn registry_children(connection: &Connection) -> Result<Vec<ObjectRefOwned>, Pro
 /// The process behind an AT-SPI application's bus connection; `None` when
 /// the connection has gone.
 fn peer_pid(connection: &Connection, name: &str) -> Result<Option<u32>, ProtocolError> {
+    let bus = Proxy::new(
+        connection,
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+    )
+    .map_err(|error| {
+        ProtocolError::backend_failure(format!("open AT-SPI D-Bus proxy: {error}"), false)
+    })?;
     required(
-        Proxy::new(
-            connection,
-            "org.freedesktop.DBus",
-            "/org/freedesktop/DBus",
-            "org.freedesktop.DBus",
-        )
-        .map_err(|error| {
-            ProtocolError::backend_failure(format!("open AT-SPI D-Bus proxy: {error}"), false)
-        })?
-        .call("GetConnectionUnixProcessID", &(name)),
+        &bus,
+        bus.call("GetConnectionUnixProcessID", &(name)),
         "resolve AT-SPI peer process",
     )
     .or_gone()
@@ -1315,16 +1323,7 @@ fn dbus_error_name(error: &zbus::Error) -> Option<String> {
     }
 }
 
-/// The message a failed call carries, when it carries one.
-fn dbus_error_message(error: &zbus::Error) -> Option<String> {
-    match error {
-        zbus::Error::MethodError(_, message, _) => message.clone(),
-        zbus::Error::FDO(error) => Some(zbus::DBusError::description(error.as_ref())?.to_owned()),
-        _ => None,
-    }
-}
-
-fn object_gone(error: &zbus::Error) -> bool {
+fn reports_gone(error: &zbus::Error) -> bool {
     matches!(
         dbus_error_name(error).as_deref(),
         Some(
@@ -1332,72 +1331,98 @@ fn object_gone(error: &zbus::Error) -> bool {
                 | "org.freedesktop.DBus.Error.UnknownObject"
                 | "org.freedesktop.DBus.Error.NameHasNoOwner"
         )
-    ) || path_unregistered(error)
+    )
 }
 
-/// GLib's D-Bus answers a call on an object path nothing is registered at,
-/// as a GTK application's removed widget is, with `UnknownMethod` and this
-/// message, where other implementations answer `UnknownObject`.
-fn path_unregistered(error: &zbus::Error) -> bool {
-    dbus_error_name(error).as_deref() == Some("org.freedesktop.DBus.Error.UnknownMethod")
-        && dbus_error_message(error)
-            .is_some_and(|message| message.starts_with("Object does not exist at path"))
+/// Whether the path holds an object. An unregistered GDBus path returns
+/// an introspection node without interfaces, including when the path is
+/// an ancestor of objects. An invalid document or an inconclusive probe
+/// leaves existence unknown.
+fn path_registered(result: zbus::fdo::Result<String>) -> Option<bool> {
+    let xml = match result {
+        Ok(xml) => xml,
+        Err(error) => return reports_gone(&error.into()).then_some(false),
+    };
+    introspection::root_has_interfaces(&xml)
 }
 
-/// The object exists but does not offer the method asked for.
-fn not_offered(error: &zbus::Error) -> bool {
-    !path_unregistered(error)
-        && (is_not_supported(error)
+/// A required read can fail because its object went away or because the
+/// backend failed. An optional read can also be absent on a live object.
+fn read_value<T>(
+    result: Result<T, zbus::Error>,
+    operation: &str,
+    may_be_absent: bool,
+    probe: impl FnOnce() -> Option<bool>,
+) -> Result<Option<T>, ReadError> {
+    let error = match result {
+        Ok(value) => return Ok(Some(value)),
+        Err(error) => error,
+    };
+    if reports_gone(&error) {
+        return Err(ReadError::Gone);
+    }
+    let name = dbus_error_name(&error);
+    if name.as_deref() == Some("org.freedesktop.DBus.Error.UnknownMethod") {
+        // GDBus uses UnknownMethod for both an unregistered path and a
+        // missing method. Probe that same path without reading the message.
+        match probe() {
+            Some(false) => return Err(ReadError::Gone),
+            Some(true) if may_be_absent => return Ok(None),
+            _ => {}
+        }
+    } else if may_be_absent
+        && (is_not_supported(&error)
             || matches!(
-                dbus_error_name(error).as_deref(),
+                name.as_deref(),
                 Some(
-                    "org.freedesktop.DBus.Error.UnknownMethod"
-                        | "org.freedesktop.DBus.Error.UnknownInterface"
+                    "org.freedesktop.DBus.Error.UnknownInterface"
                         | "org.freedesktop.DBus.Error.UnknownProperty"
                 )
             ))
+    {
+        return Ok(None);
+    }
+    Err(ReadError::Failed(ProtocolError::backend_failure(
+        format!("{operation}: {error}"),
+        true,
+    )))
 }
 
-/// The object exists but does not offer the property asked for. GLib's
-/// D-Bus answers a read of a property it does not have with `InvalidArgs`,
-/// so here, and only here, that error means absence rather than a call the
-/// object refused.
-fn property_not_offered(error: &zbus::Error) -> bool {
-    not_offered(error)
-        || dbus_error_name(error).as_deref() == Some("org.freedesktop.DBus.Error.InvalidArgs")
+fn required<T>(
+    object: &Proxy<'_>,
+    result: Result<T, zbus::Error>,
+    operation: &str,
+) -> Result<T, ReadError> {
+    read_value(result, operation, false, || {
+        path_registered(object.introspect())
+    })
+    .map(|value| value.expect("required reads return a value or an error"))
 }
 
-/// A value the object must provide.
-fn required<T>(result: Result<T, zbus::Error>, operation: &str) -> Result<T, ReadError> {
-    result.map_err(|error| {
-        if object_gone(&error) {
-            ReadError::Gone
-        } else {
-            ReadError::Failed(ProtocolError::backend_failure(
-                format!("{operation}: {error}"),
-                true,
-            ))
-        }
+fn optional<T>(
+    object: &Proxy<'_>,
+    result: Result<T, zbus::Error>,
+    operation: &str,
+) -> Result<Option<T>, ReadError> {
+    read_value(result, operation, true, || {
+        path_registered(object.introspect())
     })
 }
 
-/// A value the object may not offer: absent then, rather than an error.
-fn optional<T>(result: Result<T, zbus::Error>, operation: &str) -> Result<Option<T>, ReadError> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(error) if not_offered(&error) => Ok(None),
-        Err(error) => required(Err(error), operation),
-    }
-}
-
-/// A property the object may not have: absent then, rather than an error.
+/// GLib returns InvalidArgs for an absent property.
 fn optional_property<T>(
+    object: &Proxy<'_>,
     result: Result<T, zbus::Error>,
     operation: &str,
 ) -> Result<Option<T>, ReadError> {
     match result {
-        Err(error) if property_not_offered(&error) => Ok(None),
-        result => optional(result, operation),
+        Err(error)
+            if dbus_error_name(&error).as_deref()
+                == Some("org.freedesktop.DBus.Error.InvalidArgs") =>
+        {
+            Ok(None)
+        }
+        result => optional(object, result, operation),
     }
 }
 
@@ -1409,6 +1434,7 @@ impl From<ProtocolError> for ReadError {
 
 fn read_states(accessible: &Proxy<'_>) -> Result<StateSet, ReadError> {
     required(
+        accessible,
         accessible.call("GetState", &()),
         "read accessibility states",
     )
@@ -1433,6 +1459,7 @@ pub fn require_known_state(name: &str) -> Result<(), ProtocolError> {
 fn read_node(connection: &Connection, key: &ObjectKey) -> Result<RawNode, ReadError> {
     let accessible = proxy(connection, key, ACCESSIBLE)?;
     let interfaces: InterfaceSet = required(
+        &accessible,
         accessible.call("GetInterfaces", &()),
         "read accessibility interfaces",
     )?;
@@ -1443,25 +1470,33 @@ fn read_node(connection: &Connection, key: &ObjectKey) -> Result<RawNode, ReadEr
         .map(|state| state.to_static_str().to_owned())
         .collect();
     let children: Vec<ObjectRefOwned> = optional(
+        &accessible,
         accessible.call("GetChildren", &()),
         "read accessibility children",
     )?
     .unwrap_or_default();
     let children = children.iter().filter_map(object_key).collect();
     let role = optional(
+        &accessible,
         accessible.call("GetRoleName", &()),
         "read accessibility role",
     )?
     .unwrap_or_else(|| "unknown".into());
-    let name = optional_property(accessible.get_property("Name"), "read accessibility name")?
-        .and_then(non_empty);
+    let name = optional_property(
+        &accessible,
+        accessible.get_property("Name"),
+        "read accessibility name",
+    )?
+    .and_then(non_empty);
     let accessible_id = optional_property(
+        &accessible,
         accessible.get_property("AccessibleId"),
         "read accessibility identity",
     )?
     .and_then(non_empty);
     let bounds = if interfaces.contains(Interface::Component) {
         optional(
+            &accessible,
             proxy(connection, key, COMPONENT)?
                 .call::<_, _, (i32, i32, i32, i32)>("GetExtents", &CoordType::Window),
             "read accessibility bounds",
@@ -1481,6 +1516,7 @@ fn read_node(connection: &Connection, key: &ObjectKey) -> Result<RawNode, ReadEr
     });
     let text = if interfaces.contains(Interface::Text) {
         optional(
+            &accessible,
             proxy(connection, key, TEXT)?
                 .call::<_, _, String>("GetText", &(0_i32, MAX_TEXT_CHARACTERS as i32)),
             "read accessibility text",
@@ -1494,6 +1530,7 @@ fn read_node(connection: &Connection, key: &ObjectKey) -> Result<RawNode, ReadEr
     .map(|text| text.chars().take(MAX_TEXT_CHARACTERS).collect());
     let value = if interfaces.contains(Interface::Value) {
         optional_property(
+            &accessible,
             proxy(connection, key, VALUE)?.get_property::<f64>("CurrentValue"),
             "read accessibility value",
         )?
@@ -1503,6 +1540,7 @@ fn read_node(connection: &Connection, key: &ObjectKey) -> Result<RawNode, ReadEr
     };
     let actions = if interfaces.contains(Interface::Action) {
         optional(
+            &accessible,
             proxy(connection, key, ACTION)?.call::<_, _, Vec<AtspiAction>>("GetActions", &()),
             "read accessibility actions",
         )?
@@ -1530,12 +1568,14 @@ fn read_focus_node(connection: &Connection, key: &ObjectKey) -> Result<FocusNode
     let accessible = proxy(connection, key, ACCESSIBLE)?;
     let focused = read_states(&accessible)?.contains(atspi_common::State::Focused);
     let children: Vec<ObjectRefOwned> = optional(
+        &accessible,
         accessible.call("GetChildren", &()),
         "read accessibility children",
     )?
     .unwrap_or_default();
     let accessible_id = if focused {
         optional_property(
+            &accessible,
             accessible.get_property("AccessibleId"),
             "read accessibility identity",
         )?
@@ -1560,6 +1600,7 @@ fn object_matches_observed_identity(
 ) -> Result<bool, ProtocolError> {
     let accessible = proxy(connection, key, ACCESSIBLE)?;
     if required(
+        &accessible,
         accessible.call::<_, _, String>("GetRoleName", &()),
         "resolve accessibility element",
     )
@@ -1572,6 +1613,7 @@ fn object_matches_observed_identity(
         return Ok(true);
     };
     let actual = match optional_property(
+        &accessible,
         accessible.get_property::<String>("AccessibleId"),
         "read accessibility identity",
     )
@@ -1649,6 +1691,7 @@ fn find_unique_accessible_id(
         let accessible = proxy(connection, &key, ACCESSIBLE)?;
         // An element that vanished during the walk holds no identity.
         let Some(candidate) = optional_property(
+            &accessible,
             accessible.get_property::<String>("AccessibleId"),
             "read accessibility identity",
         )
@@ -1663,6 +1706,7 @@ fn find_unique_accessible_id(
             matched = Some(key.clone());
         }
         let Some(children) = optional(
+            &accessible,
             accessible.call::<_, _, Vec<ObjectRefOwned>>("GetChildren", &()),
             "read accessibility children",
         )
@@ -1778,11 +1822,11 @@ fn action_error(operation: &str, error: zbus::Error) -> ActionExecutionFailure {
     )
 }
 
-/// The last read before acting on a resolved element: only an object that
-/// has gone makes the target stale; any other failure is the backend's.
-fn confirm_resolved<T>(result: Result<T, zbus::Error>) -> Result<(), ProtocolError> {
-    match required(result, "confirm accessibility element before action") {
-        Ok(_) => Ok(()),
+/// Classifies a pre-action read. A vanished object makes the target stale.
+/// Other read failures retain their original backend error.
+fn confirm_resolved<T>(result: Result<T, ReadError>) -> Result<T, ProtocolError> {
+    match result {
+        Ok(value) => Ok(value),
         Err(ReadError::Gone) => Err(stale_target("accessibility element no longer resolves")),
         Err(ReadError::Failed(error)) => Err(error),
     }
@@ -1850,12 +1894,18 @@ mod tests {
 
     #[test]
     fn only_a_gone_object_makes_the_final_resolution_read_stale() {
-        let gone: Result<(), zbus::Error> = Err(zbus::Error::FDO(Box::new(
-            zbus::fdo::Error::UnknownObject("gone".into()),
-        )));
-        let failed: Result<(), zbus::Error> = Err(zbus::Error::FDO(Box::new(
-            zbus::fdo::Error::Timeout("application did not answer".into()),
-        )));
+        let required = |error| {
+            super::read_value::<()>(
+                Err(zbus::Error::FDO(Box::new(error))),
+                "confirm accessibility element before action",
+                false,
+                || panic!("only UnknownMethod needs a probe"),
+            )
+        };
+        let gone = required(zbus::fdo::Error::UnknownObject("gone".into()));
+        let failed = required(zbus::fdo::Error::Timeout(
+            "application did not answer".into(),
+        ));
 
         assert_eq!(
             super::confirm_resolved(gone).unwrap_err().code,
@@ -1863,11 +1913,7 @@ mod tests {
         );
         let error = super::confirm_resolved(failed).unwrap_err();
         assert_eq!(error.code, waldo_protocol::ErrorCode::BackendFailure);
-        assert!(
-            error.message.contains("application did not answer"),
-            "{}",
-            error.message
-        );
+        assert!(error.message.contains("application did not answer"));
         assert!(super::confirm_resolved(Ok(())).is_ok());
     }
 
@@ -2000,60 +2046,53 @@ mod tests {
     }
 
     #[test]
-    fn an_object_glib_no_longer_registers_is_gone_not_lacking_a_method() {
-        let unregistered = zbus::Error::FDO(Box::new(zbus::fdo::Error::UnknownMethod(
-            "Object does not exist at path \u{201c}/org/a11y/atspi/accessible/7\u{201d}".into(),
-        )));
-        let lacking = zbus::Error::FDO(Box::new(zbus::fdo::Error::UnknownMethod(
-            "No such method \u{201c}GetRoleName\u{201d}".into(),
-        )));
-
-        assert!(super::object_gone(&unregistered));
-        assert!(!super::not_offered(&unregistered));
-        assert!(matches!(
-            super::optional::<String>(Err(unregistered), "read accessibility text"),
-            Err(super::ReadError::Gone)
-        ));
-        assert!(!super::object_gone(&lacking));
-        assert!(super::not_offered(&lacking));
-    }
-
-    #[test]
-    fn an_unregistered_object_reported_as_a_method_error_is_gone_too() {
-        // A D-Bus error reply reaches Waldo as zbus's generic method error
-        // or as its FDO error, depending on the call, with the same name
-        // and message.
+    fn unknown_method_checks_the_path_without_reading_the_error_message() {
         let reply = zbus::message::Message::method_call("/", "GetRoleName")
             .unwrap()
             .build(&())
             .unwrap();
-        let unregistered = zbus::Error::MethodError(
-            "org.freedesktop.DBus.Error.UnknownMethod"
-                .try_into()
-                .unwrap(),
-            Some(
-                "Object does not exist at path \u{201c}/org/a11y/atspi/accessible/7\u{201d}".into(),
+        let cases = [
+            zbus::Error::FDO(Box::new(zbus::fdo::Error::UnknownMethod(
+                "L’objet n’existe pas à l’emplacement indiqué".into(),
+            ))),
+            zbus::Error::MethodError(
+                "org.freedesktop.DBus.Error.UnknownMethod"
+                    .try_into()
+                    .unwrap(),
+                None,
+                reply,
             ),
-            reply,
-        );
-
-        assert!(super::object_gone(&unregistered));
-        assert!(!super::not_offered(&unregistered));
-    }
-
-    #[test]
-    fn invalid_arguments_mean_absence_only_for_a_property_read() {
-        let invalid = zbus::Error::FDO(Box::new(zbus::fdo::Error::InvalidArgs(
-            "No such property \"AccessibleId\"".into(),
-        )));
-
-        assert!(super::property_not_offered(&invalid));
-        assert!(!super::not_offered(&invalid));
-        let refused: Result<String, _> = Err(invalid);
-        assert!(matches!(
-            super::optional(refused, "read accessibility text"),
-            Err(super::ReadError::Failed(_))
-        ));
+        ];
+        for error in cases {
+            let read = |xml: &str, optional| {
+                super::read_value::<String>(
+                    Err(error.clone()),
+                    "read accessibility role",
+                    optional,
+                    || super::path_registered(Ok(xml.to_owned())),
+                )
+            };
+            let empty = "<node><node name='child'/></node>";
+            assert!(matches!(read(empty, true), Err(ReadError::Gone)));
+            assert_eq!(
+                super::confirm_resolved(read(empty, false))
+                    .unwrap_err()
+                    .code,
+                waldo_protocol::ErrorCode::StaleAccessibilityTarget,
+            );
+            let live = "<node><interface name='org.a11y.atspi.Accessible'/></node>";
+            assert!(matches!(read(live, true), Ok(None)));
+            assert!(matches!(read(live, false), Err(ReadError::Failed(_))));
+            for invalid in ["<", "<html/>", "<node></node><node/>"] {
+                assert!(matches!(read(invalid, true), Err(ReadError::Failed(_))));
+            }
+            assert!(matches!(
+                super::read_value::<String>(Err(error), "read accessibility role", true, || {
+                    super::path_registered(Err(zbus::fdo::Error::Timeout("timeout".into())))
+                },),
+                Err(ReadError::Failed(_)),
+            ));
+        }
     }
 
     /// A desktop's accessibility bus and X server as a snapshot reads them,
@@ -2524,12 +2563,24 @@ mod tests {
             "none of the accessible windows of process 42 is shown to be the observed window",
         );
 
-        // With every size known, the unnamed window of the window's size is
-        // taken, and a window named otherwise never is.
-        let mut known = FakeDesktop::new();
-        known.application(":1.1", Some(42), &[("", large), ("Preferences", small)]);
-        known.unname(":1.1", 0);
-        assert_eq!(taken_window(&known, &window("Document")), "/window/0");
+        // Only a window whose title fits or is absent can compete by size.
+        let competing = |unnamed| {
+            let mut desktop = desktop(["", "Preferences"]);
+            desktop.unname(":1.1", 0);
+            if unnamed {
+                desktop.unname(":1.1", 1);
+            }
+            desktop
+        };
+        assert_not_found(
+            &snapshot_of(&competing(true), &window("Document")),
+            "none of the accessible windows of process 42 is shown to be the observed window",
+        );
+        assert_eq!(
+            taken_window(&competing(false), &window("Document")),
+            "/window/0"
+        );
+
         let mut named = FakeDesktop::new();
         named.application(
             ":1.1",
