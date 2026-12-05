@@ -2857,7 +2857,39 @@ async fn final_wait_reports_its_receipt_and_explicit_verification_still_runs() {
 
 #[tokio::test]
 async fn a_refused_pointer_action_returns_one_fresh_observation_without_stop() {
-    struct RefusePath;
+    #[derive(Default)]
+    struct RefusePath {
+        captures: AtomicUsize,
+        refused: AtomicBool,
+    }
+
+    impl ScreenCapturer for RefusePath {
+        fn available(&self) -> bool {
+            true
+        }
+
+        fn capture_output(&self, output: &str) -> Result<Capture, CaptureError> {
+            self.captures.fetch_add(1, Ordering::SeqCst);
+            let mut capture = FixedCapturer.capture_output(output)?;
+            capture.png = if self.refused.load(Ordering::SeqCst) {
+                b"after refusal".to_vec()
+            } else {
+                b"before refusal".to_vec()
+            };
+            Ok(capture)
+        }
+
+        fn capture_region(
+            &self,
+            output: &str,
+            _x: i32,
+            _y: i32,
+            _width: i32,
+            _height: i32,
+        ) -> Result<Capture, CaptureError> {
+            self.capture_output(output)
+        }
+    }
 
     impl ActionExecutor for RefusePath {
         fn execute(
@@ -2866,6 +2898,7 @@ async fn a_refused_pointer_action_returns_one_fresh_observation_without_stop() {
             _cancellation: &ExecutionToken,
         ) -> Result<ActionExecution, ActionExecutionFailure> {
             if matches!(action, Action::PointerPath { .. }) {
+                self.refused.store(true, Ordering::SeqCst);
                 return Err(ActionExecutionFailure::not_executed(
                     ProtocolError::invalid_request(
                         "a pointer drag cannot cross an output boundary",
@@ -2877,15 +2910,13 @@ async fn a_refused_pointer_action_returns_one_fresh_observation_without_stop() {
     }
 
     let path = test_socket();
-    let captures = Arc::new(AtomicUsize::new(0));
+    let fixture = Arc::new(RefusePath::default());
     let service = ControllerService::bind_with_all_backends(
         &path,
         Duration::from_secs(30),
         Arc::new(FixedInspector),
-        Arc::new(CountingCapturer {
-            calls: Arc::clone(&captures),
-        }),
-        Arc::new(RefusePath),
+        fixture.clone(),
+        fixture.clone(),
     )
     .unwrap();
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -2940,13 +2971,13 @@ async fn a_refused_pointer_action_returns_one_fresh_observation_without_stop() {
         .expect("refusal must return an observation");
     assert_eq!(
         BASE64.decode(&observation.image.data_base64).unwrap(),
-        b"capture 3",
+        b"after refusal",
         "the returned image must be the post-action frame"
     );
     assert_eq!(result.completion_evidence.frames_compared, Some(0));
     assert!(!result.completion_evidence.settle_deadline_reached);
     // One Observe and one post-action observation, each with and without the cursor.
-    assert_eq!(captures.load(Ordering::SeqCst), 4);
+    assert_eq!(fixture.captures.load(Ordering::SeqCst), 4);
 
     drop(stream);
     shutdown_tx.send(()).unwrap();
