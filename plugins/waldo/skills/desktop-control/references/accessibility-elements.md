@@ -55,9 +55,10 @@ where it has no name, and then reach it in either of two ways:
   drawn.
 
 A single element with no `bounds`, under no such limitation, lies outside
-the captured frame or was given no extent by its application. Where you
-cannot find it in the frame, bring it into one before any action on it:
-scroll to it, or observe a source that includes it.
+the captured frame, or its application reports no position or size for
+it, which an element in plain view can lack too. Find it in the frame as
+above. Where you cannot find it in the frame, bring it into one before any
+action on it: scroll to it, or observe a source that includes it.
 
 ## A window whose elements were not read
 

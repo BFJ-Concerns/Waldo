@@ -87,7 +87,9 @@ path. In applying the rules `SKILL.md` gives:
 - **Settings and logins.** The application starts as on a first run, then
   with whatever earlier launches into the desktop left in the home. Waldo
   also gives the program the desktop's own display, compositor and session
-  bus, removes the variables that would reach another session's, and
+  bus, removes the variables that would reach another session's, sets
+  `XDG_RUNTIME_DIR` to a directory of the desktop's own, where the program
+  finds none of the sockets the operator's session keeps in its own, and
   removes `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME` and
   `XDG_STATE_HOME`. Every other variable your shell exports reaches the
   program unchanged. One naming the application's own profile or

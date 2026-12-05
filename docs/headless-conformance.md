@@ -12,7 +12,7 @@ command runs the campaign in a container that brings them.
 ## One command, in a container
 
 The host needs Docker, Git, Python 3 and the Rust toolchain with the
-native build prerequisites described in [Development](development.md).
+native build prerequisites described in [Building and testing Waldo](development.md).
 As the user who owns the checkout, not as root, run from the root of a
 clean, committed Git checkout:
 

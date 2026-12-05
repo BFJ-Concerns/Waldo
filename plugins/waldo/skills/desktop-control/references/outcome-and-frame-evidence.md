@@ -134,9 +134,11 @@ actions before the one that stopped the batch ran, and that one may have
 run too where its receipt is `indeterminate`, so the image can show their
 effect complete, part way or not yet begun, and nothing in the frame
 evidence says which. Only where the batch stopped at its first action,
-with a `failed` receipt, has the batch sent nothing, and the image then
-shows the desktop as it stood when the action was refused. In every other
-case Observe again, and plan the next batch from that observation.
+with a `failed` receipt, has the batch sent nothing. Waldo takes the
+frame once that refusal has come back, so the image then shows the desktop
+just after the action was refused, and the next batch can be planned from
+it. In every other case Observe again, and plan the next batch from that
+observation.
 
 ## `frame_changed` predicates
 

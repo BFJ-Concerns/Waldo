@@ -86,9 +86,13 @@ and when a handle serves better than a pointer position.
   the guard leaving the new contents in place. One guard exists per
   driving session: a second `clipboard_preserve` while one is active is
   refused, and a batch that preserved without restoring or keeping
-  leaves the guard for the next batch to restore or keep. What Waldo puts
-  back lasts as long as `references/clipboard-paste.md` says a restored
-  clipboard does.
+  leaves the guard for the next batch to restore or keep. A guard still
+  held when the lease ends, as at a Stop, is restored then: Waldo puts its
+  snapshot back over whatever the clipboard holds, without checking whose
+  it is, so contents another program put there since are replaced. Send
+  `clipboard_keep` before the lease ends where they are to stay. What
+  Waldo puts back lasts as long as `references/clipboard-paste.md` says a
+  restored clipboard does.
 
 ## Capture
 
