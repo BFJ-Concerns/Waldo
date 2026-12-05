@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    io::{self, BufRead, BufReader, Write},
+    io::BufReader,
     os::unix::net::UnixStream,
     path::Path,
     time::{Duration, Instant},
@@ -13,7 +13,7 @@ use waldo_protocol::{
     WindowId, WindowState, WorkspaceState,
 };
 
-use crate::{InspectionError, convert, wayland_registry};
+use crate::{InspectionError, convert, ipc, wayland_registry};
 
 const INSPECTION_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -238,67 +238,9 @@ impl InspectSocket {
     }
 
     fn send(&mut self, request: Request) -> Result<Response, InspectionError> {
-        let mut message = serde_json::to_vec(&request).map_err(io::Error::from)?;
-        message.push(b'\n');
-        let mut pending = message.as_slice();
-        while !pending.is_empty() {
-            let stream = self.stream.get_mut();
-            stream.set_write_timeout(Some(remaining(self.deadline)?))?;
-            match stream.write(pending) {
-                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
-                Ok(count) => pending = &pending[count..],
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(reply_io(error).into()),
-            }
-        }
-
-        let mut reply = Vec::new();
-        loop {
-            self.stream
-                .get_ref()
-                .set_read_timeout(Some(remaining(self.deadline)?))?;
-            let bytes = match self.stream.fill_buf() {
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                result => result.map_err(reply_io)?,
-            };
-            if bytes.is_empty() {
-                break;
-            }
-            let newline = bytes.iter().position(|byte| *byte == b'\n');
-            let length = newline.map_or(bytes.len(), |end| end + 1);
-            if reply.len() + length > 1024 * 1024 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Niri inspection reply exceeds 1 MiB",
-                )
-                .into());
-            }
-            reply.extend_from_slice(&bytes[..length]);
-            self.stream.consume(length);
-            if newline.is_some() {
-                break;
-            }
-        }
-        let response: niri_ipc::Reply = serde_json::from_slice(&reply).map_err(io::Error::from)?;
-        response.map_err(InspectionError::NiriReply)
-    }
-}
-
-fn remaining(deadline: Instant) -> io::Result<Duration> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err(reply_io(io::ErrorKind::TimedOut.into()));
-    }
-    Ok(remaining)
-}
-
-fn reply_io(error: io::Error) -> io::Error {
-    match error.kind() {
-        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => io::Error::new(
-            io::ErrorKind::TimedOut,
-            "Niri inspection reply deadline elapsed",
-        ),
-        _ => error,
+        let message = ipc::encode_request(&request)?;
+        ipc::write_request(self.stream.get_mut(), &message, self.deadline)?;
+        ipc::read_reply(&mut self.stream, self.deadline)?.map_err(InspectionError::NiriReply)
     }
 }
 
@@ -417,6 +359,8 @@ mod capability_tests {
 
 #[cfg(test)]
 mod ipc_tests {
+    use std::io::{self, Write};
+
     use super::*;
 
     #[test]
