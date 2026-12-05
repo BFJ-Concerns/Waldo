@@ -3,13 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use waldo_controller::ExecutionToken;
 use waldo_protocol::{InputState, ProtocolError};
 
-use crate::{
-    check_cancellation,
-    keymap::{KeySequence, KeyStroke},
-};
+use crate::keymap::{KeySequence, KeyStroke};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum KeyboardTransition {
@@ -87,7 +83,7 @@ impl KeyboardModel {
     pub(crate) fn plan(
         &mut self,
         prepared: PreparedKeyboardAction,
-        cancellation: Option<&ExecutionToken>,
+        mut check_stopped: impl FnMut() -> Result<(), ProtocolError>,
     ) -> Result<Vec<KeyboardTransition>, ProtocolError> {
         // A Stop is looked for at each key, chord key and stroke as it is
         // planned, so one that arrives partway ends the plan there.
@@ -116,14 +112,14 @@ impl KeyboardModel {
         }
         match prepared {
             PreparedKeyboardAction::Key { keycode, state } => {
-                check_cancellation(cancellation)?;
+                check_stopped()?;
                 self.push_key(&mut transitions, keycode, state);
             }
             PreparedKeyboardAction::Chord(keycodes) => {
                 let mut seen = self.held_keys.clone();
                 let mut pressed = Vec::new();
                 for keycode in keycodes {
-                    check_cancellation(cancellation)?;
+                    check_stopped()?;
                     if seen.insert(keycode) {
                         pressed.push(keycode);
                     }
@@ -137,15 +133,29 @@ impl KeyboardModel {
                 }
             }
             PreparedKeyboardAction::Text(sequences) => {
-                for stroke in sequences.into_iter().flatten() {
-                    check_cancellation(cancellation)?;
-                    for held in &stroke.held {
-                        self.push_key(&mut transitions, *held, InputState::Pressed);
-                    }
-                    self.push_key(&mut transitions, stroke.keycode, InputState::Pressed);
-                    self.push_key(&mut transitions, stroke.keycode, InputState::Released);
-                    for held in stroke.held.iter().rev() {
-                        self.push_key(&mut transitions, *held, InputState::Released);
+                let mut shift_held = false;
+                for (index, sequence) in sequences.iter().enumerate() {
+                    // Compose sequences get their own complete strokes.
+                    let keep_shift = matches!(
+                        (sequence.as_slice(), sequences.get(index + 1).map(Vec::as_slice)),
+                        ([stroke], Some([next]))
+                            if stroke.can_share_shift && next.can_share_shift && stroke.held == next.held
+                    );
+                    for stroke in sequence {
+                        check_stopped()?;
+                        if !shift_held {
+                            for &held in &stroke.held {
+                                self.push_key(&mut transitions, held, InputState::Pressed);
+                            }
+                        }
+                        self.push_key(&mut transitions, stroke.keycode, InputState::Pressed);
+                        self.push_key(&mut transitions, stroke.keycode, InputState::Released);
+                        if !keep_shift {
+                            for &held in stroke.held.iter().rev() {
+                                self.push_key(&mut transitions, held, InputState::Released);
+                            }
+                        }
+                        shift_held = keep_shift;
                     }
                 }
             }
@@ -277,7 +287,7 @@ mod tests {
                     keycode: a,
                     state: InputState::Pressed,
                 },
-                None,
+                || Ok(()),
             )
             .unwrap();
         assert_eq!(transitions, vec![modifiers(0, 0, 1), pressed(a)]);
@@ -288,7 +298,7 @@ mod tests {
                     keycode: a,
                     state: InputState::Released,
                 },
-                None,
+                || Ok(()),
             )
             .unwrap();
         assert_eq!(again, vec![released(a)]);
@@ -299,7 +309,7 @@ mod tests {
                     keycode: a,
                     state: InputState::Pressed,
                 },
-                None,
+                || Ok(()),
             )
             .unwrap();
         assert_eq!(switched[0], modifiers(0, 0, 0));
@@ -314,7 +324,7 @@ mod tests {
         let shift_mask = keymap.modifiers_by_keycode[&shift];
         let at = named(&keymap, xkb::Keysym::from_char('@').raw());
         let transitions = model
-            .plan(PreparedKeyboardAction::Chord(vec![at, shift]), None)
+            .plan(PreparedKeyboardAction::Chord(vec![at, shift]), || Ok(()))
             .unwrap();
         assert_eq!(
             transitions,
@@ -342,12 +352,12 @@ mod tests {
                     keycode: ctrl,
                     state: InputState::Pressed,
                 },
-                None,
+                || Ok(()),
             )
             .unwrap();
 
         let transitions = model
-            .plan(PreparedKeyboardAction::Chord(vec![a, ctrl, a]), None)
+            .plan(PreparedKeyboardAction::Chord(vec![a, ctrl, a]), || Ok(()))
             .unwrap();
         assert_eq!(transitions, vec![pressed(a), released(a)]);
         assert_eq!(model.held_keys(), vec![ctrl]);
@@ -362,11 +372,11 @@ mod tests {
                     keycode: a,
                     state: InputState::Pressed,
                 },
-                None,
+                || Ok(()),
             )
             .unwrap();
         let transitions = model
-            .plan(PreparedKeyboardAction::Chord(vec![shift, a]), None)
+            .plan(PreparedKeyboardAction::Chord(vec![shift, a]), || Ok(()))
             .unwrap();
         assert!(
             transitions
@@ -394,13 +404,15 @@ mod tests {
         let euro = vec![KeyStroke {
             keycode: four,
             held: vec![level3],
+            can_share_shift: false,
         }];
         let plain = vec![KeyStroke {
             keycode: four,
             held: Vec::new(),
+            can_share_shift: false,
         }];
         let transitions = model
-            .plan(PreparedKeyboardAction::Text(vec![euro, plain]), None)
+            .plan(PreparedKeyboardAction::Text(vec![euro, plain]), || Ok(()))
             .unwrap();
         assert_eq!(
             transitions,
@@ -430,20 +442,21 @@ mod tests {
                     keycode: a,
                     state: InputState::Pressed,
                 },
-                None,
+                || Ok(()),
             )
             .unwrap();
         let stroke = |keycode| {
             vec![KeyStroke {
                 keycode,
                 held: Vec::new(),
+                can_share_shift: false,
             }]
         };
 
         let refused = model
             .plan(
                 PreparedKeyboardAction::Text(vec![stroke(b), stroke(a)]),
-                None,
+                || Ok(()),
             )
             .unwrap_err();
         assert_eq!(refused.code, ErrorCode::UnsupportedCapability);
@@ -451,49 +464,74 @@ mod tests {
 
         // Text that needs none of the held keys goes out around them.
         let typed = model
-            .plan(PreparedKeyboardAction::Text(vec![stroke(b)]), None)
+            .plan(PreparedKeyboardAction::Text(vec![stroke(b)]), || Ok(()))
             .unwrap();
         assert_eq!(typed, vec![pressed(b), released(b)]);
         assert_eq!(model.held_keys(), vec![a]);
     }
 
-    fn stopped() -> waldo_controller::ExecutionToken {
-        let mut controller = waldo_controller::Controller::new(std::time::Duration::from_secs(30));
-        let connection = controller.connect();
-        let token = controller
-            .begin_execution(
-                controller.live_desktop(),
-                connection,
-                std::time::Duration::ZERO,
-            )
-            .unwrap()
-            .cancellation()
-            .clone();
-        token.cancel();
-        token
-    }
-
     #[test]
     fn a_stop_ends_the_plan_of_a_key_a_chord_and_text_alike() {
-        let keymap = keymap("gb");
+        let keymap = keymap("us(intl)");
         let a = named(&keymap, xkb::Keysym::from_char('a').raw());
-        let stop = stopped();
-        for prepared in [
-            PreparedKeyboardAction::Key {
-                keycode: a,
-                state: InputState::Pressed,
-            },
-            PreparedKeyboardAction::Chord(vec![a]),
-            PreparedKeyboardAction::Text(vec![vec![KeyStroke {
-                keycode: a,
-                held: Vec::new(),
-            }]]),
+        let b = named(&keymap, xkb::Keysym::from_char('b').raw());
+        let composed = text_plan(&keymap, 0, "ê");
+        assert_eq!(composed[0].len(), 2);
+        let shifted = text_plan(&keymap, 0, "AB");
+        assert!(shifted.iter().all(|sequence| matches!(
+            sequence.as_slice(), [stroke] if stroke.can_share_shift
+        )));
+        for (prepared, stop_at) in [
+            (
+                PreparedKeyboardAction::Key {
+                    keycode: a,
+                    state: InputState::Pressed,
+                },
+                1,
+            ),
+            (PreparedKeyboardAction::Chord(vec![a, b]), 1),
+            (PreparedKeyboardAction::Chord(vec![a, b]), 2),
+            (PreparedKeyboardAction::Text(composed.clone()), 1),
+            (PreparedKeyboardAction::Text(composed), 2),
+            (PreparedKeyboardAction::Text(shifted), 2),
+            (
+                PreparedKeyboardAction::Text(text_plan(&keymap, 0, "abc")),
+                1,
+            ),
+            (
+                PreparedKeyboardAction::Text(text_plan(&keymap, 0, "abc")),
+                2,
+            ),
+            (
+                PreparedKeyboardAction::Text(text_plan(&keymap, 0, "abc")),
+                3,
+            ),
         ] {
             let mut model = model(&keymap, 0);
             model.announced_group = Some(0);
-            let refused = model.plan(prepared, Some(&stop)).unwrap_err();
+            let mut controller =
+                waldo_controller::Controller::new(std::time::Duration::from_secs(30));
+            let connection = controller.connect();
+            let authority = controller
+                .begin_execution(
+                    controller.live_desktop(),
+                    connection,
+                    std::time::Duration::ZERO,
+                )
+                .unwrap();
+            let stop = authority.cancellation();
+            let mut checked = 0;
+            let refused = model
+                .plan(prepared, || {
+                    checked += 1;
+                    if checked == stop_at {
+                        stop.cancel();
+                    }
+                    crate::check_cancellation(stop)
+                })
+                .unwrap_err();
             assert_eq!(refused.code, ErrorCode::Cancelled);
-            assert!(model.held_keys().is_empty());
+            assert_eq!(checked, stop_at);
         }
     }
 
@@ -521,7 +559,7 @@ mod tests {
                     keycode: a,
                     state: InputState::Released,
                 },
-                None,
+                || Ok(()),
             )
             .unwrap();
         assert_eq!(next, vec![released(a)]);
@@ -542,12 +580,12 @@ mod tests {
         let caps = named(&keymap, xkb::keysyms::KEY_Caps_Lock);
         let lock_mask = keymap.locking_modifiers_by_keycode[&caps];
         let transitions = model
-            .plan(PreparedKeyboardAction::Chord(vec![caps]), None)
+            .plan(PreparedKeyboardAction::Chord(vec![caps]), || Ok(()))
             .unwrap();
         assert_eq!(transitions[1], modifiers(0, lock_mask, 0));
         assert!(model.has_active_modifiers());
         let refused = model
-            .plan(PreparedKeyboardAction::Text(Vec::new()), None)
+            .plan(PreparedKeyboardAction::Text(Vec::new()), || Ok(()))
             .unwrap_err();
         assert_eq!(refused.code, ErrorCode::UnsupportedCapability);
         assert_eq!(model.clear_modifier_state(), Some(modifiers(0, 0, 0)));
@@ -641,6 +679,58 @@ mod tests {
     }
 
     #[test]
+    fn shift_runs_type_exactly_through_plain_altgr_and_compose_boundaries() {
+        let keymap = keymap("gb,us(intl)");
+        for (group, text, shift_presses) in [(0, "AAa€BB", 2), (1, "AAêBB", 3)] {
+            let mut model = model(&keymap, group);
+            let transitions = model
+                .plan(
+                    PreparedKeyboardAction::Text(text_plan(&keymap, group, text)),
+                    || Ok(()),
+                )
+                .unwrap();
+            let shift = keymap.level_keys.shift.unwrap();
+            assert_eq!(
+                transitions
+                    .iter()
+                    .filter(|&&event| event == pressed(shift))
+                    .count(),
+                shift_presses,
+                "{transitions:?}"
+            );
+            assert_eq!(
+                transitions
+                    .iter()
+                    .filter(|&&event| event == released(shift))
+                    .count(),
+                shift_presses,
+                "{transitions:?}"
+            );
+            assert_eq!(Consumer::new(&keymap).consume(&transitions), text);
+            assert!(model.held_keys().is_empty());
+            assert!(!model.has_active_modifiers());
+        }
+    }
+
+    #[test]
+    fn a_state_changing_character_breaks_shift_on_both_sides() {
+        let keymap = crate::keymap::tests::with_shifted_a_action("us", "LockMods(modifiers=Mod2)");
+        let shift = keymap.level_keys.shift.unwrap();
+        let mut model = model(&keymap, 0);
+        let transitions = model
+            .plan(
+                PreparedKeyboardAction::Text(text_plan(&keymap, 0, "BAB")),
+                || Ok(()),
+            )
+            .unwrap();
+        let shift_events: Vec<_> = transitions
+            .into_iter()
+            .filter(|&event| event == pressed(shift) || event == released(shift))
+            .collect();
+        assert_eq!(shift_events, [pressed(shift), released(shift)].repeat(3));
+    }
+
+    #[test]
     fn every_typeable_character_types_back_to_itself_through_an_xkb_consumer() {
         for layouts in ["gb", "us", "de", "fr", "us(intl)"] {
             let keymap = keymap(layouts);
@@ -654,7 +744,9 @@ mod tests {
                 }
                 let mut model = model(&keymap, 0);
                 let transitions = model
-                    .plan(PreparedKeyboardAction::Text(vec![sequence.clone()]), None)
+                    .plan(PreparedKeyboardAction::Text(vec![sequence.clone()]), || {
+                        Ok(())
+                    })
                     .unwrap();
                 let typed = Consumer::new(&keymap).consume(&transitions);
                 assert_eq!(
@@ -678,7 +770,7 @@ mod tests {
             let transitions = model
                 .plan(
                     PreparedKeyboardAction::Text(text_plan(&keymap, group, text)),
-                    None,
+                    || Ok(()),
                 )
                 .unwrap();
             assert_eq!(Consumer::new(&keymap).consume(&transitions), text);
@@ -692,7 +784,7 @@ mod tests {
         let ctrl = named(&keymap, xkb::keysyms::KEY_Control_L);
         let a = named(&keymap, xkb::Keysym::from_char('a').raw());
         let transitions = model
-            .plan(PreparedKeyboardAction::Chord(vec![a, ctrl]), None)
+            .plan(PreparedKeyboardAction::Chord(vec![a, ctrl]), || Ok(()))
             .unwrap();
         let mut consumer = Consumer::new(&keymap);
         let mut control_active_at_a = None;
@@ -726,13 +818,13 @@ mod tests {
         model.announced_group = Some(0);
         let caps = named(&keymap, xkb::keysyms::KEY_Caps_Lock);
         model
-            .plan(PreparedKeyboardAction::Chord(vec![caps]), None)
+            .plan(PreparedKeyboardAction::Chord(vec![caps]), || Ok(()))
             .unwrap();
         let lock_mask = keymap.locking_modifiers_by_keycode[&caps];
         model.set_group(1);
         assert!(
             model
-                .plan(PreparedKeyboardAction::Text(Vec::new()), None)
+                .plan(PreparedKeyboardAction::Text(Vec::new()), || Ok(()))
                 .is_err()
         );
         assert_eq!(model.announced_group, Some(0));
@@ -743,7 +835,7 @@ mod tests {
                     keycode: a,
                     state: InputState::Pressed,
                 },
-                None,
+                || Ok(()),
             )
             .unwrap();
         assert_eq!(transitions[0], modifiers(0, lock_mask, 1));
