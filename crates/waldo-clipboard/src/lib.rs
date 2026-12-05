@@ -1250,7 +1250,7 @@ mod tests {
         };
         executor.restore_paste(snapshot, cancellation).unwrap_err();
 
-        controller.finish_execution(owner);
+        controller.finish_execution(owner, Duration::ZERO);
         let cleanup = controller.begin_session_cleanup(desktop, owner).unwrap();
         let limitation = executor.release_all().unwrap();
         controller.end_lease(cleanup);
@@ -1268,7 +1268,7 @@ mod tests {
         // The test compositor does not exist. The request has passed the
         // preservation checks and reached the clipboard transport.
         assert!(failure.error().message.contains("connect to Wayland"));
-        controller.finish_execution(next_owner);
+        controller.finish_execution(next_owner, Duration::ZERO);
         let cleanup = controller
             .begin_session_cleanup(desktop, next_owner)
             .unwrap();
@@ -1483,7 +1483,7 @@ mod tests {
                     .code,
                 ErrorCode::Cancelled
             );
-            controller.finish_execution(connection);
+            controller.finish_execution(connection, Duration::ZERO);
             let cleanup = controller
                 .begin_session_cleanup(session, connection)
                 .unwrap();
@@ -1559,7 +1559,7 @@ mod tests {
                 assert_eq!(data_base64, expected);
             }
             executor.execute(&write, authority.cancellation()).unwrap();
-            controller.finish_execution(next);
+            controller.finish_execution(next, Duration::ZERO);
             let cleanup = controller.begin_session_cleanup(session, next).unwrap();
             assert_eq!(executor.release_all(), None);
             controller.end_lease(cleanup);

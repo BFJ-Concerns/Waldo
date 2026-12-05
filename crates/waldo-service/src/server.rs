@@ -78,7 +78,10 @@ impl ServiceState {
     }
 
     pub async fn finish_execution(&self, connection: waldo_protocol::ConnectionId) {
-        self.controller.lock().await.finish_execution(connection);
+        self.controller
+            .lock()
+            .await
+            .finish_execution(connection, self.elapsed());
         self.execution_quiesced.notify_waiters();
     }
 
@@ -90,7 +93,7 @@ impl ServiceState {
         self.controller
             .lock()
             .await
-            .abort_execution(connection, release_lease);
+            .abort_execution(connection, release_lease, self.elapsed());
         self.execution_quiesced.notify_waiters();
     }
 
