@@ -1750,6 +1750,23 @@ pub(crate) fn observe_window_without_accessibility(
     )
 }
 
+pub(crate) fn observe_window_with_accessibility(
+    mcp: &mut McpClient,
+    window_id: &str,
+    fixture_title: &str,
+    directory: &Path,
+    label: &str,
+) -> Result<ToolObservation, Box<dyn std::error::Error>> {
+    observe_source(
+        mcp,
+        json!({"type": "window", "window_id": window_id}),
+        fixture_title,
+        directory,
+        label,
+        true,
+    )
+}
+
 pub(crate) fn observe_accessibility_transient(
     mcp: &mut McpClient,
     output_id: &str,
