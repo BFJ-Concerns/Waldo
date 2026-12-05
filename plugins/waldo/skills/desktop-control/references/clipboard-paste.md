@@ -29,9 +29,14 @@ A paste's receipt says how far the paste got:
 - `failed` means Waldo stopped before it sent the chord, and the receipt's
   error says why: the desktop has no clipboard or keyboard to paste with,
   for instance, or what the clipboard held could not be kept to put back,
-  or another program took the clipboard after Waldo read it. A program that
-  took it before the chord keeps it, and the error is `backend_failure`,
-  marked retryable. Waldo did not paste the text, so it can be sent again
+  or another program took the clipboard after Waldo read it. Where Waldo
+  has seen a program take it before the chord, that program keeps it, and
+  the error is `backend_failure`, marked retryable. Waldo's last look
+  before the chord asks the compositor nothing, so a takeover it has not
+  yet been told of is followed by the chord: the receipt is then
+  `indeterminate`, not `failed`, and the application may have pasted that
+  program's contents. After a `failed` receipt Waldo did not paste the
+  text, so it can be sent again
   once the cause is gone. The same holds when a pre-dispatch error refused
   the whole Act, which ran no route at all. Where `automatic` took the
   paste as its first route, a paste refused this way is not its answer: it
