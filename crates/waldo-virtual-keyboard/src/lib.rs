@@ -210,41 +210,31 @@ impl VirtualKeyboardExecutor {
         check_target: impl Fn() -> Result<(), ActionExecutionFailure>,
         confirm: impl FnOnce() -> Result<(), ActionExecutionFailure>,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
-        if cancellation.is_cancelled() {
-            return Err(ActionExecutionFailure::not_executed(cancelled()));
-        }
+        let token = Some(cancellation);
+        let refuse = ActionExecutionFailure::not_executed;
+        let check_stopped = || check_cancellation(token).map_err(refuse);
+        check_stopped()?;
         self.with_state(|state| {
-            state
-                .refresh_keymap()
-                .map_err(ActionExecutionFailure::not_executed)?;
-            let layout = active_group(&self.active_layout, &state.keymap)
-                .map_err(ActionExecutionFailure::not_executed)?;
+            check_stopped()?;
+            state.refresh_keymap().map_err(refuse)?;
+            check_stopped()?;
+            let layout = active_group(&self.active_layout, &state.keymap).map_err(refuse)?;
             state.group = layout.index;
             let mut model = state.model.clone();
             model.set_group(layout.index);
-            let prepared = state.prepare(action).map_err(ActionExecutionFailure::not_executed)?;
-            let transitions = model.plan(prepared).map_err(ActionExecutionFailure::not_executed)?;
-            if cancellation.is_cancelled() {
-                return Err(ActionExecutionFailure::not_executed(cancelled()));
-            }
+            let prepared = state.prepare(action, cancellation).map_err(refuse)?;
+            let transitions = model.plan(prepared, token).map_err(refuse)?;
+            check_stopped()?;
             prepare()?;
-            if cancellation.is_cancelled() {
-                return Err(ActionExecutionFailure::not_executed(cancelled()));
-            }
+            check_stopped()?;
             check_target()?;
-            if cancellation.is_cancelled() {
-                return Err(ActionExecutionFailure::not_executed(cancelled()));
-            }
+            check_stopped()?;
             let current = (self.active_layout)().map_err(ActionExecutionFailure::not_executed)?;
-            if cancellation.is_cancelled() {
-                return Err(ActionExecutionFailure::not_executed(cancelled()));
-            }
+            check_stopped()?;
             let keymap_changed = state
                 .refresh_keymap()
                 .map_err(ActionExecutionFailure::not_executed)?;
-            if cancellation.is_cancelled() {
-                return Err(ActionExecutionFailure::not_executed(cancelled()));
-            }
+            check_stopped()?;
             if keymap_changed || current != layout {
                 return Err(ActionExecutionFailure::not_executed(
                     ProtocolError::backend_failure(
@@ -254,14 +244,9 @@ impl VirtualKeyboardExecutor {
                 ));
             }
             check_target()?;
-            if cancellation.is_cancelled() {
-                return Err(ActionExecutionFailure::not_executed(cancelled()));
-            }
+            check_stopped()?;
             confirm()?;
-            if cancellation.is_cancelled() {
-                return Err(ActionExecutionFailure::not_executed(cancelled()));
-            }
-            state.emit_plan(model, transitions)
+            state.emit_plan(model, &transitions, cancellation)
         })?;
         Ok(ActionRoute::VirtualKeyboard.into())
     }
@@ -430,18 +415,39 @@ impl KeyboardState {
     fn emit_plan(
         &mut self,
         model: KeyboardModel,
-        transitions: Vec<KeyboardTransition>,
+        transitions: &[KeyboardTransition],
+        cancellation: &ExecutionToken,
     ) -> Result<(), ActionExecutionFailure> {
-        self.model = model;
-        for transition in transitions {
-            self.emit(transition);
+        if let Err(sent) = emit_until_cancelled(transitions, cancellation, |event| self.emit(event))
+        {
+            if sent == 0 {
+                return Err(ActionExecutionFailure::not_executed(cancelled()));
+            }
+            // The Wayland backend can flush as its buffer fills. Treat the
+            // queued prefix as possibly delivered and release its held keys
+            // when with_state drops the keyboard.
+            for &transition in &transitions[..sent] {
+                self.model.record_emitted(transition);
+            }
+            return Err(ActionExecutionFailure::indeterminate(
+                ActionRoute::VirtualKeyboard,
+                ProtocolError::cancelled(
+                    "the action batch was cancelled during virtual-keyboard dispatch",
+                ),
+            ));
         }
+        self.model = model;
         self.device.settle().map_err(|error| {
             ActionExecutionFailure::indeterminate(ActionRoute::VirtualKeyboard, error)
         })
     }
 
-    fn prepare(&self, action: &Action) -> Result<PreparedKeyboardAction, ProtocolError> {
+    fn prepare(
+        &self,
+        action: &Action,
+        cancellation: &ExecutionToken,
+    ) -> Result<PreparedKeyboardAction, ProtocolError> {
+        check_cancellation(Some(cancellation))?;
         match action {
             Action::Key { key, state } => Ok(PreparedKeyboardAction::Key {
                 keycode: self.resolve_key(key)?,
@@ -451,7 +457,10 @@ impl KeyboardState {
                 require_chord_keys(keys)?;
                 Ok(PreparedKeyboardAction::Chord(
                     keys.iter()
-                        .map(|key| self.resolve_key(key))
+                        .map(|key| {
+                            check_cancellation(Some(cancellation))?;
+                            self.resolve_key(key)
+                        })
                         .collect::<Result<Vec<_>, _>>()?,
                 ))
             }
@@ -464,6 +473,7 @@ impl KeyboardState {
                 Ok(PreparedKeyboardAction::Text(Self::resolve_text(
                     text,
                     self.group_table(),
+                    Some(cancellation),
                 )?))
             }
             _ => Err(ProtocolError::unsupported_capability(
@@ -487,11 +497,16 @@ impl KeyboardState {
             })
     }
 
-    fn resolve_text(text: &str, table: &GroupTable) -> Result<Vec<KeySequence>, ProtocolError> {
+    fn resolve_text(
+        text: &str,
+        table: &GroupTable,
+        cancellation: Option<&ExecutionToken>,
+    ) -> Result<Vec<KeySequence>, ProtocolError> {
         validate_text(text)?;
         let mut characters = text.chars().peekable();
         let mut sequences = Vec::with_capacity(text.chars().count());
         while let Some(mut character) = characters.next() {
+            check_cancellation(cancellation)?;
             if character == '\r' && characters.peek() == Some(&'\n') {
                 characters.next();
                 character = '\n';
@@ -530,10 +545,13 @@ impl KeyboardState {
         for keycode in self.model.held_keys() {
             let transitions = self
                 .model
-                .plan(PreparedKeyboardAction::Key {
-                    keycode,
-                    state: InputState::Released,
-                })
+                .plan(
+                    PreparedKeyboardAction::Key {
+                        keycode,
+                        state: InputState::Released,
+                    },
+                    None,
+                )
                 .expect("a key release never needs text modifiers");
             for transition in transitions {
                 self.emit(transition);
@@ -619,6 +637,31 @@ fn unsupported_layout(limitation: impl Into<String>) -> KeyboardUnavailable {
     }
 }
 
+/// Returns the number of transitions already queued if cancellation intervened.
+fn emit_until_cancelled(
+    transitions: &[KeyboardTransition],
+    cancellation: &ExecutionToken,
+    mut emit: impl FnMut(KeyboardTransition),
+) -> Result<(), usize> {
+    for (sent, &transition) in transitions.iter().enumerate() {
+        if cancellation.is_cancelled() {
+            return Err(sent);
+        }
+        emit(transition);
+    }
+    if cancellation.is_cancelled() {
+        return Err(transitions.len());
+    }
+    Ok(())
+}
+
+fn check_cancellation(cancellation: Option<&ExecutionToken>) -> Result<(), ProtocolError> {
+    if cancellation.is_some_and(ExecutionToken::is_cancelled) {
+        return Err(cancelled());
+    }
+    Ok(())
+}
+
 fn cancelled() -> ProtocolError {
     ProtocolError::cancelled("the action batch was cancelled before virtual-keyboard dispatch")
 }
@@ -669,8 +712,8 @@ mod text_limit_tests {
         let keymap = super::CompiledKeymap::from_names("evdev", "pc105", "us", "", None).unwrap();
         for character in ['\u{8}', '\u{1b}', '\u{7f}', '\u{85}'] {
             let text = format!("a{character}");
-            let error =
-                super::KeyboardState::resolve_text(&text, keymap.group(0).unwrap()).unwrap_err();
+            let error = super::KeyboardState::resolve_text(&text, keymap.group(0).unwrap(), None)
+                .unwrap_err();
             assert_eq!(error.code, waldo_protocol::ErrorCode::InvalidRequest);
             assert!(
                 error
@@ -700,6 +743,39 @@ mod text_limit_tests {
 mod release_tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn dispatch_stops_queuing_at_the_first_cancellation_checkpoint() {
+        let pressed = KeyboardTransition::Key {
+            keycode: 30,
+            state: InputState::Pressed,
+        };
+        let released = KeyboardTransition::Key {
+            keycode: 30,
+            state: InputState::Released,
+        };
+        let transitions = [pressed, released];
+        for stop_after in 0..=transitions.len() {
+            let mut controller = waldo_controller::Controller::new(Duration::from_secs(30));
+            let connection = controller.connect();
+            let authority = controller
+                .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
+                .unwrap();
+            let token = authority.cancellation();
+            if stop_after == 0 {
+                token.cancel();
+            }
+            let mut queued = Vec::new();
+            let result = emit_until_cancelled(&transitions, token, |transition| {
+                queued.push(transition);
+                if queued.len() == stop_after {
+                    token.cancel();
+                }
+            });
+            assert_eq!(result, Err(stop_after));
+            assert_eq!(queued, transitions[..stop_after]);
+        }
+    }
 
     #[test]
     #[ignore = "requires a live Niri session"]

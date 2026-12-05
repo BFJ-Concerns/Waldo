@@ -502,6 +502,11 @@ sending the action again can meet it again.
 A chord uses keys that earlier actions are holding. It presses and
 releases each remaining key once, leaving the earlier keys held.
 
+A Stop during keyboard preparation leaves the action's keys unsent.
+If Stop interrupts dispatch after keyboard events have been queued,
+the receipt is indeterminate with code `cancelled`: some events may
+already have reached the application.
+
 ## Schema majors
 
 A client names the protocol's schema major in the `hello` it opens its
