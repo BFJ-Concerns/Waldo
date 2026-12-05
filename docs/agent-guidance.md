@@ -432,7 +432,7 @@ agent needs it.
   one, and with `stale_observation` where the controller holds no such
   observation for the connection on the batch's desktop, because it was
   taken on another desktop or is no longer kept, or holds it without its
-  pixels, which only the eight newest observations keep.
+  pixels, which only the connection's eight newest observations keep.
 ## Text entry and the clipboard
 
 - **Clipboard reads.** A `clipboard_read` receipt carries the bytes it read

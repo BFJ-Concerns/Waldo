@@ -17,7 +17,8 @@ use waldo_protocol::{
 };
 
 const MAX_RETAINED_OBSERVATIONS: usize = 256;
-/// How many of the newest retained observations keep their frame's pixels.
+/// How many of each connection's newest retained observations keep their
+/// frame's pixels, whatever other connections observe.
 pub const OBSERVATIONS_WITH_PIXELS: usize = 8;
 
 /// The desktop codes one run of the controller has issued, each drawn from
@@ -91,8 +92,9 @@ pub struct ObservationGrounding {
     /// Cursor-free fingerprint used for application-state change predicates.
     pub application_frame_fingerprint: u64,
     /// The cursor-free frame's pixels, which tell a text caret's blink from a
-    /// change. Only the [`OBSERVATIONS_WITH_PIXELS`] newest retained
-    /// observations keep them; an older one holds `None`.
+    /// change. Only a connection's [`OBSERVATIONS_WITH_PIXELS`] newest
+    /// retained observations keep them, and only while it stays connected;
+    /// any other holds `None`.
     pub application_pixels: Option<FramePixels>,
 }
 
@@ -681,14 +683,29 @@ impl Controller {
                 .0;
             self.observations.remove(&oldest);
         }
-        if let Some((_, older)) = self
-            .observations
-            .iter_mut()
-            .nth_back(OBSERVATIONS_WITH_PIXELS)
-        {
-            older.grounding.application_pixels = None;
-        }
+        self.drop_pixels_beyond_the_newest(owner);
         Ok(id)
+    }
+
+    /// Drops the pixels of `owner`'s observations older than its
+    /// [`OBSERVATIONS_WITH_PIXELS`] newest, and of every observation whose
+    /// connection has gone, which nobody can name again.
+    fn drop_pixels_beyond_the_newest(&mut self, owner: ConnectionId) {
+        let mut kept = 0;
+        for observation in self.observations.values_mut().rev() {
+            if observation.grounding.application_pixels.is_none() {
+                continue;
+            }
+            let keep = if observation.owner == owner {
+                kept += 1;
+                kept <= OBSERVATIONS_WITH_PIXELS
+            } else {
+                self.connections.contains(&observation.owner)
+            };
+            if !keep {
+                observation.grounding.application_pixels = None;
+            }
+        }
     }
 
     /// Returns the facts originally attached to a retained observation.
@@ -2148,5 +2165,48 @@ mod tests {
             Some(FramePixels::new(Arc::from("output-1".as_bytes())))
         );
         assert!(observations[1..].iter().all(|id| pixels(*id).is_some()));
+    }
+
+    #[test]
+    fn each_connection_keeps_the_pixels_of_its_own_newest_observations() {
+        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let live = controller.live_desktop();
+        let (first, second) = (controller.connect(), controller.connect());
+        let private = controller.open_private_desktop(second).unwrap();
+        let kept = controller
+            .record_observation(first, live, grounding("first"))
+            .unwrap();
+        for sequence in 0..OBSERVATIONS_WITH_PIXELS * 2 {
+            controller
+                .record_observation(second, private, grounding(&format!("second-{sequence}")))
+                .unwrap();
+        }
+
+        assert!(
+            controller
+                .observation(first, kept)
+                .unwrap()
+                .application_pixels
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_gone_connections_observations_lose_their_pixels() {
+        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let live = controller.live_desktop();
+        let (gone, staying) = (controller.connect(), controller.connect());
+        let id = controller
+            .record_observation(gone, live, grounding("gone"))
+            .unwrap();
+        controller.disconnect(gone).unwrap();
+        controller
+            .record_observation(staying, live, grounding("staying"))
+            .unwrap();
+
+        assert_eq!(
+            controller.observations[&id].grounding.application_pixels,
+            None
+        );
     }
 }

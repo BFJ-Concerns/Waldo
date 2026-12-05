@@ -3133,6 +3133,31 @@ async fn a_fill_one_pixel_wide_that_grows_up_a_track_keeps_the_frame_changing() 
     assert_eq!(result.application_outcome, ApplicationOutcome::Inconclusive);
 }
 
+/// Observes the live desktop's output DP-1 and returns the observation.
+async fn observe_live_output(
+    client: &mut ControllerClient,
+    request_id: u64,
+) -> waldo_protocol::ObservationId {
+    let observed = client
+        .request(&ClientMessage::Observe {
+            request_id: RequestId::new(request_id),
+            request: ObserveRequest {
+                source: SourceSelector::Output {
+                    output_id: OutputId("DP-1".into()),
+                },
+                continue_from: None,
+                include_accessibility: false,
+                desktop: Some(DesktopSelector::Live {}),
+            },
+        })
+        .await
+        .unwrap();
+    let ServerMessage::Observed { observation, .. } = observed else {
+        panic!("test observation failed: {observed:?}")
+    };
+    observation.id
+}
+
 #[tokio::test]
 async fn a_frame_change_is_refused_against_an_observation_too_old_to_keep_its_pixels() {
     let path = test_socket();
@@ -3151,40 +3176,57 @@ async fn a_frame_change_is_refused_against_an_observation_too_old_to_keep_its_pi
     let mut client = ControllerClient::connect(&path, ClientId::new("test-cli").unwrap())
         .await
         .unwrap();
-    let mut observations = Vec::new();
-    // One more than the observations that keep their pixels.
+    let mut other = ControllerClient::connect(&path, ClientId::new("other-cli").unwrap())
+        .await
+        .unwrap();
+    let oldest = observe_live_output(&mut client, 10).await;
+    // Another connection's observations take none of this one's pixels.
     for request in 0..9 {
-        let observed = client
-            .request(&ClientMessage::Observe {
-                request_id: RequestId::new(10 + request),
-                request: ObserveRequest {
-                    source: SourceSelector::Output {
-                        output_id: OutputId("DP-1".into()),
-                    },
-                    continue_from: None,
-                    include_accessibility: false,
-                    desktop: Some(DesktopSelector::Live {}),
-                },
-            })
-            .await
-            .unwrap();
-        let ServerMessage::Observed { observation, .. } = observed else {
-            panic!("test observation failed: {observed:?}")
-        };
-        observations.push(observation.id);
+        observe_live_output(&mut other, 20 + request).await;
     }
-    let (oldest, newest) = (observations[0], observations[8]);
+    let kept = client
+        .request(&ClientMessage::Act {
+            request_id: RequestId::new(29),
+            request: waldo_protocol::ActRequest {
+                observation_id: oldest,
+                actions: Vec::new(),
+                verification: vec![Predicate::FrameChanged { from: oldest }],
+            },
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(kept, ServerMessage::Acted { .. }),
+        "another connection's observations took this one's pixels: {kept:?}"
+    );
+    // Eight more of its own, so that the first is no longer among the
+    // eight newest that keep their pixels.
+    let mut newest = oldest;
+    for request in 0..8 {
+        newest = observe_live_output(&mut client, 40 + request).await;
+    }
     let verified = waldo_protocol::ActRequest {
         observation_id: newest,
-        actions: Vec::new(),
+        actions: vec![Action::Key {
+            key: "a".into(),
+            state: waldo_protocol::InputState::Pressed,
+        }],
         verification: vec![Predicate::FrameChanged { from: oldest }],
     };
+    // An action before the wait: a refusal that came only once it had run
+    // would be an Acted result, not an error.
     let waited = waldo_protocol::ActRequest {
         observation_id: newest,
-        actions: vec![Action::Wait {
-            predicate: Predicate::FrameChanged { from: oldest },
-            timeout_ms: 100,
-        }],
+        actions: vec![
+            Action::Key {
+                key: "a".into(),
+                state: waldo_protocol::InputState::Pressed,
+            },
+            Action::Wait {
+                predicate: Predicate::FrameChanged { from: oldest },
+                timeout_ms: 100,
+            },
+        ],
         verification: Vec::new(),
     };
 

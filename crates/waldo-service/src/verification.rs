@@ -183,7 +183,7 @@ pub(crate) fn frame_change_pixels(
         .ok_or_else(|| ProtocolError {
             code: ErrorCode::StaleObservation,
             message: format!(
-                "observation {} is too old to compare frames with: only the {OBSERVATIONS_WITH_PIXELS} newest observations keep their pixels; observe again and compare with that",
+                "observation {} is too old to compare frames with: only your {OBSERVATIONS_WITH_PIXELS} newest observations keep their pixels; observe again and compare with that",
                 from.get()
             ),
             retryable: true,

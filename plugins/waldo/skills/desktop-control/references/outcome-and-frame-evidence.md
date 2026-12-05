@@ -193,5 +193,6 @@ runs, and the error's code says what to change:
 - `stale_observation`: Waldo holds no observation of that number for you on
   the batch's desktop, or holds it without its pixels. It was taken on
   another desktop, or is no longer kept; and Waldo keeps the pixels of only
-  its eight newest observations, all connections' together. Observe the
+  the eight newest observations your connection made, whatever other
+  sessions observe meanwhile. Observe the
   source on the batch's desktop and name that observation.
