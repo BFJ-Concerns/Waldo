@@ -15,8 +15,8 @@ use image::Rgb;
 use waldo_endpoints::DesktopEndpoints;
 use waldo_private_desktop::{DesktopSpec, PREREQUISITES, PrivateDesktop};
 use waldo_protocol::{
-    ActRequest, ActResult, Action, ActionOutput, ClientId, ClientMessage, DesktopId,
-    DesktopSelector, EndDesktopRequest, ErrorCode, InputState, LogicalPoint,
+    ActRequest, ActResult, Action, ActionOutput, ApplicationOutcome, ClientId, ClientMessage,
+    DesktopId, DesktopSelector, EndDesktopRequest, ErrorCode, InputState, LogicalPoint,
     MAX_ACTION_DURATION_MS, Observation, ObserveRequest, PointerButton, Predicate, QueryRequest,
     QueryResult, ReceiptStatus, RequestId, SCHEMA_MAJOR_VERSION, ServerMessage, SourceSelector,
     WorkspaceOperation,
@@ -832,7 +832,7 @@ async fn text_typed_into_a_field_settles_while_its_caret_blinks() {
         text: " beta".into(),
         route: waldo_protocol::TextRoutePreference::VirtualKeyboard,
     });
-    let typed = act(&mut client, &ready, actions).await;
+    let typed = act_verified(&mut client, &ready, actions).await;
     eventually("the typed text in field A", || {
         (recorded()["a"] == "alpha beta").then_some(())
     })
@@ -844,6 +844,63 @@ async fn text_typed_into_a_field_settles_while_its_caret_blinks() {
         typed.completion_evidence
     );
     assert!(!typed.completion_evidence.settle_deadline_reached);
+    assert_eq!(typed.verification, [true]);
+    assert_eq!(typed.application_outcome, ApplicationOutcome::Completed);
+
+    // The caret is at the end already, so End moves nothing, and GTK only
+    // starts the caret's blink again: it is solid at first and fades within
+    // the second the Act samples for. Its samples differ, and only as the
+    // caret does.
+    let typed_observation = typed.observation.expect("the Act observed its result");
+    let nothing = act_verified(
+        &mut client,
+        &typed_observation,
+        [InputState::Pressed, InputState::Released]
+            .map(|state| Action::Key {
+                key: "End".into(),
+                state,
+            })
+            .to_vec(),
+    )
+    .await;
+    assert_eq!(
+        nothing.completion_evidence.frame_state,
+        waldo_protocol::ApplicationFrameState::Unchanged,
+        "{:?}",
+        nothing.completion_evidence
+    );
+    assert_eq!(nothing.verification, [false]);
+    assert_eq!(nothing.application_outcome, ApplicationOutcome::Failed);
+}
+
+/// Acts on `before`, verifying that the frame changed from it, and returns
+/// the result once every action has run.
+async fn act_verified(
+    client: &mut ControllerClient,
+    before: &Observation,
+    actions: Vec<Action>,
+) -> ActResult {
+    let action_count = actions.len();
+    let reply = request(
+        client,
+        ClientMessage::Act {
+            request_id: RequestId::new(4),
+            request: ActRequest {
+                observation_id: before.id,
+                actions,
+                verification: vec![Predicate::FrameChanged { from: before.id }],
+            },
+        },
+    )
+    .await;
+    let ServerMessage::Acted { result, .. } = reply else {
+        panic!("Act failed: {reply:?}");
+    };
+    assert_eq!(result.receipts.len(), action_count, "{result:?}");
+    for receipt in &result.receipts {
+        assert_eq!(receipt.status, ReceiptStatus::Executed, "{receipt:?}");
+    }
+    result
 }
 
 #[tokio::test]

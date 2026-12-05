@@ -553,6 +553,7 @@ mod tests {
             cursor_position: None,
             frame_fingerprint: 0,
             application_frame_fingerprint: 0,
+            application_pixels: None,
         }
     }
 

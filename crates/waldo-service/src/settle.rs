@@ -15,9 +15,10 @@
 //! second, as on a fast machine, and the window still closes on a frame that
 //! never stops changing.
 //!
-//! A frame whose application pixels differ from the one before it by no more
-//! than a text caret's blink is taken as unchanged (see [`crate::caret`]), so
-//! a field with the focus settles once its text has stopped changing.
+//! A frame whose application pixels differ from the one before it only as a
+//! text caret's blink does is taken as unchanged (see [`crate::caret`]), so a
+//! field with the focus settles once its text has stopped changing, and one
+//! where only the caret blinked is unchanged.
 
 use std::time::{Duration, Instant};
 
@@ -79,11 +80,19 @@ impl FrameSettling {
         }
     }
 
+    /// The fingerprint without the pointer of the frame the next one is
+    /// compared with, where there is one.
+    pub(crate) fn previous_application_frame(&self) -> Option<u64> {
+        self.previous
+            .map(|(_, application_frame)| application_frame)
+    }
+
     /// Takes into account a frame returned at `now` whose pixels took
     /// `frame_capture` to capture, and says whether to capture again.
     /// `caret_blink` says that its application pixels differ from the frame
-    /// before it by no more than a text caret's blink, so that it counts as
-    /// no change, neither to the application nor to the pointer alone.
+    /// before it only as a text caret's do (see [`crate::caret`]), so that it
+    /// counts as no change, neither to the application nor to the pointer
+    /// alone.
     pub(crate) fn observe(
         &mut self,
         now: Instant,

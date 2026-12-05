@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
 use tokio::sync::oneshot;
 use waldo_action::{execute_batch, validate_grounding};
-use waldo_controller::{ExecutionToken, ObservationGrounding};
+use waldo_controller::{ExecutionToken, FramePixels, ObservationGrounding};
 use waldo_protocol::{
     ActRequest, ActResult, Action, ApplicationFrameState, ApplicationOutcome, CompletionEvidence,
     ConnectionId, ErrorCode, EvidenceAgreement, MAX_ACTION_DURATION_MS, ProtocolError, RequestId,
@@ -80,6 +80,12 @@ pub(crate) async fn act(
                     error: waldo_action::GroundingFailure::UnknownObservation.protocol_error(),
                 };
             };
+            if let Err(error) = crate::verification::frame_change_pixels(&frame, from) {
+                return ServerMessage::Error {
+                    request_id: Some(request_id),
+                    error,
+                };
+            }
             referenced_frames.insert(from, frame);
         }
         (desktop, grounding, referenced_frames)
@@ -316,6 +322,12 @@ async fn capture_post_action_observation(
         grounding.application_frame_fingerprint,
     ));
     let mut settling = FrameSettling::new(Instant::now(), baseline);
+    // The pixels of the frame before each sample, where they are kept: the
+    // cited observation's for the first sample of its source, then each
+    // sample's own.
+    let mut previous_pixels = baseline
+        .and(grounding.application_pixels.as_ref())
+        .map(FramePixels::png);
     let mut last_frame: Option<SampledFrame> = None;
     let mut caret_blinks = CaretBlinks::default();
     let mut completion_error = None;
@@ -349,30 +361,38 @@ async fn capture_post_action_observation(
             sampled.application_frame_fingerprint(),
         );
         let duration = sampled.duration;
-        let sampled_at = Instant::now();
         // A text caret blinks while the text holds still; only frames whose
-        // application pixels differ are decoded to tell which.
-        let caret_blink = match &last_frame {
-            Some(previous)
-                if expect_visual_change && previous.application_frame_fingerprint() != frame.1 =>
-            {
-                let (previous, current, scale) = (
-                    previous.application_png(),
-                    sampled.application_png(),
-                    sampled.scale(),
-                );
-                let measured =
-                    tokio::task::spawn_blocking(move || difference(&previous, &current, scale))
-                        .await
-                        // A comparison that did not finish counts as a change.
-                        .unwrap_or(Difference::Wider);
-                caret_blinks.is_blink(measured)
-            }
-            _ => false,
+        // application pixels differ from the frame before are decoded to
+        // tell which.
+        let differs = settling
+            .previous_application_frame()
+            .is_some_and(|previous| previous != frame.1);
+        let caret_blink = if expect_visual_change && differs {
+            let measured = match previous_pixels.take() {
+                Some(previous) => {
+                    let (current, scale) = (sampled.application_png(), sampled.scale());
+                    let token = cancellation.clone();
+                    let measured = tokio::task::spawn_blocking(move || {
+                        difference(&previous, &current, scale, || token.is_cancelled())
+                    })
+                    .await;
+                    if cancellation.is_cancelled() {
+                        break;
+                    }
+                    // A comparison that did not finish counts as a change.
+                    measured.ok().flatten().unwrap_or(Difference::Wider)
+                }
+                // The cited observation's pixels are no longer kept.
+                None => Difference::Wider,
+            };
+            !caret_blinks.is_change(measured)
+        } else {
+            false
         };
+        previous_pixels = Some(sampled.application_png());
         last_frame = Some(sampled);
         if !expect_visual_change
-            || settling.observe(sampled_at, duration, frame, caret_blink) == Next::Stop
+            || settling.observe(Instant::now(), duration, frame, caret_blink) == Next::Stop
         {
             break;
         }

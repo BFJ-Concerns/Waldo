@@ -17,6 +17,8 @@ use waldo_protocol::{
 };
 
 const MAX_RETAINED_OBSERVATIONS: usize = 256;
+/// How many of the newest retained observations keep their frame's pixels.
+pub const OBSERVATIONS_WITH_PIXELS: usize = 8;
 
 /// The desktop codes one run of the controller has issued, each drawn from
 /// the operating system's random source so that a code kept across a
@@ -88,6 +90,31 @@ pub struct ObservationGrounding {
     pub frame_fingerprint: u64,
     /// Cursor-free fingerprint used for application-state change predicates.
     pub application_frame_fingerprint: u64,
+    /// The cursor-free frame's pixels, which tell a text caret's blink from a
+    /// change. Only the [`OBSERVATIONS_WITH_PIXELS`] newest retained
+    /// observations keep them; an older one holds `None`.
+    pub application_pixels: Option<FramePixels>,
+}
+
+/// A frame's pixels as a PNG, shared rather than copied.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FramePixels(Arc<[u8]>);
+
+impl FramePixels {
+    pub fn new(png: Arc<[u8]>) -> Self {
+        Self(png)
+    }
+
+    /// The PNG.
+    pub fn png(&self) -> Arc<[u8]> {
+        Arc::clone(&self.0)
+    }
+}
+
+impl fmt::Debug for FramePixels {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "FramePixels({} bytes)", self.0.len())
+    }
 }
 
 /// Cooperative cancellation shared with one currently executing action batch.
@@ -611,6 +638,13 @@ impl Controller {
                 .0;
             self.observations.remove(&oldest);
         }
+        if let Some((_, older)) = self
+            .observations
+            .iter_mut()
+            .nth_back(OBSERVATIONS_WITH_PIXELS)
+        {
+            older.grounding.application_pixels = None;
+        }
         Ok(id)
     }
 
@@ -1003,13 +1037,13 @@ impl Controller {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeSet, time::Duration};
+    use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
     use waldo_protocol::{ConnectionId, DesktopId, DesktopKind};
 
     use super::{
-        Controller, DesktopCodes, DesktopSlot, LeaseEnding, LeaseError, MAX_RETAINED_OBSERVATIONS,
-        ObservationGrounding, SessionCleanup,
+        Controller, DesktopCodes, DesktopSlot, FramePixels, LeaseEnding, LeaseError,
+        MAX_RETAINED_OBSERVATIONS, OBSERVATIONS_WITH_PIXELS, ObservationGrounding, SessionCleanup,
     };
 
     const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1053,6 +1087,7 @@ mod tests {
             cursor_position: None,
             frame_fingerprint: 0,
             application_frame_fingerprint: 0,
+            application_pixels: Some(FramePixels::new(Arc::from(output.as_bytes()))),
         }
     }
 
@@ -1950,5 +1985,33 @@ mod tests {
 
         assert_eq!(controller.observation(owner, oldest), None);
         assert_eq!(controller.observations.len(), MAX_RETAINED_OBSERVATIONS);
+    }
+
+    #[test]
+    fn only_the_newest_observations_keep_their_pixels() {
+        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let live = controller.live_desktop();
+        let owner = controller.connect();
+        let observations: Vec<_> = (0..=OBSERVATIONS_WITH_PIXELS)
+            .map(|sequence| {
+                controller
+                    .record_observation(owner, live, grounding(&format!("output-{sequence}")))
+                    .unwrap()
+            })
+            .collect();
+        let pixels = |id| {
+            controller
+                .observation(owner, id)
+                .unwrap()
+                .application_pixels
+                .clone()
+        };
+
+        assert_eq!(pixels(observations[0]), None);
+        assert_eq!(
+            pixels(observations[1]),
+            Some(FramePixels::new(Arc::from("output-1".as_bytes())))
+        );
+        assert!(observations[1..].iter().all(|id| pixels(*id).is_some()));
     }
 }
