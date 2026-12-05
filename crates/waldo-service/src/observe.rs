@@ -99,11 +99,25 @@ pub(crate) async fn observe(
 /// retained after other clients have observed.
 pub(crate) struct CapturedObservation {
     pub(crate) observation: Observation,
-    pub(crate) frame_fingerprint: u64,
     pub(crate) application_frame_fingerprint: u64,
     /// Whether the accessibility snapshot covered the whole window tree;
     /// false when it was cut short or no snapshot was taken.
     pub(crate) accessibility_complete: bool,
+}
+
+/// A frame captured but not yet recorded as an observation, with no
+/// accessibility state read for it.
+pub(crate) struct SampledFrame {
+    frame: CapturedFrame,
+    pub(crate) frame_fingerprint: u64,
+    /// How long capturing the frame took.
+    pub(crate) duration: std::time::Duration,
+}
+
+impl SampledFrame {
+    pub(crate) fn application_frame_fingerprint(&self) -> u64 {
+        self.frame.application_frame_fingerprint
+    }
 }
 
 pub(crate) async fn capture_observation(
@@ -114,35 +128,82 @@ pub(crate) async fn capture_observation(
     connection_id: waldo_protocol::ConnectionId,
     cancellation: Option<&ExecutionToken>,
 ) -> Result<CapturedObservation, ProtocolError> {
+    let sampled = sample_frame(&source, include_accessibility, desktop, cancellation).await?;
+    record_sampled_frame(
+        source,
+        sampled,
+        include_accessibility,
+        state,
+        desktop,
+        connection_id,
+        cancellation,
+    )
+    .await
+}
+
+/// Captures a frame of `source`, inspecting the desktop's windows too where
+/// `include_windows` is set, without recording it.
+pub(crate) async fn sample_frame(
+    source: &SourceSelector,
+    include_windows: bool,
+    desktop: &Desktop,
+    cancellation: Option<&ExecutionToken>,
+) -> Result<SampledFrame, ProtocolError> {
     let capture_source = source.clone();
     let inspector = std::sync::Arc::clone(&desktop.inspector);
     let capturer = std::sync::Arc::clone(&desktop.capturer);
     let capture_token = cancellation.cloned();
+    let started = std::time::Instant::now();
     let captured = tokio::task::spawn_blocking(move || {
         capture_frame(
             &capture_source,
             inspector.as_ref(),
             capturer.as_ref(),
-            include_accessibility,
+            include_windows,
             capture_token.as_ref(),
         )
     })
     .await;
-    let CapturedFrame {
-        focused_window,
-        focused_window_state,
-        output,
-        logical_bounds,
-        provenance,
-        capture,
-        application_frame_fingerprint,
-    } = match captured {
+    let frame = match captured {
         Ok(Ok(captured)) => captured,
         Ok(Err(error)) => return Err(error),
         Err(error) => return Err(ProtocolError::backend_failure(error.to_string(), true)),
     };
+    let duration = started.elapsed();
     check_capture_cancellation(cancellation)?;
-    let frame_fingerprint = frame_fingerprint(&capture.png);
+    Ok(SampledFrame {
+        frame_fingerprint: frame_fingerprint(&frame.capture.png),
+        frame,
+        duration,
+    })
+}
+
+/// Records a sampled frame of `source` as an observation, reading the
+/// focused window's accessibility state for it where `include_accessibility`
+/// is set.
+pub(crate) async fn record_sampled_frame(
+    source: SourceSelector,
+    sampled: SampledFrame,
+    include_accessibility: bool,
+    state: &ServiceState,
+    desktop: &Desktop,
+    connection_id: waldo_protocol::ConnectionId,
+    cancellation: Option<&ExecutionToken>,
+) -> Result<CapturedObservation, ProtocolError> {
+    let SampledFrame {
+        frame:
+            CapturedFrame {
+                focused_window,
+                focused_window_state,
+                output,
+                logical_bounds,
+                provenance,
+                capture,
+                application_frame_fingerprint,
+            },
+        frame_fingerprint,
+        ..
+    } = sampled;
     let observation_id = state.controller.lock().await.record_observation(
         connection_id,
         desktop.id,
@@ -264,7 +325,6 @@ pub(crate) async fn capture_observation(
     };
     Ok(CapturedObservation {
         observation,
-        frame_fingerprint,
         application_frame_fingerprint,
         accessibility_complete,
     })
