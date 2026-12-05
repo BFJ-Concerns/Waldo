@@ -15,6 +15,7 @@ use image::{DynamicImage, GenericImageView, ImageFormat};
 use niri_ipc::{Action as NiriAction, Request, Response, socket::Socket};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use waldo_protocol::{LogicalPoint, LogicalRect};
 use waldo_verification::{
     FixtureRect, PrivacyScan, PrivateRoot, TargetGrid, capture_niri_topology, scan_private_root,
 };
@@ -2041,6 +2042,17 @@ fn wait_for_accessibility_state(
     )?)
 }
 
+fn usable_observation_bounds(bounds: LogicalRect, source_pixels: PixelSize) -> bool {
+    let valid_axis = |origin: f64, extent: f64| {
+        let end = origin + extent;
+        origin.is_finite() && extent > 0.0 && end.is_finite() && end > origin
+    };
+    source_pixels.width > 0
+        && source_pixels.height > 0
+        && valid_axis(bounds.origin.x, bounds.width)
+        && valid_axis(bounds.origin.y, bounds.height)
+}
+
 pub(crate) fn parse_observation(
     response: &Value,
     directory: &Path,
@@ -2064,6 +2076,26 @@ pub(crate) fn parse_observation(
     let image_digest = crate::digest::sha256_bytes(&image_bytes)?;
     let source_pixels: PixelSize =
         serde_json::from_value(observation["coordinates"]["source_pixels"].clone())?;
+    let bounds = &observation["coordinates"]["logical_bounds"];
+    let bounds = LogicalRect {
+        origin: LogicalPoint {
+            x: bounds["origin"]["x"]
+                .as_f64()
+                .ok_or("logical origin x is not numeric")?,
+            y: bounds["origin"]["y"]
+                .as_f64()
+                .ok_or("logical origin y is not numeric")?,
+        },
+        width: bounds["width"]
+            .as_f64()
+            .ok_or("logical width is not numeric")?,
+        height: bounds["height"]
+            .as_f64()
+            .ok_or("logical height is not numeric")?,
+    };
+    if !usable_observation_bounds(bounds, source_pixels) {
+        return Err(format!("MCP {label} observation has unusable coordinate bounds").into());
+    }
     let model_pixels: PixelSize =
         serde_json::from_value(observation["coordinates"]["model_image_pixels"].clone())?;
     if image.dimensions() != (model_pixels.width, model_pixels.height) {
@@ -2090,19 +2122,11 @@ pub(crate) fn parse_observation(
         source_pixels,
         model_pixels,
         logical_origin: FloatPoint {
-            x: observation["coordinates"]["logical_bounds"]["origin"]["x"]
-                .as_f64()
-                .ok_or("logical origin x is not numeric")?,
-            y: observation["coordinates"]["logical_bounds"]["origin"]["y"]
-                .as_f64()
-                .ok_or("logical origin y is not numeric")?,
+            x: bounds.origin.x,
+            y: bounds.origin.y,
         },
-        logical_width: observation["coordinates"]["logical_bounds"]["width"]
-            .as_f64()
-            .ok_or("logical width is not numeric")?,
-        logical_height: observation["coordinates"]["logical_bounds"]["height"]
-            .as_f64()
-            .ok_or("logical height is not numeric")?,
+        logical_width: bounds.width,
+        logical_height: bounds.height,
         image,
         image_digest,
         accessibility: observation["accessibility"]
@@ -2161,10 +2185,11 @@ fn select_target(grid: &TargetGrid) -> (&waldo_verification::FixturePoint, Cell)
 fn model_to_logical(observation: &ToolObservation, x: u32, y: u32) -> FloatPoint {
     FloatPoint {
         x: observation.logical_origin.x
-            + f64::from(x) * observation.logical_width / f64::from(observation.model_pixels.width),
+            + (f64::from(x) / f64::from(observation.model_pixels.width))
+                * observation.logical_width,
         y: observation.logical_origin.y
-            + f64::from(y) * observation.logical_height
-                / f64::from(observation.model_pixels.height),
+            + (f64::from(y) / f64::from(observation.model_pixels.height))
+                * observation.logical_height,
     }
 }
 
@@ -2511,6 +2536,56 @@ mod tests {
                 "{malformed}"
             );
         }
+    }
+
+    #[test]
+    fn observation_bounds_must_cover_real_pixels_and_a_finite_rectangle() {
+        use waldo_protocol::{LogicalPoint, LogicalRect};
+
+        let pixels = PixelSize {
+            width: 640,
+            height: 480,
+        };
+        let valid = LogicalRect {
+            origin: LogicalPoint {
+                x: -640.0,
+                y: -480.0,
+            },
+            width: 640.0,
+            height: 480.0,
+        };
+        assert!(super::usable_observation_bounds(valid, pixels));
+        for invalid in [
+            LogicalRect {
+                width: 0.0,
+                ..valid
+            },
+            LogicalRect {
+                height: -1.0,
+                ..valid
+            },
+            LogicalRect {
+                origin: LogicalPoint {
+                    x: f64::MAX,
+                    y: 0.0,
+                },
+                width: f64::MAX,
+                ..valid
+            },
+            LogicalRect {
+                origin: LogicalPoint {
+                    x: 0.0,
+                    y: f64::NEG_INFINITY,
+                },
+                ..valid
+            },
+        ] {
+            assert!(!super::usable_observation_bounds(invalid, pixels));
+        }
+        assert!(!super::usable_observation_bounds(
+            valid,
+            PixelSize { width: 0, ..pixels }
+        ));
     }
 
     #[test]
