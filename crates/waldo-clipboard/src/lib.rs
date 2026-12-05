@@ -1572,8 +1572,30 @@ mod tests {
 
     #[test]
     fn oversized_temporary_text_is_refused_before_publication() {
+        let executor = unused_seat_executor();
+        // A snapshot with no selection left: a paste that went on past the
+        // size check would fail on it, or on the unreachable seat, instead.
+        let mut snapshot = super::PasteSnapshot {
+            contents: ClipboardSnapshot {
+                seat: executor.seat.clone(),
+                sources: Vec::new(),
+            },
+            selection: None,
+            publication: None,
+        };
         let text = "x".repeat(super::MAX_CLIPBOARD_BYTES / super::TEXT_MIME_TYPES.len() + 1);
-        let error = super::temporary_text_representations(&text).unwrap_err();
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let connection = controller.connect();
+        let authority = controller
+            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
+            .unwrap();
+        let failure = executor
+            .offer_paste_text(&text, &mut snapshot, authority.cancellation())
+            .unwrap_err();
+        let ActionExecutionFailure::NotExecuted { error } = failure else {
+            panic!("an oversized paste is refused before it acts: {failure:?}");
+        };
+        assert!(snapshot.publication.is_none());
         assert_eq!(error.code, ErrorCode::UnsupportedCapability);
         assert!(
             error.message.contains("byte transfer limit"),
