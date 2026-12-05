@@ -121,18 +121,23 @@ impl ServiceState {
     /// with the lease kept.
     pub async fn end_lease(&self, mut ending: LeaseEnding) -> Option<String> {
         loop {
-            let (desktop, session) = match ending {
+            let (desktop, session, outcome) = match ending {
                 LeaseEnding::Granted(cleanup) => {
                     self.wait_for_execution(cleanup.desktop()).await;
                     let limitation = self
                         .desktops
                         .get(cleanup.desktop())
                         .and_then(|desktop| desktop.release_held_input(&cleanup));
+                    cleanup.record_limitation(limitation.as_deref());
                     self.controller.lock().await.end_lease(cleanup);
                     self.lease_ending_finished.notify_waiters();
                     return limitation;
                 }
-                LeaseEnding::Underway { desktop, session } => (desktop, session),
+                LeaseEnding::Underway {
+                    desktop,
+                    session,
+                    outcome,
+                } => (desktop, session, outcome),
             };
             let finished = self.lease_ending_finished.notified();
             let next = self
@@ -141,10 +146,14 @@ impl ServiceState {
                 .await
                 .continue_lease_ending(desktop, session);
             ending = match next {
-                None => return None,
+                None => return outcome.limitation().map(str::to_owned),
                 Some(LeaseEnding::Underway { .. }) => {
                     finished.await;
-                    LeaseEnding::Underway { desktop, session }
+                    LeaseEnding::Underway {
+                        desktop,
+                        session,
+                        outcome,
+                    }
                 }
                 Some(granted) => granted,
             };
@@ -156,12 +165,13 @@ impl ServiceState {
         &self,
         cleanup: SessionCleanup,
         target: waldo_protocol::ConnectionId,
+        limitation: Option<&str>,
     ) -> Result<DrivingSession, LeaseError> {
-        let handed = self
-            .controller
-            .lock()
-            .await
-            .handover(cleanup, target, self.elapsed());
+        let handed =
+            self.controller
+                .lock()
+                .await
+                .handover(cleanup, target, self.elapsed(), limitation);
         self.lease_ending_finished.notify_waiters();
         handed
     }
@@ -1071,7 +1081,7 @@ mod tests {
         use crate::desktop::{RunningPrivateDesktop, StoodUpDesktop};
 
         #[derive(Default)]
-        struct ReleaseCount(AtomicUsize);
+        struct ReleaseCount(AtomicUsize, Option<&'static str>);
 
         impl ActionExecutor for ReleaseCount {
             fn execute(
@@ -1084,7 +1094,7 @@ mod tests {
 
             fn release_all(&self) -> Option<String> {
                 self.0.fetch_add(1, Ordering::Relaxed);
-                None
+                self.1.map(str::to_owned)
             }
         }
 
@@ -1158,7 +1168,7 @@ mod tests {
         async fn assert_stopped(
             response: impl Future<Output = ServerMessage>,
             lease: ReleasedSession,
-        ) {
+        ) -> Option<String> {
             let response = tokio::time::timeout(Duration::from_secs(5), response)
                 .await
                 .expect("Stop did not finish");
@@ -1166,11 +1176,13 @@ mod tests {
                 panic!("Stop failed: {response:?}");
             };
             assert_eq!(result.released_sessions, [lease]);
+            result.cleanup_limitation
         }
 
         #[tokio::test]
-        async fn stop_waits_for_a_lease_already_ending_with_its_desktop() {
-            let releases = Arc::new(ReleaseCount::default());
+        async fn stop_reports_unfinished_cleanup_when_its_desktop_is_already_ending() {
+            const LIMITATION: &str = "the clipboard could not be restored";
+            let releases = Arc::new(ReleaseCount(AtomicUsize::new(0), Some(LIMITATION)));
             let state = ServiceState::new(
                 Duration::from_secs(30),
                 backends(&Arc::new(ReleaseCount::default())),
@@ -1249,8 +1261,9 @@ mod tests {
             assert!(matches!(
                 ended,
                 ServerMessage::DesktopEnded { result, .. } if result.desktop_id == desktop_id
+                    && result.cleanup_limitation.as_deref() == Some(LIMITATION)
             ));
-            assert_stopped(
+            let limitation = assert_stopped(
                 stop,
                 ReleasedSession {
                     desktop_id,
@@ -1258,7 +1271,14 @@ mod tests {
                 },
             )
             .await;
+            assert_eq!(limitation.as_deref(), Some(LIMITATION));
             assert_eq!(releases.0.load(Ordering::Relaxed), 1);
+            let repeated_stop = dispatch(stop_request(), &state, owner, 0, None).await;
+            assert!(matches!(
+                repeated_stop,
+                ServerMessage::Stopped { result, .. }
+                    if result.released_sessions.is_empty() && result.cleanup_limitation.is_none()
+            ));
         }
 
         #[tokio::test]
@@ -1325,7 +1345,7 @@ mod tests {
 
             // This is the same abort Act uses when grounding validation fails.
             state.abort_execution(owner, act.acquired_lease()).await;
-            assert_stopped(
+            let limitation = assert_stopped(
                 stop,
                 ReleasedSession {
                     desktop_id,
@@ -1333,6 +1353,7 @@ mod tests {
                 },
             )
             .await;
+            assert_eq!(limitation, None);
             assert_eq!(releases.0.load(Ordering::Relaxed), 1);
             let mut controller = state.controller.lock().await;
             assert!(controller.driving_session(desktop_id).is_none());
