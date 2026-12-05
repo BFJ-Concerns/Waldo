@@ -11,8 +11,8 @@ use std::{
 use waldo_endpoints::{DesktopEndpoints, scripted_compositor::ScriptedCompositor};
 
 use crate::{
-    ActiveLayout, KeyboardModel, KeyboardState, VirtualKeyboardExecutor, keymap::CompiledKeymap,
-    names::named_keysym, wayland::Device,
+    ActiveLayout, ActiveLayoutSource, KeyboardModel, KeyboardState, VirtualKeyboardExecutor,
+    keymap::CompiledKeymap, names::named_keysym, wayland::Device,
 };
 
 /// One request the virtual keyboard sent the compositor.
@@ -34,7 +34,8 @@ pub enum SentInput {
 /// connected to a scripted compositor that records what it is sent.
 pub struct ScriptedKeyboard {
     executor: Arc<VirtualKeyboardExecutor>,
-    recorder: JoinHandle<Vec<SentInput>>,
+    recorder: JoinHandle<()>,
+    sent: Arc<Mutex<Vec<SentInput>>>,
 }
 
 const MANAGER_CREATE: u16 = 0;
@@ -43,8 +44,22 @@ const MODIFIERS: u16 = 2;
 
 impl ScriptedKeyboard {
     pub fn start(layouts: &str) -> Self {
+        Self::with_layout_source(
+            layouts,
+            Arc::new(|| {
+                Ok(ActiveLayout {
+                    index: 0,
+                    name: None,
+                })
+            }),
+        )
+    }
+
+    pub(super) fn with_layout_source(layouts: &str, active_layout: ActiveLayoutSource) -> Self {
         let (connection, mut compositor) =
             ScriptedCompositor::pair(Duration::from_secs(5)).expect("open a socket pair");
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&sent);
         let recorder = thread::spawn(move || {
             let globals = compositor.read_until_sync().unwrap();
             let registry = globals.registry().unwrap();
@@ -60,13 +75,19 @@ impl ScriptedKeyboard {
             compositor.event(seat, 0, &0u32.to_ne_bytes()).unwrap();
             compositor.done(&bound).unwrap();
             let mut keyboard = None;
-            let mut sent = Vec::new();
             // The client closing its end, or going quiet past the
             // compositor's patience, ends the record.
             while let Ok(request) = compositor.read_request() {
                 if request.object == manager && request.opcode == MANAGER_CREATE {
                     keyboard = Some(request.word(1));
+                } else if request.object == 1 && request.opcode == 0 {
+                    // Answer a checkpoint only once all preceding requests
+                    // have been recorded.
+                    compositor
+                        .event(request.word(0), 0, &0u32.to_ne_bytes())
+                        .unwrap();
                 } else if Some(request.object) == keyboard {
+                    let mut sent = recorded.lock().unwrap();
                     match request.opcode {
                         KEY => sent.push(SentInput::Key {
                             keycode: request.word(1),
@@ -82,7 +103,6 @@ impl ScriptedKeyboard {
                     }
                 }
             }
-            sent
         });
         let (device, _) = Device::connect_on(connection, Instant::now() + Duration::from_secs(2))
             .expect("set up against the scripted compositor");
@@ -103,15 +123,14 @@ impl ScriptedKeyboard {
         };
         let executor = Arc::new(VirtualKeyboardExecutor {
             endpoints: DesktopEndpoints::new("unused".into(), "unused".into(), "unused".into()),
-            active_layout: Arc::new(|| {
-                Ok(ActiveLayout {
-                    index: 0,
-                    name: None,
-                })
-            }),
+            active_layout,
             state: Mutex::new(Some(state)),
         });
-        Self { executor, recorder }
+        Self {
+            executor,
+            recorder,
+            sent,
+        }
     }
 
     pub fn executor(&self) -> Arc<VirtualKeyboardExecutor> {
@@ -136,10 +155,25 @@ impl ScriptedKeyboard {
             .expect("the scripted keyboard is connected");
     }
 
+    /// Reads requests already queued while the keyboard is still connected.
+    #[cfg(test)]
+    pub(super) fn checkpoint(&self) -> Vec<SentInput> {
+        self.executor
+            .with_state(|state| {
+                state
+                    .device
+                    .checkpoint_for_test()
+                    .map_err(waldo_action::ActionExecutionFailure::not_executed)
+            })
+            .expect("round trip to the recording compositor");
+        self.sent.lock().unwrap().clone()
+    }
+
     /// Everything the keyboard sent, once every handle on its executor has
     /// gone and the keyboard has closed its connection.
     pub fn finish(self) -> Vec<SentInput> {
         drop(self.executor);
-        self.recorder.join().expect("the scripted compositor ran")
+        self.recorder.join().expect("the scripted compositor ran");
+        Arc::try_unwrap(self.sent).unwrap().into_inner().unwrap()
     }
 }
