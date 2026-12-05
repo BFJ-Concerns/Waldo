@@ -112,11 +112,13 @@ and each receipt says what became of its own action:
 - **An action the Stop caught before Waldo sent anything** is `failed` with
   the code `cancelled`.
 - **An action the Stop caught after something was sent** is
-  `indeterminate`, with the code `cancelled` in all but two cases. A paste
-  refused for another reason once its text was on offer keeps that
+  `indeterminate`, with the code `cancelled` in all but three cases. A
+  paste refused for another reason once its text was on offer keeps that
   refusal's code, and is `indeterminate` because the Stop kept the
   clipboard from being put back, though no chord was sent:
-  `references/clipboard-paste.md` covers it. And text already sent by the
+  `references/clipboard-paste.md` covers it. A `set_text` stopped between
+  two reads of the field has `verification_failed`, as
+  `references/text-entry.md` says. And text already sent by the
   `accessibility` route is not interrupted, as *An application that has
   stopped answering* says.
 - **The actions after it** are `not_executed`. A Stop that arrives between

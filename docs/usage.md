@@ -653,8 +653,10 @@ release the key first.
 A Stop during keyboard preparation leaves the action's keys unsent.
 If Stop interrupts dispatch after keyboard events have been queued,
 the receipt is indeterminate with code `cancelled`: some events may
-already have reached the application. A Stop that arrives after the
-action has queued its last key leaves it the receipt it earned,
+already have reached the application. Waldo looks for a Stop once more
+after it queues the last key, and one seen there gives the same receipt.
+Only a Stop that arrives after that last look leaves the action the
+receipt it earned,
 `executed` or indeterminate with the keyboard's own error, and the batch's
 `stop_reason` is `cancelled` all the same. Stop releases keys held by the
 batch or by earlier actions in the lease, and reports any release

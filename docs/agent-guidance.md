@@ -584,8 +584,10 @@ agent needs it.
   other keys once and leaves the held keys held. A Stop during a keyboard
   action leaves it `failed` with `cancelled` where none of its keys had
   been queued, and `indeterminate` with `cancelled` where some had, since
-  those may have reached the application. One that comes after the action
-  has queued its last key leaves it the receipt it earned, `executed` or
+  those may have reached the application. Waldo looks for a Stop once
+  more after it queues the last key, and one seen there is `indeterminate`
+  with `cancelled` too; only a Stop that comes after that last look
+  leaves the action the receipt it earned, `executed` or
   `indeterminate` with the keyboard's own error, in a batch whose
   `stop_reason` is `cancelled` all the same. The Stop then releases every
   key the lease holds.
