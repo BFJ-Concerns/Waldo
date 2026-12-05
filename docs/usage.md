@@ -457,7 +457,10 @@ text; no other charset stands in. A read of a type the clipboard does not
 offer fails with a retryable `backend_failure` whose message names the
 first sixteen types on offer and counts the rest as `and N more`. A name
 longer than 96 bytes is cut there and marked `…`, so it cannot be asked
-for as printed. The receipt returns the MIME type the bytes were offered under
+for as printed. A read of an empty clipboard fails with a retryable
+`backend_failure` saying the clipboard is empty, and names no types. A
+representation larger than 16 MiB fails the read with
+`unsupported_capability`, and no bytes are returned. The receipt returns the MIME type the bytes were offered under
 and the original bytes in `data_base64`. Supported text representations also provide a
 decoded `text` string. Waldo supports UTF-8, US-ASCII and ISO-8859-1 for
 `text/*`, assumes UTF-8 if no charset is given, and decodes the Wayland and
@@ -604,8 +607,16 @@ use is refused, before any keys are planned, with a retryable `backend_failure`
 that lasts until the compositor's active layout and keymap agree, so
 sending the action again can meet it again.
 
+Typed text is refused with `unsupported_capability` while a modifier key
+that a `key` action pressed is held, or while a lock that Waldo's own key
+presses turned on, such as Caps Lock, is still on. The refusal lasts until
+a `key` action releases the modifier or presses the lock key again; the
+`automatic` route pastes instead where it can.
+
 A chord uses keys that earlier actions are holding. It presses and
-releases each remaining key once, leaving the earlier keys held.
+releases each remaining key once, leaving the earlier keys held. Typed
+text that needs a key an earlier action is holding presses and releases
+it for the character, so the key is no longer held.
 
 A Stop during keyboard preparation leaves the action's keys unsent.
 If Stop interrupts dispatch after keyboard events have been queued,

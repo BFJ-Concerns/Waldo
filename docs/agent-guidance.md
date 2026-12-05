@@ -9,8 +9,7 @@ what an agent needs to drive Waldo well, and anyone adapting Waldo to
 another agent should carry the same facts. The skill is `SKILL.md`, which an
 agent loads whole, and the files under `references/`, each of which
 `SKILL.md` names, by its path from the skill's directory, at the point an
-agent needs it. The protocol tests hold the JSON examples in every file of the skill
-to the schema.
+agent needs it.
 
 ## Desktops, launches and windows
 
@@ -54,8 +53,10 @@ to the schema.
   it hands the launch to the operator's instance, which opens it on the
   live desktop. A launch that exits at once reporting success with no
   window of it on the private desktop was most likely taken by an instance
-  elsewhere, which is not the agent's; one that exits at once with a
-  failure did not start. On the live desktop the agent gives such an
+  elsewhere, which is not the agent's. One that exits at once with a
+  failure reports its own failure, and its exit status shows neither
+  that it opened nothing nor that it left nothing behind: the agent reads
+  its output and Query's `windows` before launching it again. On the live desktop the agent gives such an
   application a profile directory created for the task, so the launch does
   not land in the operator's running instance.
 - **The home of a launched program.** A program launched onto a private
@@ -399,24 +400,20 @@ to the schema.
 ## Text entry and the clipboard
 
 - **Clipboard reads.** A `clipboard_read` receipt carries the bytes it read
-  as base64 in `output.data_base64` and, for a text type, the decoded string
-  in `output.text` as well, which the agent reads where it is present. A
-  read takes the type it names as the clipboard offers it, and a `text/*`
-  type named without a parameter, such as `text/plain`, is also answered
-  from that type offered as `charset=utf-8` (or `utf8`), as GTK
-  applications offer text; `output.mime_type` is the type the bytes were
-  offered under. A read of a type the clipboard does not offer is `failed`,
-  and its error names the first sixteen types on offer, counting the rest
-  as `and N more`, and cuts a name longer than 96 bytes, marking the cut
-  with `…`. The agent asks for a type the message names whole; a cut name
-  cannot be asked for as printed, and a type the message leaves out may
-  still be on offer. Text
-  types are `text/*` in UTF-8, US-ASCII or ISO-8859-1, with UTF-8 assumed
-  where the type names no charset, and the aliases `UTF8_STRING`, `TEXT` and
-  `STRING`. A successful read always carries its original bytes in
-  `data_base64`. The `text` field is omitted for binary data, unsupported
-  encodings, invalid text, or strings that exceed 16 MiB after JSON
-  escaping.
+  as base64 in `output.data_base64` and, for a text type it can decode, the
+  string in `output.text` as well, which the agent reads where it is
+  present; [Clipboard reads](usage.md#clipboard-reads) gives which types
+  match, which encodings decode and the size limits. For text the agent
+  asks for `text/plain`, which GTK's `charset=utf-8` offer also answers;
+  `output.mime_type` is the type the bytes were offered under. Where `text`
+  is missing, the bytes are binary, in an encoding Waldo does not decode or
+  too large to give as a string, and the agent works from `data_base64` or
+  tells the operator. A read of a type the clipboard does not offer is
+  `failed`, and its error names up to sixteen of the types on offer, so the
+  agent asks for one the message names whole: a name it cut, marked `…`,
+  cannot be asked for as printed, and a type it leaves out may still be on
+  offer. An empty clipboard fails the read with a message saying so, and
+  names no types.
 - **Which edit text entry makes.** A text action enters its text into the
   field that has focus when the action runs, and by every route it makes
   the same edit: the text goes in at the caret, or in place of the
@@ -525,9 +522,17 @@ to the schema.
   plans any keys: the compositor's active layout and its keymap disagree,
   and the refusal lasts until they agree, so sending the action again can
   meet it again. Where it returns, the agent tells the operator.
+- **Typed text beside a held modifier.** The virtual keyboard refuses
+  text with `unsupported_capability` while a modifier key a `key` action
+  pressed is held, or while a lock, such as Caps Lock, that Waldo's keys
+  turned on is still on. Named `virtual_keyboard`, the text comes back
+  `failed`, and sending it again changes nothing until the agent releases
+  the modifier with a `key` whose `state` is `released`, or presses the
+  lock key again; `automatic` pastes instead where it can.
 - **Keys held from one action to the next.** A `key` whose `state` is
-  `pressed` stays held until a `key` releases it, Waldo adopts a
-  replacement keymap as above, or the lease ends. A
+  `pressed` stays held until a `key` releases it, typed text types that
+  same key (it is pressed and released for the character and is no longer
+  held), Waldo adopts a replacement keymap as above, or the lease ends. A
   `key_chord` sent while keys are held uses them as they are: it presses
   and releases each of its other keys once and leaves the held keys held.
   A Stop during a keyboard action leaves it `failed` with `cancelled` where
@@ -538,50 +543,51 @@ to the schema.
   desktop's clipboard, sends the focused application the paste chord, and
   when it finishes, failed or not, puts back what the clipboard held
   before, while the clipboard still holds the paste's own offer: a program
-  that took the clipboard in the meantime keeps it. That holds for the
-  paste's own restoration: a `clipboard_preserve` guard the lease still
-  holds when it ends is put back then with no such check, over whatever a
-  program has offered since, so the agent sends `clipboard_keep` first
-  where the newer contents are to stay. A paste whose restoration has
-  failed for good is the exception, as below. Where Waldo has seen another
-  program take the clipboard before the chord, no chord is sent and the
-  paste comes back `failed` with a retryable `backend_failure`; a takeover
-  Waldo has not yet been told of is followed by the chord. `automatic`
-  goes on to type
-  the text with the virtual keyboard only where it pasted first; where it
-  came to the paste because typing refused before sending anything, that
-  refusal of the paste is its answer. A restoration that fails makes the
-  receipt `indeterminate`, and clipboard writes, `clipboard_preserve`,
-  `clipboard_keep` and pastes are then refused. Where the restoration
-  failed before it began to write the clipboard, and Waldo can still tell
-  whether the clipboard holds the paste's offer, Waldo tries it again when
-  the driving lease ends, and the refusals last until a restoration
-  succeeds or Waldo gives up at lease end. A Stop that interrupts a
-  paste defers its restoration to the end of the lease. If restoration
-  began writing and failed, or the final attempt fails, Waldo tries to
-  disconnect only its temporary source and discards the saved contents
-  and any preservation guard, whose snapshot is then not put back. The
-  Stop, handover or `waldo end-desktop` that ended the lease reports this
-  in its `cleanup_limitation`, as *Errors and limitations* says, and the
-  field gives no confirmation of the contents now on offer. Tell the
-  operator if withdrawal failed, since the text may still be on offer.
-  The next lease can write and preserve again. Where instead putting a
-  guard's snapshot back fails at the end of a lease, Waldo keeps the
-  guard, and clipboard writes, `clipboard_preserve`, `clipboard_keep` and
-  pastes stay refused in later leases until the end of one of them puts
-  the snapshot back. A `clipboard_restore` of
-  a preservation the lease holds still runs while the refusals last and
-  lifts them where it succeeds. Waldo serves what it put back from
-  `waldod`, so it lasts only while `waldod` runs, unless a clipboard
-  manager kept a copy. On the live desktop a clipboard watcher can copy the
-  text while it is on offer. `automatic` can paste too, so the agent reads
-  a paste sent by either route this way. A `failed` paste receipt means
-  Waldo stopped before sending the chord, at times after the text was on
-  offer. The text can be sent again once
-  the cause is gone, as it can after a pre-dispatch Act error. An
-  `indeterminate` receipt means the paste or the clipboard restoration
-  could not be confirmed. The text may already be in the field, and the
-  batch stops there.
+  that took the clipboard in the meantime keeps it. On the live desktop a
+  clipboard watcher can copy the text while it is on offer. Waldo serves
+  what it put back from `waldod`, so it lasts only while `waldod` runs,
+  unless a clipboard manager kept a copy. `automatic` can paste too, so
+  the agent reads a paste sent by either route this way. A `failed` paste
+  receipt means Waldo stopped before sending the chord, at times after the
+  text was on offer; the text can be sent again once the cause is gone, as
+  it can after a pre-dispatch Act error. An `indeterminate` receipt means
+  the paste or the clipboard restoration could not be confirmed: the text
+  may already be in the field, and the batch stops there.
+- **A program that takes the clipboard during a paste.** Where Waldo has
+  seen another program take the clipboard before the chord, no chord is
+  sent and the paste comes back `failed` with a retryable
+  `backend_failure`; a takeover Waldo has not yet been told of is followed
+  by the chord. `automatic` goes on to type the text with the virtual
+  keyboard only where it pasted first; where it came to the paste because
+  typing refused before sending anything, that refusal of the paste is
+  its answer.
+- **A preserved clipboard at the end of the lease.** A `clipboard_preserve`
+  guard the lease still holds when it ends is put back then without the
+  check a paste makes, over whatever a program has offered since, so the
+  agent sends `clipboard_keep` first where the newer contents are to stay.
+  A paste whose restoration has failed for good is the exception, as the
+  next item says. Where putting a guard's snapshot back fails, Waldo keeps
+  the guard, and clipboard writes, `clipboard_preserve`, `clipboard_keep`
+  and pastes stay refused in later leases until the end of one of them
+  puts the snapshot back.
+- **A paste whose restoration failed.** The receipt is `indeterminate`,
+  and clipboard writes, `clipboard_preserve`, `clipboard_keep` and pastes
+  are refused. A `clipboard_restore` of a preservation the lease holds
+  still runs while the refusals last and lifts them where it succeeds.
+  Where the restoration failed before it began to write the clipboard,
+  and Waldo can still tell whether the clipboard holds the paste's offer,
+  Waldo tries it again when the driving lease ends, and the refusals last
+  until a restoration succeeds or Waldo gives up then; a Stop that
+  interrupts a paste also defers its restoration to the end of the lease.
+  Where restoration began writing and failed, or the attempt at lease end
+  fails, Waldo gives up: it tries to disconnect only its temporary source
+  and discards the saved contents and any preservation guard, whose
+  snapshot is then not put back. The Stop, handover or
+  `waldo end-desktop` that ended the lease reports this in its
+  `cleanup_limitation`, as *Errors and limitations* says, and the field
+  gives no confirmation of the contents now on offer. The agent tells the
+  operator where withdrawal failed, since the text may still be on offer.
+  The next lease can write and preserve again.
 - **What an unconfirmed paste establishes.** Readback goes through
   accessibility alone, in the element Waldo found with focus as the action
   ran; that element has to be an editable field that lets its text be read.
