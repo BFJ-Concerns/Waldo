@@ -4,6 +4,7 @@ mod action;
 mod convert;
 mod error;
 mod inspect;
+mod ipc;
 mod wayland_registry;
 
 pub use action::{NiriActionExecutor, validate_action_shape};
