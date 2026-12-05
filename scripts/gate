@@ -354,6 +354,12 @@ test_private_desktops() {
         "$runtime" -p waldo-clipboard --test private_desktop
     test_with_prerequisites paste_leaves_a_new_clipboard_owner_in_place \
         "$runtime" -p waldo-clipboard --test private_desktop
+    test_with_prerequisites tests::a_selection_request_without_acknowledgement_is_indeterminate \
+        "$runtime" -p waldo-clipboard --lib
+    test_with_prerequisites tests::stop_restores_or_withdraws_the_temporary_offer_before_the_next_lease \
+        "$runtime" -p waldo-clipboard --lib
+    test_with_prerequisites tests::a_temporary_worker_records_its_exit \
+        "$runtime" -p waldo-clipboard --lib
     test_with_prerequisites executor::tests::a_paste_replaced_after_publication_sends_no_keys_and_leaves_the_new_owner \
         "$runtime" -p waldo-service --lib
     test_with_prerequisites executor::tests::text_dispatch_refuses_when_focus_moves_within_the_window \

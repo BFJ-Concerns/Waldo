@@ -51,16 +51,29 @@ paste's receipt is `indeterminate`. As the lease ends Waldo puts the earlier
 clipboard back while the paste's offer is still there, and leaves it to a
 program that took it.
 
-Where Waldo cannot then show that the clipboard is still its own, it
-leaves the clipboard as it is, discards what it had saved to put back, and
-discards as well any clipboard a `clipboard_preserve` was keeping for the
-lease. The Stop's `cleanup_limitation` says so; tell the operator, since the
-clipboard may still hold the pasted text and what it held before is gone.
+Where Waldo cannot then show that the clipboard is still its own, it puts
+nothing back, because that could replace what another program has put
+there. It withdraws the paste's offer instead, by closing the connection it
+served the offer from, which leaves alone what another program has put on
+the clipboard. Waldo discards what it had saved to put back, and discards
+as well any clipboard a `clipboard_preserve` was keeping for the lease.
 The next lease can write to the clipboard and preserve it again.
 
+The Stop's `cleanup_limitation` says that the earlier clipboard was not put
+back and what was discarded. It does not show what the clipboard holds
+now. Waldo closes its connection and does not wait for the compositor to
+drop the offer, nor read the clipboard afterwards: a clipboard that still
+held the offer should come to hold nothing, and the Stop can return before
+it does. Where the limitation also names a failure to withdraw the
+temporary offer, the connection could not be closed, and the pasted text
+may still be on the clipboard. So tell the operator what the limitation
+says, that what the clipboard held before the paste was not put back, and
+that Waldo tried to take the pasted text off the clipboard without
+confirming that it had gone. Do not report the clipboard as empty.
+
 A restoration during the paste that failed for a cause that can pass is
-tried again as the lease ends. Until a try succeeds, or Waldo leaves the
-clipboard as above, clipboard writes and pastes are refused with
+tried again as the lease ends. Until a try succeeds, or Waldo gives the
+restoration up as above, clipboard writes and pastes are refused with
 `unsupported_capability` (`automatic` types instead), and a Query shows
 `capabilities.clipboard` unavailable, with the reason in its `limitation`.
 
