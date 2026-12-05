@@ -55,16 +55,19 @@ where it has no name, and then reach it in either of two ways:
   drawn.
 
 A single element with no `bounds`, under no such limitation, lies outside
-the captured frame or was given no extent by its application. Where you
-cannot find it in the frame, bring it into one before any action on it:
-scroll to it, or observe a source that includes it.
+the captured frame, or its application reports no position or size for
+it, which an element in plain view can lack too. Find it in the frame as
+above. Where you cannot find it in the frame, bring it into one before any
+action on it: scroll to it, or observe a source that includes it.
 
 ## A window whose elements were not read
 
 When `accessibility_available` is false no elements were read, and the empty
 `accessibility` beside it says nothing about the window: not that it has no
 elements, and not that the one you want is absent. `accessibility_limitation`
-gives the cause. Where it says no window has focus, focus the window with a
+gives the cause. Where it says the application did not answer,
+`references/errors-and-limitations.md` covers an application that has
+stopped answering. Where it says no window has focus, focus the window with a
 window action and observe again. Where it says the window's accessibility
 tree was not found, the rest of the sentence says which of three things
 happened: no accessible application was shown to be the window's own; its

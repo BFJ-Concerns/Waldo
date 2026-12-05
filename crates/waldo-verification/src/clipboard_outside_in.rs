@@ -17,7 +17,7 @@ use waldo_verification::{PrivacyScan, scan_private_root};
 
 use crate::outside_in::{
     McpClient, Options, RuntimeHarness, accessibility_action, accessibility_handle_with_role,
-    focused_output, observe_accessibility, observe_accessibility_transient,
+    check_stop_response, focused_output, observe_accessibility, observe_accessibility_transient,
     observe_without_accessibility, require_stop, write_json,
 };
 
@@ -722,6 +722,8 @@ fn run_recoverable(
         .mcp
         .receive(stop_id, Duration::from_secs(10))?
         .ok_or("cancel Stop exceeded verifier deadline")?;
+    check_stop_response(&stop_response)
+        .map_err(|error| format!("cancellation cleanup: {error}"))?;
     let cancelled = harness
         .mcp
         .receive(act_id, Duration::from_secs(10))?
@@ -845,15 +847,9 @@ fn run_recoverable(
     )?;
     let restore_after_keep_failed_without_mutation = first_status(&restore_after_keep) == "failed"
         && clipboard_inventory(&seat)? == keep_expected;
-    harness
-        .mcp
-        .call_with_timeout(
-            "tools/call",
-            json!({"name": "stop", "arguments": {}}),
-            Duration::from_secs(10),
-        )?
-        .ok_or("Keep cleanup Stop exceeded verifier deadline")?;
-    let exact_after_keep_cleanup = wait_for_clipboard(&seat, &keep_expected).is_ok();
+    require_stop(&mut harness.mcp).map_err(|error| format!("Keep cleanup: {error}"))?;
+    wait_for_clipboard(&seat, &keep_expected)
+        .map_err(|error| format!("checking the kept clipboard after Stop: {error}"))?;
     write_stage(&options.evidence_directory, "keep_cleanup_verified")?;
 
     recovery.restore()?;
@@ -919,7 +915,7 @@ fn run_recoverable(
         },
         keep: KeepEvidence {
             exact_before_cleanup: exact_before_keep_cleanup,
-            exact_after_cleanup: exact_after_keep_cleanup,
+            exact_after_cleanup: true,
             repeated_keep_failed_without_mutation,
             restore_after_keep_failed_without_mutation,
         },

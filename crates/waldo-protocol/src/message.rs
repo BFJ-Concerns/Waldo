@@ -173,6 +173,9 @@ pub enum ReceiptStatus {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ActionOutput {
     Clipboard {
+        /// The type the clipboard offered the data under: the one the read
+        /// asked for, or the `charset=utf-8` form of a `text/*` type asked
+        /// for without a parameter.
         mime_type: String,
         data_base64: String,
         /// Decoded contents of a supported text representation.

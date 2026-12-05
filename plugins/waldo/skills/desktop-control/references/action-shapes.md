@@ -65,7 +65,13 @@ and when a handle serves better than a pointer position.
   A read's receipt carries what was
   read in `output`: the bytes as base64 in `output.data_base64`, and for a
   text type the decoded string in `output.text` as well, which is the one to
-  read. Text types are `text/*` in UTF-8, US-ASCII or ISO-8859-1 (UTF-8
+  read. A read takes the type it names as the clipboard offers it, with
+  one exception: a `text/*` type named without a parameter, as `text/plain`
+  is here, is also answered from that type offered as `charset=utf-8`, which
+  is how many applications offer text. `output.mime_type` is the type the
+  bytes were offered under. A read of a type the clipboard does not offer is
+  `failed`, and its error lists the types on offer: read one of those. Text
+  types are `text/*` in UTF-8, US-ASCII or ISO-8859-1 (UTF-8
   where the type names no charset) and the aliases `UTF8_STRING`, `TEXT` and
   `STRING`. A successful read always carries its original bytes in
   `data_base64`. The `text` field is omitted for binary data, unsupported
@@ -80,9 +86,13 @@ and when a handle serves better than a pointer position.
   the guard leaving the new contents in place. One guard exists per
   driving session: a second `clipboard_preserve` while one is active is
   refused, and a batch that preserved without restoring or keeping
-  leaves the guard for the next batch to restore or keep. What Waldo puts
-  back lasts as long as `references/clipboard-paste.md` says a restored
-  clipboard does.
+  leaves the guard for the next batch to restore or keep. A guard still
+  held when the lease ends, as at a Stop, is restored then: Waldo puts its
+  snapshot back over whatever the clipboard holds, without checking whose
+  it is, so contents another program put there since are replaced. Send
+  `clipboard_keep` before the lease ends where they are to stay. What
+  Waldo puts back lasts as long as `references/clipboard-paste.md` says a
+  restored clipboard does.
 
 ## Capture
 

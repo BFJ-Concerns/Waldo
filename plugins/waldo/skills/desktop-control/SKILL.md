@@ -150,8 +150,11 @@ desktop ended before anything showed whether it took effect.
    `references/errors-and-limitations.md` before you send anything again
    after one: it says what ran and what the error asks of you.
 6. Ground the next batch in fresh evidence. The Act result's own
-   post-action observation is grounding when it is present and shows the
-   source the next batch needs; otherwise Observe again. Grounding goes
+   post-action observation is grounding when it is present, shows the
+   source the next batch needs, and the batch ran to its end or stopped at
+   a `wait` whose timeout passed; otherwise Observe again, unless
+   `references/outcome-and-frame-evidence.md` says the frame of a batch
+   that another action stopped still serves. Grounding goes
    stale: changed output layout, geometry or relevant focus, or a wait,
    invalidates coordinates planned before it, as does a Waldo report of
    stale geometry, focus or target state. Plan the next batch from the

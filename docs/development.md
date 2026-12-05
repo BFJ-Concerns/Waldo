@@ -89,10 +89,11 @@ before publishing.
 The gate runs the private desktop tests that use fakes with the workspace
 suite. It also runs tests that Cargo ignores by default. The configuration
 test needs Niri. The accessibility check needs D-Bus, AT-SPI and a running
-systemd user manager. The remaining tests need those services plus Niri and
-Xvfb. The GTK fixture tests, including the clipboard snapshot, also need
-Python 3 with PyGObject and GTK 4. The test for a removed GTK element
-needs the `fr_FR.UTF-8` locale and French GLib message catalogue.
+systemd user manager. The remaining tests, save the two supervisor recovery
+tests, need those services plus Niri and Xvfb. The GTK fixture tests,
+including the clipboard snapshot, also need Python 3 with PyGObject and
+GTK 4. The test for a removed GTK element needs the `fr_FR.UTF-8` locale
+and French GLib message catalogue.
 The stalled clipboard reader test in `nested_service` also needs
 `wl-paste` from the `wl-clipboard` package.
 The X11 window tests need Xwayland and xwayland-satellite with on-demand
@@ -105,10 +106,13 @@ prerequisite. A failed prerequisite probe, a test that fails and an
 expected test that Cargo does not run each fail the stage.
 
 The tests start their own nested compositors where needed and can run
-without a live Niri session. To run them directly, use these commands.
+without a live Niri session. To run them directly, use these commands. The
+`waldo-private-desktop --lib` tests run one at a time, as the gate runs
+them: the accessibility check counts every desktop scope its test process
+has open as its own leak, including one another test opened.
 
 ```sh
-cargo test -p waldo-private-desktop --lib -- --ignored
+cargo test -p waldo-private-desktop --lib -- --ignored --test-threads=1
 cargo test -p waldo-private-desktop --test nested -- --ignored
 cargo test -p waldo-clipboard --lib snapshot_reads_a_gtk_offer -- --ignored
 cargo test -p waldo-clipboard --test private_desktop -- --ignored
@@ -120,7 +124,9 @@ cargo test -p waldo-accessibility --lib x11_owner -- --ignored
 cargo test -p waldo-accessibility --lib a_removed_gtk_element -- --ignored
 ```
 
-The supervisor recovery tests need cgroup v2. On a machine without it, add
+The two supervisor recovery tests need neither Niri nor Xvfb. They need a
+running systemd user manager on cgroup v2 that delegates to the user a
+scope whose `cgroup.kill` they can write. On a machine without it, add
 `--skip a_dead_or_stalled_supervisor_leaves_no_scope_or_runtime_directory`
 and `--skip the_supervisor_empties_its_scope_when_the_user_manager_stalls`
 after `--ignored` in the `waldo-private-desktop --lib` command.

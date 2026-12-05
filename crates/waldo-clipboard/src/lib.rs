@@ -111,7 +111,10 @@ struct PendingPasteRestore {
 
 impl PreservationState {
     /// Records a successful restoration of `snapshot`, published by
-    /// `publication` when it was not empty.
+    /// `publication` when it was not empty. The restored clipboard replaces
+    /// whatever a paste left to restore, so that restoration is dropped with
+    /// its temporary offer rather than tried again, or reported, at the
+    /// lease's end.
     fn record_restoration(
         &mut self,
         snapshot: ClipboardSnapshot,
@@ -119,6 +122,7 @@ impl PreservationState {
     ) {
         self.guard = None;
         self.fallback_restore = None;
+        self.pending_paste_restore = None;
         self.published_restore = publication.as_ref().map(|_| snapshot);
         self.publication = publication;
         self.failure = None;
@@ -397,14 +401,17 @@ impl ClipboardExecutor {
         cancellation: &ExecutionToken,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
         validate_mime_type(mime_type).map_err(ActionExecutionFailure::not_executed)?;
-        let data = stable_offer::read(&self.seat, mime_type, MAX_CLIPBOARD_BYTES, cancellation)
-            .map_err(ActionExecutionFailure::not_executed)?;
+        // The receipt names the type the bytes were offered under, which is
+        // not always the one asked for.
+        let (mime_type, data) =
+            stable_offer::read(&self.seat, mime_type, MAX_CLIPBOARD_BYTES, cancellation)
+                .map_err(ActionExecutionFailure::not_executed)?;
         Ok(ActionExecution {
             route: ActionRoute::Clipboard,
             output: Some(ActionOutput::Clipboard {
-                mime_type: mime_type.to_owned(),
-                text: clipboard_text(mime_type, &data),
+                text: clipboard_text(&mime_type, &data),
                 data_base64: BASE64.encode(data),
+                mime_type,
             }),
         })
     }
@@ -1095,6 +1102,63 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_while_a_read_waits_on_a_full_wayland_queue_reports_the_read_cancelled() {
+        use nix::sys::socket::{Backlog, listen};
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let directory =
+            nix::unistd::mkdtemp(&std::env::temp_dir().join("waldo-clipboard-queue-XXXXXX"))
+                .unwrap();
+        let display = directory.join("wayland-0");
+        let listener = UnixListener::bind(&display).unwrap();
+        listen(&listener, Backlog::new(0).unwrap()).unwrap();
+        let _queued = UnixStream::connect(&display).unwrap();
+        let executor = ClipboardExecutor {
+            seat: super::stable_offer::Seat {
+                endpoints: DesktopEndpoints::new(
+                    display,
+                    directory.join("niri.sock"),
+                    String::new(),
+                ),
+                name: "seat0".into(),
+            },
+            preservation: Mutex::new(PreservationState::default()),
+        };
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let connection = controller.connect();
+        let authority = controller
+            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
+            .unwrap();
+        let token = authority.cancellation().clone();
+        let stop = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            token.cancel();
+        });
+        let started = std::time::Instant::now();
+
+        let result = executor.execute(
+            &Action::ClipboardRead {
+                mime_type: "text/plain".into(),
+            },
+            authority.cancellation(),
+        );
+        let took = started.elapsed();
+        stop.join().unwrap();
+        drop(listener);
+        std::fs::remove_dir_all(directory).unwrap();
+
+        assert!(
+            matches!(
+                &result,
+                Err(ActionExecutionFailure::NotExecuted { error })
+                    if error.code == ErrorCode::Cancelled
+            ),
+            "{result:?}"
+        );
+        assert!(took < Duration::from_millis(500), "took {took:?}");
+    }
+
+    #[test]
     fn an_unacknowledged_paste_claim_is_indeterminate_and_reported_at_stop() {
         let executor = unused_seat_executor();
         let mut controller = Controller::new(Duration::from_secs(30));
@@ -1658,16 +1722,10 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(6));
     }
 
-    #[test]
-    #[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
-    fn snapshot_reads_a_gtk_offer_within_its_deadline() {
-        let root = super::desktop_directory::DesktopDirectory::new();
-        let desktop =
-            PrivateDesktop::start(&DesktopSpec::in_directory(root.desktop_path())).unwrap();
-        let executor = ClipboardExecutor::initialise(desktop.endpoints()).unwrap();
+    /// A GTK application on `desktop` that offers `text` on the clipboard
+    /// under `mime` alone, returned once the offer is made.
+    fn gtk_owner(desktop: &PrivateDesktop, mime: &str, text: &str) -> std::process::Child {
         let ready = desktop.directory().join("gtk-offer-ready");
-        let mime = "text/plain;charset=utf-8";
-        let text = "Waldo snapshot λ";
         let environment = desktop.launch_environment();
         let mut builder = Command::new("python3");
         for name in environment.unset {
@@ -1695,6 +1753,19 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(10));
         }
+        child
+    }
+
+    #[test]
+    #[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
+    fn snapshot_reads_a_gtk_offer_within_its_deadline() {
+        let root = super::desktop_directory::DesktopDirectory::new();
+        let desktop =
+            PrivateDesktop::start(&DesktopSpec::in_directory(root.desktop_path())).unwrap();
+        let executor = ClipboardExecutor::initialise(desktop.endpoints()).unwrap();
+        let mime = "text/plain;charset=utf-8";
+        let text = "Waldo snapshot λ";
+        let mut child = gtk_owner(&desktop, mime, text);
 
         let (answer, snapshot) = std::sync::mpsc::sync_channel(1);
         thread::spawn(move || {
@@ -1711,6 +1782,55 @@ mod tests {
                 .unwrap()
                 .sources,
             [(mime.into(), text.as_bytes().to_vec())]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
+    fn a_plain_text_read_is_answered_from_a_gtk_offer_that_names_utf8() {
+        let root = super::desktop_directory::DesktopDirectory::new();
+        let desktop =
+            PrivateDesktop::start(&DesktopSpec::in_directory(root.desktop_path())).unwrap();
+        let executor = ClipboardExecutor::initialise(desktop.endpoints()).unwrap();
+        let offered = "text/plain;charset=utf-8";
+        let text = "Waldo read λ";
+        let mut child = gtk_owner(&desktop, offered, text);
+
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let connection = controller.connect();
+        let authority = controller
+            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
+            .unwrap();
+        let read = |mime_type: &str| {
+            executor.execute(
+                &Action::ClipboardRead {
+                    mime_type: mime_type.into(),
+                },
+                authority.cancellation(),
+            )
+        };
+        let plain = read("text/plain");
+        let other = read("text/html");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(desktop.end(), None);
+
+        assert_eq!(
+            plain.unwrap().output,
+            Some(ActionOutput::Clipboard {
+                mime_type: offered.into(),
+                data_base64: BASE64.encode(text),
+                text: Some(text.into()),
+            })
+        );
+        let refusal = other.unwrap_err();
+        assert!(
+            matches!(refusal, ActionExecutionFailure::NotExecuted { .. }),
+            "{refusal:?}"
+        );
+        assert_eq!(
+            refusal.error().message,
+            r#"the clipboard does not offer "text/html"; it offers "text/plain;charset=utf-8""#
         );
     }
 
@@ -2050,6 +2170,50 @@ mod tests {
             Err(ActionExecutionFailure::NotExecuted { error })
                 if error.code == ErrorCode::InvalidRequest
         ));
+    }
+
+    #[test]
+    fn a_restored_guard_leaves_no_limitation_for_a_paste_that_failed_to_restore() {
+        let executor = guarded_executor(ConnectionId::new(1), DrivingSessionId::new(1));
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let owner = controller.connect();
+        let authority = controller
+            .begin_execution(controller.live_desktop(), owner, Duration::ZERO)
+            .unwrap();
+        {
+            let mut state = executor.preservation.lock().unwrap();
+            state.pending_paste_restore = Some(super::PendingPasteRestore {
+                snapshot: ClipboardSnapshot {
+                    seat: executor.seat.clone(),
+                    sources: vec![("text/plain".into(), b"before the paste".to_vec())],
+                },
+                owner: Ok(super::stable_offer::Publication::replaced_for_test()),
+            });
+            ClipboardExecutor::restore_pending_paste(
+                &mut state,
+                Some(authority.cancellation()),
+                |_, _, _, _| {
+                    Err((
+                        ProtocolError::backend_failure("paste restoration failed", true),
+                        true,
+                    ))
+                },
+            )
+            .unwrap_err();
+        }
+        assert!(executor.limitation().is_some());
+
+        executor
+            .restore_guard_with(
+                ClipboardPreservationId::new(1),
+                authority.cancellation(),
+                |_| Ok(None),
+            )
+            .unwrap();
+
+        assert_eq!(executor.limitation(), None);
+        assert_eq!(executor.release_all(), None);
+        assert!(executor.ensure_mutation_allowed().is_ok());
     }
 
     fn representation(mime_type: &str, data: &[u8]) -> ClipboardRepresentation {

@@ -127,6 +127,7 @@ impl ToolkitPreflight {
             && self.event_log_valid
             && self.compositor_window_seen
             && self.cleanup_complete
+            && self.limitation.is_none()
             && route_seen
             && self.runtime_backend.as_deref()
                 == Some(expected_backend(self.toolkit, self.display_route))
@@ -202,6 +203,14 @@ mod tests {
         xwayland.x11_root_window_seen = Some(true);
         xwayland.window_owned_by_fixture = Some(true);
         assert!(!xwayland.admitted());
+    }
+
+    #[test]
+    fn a_fixture_with_a_cleanup_failure_is_unavailable_even_if_reaped() {
+        let mut gtk = preflight(FixtureToolkit::Gtk, "GdkWaylandDisplay");
+        assert!(gtk.admitted());
+        gtk.limitation = Some("fixture exited unsuccessfully: exit status: 7".into());
+        assert!(!gtk.admitted());
     }
 
     #[test]

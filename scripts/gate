@@ -411,6 +411,8 @@ test_private_desktops() {
         "$gtk_runtime" -p waldo-service --lib
     test_with_prerequisites tests::snapshot_reads_a_gtk_offer_within_its_deadline \
         "$gtk_runtime" -p waldo-clipboard --lib
+    test_with_prerequisites tests::a_plain_text_read_is_answered_from_a_gtk_offer_that_names_utf8 \
+        "$gtk_runtime" -p waldo-clipboard --lib
     test_with_prerequisites failed_start_removes_its_runtime_directory \
         "$runtime" -p waldo-private-desktop --test nested
     private_desktop_cleanup_test real_backends_address_three_nested_desktops_independently \

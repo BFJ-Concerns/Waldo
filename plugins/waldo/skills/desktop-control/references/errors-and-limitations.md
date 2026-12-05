@@ -80,6 +80,52 @@ request is right.
 
 For any other code the message says what happened.
 
+## An application that has stopped answering
+
+Waldo gives an application 2000 ms to answer each call on the
+accessibility bus. One that does not, as a program that has hung does not,
+is reported in the words "the application did not answer its accessibility
+bus within 2000 ms", after the name of the call that went unanswered. The error is a
+`backend_failure` marked retryable, and where the words stand says whether
+anything reached the application:
+
+- **In an observation's `accessibility_limitation`.** The focused window's
+  elements were not read: `accessibility_available` is false and the list
+  is empty. The image and the geometry beside them stand.
+- **In a `failed` receipt of an accessibility action**, or of a `wait` on
+  an element predicate. A read Waldo makes before it asks the element to
+  act went unanswered, so the application was asked to do nothing.
+- **In an `indeterminate` receipt of an accessibility action.** The
+  request to act was sent, and no answer to it, or to a read after it,
+  came back. An application that answers again may still carry it out.
+- **In the receipt of a text action.** `automatic` and `clipboard_paste`
+  look for the focused field through accessibility, and the search ends
+  at the first call that goes unanswered. `automatic` then types with the
+  virtual keyboard, its receipt naming that route, and `executed` means
+  the keys were sent. A paste then has no field to read back, so one that
+  sends its chord is `indeterminate`. The `accessibility` route, named in the action, is `failed` with
+  `unsupported_capability`, having entered nothing.
+
+Pointer, keyboard and window actions do not use the accessibility bus, so
+Waldo still sends them, and an `executed` receipt still shows no more than
+that. An application that is not answering may not be handling input
+either, and may handle everything it was sent once it answers again. So
+do not send input again because the frame did not change. Observe with
+`include_accessibility` true to see whether it answers yet, and send an
+action again only once it does and the frame shows the earlier one did not
+arrive.
+
+A Stop does not wait for the application: it returns while a call is still
+unanswered and releases the lease. The batch it cut short returns
+`stop_reason` `cancelled`, and its action's receipt, with the code
+`cancelled`, is `failed` where the request to act had not been
+sent and `indeterminate` where it had.
+
+Waldo does not end an application that has stopped answering, and a window
+`close` only asks it to close. One you launched is yours to shut down by
+the process identifier you kept. One you did not launch stays the
+operator's: tell them it has stopped answering and what you had sent it.
+
 ## Limitations
 
 A limitation is a sentence saying why something is unavailable, partial or
