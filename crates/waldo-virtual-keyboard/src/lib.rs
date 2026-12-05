@@ -735,7 +735,7 @@ mod preparation_tests {
     fn a_stop_is_looked_for_at_each_key_and_character_as_an_action_is_prepared() {
         let keymap = keymap("gb");
         let table = keymap.group(0).unwrap();
-        for (action, stop_at) in [
+        for (action, items) in [
             (
                 Action::Key {
                     key: "a".into(),
@@ -747,7 +747,7 @@ mod preparation_tests {
                 Action::KeyChord {
                     keys: vec!["ctrl".into(), "a".into(), "b".into()],
                 },
-                2,
+                3,
             ),
             (
                 Action::Text {
@@ -757,24 +757,26 @@ mod preparation_tests {
                 3,
             ),
         ] {
-            let mut controller = waldo_controller::Controller::new(Duration::from_secs(30));
-            let connection = controller.connect();
-            let authority = controller
-                .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
-                .unwrap();
-            let stop = authority.cancellation();
-            let mut checked = 0;
-            let refused = KeyboardState::prepare(&action, table, || {
-                checked += 1;
-                if checked == stop_at {
-                    stop.cancel();
-                }
-                check_cancellation(stop)
-            })
-            .err()
-            .unwrap_or_else(|| panic!("{action:?} was prepared after a Stop"));
-            assert_eq!(refused.code, ErrorCode::Cancelled, "{action:?}");
-            assert_eq!(checked, stop_at);
+            for stop_at in 1..=items {
+                let mut controller = waldo_controller::Controller::new(Duration::from_secs(30));
+                let connection = controller.connect();
+                let authority = controller
+                    .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
+                    .unwrap();
+                let stop = authority.cancellation();
+                let mut checked = 0;
+                let refused = KeyboardState::prepare(&action, table, || {
+                    checked += 1;
+                    if checked == stop_at {
+                        stop.cancel();
+                    }
+                    check_cancellation(stop)
+                })
+                .err()
+                .unwrap_or_else(|| panic!("{action:?} was prepared after a Stop"));
+                assert_eq!(refused.code, ErrorCode::Cancelled, "{action:?}");
+                assert_eq!(checked, stop_at);
+            }
         }
     }
 }
@@ -836,6 +838,19 @@ mod recorded_dispatch_tests {
         );
     }
 
+    fn key(keycode: u32, pressed: bool) -> SentInput {
+        SentInput::Key { keycode, pressed }
+    }
+
+    fn modifiers(depressed: u32, group: u32) -> SentInput {
+        SentInput::Modifiers {
+            depressed,
+            latched: 0,
+            locked: 0,
+            group,
+        }
+    }
+
     #[test]
     fn shifted_text_reuses_one_shift_press_and_release_on_the_wire() {
         let keyboard = ScriptedKeyboard::start("us");
@@ -853,31 +868,32 @@ mod recorded_dispatch_tests {
             .executor()
             .execute(&text, &token(&mut controller))
             .unwrap();
-        let sent = keyboard.checkpoint();
-        assert_eq!(
-            keys(&sent),
-            [
-                (shift, true),
-                (a, true),
-                (a, false),
-                (a, true),
-                (a, false),
-                (b, true),
-                (b, false),
-                (shift, false),
-            ]
-        );
-        let depressed: Vec<_> = sent
-            .iter()
-            .filter_map(|input| match input {
-                SentInput::Modifiers { depressed, .. } => Some(*depressed),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            matches!(depressed.as_slice(), [0, mask, 0] if *mask != 0),
-            "{sent:?}"
-        );
+        let shift_mask = 1
+            << xkbcommon::xkb::Keymap::new_from_names(
+                &xkbcommon::xkb::Context::new(xkbcommon::xkb::CONTEXT_NO_ENVIRONMENT_NAMES),
+                "evdev",
+                "pc105",
+                "us",
+                "",
+                None,
+                xkbcommon::xkb::COMPILE_NO_FLAGS,
+            )
+            .unwrap()
+            .mod_get_index("Shift");
+        keyboard.expect_sent(&[
+            modifiers(0, 0),
+            key(shift, true),
+            modifiers(shift_mask, 0),
+            key(a, true),
+            key(a, false),
+            key(a, true),
+            key(a, false),
+            key(b, true),
+            key(b, false),
+            key(shift, false),
+            modifiers(0, 0),
+        ]);
+        assert_eq!(keyboard.checkpoint().len(), 11);
     }
 
     #[test]
@@ -977,12 +993,7 @@ mod recorded_dispatch_tests {
         assert!(keyboard.checkpoint().is_empty());
 
         executor.execute(&text, &stop).unwrap();
-        let sent = keyboard.checkpoint();
-        assert!(matches!(
-            sent.first(),
-            Some(SentInput::Modifiers { group: 1, .. })
-        ));
-        assert_eq!(keys(&sent), [(german_z, true), (german_z, false)]);
+        keyboard.expect_sent(&[modifiers(0, 1), key(german_z, true), key(german_z, false)]);
     }
 
     #[test]
@@ -1030,6 +1041,34 @@ mod recorded_dispatch_tests {
             refusal,
             ActionExecutionFailure::NotExecuted { error } if error.code == ErrorCode::Cancelled
         ));
+        assert!(keyboard.checkpoint().is_empty());
+    }
+
+    #[test]
+    fn refusal_at_the_second_target_check_prevents_confirmation_and_input() {
+        let keyboard = ScriptedKeyboard::start("us");
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let failure = ProtocolError::focus_changed("the target moved during refresh");
+        let checked = Cell::new(false);
+        let refusal = keyboard
+            .executor()
+            .execute_after_refresh(
+                &chord(),
+                &token(&mut controller),
+                || Ok(()),
+                || {
+                    if checked.replace(true) {
+                        Err(ActionExecutionFailure::not_executed(failure.clone()))
+                    } else {
+                        Ok(())
+                    }
+                },
+                || panic!("the second target check refused the action"),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(refusal, ActionExecutionFailure::NotExecuted { error } if error == failure)
+        );
         assert!(keyboard.checkpoint().is_empty());
     }
 

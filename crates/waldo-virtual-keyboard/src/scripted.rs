@@ -3,7 +3,7 @@
 //! reached the compositor rather than what the keyboard says it holds.
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -35,7 +35,7 @@ pub enum SentInput {
 pub struct ScriptedKeyboard {
     executor: Arc<VirtualKeyboardExecutor>,
     recorder: JoinHandle<()>,
-    sent: Arc<Mutex<Vec<SentInput>>>,
+    sent: Arc<(Mutex<Vec<SentInput>>, Condvar)>,
 }
 
 const MANAGER_CREATE: u16 = 0;
@@ -58,7 +58,7 @@ impl ScriptedKeyboard {
     pub(super) fn with_layout_source(layouts: &str, active_layout: ActiveLayoutSource) -> Self {
         let (connection, mut compositor) =
             ScriptedCompositor::pair(Duration::from_secs(5)).expect("open a socket pair");
-        let sent = Arc::new(Mutex::new(Vec::new()));
+        let sent = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
         let recorded = Arc::clone(&sent);
         let recorder = thread::spawn(move || {
             let globals = compositor.read_until_sync().unwrap();
@@ -87,7 +87,8 @@ impl ScriptedKeyboard {
                         .event(request.word(0), 0, &0u32.to_ne_bytes())
                         .unwrap();
                 } else if Some(request.object) == keyboard {
-                    let mut sent = recorded.lock().unwrap();
+                    let (sent, ready) = &*recorded;
+                    let mut sent = sent.lock().unwrap();
                     match request.opcode {
                         KEY => sent.push(SentInput::Key {
                             keycode: request.word(1),
@@ -101,6 +102,7 @@ impl ScriptedKeyboard {
                         }),
                         _ => {}
                     }
+                    ready.notify_all();
                 }
             }
         });
@@ -166,7 +168,19 @@ impl ScriptedKeyboard {
                     .map_err(waldo_action::ActionExecutionFailure::not_executed)
             })
             .expect("round trip to the recording compositor");
-        self.sent.lock().unwrap().clone()
+        self.sent.0.lock().unwrap().clone()
+    }
+
+    /// Waits on the recorder alone, leaving the client's queue untouched.
+    #[cfg(test)]
+    pub(super) fn expect_sent(&self, expected: &[SentInput]) {
+        let (sent, ready) = &*self.sent;
+        let (sent, _) = ready
+            .wait_timeout_while(sent.lock().unwrap(), Duration::from_secs(2), |sent| {
+                sent.len() < expected.len()
+            })
+            .unwrap();
+        assert_eq!(sent.as_slice(), expected);
     }
 
     /// Everything the keyboard sent, once every handle on its executor has
@@ -174,6 +188,6 @@ impl ScriptedKeyboard {
     pub fn finish(self) -> Vec<SentInput> {
         drop(self.executor);
         self.recorder.join().expect("the scripted compositor ran");
-        Arc::try_unwrap(self.sent).unwrap().into_inner().unwrap()
+        Arc::try_unwrap(self.sent).unwrap().0.into_inner().unwrap()
     }
 }

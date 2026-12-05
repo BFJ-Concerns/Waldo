@@ -472,9 +472,11 @@ mod tests {
 
     #[test]
     fn a_stop_ends_the_plan_of_a_key_a_chord_and_text_alike() {
-        let keymap = keymap("gb");
+        let keymap = keymap("us(intl)");
         let a = named(&keymap, xkb::Keysym::from_char('a').raw());
         let b = named(&keymap, xkb::Keysym::from_char('b').raw());
+        let composed = text_plan(&keymap, 0, "ê");
+        assert_eq!(composed[0].len(), 2);
         for (prepared, stop_at) in [
             (
                 PreparedKeyboardAction::Key {
@@ -483,7 +485,18 @@ mod tests {
                 },
                 1,
             ),
+            (PreparedKeyboardAction::Chord(vec![a, b]), 1),
             (PreparedKeyboardAction::Chord(vec![a, b]), 2),
+            (PreparedKeyboardAction::Text(composed.clone()), 1),
+            (PreparedKeyboardAction::Text(composed), 2),
+            (
+                PreparedKeyboardAction::Text(text_plan(&keymap, 0, "abc")),
+                1,
+            ),
+            (
+                PreparedKeyboardAction::Text(text_plan(&keymap, 0, "abc")),
+                2,
+            ),
             (
                 PreparedKeyboardAction::Text(text_plan(&keymap, 0, "abc")),
                 3,
@@ -692,6 +705,24 @@ mod tests {
             assert!(model.held_keys().is_empty());
             assert!(!model.has_active_modifiers());
         }
+    }
+
+    #[test]
+    fn a_state_changing_character_breaks_shift_on_both_sides() {
+        let keymap = crate::keymap::tests::with_shifted_a_action("us", "LockMods(modifiers=Mod2)");
+        let shift = keymap.level_keys.shift.unwrap();
+        let mut model = model(&keymap, 0);
+        let transitions = model
+            .plan(
+                PreparedKeyboardAction::Text(text_plan(&keymap, 0, "BAB")),
+                || Ok(()),
+            )
+            .unwrap();
+        let shift_events: Vec<_> = transitions
+            .into_iter()
+            .filter(|&event| event == pressed(shift) || event == released(shift))
+            .collect();
+        assert_eq!(shift_events, [pressed(shift), released(shift)].repeat(3));
     }
 
     #[test]

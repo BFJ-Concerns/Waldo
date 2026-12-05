@@ -254,7 +254,9 @@ impl CompiledKeymap {
                                         && !modifiers_by_keycode.contains_key(&evdev)
                                         && !locking_modifiers_by_keycode.contains_key(&evdev)
                                         && !locking_modifiers_by_keycode.contains_key(shift)
-                                        && shift_is_momentary(keymap, group, *shift, *keycode)
+                                        && modifiers_by_keycode.get(shift).is_some_and(|&announced| {
+                                            shift_is_momentary(keymap, group, *shift, *keycode, announced)
+                                        })
                                 ),
                             }]
                         });
@@ -281,14 +283,25 @@ impl CompiledKeymap {
     }
 }
 
-/// Checks that Shift only depresses modifiers in this group and that the
-/// character's key does not change the state while Shift is held.
-fn shift_is_momentary(keymap: &xkb::Keymap, group: u32, shift: u32, key: xkb::Keycode) -> bool {
+/// Checks that physical Shift produces the mask the virtual keyboard
+/// announces and that neither key leaves modifier or layout state behind.
+fn shift_is_momentary(
+    keymap: &xkb::Keymap,
+    group: u32,
+    shift: u32,
+    key: xkb::Keycode,
+    announced: u32,
+) -> bool {
     let mut state = xkb::State::new(keymap);
     let shift = xkb::Keycode::new(shift + XKB_EVDEV_OFFSET);
     let changed = xkb::STATE_MODS_DEPRESSED | xkb::STATE_MODS_EFFECTIVE;
     state.update_mask(0, 0, 0, 0, 0, group);
+    // A latch can be consumed by an intervening key. Check a bare Shift
+    // press and release before testing the character.
     state.update_key(shift, xkb::KeyDirection::Down) == changed
+        && state.serialize_mods(xkb::STATE_MODS_DEPRESSED) == announced
+        && state.update_key(shift, xkb::KeyDirection::Up) == changed
+        && state.update_key(shift, xkb::KeyDirection::Down) == changed
         && state.update_key(key, xkb::KeyDirection::Down) == 0
         && state.update_key(key, xkb::KeyDirection::Up) == 0
         && state.update_key(shift, xkb::KeyDirection::Up) == changed
@@ -487,38 +500,81 @@ pub(crate) mod tests {
         keymap("de")
     }
 
-    fn us_with_first_letter_key(replacement: &str) -> CompiledKeymap {
-        let us = keymap("us");
-        let start = us
-            .text
-            .find("key <AC01>")
-            .expect("the us keymap has <AC01>");
-        let end = start + us.text[start..].find("};").unwrap() + 2;
-        let text = format!("{}{replacement}{}", &us.text[..start], &us.text[end..]);
+    pub(crate) fn with_key(layouts: &str, key: &str, replacement: &str) -> CompiledKeymap {
+        let base = keymap(layouts);
+        let start = base.text.find(key).expect("the keymap has the fixture key");
+        let end = start + base.text[start..].find("};").unwrap() + 2;
+        let text = format!("{}{replacement}{}", &base.text[..start], &base.text[end..]);
         CompiledKeymap::compile(&text).unwrap()
+    }
+
+    pub(crate) fn with_shifted_a_action(layouts: &str, action: &str) -> CompiledKeymap {
+        with_key(
+            layouts,
+            "key <AC01>",
+            &format!(
+                r#"key <AC01> {{
+                type = "TWO_LEVEL",
+                symbols[Group1] = [ a, A ],
+                actions[Group1] = [ NoAction(), {action} ]
+            }};"#,
+            ),
+        )
     }
 
     #[test]
     fn a_level_typing_several_symbols_is_no_way_to_type_one_of_them() {
-        let edited = us_with_first_letter_key("key <AC01> { [ { a, b } ] };");
+        let edited = with_key("us", "key <AC01>", "key <AC01> { [ { a, b } ] };");
         // <AC01> now types "ab" in one stroke; 'a' has no other key.
         assert_eq!(sequence(&edited, 0, 'a'), None);
         assert!(sequence(&edited, 0, 'b').is_some());
     }
 
     #[test]
-    fn a_shifted_key_with_a_lock_action_does_not_share_shift() {
-        let edited = us_with_first_letter_key(
-            r#"key <AC01> {
-                type = "TWO_LEVEL",
-                symbols[Group1] = [ a, A ],
-                actions[Group1] = [ NoAction(), LockMods(modifiers=Mod2) ]
-            };"#,
+    fn a_shifted_character_that_changes_state_does_not_share_shift() {
+        for action in ["LockMods(modifiers=Mod2)", "SetGroup(group=+1)"] {
+            let edited = with_shifted_a_action("us,gb", action);
+            let a = sequence(&edited, 0, 'A').unwrap();
+            assert_eq!(a[0].held, [edited.level_keys.shift.unwrap()]);
+            assert!(!a[0].can_share_shift, "{action}");
+            assert!(sequence(&edited, 0, 'B').unwrap()[0].can_share_shift);
+        }
+    }
+
+    #[test]
+    fn shift_sharing_checks_the_mask_announced_for_the_active_group() {
+        let edited = with_key(
+            "us,gb",
+            "key <LFSH>",
+            r#"key <LFSH> {
+            symbols[Group1] = [ Shift_L ],
+            symbols[Group2] = [ Shift_L ],
+            actions[Group1] = [ SetMods(modifiers=Shift) ],
+            actions[Group2] = [ SetMods(modifiers=Control) ]
+        };"#,
+        );
+        let shift = edited.level_keys.shift.unwrap();
+        let first = sequence(&edited, 0, 'A').unwrap();
+        let second = sequence(&edited, 1, 'A').unwrap();
+        assert_eq!(first[0].held, [shift]);
+        assert_eq!(second[0].held, [shift]);
+        assert!(first[0].can_share_shift);
+        assert!(!second[0].can_share_shift);
+    }
+
+    #[test]
+    fn shift_that_latches_on_release_cannot_be_shared() {
+        let edited = with_key(
+            "us",
+            "key <LFSH>",
+            r#"key <LFSH> {
+            symbols[Group1] = [ Shift_L ],
+            actions[Group1] = [ LatchMods(modifiers=Shift) ]
+        };"#,
         );
         let a = sequence(&edited, 0, 'A').unwrap();
         assert_eq!(a[0].held, [edited.level_keys.shift.unwrap()]);
         assert!(!a[0].can_share_shift);
-        assert!(sequence(&edited, 0, 'B').unwrap()[0].can_share_shift);
     }
 
     #[test]
