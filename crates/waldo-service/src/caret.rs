@@ -115,9 +115,15 @@ pub(crate) fn difference(
 
 /// Whether the PNG frame `later` differs from `earlier`, both captured at
 /// `scale`, by more than a caret could: the test of whether an application's
-/// frame has changed since an earlier observation of it.
-pub(crate) fn changed_beyond_caret(earlier: &[u8], later: &[u8], scale: f64) -> bool {
-    difference(earlier, later, scale, || false) == Some(Difference::Wider)
+/// frame has changed since an earlier observation of it. `None` where
+/// `interrupted` answered true between the steps of the comparison.
+pub(crate) fn changed_beyond_caret(
+    earlier: &[u8],
+    later: &[u8],
+    scale: f64,
+    interrupted: impl Fn() -> bool,
+) -> Option<bool> {
+    difference(earlier, later, scale, interrupted).map(|difference| difference == Difference::Wider)
 }
 
 /// What a difference between a frame and the one before it is.
@@ -448,9 +454,15 @@ mod tests {
     fn only_a_difference_wider_than_a_caret_is_a_change_since_an_earlier_frame() {
         let earlier = png(&field(50, 230));
 
-        assert!(!changed_beyond_caret(&earlier, &earlier, 1.0));
-        assert!(!changed_beyond_caret(&earlier, &png(&field(50, 0)), 1.0));
-        assert!(changed_beyond_caret(&earlier, &png(&field(53, 230)), 1.0));
+        let changed = |later: &[u8]| changed_beyond_caret(&earlier, later, 1.0, || false);
+
+        assert_eq!(changed(&earlier), Some(false));
+        assert_eq!(changed(&png(&field(50, 0))), Some(false));
+        assert_eq!(changed(&png(&field(53, 230))), Some(true));
+        assert_eq!(
+            changed_beyond_caret(&earlier, &png(&field(53, 230)), 1.0, || true),
+            None
+        );
     }
 
     /// The verdict on each difference between successive `frames`, taken

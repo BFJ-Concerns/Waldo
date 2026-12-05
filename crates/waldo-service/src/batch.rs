@@ -76,14 +76,13 @@ impl BatchActionExecutor {
             if cancellation.is_cancelled() {
                 return Err(cancelled());
             }
-            let held = self
-                .predicate(predicate, cancellation)
-                .map_err(ActionExecutionFailure::not_executed)?;
+            let held = self.predicate(predicate, cancellation);
             // A Stop that arrived while the predicate was read ends the wait
             // whatever the read answered, so the receipt agrees with the Act.
             if cancellation.is_cancelled() {
                 return Err(cancelled());
             }
+            let held = held.map_err(ActionExecutionFailure::not_executed)?;
             if held {
                 return Ok(ActionRoute::ControllerWait.into());
             }
@@ -128,11 +127,10 @@ impl BatchActionExecutor {
                     return Ok(false);
                 }
                 let earlier = frame_change_pixels(grounding, *from)?.png();
-                Ok(changed_beyond_caret(
-                    &earlier,
-                    &frame.application_png,
-                    frame.output.scale,
-                ))
+                changed_beyond_caret(&earlier, &frame.application_png, frame.output.scale, || {
+                    cancellation.is_cancelled()
+                })
+                .ok_or_else(|| ProtocolError::cancelled("a Stop interrupted the frame comparison"))
             }
             Predicate::WindowExists { window_id } => {
                 Ok(window_exists(&self.snapshot_windows()?, window_id))

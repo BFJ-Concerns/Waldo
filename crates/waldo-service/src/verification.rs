@@ -1,6 +1,8 @@
 use std::{collections::BTreeMap, fs, io, path::Path, sync::Arc};
 
-use waldo_controller::{FramePixels, OBSERVATIONS_WITH_PIXELS, ObservationGrounding};
+use waldo_controller::{
+    ExecutionToken, FramePixels, OBSERVATIONS_WITH_PIXELS, ObservationGrounding,
+};
 use waldo_niri::NiriSnapshot;
 use waldo_protocol::{
     AccessibilityNode, ConnectionId, ElementHandle, ErrorCode, Observation, ObservationId,
@@ -87,10 +89,13 @@ impl VerificationPlan {
         })
     }
 
+    /// Measures every predicate against `captured`, or answers `cancelled`
+    /// where `cancellation` interrupts a frame comparison.
     pub(crate) async fn evaluate(
         &self,
         captured: &CapturedObservation,
         desktop: &Desktop,
+        cancellation: &ExecutionToken,
     ) -> Result<Vec<bool>, ProtocolError> {
         if self.predicates.is_empty() {
             return Ok(Vec::new());
@@ -129,20 +134,25 @@ impl VerificationPlan {
 
         let mut frames_changed = BTreeMap::new();
         for (from, prior) in &self.prior_frames {
-            let changed = if prior.application_frame_fingerprint
-                == captured.application_frame_fingerprint
-            {
-                false
-            } else {
-                let (earlier, later, scale) = (
-                    prior.application_pixels.png(),
-                    Arc::clone(&captured.application_png),
-                    captured.observation.coordinates.scale,
-                );
-                tokio::task::spawn_blocking(move || changed_beyond_caret(&earlier, &later, scale))
+            let changed =
+                if prior.application_frame_fingerprint == captured.application_frame_fingerprint {
+                    false
+                } else {
+                    let (earlier, later, scale, token) = (
+                        prior.application_pixels.png(),
+                        Arc::clone(&captured.application_png),
+                        captured.observation.coordinates.scale,
+                        cancellation.clone(),
+                    );
+                    tokio::task::spawn_blocking(move || {
+                        changed_beyond_caret(&earlier, &later, scale, || token.is_cancelled())
+                    })
                     .await
                     .map_err(|error| verification_backend(error.to_string()))?
-            };
+                    .ok_or_else(|| {
+                        ProtocolError::cancelled("a Stop interrupted the frame comparison")
+                    })?
+                };
             frames_changed.insert(*from, changed);
         }
 
