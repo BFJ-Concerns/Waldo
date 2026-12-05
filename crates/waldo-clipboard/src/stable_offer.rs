@@ -1806,9 +1806,8 @@ mod tests {
     };
 
     use super::{
-        NAMED_OFFERED_TYPES, NAMED_TYPE_BYTES, OfferState, SNAPSHOT_TIMEOUT, Transfer,
-        coordinate_publication, not_offered, offered_type, poll_readable, read_representation,
-        serve_publication, wait_for_readable,
+        OfferState, SNAPSHOT_TIMEOUT, Transfer, coordinate_publication, not_offered, offered_type,
+        poll_readable, read_representation, serve_publication, wait_for_readable,
     };
 
     fn types(names: &[&str]) -> Vec<String> {
@@ -1832,6 +1831,15 @@ mod tests {
         assert_eq!(
             offered_type("text/plain;charset=utf-8", &both),
             Some("text/plain;charset=utf-8")
+        );
+        // Any text type asked for bare is answered the same way.
+        assert_eq!(
+            offered_type("text/html", &types(&["text/html;charset=utf-8"])),
+            Some("text/html;charset=utf-8")
+        );
+        assert_eq!(
+            offered_type("text/csv", &types(&["text/csv; charset=UTF-8"])),
+            Some("text/csv; charset=UTF-8")
         );
     }
 
@@ -1869,15 +1877,17 @@ mod tests {
         );
         assert!(error.retryable);
 
-        let long = "é".repeat(NAMED_TYPE_BYTES);
-        let many: Vec<String> = std::iter::once(format!("line\nbreak/{long}"))
-            .chain((0..NAMED_OFFERED_TYPES + 3).map(|index| format!("x/{index}")))
+        // Sixteen names are given and the rest counted; a name is cut at
+        // 96 bytes, on a character boundary, and marked as cut.
+        let long = format!("line\nbreak/{}", "é".repeat(60));
+        let many: Vec<String> = std::iter::once(long.clone())
+            .chain((1..20).map(|index| format!("x/{index}")))
             .collect();
         let message = not_offered("text/plain", &many).message;
-        assert!(message.contains(r#""line\nbreak/"#), "{message}");
+        let cut = &long[..95];
+        assert!(message.contains(&format!("{cut:?}…, ")), "{message}");
+        assert!(message.ends_with(r#", "x/15" and 4 more"#), "{message}");
         assert!(!message.contains('\n'), "{message}");
-        assert!(message.ends_with(" and 4 more"), "{message}");
-        assert!(message.len() < 1024, "{}", message.len());
     }
 
     struct FakeOwnership(Arc<AtomicBool>);
