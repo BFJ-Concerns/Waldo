@@ -16,7 +16,7 @@ use tokio::{
     sync::{mpsc as async_mpsc, oneshot},
 };
 use waldo_action::{ActionExecution, ActionExecutionFailure, ActionExecutor};
-use waldo_controller::ExecutionToken;
+use waldo_controller::{BackendCleanup, ExecutionToken};
 use waldo_niri::{NiriSnapshot, SessionInspector, UnavailableInspector};
 use waldo_protocol::{
     ActResult, Action, ActionRoute, ApplicationFrameState, ApplicationOutcome, ClientId,
@@ -3744,12 +3744,13 @@ impl ActionExecutor for UnrestoredCleanupExecutor {
 }
 
 /// Holds its first action past cancellation until the test lets it finish,
-/// and reports every release as having left state unrestored.
+/// and loses the first device before its release can be confirmed.
 struct HeldCancellationExecutor {
     started: mpsc::Sender<()>,
     cancelled: mpsc::Sender<()>,
     proceed: Mutex<mpsc::Receiver<()>>,
     held: AtomicBool,
+    released: AtomicBool,
 }
 
 impl ActionExecutor for HeldCancellationExecutor {
@@ -3769,8 +3770,12 @@ impl ActionExecutor for HeldCancellationExecutor {
         Ok(ActionRoute::NiriIpc.into())
     }
 
-    fn release_all(&self) -> Option<String> {
-        Some("clipboard restoration failed".into())
+    fn release_for_lease_end(&self) -> BackendCleanup {
+        BackendCleanup {
+            keyboard: (!self.released.swap(true, Ordering::SeqCst))
+                .then(|| "keys may still be held".into()),
+            ..BackendCleanup::default()
+        }
     }
 }
 
@@ -3790,6 +3795,7 @@ async fn a_failed_handover_leaves_the_session_executable_and_reports_its_cleanup
             cancelled: cancelled_tx,
             proceed: Mutex::new(proceed_rx),
             held: AtomicBool::new(false),
+            released: AtomicBool::new(false),
         }),
     )
     .unwrap();
@@ -3867,8 +3873,9 @@ async fn a_failed_handover_leaves_the_session_executable_and_reports_its_cleanup
         }
     }
     let error = handover_error.expect("the handover to a departed target must fail");
+    assert_eq!(error.code, ErrorCode::UnknownConnection);
     assert!(
-        error.message.contains("clipboard restoration failed"),
+        error.message.contains("keys may still be held"),
         "the failed handover must keep its cleanup limitation: {}",
         error.message
     );
@@ -3911,9 +3918,36 @@ async fn a_failed_handover_leaves_the_session_executable_and_reports_its_cleanup
             .await
             .expect("the session must answer an Act after the failed handover")
             .unwrap();
-    assert!(
-        matches!(acted, ServerMessage::Acted { .. }),
-        "the session must execute after the failed handover: {acted:?}"
+    let ServerMessage::Acted { result, .. } = acted else {
+        panic!("the session must execute after the failed handover: {acted:?}");
+    };
+    write_message(
+        &mut owner,
+        &ClientMessage::Stop {
+            request_id: RequestId::new(7),
+            request: StopRequest::default(),
+        },
+    )
+    .await
+    .unwrap();
+    let stopped: ServerMessage =
+        tokio::time::timeout(Duration::from_secs(5), read_message(&mut owner))
+            .await
+            .expect("Stop must answer after the failed handover")
+            .unwrap();
+    let ServerMessage::Stopped {
+        result: stopped, ..
+    } = stopped
+    else {
+        panic!("Stop failed: {stopped:?}");
+    };
+    assert_eq!(
+        stopped.released_sessions[0].driving_session,
+        result.driving_session
+    );
+    assert_eq!(
+        stopped.cleanup_limitation.as_deref(),
+        Some("keys may still be held")
     );
 
     drop(owner);

@@ -11,7 +11,7 @@ use std::{collections::HashSet, sync::Mutex};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use waldo_action::{ActionExecution, ActionExecutionFailure, ActionExecutor};
-use waldo_controller::ExecutionToken;
+use waldo_controller::{BackendCleanup, ExecutionToken};
 use waldo_endpoints::DesktopEndpoints;
 use waldo_protocol::{
     Action, ActionOutput, ActionRoute, ClipboardPreservationId, ConnectionId, DrivingSessionId,
@@ -629,22 +629,21 @@ impl ClipboardExecutor {
         }
     }
 
-    /// Attempts restoration at every driving-session cleanup boundary, and
-    /// returns the restoration failure the clipboard is still blocked on.
-    pub fn cleanup_preservation(&self) -> Result<(), ProtocolError> {
-        self.cleanup_with(Self::restore_snapshot)
-    }
-
+    /// Retries snapshot restoration. A pending paste without confirmed
+    /// ownership gives up its saved contents at this boundary.
     fn cleanup_with(
         &self,
         restore: impl FnOnce(
             &ClipboardSnapshot,
         ) -> Result<Option<stable_offer::Publication>, ProtocolError>,
-    ) -> Result<(), ProtocolError> {
+    ) -> Result<(), CleanupFailure> {
         let mut state = self.preservation.lock().map_err(|_| {
-            ProtocolError::internal("clipboard preservation state lock is poisoned")
+            CleanupFailure::Unconfirmed(ProtocolError::internal(
+                "clipboard preservation state lock is poisoned",
+            ))
         })?;
-        Self::restore_pending_paste(&mut state, None, stable_offer::restore_if_owned)?;
+        Self::restore_pending_paste(&mut state, None, stable_offer::restore_if_owned)
+            .map_err(CleanupFailure::Unconfirmed)?;
         Self::promote_publication_failure(&mut state);
         let snapshot = state
             .guard
@@ -661,7 +660,7 @@ impl ClipboardExecutor {
             }
             Err(error) => {
                 state.failure = Some(error.clone());
-                Err(error)
+                Err(CleanupFailure::Restoration(error))
             }
         }
     }
@@ -808,10 +807,28 @@ impl ActionExecutor for ClipboardExecutor {
     }
 
     fn release_all(&self) -> Option<String> {
-        self.cleanup_preservation()
-            .err()
-            .map(|error| self.limitation().unwrap_or(error.message))
+        self.release_for_lease_end().limitation()
     }
+
+    fn release_for_lease_end(&self) -> BackendCleanup {
+        let mut report = BackendCleanup::default();
+        match self.cleanup_with(Self::restore_snapshot) {
+            Ok(()) => {}
+            Err(CleanupFailure::Unconfirmed(error)) => {
+                report.clipboard = Some(self.limitation().unwrap_or(error.message));
+            }
+            Err(CleanupFailure::Restoration(error)) => {
+                report.clipboard_restore = Some(self.limitation().unwrap_or(error.message));
+            }
+        }
+        report
+    }
+}
+
+#[derive(Debug)]
+enum CleanupFailure {
+    Unconfirmed(ProtocolError),
+    Restoration(ProtocolError),
 }
 
 /// Validates the full advertised size and reports whether to offer STRING.
@@ -1215,7 +1232,9 @@ mod tests {
 
         controller.finish_execution(owner, Duration::ZERO);
         let cleanup = controller.begin_session_cleanup(desktop, owner).unwrap();
-        let limitation = executor.release_all().unwrap();
+        let report = executor.release_for_lease_end();
+        assert!(report.clipboard_restore.is_none());
+        let limitation = report.clipboard.unwrap();
         controller.end_lease(cleanup);
         assert!(limitation.contains("paste acknowledgement failed"));
         assert!(limitation.contains("preservation guard"), "{limitation}");
@@ -2100,7 +2119,10 @@ mod tests {
                 ))
             })
             .unwrap_err();
-        assert!(failure.message.contains("acknowledgement loss"));
+        assert!(matches!(
+            failure, super::CleanupFailure::Restoration(error)
+                if error.message.contains("acknowledgement loss")
+        ));
 
         assert!(executor.ensure_mutation_allowed().is_err());
         let limitation = executor.limitation().unwrap();
