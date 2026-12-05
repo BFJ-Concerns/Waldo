@@ -55,7 +55,9 @@ fn require_text_controls(text: &str) -> Result<(), ProtocolError> {
 }
 
 use waldo_controller::ExecutionToken;
-use waldo_protocol::{Action, ActionRoute, InputState, ProtocolError, TextRoutePreference};
+use waldo_protocol::{
+    Action, ActionRoute, ErrorCode, InputState, ProtocolError, TextRoutePreference,
+};
 
 /// Checks keyboard arguments independently of the compositor's keymap.
 pub fn validate_action_shape(action: &Action) -> Result<(), ProtocolError> {
@@ -164,7 +166,13 @@ impl VirtualKeyboardExecutor {
             *guard = Some(state);
         }
         let result = operation(guard.as_mut().expect("keyboard state was initialised"));
-        if matches!(result, Err(ActionExecutionFailure::Indeterminate { .. })) {
+        // An interrupted batch leaves its held keys to lease cleanup,
+        // which can report any failure to release them.
+        if matches!(
+            &result,
+            Err(ActionExecutionFailure::Indeterminate { error, .. })
+                if error.code != ErrorCode::Cancelled
+        ) {
             guard.take();
         }
         result
@@ -219,7 +227,7 @@ impl VirtualKeyboardExecutor {
             check_target()?;
             check_stopped()?;
             confirm()?;
-            state.emit_plan(model, &transitions, cancellation)
+            state.emit_plan(model, &transitions, cancellation, KeyboardState::emit)
         })?;
         Ok(ActionRoute::VirtualKeyboard.into())
     }
@@ -386,15 +394,17 @@ impl KeyboardState {
         model: KeyboardModel,
         transitions: &[KeyboardTransition],
         cancellation: &ExecutionToken,
+        mut emit: impl FnMut(&Self, KeyboardTransition),
     ) -> Result<(), ActionExecutionFailure> {
-        if let Err(sent) = emit_until_cancelled(transitions, cancellation, |event| self.emit(event))
+        if let Err(sent) =
+            emit_until_cancelled(transitions, cancellation, |event| emit(self, event))
         {
             if sent == 0 {
                 return Err(ActionExecutionFailure::not_executed(cancelled()));
             }
             // The Wayland backend can flush as its buffer fills. Treat the
-            // queued prefix as possibly delivered and release its held keys
-            // when with_state drops the keyboard.
+            // queued prefix as possibly delivered and record it for
+            // the lease's explicit release.
             for &transition in &transitions[..sent] {
                 self.model.record_emitted(transition);
             }
@@ -917,6 +927,43 @@ mod release_tests {
                 authority.cancellation(),
             )
             .unwrap();
+        let cancellation = authority.cancellation();
+        let mut cleanup = None;
+        let interrupted_key = 30;
+        let failure = executor
+            .with_state(|state| {
+                let mut model = state.model.clone();
+                let transitions = model
+                    .plan(PreparedKeyboardAction::Chord(vec![interrupted_key]), None)
+                    .unwrap();
+                state.emit_plan(model, &transitions, cancellation, |state, event| {
+                    state.emit(event);
+                    if matches!(
+                        event,
+                        KeyboardTransition::Key {
+                            state: InputState::Pressed,
+                            ..
+                        }
+                    ) {
+                        cleanup = Some(
+                            controller
+                                .begin_session_cleanup(controller.live_desktop(), connection)
+                                .unwrap(),
+                        );
+                    }
+                })
+            })
+            .unwrap_err();
+        assert!(matches!(
+            failure,
+            ActionExecutionFailure::Indeterminate { error, .. }
+                if error.code == waldo_protocol::ErrorCode::Cancelled
+        ));
+        let state = executor.state.lock().unwrap();
+        let held = state.as_ref().expect("keyboard retained for lease cleanup");
+        assert!(held.model.held_keys().contains(&interrupted_key));
+        assert!(held.model.has_active_modifiers());
+        drop(state);
         // Shut down only this client's transport. The kernel, rather than a
         // mock result, makes flushing the queued key releases fail.
         executor
@@ -932,6 +979,7 @@ mod release_tests {
             limitation.contains("keys may still be held") && limitation.contains("flush"),
             "{limitation}"
         );
+        controller.end_lease(cleanup.expect("cancellation granted lease cleanup"));
         eprintln!("explicit cleanup reported: {limitation}");
     }
 }

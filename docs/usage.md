@@ -505,7 +505,9 @@ releases each remaining key once, leaving the earlier keys held.
 A Stop during keyboard preparation leaves the action's keys unsent.
 If Stop interrupts dispatch after keyboard events have been queued,
 the receipt is indeterminate with code `cancelled`: some events may
-already have reached the application.
+already have reached the application. Stop releases keys held by the
+batch or by earlier actions in the lease, and reports any release
+failure in `cleanup_limitation`.
 
 ## Schema majors
 
