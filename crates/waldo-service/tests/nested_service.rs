@@ -784,6 +784,70 @@ async fn paste_keeps_serving_after_a_clipboard_watcher_reads_it() {
 
 #[tokio::test]
 #[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
+async fn text_typed_into_a_field_settles_while_its_caret_blinks() {
+    let root = TestDirectory::new("wdcaret");
+    let ambient =
+        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+    let socket = root.0.join("controller.sock");
+    let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
+    let mut client = connect_daemon(&socket, "caret-blink").await;
+    let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
+
+    let record = root.0.join("text-entry.json");
+    let environment = ambient.launch_environment();
+    let mut command = Command::new("python3");
+    command
+        .arg(
+            Path::new("tests/fixtures/text_entry.py")
+                .canonicalize()
+                .unwrap(),
+        )
+        .arg(&record);
+    for name in environment.unset {
+        command.env_remove(name);
+    }
+    command.envs(environment.set).env("GTK_A11Y", "atspi");
+    let mut app = Process(command.spawn().unwrap());
+    let probe = test_probe(&root, "Waldo text entry probe");
+    wait_for_window(&mut client, &desktop, &probe, &mut app).await;
+    let recorded = || -> serde_json::Value {
+        serde_json::from_str(&fs::read_to_string(&record).unwrap_or_default()).unwrap_or_default()
+    };
+    eventually("field A to hold its text", || {
+        (recorded()["a"] == "alpha").then_some(())
+    })
+    .await;
+    let ready = observe(&mut client, &desktop).await;
+
+    // GTK blinks the caret of the field with the focus for ten seconds
+    // after its last input, so its pixels go on changing once the text is
+    // in. The keys go in by the virtual keyboard, as a person's do.
+    let mut actions = [InputState::Pressed, InputState::Released]
+        .map(|state| Action::Key {
+            key: "End".into(),
+            state,
+        })
+        .to_vec();
+    actions.push(Action::Text {
+        text: " beta".into(),
+        route: waldo_protocol::TextRoutePreference::VirtualKeyboard,
+    });
+    let typed = act(&mut client, &ready, actions).await;
+    eventually("the typed text in field A", || {
+        (recorded()["a"] == "alpha beta").then_some(())
+    })
+    .await;
+    assert_eq!(
+        typed.completion_evidence.frame_state,
+        waldo_protocol::ApplicationFrameState::Settled,
+        "{:?}",
+        typed.completion_evidence
+    );
+    assert!(!typed.completion_evidence.settle_deadline_reached);
+}
+
+#[tokio::test]
+#[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
 async fn text_entry_finds_the_focus_input_gave_without_observing_it() {
     let root = TestDirectory::new("wdtext");
     let ambient =

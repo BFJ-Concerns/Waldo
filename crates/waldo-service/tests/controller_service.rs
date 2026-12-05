@@ -2558,6 +2558,156 @@ async fn a_new_source_whose_first_sample_outlasts_a_second_is_still_compared() {
     assert_eq!(result.application_outcome, ApplicationOutcome::Completed);
 }
 
+/// Answers each frame from a script, the frame without the pointer and the
+/// one with it alike, taking `capture` to capture each pair, and repeats
+/// the script's last frame once it has run out.
+struct ScriptedFrameCapturer {
+    frames: Vec<Vec<u8>>,
+    capture: Duration,
+    taken: AtomicUsize,
+}
+
+impl ScriptedFrameCapturer {
+    fn frame(&self, index: usize) -> Capture {
+        Capture {
+            png: self.frames[index.min(self.frames.len() - 1)].clone(),
+            width: 1920,
+            height: 1080,
+            captured_at_unix_ms: index as u64,
+        }
+    }
+}
+
+impl ScreenCapturer for ScriptedFrameCapturer {
+    fn available(&self) -> bool {
+        true
+    }
+
+    fn capture_output(&self, _output_name: &str) -> Result<Capture, CaptureError> {
+        std::thread::sleep(self.capture);
+        Ok(self.frame(self.taken.load(Ordering::SeqCst)))
+    }
+
+    fn capture_region(
+        &self,
+        output_name: &str,
+        _x: i32,
+        _y: i32,
+        _width: i32,
+        _height: i32,
+    ) -> Result<Capture, CaptureError> {
+        self.capture_output(output_name)
+    }
+
+    fn capture_application_output(&self, _output_name: &str) -> Result<Capture, CaptureError> {
+        Ok(self.frame(self.taken.fetch_add(1, Ordering::SeqCst)))
+    }
+}
+
+/// Observes the output, the script's first frame, then acts on it with a
+/// key, and returns the result.
+async fn act_on_scripted_frames(capturer: ScriptedFrameCapturer) -> ActResult {
+    let path = test_socket();
+    let service = ControllerService::bind_with_all_backends(
+        &path,
+        Duration::from_secs(30),
+        Arc::new(FixedInspector),
+        Arc::new(capturer),
+        Arc::new(SuccessfulExecutor),
+    )
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(service.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
+    let mut stream = start_act(&path, "scripted-frames-test", |_| {
+        vec![Action::KeyChord {
+            keys: vec!["a".into()],
+        }]
+    })
+    .await;
+    let acted: ServerMessage = read_message(&mut stream).await.unwrap();
+    let ServerMessage::Acted { result, .. } = acted else {
+        panic!("Act did not return a result: {acted:?}")
+    };
+
+    drop(stream);
+    shutdown_tx.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+    result
+}
+
+/// A text field, with `text` columns of ink in it and, where `caret` is
+/// set, a caret `width` pixels wide after them.
+fn text_field_png(text: u32, caret: bool, width: u32) -> Vec<u8> {
+    let mut field = image::RgbaImage::from_pixel(240, 48, image::Rgba([250, 250, 250, 255]));
+    let ink = image::Rgba([20, 20, 20, 255]);
+    for x in 8..8 + text {
+        for y in 18..30 {
+            if x % 4 != 0 {
+                field.put_pixel(x, y, ink);
+            }
+        }
+    }
+    if caret {
+        for x in 8 + text..8 + text + width {
+            for y in 14..34 {
+                field.put_pixel(x, y, ink);
+            }
+        }
+    }
+    let mut png = std::io::Cursor::new(Vec::new());
+    field.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    png.into_inner()
+}
+
+/// Frames of a field that takes typed text, after which what follows the
+/// text, `width` pixels wide, blinks on and off.
+fn typed_text_then_blinking(width: u32) -> Vec<Vec<u8>> {
+    let mut frames = vec![text_field_png(0, true, 1)];
+    for blink in 0..60 {
+        frames.push(text_field_png(40, blink % 2 == 0, width));
+    }
+    frames
+}
+
+#[tokio::test]
+async fn typed_text_settles_while_the_caret_after_it_blinks() {
+    let result = act_on_scripted_frames(ScriptedFrameCapturer {
+        frames: typed_text_then_blinking(1),
+        capture: Duration::from_millis(30),
+        taken: AtomicUsize::new(0),
+    })
+    .await;
+
+    assert_eq!(
+        result.completion_evidence.frame_state,
+        ApplicationFrameState::Settled,
+        "{:?}",
+        result.completion_evidence
+    );
+    assert!(!result.completion_evidence.settle_deadline_reached);
+}
+
+#[tokio::test]
+async fn a_blink_wider_than_a_caret_keeps_the_frame_changing() {
+    let result = act_on_scripted_frames(ScriptedFrameCapturer {
+        frames: typed_text_then_blinking(8),
+        capture: Duration::from_millis(30),
+        taken: AtomicUsize::new(0),
+    })
+    .await;
+
+    assert_eq!(
+        result.completion_evidence.frame_state,
+        ApplicationFrameState::Changing,
+        "{:?}",
+        result.completion_evidence
+    );
+    assert!(result.completion_evidence.settle_deadline_reached);
+}
+
 async fn wait_and_capture_batch(
     slow_first_sample: bool,
     verification: Vec<Predicate>,

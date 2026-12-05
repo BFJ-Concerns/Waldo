@@ -11,9 +11,13 @@ use waldo_protocol::{
 
 use crate::{
     batch::BatchActionExecutor,
+    caret::difference_fits_a_caret,
     desktop::Desktop,
     dispatch::lease_error,
-    observe::{CapturedObservation, record_sampled_frame, sample_frame, validate_region_shape},
+    observe::{
+        CapturedObservation, SampledFrame, record_sampled_frame, sample_frame,
+        validate_region_shape,
+    },
     server::ServiceState,
     settle::{FrameSettling, Next, SETTLE_POLL_INTERVAL},
     verification::{VerificationPlan, failed_verification, validate_predicate_shape},
@@ -312,7 +316,7 @@ async fn capture_post_action_observation(
         grounding.application_frame_fingerprint,
     ));
     let mut settling = FrameSettling::new(Instant::now(), baseline);
-    let mut last_frame = None;
+    let mut last_frame: Option<SampledFrame> = None;
     let mut completion_error = None;
     // Frames are sampled bare; accessibility state is read once, for the
     // frame that is returned, so an application that stopped answering holds
@@ -344,8 +348,30 @@ async fn capture_post_action_observation(
             sampled.application_frame_fingerprint(),
         );
         let duration = sampled.duration;
+        let sampled_at = Instant::now();
+        // A text caret blinks while the text holds still; only frames whose
+        // application pixels differ are decoded to tell which.
+        let caret_blink = match &last_frame {
+            Some(previous)
+                if expect_visual_change && previous.application_frame_fingerprint() != frame.1 =>
+            {
+                let (previous, current, scale) = (
+                    previous.application_png(),
+                    sampled.application_png(),
+                    sampled.scale(),
+                );
+                tokio::task::spawn_blocking(move || {
+                    difference_fits_a_caret(&previous, &current, scale)
+                })
+                .await
+                // A comparison that did not finish counts as a change.
+                .unwrap_or(false)
+            }
+            _ => false,
+        };
         last_frame = Some(sampled);
-        if !expect_visual_change || settling.observe(Instant::now(), duration, frame) == Next::Stop
+        if !expect_visual_change
+            || settling.observe(sampled_at, duration, frame, caret_blink) == Next::Stop
         {
             break;
         }

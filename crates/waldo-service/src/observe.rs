@@ -118,6 +118,16 @@ impl SampledFrame {
     pub(crate) fn application_frame_fingerprint(&self) -> u64 {
         self.frame.application_frame_fingerprint
     }
+
+    /// The frame without the pointer's own image, as a PNG.
+    pub(crate) fn application_png(&self) -> std::sync::Arc<[u8]> {
+        std::sync::Arc::clone(&self.frame.application_png)
+    }
+
+    /// How many physical pixels of the frame make a logical pixel.
+    pub(crate) fn scale(&self) -> f64 {
+        self.frame.output.scale
+    }
 }
 
 pub(crate) async fn capture_observation(
@@ -200,6 +210,7 @@ pub(crate) async fn record_sampled_frame(
                 provenance,
                 capture,
                 application_frame_fingerprint,
+                application_png: _,
             },
         frame_fingerprint,
         ..
@@ -381,6 +392,8 @@ pub(crate) struct CapturedFrame {
     pub(crate) provenance: CaptureProvenance,
     pub(crate) capture: Capture,
     pub(crate) application_frame_fingerprint: u64,
+    /// The frame without the pointer's own image.
+    pub(crate) application_png: std::sync::Arc<[u8]>,
 }
 
 fn check_capture_cancellation(cancellation: Option<&ExecutionToken>) -> Result<(), ProtocolError> {
@@ -459,6 +472,7 @@ pub(crate) fn capture_frame(
         },
         capture,
         application_frame_fingerprint: frame_fingerprint(&application_capture.png),
+        application_png: application_capture.png.into(),
     })
 }
 
