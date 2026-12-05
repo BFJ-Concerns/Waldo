@@ -49,7 +49,7 @@ exit "$PYTHON_STATUS"
                 "WALDO_GATE_PYTHON": str(python),
                 "NIRI_SOCKET": "",
                 "WAYLAND_DISPLAY": "partial-environment",
-                "DBUS_SESSION_BUS_ADDRESS": "fake-bus",
+                "DBUS_SESSION_BUS_ADDRESS": "",
             }
             environment.pop("WALDO_GATE_SESSION_DONE", None)
             return subprocess.run(
@@ -76,6 +76,13 @@ exit "$PYTHON_STATUS"
         self.assertEqual(result.stdout.count("Python suite"), 1)
         self.assertIn("Python suite (Niri=fake-niri, Wayland=fake-wayland)", result.stdout)
         self.assertIn("Gate failed at: Python launcher tests", result.stderr)
+        self.assertEqual(result.stdout.count("Test omissions:"), 1)
+        summary = result.stdout.split("Test omissions:")[1]
+        self.assertIn(
+            "Omitted accessibility_backend_connects_to_the_live_session_bus "
+            "(missing session variables: DBUS_SESSION_BUS_ADDRESS)",
+            summary,
+        )
 
 
 if __name__ == "__main__":

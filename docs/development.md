@@ -36,6 +36,10 @@ ignored test invocations have five minutes, including any compilation.
 The Python suite has ten minutes and the disposable session stage has
 twenty minutes.
 
+The final test summary names each omitted test or check and gives its
+reason, including skips from the Python suite and the disposable session.
+Live clipboard tests are opt-in and appear separately in the summary.
+
 On a machine without a Niri session, run `scripts/gate --all` from the
 repository root. The gate starts a disposable Niri on Xvfb with its own
 D-Bus session and AT-SPI registry, then closes it after the session tests
@@ -52,7 +56,8 @@ The Python suite runs with `python3`, or the interpreter
 `WALDO_GATE_PYTHON` names, and names each skipped fixture window test and
 its missing prerequisite. Set `WALDO_GATE_REQUIRE_FIXTURE_WINDOWS=1` and
 `WALDO_GATE_REQUIRE_PRIVATE_DESKTOPS=1` to make missing fixture window or
-private desktop prerequisites fail the gate instead.
+private desktop prerequisites fail the gate. The hosted gate sets both
+flags, so missing prerequisites for those tests fail CI.
 
 ## Tests that need a live desktop
 
@@ -87,6 +92,8 @@ systemd user manager. The remaining tests need those services plus Niri and
 Xvfb. The GTK fixture tests, including the clipboard snapshot, also need
 Python 3 with PyGObject and GTK 4. The test for a removed GTK element
 needs the `fr_FR.UTF-8` locale and French GLib message catalogue.
+The stalled clipboard reader test in `nested_service` also needs
+`wl-paste` from the `wl-clipboard` package.
 The X11 window tests need Xwayland and xwayland-satellite with on-demand
 activation support. The test of how the accessibility snapshot learns from
 an X server which process owns an X11 window needs only Xvfb.
