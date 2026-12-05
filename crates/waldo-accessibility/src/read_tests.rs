@@ -117,11 +117,16 @@ fn key() -> ObjectKey {
     }
 }
 
+/// The Niri window the peer's object was observed in.
+fn window() -> WindowId {
+    WindowId("7".into())
+}
+
 /// A backend on `connection` that has issued a handle for the peer's
 /// object, with that handle.
 fn backend(connection: Connection) -> (AccessibilityBackend, ElementHandle) {
     let mut registry = HandleRegistry::new();
-    let handle = registry.handle_for(key(), key(), None);
+    let handle = registry.handle_for(key(), key(), &window(), None);
     let backend = AccessibilityBackend {
         state: Mutex::new(BackendState {
             connection,
@@ -150,6 +155,47 @@ fn invoke() -> AccessibilityOperation {
 }
 
 #[test]
+fn an_element_of_a_window_the_batch_is_not_grounded_on_is_refused_before_any_call() {
+    let other = WindowId("8".into());
+    for grounded in [Some(&other), None] {
+        for operation in [
+            invoke(),
+            set_text(),
+            AccessibilityOperation::Select {},
+            AccessibilityOperation::Focus {},
+        ] {
+            with_peer::<0, Reply>([], |connection| {
+                let (backend, handle) = backend(connection);
+                let action = Action::Accessibility {
+                    element: handle,
+                    operation,
+                };
+                let error = backend
+                    .execute_with_focus(&action, grounded, &token())
+                    .unwrap_err();
+                assert!(matches!(error, ActionExecutionFailure::NotExecuted { .. }));
+                assert_eq!(error.error().code, ErrorCode::StaleAccessibilityTarget);
+                assert!(error.error().message.contains("window 7"), "{error:?}");
+            });
+        }
+    }
+}
+
+#[test]
+fn an_action_without_a_grounded_window_is_refused() {
+    with_peer::<0, Reply>([], |connection| {
+        let (backend, handle) = backend(connection);
+        let action = Action::Accessibility {
+            element: handle,
+            operation: invoke(),
+        };
+        let error = backend.execute(&action, &token()).unwrap_err();
+        assert!(matches!(error, ActionExecutionFailure::NotExecuted { .. }));
+        assert_eq!(error.error().code, ErrorCode::StaleAccessibilityTarget);
+    });
+}
+
+#[test]
 fn an_element_lost_after_confirmation_is_stale_before_action() {
     with_peer(
         [
@@ -165,7 +211,7 @@ fn an_element_lost_after_confirmation_is_stale_before_action() {
         |connection| {
             let (backend, handle) = backend(connection);
             let error = backend
-                .execute_accessibility(&handle, &invoke(), &token())
+                .execute_accessibility(&handle, &invoke(), Some(&window()), &token())
                 .unwrap_err();
             assert!(matches!(error, ActionExecutionFailure::NotExecuted { .. }));
             assert_eq!(error.error().code, ErrorCode::StaleAccessibilityTarget);
@@ -309,7 +355,7 @@ fn an_application_that_does_not_answer_refuses_the_action_at_the_limit() {
             let (backend, handle) = backend(connection);
             let started = Instant::now();
             let error = backend
-                .execute_accessibility(&handle, &invoke(), &token())
+                .execute_accessibility(&handle, &invoke(), Some(&window()), &token())
                 .unwrap_err();
             let waited = started.elapsed();
             assert!(matches!(error, ActionExecutionFailure::NotExecuted { .. }));
@@ -338,7 +384,7 @@ fn a_cancelled_batch_gives_up_an_unanswered_call_without_waiting_for_it() {
         |connection| {
             let (backend, handle) = backend(connection);
             let error = backend
-                .execute_accessibility(&handle, &invoke(), &cancellation)
+                .execute_accessibility(&handle, &invoke(), Some(&window()), &cancellation)
                 .unwrap_err();
             assert!(matches!(error, ActionExecutionFailure::NotExecuted { .. }));
             assert_eq!(error.error().code, ErrorCode::Cancelled);
@@ -392,7 +438,7 @@ fn a_cancelled_dbus_probe_reports_that_the_probe_was_cancelled() {
         |connection| {
             let (backend, handle) = backend(connection);
             let error = backend
-                .execute_accessibility(&handle, &invoke(), &cancellation)
+                .execute_accessibility(&handle, &invoke(), Some(&window()), &cancellation)
                 .unwrap_err();
             assert!(matches!(error, ActionExecutionFailure::NotExecuted { .. }));
             assert_eq!(
@@ -423,7 +469,7 @@ fn a_failed_read_ahead_of_the_action_leaves_it_not_executed() {
         |connection| {
             let (backend, handle) = backend(connection);
             let error = backend
-                .execute_accessibility(&handle, &invoke(), &token())
+                .execute_accessibility(&handle, &invoke(), Some(&window()), &token())
                 .unwrap_err();
             assert!(
                 matches!(error, ActionExecutionFailure::NotExecuted { .. }),
@@ -489,7 +535,7 @@ fn set_text_is_executed_when_the_field_holds_the_text() {
         |connection| {
             let (backend, handle) = backend(connection);
             let execution = backend
-                .execute_accessibility(&handle, &set_text(), &token())
+                .execute_accessibility(&handle, &set_text(), Some(&window()), &token())
                 .unwrap();
             assert_eq!(execution.route, ActionRoute::Accessibility);
         },
@@ -513,7 +559,7 @@ fn set_text_accepted_but_not_held_is_indeterminate_at_the_deadline() {
                 let (backend, handle) = backend(connection);
                 let started = Instant::now();
                 let error = backend
-                    .execute_accessibility(&handle, &set_text(), &token())
+                    .execute_accessibility(&handle, &set_text(), Some(&window()), &token())
                     .unwrap_err();
                 let waited = started.elapsed();
                 assert!(
@@ -538,7 +584,7 @@ fn set_text_on_a_field_that_gives_no_text_is_indeterminate() {
         |connection| {
             let (backend, handle) = backend(connection);
             let error = backend
-                .execute_accessibility(&handle, &set_text(), &token())
+                .execute_accessibility(&handle, &set_text(), Some(&window()), &token())
                 .unwrap_err();
             assert!(
                 matches!(error, ActionExecutionFailure::Indeterminate { .. }),
@@ -565,7 +611,7 @@ fn set_text_on_a_field_holding_other_text_of_its_length_is_not_executed() {
         |connection| {
             let (backend, handle) = backend(connection);
             let error = backend
-                .execute_accessibility(&handle, &set_text(), &token())
+                .execute_accessibility(&handle, &set_text(), Some(&window()), &token())
                 .unwrap_err();
             assert!(
                 matches!(error, ActionExecutionFailure::Indeterminate { .. }),

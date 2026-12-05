@@ -288,14 +288,16 @@ agent needs it.
   no longer as the observation had it: Waldo does not know the handle, the
   element no longer resolves or no longer resolves to one element, as when
   its application has removed it, or the handle was retired or changed
-  while Waldo refreshed it; or, for a selection, the element as Waldo
-  reads it when the action runs has no parent, no index in its parent, or
-  is not the child its parent holds at that index. Waldo compares none of
-  this with the observation. The agent observes again with
-  `include_accessibility` and takes the handle from that observation;
-  where the element has no parent or index to be selected by, a fresh
-  handle does not help a selection. A parent that does not offer selection
-  is answered `unsupported_capability` instead. From a text action the code means
+  while Waldo refreshed it. For a selection, the code also means the
+  element currently has no parent, no index in its parent, or no longer
+  matches the child at that index. A parent without selection support yields
+  `unsupported_capability`. The stale target code also covers an element
+  whose window did not have focus in the observation the batch cites. In
+  that case the message names the element's window, and nothing is sent.
+  Focus that window if needed, observe again with `include_accessibility`,
+  and take the handle from the new observation. A fresh handle does not
+  make an element selectable if it still has no parent or selection index.
+  From a text action the code means
   what *Text entry that refuses* says. A limitation says
   why something is unavailable, partial or not put back: `limitation` on
   each backend under Query's `capabilities` and on a window's `capture`,

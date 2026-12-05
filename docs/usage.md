@@ -754,10 +754,12 @@ reports which backends are available and, for each unavailable one, its
   included, land on that desktop's foreground. `clipboard_read`,
   `clipboard_write` and `clipboard_write_offer` act on the desktop's
   selection, which any program on the desktop can read, whichever window
-  has focus. Window and workspace operations can target an
-  unfocused window by its ID, and an accessibility action by an element's
-  handle, which may come from an earlier observation of another window,
-  reaches that element whichever window has focus. Pointer or keyboard
+  has focus. Window and workspace operations can target an unfocused
+  window by its ID. An accessibility action reaches only an element of the
+  window that had focus in the observation its batch cites. A handle from
+  another window is refused with `stale_accessibility_target` before
+  dispatch. Focus that window and observe it again to get its handle.
+  Pointer or keyboard
   input to an application in the background and an independent seat on
   the live desktop are not supported.
 - Niri is the only supported compositor. The installer installs and proves

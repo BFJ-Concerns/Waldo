@@ -12,7 +12,7 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
-from gi.repository import Gdk, Gtk
+from gi.repository import Gdk, Gio, Gtk
 
 
 record = Path(sys.argv[1])
@@ -80,6 +80,10 @@ def activate(app):
     save()
 
 
-app = Gtk.Application(application_id="org.example.WaldoTextEntryProbe")
+# Each process opens its own window, so a test can run two side by side.
+app = Gtk.Application(
+    application_id="org.example.WaldoTextEntryProbe",
+    flags=Gio.ApplicationFlags.NON_UNIQUE,
+)
 app.connect("activate", activate)
 app.run([])

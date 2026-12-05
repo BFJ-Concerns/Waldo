@@ -222,9 +222,10 @@ installer's.
   Its pointer and keyboard input, a paste's chord included, go to the
   application in the foreground, and on your live desktop that foreground
   is yours. Clipboard reads and writes act on the desktop's clipboard,
-  whichever application is in the foreground. An
-  accessibility action by an element's handle reaches that element
-  whichever window has focus. Query reports whether the
+  whichever application is in the foreground. An accessibility action
+  reaches only an element of the window that had focus in the observation
+  its batch cites. An action on an element of any other window is refused
+  without dispatch. Query reports whether the
   controller can serve a private desktop, and why when it cannot.
 - It is a development tool for your own machine, not for a shared
   workstation.
