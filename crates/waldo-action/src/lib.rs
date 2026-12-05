@@ -53,13 +53,16 @@ pub trait ActionExecutor: Send + Sync {
         self.execute(action, cancellation)
     }
 
-    /// Executes a window or workspace operation whose grounding may need
-    /// rechecking after waiting for a place in the compositor's IPC queue.
-    fn execute_grounded_niri(
+    /// Executes an action whose observation grounding must hold when it is
+    /// sent. An executor that waited for a place in a queue before sending
+    /// calls `recheck` once the wait is over, and sends nothing if it
+    /// fails. The default forwards to `execute` and never calls `recheck`,
+    /// so an executor whose sending can wait overrides it.
+    fn execute_with_recheck(
         &self,
         action: &Action,
+        _recheck: &dyn Fn() -> Result<(), ActionExecutionFailure>,
         cancellation: &ExecutionToken,
-        _revalidate: &dyn Fn() -> Result<(), ActionExecutionFailure>,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
         self.execute(action, cancellation)
     }

@@ -31,14 +31,14 @@ impl ActionExecutor for NiriActionExecutor {
         action: &Action,
         cancellation: &ExecutionToken,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
-        self.execute_grounded_niri(action, cancellation, &|| Ok(()))
+        self.execute_with_recheck(action, &|| Ok(()), cancellation)
     }
 
-    fn execute_grounded_niri(
+    fn execute_with_recheck(
         &self,
         action: &Action,
+        recheck: &dyn Fn() -> Result<(), ActionExecutionFailure>,
         cancellation: &ExecutionToken,
-        revalidate: &dyn Fn() -> Result<(), ActionExecutionFailure>,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
         // A translated resize changes its own grounding once the width is
         // applied. Keep its IPC connection so the height has no second
@@ -52,7 +52,7 @@ impl ActionExecutor for NiriActionExecutor {
                     (empty.insert(stream), waited)
                 }
             };
-            dispatch(stream, request, cancellation, waited, revalidate)
+            dispatch(stream, request, cancellation, waited, recheck)
         })
     }
 
@@ -169,7 +169,7 @@ fn dispatch(
     request: Request,
     cancellation: &ExecutionToken,
     waited: bool,
-    revalidate: &dyn Fn() -> Result<(), ActionExecutionFailure>,
+    recheck: &dyn Fn() -> Result<(), ActionExecutionFailure>,
 ) -> Result<Reply, ActionExecutionFailure> {
     let message = ipc::encode_request(&request).map_err(|error| {
         ActionExecutionFailure::not_executed(ProtocolError::backend_failure(
@@ -178,7 +178,7 @@ fn dispatch(
         ))
     })?;
     let grounding = if waited && !cancellation.is_cancelled() {
-        revalidate()
+        recheck()
     } else {
         Ok(())
     };
