@@ -451,7 +451,10 @@ it enters ASCII text only, since toolkits count the length of other text
 differently, and is unavailable for text holding any other character. It reads the field back
 and receipts the entry `indeterminate` when it cannot: in a password field,
 or when the field does not show the text before the deadline. Setting a
-whole field is the accessibility action's `set_text` operation instead.
+whole field is the accessibility action's `set_text` operation instead. It
+too reads the field back, and receipts the operation `indeterminate` where
+the field gives no text to read, or does not hold the text and nothing else
+before the deadline.
 
 ### Clipboard paste
 
@@ -551,7 +554,11 @@ that lasts until the compositor's active layout and keymap agree, so
 sending the action again can meet it again.
 
 A chord uses keys that earlier actions are holding. It presses and
-releases each remaining key once, leaving the earlier keys held.
+releases each remaining key once, leaving the earlier keys held. Typed
+text presses and releases every key it types with, so text that needs a
+key an earlier action is holding is refused with `unsupported_capability`
+before any key is sent, as text is while a modifier or lock is active;
+release the key first.
 
 A Stop during keyboard preparation leaves the action's keys unsent.
 If Stop interrupts dispatch after keyboard events have been queued,

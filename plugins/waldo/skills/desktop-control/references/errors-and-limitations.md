@@ -45,7 +45,9 @@ request is right.
   input, as a character the active keyboard layout cannot type, no
   limitation does, and the message is the only source. Sending it again
   cannot help: use another route, or tell the operator. A drag from one
-  output to another is refused this way.
+  output to another is refused this way. Typed text refused over a key an
+  earlier action holds is mended by releasing the key, as
+  `references/text-entry.md` sets out.
 - `focus_changed`, `geometry_changed`, `target_lost`: the desktop is no
   longer as the cited observation recorded it. The focused window is
   another one; the observed window or its output moved or changed size; or
@@ -75,6 +77,14 @@ request is right.
   say how far it got, so observe before deciding what to send again.
 - `wait_failed`: `references/long-gestures-and-waits.md` says what it
   means and how the wait is repeated.
+- `verification_failed` in a receipt: the application accepted what Waldo
+  asked of it through accessibility, and Waldo did not then see it done, as
+  with an element given focus that does not report itself focused, or a
+  field set to text it does not show. The receipt is `indeterminate`: look
+  at the element before sending anything again. In a `completion_error`
+  the same code means something else, that the batch's `verification`
+  predicates were false, which `references/outcome-and-frame-evidence.md`
+  covers.
 - `backend_failure`: something Waldo drives the desktop through failed.
   `retryable` says whether the same request can succeed if sent again.
 

@@ -16,6 +16,26 @@ into a field that already holds text therefore adds to it.
   selection. The application's select-all chord, in most fields
   `{"type":"key_chord","keys":["ctrl","a"]}`, selects a whole field.
 
+`set_text` is receipted on what the field then holds. Once the application
+has accepted the text, Waldo reads the field for up to a second, and
+`executed` means it saw the field hold that text and nothing else. Where it
+did not see that, the receipt is `indeterminate` with the code
+`verification_failed`, and its message says which of three things happened:
+
+- the field gives no text to read;
+- the field did not hold exactly the text within the second, which a field
+  that shows its text otherwise than it was given, masked or reformatted,
+  never does;
+- the batch was stopped before the field showed the text.
+
+The batch stops there, and the field may hold the text, something else, or
+what it held before. Read what it holds before sending anything more:
+`references/clipboard-paste.md`, from *Look at the destination before
+sending the text again*, says how. `set_text` sets the whole field, so
+sending it again cannot enter the text twice. Sent again to a field that
+changes what it is given, it is `indeterminate` again, and what the field
+then holds, not the receipt, shows whether it was set.
+
 ## Where the text lands
 
 Waldo finds the field, and reads its caret and selection, as the text action
@@ -61,7 +81,9 @@ that route could check:
   covers this route and says what each of its receipts means.
 - **`virtual_keyboard`** types the text. `executed` means the keys were
   sent: Waldo does not read the field. It refuses text holding a character
-  the active keyboard layout cannot produce. Named in the action, it looks
+  the active keyboard layout cannot produce, and text sent while an earlier
+  action holds a key that typing it would disturb, which *A receipt that is
+  not `executed`* sets out. Named in the action, it looks
   for no field: the keys go to whatever has focus in the focused window as
   they are sent. A character the layout produces only through a dead key,
   as an accented letter often is, is typed as the dead key and then the
@@ -168,6 +190,31 @@ action left `pressed`, and it takes one up as a keyboard action begins and
 when it reads the keymap again. So after either refusal such a key
 may be up: where the action you send again needs it down, press it again
 in the same batch.
+
+One more refusal is typed text's alone, and comes from what earlier actions,
+in this batch or one before it, left the keyboard holding. Typing presses
+and releases every key it types with, and plans each character for a
+keyboard with no modifier down. So the `virtual_keyboard` route refuses
+with `unsupported_capability`, before it sends any key:
+
+- all text, while a `key` action holds a modifier `pressed`, as `shift` or
+  `ctrl`, or while a lock an earlier action turned on is still on.
+  `Caps_Lock` and `Num_Lock` stay on after their key is released, until it
+  is pressed again;
+- text typed with a key that a `key` action holds `pressed`, whatever the
+  key: typing would release it partway through. Text that needs none of the
+  held keys is typed, and they stay down.
+
+The message says which. None of the text arrived: release the key, as
+`{"type":"key","key":"shift","state":"released"}` does, or press the lock's
+key again, and send the text.
+
+Only typing is refused this way. The `accessibility` route presses no key.
+A paste sends its chord with the held key still down, so the application
+sees the chord with that key added to it, and `automatic` goes on from this
+refusal to a paste where it has not already tried one. So release what
+earlier actions hold before a text action by any route, and press it again
+afterwards where later actions need it down.
 
 **`indeterminate`** means the text may be in the field. The batch stops
 there, and `automatic` tries no other route. By the `accessibility` route

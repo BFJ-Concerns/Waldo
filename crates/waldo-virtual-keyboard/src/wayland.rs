@@ -57,6 +57,10 @@ pub(crate) struct Device {
     state: WaylandState,
     keyboard: ZwpVirtualKeyboardV1,
     _seat_keyboard: Option<wl_keyboard::WlKeyboard>,
+    /// Called with each key as it is queued, so a test can act partway
+    /// through a dispatch.
+    #[cfg(test)]
+    pub(crate) on_key: Option<Box<dyn Fn(u32, bool) + Send>>,
 }
 
 #[derive(Default)]
@@ -83,7 +87,7 @@ impl Device {
         Self::connect_on(connection, deadline)
     }
 
-    fn connect_on(
+    pub(crate) fn connect_on(
         connection: Connection,
         deadline: Instant,
     ) -> Result<(Self, Option<String>), ProtocolError> {
@@ -125,6 +129,8 @@ impl Device {
                 state,
                 keyboard,
                 _seat_keyboard: seat_keyboard,
+                #[cfg(test)]
+                on_key: None,
             },
             compositor_keymap,
         ))
@@ -192,6 +198,10 @@ impl Device {
             keycode,
             if pressed { KEY_PRESSED } else { KEY_RELEASED },
         );
+        #[cfg(test)]
+        if let Some(on_key) = &self.on_key {
+            on_key(keycode, pressed);
+        }
     }
 
     pub(crate) fn modifiers(&self, depressed: u32, latched: u32, locked: u32, group: u32) {
@@ -204,7 +214,7 @@ impl Device {
         move |text| *pending.lock().unwrap() = Some(text)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "scripted-compositor"))]
     pub(crate) fn disconnect_for_test(&self) {
         use std::os::fd::AsRawFd;
         nix::sys::socket::shutdown(
@@ -304,13 +314,25 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
         _qh: &QueueHandle<Self>,
     ) {
         if let wl_keyboard::Event::Keymap { format, fd, size } = event {
-            state.pending_keymap = Some(match format {
-                WEnum::Value(wl_keyboard::KeymapFormat::XkbV1) => read_keymap(fd, size),
-                other => Err(ProtocolError::unsupported_capability(format!(
-                    "the compositor keymap format {other:?} is not XKB v1"
-                ))),
-            });
+            state.pending_keymap = reported_keymap(format, fd, size);
         }
+    }
+}
+
+/// The keymap a seat's keymap event reports. A seat that says it has no
+/// keymap reports none, as a seat that sends no keymap event does, so the
+/// keyboard keeps to the keymap it would otherwise use.
+fn reported_keymap(
+    format: WEnum<wl_keyboard::KeymapFormat>,
+    fd: OwnedFd,
+    size: u32,
+) -> Option<Result<String, ProtocolError>> {
+    match format {
+        WEnum::Value(wl_keyboard::KeymapFormat::XkbV1) => Some(read_keymap(fd, size)),
+        WEnum::Value(wl_keyboard::KeymapFormat::NoKeymap) => None,
+        other => Some(Err(ProtocolError::unsupported_capability(format!(
+            "the compositor keymap format {other:?} is not XKB v1"
+        )))),
     }
 }
 
@@ -340,7 +362,22 @@ impl Dispatch<ZwpVirtualKeyboardV1, ()> for WaylandState {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_KEYMAP_BYTES, read_keymap};
+    use super::{MAX_KEYMAP_BYTES, WEnum, read_keymap, reported_keymap, wl_keyboard};
+
+    #[test]
+    fn a_seat_with_no_keymap_reports_none_and_an_unknown_format_is_unsupported() {
+        let null = || std::fs::File::open("/dev/null").unwrap().into();
+        assert!(
+            reported_keymap(WEnum::Value(wl_keyboard::KeymapFormat::NoKeymap), null(), 0).is_none()
+        );
+        let unknown = reported_keymap(WEnum::Unknown(7), null(), 0)
+            .expect("an unknown format is reported")
+            .unwrap_err();
+        assert_eq!(
+            unknown.code,
+            waldo_protocol::ErrorCode::UnsupportedCapability
+        );
+    }
 
     #[test]
     fn setup_times_out_when_the_compositor_keeps_the_socket_open() {
