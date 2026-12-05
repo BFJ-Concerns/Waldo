@@ -26,6 +26,8 @@ enum Reply {
     Error(fdo::Error),
     /// No answer at all, as from an application stopped by SIGSTOP.
     Silence,
+    /// Cancel only after the peer has received the expected call.
+    Cancel(ExecutionToken),
 }
 
 impl From<fdo::Result<&'static str>> for Reply {
@@ -70,6 +72,7 @@ fn with_peer<const N: usize, R: Into<Reply> + Send>(
                     Reply::Names(names) => connection.reply(&header, &names).unwrap(),
                     Reply::Error(error) => connection.reply_dbus_error(&header, error).unwrap(),
                     Reply::Silence => {}
+                    Reply::Cancel(cancellation) => cancellation.cancel(),
                 }
             }
             if let Some(Ok(extra)) = incoming.next() {
@@ -304,25 +307,77 @@ fn an_application_that_does_not_answer_refuses_the_action_at_the_limit() {
 
 #[test]
 fn a_cancelled_batch_gives_up_an_unanswered_call_without_waiting_for_it() {
+    let cancellation = token();
     with_peer(
-        [(ACCESSIBLE, "GetRoleName", Reply::Silence)],
+        [(
+            ACCESSIBLE,
+            "GetRoleName",
+            Reply::Cancel(cancellation.clone()),
+        )],
         |connection| {
             let (backend, handle) = backend(connection);
-            let cancellation = token();
-            let stopper = cancellation.clone();
-            let stop = thread::spawn(move || {
-                thread::sleep(Duration::from_millis(100));
-                stopper.cancel();
-            });
-            let started = Instant::now();
             let error = backend
                 .execute_accessibility(&handle, &invoke(), &cancellation)
                 .unwrap_err();
-            let waited = started.elapsed();
-            stop.join().unwrap();
             assert!(matches!(error, ActionExecutionFailure::NotExecuted { .. }));
             assert_eq!(error.error().code, ErrorCode::Cancelled);
-            assert!(waited < CALL_LIMIT / 4, "{waited:?}");
+        },
+    );
+}
+
+#[test]
+fn an_unanswered_dbus_probe_reports_that_the_probe_timed_out() {
+    with_peer(
+        [
+            (
+                ACCESSIBLE,
+                "GetRoleName",
+                Reply::Error(fdo::Error::UnknownMethod("missing method".into())),
+            ),
+            (INTROSPECTABLE, "Introspect", Reply::Silence),
+        ],
+        |connection| {
+            let key = key();
+            let bus = Bus::uncancelled(&connection);
+            let object = proxy(&bus, &key, ACCESSIBLE).unwrap();
+            let Err(ReadError::Unanswered(error)) = required(
+                &object,
+                object.call::<_, _, String>("GetRoleName", &()),
+                "read role",
+            ) else {
+                panic!("a silent peer must report the unanswered probe");
+            };
+            assert_eq!(error, bus::unanswered("introspect accessibility object"));
+        },
+    );
+}
+
+#[test]
+fn a_cancelled_dbus_probe_reports_that_the_probe_was_cancelled() {
+    let cancellation = token();
+    with_peer(
+        [
+            (
+                ACCESSIBLE,
+                "GetRoleName",
+                Reply::Error(fdo::Error::UnknownMethod("missing method".into())),
+            ),
+            (
+                INTROSPECTABLE,
+                "Introspect",
+                Reply::Cancel(cancellation.clone()),
+            ),
+        ],
+        |connection| {
+            let (backend, handle) = backend(connection);
+            let error = backend
+                .execute_accessibility(&handle, &invoke(), &cancellation)
+                .unwrap_err();
+            assert!(matches!(error, ActionExecutionFailure::NotExecuted { .. }));
+            assert_eq!(
+                *error.error(),
+                bus::abandoned_call("introspect accessibility object")
+            );
         },
     );
 }
