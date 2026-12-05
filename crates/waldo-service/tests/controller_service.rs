@@ -2890,6 +2890,40 @@ async fn typed_text_settles_while_the_caret_after_it_blinks_and_its_change_holds
 }
 
 #[tokio::test]
+async fn typed_text_settles_while_a_red_caret_blinks_on_green() {
+    // The two colours have the same sum of channels, so only the channels
+    // themselves show the caret turning back.
+    let frames = typed_text_then_blinking(1, 0)
+        .into_iter()
+        .map(|mut frame| {
+            for pixel in frame.pixels_mut() {
+                *pixel = if *pixel == PAPER {
+                    image::Rgba([0, 250, 0, 255])
+                } else {
+                    image::Rgba([250, 0, 0, 255])
+                };
+            }
+            frame
+        })
+        .collect();
+    let result = act_on_scripted_frames_with(
+        ScriptedFrameCapturer::images(frames),
+        1.0,
+        key_a,
+        frame_changed,
+    )
+    .await;
+
+    assert_eq!(
+        result.completion_evidence.frame_state,
+        ApplicationFrameState::Settled,
+        "{:?}",
+        result.completion_evidence
+    );
+    assert_eq!(result.application_outcome, ApplicationOutcome::Completed);
+}
+
+#[tokio::test]
 async fn a_caret_by_turns_two_columns_and_one_settles() {
     let result = act_on_scripted_frames(ScriptedFrameCapturer::images(typed_text_then_blinking(
         2, 1,

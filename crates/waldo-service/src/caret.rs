@@ -11,8 +11,9 @@
 //! lies within a rectangle no wider than [`CARET_MAX_WIDTH`] and no taller
 //! than [`CARET_MAX_HEIGHT`] logical pixels. Such a difference is neither a
 //! change nor a blink until the pixels show which. A caret turns back, so a
-//! narrow difference is a blink once every pixel it changes has turned back
-//! at least once since the last wider difference and stays within the
+//! narrow difference is a blink once every pixel it changes has turned back,
+//! some channel of it moving the way it came, at least once since the last
+//! wider difference and stays within the
 //! values it has taken since. A narrow difference whose pixels have still
 //! not turned back once [`CARET_TURN`] has passed since the first such
 //! difference is a change, and so is each one like it after. A frame that
@@ -142,9 +143,9 @@ struct PixelHistory {
     /// The least and greatest value of each channel it has taken.
     least: [u8; 4],
     greatest: [u8; 4],
-    /// Which way its brightness last moved.
-    last_move: Option<Ordering>,
-    /// Whether it has moved back the other way.
+    /// Which way each channel last moved.
+    last_move: [Option<Ordering>; 4],
+    /// Whether any channel has moved back the way it came.
     turned: bool,
 }
 
@@ -190,24 +191,22 @@ impl CaretBlinks {
         let history = self.pixels.entry(pixel.at).or_insert(PixelHistory {
             least: pixel.before,
             greatest: pixel.before,
-            last_move: None,
+            last_move: [None; 4],
             turned: false,
         });
         let within = (0..4).all(|channel| {
             (history.least[channel]..=history.greatest[channel]).contains(&pixel.after[channel])
         });
-        let brightness = |value: [u8; 4]| {
-            value[..3]
-                .iter()
-                .map(|channel| u32::from(*channel))
-                .sum::<u32>()
-        };
-        let direction = brightness(pixel.after).cmp(&brightness(pixel.before));
-        if direction != Ordering::Equal {
-            if history.last_move.is_some_and(|last| last != direction) {
+        for channel in 0..4 {
+            let direction = pixel.after[channel].cmp(&pixel.before[channel]);
+            if direction == Ordering::Equal {
+                continue;
+            }
+            let last = &mut history.last_move[channel];
+            if last.is_some_and(|last| last != direction) {
                 history.turned = true;
             }
-            history.last_move = Some(direction);
+            *last = Some(direction);
         }
         for channel in 0..4 {
             history.least[channel] = history.least[channel].min(pixel.after[channel]);
@@ -486,6 +485,39 @@ mod tests {
         let frames = [2, 1, 2, 1, 2].map(|columns| caret_columns(50, columns));
 
         assert_eq!(verdicts(&frames), [Undecided, NoChange, NoChange, NoChange]);
+    }
+
+    #[test]
+    fn a_caret_between_two_colours_of_equal_brightness_is_a_blink_once_it_turns() {
+        // Red on green: every channel moves, but their sum never does.
+        let frame = |on: bool| {
+            let mut image = RgbaImage::from_pixel(200, 60, Rgba([0, 250, 0, 255]));
+            if on {
+                for y in 20..40 {
+                    image.put_pixel(50, y, Rgba([250, 0, 0, 255]));
+                }
+            }
+            image
+        };
+        let frames = [true, false, true, false, true].map(frame);
+
+        assert_eq!(verdicts(&frames), [Undecided, NoChange, NoChange, NoChange]);
+    }
+
+    #[test]
+    fn a_line_whose_hue_keeps_moving_one_way_is_a_change() {
+        // Red gives way to blue at constant brightness, never turning back.
+        let frames: Vec<_> = (0..40u8)
+            .map(|step| {
+                let mut image = RgbaImage::from_pixel(200, 60, BACKGROUND);
+                for y in 10..50 {
+                    image.put_pixel(100, y, Rgba([240 - 6 * step, 0, 6 * step, 255]));
+                }
+                image
+            })
+            .collect();
+
+        change_follows(&verdicts(&frames));
     }
 
     /// A field with a line one pixel wide at x 100, of `shade`.
