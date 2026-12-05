@@ -499,6 +499,9 @@ use is refused, before any keys are planned, with a retryable `backend_failure`
 that lasts until the compositor's active layout and keymap agree, so
 sending the action again can meet it again.
 
+A chord uses keys that earlier actions are holding. It presses and
+releases each remaining key once, leaving the earlier keys held.
+
 ## Schema majors
 
 A client names the protocol's schema major in the `hello` it opens its

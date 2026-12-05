@@ -100,6 +100,8 @@ impl KeyboardModel {
                 self.push_key(&mut transitions, keycode, state);
             }
             PreparedKeyboardAction::Chord(mut keycodes) => {
+                let mut seen = self.held_keys.clone();
+                keycodes.retain(|keycode| seen.insert(*keycode));
                 keycodes.sort_by_key(|keycode| !self.modifiers_by_keycode.contains_key(keycode));
                 for keycode in &keycodes {
                     self.push_key(&mut transitions, *keycode, InputState::Pressed);
@@ -265,6 +267,27 @@ mod tests {
             ]
         );
         assert!(model.held_keys().is_empty());
+    }
+
+    #[test]
+    fn a_chord_releases_only_keys_it_pressed() {
+        let keymap = keymap("gb");
+        let mut model = model(&keymap, 0);
+        let ctrl = named(&keymap, xkb::keysyms::KEY_Control_L);
+        let a = named(&keymap, xkb::Keysym::from_char('a').raw());
+        model
+            .plan(PreparedKeyboardAction::Key {
+                keycode: ctrl,
+                state: InputState::Pressed,
+            })
+            .unwrap();
+
+        let transitions = model
+            .plan(PreparedKeyboardAction::Chord(vec![a, ctrl, a]))
+            .unwrap();
+        assert_eq!(transitions, vec![pressed(a), released(a)]);
+        assert_eq!(model.held_keys(), vec![ctrl]);
+        assert!(model.has_active_modifiers());
     }
 
     #[test]
