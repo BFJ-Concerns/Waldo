@@ -2995,6 +2995,63 @@ async fn a_wait_for_a_frame_change_is_not_met_by_a_caret_blink() {
 }
 
 #[tokio::test]
+async fn typed_text_beside_a_line_whose_colour_keeps_moving_keeps_the_frame_changing() {
+    // The line is one pixel wide and changes in the same pixels at every
+    // frame, darker each time, and never turns back as a caret does.
+    let mut frames = vec![text_field(0, 0)];
+    frames.extend((0..60u8).map(|step| {
+        let mut frame = text_field(40, 0);
+        let shade = 30 + 2 * step;
+        for y in 4..44 {
+            frame.put_pixel(200, y, image::Rgba([shade, shade, shade, 255]));
+        }
+        frame
+    }));
+    let result = act_on_scripted_frames_with(
+        ScriptedFrameCapturer::images(frames),
+        1.0,
+        key_a,
+        frame_changed,
+    )
+    .await;
+
+    assert_eq!(
+        result.completion_evidence.frame_state,
+        ApplicationFrameState::Changing,
+        "{:?}",
+        result.completion_evidence
+    );
+    assert!(result.completion_evidence.settle_deadline_reached);
+    assert_eq!(result.application_outcome, ApplicationOutcome::Inconclusive);
+}
+
+#[tokio::test]
+async fn a_key_after_which_a_caret_blinks_by_turns_one_column_and_two_leaves_the_frame_unchanged() {
+    let frames = [0, 1, 0, 2]
+        .into_iter()
+        .cycle()
+        .take(80)
+        .map(|caret| text_field(40, caret))
+        .collect();
+    let result = act_on_scripted_frames_with(
+        ScriptedFrameCapturer::images(frames),
+        1.0,
+        key_a,
+        frame_changed,
+    )
+    .await;
+
+    assert_eq!(
+        result.completion_evidence.frame_state,
+        ApplicationFrameState::Unchanged,
+        "{:?}",
+        result.completion_evidence
+    );
+    assert_eq!(result.verification, [false]);
+    assert_eq!(result.application_outcome, ApplicationOutcome::Failed);
+}
+
+#[tokio::test]
 async fn text_that_grows_a_sliver_at_a_time_keeps_the_frame_changing() {
     // Each frame adds two columns of text and draws no caret, so every
     // difference is as narrow as a caret but reaches new pixels.

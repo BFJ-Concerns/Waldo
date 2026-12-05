@@ -884,9 +884,7 @@ async fn text_typed_into_a_field_settles_while_its_caret_blinks() {
     assert_eq!(typed.application_outcome, ApplicationOutcome::Completed);
 
     // The caret is at the end already, so End moves nothing, and GTK only
-    // starts the caret's blink again: it is solid at first and fades within
-    // the second the Act samples for. Its samples differ, and only as the
-    // caret does.
+    // starts the caret's blink again.
     let typed_observation = typed.observation.expect("the Act observed its result");
     let nothing = act_verified(
         &mut client,
@@ -899,14 +897,48 @@ async fn text_typed_into_a_field_settles_while_its_caret_blinks() {
             .to_vec(),
     )
     .await;
-    assert_eq!(
-        nothing.completion_evidence.frame_state,
-        waldo_protocol::ApplicationFrameState::Unchanged,
-        "{:?}",
-        nothing.completion_evidence
-    );
+    assert_application_unchanged(&nothing);
     assert_eq!(nothing.verification, [false]);
     assert_eq!(nothing.application_outcome, ApplicationOutcome::Failed);
+
+    // GTK holds the caret solid for about a second after a key, then blinks
+    // it for ten. The pointer is put out of the way first, and moved within
+    // the empty corner once the caret blinks, which leaves the application
+    // as it was: the Act's samples differ only as the caret does.
+    let output = desktop.outputs[0].logical_bounds;
+    let corner = |inset: f64| Action::PointerMoveAbsolute {
+        position: LogicalPoint {
+            x: output.origin.x + output.width - inset,
+            y: output.origin.y + output.height - inset,
+        },
+    };
+    act(
+        &mut client,
+        &nothing.observation.expect("the Act observed its result"),
+        vec![corner(8.0)],
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let blinking = observe(&mut client, &desktop).await;
+    let still = act_verified(&mut client, &blinking, vec![corner(4.0)]).await;
+    assert_application_unchanged(&still);
+    assert_eq!(still.verification, [false]);
+    assert_eq!(still.application_outcome, ApplicationOutcome::Failed);
+}
+
+/// Asserts that an Act's samples saw no change to the application: GTK hides
+/// the pointer while keys go in and shows it when it moves, so the pointer's
+/// image alone may have changed.
+fn assert_application_unchanged(result: &ActResult) {
+    assert!(
+        matches!(
+            result.completion_evidence.frame_state,
+            waldo_protocol::ApplicationFrameState::Unchanged
+                | waldo_protocol::ApplicationFrameState::CursorOnly
+        ),
+        "{:?}",
+        result.completion_evidence
+    );
 }
 
 /// Acts on `before`, verifying that the frame changed from it, and returns

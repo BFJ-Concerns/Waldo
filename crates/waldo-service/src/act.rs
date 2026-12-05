@@ -11,7 +11,7 @@ use waldo_protocol::{
 
 use crate::{
     batch::BatchActionExecutor,
-    caret::{CaretBlinks, Difference, difference},
+    caret::{Difference, difference},
     desktop::Desktop,
     dispatch::lease_error,
     observe::{
@@ -329,7 +329,6 @@ async fn capture_post_action_observation(
         .and(grounding.application_pixels.as_ref())
         .map(FramePixels::png);
     let mut last_frame: Option<SampledFrame> = None;
-    let mut caret_blinks = CaretBlinks::default();
     let mut completion_error = None;
     // Frames are sampled bare; accessibility state is read once, for the
     // frame that is returned, so an application that stopped answering holds
@@ -367,32 +366,28 @@ async fn capture_post_action_observation(
         let differs = settling
             .previous_application_frame()
             .is_some_and(|previous| previous != frame.1);
-        let caret_blink = if expect_visual_change && differs {
-            let measured = match previous_pixels.take() {
-                Some(previous) => {
-                    let (current, scale) = (sampled.application_png(), sampled.scale());
-                    let token = cancellation.clone();
-                    let measured = tokio::task::spawn_blocking(move || {
-                        difference(&previous, &current, scale, || token.is_cancelled())
-                    })
-                    .await;
-                    if cancellation.is_cancelled() {
-                        break;
-                    }
-                    // A comparison that did not finish counts as a change.
-                    measured.ok().flatten().unwrap_or(Difference::Wider)
+        let pixels = match previous_pixels.take() {
+            Some(previous) if expect_visual_change && differs => {
+                let (current, scale) = (sampled.application_png(), sampled.scale());
+                let token = cancellation.clone();
+                let measured = tokio::task::spawn_blocking(move || {
+                    difference(&previous, &current, scale, || token.is_cancelled())
+                })
+                .await;
+                if cancellation.is_cancelled() {
+                    break;
                 }
-                // The cited observation's pixels are no longer kept.
-                None => Difference::Wider,
-            };
-            !caret_blinks.is_change(measured)
-        } else {
-            false
+                // A comparison that did not finish counts as a change.
+                Some(measured.ok().flatten().unwrap_or(Difference::Wider))
+            }
+            // Where the cited observation's pixels are no longer kept, its
+            // fingerprint alone is compared.
+            _ => None,
         };
         previous_pixels = Some(sampled.application_png());
         last_frame = Some(sampled);
         if !expect_visual_change
-            || settling.observe(Instant::now(), duration, frame, caret_blink) == Next::Stop
+            || settling.observe(Instant::now(), duration, frame, pixels) == Next::Stop
         {
             break;
         }
