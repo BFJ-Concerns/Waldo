@@ -167,9 +167,8 @@ command-line client, image coordinates and what Waldo's results mean.
 
 ### Taking back control
 
-Press Esc in the agent's session — Claude Code, the Codex CLI or the
-Antigravity CLI — to interrupt the agent so that it plans no further
-actions. When no batch is running, the agent's driving lease lapses 30
+Interrupt the agent in its own session, with whatever its client provides
+for that, so that it plans no further actions. When no batch is running, the agent's driving lease lapses 30
 seconds after its last action (`WALDO_LEASE_IDLE_TIMEOUT_SECONDS`) and any
 held keys or buttons are released.
 A batch that is still running keeps its lease, and only the connection that

@@ -45,13 +45,15 @@ agent needs it.
   program, and anything it starts in turn, runs in the private desktop's
   environment; a program the agent starts from its own shell, which has the
   live desktop's environment, opens on the live desktop. An application
-  that keeps one instance per profile, as browsers do, launched this way
-  finds its profile under the desktop's home and its session bus as the
-  desktop's own, so it starts an instance of its own on the private desktop
-  and needs no profile directory made for it; a second launch into the same
-  desktop joins the first. Given the operator's home or profile directory,
-  it hands the launch to the operator's instance, which opens it on the
-  live desktop. A launch that exits at once reporting success and leaves
+  that keeps one instance per profile, as browsers commonly do, launched
+  this way looks for its profile under the desktop's home and for a
+  running instance on the desktop's own session bus, so it can start an
+  instance of its own on the private desktop without a profile directory
+  made for it. Given the operator's home or profile directory, it can hand
+  the launch to the operator's instance, which opens on the live desktop.
+  Waldo detects neither: which instance takes a launch is the
+  application's own behaviour, so the agent confirms in Query's `windows`
+  where a launch opened. A launch that exits at once reporting success and leaves
   no window of it on the private desktop opened nothing the agent can use
   there; a running instance elsewhere taking the launch, as above, is one
   way that happens, and such an instance is not the agent's. One that exits at once with a
@@ -689,8 +691,9 @@ agent needs it.
   `cancelled` where it had sent nothing, a wait or a capture included, and
   `indeterminate` with `cancelled` where something may have reached the
   application. Three receipts read otherwise: text the accessibility route
-  has already sent finishes, `executed` or `indeterminate` with
-  `verification_failed`; a paste whose text is on offer is `indeterminate`,
+  has already sent finishes, `executed`, `failed` with
+  `unsupported_capability` where the field refused the edit before
+  changing anything, or `indeterminate` with `verification_failed`; a paste whose text is on offer is `indeterminate`,
   as *Text entry that refuses* says; and a Stop that comes once every
   action has run leaves every receipt `executed`. Such a result carries no
   observation; where the Stop came during the closing observation, it

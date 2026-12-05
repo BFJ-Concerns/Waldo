@@ -262,13 +262,14 @@ runs in the desktop's environment:
 
 Only the environment changes: the program sees the same files as the shell
 that launched it. An application that keeps one instance per profile, as
-browsers do, finds its profile under the desktop's home and its session bus
-as the desktop's own, so it does not find an instance running on the live
-desktop: it starts one of its own on the private desktop, and a second
-launch into the same desktop joins it. Given your home or profile directory
-on its command line, it hands the launch to your running instance instead,
-which opens it on the live desktop, and opens nothing on the private
-desktop.
+browsers commonly do, looks for its profile under the desktop's home and
+for a running instance on the desktop's own session bus, where it finds
+none of yours, so it can start an instance of its own on the private
+desktop. Given your home or profile directory on its command line, it can
+find your running instance through that profile and hand the launch to it,
+which then opens on the live desktop. Waldo does not detect either: it
+only sets the environment, and which instance takes a launch is the
+application's own behaviour.
 
 When the controller refuses the launch, nothing is run: the refusal is
 printed and the exit status is 1. The live desktop's identifier is refused,
@@ -358,9 +359,10 @@ way or an accessibility call already sent. The actions after it are
 `not_executed`. Three cases differ:
 
 - Text the accessibility route has already sent finishes without looking
-  at the Stop, within about two seconds, and its receipt is `executed`
-  where the field shows the text, and otherwise `indeterminate` with
-  `verification_failed`.
+  at the Stop, within about two seconds. Its receipt is `executed` where
+  the field shows the text, `failed` with `unsupported_capability` where
+  the field refused the edit before changing anything, and otherwise
+  `indeterminate` with `verification_failed`.
 - A paste whose text is already on offer is `indeterminate` whether or not
   its chord was sent, as
   [When text entry refuses](#when-text-entry-refuses) describes.
