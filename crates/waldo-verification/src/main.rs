@@ -1,4 +1,7 @@
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use clap::{Parser, Subcommand};
 use waldo_verification::{
@@ -28,7 +31,7 @@ struct Arguments {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Validate a retained run record and all of its evidence references.
+    /// Validate a run record and its evidence files (paths relative to the record).
     ValidateRecord { input: PathBuf },
     /// Emit a reproducible target grid for an independent fixture.
     TargetGrid {
@@ -156,6 +159,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Command::ValidateRecord { input } => {
             let record: RunRecord = serde_json::from_slice(&fs::read(&input)?)?;
             record.validate()?;
+            verify_record_evidence(&input, &record)?;
             println!("valid run record: {}", record.run_id);
         }
         Command::TargetGrid {
@@ -306,6 +310,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err(
                     "final desktop conformance campaign failed; inspect retained evidence".into(),
                 );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_record_evidence(
+    input: &Path,
+    record: &RunRecord,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let directory = input.parent().unwrap_or_else(|| Path::new("."));
+    for artifact in &record.evidence {
+        let path = directory.join(&artifact.location);
+        let context = || format!("evidence {} at {}", artifact.id, path.display());
+        if !fs::metadata(&path)
+            .map_err(|error| format!("{}: {error}", context()))?
+            .is_file()
+        {
+            return Err(format!("{} is not a regular file", context()).into());
+        }
+        let file = fs::File::open(&path).map_err(|error| format!("{}: {error}", context()))?;
+        if let Some(expected) = &artifact.digest {
+            let actual = digest::sha256_open_file(file)
+                .map_err(|error| format!("{}: {error}", context()))?;
+            if !actual.eq_ignore_ascii_case(&expected.value) {
+                return Err(format!(
+                    "{} has SHA-256 {actual}, expected {}",
+                    context(),
+                    expected.value
+                )
+                .into());
             }
         }
     }
