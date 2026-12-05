@@ -110,6 +110,35 @@ struct PendingPasteRestore {
 }
 
 impl PreservationState {
+    /// The active guard, where `preservation_id` names it and the batch
+    /// asking is its owner's, in the driving session that took it, and has
+    /// not been stopped. Restoring and keeping a guard take this one rule.
+    fn authorised_guard(
+        &self,
+        preservation_id: ClipboardPreservationId,
+        cancellation: &ExecutionToken,
+    ) -> Result<&PreservationGuard, ActionExecutionFailure> {
+        let guard = self.guard.as_ref().ok_or_else(|| {
+            ActionExecutionFailure::not_executed(ProtocolError::invalid_request(
+                "no clipboard preservation guard is active",
+            ))
+        })?;
+        if guard.id != preservation_id
+            || guard.owner != cancellation.owner()
+            || guard.session != cancellation.driving_session()
+        {
+            return Err(ActionExecutionFailure::not_executed(ProtocolError {
+                code: ErrorCode::NotLeaseOwner,
+                message: "clipboard preservation guard belongs to another driving session".into(),
+                retryable: false,
+            }));
+        }
+        if cancellation.is_cancelled() {
+            return Err(ActionExecutionFailure::not_executed(cancelled()));
+        }
+        Ok(guard)
+    }
+
     /// Records a successful restoration of `snapshot`, published by
     /// `publication` when it was not empty. The restored clipboard replaces
     /// whatever a paste left to restore, so that restoration is dropped with
@@ -528,25 +557,10 @@ impl ClipboardExecutor {
                 "clipboard preservation state lock is poisoned",
             ))
         })?;
-        let guard = state.guard.as_ref().ok_or_else(|| {
-            ActionExecutionFailure::not_executed(ProtocolError::invalid_request(
-                "no clipboard preservation guard is active",
-            ))
-        })?;
-        if guard.id != preservation_id
-            || guard.owner != cancellation.owner()
-            || guard.session != cancellation.driving_session()
-        {
-            return Err(ActionExecutionFailure::not_executed(ProtocolError {
-                code: ErrorCode::NotLeaseOwner,
-                message: "clipboard preservation guard belongs to another driving session".into(),
-                retryable: false,
-            }));
-        }
-        if cancellation.is_cancelled() {
-            return Err(ActionExecutionFailure::not_executed(cancelled()));
-        }
-        let snapshot = guard.snapshot.clone();
+        let snapshot = state
+            .authorised_guard(preservation_id, cancellation)?
+            .snapshot
+            .clone();
         let result = restore(&snapshot);
         match result {
             Ok(publication) => {
@@ -574,24 +588,7 @@ impl ClipboardExecutor {
             ))
         })?;
         Self::promote_publication_failure(&mut state);
-        let guard = state.guard.as_ref().ok_or_else(|| {
-            ActionExecutionFailure::not_executed(ProtocolError::invalid_request(
-                "no clipboard preservation guard is active",
-            ))
-        })?;
-        if guard.id != preservation_id
-            || guard.owner != cancellation.owner()
-            || guard.session != cancellation.driving_session()
-        {
-            return Err(ActionExecutionFailure::not_executed(ProtocolError {
-                code: ErrorCode::NotLeaseOwner,
-                message: "clipboard preservation guard belongs to another driving session".into(),
-                retryable: false,
-            }));
-        }
-        if cancellation.is_cancelled() {
-            return Err(ActionExecutionFailure::not_executed(cancelled()));
-        }
+        state.authorised_guard(preservation_id, cancellation)?;
         if let Some(error) = &state.failure {
             return Err(ActionExecutionFailure::not_executed(blocked_by_restore(
                 error,
