@@ -631,10 +631,6 @@ impl<C: PasteClipboard, K: PasteKeyboard> ActionExecutor for DesktopActionExecut
                 .as_ref()
                 .map_err(|error| unavailable_backend("virtual-pointer", error))?
                 .execute(action, cancellation),
-            Action::Key { .. } | Action::KeyChord { .. } => {
-                let window = self.focused_window()?;
-                self.execute_with_focus(action, window.as_ref(), cancellation)
-            }
             Action::Text { text, route } => self.execute_text(text, *route, None, cancellation),
             Action::ClipboardRead { .. }
             | Action::ClipboardWrite { .. }
@@ -646,16 +642,10 @@ impl<C: PasteClipboard, K: PasteKeyboard> ActionExecutor for DesktopActionExecut
                 .as_ref()
                 .map_err(|error| unavailable_backend("clipboard", error))?
                 .execute(action, cancellation),
-            Action::Accessibility { .. } => self
-                .accessibility
-                .as_ref()
-                .ok_or_else(|| {
-                    ActionExecutionFailure::not_executed(ProtocolError {
-                        retryable: true,
-                        ..ProtocolError::unsupported_capability("AT-SPI backend is unavailable")
-                    })
-                })?
-                .execute(action, cancellation),
+            Action::Key { .. } | Action::KeyChord { .. } | Action::Accessibility { .. } => {
+                let window = self.focused_window()?;
+                self.execute_with_focus(action, window.as_ref(), cancellation)
+            }
             _ => self.niri.execute(action, cancellation),
         }
     }
@@ -677,6 +667,16 @@ impl<C: PasteClipboard, K: PasteKeyboard> ActionExecutor for DesktopActionExecut
                 || self.require_window_held(window),
                 || Ok(()),
             ),
+            Action::Accessibility { .. } => self
+                .accessibility
+                .as_ref()
+                .ok_or_else(|| {
+                    ActionExecutionFailure::not_executed(ProtocolError {
+                        retryable: true,
+                        ..ProtocolError::unsupported_capability("AT-SPI backend is unavailable")
+                    })
+                })?
+                .execute_with_focus(action, window, cancellation),
             _ => self.execute(action, cancellation),
         }
     }

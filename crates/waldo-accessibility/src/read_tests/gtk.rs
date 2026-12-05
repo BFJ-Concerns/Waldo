@@ -74,6 +74,7 @@ fn a_removed_gtk_element_is_stale_with_a_french_dbus_reply() {
     let handle = backend.state.lock().unwrap().registry.handle_for(
         button.clone(),
         application.clone(),
+        &window(),
         None,
     );
 
@@ -113,7 +114,7 @@ fn a_removed_gtk_element_is_stale_with_a_french_dbus_reply() {
     );
 
     let error = backend
-        .execute_accessibility(&handle, &invoke(), &token())
+        .execute_accessibility(&handle, &invoke(), Some(&window()), &token())
         .unwrap_err();
     assert!(matches!(error, ActionExecutionFailure::NotExecuted { .. }));
     assert_eq!(error.error().code, ErrorCode::StaleAccessibilityTarget);
