@@ -108,15 +108,6 @@ pub struct ActiveLayout {
 /// keyboard action.
 pub type ActiveLayoutSource = Arc<dyn Fn() -> Result<ActiveLayout, ProtocolError> + Send + Sync>;
 
-/// Where the keymap in use came from.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum KeymapOrigin {
-    /// The seat's keyboard reported the compositor's keymap.
-    Compositor,
-    /// The operator's `XKB_DEFAULT_*` environment compiled to it.
-    XkbEnvironment,
-}
-
 /// Why the keyboard route is unavailable for this session, in words Query
 /// can disclose as the capability's limitation.
 #[derive(Clone, Debug, PartialEq)]
@@ -138,8 +129,6 @@ impl fmt::Display for KeyboardUnavailable {
 pub struct VirtualKeyboardExecutor {
     endpoints: DesktopEndpoints,
     active_layout: ActiveLayoutSource,
-    origin: KeymapOrigin,
-    layouts: Vec<String>,
     state: Mutex<Option<KeyboardState>>,
 }
 
@@ -151,28 +140,12 @@ impl VirtualKeyboardExecutor {
         endpoints: DesktopEndpoints,
         active_layout: ActiveLayoutSource,
     ) -> Result<Self, KeyboardUnavailable> {
-        let (state, origin) = KeyboardState::connect(&endpoints, &active_layout)?;
+        let state = KeyboardState::connect(&endpoints, &active_layout)?;
         Ok(Self {
             endpoints,
             active_layout,
-            origin,
-            layouts: state
-                .keymap
-                .layout_names()
-                .iter()
-                .map(|name| (*name).to_owned())
-                .collect(),
             state: Mutex::new(Some(state)),
         })
-    }
-
-    pub fn keymap_origin(&self) -> &KeymapOrigin {
-        &self.origin
-    }
-
-    /// The layout names the keymap defines, in group order.
-    pub fn layouts(&self) -> &[String] {
-        &self.layouts
     }
 
     fn with_state<T>(
@@ -186,7 +159,7 @@ impl VirtualKeyboardExecutor {
             ))
         })?;
         if guard.is_none() {
-            let (state, _) = KeyboardState::connect(&self.endpoints, &self.active_layout)
+            let state = KeyboardState::connect(&self.endpoints, &self.active_layout)
                 .map_err(|unavailable| ActionExecutionFailure::not_executed(unavailable.error))?;
             *guard = Some(state);
         }
@@ -302,23 +275,22 @@ impl KeyboardState {
     fn connect(
         endpoints: &DesktopEndpoints,
         active_layout: &ActiveLayoutSource,
-    ) -> Result<(Self, KeymapOrigin), KeyboardUnavailable> {
+    ) -> Result<Self, KeyboardUnavailable> {
         let (mut device, compositor_keymap) =
             Device::connect(endpoints).map_err(|error| KeyboardUnavailable {
                 limitation: format!("virtual keyboard is unavailable: {}", error.message),
                 error,
                 recheck_keymap: false,
             })?;
-        let (keymap, origin) = match compositor_keymap {
-            Some(text) => (
+        let keymap = match compositor_keymap {
+            Some(text) => {
                 compile_compositor_keymap(&text).map_err(|error| KeyboardUnavailable {
                     limitation: error.message.clone(),
                     error,
                     recheck_keymap: true,
-                })?,
-                KeymapOrigin::Compositor,
-            ),
-            None => (xkb_environment_keymap()?, KeymapOrigin::XkbEnvironment),
+                })?
+            }
+            None => xkb_environment_keymap()?,
         };
         device
             .upload_keymap(&keymap.text)
@@ -337,17 +309,14 @@ impl KeyboardState {
             keymap.locking_modifiers_by_keycode.clone(),
             group.index,
         );
-        Ok((
-            Self {
-                device,
-                keymap,
-                group: group.index,
-                model,
-                stale: None,
-                pending_upload: None,
-            },
-            origin,
-        ))
+        Ok(Self {
+            device,
+            keymap,
+            group: group.index,
+            model,
+            stale: None,
+            pending_upload: None,
+        })
     }
 
     /// Adopts a replacement keymap, returning whether it changed.
@@ -781,8 +750,11 @@ mod release_tests {
     #[ignore = "requires a live Niri session"]
     fn live_dispatch_honours_refusal_and_recovers_the_keymap() {
         let layout = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let endpoints = DesktopEndpoints::from_process_environment();
+        let (_, compositor_keymap) = Device::connect(&endpoints).unwrap();
+        let compositor_keymap = compositor_keymap.expect("the live seat reports a keymap");
         let executor = VirtualKeyboardExecutor::initialise(
-            DesktopEndpoints::from_process_environment(),
+            endpoints,
             Arc::new({
                 let layout = Arc::clone(&layout);
                 move || {
@@ -843,6 +815,7 @@ mod release_tests {
                 ))
             })
             .unwrap();
+        assert_eq!(original, compositor_keymap);
         let replacement = ["us,de", "de,us"]
             .into_iter()
             .map(|layouts| {
