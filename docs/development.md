@@ -85,7 +85,8 @@ suite. It also runs tests that Cargo ignores by default. The configuration
 test needs Niri. The accessibility check needs D-Bus, AT-SPI and a running
 systemd user manager. The remaining tests need those services plus Niri and
 Xvfb. The GTK fixture tests, including the clipboard snapshot, also need
-Python 3 with PyGObject and GTK 4.
+Python 3 with PyGObject and GTK 4. The test for a removed GTK element
+needs the `fr_FR.UTF-8` locale and French GLib message catalogue.
 The X11 window tests need Xwayland and xwayland-satellite with on-demand
 activation support. The test of how the accessibility snapshot learns from
 an X server which process owns an X11 window needs only Xvfb.
@@ -108,6 +109,7 @@ cargo test -p waldo-service --test private_desktop_failure -- --ignored
 cargo test -p waldo-service --lib idle_reaper_ends -- --ignored
 cargo test -p waldo-service --lib executor::tests -- --ignored
 cargo test -p waldo-accessibility --lib x11_owner -- --ignored
+cargo test -p waldo-accessibility --lib a_removed_gtk_element -- --ignored
 ```
 
 The supervisor recovery tests need cgroup v2. On a machine without it, add

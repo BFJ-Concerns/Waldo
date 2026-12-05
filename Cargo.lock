@@ -1185,6 +1185,7 @@ dependencies = [
  "waldo-action",
  "waldo-controller",
  "waldo-endpoints",
+ "waldo-private-desktop",
  "waldo-protocol",
  "x11rb",
  "zbus",
