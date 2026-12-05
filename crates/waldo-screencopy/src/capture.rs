@@ -448,6 +448,7 @@ mod tests {
     };
 
     use waldo_endpoints::scripted_compositor::{ScriptedCompositor, push_string};
+    use wayland_client::protocol::wl_registry::WlRegistry;
 
     use super::*;
 
@@ -577,13 +578,78 @@ mod tests {
         }
     }
 
-    #[test]
-    fn known_frame_flags_set_the_orientation() {
-        use zwlr_screencopy_frame_v1::Flags;
+    // Drive the frame handler synchronously so back-to-back events cannot
+    // be separated by the capture loop returning after the first.
+    fn dispatch_frame(
+        events: impl FnOnce(&mut State, &dyn Fn(&mut State, zwlr_screencopy_frame_v1::Event)),
+    ) -> State {
+        let (connection, _peer) = ScriptedCompositor::pair(Duration::from_secs(5)).unwrap();
+        // The frame only needs client-side object IDs for these events.
+        let registry_queue = connection.new_event_queue::<TestRegistry>();
+        let registry = connection
+            .display()
+            .get_registry(&registry_queue.handle(), ());
+        let queue = connection.new_event_queue::<State>();
+        let handle = queue.handle();
+        let shm = registry.bind::<wl_shm::WlShm, _, _>(1, 1, &handle, ());
+        let manager = registry.bind::<ZwlrScreencopyManagerV1, _, _>(2, 3, &handle, ());
+        let output = registry.bind::<wl_output::WlOutput, _, _>(3, 4, &handle, ());
+        let frame = manager.capture_output(0, &output, &handle, ());
+        let mut state = State::new(shm);
+        state.frame = Some(frame.clone());
+        events(&mut state, &|state, event| {
+            State::event(state, &frame, event, &(), &connection, &handle);
+        });
+        state
+    }
 
-        assert!(y_inverted(WEnum::Value(Flags::YInvert)).unwrap());
-        assert!(!y_inverted(WEnum::Value(Flags::empty())).unwrap());
-        assert!(y_inverted(WEnum::Unknown(3)).is_err());
+    struct TestRegistry;
+
+    wayland_client::delegate_noop!(TestRegistry: ignore WlRegistry);
+
+    #[test]
+    fn known_frame_flags_set_the_orientation_of_the_encoded_rows() {
+        use zwlr_screencopy_frame_v1::{Event, Flags};
+
+        for (flags, expected_rows) in [
+            (Flags::empty(), [[255, 0, 0], [0, 0, 255]]),
+            (Flags::YInvert, [[0, 0, 255], [255, 0, 0]]),
+        ] {
+            let state = dispatch_frame(|state, dispatch| {
+                dispatch(
+                    state,
+                    Event::Buffer {
+                        format: WEnum::Value(wl_shm::Format::Xrgb8888),
+                        width: 1,
+                        height: 2,
+                        stride: 4,
+                    },
+                );
+                dispatch(state, Event::BufferDone);
+                let pixels = &mut state.buffer.as_mut().unwrap().map;
+                pixels[..4].copy_from_slice(&0x00ff_0000u32.to_ne_bytes());
+                pixels[4..].copy_from_slice(&0x0000_00ffu32.to_ne_bytes());
+                dispatch(
+                    state,
+                    Event::Flags {
+                        flags: WEnum::Value(flags),
+                    },
+                );
+                dispatch(
+                    state,
+                    Event::Ready {
+                        tv_sec_hi: 0,
+                        tv_sec_lo: 0,
+                        tv_nsec: 0,
+                    },
+                );
+            });
+
+            let capture = state.result.unwrap().unwrap();
+            let image = image::load_from_memory(&capture.png).unwrap().to_rgb8();
+            assert_eq!(image.dimensions(), (1, 2));
+            assert_eq!(image.into_raw(), expected_rows.concat(), "{flags:?}");
+        }
     }
 
     #[test]
