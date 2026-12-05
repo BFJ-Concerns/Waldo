@@ -1101,11 +1101,11 @@ mod tests {
 
         use tokio::sync::oneshot;
         use waldo_controller::ObservationGrounding;
-        use waldo_niri::{InspectionError, NiriSnapshot, SessionInspector};
+        use waldo_niri::{InspectionError, NiriSnapshot, SessionInspector, UnavailableInspector};
         use waldo_protocol::{
-            ActRequest, ClientMessage, ConnectionId, DesktopId, ErrorCode, LogicalPoint,
-            LogicalRect, OutputId, OutputState, OutputTransform, RequestId, ServerMessage,
-            SourceSelector, StopReason,
+            ActRequest, ClientMessage, ConnectionId, DesktopId, ErrorCode, HandoverRequest,
+            LogicalPoint, LogicalRect, OutputId, OutputState, OutputTransform, RequestId,
+            ServerMessage, SourceSelector, StopReason,
         };
         use waldo_screencopy::{Capture, CaptureError, ScreenCapturer};
 
@@ -1254,6 +1254,51 @@ mod tests {
                 .begin_idle_cleanup(answered + IDLE_TIMEOUT)
                 .unwrap();
             assert_eq!(expired.session(), retained.id());
+        }
+
+        #[tokio::test]
+        async fn handover_starts_the_idle_interval_of_the_new_lease() {
+            let mut state = ServiceState::new(
+                IDLE_TIMEOUT,
+                DesktopBackends::inspection_only(Arc::new(UnavailableInspector::new("fixture"))),
+                Arc::new(NoPrivateDesktops::new("test only")),
+            );
+            state.started_at = Instant::now() - Duration::from_secs(1);
+            let (desktop, owner, target) = {
+                let mut controller = state.controller.lock().await;
+                let desktop = controller.live_desktop();
+                let owner = controller.connect();
+                let target = controller.connect();
+                controller
+                    .acquire_driving_lease(desktop, owner, Duration::ZERO)
+                    .unwrap();
+                (desktop, owner, target)
+            };
+            let request = ClientMessage::Handover {
+                request_id: RequestId::new(1),
+                request: HandoverRequest {
+                    target,
+                    desktop: None,
+                },
+            };
+
+            let started = state.elapsed();
+            let reply = dispatch(request, &state, owner, 0, None).await;
+            let answered = state.elapsed();
+            let ServerMessage::HandedOver { result, .. } = reply else {
+                panic!("Handover failed: {reply:?}");
+            };
+
+            let mut controller = state.controller.lock().await;
+            assert!(
+                !controller
+                    .idle_lease_expired(desktop, started + IDLE_TIMEOUT - Duration::from_nanos(1))
+            );
+            let expired = controller
+                .begin_idle_cleanup(answered + IDLE_TIMEOUT)
+                .unwrap();
+            assert_eq!(expired.session(), result.driving_session);
+            assert_eq!(expired.owner(), target);
         }
 
         #[tokio::test]
