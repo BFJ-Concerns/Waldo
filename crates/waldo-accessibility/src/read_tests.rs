@@ -731,7 +731,7 @@ fn set_text_on_a_field_that_gives_no_text_is_indeterminate() {
 }
 
 #[test]
-fn set_text_on_a_field_holding_other_text_of_its_length_is_not_executed() {
+fn set_text_accepted_by_a_field_holding_other_text_of_its_length_is_indeterminate() {
     let [role, confirm, interfaces, set] = set_text_script(&[ACCESSIBLE, EDITABLE_TEXT, TEXT]);
     with_peer(
         [
