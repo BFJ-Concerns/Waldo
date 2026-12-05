@@ -465,7 +465,7 @@ mod tests {
 
         let twin = server.window("Editor", 300, 200);
         assert!(owner("Editor", size(300.0, 200.0)).is_err());
-        let (connection, screen) = connect();
+        let (connection, _) = connect();
         // Wait for the server to remove the twin before listing the windows.
         // Reaping its process alone does not synchronise with the X server.
         connection
@@ -475,6 +475,7 @@ mod tests {
             .unwrap();
         drop(twin);
 
+        let (connection, screen) = connect();
         let root = connection.setup().roots[screen].root;
         let mut children = connection
             .query_tree(root)
