@@ -1705,7 +1705,11 @@ mod tests {
                     )
                     .unwrap();
                 let deadline = Instant::now() + Duration::from_secs(2);
-                while accessibility.element_state(original, "focused").unwrap() != Some(false) {
+                while accessibility
+                    .element_state(original, "focused", &cancellation)
+                    .unwrap()
+                    != Some(false)
+                {
                     assert!(Instant::now() < deadline, "Tab did not move focus");
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -1753,7 +1757,11 @@ mod tests {
                     )
                     .unwrap();
                 let deadline = Instant::now() + Duration::from_secs(2);
-                while accessibility.element_state(&second, "focused").unwrap() != Some(false) {
+                while accessibility
+                    .element_state(&second, "focused", cancellation)
+                    .unwrap()
+                    != Some(false)
+                {
                     assert!(Instant::now() < deadline, "Tab did not reach the key sink");
                     std::thread::sleep(Duration::from_millis(10));
                 }

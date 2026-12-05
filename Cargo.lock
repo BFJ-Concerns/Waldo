@@ -1176,7 +1176,9 @@ dependencies = [
 name = "waldo-accessibility"
 version = "0.1.0"
 dependencies = [
+ "async-io",
  "atspi-common",
+ "futures-lite",
  "nix",
  "quick-xml 0.39.4",
  "tokio",

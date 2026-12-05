@@ -9,7 +9,9 @@ publish.workspace = true
 description = "AT-SPI accessibility observation and element actions for Waldo."
 
 [dependencies]
+async-io = "2.6"
 atspi-common.workspace = true
+futures-lite = "2.6"
 nix.workspace = true
 quick-xml = "0.39"
 tokio.workspace = true
