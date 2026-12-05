@@ -375,13 +375,15 @@ agent needs it.
   `cursor_only` a change in the pointer's image alone, and `unchanged` no
   difference between any two frames compared. A field with the focus
   blinks its caret for some seconds after its last input, so a difference
-  no wider than a text caret is no change by itself: it counts as one only
-  where it reaches pixels the narrow differences since the last wider one
-  did not, as a growing fill or text drawn a sliver at a time does. Typing
-  then settles once the text holds still, a key after which only the caret
-  blinked leaves the frame `unchanged`, and something wider that keeps
-  changing, such as a terminal's block cursor or a spinner, keeps it
-  `changing`. Sampling stops when its time
+  no wider than a text caret is no change at once: it is a blink once its
+  pixels have turned back the way they came, and a change where they still
+  go one way a second after the first such difference, as a growing fill,
+  text drawn a sliver at a time or a thin line whose colour keeps moving
+  do; until then the frame is not `settled`, and sampling goes on for up
+  to a second longer to see which it is. Typing then settles once the
+  text holds still, a key after which only the caret blinked leaves the
+  frame `unchanged`, and something wider that keeps changing, such as a
+  terminal's block cursor or a spinner, keeps it `changing`. Sampling stops when its time
   runs out, which `settle_deadline_reached` reports; sooner, as usually
   happens, once a frame that changed has held still for a short quiet
   period, which `settled` reports; and sooner still where a Stop or a

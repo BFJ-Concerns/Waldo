@@ -88,16 +88,20 @@ stopped (*A batch that an action stopped*).
 
 A text caret's blink is not counted as a change. A field with the focus
 blinks its caret for some seconds after its last input, so a difference
-between two frames that lies within a strip as narrow as a caret is not a
-change by itself; it counts as one only where it reaches pixels that the
-narrow differences since the last wider one did not, as a narrow fill that
-grows or text drawn a sliver at a time does at every step. A batch that
-types into a field is therefore `settled` once the text holds still, and
-one after which only the caret blinked is `unchanged`. Anything wider that
-goes on changing still counts: a terminal's block cursor that blinks, a
-spinner or a clock keeps the frame `changing`, and the outcome
-`inconclusive`. A narrow element that changes over and over in the same
-place, as a thin line fading in, is taken for a blink.
+between two frames that lies within a strip as narrow as a caret is not
+taken for a change at once: it is a blink once its pixels have turned back
+the way they came, as a caret's do, and a change where they are still
+going one way a second after the first such difference, as a fill that
+grows, text drawn a sliver at a time or a thin line whose colour keeps
+moving are. Until then the frame is not `settled`, and sampling goes on
+for up to a second longer to see which it is. A batch that types into a
+field is therefore `settled` once the text holds still, and one after
+which only the caret blinked is `unchanged`. Anything wider that goes on
+changing still counts: a terminal's block cursor that blinks, a spinner or
+a clock keeps the frame `changing`, and the outcome `inconclusive`. A thin
+element that changes once and then holds still is never shown to be either
+and keeps the frame from `settled`; one that pulses in place is taken for a
+blink.
 
 `settle_deadline_reached` is true where sampling ended because that time
 had passed without a change settling, and false where it ended for any
