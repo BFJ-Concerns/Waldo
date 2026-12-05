@@ -370,7 +370,8 @@ way or an accessibility call already sent. The actions after it are
 The result of a batch the Stop interrupted carries no observation. One
 whose closing observation the Stop interrupted carries the last frame
 read whole before it, or none where the Stop came during the first.
-Verification is skipped unless it had already begun.
+Verification is skipped unless it had already begun; a Stop that comes
+during verification leaves the closing observation in the result.
 
 ## Accessibility limitations
 
@@ -476,7 +477,9 @@ Focus moved by a click or a key earlier in the same batch counts once the
 application has acted on it; a click it has not yet handled leaves the
 earlier field found.
 
-A text action names its route or takes `automatic`. The automatic route
+A text action names its route in `route`, which is required:
+`automatic`, `accessibility`, `clipboard_paste` or `virtual_keyboard`. A
+text action without it is refused as an invalid request. The automatic route
 tries the accessibility route first. Where that is unavailable, it pastes
 where it could read the focused field, and so can check the paste
 afterwards, and otherwise types with the virtual keyboard, trying the
@@ -610,8 +613,9 @@ sending the action again can meet it again.
 Typed text is refused with `unsupported_capability` while a modifier key
 that a `key` action pressed is held, or while a lock that Waldo's own key
 presses turned on, such as Caps Lock, is still on. The refusal lasts until
-a `key` action releases the modifier or presses the lock key again; the
-`automatic` route pastes instead where it can.
+a `key` action releases the modifier, or turns the lock off: a lock key
+still held is released first, and then pressed and released once more.
+The `automatic` route pastes instead where it can.
 
 A chord uses keys that earlier actions are holding. It presses and
 releases each remaining key once, leaving the earlier keys held. Typed
@@ -725,4 +729,4 @@ reports which backends are available and, for each unavailable one, its
   installation. A failed proof records the installation as unavailable and
   names the failed stage.
 - Waldo is a development tool for your own machine, not for a shared
-  workstation, and no packaged releases exist.
+  workstation.

@@ -51,9 +51,10 @@ agent needs it.
   and needs no profile directory made for it; a second launch into the same
   desktop joins the first. Given the operator's home or profile directory,
   it hands the launch to the operator's instance, which opens it on the
-  live desktop. A launch that exits at once reporting success with no
-  window of it on the private desktop was most likely taken by an instance
-  elsewhere, which is not the agent's. One that exits at once with a
+  live desktop. A launch that exits at once reporting success and leaves
+  no window of it on the private desktop opened nothing the agent can use
+  there; a running instance elsewhere taking the launch, as above, is one
+  way that happens, and such an instance is not the agent's. One that exits at once with a
   failure reports its own failure, and its exit status shows neither
   that it opened nothing nor that it left nothing behind: the agent reads
   its output and Query's `windows` before launching it again. On the live desktop the agent gives such an
@@ -82,9 +83,9 @@ agent needs it.
   agent's. The process identifier kept at launch stays the program's
   identity, for `process_exited` and for clean-up, and the process a window
   reports is never signalled in its place.
-- **When a new window can be acted on.** A new window takes the keyboard
-  focus a moment after it opens, and until then keys and text go to the
-  window focused before it. Waldo checks the focused window against the
+- **When a new window can be acted on.** Query can list a new window
+  while Niri still reports the window before it as focused, and keys and
+  text go to the window that has focus. Waldo checks the focused window against the
   one the cited observation recorded, so a batch planned from an
   observation taken after the window opened and before focus moved runs,
   and its keys and text reach the earlier window. The agent therefore
@@ -527,8 +528,9 @@ agent needs it.
   pressed is held, or while a lock, such as Caps Lock, that Waldo's keys
   turned on is still on. Named `virtual_keyboard`, the text comes back
   `failed`, and sending it again changes nothing until the agent releases
-  the modifier with a `key` whose `state` is `released`, or presses the
-  lock key again; `automatic` pastes instead where it can.
+  the modifier with a `key` whose `state` is `released`, or turns the lock
+  off, releasing a lock key still held and then pressing and releasing it
+  once more; `automatic` pastes instead where it can.
 - **Keys held from one action to the next.** A `key` whose `state` is
   `pressed` stays held until a `key` releases it, typed text types that
   same key (it is pressed and released for the character and is no longer
@@ -691,8 +693,10 @@ agent needs it.
   `verification_failed`; a paste whose text is on offer is `indeterminate`,
   as *Text entry that refuses* says; and a Stop that comes once every
   action has run leaves every receipt `executed`. Such a result carries no
-  observation, or, where the Stop came during the closing observation, the
-  last frame read whole before it, so the agent observes before planning.
+  observation; where the Stop came during the closing observation, it
+  carries the last frame read whole before it, and where it came during
+  verification, the closing observation. Either way the agent observes
+  before planning.
   When the operator asks for control, stop and wait for them to hand it
   back.
 - **Ownership of launched processes.** When an agent launches an application

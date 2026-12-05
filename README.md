@@ -222,7 +222,7 @@ installer's.
   live desktop that foreground is yours. Query reports whether the
   controller can serve a private desktop, and why when it cannot.
 - It is a development tool for your own machine, not for a shared
-  workstation, and there are no packaged releases yet.
+  workstation.
 
 [Scope and limits](docs/usage.md#scope-and-limits) has the details.
 
