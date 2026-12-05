@@ -7,7 +7,7 @@ use std::{
 use waldo_accessibility::{AccessibilityBackend, PasteReadback};
 use waldo_action::{ActionExecution, ActionExecutionFailure, ActionExecutor};
 use waldo_clipboard::ClipboardExecutor;
-use waldo_controller::ExecutionToken;
+use waldo_controller::{BackendCleanup, ExecutionToken};
 use waldo_endpoints::DesktopEndpoints;
 use waldo_niri::{NiriActionExecutor, SessionInspector};
 use waldo_protocol::{
@@ -732,6 +732,10 @@ impl<C: PasteClipboard, K: PasteKeyboard> ActionExecutor for DesktopActionExecut
     }
 
     fn release_all(&self) -> Option<String> {
+        self.release_for_lease_end().limitation()
+    }
+
+    fn release_for_lease_end(&self) -> BackendCleanup {
         let pointer = self
             .pointer
             .as_ref()
@@ -748,16 +752,14 @@ impl<C: PasteClipboard, K: PasteKeyboard> ActionExecutor for DesktopActionExecut
             .clipboard
             .as_ref()
             .ok()
-            .and_then(|clipboard| clipboard.release_all());
-        combined_limitation([pointer, keyboard, clipboard])
+            .map(ActionExecutor::release_for_lease_end)
+            .unwrap_or_default();
+        BackendCleanup {
+            pointer,
+            keyboard,
+            ..clipboard
+        }
     }
-}
-
-/// Every backend releases on its own, so one limitation carries each
-/// backend's report rather than the last one's only.
-fn combined_limitation(limitations: impl IntoIterator<Item = Option<String>>) -> Option<String> {
-    let limitations: Vec<String> = limitations.into_iter().flatten().collect();
-    (!limitations.is_empty()).then(|| limitations.join("; "))
 }
 
 fn initialisation_failed(backend: &str, error: &ProtocolError) -> String {

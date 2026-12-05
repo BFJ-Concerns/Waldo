@@ -144,12 +144,11 @@ pub(crate) async fn dispatch(
                 }
             };
             state.wait_for_execution(desktop.id).await;
-            let cleanup_limitation = desktop.release_held_input(&cleanup);
+            let attempt = desktop.release_held_input(&cleanup);
             let previous_session = cleanup.session();
-            match state
-                .hand_over(cleanup, request.target, cleanup_limitation.as_deref())
-                .await
-            {
+            let (handover, cleanup_limitation) =
+                state.hand_over(cleanup, request.target, attempt).await;
+            match handover {
                 Ok(session) => ServerMessage::HandedOver {
                     request_id,
                     result: HandoverResult {

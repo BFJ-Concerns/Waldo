@@ -17,7 +17,9 @@ use tokio::{
     task::JoinSet,
 };
 use waldo_action::ActionExecutor;
-use waldo_controller::{Controller, DrivingSession, LeaseEnding, LeaseError, SessionCleanup};
+use waldo_controller::{
+    BackendCleanup, Controller, DrivingSession, LeaseEnding, LeaseError, SessionCleanup,
+};
 use waldo_niri::SessionInspector;
 use waldo_protocol::{
     Capabilities, ClientMessage, ProtocolError, RequestId, SCHEMA_MAJOR_VERSION, ServerMessage,
@@ -122,13 +124,14 @@ impl ServiceState {
     pub async fn end_lease(&self, mut ending: LeaseEnding) -> Option<String> {
         loop {
             let (desktop, session, outcome) = match ending {
-                LeaseEnding::Granted(cleanup) => {
+                LeaseEnding::Granted(mut cleanup) => {
                     self.wait_for_execution(cleanup.desktop()).await;
-                    let limitation = self
+                    let attempt = self
                         .desktops
                         .get(cleanup.desktop())
-                        .and_then(|desktop| desktop.release_held_input(&cleanup));
-                    cleanup.record_limitation(limitation.as_deref());
+                        .map(|desktop| desktop.release_held_input(&cleanup))
+                        .unwrap_or_default();
+                    let limitation = cleanup.record_attempt(attempt);
                     self.controller.lock().await.end_lease(cleanup);
                     self.lease_ending_finished.notify_waiters();
                     return limitation;
@@ -163,17 +166,18 @@ impl ServiceState {
     /// Transfers a lease whose old session's cleanup ran under `cleanup`.
     pub async fn hand_over(
         &self,
-        cleanup: SessionCleanup,
+        mut cleanup: SessionCleanup,
         target: waldo_protocol::ConnectionId,
-        limitation: Option<&str>,
-    ) -> Result<DrivingSession, LeaseError> {
-        let handed =
-            self.controller
-                .lock()
-                .await
-                .handover(cleanup, target, self.elapsed(), limitation);
+        attempt: BackendCleanup,
+    ) -> (Result<DrivingSession, LeaseError>, Option<String>) {
+        let limitation = cleanup.record_attempt(attempt);
+        let handed = self
+            .controller
+            .lock()
+            .await
+            .handover(cleanup, target, self.elapsed());
         self.lease_ending_finished.notify_waiters();
-        handed
+        (handed, limitation)
     }
 
     /// Ends each expired driving lease, restoring its desktop's backends
@@ -1101,11 +1105,11 @@ mod tests {
 
         use tokio::sync::oneshot;
         use waldo_controller::ObservationGrounding;
-        use waldo_niri::{InspectionError, NiriSnapshot, SessionInspector, UnavailableInspector};
+        use waldo_niri::{InspectionError, NiriSnapshot, SessionInspector};
         use waldo_protocol::{
             ActRequest, ClientMessage, ConnectionId, DesktopId, DesktopSelector, ErrorCode,
-            HandoverRequest, LogicalPoint, LogicalRect, ObserveRequest, OutputId, OutputState,
-            OutputTransform, QueryRequest, RequestId, ServerMessage, SourceSelector, StopReason,
+            LogicalPoint, LogicalRect, ObserveRequest, OutputId, OutputState, OutputTransform,
+            QueryRequest, RequestId, ServerMessage, SourceSelector, StopReason,
         };
         use waldo_screencopy::{Capture, CaptureError, ScreenCapturer};
 
@@ -1113,10 +1117,20 @@ mod tests {
 
         const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 
-        struct OutputInspector(OutputState);
+        type BackendGate = Mutex<Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>>;
+
+        fn wait_at_gate(gate: &BackendGate) {
+            if let Some((entered, resume)) = gate.lock().unwrap().take() {
+                entered.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+        }
+
+        struct OutputInspector(OutputState, Arc<BackendGate>);
 
         impl SessionInspector for OutputInspector {
             fn inspect(&self, _include_windows: bool) -> Result<NiriSnapshot, InspectionError> {
+                wait_at_gate(&self.1);
                 let mut snapshot = NiriSnapshot::unavailable("fixture");
                 snapshot.outputs.push(self.0.clone());
                 Ok(snapshot)
@@ -1124,7 +1138,7 @@ mod tests {
         }
 
         struct HeldCapture {
-            gate: Mutex<Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>>,
+            gate: BackendGate,
         }
 
         impl ScreenCapturer for HeldCapture {
@@ -1133,10 +1147,7 @@ mod tests {
             }
 
             fn capture_output(&self, _output: &str) -> Result<Capture, CaptureError> {
-                if let Some((entered, resume)) = self.gate.lock().unwrap().take() {
-                    entered.send(()).unwrap();
-                    resume.recv_timeout(Duration::from_secs(10)).unwrap();
-                }
+                wait_at_gate(&self.gate);
                 Ok(Capture {
                     png: b"fixture".to_vec(),
                     width: 640,
@@ -1160,14 +1171,15 @@ mod tests {
         async fn cited_act(
             capturer: Option<HeldCapture>,
             cited_output: &str,
+            grounding_gate: Arc<BackendGate>,
         ) -> (ServiceState, ConnectionId, DesktopId, ClientMessage) {
             let bounds = LogicalRect {
                 origin: LogicalPoint { x: 0.0, y: 0.0 },
                 width: 640.0,
                 height: 480.0,
             };
-            let mut backends =
-                DesktopBackends::inspection_only(Arc::new(OutputInspector(OutputState {
+            let mut backends = DesktopBackends::inspection_only(Arc::new(OutputInspector(
+                OutputState {
                     id: OutputId("present".into()),
                     name: "present".into(),
                     logical_bounds: bounds,
@@ -1175,7 +1187,9 @@ mod tests {
                     scale: 1.0,
                     transform: OutputTransform::Normal,
                     focused: true,
-                })));
+                },
+                grounding_gate,
+            )));
             if let Some(capturer) = capturer {
                 backends.capturer = Arc::new(capturer);
             }
@@ -1228,7 +1242,8 @@ mod tests {
             let capturer = HeldCapture {
                 gate: Mutex::new(None),
             };
-            let (state, driver, desktop, _) = cited_act(Some(capturer), "present").await;
+            let (state, driver, desktop, _) =
+                cited_act(Some(capturer), "present", Arc::default()).await;
             let observe = ClientMessage::Observe {
                 request_id: RequestId::new(2),
                 request: ObserveRequest {
@@ -1277,7 +1292,7 @@ mod tests {
 
         #[tokio::test]
         async fn query_renews_only_the_addressed_lease_and_only_for_its_driver() {
-            let (state, driver, live, _) = cited_act(None, "present").await;
+            let (state, driver, live, _) = cited_act(None, "present", Arc::default()).await;
             let (reader, private) = {
                 let mut controller = state.controller.lock().await;
                 let reader = controller.connect();
@@ -1322,7 +1337,11 @@ mod tests {
 
         #[tokio::test]
         async fn refused_grounding_restarts_the_retained_lease_interval() {
-            let (state, driver, desktop, request) = cited_act(None, "gone").await;
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (resume_tx, resume_rx) = mpsc::channel();
+            let gate = Arc::new(Mutex::new(None));
+            let (state, driver, desktop, request) = cited_act(None, "gone", gate.clone()).await;
+            *gate.lock().unwrap() = Some((entered_tx, resume_rx));
             let retained = state
                 .controller
                 .lock()
@@ -1330,8 +1349,16 @@ mod tests {
                 .acquire_driving_lease(desktop, driver, Duration::ZERO)
                 .unwrap();
 
-            let started = state.elapsed();
-            let response = dispatch(request, &state, driver, 0, None).await;
+            let (response, before_resume) =
+                tokio::join!(dispatch(request, &state, driver, 0, None), async {
+                    tokio::time::timeout(Duration::from_secs(10), entered_rx)
+                        .await
+                        .expect("Act did not reach its grounding inspection")
+                        .unwrap();
+                    let before_resume = state.elapsed();
+                    resume_tx.send(()).unwrap();
+                    before_resume
+                },);
             assert!(matches!(
                 response,
                 ServerMessage::Error { error, .. } if error.code == ErrorCode::TargetLost
@@ -1343,59 +1370,14 @@ mod tests {
                 controller.driving_session(desktop).unwrap().id(),
                 retained.id()
             );
-            assert!(
-                !controller
-                    .idle_lease_expired(desktop, started + IDLE_TIMEOUT - Duration::from_nanos(1))
-            );
+            assert!(!controller.idle_lease_expired(
+                desktop,
+                before_resume + IDLE_TIMEOUT - Duration::from_nanos(1)
+            ));
             let expired = controller
                 .begin_idle_cleanup(answered + IDLE_TIMEOUT)
                 .unwrap();
             assert_eq!(expired.session(), retained.id());
-        }
-
-        #[tokio::test]
-        async fn handover_starts_the_idle_interval_of_the_new_lease() {
-            let mut state = ServiceState::new(
-                IDLE_TIMEOUT,
-                DesktopBackends::inspection_only(Arc::new(UnavailableInspector::new("fixture"))),
-                Arc::new(NoPrivateDesktops::new("test only")),
-            );
-            state.started_at = Instant::now() - Duration::from_secs(1);
-            let (desktop, owner, target) = {
-                let mut controller = state.controller.lock().await;
-                let desktop = controller.live_desktop();
-                let owner = controller.connect();
-                let target = controller.connect();
-                controller
-                    .acquire_driving_lease(desktop, owner, Duration::ZERO)
-                    .unwrap();
-                (desktop, owner, target)
-            };
-            let request = ClientMessage::Handover {
-                request_id: RequestId::new(1),
-                request: HandoverRequest {
-                    target,
-                    desktop: None,
-                },
-            };
-
-            let started = state.elapsed();
-            let reply = dispatch(request, &state, owner, 0, None).await;
-            let answered = state.elapsed();
-            let ServerMessage::HandedOver { result, .. } = reply else {
-                panic!("Handover failed: {reply:?}");
-            };
-
-            let mut controller = state.controller.lock().await;
-            assert!(
-                !controller
-                    .idle_lease_expired(desktop, started + IDLE_TIMEOUT - Duration::from_nanos(1))
-            );
-            let expired = controller
-                .begin_idle_cleanup(answered + IDLE_TIMEOUT)
-                .unwrap();
-            assert_eq!(expired.session(), result.driving_session);
-            assert_eq!(expired.owner(), target);
         }
 
         #[tokio::test]
@@ -1407,6 +1389,7 @@ mod tests {
                     gate: Mutex::new(Some((entered_tx, resume_rx))),
                 }),
                 "present",
+                Arc::default(),
             )
             .await;
             let batch = dispatch(request, &state, driver, 0, None);
@@ -1453,20 +1436,21 @@ mod tests {
             future::{Future, poll_fn},
             pin::{Pin, pin},
             sync::{
-                Arc,
+                Arc, Mutex,
                 atomic::{AtomicBool, AtomicUsize, Ordering},
             },
             task::Poll,
-            time::Duration,
+            time::{Duration, Instant},
         };
 
+        use tokio::sync::oneshot;
         use waldo_action::{ActionExecution, ActionExecutionFailure, ActionExecutor};
-        use waldo_controller::ExecutionToken;
+        use waldo_controller::{BackendCleanup, ExecutionToken};
         use waldo_niri::UnavailableInspector;
         use waldo_protocol::{
             Action, BackendCapability, ClientMessage, DesktopSelector, EndDesktopRequest,
-            ErrorCode, LaunchEnvironment, ProtocolError, ReleasedSession, RequestId, ServerMessage,
-            StopRequest,
+            ErrorCode, HandoverRequest, LaunchEnvironment, ProtocolError, ReleasedSession,
+            RequestId, ServerMessage, StopRequest,
         };
 
         use super::super::{
@@ -1476,7 +1460,12 @@ mod tests {
         use crate::desktop::{RunningPrivateDesktop, StoodUpDesktop};
 
         #[derive(Default)]
-        struct ReleaseCount(AtomicUsize, Option<&'static str>);
+        struct ReleaseCount {
+            count: AtomicUsize,
+            first_released_at: Mutex<Option<Instant>>,
+            input_failure: Option<&'static str>,
+            first_restore_failure: Option<&'static str>,
+        }
 
         impl ActionExecutor for ReleaseCount {
             fn execute(
@@ -1487,9 +1476,17 @@ mod tests {
                 unreachable!("these tests hold the execution before it dispatches input")
             }
 
-            fn release_all(&self) -> Option<String> {
-                self.0.fetch_add(1, Ordering::Relaxed);
-                self.1.map(str::to_owned)
+            fn release_for_lease_end(&self) -> BackendCleanup {
+                if self.count.fetch_add(1, Ordering::Relaxed) == 0 {
+                    *self.first_released_at.lock().unwrap() = Some(Instant::now());
+                    BackendCleanup {
+                        pointer: self.input_failure.map(str::to_owned),
+                        clipboard_restore: self.first_restore_failure.map(str::to_owned),
+                        ..BackendCleanup::default()
+                    }
+                } else {
+                    BackendCleanup::default()
+                }
             }
         }
 
@@ -1575,9 +1572,142 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn handover_reports_cleanup_to_waiters_and_starts_idle_time_after_release() {
+            const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+            const INPUT: &str = "a pointer button may still be held";
+            const CLIPBOARD: &str = "the clipboard could not be restored";
+
+            for desktop_closes in [false, true] {
+                let releases = Arc::new(ReleaseCount {
+                    input_failure: Some(INPUT),
+                    first_restore_failure: Some(CLIPBOARD),
+                    ..ReleaseCount::default()
+                });
+                let state = Arc::new(ServiceState::new(
+                    IDLE_TIMEOUT,
+                    backends(&Arc::new(ReleaseCount::default())),
+                    Arc::new(TestHost {
+                        releases: releases.clone(),
+                        running: Arc::new(AtomicBool::new(true)),
+                    }),
+                ));
+                let (owner, target) = {
+                    let mut controller = state.controller.lock().await;
+                    (controller.connect(), controller.connect())
+                };
+                let desktop_id = state
+                    .select_desktop(Some(DesktopSelector::Private {}), owner)
+                    .await
+                    .unwrap()
+                    .id;
+                let act = state
+                    .controller
+                    .lock()
+                    .await
+                    .begin_execution(desktop_id, owner, state.elapsed())
+                    .unwrap();
+
+                let mut handover = pin!(dispatch(
+                    ClientMessage::Handover {
+                        request_id: RequestId::new(2),
+                        request: HandoverRequest {
+                            target,
+                            desktop: None
+                        },
+                    },
+                    &state,
+                    owner,
+                    0,
+                    None,
+                ));
+                assert_pending(handover.as_mut()).await;
+                assert!(act.cancellation().is_cancelled());
+
+                // Poll the waiter independently so only the completion
+                // notification can wake it once the handover finishes.
+                let (waiting, wait_started) = oneshot::channel();
+                let waiter_state = state.clone();
+                let waiter = tokio::spawn(async move {
+                    let (request, connection) = if desktop_closes {
+                        (
+                            ClientMessage::EndDesktop {
+                                request_id: RequestId::new(3),
+                                request: EndDesktopRequest { desktop_id },
+                            },
+                            target,
+                        )
+                    } else {
+                        (stop_request(), owner)
+                    };
+                    let mut ending = pin!(dispatch(request, &waiter_state, connection, 0, None));
+                    assert_pending(ending.as_mut()).await;
+                    waiting.send(()).unwrap();
+                    ending.await
+                });
+                wait_started.await.unwrap();
+                assert_eq!(releases.count.load(Ordering::Relaxed), 0);
+                state.finish_execution(owner).await;
+                let reply = handover.await;
+                let ended = tokio::time::timeout(Duration::from_secs(5), waiter)
+                    .await
+                    .expect("handover did not wake the other ending")
+                    .unwrap();
+
+                if desktop_closes {
+                    assert!(matches!(
+                        reply,
+                        ServerMessage::Error { error, .. }
+                            if error.code == ErrorCode::UnknownDesktop
+                            && error.message.contains(INPUT) && error.message.contains(CLIPBOARD)
+                    ));
+                    assert!(matches!(
+                        ended,
+                        ServerMessage::DesktopEnded { result, .. }
+                            if result.desktop_id == desktop_id
+                            && result.cleanup_limitation.as_deref() == Some(INPUT)
+                    ));
+                    assert_eq!(releases.count.load(Ordering::Relaxed), 2);
+                } else {
+                    let limitation = format!("{INPUT}; {CLIPBOARD}");
+                    let ServerMessage::HandedOver { result, .. } = reply else {
+                        panic!("Handover failed: {reply:?}");
+                    };
+                    assert_eq!(
+                        result.cleanup_limitation.as_deref(),
+                        Some(limitation.as_str())
+                    );
+                    assert!(matches!(
+                        ended,
+                        ServerMessage::Stopped { result, .. }
+                            if result.released_sessions == [ReleasedSession {
+                                desktop_id,
+                                driving_session: act.session().id(),
+                            }] && result.cleanup_limitation.as_deref() == Some(limitation.as_str())
+                    ));
+                    assert_eq!(releases.count.load(Ordering::Relaxed), 1);
+                    let released_at = releases.first_released_at.lock().unwrap().unwrap();
+                    let mut controller = state.controller.lock().await;
+                    assert!(!controller.idle_lease_expired(
+                        desktop_id,
+                        released_at.duration_since(state.started_at) + IDLE_TIMEOUT
+                            - Duration::from_nanos(1),
+                    ));
+                    let expired = controller
+                        .begin_idle_cleanup(state.elapsed() + IDLE_TIMEOUT)
+                        .unwrap();
+                    assert_eq!(expired.session(), result.driving_session);
+                    assert_eq!(expired.owner(), target);
+                }
+            }
+        }
+
+        #[tokio::test]
         async fn stop_reports_unfinished_cleanup_when_its_desktop_is_already_ending() {
             const LIMITATION: &str = "the clipboard could not be restored";
-            let releases = Arc::new(ReleaseCount(AtomicUsize::new(0), Some(LIMITATION)));
+            let releases = Arc::new(ReleaseCount {
+                first_restore_failure: Some(LIMITATION),
+                ..ReleaseCount::default()
+            });
             let state = ServiceState::new(
                 Duration::from_secs(30),
                 backends(&Arc::new(ReleaseCount::default())),
@@ -1647,7 +1777,7 @@ mod tests {
 
             let mut stop = pin!(dispatch(stop_request(), &state, owner, 0, None));
             assert_pending(stop.as_mut()).await;
-            assert_eq!(releases.0.load(Ordering::Relaxed), 0);
+            assert_eq!(releases.count.load(Ordering::Relaxed), 0);
 
             state.finish_execution(owner).await;
             let ended = tokio::time::timeout(Duration::from_secs(5), end)
@@ -1667,7 +1797,7 @@ mod tests {
             )
             .await;
             assert_eq!(limitation.as_deref(), Some(LIMITATION));
-            assert_eq!(releases.0.load(Ordering::Relaxed), 1);
+            assert_eq!(releases.count.load(Ordering::Relaxed), 1);
             let repeated_stop = dispatch(stop_request(), &state, owner, 0, None).await;
             assert!(matches!(
                 repeated_stop,
@@ -1706,14 +1836,14 @@ mod tests {
             assert_pending(sweep.as_mut()).await;
             assert!(act.cancellation().is_cancelled());
             assert!(!state.controller.lock().await.serves_desktop(desktop.id));
-            assert_eq!(releases.0.load(Ordering::Relaxed), 0);
+            assert_eq!(releases.count.load(Ordering::Relaxed), 0);
 
             state.finish_execution(owner).await;
             drop(desktop);
             tokio::time::timeout(Duration::from_secs(5), sweep)
                 .await
                 .expect("the desktop sweep did not finish");
-            assert_eq!(releases.0.load(Ordering::Relaxed), 1);
+            assert_eq!(releases.count.load(Ordering::Relaxed), 1);
         }
 
         #[tokio::test]
@@ -1736,7 +1866,7 @@ mod tests {
             let mut stop = pin!(dispatch(stop_request(), &state, owner, 0, None));
             assert_pending(stop.as_mut()).await;
             assert!(act.cancellation().is_cancelled());
-            assert_eq!(releases.0.load(Ordering::Relaxed), 0);
+            assert_eq!(releases.count.load(Ordering::Relaxed), 0);
 
             // This is the same abort Act uses when grounding validation fails.
             state.abort_execution(owner, act.acquired_lease()).await;
@@ -1749,7 +1879,7 @@ mod tests {
             )
             .await;
             assert_eq!(limitation, None);
-            assert_eq!(releases.0.load(Ordering::Relaxed), 1);
+            assert_eq!(releases.count.load(Ordering::Relaxed), 1);
             let mut controller = state.controller.lock().await;
             assert!(controller.driving_session(desktop_id).is_none());
             assert!(
