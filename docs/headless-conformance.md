@@ -71,7 +71,9 @@ result as `fixture-output.log`.
 The toolkit journeys check the entry's journal for the explicit F6 press
 and release and Ctrl+F7 chord, including each transition. The typed marker
 has its own digest check. The coherent Act checks where the pointer ended
-on the GTK surface after the entry click.
+on the GTK surface after the entry click. It also checks that the process
+named by its Wait was reaped between dispatching the Act and receiving its
+reply.
 
 ### The mixed-application task
 

@@ -1085,7 +1085,10 @@ fn run_coherent_act(
 
     let mut wait_process = wait_command().spawn()?;
     let wait_pid = wait_process.id();
-    let wait_reaper = thread::spawn(move || wait_process.wait());
+    let wait_reaper = thread::spawn(move || {
+        let status = wait_process.wait()?;
+        Ok::<_, std::io::Error>((status, Instant::now()))
+    });
     let sent = (|| {
         let request = template.request(&observation, targets, wait_pid)?;
         let saved_document = format!(
@@ -1095,13 +1098,13 @@ fn run_coherent_act(
         let saved_path = harness.evidence().write_json(&saved_document, &request)?;
         let saved_document_sha256 = crate::digest::sha256_bytes(&fs::read(&saved_path)?)?;
         let prior_events = complete_fixture_events(&fs::read_to_string(&paths.events)?)?.len();
-        let response = harness
+        let sent_at = Instant::now();
+        let id = harness
             .mcp
-            .call_with_timeout(
-                "tools/call",
-                json!({"name": "act", "arguments": request}),
-                Duration::from_secs(45),
-            )?
+            .send("tools/call", json!({"name": "act", "arguments": request}))?;
+        let (response, received_at) = harness
+            .mcp
+            .receive_timed(id, Duration::from_secs(45))?
             .ok_or("coherent Act exceeded the 45-second campaign limit")?;
         write_redacted_response(directory.join("act-response.json"), &response)?;
         Ok((
@@ -1109,16 +1112,20 @@ fn run_coherent_act(
             saved_document,
             saved_document_sha256,
             prior_events,
+            sent_at,
+            received_at,
         ))
     })();
-    let (response, saved_document, saved_document_sha256, prior_events) =
+    let mut reaped_at = None;
+    let (response, saved_document, saved_document_sha256, prior_events, sent_at, received_at) =
         outside_in::after_checks(sent, "reaping the coherent Act wait process", || {
-            let status = wait_reaper
+            let (status, observed_at) = wait_reaper
                 .join()
                 .map_err(|_| "wait-process reaper thread panicked")??;
             if !status.success() {
                 return Err(format!("coherent Act wait process exited with {status}").into());
             }
+            reaped_at = Some(observed_at);
             Ok(())
         })?;
     let final_observation = parse_observation(&response, &directory, "act-result")?;
@@ -1131,12 +1138,19 @@ fn run_coherent_act(
     harness
         .evidence()
         .write_json("coherent-act/final-state.json", &state)?;
-    let mut events = complete_fixture_events(&fs::read_to_string(&paths.events)?)?;
-    if events.len() < prior_events {
-        return Err("GTK fixture event journal shrank during the coherent Act".into());
-    }
-    let events = events.split_off(prior_events);
-    let pointer_move_distinctive = standalone_move_seen(&events, targets);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (events, pointer_move_distinctive) = loop {
+        let mut events = complete_fixture_events(&fs::read_to_string(&paths.events)?)?;
+        if events.len() < prior_events {
+            return Err("GTK fixture event journal shrank during the coherent Act".into());
+        }
+        let events = events.split_off(prior_events);
+        let move_seen = standalone_move_seen(&events, targets);
+        if move_seen || Instant::now() >= deadline {
+            break (events, move_seen);
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
     harness
         .evidence()
         .write_json("coherent-act/events.json", &events)?;
@@ -1148,9 +1162,7 @@ fn run_coherent_act(
         drag_distinctive: state.counters.drags >= 1,
         click_distinctive: state.counters.entry_clicks >= 1,
         text_distinctive: state.text_sha256.as_deref() == Some(text_digest.as_str()),
-        // The Wait's own receipt must report its predicate met; the
-        // verifier reaping the process proves only that it exited at all.
-        wait_process_exited: receipt(&response, 4)["predicate_result"] == true,
+        wait_process_exited: confirmed_exit(&response, sent_at, reaped_at, received_at),
         // The explicit Capture has its own screencopy receipt, apart from
         // the observation every Act returns.
         capture_returned: receipt(&response, 5)["route"] == "screencopy"
@@ -1161,6 +1173,18 @@ fn run_coherent_act(
         final_image_sha256: final_observation.image_digest().to_owned(),
         fixture_process_removed: false,
     })
+}
+
+/// The Wait must report success and the verifier must have reaped the process
+/// during the Act. Once reaped, the PID no longer appears in the process table.
+fn confirmed_exit(
+    response: &Value,
+    sent_at: Instant,
+    reaped_at: Option<Instant>,
+    received_at: Instant,
+) -> bool {
+    receipt(response, 4)["predicate_result"] == true
+        && reaped_at.is_some_and(|reaped_at| sent_at < reaped_at && reaped_at < received_at)
 }
 
 /// GTK's journal uses the painted region as its origin, as do the
@@ -2115,6 +2139,41 @@ mod targeting_tests {
             final_image_sha256: String::new(),
             fixture_process_removed: true,
         }
+    }
+
+    #[test]
+    fn the_wait_receipt_requires_the_process_to_be_reaped_during_the_act() {
+        use std::time::{Duration, Instant};
+
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        let response = serde_json::json!({"result": {"structuredContent": {"result": {
+            "receipts": [{}, {}, {}, {}, {"predicate_result": true}]
+        }}}});
+        assert!(!super::confirmed_exit(
+            &response,
+            at(10),
+            Some(at(30)),
+            at(20)
+        ));
+        assert!(!super::confirmed_exit(
+            &response,
+            at(10),
+            Some(at(5)),
+            at(20)
+        ));
+        assert!(super::confirmed_exit(
+            &response,
+            at(10),
+            Some(at(15)),
+            at(20)
+        ));
+        assert!(!super::confirmed_exit(
+            &serde_json::Value::Null,
+            at(10),
+            Some(at(15)),
+            at(20)
+        ));
     }
 
     #[test]

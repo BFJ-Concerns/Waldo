@@ -484,12 +484,12 @@ pub(crate) struct McpClient {
     child: ChildGuard,
     input: ChildStdin,
     output: mpsc::Receiver<ReaderMessage>,
-    deferred: BTreeMap<u64, Value>,
+    deferred: BTreeMap<u64, (Value, Instant)>,
     next_id: u64,
 }
 
 enum ReaderMessage {
-    Response(Value),
+    Response(Value, Instant),
     Error(String),
     Closed,
 }
@@ -514,10 +514,13 @@ impl McpClient {
         thread::spawn(move || {
             for line in BufReader::new(output).lines() {
                 let message = match line {
-                    Ok(line) => match serde_json::from_str(&line) {
-                        Ok(response) => ReaderMessage::Response(response),
-                        Err(error) => ReaderMessage::Error(error.to_string()),
-                    },
+                    Ok(line) => {
+                        let received_at = Instant::now();
+                        match serde_json::from_str(&line) {
+                            Ok(response) => ReaderMessage::Response(response, received_at),
+                            Err(error) => ReaderMessage::Error(error.to_string()),
+                        }
+                    }
                     Err(error) => ReaderMessage::Error(error.to_string()),
                 };
                 if response_tx.send(message).is_err() {
@@ -598,6 +601,15 @@ impl McpClient {
         id: u64,
         timeout: Duration,
     ) -> Result<Option<Value>, Box<dyn std::error::Error>> {
+        self.receive_timed(id, timeout)
+            .map(|reply| reply.map(|(value, _)| value))
+    }
+
+    pub(crate) fn receive_timed(
+        &mut self,
+        id: u64,
+        timeout: Duration,
+    ) -> Result<Option<(Value, Instant)>, Box<dyn std::error::Error>> {
         if let Some(response) = self.deferred.remove(&id) {
             return Ok(Some(response));
         }
@@ -607,14 +619,14 @@ impl McpClient {
                 return Ok(None);
             };
             match self.output.recv_timeout(remaining) {
-                Ok(ReaderMessage::Response(response)) => {
+                Ok(ReaderMessage::Response(response, received_at)) => {
                     let response_id = response["id"]
                         .as_u64()
                         .ok_or("MCP response id is not a u64")?;
                     if response_id == id {
-                        return Ok(Some(response));
+                        return Ok(Some((response, received_at)));
                     }
-                    self.deferred.insert(response_id, response);
+                    self.deferred.insert(response_id, (response, received_at));
                 }
                 Ok(ReaderMessage::Error(error)) => return Err(error.into()),
                 Ok(ReaderMessage::Closed) => {
@@ -2537,7 +2549,7 @@ mod tests {
         os::unix::fs::PermissionsExt,
         path::PathBuf,
         thread,
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -2688,7 +2700,8 @@ mod tests {
                 .unwrap();
             let input = child.stdin.take().unwrap();
             let (tx, output) = mpsc::channel();
-            tx.send(super::ReaderMessage::Response(reply)).unwrap();
+            tx.send(super::ReaderMessage::Response(reply, Instant::now()))
+                .unwrap();
             let mut mcp = super::McpClient {
                 child: super::ChildGuard(child),
                 input,
