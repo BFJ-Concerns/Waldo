@@ -993,7 +993,9 @@ mod recorded_dispatch_tests {
         assert!(keyboard.checkpoint().is_empty());
 
         executor.execute(&text, &stop).unwrap();
-        keyboard.expect_sent(&[modifiers(0, 1), key(german_z, true), key(german_z, false)]);
+        let expected = [modifiers(0, 1), key(german_z, true), key(german_z, false)];
+        keyboard.expect_sent(&expected);
+        assert_eq!(keyboard.checkpoint(), expected);
     }
 
     #[test]
@@ -1040,6 +1042,40 @@ mod recorded_dispatch_tests {
         assert!(matches!(
             refusal,
             ActionExecutionFailure::NotExecuted { error } if error.code == ErrorCode::Cancelled
+        ));
+        assert!(keyboard.checkpoint().is_empty());
+    }
+
+    #[test]
+    fn a_keymap_refresh_failure_prevents_the_second_target_check() {
+        let keyboard = ScriptedKeyboard::start("us");
+        let executor = keyboard.executor();
+        let queue_keymap = executor
+            .with_state(|state| Ok(state.device.keymap_injector_for_test()))
+            .unwrap();
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let checked = Cell::new(false);
+        let refusal = executor
+            .execute_after_refresh(
+                &chord(),
+                &token(&mut controller),
+                || Ok(()),
+                || {
+                    assert!(
+                        !checked.replace(true),
+                        "target checked again before the refresh"
+                    );
+                    queue_keymap("invalid keymap".into());
+                    Ok(())
+                },
+                || panic!("the keymap refresh refused the action"),
+            )
+            .unwrap_err();
+        assert!(checked.get());
+        assert!(matches!(
+            refusal,
+            ActionExecutionFailure::NotExecuted { error }
+                if error.code == ErrorCode::UnsupportedCapability
         ));
         assert!(keyboard.checkpoint().is_empty());
     }

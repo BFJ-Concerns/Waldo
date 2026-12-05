@@ -544,22 +544,23 @@ pub(crate) mod tests {
     #[test]
     fn shift_sharing_checks_the_mask_announced_for_the_active_group() {
         let edited = with_key(
-            "us,gb",
+            "us,gb,de",
             "key <LFSH>",
             r#"key <LFSH> {
             symbols[Group1] = [ Shift_L ],
             symbols[Group2] = [ Shift_L ],
+            symbols[Group3] = [ Shift_L ],
             actions[Group1] = [ SetMods(modifiers=Shift) ],
-            actions[Group2] = [ SetMods(modifiers=Control) ]
+            actions[Group2] = [ SetMods(modifiers=Control) ],
+            actions[Group3] = [ SetMods(modifiers=Shift+Control) ]
         };"#,
         );
         let shift = edited.level_keys.shift.unwrap();
-        let first = sequence(&edited, 0, 'A').unwrap();
-        let second = sequence(&edited, 1, 'A').unwrap();
-        assert_eq!(first[0].held, [shift]);
-        assert_eq!(second[0].held, [shift]);
-        assert!(first[0].can_share_shift);
-        assert!(!second[0].can_share_shift);
+        for (group, shareable) in [(0, true), (1, false), (2, false)] {
+            let a = sequence(&edited, group, 'A').unwrap();
+            assert_eq!(a[0].held, [shift]);
+            assert_eq!(a[0].can_share_shift, shareable, "group {group}");
+        }
     }
 
     #[test]

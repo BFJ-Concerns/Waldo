@@ -477,6 +477,10 @@ mod tests {
         let b = named(&keymap, xkb::Keysym::from_char('b').raw());
         let composed = text_plan(&keymap, 0, "ê");
         assert_eq!(composed[0].len(), 2);
+        let shifted = text_plan(&keymap, 0, "AB");
+        assert!(shifted.iter().all(|sequence| matches!(
+            sequence.as_slice(), [stroke] if stroke.can_share_shift
+        )));
         for (prepared, stop_at) in [
             (
                 PreparedKeyboardAction::Key {
@@ -489,6 +493,7 @@ mod tests {
             (PreparedKeyboardAction::Chord(vec![a, b]), 2),
             (PreparedKeyboardAction::Text(composed.clone()), 1),
             (PreparedKeyboardAction::Text(composed), 2),
+            (PreparedKeyboardAction::Text(shifted), 2),
             (
                 PreparedKeyboardAction::Text(text_plan(&keymap, 0, "abc")),
                 1,
