@@ -1103,9 +1103,9 @@ mod tests {
         use waldo_controller::ObservationGrounding;
         use waldo_niri::{InspectionError, NiriSnapshot, SessionInspector, UnavailableInspector};
         use waldo_protocol::{
-            ActRequest, ClientMessage, ConnectionId, DesktopId, ErrorCode, HandoverRequest,
-            LogicalPoint, LogicalRect, OutputId, OutputState, OutputTransform, RequestId,
-            ServerMessage, SourceSelector, StopReason,
+            ActRequest, ClientMessage, ConnectionId, DesktopId, DesktopSelector, ErrorCode,
+            HandoverRequest, LogicalPoint, LogicalRect, ObserveRequest, OutputId, OutputState,
+            OutputTransform, QueryRequest, RequestId, ServerMessage, SourceSelector, StopReason,
         };
         use waldo_screencopy::{Capture, CaptureError, ScreenCapturer};
 
@@ -1221,6 +1221,103 @@ mod tests {
                 },
             };
             (state, driver, desktop, request)
+        }
+
+        #[tokio::test]
+        async fn observe_and_query_each_restart_the_drivers_idle_interval() {
+            let capturer = HeldCapture {
+                gate: Mutex::new(None),
+            };
+            let (state, driver, desktop, _) = cited_act(Some(capturer), "present").await;
+            let observe = ClientMessage::Observe {
+                request_id: RequestId::new(2),
+                request: ObserveRequest {
+                    source: SourceSelector::Output {
+                        output_id: OutputId("present".into()),
+                    },
+                    continue_from: None,
+                    include_accessibility: false,
+                    desktop: Some(DesktopSelector::Live {}),
+                },
+            };
+
+            for (request, is_observe) in [(observe, true), (live_query(), false)] {
+                let original = state
+                    .controller
+                    .lock()
+                    .await
+                    .acquire_driving_lease(desktop, driver, Duration::ZERO)
+                    .unwrap();
+                let before_request = state.elapsed();
+                let reply = dispatch(request, &state, driver, 0, None).await;
+                let after_request = state.elapsed();
+                if is_observe {
+                    assert!(matches!(reply, ServerMessage::Observed { .. }), "{reply:?}");
+                } else {
+                    let ServerMessage::Queried { result, .. } = reply else {
+                        panic!("Query failed: {reply:?}");
+                    };
+                    assert_eq!(result.driving_session, Some(original.id()));
+                }
+                let controller = state.controller.lock().await;
+                assert_eq!(
+                    controller.driving_session(desktop).unwrap().id(),
+                    original.id()
+                );
+                assert!(
+                    !controller.idle_lease_expired(
+                        desktop,
+                        before_request + IDLE_TIMEOUT - Duration::from_nanos(1)
+                    ),
+                    "the request did not renew its driving lease"
+                );
+                assert!(controller.idle_lease_expired(desktop, after_request + IDLE_TIMEOUT));
+            }
+        }
+
+        #[tokio::test]
+        async fn query_renews_only_the_addressed_lease_and_only_for_its_driver() {
+            let (state, driver, live, _) = cited_act(None, "present").await;
+            let (reader, private) = {
+                let mut controller = state.controller.lock().await;
+                let reader = controller.connect();
+                let private = controller.open_private_desktop(driver).unwrap();
+                for desktop in [live, private] {
+                    controller
+                        .acquire_driving_lease(desktop, driver, Duration::ZERO)
+                        .unwrap();
+                }
+                (reader, private)
+            };
+
+            let reply = dispatch(live_query(), &state, reader, 0, None).await;
+            let ServerMessage::Queried { result, .. } = reply else {
+                panic!("reader Query failed: {reply:?}");
+            };
+            assert_eq!(result.driving_connection, Some(driver));
+            assert!(
+                state
+                    .controller
+                    .lock()
+                    .await
+                    .idle_lease_expired(live, IDLE_TIMEOUT)
+            );
+
+            let reply = dispatch(live_query(), &state, driver, 0, None).await;
+            assert!(matches!(reply, ServerMessage::Queried { .. }), "{reply:?}");
+            let controller = state.controller.lock().await;
+            assert!(!controller.idle_lease_expired(live, IDLE_TIMEOUT));
+            assert!(controller.idle_lease_expired(private, IDLE_TIMEOUT));
+        }
+
+        fn live_query() -> ClientMessage {
+            ClientMessage::Query {
+                request_id: RequestId::new(3),
+                request: QueryRequest {
+                    include_windows: false,
+                    desktop: Some(DesktopSelector::Live {}),
+                },
+            }
         }
 
         #[tokio::test]

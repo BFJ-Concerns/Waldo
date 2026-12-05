@@ -44,8 +44,10 @@ pub const SOCKET_PATH: SettingSpec = SettingSpec {
 };
 
 /// Seconds a driving lease can stay idle. The interval starts when the
-/// lease is acquired or handed over and restarts when its batch ends.
-/// Query and Observe do not reset it. The timeout cannot be disabled.
+/// lease is acquired or handed over. It restarts when a batch ends or
+/// Waldo handles a request from the holder for that desktop, including
+/// Query or Observe.
+/// The timeout cannot be disabled.
 pub const LEASE_IDLE_TIMEOUT_SECONDS: SettingSpec = SettingSpec {
     name: "WALDO_LEASE_IDLE_TIMEOUT_SECONDS",
     default: Some("30"),
