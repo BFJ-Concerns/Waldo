@@ -306,7 +306,10 @@ to the schema.
   observation's source, or the one the batch's last `capture` action named.
   When a batch holds an action that can change the screen and either runs
   to its end or stops at a `wait` with `wait_failed`, Act samples that
-  source for a bounded time and compares successive frames.
+  source for a bounded time and compares successive frames. That time is
+  a second, or as long as four of the slowest captures where a capture
+  takes longer than a quarter of a second, so a change can be seen and
+  then seen to hold still however slow capturing is.
   `frames_compared` counts those comparisons. `settled` is a change that then
   held still, `changing` one still under way when sampling stopped,
   `cursor_only` a change in the pointer's image alone, and `unchanged` no
@@ -321,8 +324,7 @@ to the schema.
   `unchanged` and `settle_deadline_reached` is false. If the capture fails,
   the result has no observation and `completion_error` gives the cause.
   A batch of only waits, clipboard actions and captures also gets one
-  frame. The first frame of a newly captured source can take all the
-  sampling time. Whenever `frames_compared` is 0, `unchanged` reports
+  frame. Whenever `frames_compared` is 0, `unchanged` reports
   that nothing was compared. When samples show the cited source, Act
   starts from the cited observation, so `unchanged` means the
   application's pixels there were, at each sample, as that observation
