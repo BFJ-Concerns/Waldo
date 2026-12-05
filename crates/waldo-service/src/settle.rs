@@ -96,7 +96,8 @@ impl FrameSettling {
             self.frame_state = ApplicationFrameState::Settled;
             return Next::Stop;
         }
-        if self.frames_compared > 0 && now >= self.deadline() {
+        // The window has closed where the next capture would start after it.
+        if self.frames_compared > 0 && now + SETTLE_POLL_INTERVAL >= self.deadline() {
             self.deadline_reached = true;
             return Next::Stop;
         }
@@ -218,8 +219,8 @@ mod tests {
 
         assert_eq!(settling.frame_state, ApplicationFrameState::Changing);
         assert!(settling.deadline_reached);
-        assert!(elapsed >= Duration::from_secs(1));
-        assert!(elapsed < Duration::from_millis(1_100), "{elapsed:?}");
+        assert!(elapsed + SETTLE_POLL_INTERVAL >= Duration::from_secs(1));
+        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
     }
 
     #[test]
@@ -255,6 +256,37 @@ mod tests {
             Next::Stop
         );
         assert_eq!(settling.frame_state, ApplicationFrameState::Settled);
+    }
+
+    #[test]
+    fn a_slow_capture_keeps_the_window_wide_for_the_fast_ones_after_it() {
+        let started = Instant::now();
+        let mut settling = FrameSettling::new(started, Some(CITED));
+        let mut now = started + Duration::from_secs(3);
+        assert_eq!(
+            settling.observe(now, Duration::from_secs(3), CHANGED),
+            Next::Capture
+        );
+        let mut taken = 1;
+        for frame in changing_frames() {
+            now += SETTLE_POLL_INTERVAL + Duration::from_millis(50);
+            taken += 1;
+            if settling.observe(now, Duration::from_millis(50), frame) == Next::Stop {
+                break;
+            }
+        }
+        let elapsed = now - started;
+
+        // Four of the three-second capture, not of the latest fast one.
+        assert_eq!(settling.frame_state, ApplicationFrameState::Changing);
+        assert!(settling.deadline_reached);
+        // The last capture started inside the window and ended past it.
+        assert!(elapsed >= Duration::from_secs(12), "{elapsed:?}");
+        assert!(
+            elapsed - Duration::from_millis(50) < Duration::from_secs(12),
+            "{elapsed:?}"
+        );
+        assert!(taken > 100, "{taken}");
     }
 
     #[test]
