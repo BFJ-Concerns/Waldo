@@ -489,8 +489,13 @@ other of the two only where the first refused before sending anything. It
 tries no other route after a `focus_changed`, `stale_accessibility_target`
 or `cancelled` refusal, nor once a route is `indeterminate`.
 
-Every text route makes the same edit: the text goes in at the caret, or in
-place of the selection, and the rest of the field stays as it was. The
+Every text route places its text the same way: at the caret, or in place
+of the selection, with the rest of the field as it was. Line breaks and
+tabs differ by route. The virtual keyboard types a line break (`\n`, `\r`
+or `\r\n`) as one Return key press and a tab as a Tab key press, which the
+application handles as keys: a single-line field may submit, and Tab may
+move focus, where a paste or the accessibility route would insert the
+characters. The
 accessibility route sets that edit through the field's editable-text
 interface and leaves the caret after the text, as a paste or typing would;
 it enters ASCII text only, since toolkits count the length of other text

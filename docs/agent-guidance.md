@@ -127,8 +127,10 @@ agent needs it.
   gives the program that desktop's own X display. Where it is not, its
   `limitation` says what the machine lacks and the launch offers no X
   display: a program that can run on Wayland still runs there, and a
-  program with no Wayland support exits at start without opening on the
-  live desktop. A task that needs such a program is one the private desktop
+  program with no Wayland support finds no display it can open, on the
+  private desktop or the live one; whether it then exits or keeps running
+  is its own behaviour, so the agent reads its output and Query's
+  `windows`. A task that needs such a program is one the private desktop
   cannot serve, and the live desktop is not offered for it unchecked: X11
   on both desktops rests on the same programs on the machine, so the live
   desktop may lack it too, and one desktop's capability does not answer
@@ -140,8 +142,9 @@ agent needs it.
   desktop starts. Where it is not, or that Query fails, the agent reports
   what Waldo said of each desktop and neither offers the live desktop nor
   moves there on a word given in advance, because nothing shows the
-  program would run there: where the live desktop has no X11 it would exit
-  at start, and a failed Query shows nothing either way. The same check comes before the live desktop
+  program would run there: where the live desktop has no X11 it would
+  find no display it can open there either, and a failed Query shows
+  nothing either way. The same check comes before the live desktop
   where no private desktop started and the task needs such a program.
 - **Where a private desktop ends.** The agent recognises the end, tells an
   ended desktop from a lost connection, and recovers as
@@ -418,9 +421,14 @@ agent needs it.
   offer. An empty clipboard fails the read with a message saying so, and
   names no types.
 - **Which edit text entry makes.** A text action enters its text into the
-  field that has focus when the action runs, and by every route it makes
-  the same edit: the text goes in at the caret, or in place of the
-  selection, and the rest of the field stays. Text sent into a field that
+  field that has focus when the action runs, and by every route it places
+  the text the same way: at the caret, or in place of the selection, with
+  the rest of the field as it was. Line breaks and tabs are the exception:
+  the virtual keyboard, named or chosen by `automatic`, types a line break
+  (`\n`, `\r` or `\r\n`) as one Return key press and a tab as a Tab key
+  press, which can submit a form or move focus, so the agent sends text
+  holding them by `clipboard_paste` or `accessibility` where it means the
+  characters, and reads the result. Text sent into a field that
   holds text adds to it. To replace what a field holds, the agent uses the
   accessibility action's `set_text` operation on the field's handle, or
   selects what is to go and sends the text over the selection.
