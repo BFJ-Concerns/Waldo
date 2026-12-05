@@ -47,7 +47,9 @@ and what a paste does with one.
 ## Accessibility
 
 An accessibility action names `"element"`, a handle from an observation
-taken with `include_accessibility` true, and nests its operation. Invoking
+taken with `include_accessibility` true, and nests its operation. The
+element must be in the window that had focus in the observation the batch
+cites; one from any other window is refused before anything is sent. Invoking
 one of the element's own actions, spelled as its `actions` lists it, is
 `{"type":"accessibility","element":"element-9","operation":{"type":"invoke","action":"Click"}}`.
 The other operations are

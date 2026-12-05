@@ -62,8 +62,11 @@ request is right.
   Where the Observe answers `unknown_desktop`, `SKILL.md` says what that
   means under *Naming the desktop*.
 - `stale_accessibility_target`: an element handle no longer resolves to the
-  element it was issued for. Observe with `include_accessibility` true and
-  take the element's handle from that observation. From a text action the
+  element it was issued for, or names an element of a window other than
+  the one that had focus in the observation your batch cites, which the
+  message names; nothing was sent. Where the message names a window,
+  focus it first. Then observe with `include_accessibility` true and take the
+  element's handle from that observation. From a text action the
   code means something else, which `references/text-entry.md` gives.
 - `lease_held`: another connection is driving the desktop, a lease on it is
   still being released, or another connection's batch is still running

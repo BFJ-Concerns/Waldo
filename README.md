@@ -219,8 +219,9 @@ installer's.
 - On each desktop Waldo drives the foreground, with one driver at a time.
   Its pointer, keyboard and clipboard input go to the application in the
   foreground, and on your live desktop that foreground is yours. An
-  accessibility action by an element's handle reaches that element
-  whichever window has focus. Query reports whether the
+  accessibility action reaches only an element of the window that had
+  focus in the observation its batch cites, and is refused, with nothing
+  sent, for an element of any other. Query reports whether the
   controller can serve a private desktop, and why when it cannot.
 - It is a development tool for your own machine, not for a shared
   workstation.
