@@ -213,7 +213,12 @@ class QtInteractionFixture:
         )
 
     def key_event(self, event: QKeyEvent, kind):
-        logical_key = event.text() or f"qt-key:{event.key()}"
+        named_keys = {
+            Qt.Key.Key_F6: "F6",
+            Qt.Key.Key_F7: "F7",
+            Qt.Key.Key_Control: "Control",
+        }
+        logical_key = named_keys.get(event.key()) or event.text() or f"qt-key:{event.key()}"
         modifiers = []
         for flag, name in (
             (Qt.KeyboardModifier.ShiftModifier, "shift"),
