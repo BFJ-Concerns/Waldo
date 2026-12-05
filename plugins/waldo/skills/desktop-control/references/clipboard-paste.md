@@ -33,9 +33,12 @@ A paste's receipt says how far the paste got:
   has seen a program take it before the chord, that program keeps it, and
   the error is `backend_failure`, marked retryable. Waldo's last look
   before the chord asks the compositor nothing, so a takeover it has not
-  yet been told of is followed by the chord: the receipt is then
-  `indeterminate`, not `failed`, and the application may have pasted that
-  program's contents. After a `failed` receipt Waldo did not paste the
+  yet been told of is followed by the chord, and the application may have
+  pasted that program's contents. The receipt is then not `failed`. It is
+  `indeterminate`, or `executed` where something had taken the paste's
+  text from the clipboard and the field then read back as the paste should
+  have left it, as when the program that took the clipboard is a clipboard
+  manager offering the same text. After a `failed` receipt Waldo did not paste the
   text, so it can be sent again
   once the cause is gone. The same holds when a pre-dispatch error refused
   the whole Act, which ran no route at all. Where `automatic` took the
@@ -85,15 +88,22 @@ A restoration during the paste fails in one of two ways. Where it stopped
 before Waldo asked the compositor for the clipboard, as when Waldo could
 not check that the clipboard was still the paste's own, Waldo tries it
 again as the lease ends. Where Waldo had asked for the clipboard and the
-compositor did not acknowledge it, Waldo withdraws the paste's offer at
-once and makes no second try: as the lease ends it reports the earlier
-clipboard as not put back and discards what it had saved, as above. Either
-way, until the lease ends clipboard writes and pastes are refused with
-`unsupported_capability`, and a Query shows `capabilities.clipboard`
-unavailable, with the reason in its `limitation`. `automatic` text types
-instead where the paste would have been its first route, and where it
-comes to the paste after the keyboard refused, that refusal of the paste
-is its receipt.
+compositor did not acknowledge it, or where the part of Waldo that serves
+the paste's offer has ended, so that nothing can show whose the clipboard
+is, Waldo withdraws the paste's offer at once and makes no second try: as
+the lease ends it reports the earlier clipboard as not put back and
+discards what it had saved, as above. Either way clipboard writes, pastes
+and `clipboard_preserve` are then refused with `unsupported_capability`,
+and a Query shows `capabilities.clipboard` unavailable, with the reason in
+its `limitation`. `automatic` text types instead where the paste would
+have been its first route, and where it comes to the paste after the
+keyboard refused, that refusal of the paste is its receipt.
+
+The refusals end with the lease. They end sooner where the lease holds a
+`clipboard_preserve` guard and a `clipboard_restore` of it succeeds: the
+guard's snapshot is then on the clipboard, Waldo drops what the paste had
+saved to put back, and nothing of the paste is left to report as the lease
+ends. `clipboard_keep` does not do this: it is refused like a write.
 
 Waldo reads a field back through accessibility alone, in the element it
 found with focus as the action ran. That element has to be an editable

@@ -35,8 +35,9 @@ launch failed.
 
 ## When a new window can be acted on
 
-A new window takes the keyboard focus a moment after it opens. Until it
-has, keys and text go to the window that had focus before it. Waldo
+A new window usually takes the keyboard focus a moment after it opens,
+and the compositor may leave focus where it was. Until the new window has
+it, keys and text go to the window that had focus before. Waldo
 checks the focused window against the one the cited observation recorded,
 so an observation taken after the window opened and before focus moved
 does not protect a batch: the batch runs, and its keys and text reach the
@@ -119,8 +120,8 @@ launched program exits at once because it cannot open a display:
   there: most choose Wayland themselves when no X display is offered, and
   one that defaults to X11 usually has an option for its Wayland backend
   (`--ozone-platform=wayland` for Electron and Chromium applications). A
-  program with no Wayland support exits at start; it never opens on the
-  live desktop. A task that needs such a program is one your private
+  program with no Wayland support finds no display it can use, and most
+  exit at start saying so; it never opens on the live desktop. A task that needs such a program is one your private
   desktop cannot serve, which
   `references/private-desktop-cannot-serve.md` covers.
 
@@ -138,4 +139,7 @@ launch of it into the same desktop joins the first. An application that
 finds its instance some other way may still reach the operator's: when a
 launch exits at once reporting success and no window of it appears on your
 desktop, an instance elsewhere most likely took it, and that instance is
-not yours. A launch that exits at once with a failure did not start.
+not yours. A launch that exits at once with a failure shows neither that
+the program opened nothing nor that it left nothing running: Query the
+desktop's windows, and look for processes of the program, before you
+launch it again.
