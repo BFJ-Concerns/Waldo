@@ -276,6 +276,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 probe_only,
             })?;
             emit_json(&summary, None)?;
+            require_accepted(summary.cleanup_failures())?;
         }
         Command::FinalCampaign {
             evidence_directory,
