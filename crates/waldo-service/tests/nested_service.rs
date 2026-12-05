@@ -784,6 +784,85 @@ async fn paste_keeps_serving_after_a_clipboard_watcher_reads_it() {
 
 #[tokio::test]
 #[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
+async fn a_read_receipt_names_the_type_read_and_a_refusal_its_code() {
+    let root = TestDirectory::new("wdread");
+    let ambient =
+        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+    let socket = root.0.join("controller.sock");
+    let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
+    let mut client = connect_daemon(&socket, "clipboard-read").await;
+    let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
+
+    // GTK offers text under the charset type alone.
+    let offered = "text/plain;charset=utf-8";
+    let text = "Waldo read λ";
+    let ready = root.0.join("gtk-offer-ready");
+    let environment = ambient.launch_environment();
+    let mut command = Command::new("python3");
+    command
+        .args([
+            "-c",
+            include_str!("../../waldo-clipboard/tests/fixtures/gtk_offer.py"),
+        ])
+        .arg(&ready)
+        .args([offered, text]);
+    for name in environment.unset {
+        command.env_remove(name);
+    }
+    command.envs(environment.set).env("GDK_BACKEND", "wayland");
+    let _owner = Process(command.spawn().unwrap());
+    eventually("the GTK clipboard offer", || ready.exists().then_some(())).await;
+
+    let before = observe(&mut client, &desktop).await;
+    let read = act(
+        &mut client,
+        &before,
+        vec![Action::ClipboardRead {
+            mime_type: "text/plain".into(),
+        }],
+    )
+    .await;
+    assert_eq!(
+        read.receipts[0].output,
+        Some(ActionOutput::Clipboard {
+            mime_type: offered.into(),
+            data_base64: STANDARD.encode(text),
+            text: Some(text.into()),
+        })
+    );
+
+    let observation = observe(&mut client, &desktop).await;
+    let reply = request(
+        &mut client,
+        ClientMessage::Act {
+            request_id: RequestId::new(5),
+            request: ActRequest {
+                observation_id: observation.id,
+                actions: vec![Action::ClipboardRead {
+                    mime_type: "text/html".into(),
+                }],
+                verification: vec![],
+            },
+        },
+    )
+    .await;
+    let ServerMessage::Acted { result, .. } = reply else {
+        panic!("the refused read still answers the Act: {reply:?}");
+    };
+    let receipt = &result.receipts[0];
+    assert_eq!(receipt.status, ReceiptStatus::Failed, "{receipt:?}");
+    assert_eq!(receipt.output, None);
+    let error = receipt.error.as_ref().unwrap();
+    assert_eq!(error.code, ErrorCode::BackendFailure, "{error:?}");
+    assert!(error.retryable, "{error:?}");
+    assert_eq!(
+        error.message,
+        r#"the clipboard does not offer "text/html"; it offers "text/plain;charset=utf-8""#
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
 async fn text_entry_finds_the_focus_input_gave_without_observing_it() {
     let root = TestDirectory::new("wdtext");
     let ambient =
