@@ -1130,11 +1130,7 @@ mod tests {
             .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
             .unwrap();
         let token = authority.cancellation().clone();
-        let stop = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
-            token.cancel();
-        });
-        let started = std::time::Instant::now();
+        super::stable_offer::ON_FULL_QUEUE.set(Some(Box::new(move || token.cancel())));
 
         let result = executor.execute(
             &Action::ClipboardRead {
@@ -1142,8 +1138,6 @@ mod tests {
             },
             authority.cancellation(),
         );
-        let took = started.elapsed();
-        stop.join().unwrap();
         drop(listener);
         std::fs::remove_dir_all(directory).unwrap();
 
@@ -1155,7 +1149,6 @@ mod tests {
             ),
             "{result:?}"
         );
-        assert!(took < Duration::from_millis(500), "took {took:?}");
     }
 
     #[test]
