@@ -2113,6 +2113,43 @@ mod tests {
     }
 
     #[test]
+    fn a_handle_whose_object_is_now_read_in_another_window_is_retired() {
+        let mut registry = super::HandleRegistry::new();
+        let key = ObjectKey {
+            name: ":1.7".into(),
+            path: "/org/a11y/atspi/accessible/42".into(),
+        };
+        let root = ObjectKey {
+            name: ":1.7".into(),
+            path: "/org/a11y/atspi/accessible/1".into(),
+        };
+        let first_window = WindowId("7".into());
+        let second_window = WindowId("8".into());
+
+        let first = registry.handle_for(
+            key.clone(),
+            root.clone(),
+            &first_window,
+            Some("save".into()),
+        );
+        let moved = registry.handle_for(key, root, &second_window, Some("save".into()));
+
+        assert_ne!(moved, first);
+        assert!(!registry.handles.contains_key(&first));
+        assert_eq!(registry.handles[&moved].window, second_window);
+        assert!(
+            registry
+                .observed_for_action(&moved, Some(&first_window))
+                .is_err()
+        );
+        assert!(
+            registry
+                .observed_for_action(&moved, Some(&second_window))
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn state_names_outside_at_spi_are_refused() {
         assert!(super::require_known_state("focused").is_ok());
         assert!(super::require_known_state("multi-line").is_ok());

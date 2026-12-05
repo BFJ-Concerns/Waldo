@@ -161,6 +161,7 @@ fn an_element_of_a_window_the_batch_is_not_grounded_on_is_refused_before_any_cal
         for operation in [
             invoke(),
             set_text(),
+            AccessibilityOperation::SetValue { value: "1".into() },
             AccessibilityOperation::Select {},
             AccessibilityOperation::Focus {},
         ] {
