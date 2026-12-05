@@ -1,8 +1,9 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{ChildStdin, Command, Stdio},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -1088,13 +1089,18 @@ fn run_coherent_act(
         paths,
     )?;
 
-    let mut wait_process = wait_command().spawn()?;
-    let wait_pid = wait_process.id();
+    let mut wait_process = ChildGuard(wait_command().spawn()?);
+    let wait_trigger = wait_process
+        .0
+        .stdin
+        .take()
+        .ok_or("wait process has no stdin")?;
+    let wait_pid = wait_process.0.id();
     let wait_reaper = thread::spawn(move || {
-        let status = wait_process.wait()?;
+        let status = wait_process.0.wait()?;
         Ok::<_, std::io::Error>((status, Instant::now()))
     });
-    let sent = (|| {
+    let sent = (|mut trigger: ChildStdin| {
         let request = template.request(&observation, targets, wait_pid)?;
         let saved_document = format!(
             "saved/{}/coherent-act-exact.json",
@@ -1107,6 +1113,8 @@ fn run_coherent_act(
         let id = harness
             .mcp
             .send("tools/call", json!({"name": "act", "arguments": request}))?;
+        trigger.write_all(b"\n")?;
+        drop(trigger);
         let (response, received_at) = harness
             .mcp
             .receive_timed(id, Duration::from_secs(45))?
@@ -1120,7 +1128,7 @@ fn run_coherent_act(
             sent_at,
             received_at,
         ))
-    })();
+    })(wait_trigger);
     let mut reaped_at = None;
     let (response, saved_document, saved_document_sha256, prior_events, sent_at, received_at) =
         outside_in::after_checks(sent, "reaping the coherent Act wait process", || {
@@ -1894,14 +1902,20 @@ fn path_text(path: &Path) -> Result<&str, Box<dyn std::error::Error>> {
 }
 
 fn wait_command() -> Command {
-    let mut command = Command::new("sleep");
-    command.arg("2").stdout(Stdio::null()).stderr(Stdio::null());
+    // A newline arms the delay. EOF alone cancels it when preparation or
+    // dispatch fails. exec preserves the PID cited by the Wait.
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", "if IFS= read -r trigger; then exec sleep 2; fi"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     command
 }
 
 #[cfg(test)]
-#[path = "tests/sleep_defaults.rs"]
-mod sleep_defaults;
+#[path = "tests/wait_process.rs"]
+mod wait_process;
 
 #[cfg(test)]
 mod corpus_tests {
