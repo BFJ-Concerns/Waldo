@@ -452,8 +452,12 @@ agent needs it.
   operation is `indeterminate` with `verification_failed` when the field
   gives no text to read, does not hold exactly the text by then, or the
   batch is stopped between reads; a Stop that gives up a read under way
-  leaves it `indeterminate` with `cancelled`. A
-  field that masks or reformats its text is `indeterminate` every time.
+  leaves it `indeterminate` with `cancelled`. What is tested is only
+  whether the field gives back exactly the text sent, so the operation is
+  `indeterminate` whenever it gives back anything else: always for a
+  field that masks its text, and for a field that reformats, whenever it
+  changes the value sent; a value already in the field's format comes
+  back unchanged and is `executed`.
 - **Where entered text lands.** Waldo finds the field, and reads its caret
   and selection, as the text action runs, in the window that has focus
   then, so the agent need not observe with `include_accessibility` first.
