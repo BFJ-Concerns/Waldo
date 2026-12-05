@@ -57,6 +57,10 @@ pub(crate) struct Device {
     state: WaylandState,
     keyboard: ZwpVirtualKeyboardV1,
     _seat_keyboard: Option<wl_keyboard::WlKeyboard>,
+    /// Called with each key as it is queued, so a test can act partway
+    /// through a dispatch.
+    #[cfg(test)]
+    pub(crate) on_key: Option<Box<dyn Fn(u32, bool) + Send>>,
 }
 
 #[derive(Default)]
@@ -125,6 +129,8 @@ impl Device {
                 state,
                 keyboard,
                 _seat_keyboard: seat_keyboard,
+                #[cfg(test)]
+                on_key: None,
             },
             compositor_keymap,
         ))
@@ -192,6 +198,10 @@ impl Device {
             keycode,
             if pressed { KEY_PRESSED } else { KEY_RELEASED },
         );
+        #[cfg(test)]
+        if let Some(on_key) = &self.on_key {
+            on_key(keycode, pressed);
+        }
     }
 
     pub(crate) fn modifiers(&self, depressed: u32, latched: u32, locked: u32, group: u32) {
@@ -204,7 +214,7 @@ impl Device {
         move |text| *pending.lock().unwrap() = Some(text)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "scripted-compositor"))]
     pub(crate) fn disconnect_for_test(&self) {
         use std::os::fd::AsRawFd;
         nix::sys::socket::shutdown(

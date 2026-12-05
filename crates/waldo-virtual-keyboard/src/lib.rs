@@ -12,6 +12,8 @@
 mod keymap;
 mod model;
 mod names;
+#[cfg(any(test, feature = "scripted-compositor"))]
+pub mod scripted;
 mod wayland;
 
 use std::{env, fmt, sync::Arc, sync::Mutex};
@@ -762,121 +764,21 @@ mod preparation_tests {
     }
 }
 
-/// Keyboard actions sent to a compositor that records each key and
-/// modifiers request the virtual keyboard makes, so a test sees what
-/// reached the compositor rather than what the model says it holds.
 #[cfg(test)]
 mod recorded_dispatch_tests {
-    use std::{
-        sync::{Arc, Mutex},
-        thread::{self, JoinHandle},
-        time::{Duration, Instant},
-    };
+    use std::time::Duration;
 
     use waldo_action::{ActionExecutionFailure, ActionExecutor};
     use waldo_controller::{Controller, ExecutionToken};
-    use waldo_endpoints::{DesktopEndpoints, scripted_compositor::ScriptedCompositor};
     use waldo_protocol::{Action, ErrorCode, InputState};
-    use xkbcommon::xkb;
 
-    use super::{
-        ActiveLayout, CompiledKeymap, Device, KeyboardModel, KeyboardState, KeyboardTransition,
-        PreparedKeyboardAction, VirtualKeyboardExecutor,
-    };
+    use crate::scripted::{ScriptedKeyboard, SentInput};
 
-    const MANAGER_CREATE: u16 = 0;
-    const KEY: u16 = 1;
-    const MODIFIERS: u16 = 2;
-
-    /// An executor on a US keymap whose device talks to a scripted
-    /// compositor, and the compositor's record, returned once the
-    /// executor is dropped.
-    fn recorded_executor() -> (VirtualKeyboardExecutor, JoinHandle<Vec<KeyboardTransition>>) {
-        let (connection, mut compositor) =
-            ScriptedCompositor::pair(Duration::from_secs(5)).unwrap();
-        let recorder = thread::spawn(move || {
-            let globals = compositor.read_until_sync().unwrap();
-            let registry = globals.registry().unwrap();
-            compositor
-                .global(registry, 1, "zwp_virtual_keyboard_manager_v1", 1)
-                .unwrap();
-            compositor.global(registry, 2, "wl_seat", 7).unwrap();
-            compositor.done(&globals).unwrap();
-            let bound = compositor.read_until_sync().unwrap();
-            let manager = bound.bound("zwp_virtual_keyboard_manager_v1").unwrap();
-            let seat = bound.bound("wl_seat").unwrap();
-            // Capabilities: none, so the set-up asks for no seat keymap.
-            compositor.event(seat, 0, &0u32.to_ne_bytes()).unwrap();
-            compositor.done(&bound).unwrap();
-            let mut keyboard = None;
-            let mut recorded = Vec::new();
-            // The client closing its end ends the record.
-            while let Ok(request) = compositor.read_request() {
-                if request.object == manager && request.opcode == MANAGER_CREATE {
-                    keyboard = Some(request.word(1));
-                } else if Some(request.object) == keyboard {
-                    match request.opcode {
-                        KEY => recorded.push(KeyboardTransition::Key {
-                            keycode: request.word(1),
-                            state: if request.word(2) == 1 {
-                                InputState::Pressed
-                            } else {
-                                InputState::Released
-                            },
-                        }),
-                        MODIFIERS => recorded.push(KeyboardTransition::Modifiers {
-                            depressed: request.word(0),
-                            latched: request.word(1),
-                            locked: request.word(2),
-                            group: request.word(3),
-                        }),
-                        _ => {}
-                    }
-                }
-            }
-            recorded
-        });
-        let (device, _) =
-            Device::connect_on(connection, Instant::now() + Duration::from_secs(2)).unwrap();
-        let keymap = CompiledKeymap::from_names("evdev", "pc105", "us", "", None).unwrap();
-        let model = KeyboardModel::new(
-            keymap.modifiers_by_keycode.clone(),
-            keymap.locking_modifiers_by_keycode.clone(),
-            0,
-        );
-        let state = KeyboardState {
-            device,
-            keymap,
-            group: 0,
-            model,
-            stale: None,
-            pending_upload: None,
-        };
-        let executor = VirtualKeyboardExecutor {
-            endpoints: DesktopEndpoints::new("unused".into(), "unused".into(), "unused".into()),
-            active_layout: Arc::new(|| {
-                Ok(ActiveLayout {
-                    index: 0,
-                    name: None,
-                })
-            }),
-            state: Mutex::new(Some(state)),
-        };
-        (executor, recorder)
-    }
-
-    fn keycode(executor: &VirtualKeyboardExecutor, keysym: u32) -> u32 {
-        executor
-            .with_state(|state| Ok(state.group_table().named_keycodes[&keysym]))
-            .unwrap()
-    }
-
-    fn keys(recorded: &[KeyboardTransition]) -> Vec<(u32, InputState)> {
-        recorded
-            .iter()
-            .filter_map(|transition| match *transition {
-                KeyboardTransition::Key { keycode, state } => Some((keycode, state)),
-                KeyboardTransition::Modifiers { .. } => None,
+    fn keys(sent: &[SentInput]) -> Vec<(u32, bool)> {
+        sent.iter()
+            .filter_map(|input| match *input {
+                SentInput::Key { keycode, pressed } => Some((keycode, pressed)),
+                SentInput::Modifiers { .. } => None,
             })
             .collect()
     }
@@ -898,29 +800,26 @@ mod recorded_dispatch_tests {
 
     #[test]
     fn an_action_through_the_entry_point_reaches_the_compositor() {
-        let (executor, recorder) = recorded_executor();
-        let ctrl = keycode(&executor, xkb::keysyms::KEY_Control_L);
-        let a = keycode(&executor, xkb::Keysym::from_char('a').raw());
+        let keyboard = ScriptedKeyboard::start("us");
+        let (ctrl, a) = (keyboard.keycode("ctrl"), keyboard.keycode("a"));
         let mut controller = Controller::new(Duration::from_secs(30));
-        executor.execute(&chord(), &token(&mut controller)).unwrap();
-        drop(executor);
+        keyboard
+            .executor()
+            .execute(&chord(), &token(&mut controller))
+            .unwrap();
         assert_eq!(
-            keys(&recorder.join().unwrap()),
-            vec![
-                (ctrl, InputState::Pressed),
-                (a, InputState::Pressed),
-                (a, InputState::Released),
-                (ctrl, InputState::Released),
-            ]
+            keys(&keyboard.finish()),
+            vec![(ctrl, true), (a, true), (a, false), (ctrl, false)]
         );
     }
 
     #[test]
     fn a_stop_after_the_last_check_sends_none_of_the_actions_keys() {
-        let (executor, recorder) = recorded_executor();
+        let keyboard = ScriptedKeyboard::start("us");
         let mut controller = Controller::new(Duration::from_secs(30));
         let stop = token(&mut controller);
-        let refused = executor
+        let refused = keyboard
+            .executor()
             .execute_after_refresh(
                 &chord(),
                 &stop,
@@ -939,16 +838,18 @@ mod recorded_dispatch_tests {
             ),
             "{refused:?}"
         );
-        drop(executor);
-        assert_eq!(keys(&recorder.join().unwrap()), Vec::new());
+        assert_eq!(keys(&keyboard.finish()), Vec::new());
     }
 
     #[test]
-    fn a_stop_during_dispatch_releases_the_interrupted_keys_and_those_held_before() {
-        let (executor, recorder) = recorded_executor();
-        let shift = keycode(&executor, xkb::keysyms::KEY_Shift_L);
-        let ctrl = keycode(&executor, xkb::keysyms::KEY_Control_L);
-        let a = keycode(&executor, xkb::Keysym::from_char('a').raw());
+    fn a_stop_during_dispatch_through_the_entry_point_queues_no_more_keys_and_releases_the_rest() {
+        let keyboard = ScriptedKeyboard::start("us");
+        let (shift, ctrl, a) = (
+            keyboard.keycode("shift"),
+            keyboard.keycode("ctrl"),
+            keyboard.keycode("a"),
+        );
+        let executor = keyboard.executor();
         let mut controller = Controller::new(Duration::from_secs(30));
         let stop = token(&mut controller);
         executor
@@ -960,25 +861,20 @@ mod recorded_dispatch_tests {
                 &stop,
             )
             .unwrap();
-        let interrupted = executor
+        // The Stop arrives as the chord's `a` is queued, with the releases
+        // of `a` and Control still to go.
+        executor
             .with_state(|state| {
-                let mut model = state.model.clone();
-                let transitions = model
-                    .plan(PreparedKeyboardAction::Chord(vec![ctrl, a]), None)
-                    .unwrap();
-                state.emit_plan(model, &transitions, &stop, |state, event| {
-                    state.emit(event);
-                    if event
-                        == (KeyboardTransition::Key {
-                            keycode: a,
-                            state: InputState::Pressed,
-                        })
-                    {
+                let stop = stop.clone();
+                state.device.on_key = Some(Box::new(move |keycode, pressed| {
+                    if keycode == a && pressed {
                         stop.cancel();
                     }
-                })
+                }));
+                Ok(())
             })
-            .unwrap_err();
+            .unwrap();
+        let interrupted = executor.execute(&chord(), &stop).unwrap_err();
         assert!(
             matches!(
                 &interrupted,
@@ -990,40 +886,29 @@ mod recorded_dispatch_tests {
         assert_eq!(executor.release_all(), None);
         drop(executor);
 
-        let recorded = recorder.join().unwrap();
-        let sent = keys(&recorded);
-        let interrupted_at = sent
-            .iter()
-            .position(|&key| key == (a, InputState::Pressed))
-            .unwrap();
+        let sent = keyboard.finish();
+        let pressed = keys(&sent);
+        let interrupted_at = pressed.iter().position(|&key| key == (a, true)).unwrap();
         assert_eq!(
-            sent[..=interrupted_at],
-            [
-                (shift, InputState::Pressed),
-                (ctrl, InputState::Pressed),
-                (a, InputState::Pressed),
-            ]
+            pressed[..=interrupted_at],
+            [(shift, true), (ctrl, true), (a, true)]
         );
-        let mut released = sent[interrupted_at + 1..].to_vec();
-        released.sort_unstable_by_key(|&(keycode, _)| keycode);
-        let mut expected = vec![
-            (shift, InputState::Released),
-            (ctrl, InputState::Released),
-            (a, InputState::Released),
-        ];
-        expected.sort_unstable_by_key(|&(keycode, _)| keycode);
+        let mut released = pressed[interrupted_at + 1..].to_vec();
+        released.sort_unstable();
+        let mut expected = vec![(shift, false), (ctrl, false), (a, false)];
+        expected.sort_unstable();
         assert_eq!(released, expected);
         assert!(
             matches!(
-                recorded.last(),
-                Some(KeyboardTransition::Modifiers {
+                sent.last(),
+                Some(SentInput::Modifiers {
                     depressed: 0,
                     latched: 0,
                     locked: 0,
                     ..
                 })
             ),
-            "{recorded:?}"
+            "{sent:?}"
         );
     }
 }
