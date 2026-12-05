@@ -169,11 +169,11 @@ command-line client, image coordinates and what Waldo's results mean.
 
 Press Esc in the agent's session — Claude Code, the Codex CLI or the
 Antigravity CLI — to interrupt the agent so that it plans no further
-actions. When no batch is running, the agent's driving lease lapses 30
-seconds after its last action (`WALDO_LEASE_IDLE_TIMEOUT_SECONDS`) and any
-held keys or buttons are released.
-A batch that is still running keeps its lease, and only the connection that
-holds the lease can stop it with Stop, so another `waldo` invocation cannot.
+actions. When the agent's driving lease has been idle for 30 seconds
+(`WALDO_LEASE_IDLE_TIMEOUT_SECONDS`), it lapses and Waldo releases any held
+keys or buttons. A running batch keeps its lease. The idle interval starts
+when the batch ends. Only the connection that holds the lease can end it
+with Stop.
 A batch on a private desktop ends with the desktop: `waldo desktops` lists
 the private desktops, and `waldo end-desktop DESKTOP_ID` ends one, cancelling
 its batch and closing everything launched in it. To end a batch on your live
