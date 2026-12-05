@@ -1,17 +1,27 @@
 use std::{collections::BTreeMap, fs, io, path::Path, sync::Arc};
 
+use waldo_controller::{FramePixels, OBSERVATIONS_WITH_PIXELS, ObservationGrounding};
 use waldo_niri::NiriSnapshot;
 use waldo_protocol::{
     AccessibilityNode, ConnectionId, ElementHandle, ErrorCode, Observation, ObservationId,
     Predicate, ProtocolError, SourceSelector, WindowId,
 };
 
-use crate::{desktop::Desktop, observe::CapturedObservation, server::ServiceState};
+use crate::{
+    caret::changed_beyond_caret, desktop::Desktop, observe::CapturedObservation,
+    server::ServiceState,
+};
 
 /// Predicates validated before mutation with any retained frame evidence attached.
 pub(crate) struct VerificationPlan {
     predicates: Vec<Predicate>,
-    prior_frames: BTreeMap<ObservationId, u64>,
+    prior_frames: BTreeMap<ObservationId, PriorFrame>,
+}
+
+/// The frame of an observation a frame-change predicate compares with.
+struct PriorFrame {
+    application_frame_fingerprint: u64,
+    application_pixels: FramePixels,
 }
 
 impl VerificationPlan {
@@ -47,7 +57,13 @@ impl VerificationPlan {
                             "frame-change verification must compare the source the batch's resulting observation captures",
                         ));
                     }
-                    prior_frames.insert(*from, grounding.application_frame_fingerprint);
+                    prior_frames.insert(
+                        *from,
+                        PriorFrame {
+                            application_frame_fingerprint: grounding.application_frame_fingerprint,
+                            application_pixels: frame_change_pixels(grounding, *from)?.clone(),
+                        },
+                    );
                 }
                 Predicate::ElementExists { .. } | Predicate::ElementState { .. } => {
                     if !include_accessibility {
@@ -111,13 +127,31 @@ impl VerificationPlan {
                 .expect("window predicates requested an inspection")
         };
 
+        let mut frames_changed = BTreeMap::new();
+        for (from, prior) in &self.prior_frames {
+            let changed = if prior.application_frame_fingerprint
+                == captured.application_frame_fingerprint
+            {
+                false
+            } else {
+                let (earlier, later, scale) = (
+                    prior.application_pixels.png(),
+                    Arc::clone(&captured.application_png),
+                    captured.observation.coordinates.scale,
+                );
+                tokio::task::spawn_blocking(move || changed_beyond_caret(&earlier, &later, scale))
+                    .await
+                    .map_err(|error| verification_backend(error.to_string()))?
+            };
+            frames_changed.insert(*from, changed);
+        }
+
         self.predicates
             .iter()
             .map(|predicate| match predicate {
-                Predicate::FrameChanged { from } => Ok(self
-                    .prior_frames
-                    .get(from)
-                    .is_some_and(|prior| *prior != captured.application_frame_fingerprint)),
+                Predicate::FrameChanged { from } => {
+                    Ok(frames_changed.get(from).copied().unwrap_or(false))
+                }
                 Predicate::WindowExists { window_id } => Ok(window_exists(windows(), window_id)),
                 Predicate::FocusedWindow { window_id } => Ok(window_focused(windows(), window_id)),
                 Predicate::ProcessExited { pid } => process_exited(*pid),
@@ -134,6 +168,26 @@ impl VerificationPlan {
             })
             .collect()
     }
+}
+
+/// The pixels of the observation `from` that a frame-change predicate
+/// compares with, refusing one too old to keep them: a fingerprint alone
+/// would count a text caret's blink as a change.
+pub(crate) fn frame_change_pixels(
+    grounding: &ObservationGrounding,
+    from: ObservationId,
+) -> Result<&FramePixels, ProtocolError> {
+    grounding
+        .application_pixels
+        .as_ref()
+        .ok_or_else(|| ProtocolError {
+            code: ErrorCode::StaleObservation,
+            message: format!(
+                "observation {} is too old to compare frames with: only the {OBSERVATIONS_WITH_PIXELS} newest observations keep their pixels; observe again and compare with that",
+                from.get()
+            ),
+            retryable: true,
+        })
 }
 
 /// Refuses element predicates, used for `purpose`, on a desktop with no accessibility
@@ -332,6 +386,7 @@ mod tests {
                 continuation: None,
             },
             application_frame_fingerprint: 0,
+            application_png: std::sync::Arc::from(&b""[..]),
             accessibility_complete: complete,
         }
     }

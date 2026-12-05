@@ -46,6 +46,10 @@ the observation taken once the wait has held. A `frame_changed` wait keeps the `
 had, the frame the change is measured against, whichever observation the
 new batch cites:
 `{"observation_id":61,"actions":[{"type":"wait","predicate":{"type":"frame_changed","from":55},"timeout_ms":60000}],"verification":[]}`.
+Each batch adds an observation, and once the `from` is no longer among the
+eight newest, Waldo no longer keeps its pixels and refuses the batch with
+`stale_observation`. Look at the newest observation's image for the change
+you were waiting for, and where it has not come, wait from that observation.
 Once the condition has stayed false for longer than the task could
 reasonably take, stop repeating the wait and tell the operator what you were
 waiting for.

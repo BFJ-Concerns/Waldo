@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
 use tokio::sync::oneshot;
 use waldo_action::{execute_batch, validate_grounding};
-use waldo_controller::{ExecutionToken, ObservationGrounding};
+use waldo_controller::{ExecutionToken, FramePixels, ObservationGrounding};
 use waldo_protocol::{
     ActRequest, ActResult, Action, ApplicationFrameState, ApplicationOutcome, CompletionEvidence,
     ConnectionId, ErrorCode, EvidenceAgreement, MAX_ACTION_DURATION_MS, ProtocolError, RequestId,
@@ -11,9 +11,13 @@ use waldo_protocol::{
 
 use crate::{
     batch::BatchActionExecutor,
+    caret::{Difference, difference},
     desktop::Desktop,
     dispatch::lease_error,
-    observe::{CapturedObservation, record_sampled_frame, sample_frame, validate_region_shape},
+    observe::{
+        CapturedObservation, SampledFrame, record_sampled_frame, sample_frame,
+        validate_region_shape,
+    },
     server::ServiceState,
     settle::{FrameSettling, Next, SETTLE_POLL_INTERVAL},
     verification::{VerificationPlan, failed_verification, validate_predicate_shape},
@@ -76,6 +80,12 @@ pub(crate) async fn act(
                     error: waldo_action::GroundingFailure::UnknownObservation.protocol_error(),
                 };
             };
+            if let Err(error) = crate::verification::frame_change_pixels(&frame, from) {
+                return ServerMessage::Error {
+                    request_id: Some(request_id),
+                    error,
+                };
+            }
             referenced_frames.insert(from, frame);
         }
         (desktop, grounding, referenced_frames)
@@ -312,7 +322,13 @@ async fn capture_post_action_observation(
         grounding.application_frame_fingerprint,
     ));
     let mut settling = FrameSettling::new(Instant::now(), baseline);
-    let mut last_frame = None;
+    // The pixels of the frame before each sample, where they are kept: the
+    // cited observation's for the first sample of its source, then each
+    // sample's own.
+    let mut previous_pixels = baseline
+        .and(grounding.application_pixels.as_ref())
+        .map(FramePixels::png);
+    let mut last_frame: Option<SampledFrame> = None;
     let mut completion_error = None;
     // Frames are sampled bare; accessibility state is read once, for the
     // frame that is returned, so an application that stopped answering holds
@@ -344,8 +360,34 @@ async fn capture_post_action_observation(
             sampled.application_frame_fingerprint(),
         );
         let duration = sampled.duration;
+        // A text caret blinks while the text holds still; only frames whose
+        // application pixels differ from the frame before are decoded to
+        // tell which.
+        let differs = settling
+            .previous_application_frame()
+            .is_some_and(|previous| previous != frame.1);
+        let pixels = match previous_pixels.take() {
+            Some(previous) if expect_visual_change && differs => {
+                let (current, scale) = (sampled.application_png(), sampled.scale());
+                let token = cancellation.clone();
+                let measured = tokio::task::spawn_blocking(move || {
+                    difference(&previous, &current, scale, || token.is_cancelled())
+                })
+                .await;
+                if cancellation.is_cancelled() {
+                    break;
+                }
+                // A comparison that did not finish counts as a change.
+                Some(measured.ok().flatten().unwrap_or(Difference::Wider))
+            }
+            // Where the cited observation's pixels are no longer kept, its
+            // fingerprint alone is compared.
+            _ => None,
+        };
+        previous_pixels = Some(sampled.application_png());
         last_frame = Some(sampled);
-        if !expect_visual_change || settling.observe(Instant::now(), duration, frame) == Next::Stop
+        if !expect_visual_change
+            || settling.observe(Instant::now(), duration, frame, pixels) == Next::Stop
         {
             break;
         }
