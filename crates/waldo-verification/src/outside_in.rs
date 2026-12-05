@@ -484,12 +484,12 @@ pub(crate) struct McpClient {
     child: ChildGuard,
     input: ChildStdin,
     output: mpsc::Receiver<ReaderMessage>,
-    deferred: BTreeMap<u64, Value>,
+    deferred: BTreeMap<u64, (Value, Instant)>,
     next_id: u64,
 }
 
 enum ReaderMessage {
-    Response(Value),
+    Response(Value, Instant),
     Error(String),
     Closed,
 }
@@ -514,10 +514,13 @@ impl McpClient {
         thread::spawn(move || {
             for line in BufReader::new(output).lines() {
                 let message = match line {
-                    Ok(line) => match serde_json::from_str(&line) {
-                        Ok(response) => ReaderMessage::Response(response),
-                        Err(error) => ReaderMessage::Error(error.to_string()),
-                    },
+                    Ok(line) => {
+                        let received_at = Instant::now();
+                        match serde_json::from_str(&line) {
+                            Ok(response) => ReaderMessage::Response(response, received_at),
+                            Err(error) => ReaderMessage::Error(error.to_string()),
+                        }
+                    }
                     Err(error) => ReaderMessage::Error(error.to_string()),
                 };
                 if response_tx.send(message).is_err() {
@@ -598,6 +601,15 @@ impl McpClient {
         id: u64,
         timeout: Duration,
     ) -> Result<Option<Value>, Box<dyn std::error::Error>> {
+        self.receive_timed(id, timeout)
+            .map(|reply| reply.map(|(value, _)| value))
+    }
+
+    pub(crate) fn receive_timed(
+        &mut self,
+        id: u64,
+        timeout: Duration,
+    ) -> Result<Option<(Value, Instant)>, Box<dyn std::error::Error>> {
         if let Some(response) = self.deferred.remove(&id) {
             return Ok(Some(response));
         }
@@ -607,14 +619,14 @@ impl McpClient {
                 return Ok(None);
             };
             match self.output.recv_timeout(remaining) {
-                Ok(ReaderMessage::Response(response)) => {
+                Ok(ReaderMessage::Response(response, received_at)) => {
                     let response_id = response["id"]
                         .as_u64()
                         .ok_or("MCP response id is not a u64")?;
                     if response_id == id {
-                        return Ok(Some(response));
+                        return Ok(Some((response, received_at)));
                     }
-                    self.deferred.insert(response_id, response);
+                    self.deferred.insert(response_id, (response, received_at));
                 }
                 Ok(ReaderMessage::Error(error)) => return Err(error.into()),
                 Ok(ReaderMessage::Closed) => {
@@ -1665,6 +1677,8 @@ fn stop_and_record(
     Ok(verdict.is_ok())
 }
 
+pub(crate) const POST_STOP_HEALTH_REPLY: &str = "post-stop-health.json";
+
 fn service_health_check(
     mcp: &mut McpClient,
     directory: &Path,
@@ -1675,7 +1689,7 @@ fn service_health_check(
         Duration::from_secs(5),
     )?;
     if let Some(response) = &response {
-        write_json(directory.join("post-stop-health.json"), response)?;
+        write_json(directory.join(POST_STOP_HEALTH_REPLY), response)?;
     }
     Ok(response
         .as_ref()
@@ -1889,12 +1903,19 @@ fn observe_source(
                 "Observe exceeded the 30-second verifier limit"
             }
         })?;
-    let observation = parse_observation(&response, directory, &format!("{label}-observe"))?;
+    retain_observe_reply(directory, label, &response)
+}
+
+fn retain_observe_reply(
+    directory: &Path,
+    label: &str,
+    response: &Value,
+) -> Result<ToolObservation, Box<dyn std::error::Error>> {
     write_redacted_response(
         directory.join(format!("{label}-observe-response.json")),
-        &response,
+        response,
     )?;
-    Ok(observation)
+    parse_observation(response, directory, &format!("{label}-observe"))
 }
 
 pub(crate) fn focus_niri_window(title: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -2097,7 +2118,12 @@ pub(crate) fn parse_observation(
     label: &str,
 ) -> Result<ToolObservation, Box<dyn std::error::Error>> {
     if response["result"]["isError"].as_bool() == Some(true) {
-        return Err(format!("Waldo MCP {label} returned a tool error").into());
+        let error = &response["result"]["structuredContent"]["error"];
+        return Err(match error["code"].as_str() {
+            Some(code) => format!("Waldo MCP {label} returned a tool error ({code})"),
+            None => format!("Waldo MCP {label} returned a tool error"),
+        }
+        .into());
     }
     let structured = &response["result"]["structuredContent"];
     let observation = structured
@@ -2537,7 +2563,7 @@ mod tests {
         os::unix::fs::PermissionsExt,
         path::PathBuf,
         thread,
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -2640,6 +2666,28 @@ mod tests {
     }
 
     #[test]
+    fn an_observe_refusal_names_its_code_and_preserves_the_reply() {
+        let root = PrivateRoot::create_scratch("observe-refusal").unwrap();
+        let reply = serde_json::json!({"result": {
+            "isError": true,
+            "content": [{"type": "text", "text": "geometry_changed: target moved"}],
+            "structuredContent": {
+                "type": "error", "request_id": null,
+                "error": {"code": "geometry_changed", "message": "target moved", "retryable": true}
+            }
+        }});
+        let error = super::retain_observe_reply(root.path(), "initial", &reply)
+            .err()
+            .expect("the Observe was refused");
+        assert!(error.to_string().contains("geometry_changed"), "{error}");
+        let saved = fs::read(root.path().join("initial-observe-response.json")).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&saved).unwrap(),
+            reply
+        );
+    }
+
+    #[test]
     fn recorded_stop_requires_a_released_session_and_confirmed_cleanup() {
         use serde_json::json;
         use std::process::{Command, Stdio};
@@ -2688,7 +2736,8 @@ mod tests {
                 .unwrap();
             let input = child.stdin.take().unwrap();
             let (tx, output) = mpsc::channel();
-            tx.send(super::ReaderMessage::Response(reply)).unwrap();
+            tx.send(super::ReaderMessage::Response(reply, Instant::now()))
+                .unwrap();
             let mut mcp = super::McpClient {
                 child: super::ChildGuard(child),
                 input,

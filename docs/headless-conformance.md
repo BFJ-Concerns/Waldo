@@ -70,8 +70,16 @@ result as `fixture-output.log`.
 
 The toolkit journeys check the entry's journal for the explicit F6 press
 and release and Ctrl+F7 chord, including each transition. The typed marker
-has its own digest check. The coherent Act checks where the pointer ended
-on the GTK surface after the entry click.
+has its own digest check. The surface journal must show three presses and
+three releases from the input Act. The journey then focuses another
+workspace on the same output and returns to the fixture through a window
+focus Act. The workspace and window focus records give Niri's focused ID
+before and after each Act and the target ID. The coherent Act checks where
+the pointer ended on the GTK surface after the entry click. It also checks
+that the process named by its Wait was reaped between dispatching the Act
+and receiving its reply. Failed toolkit, mixed-application, coherent Act
+and legacy circuit cells link to the replies they retained, including
+replies they could not use.
 
 ### The mixed-application task
 

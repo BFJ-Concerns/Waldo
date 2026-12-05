@@ -289,14 +289,15 @@ agent needs it.
   element no longer resolves or no longer resolves to one element, as when
   its application has removed it, or the handle was retired or changed
   while Waldo refreshed it. For a selection, the code also means the
-  element currently has no parent, no index in its parent, or no longer
-  matches the child at that index. A parent without selection support yields
-  `unsupported_capability`. The stale target code also covers an element
-  whose window did not have focus in the observation the batch cites. In
-  that case the message names the element's window, and nothing is sent.
-  Focus that window if needed, observe again with `include_accessibility`,
-  and take the handle from the new observation. A fresh handle does not
-  make an element selectable if it still has no parent or selection index.
+  child at the element's current index in its current parent is no longer
+  the element. A selection whose element has no parent, or gives no index
+  in its parent, yields `unsupported_capability`, as does a parent without
+  selection support; a fresh handle does not change either, so the agent
+  uses the pointer or keyboard instead. The stale target code also covers
+  an element whose window did not have focus in the observation the batch
+  cites. In that case the message names the element's window, and nothing
+  is sent. Focus that window if needed, observe again with
+  `include_accessibility`, and take the handle from the new observation.
   From a text action the code means
   what *Text entry that refuses* says. A limitation says
   why something is unavailable, partial or not put back: `limitation` on
@@ -377,7 +378,17 @@ agent needs it.
   `frames_compared` counts those comparisons. `settled` is a change that then
   held still, `changing` one still under way when sampling stopped,
   `cursor_only` a change in the pointer's image alone, and `unchanged` no
-  difference between any two frames compared. Sampling stops when its time
+  difference between any two frames compared. A field with the focus
+  blinks its caret for some seconds after its last input, so a difference
+  no wider than a text caret is no change at once: it is a blink once its
+  pixels have turned back the way they came, and a change where they still
+  go one way a second after the first such difference, as a growing fill,
+  text drawn a sliver at a time or a thin line whose colour keeps moving
+  do; until then the frame is not `settled`, and sampling goes on for up
+  to a second longer to see which it is. Typing then settles once the
+  text holds still, a key after which only the caret blinked leaves the
+  frame `unchanged`, and something wider that keeps changing, such as a
+  terminal's block cursor or a spinner, keeps it `changing`. Sampling stops when its time
   runs out, which `settle_deadline_reached` reports; sooner, as usually
   happens, once a frame that changed has held still for a short quiet
   period, which `settled` reports; and sooner still where a Stop or a
@@ -407,7 +418,9 @@ agent needs it.
   finished, or that nothing happened.
 - **Frame predicates.** A `frame_changed` predicate compares frames of its
   own, apart from `frame_state`, and like it does not count a change in the
-  pointer's image alone. In `verification` it compares the result's
+  pointer's image alone; it holds only where the application's pixels
+  differ by more than a caret's strip, so a caret's blink never makes it
+  hold. In `verification` it compares the result's
   observation with the one its `from` names, which must be of the source
   the result will show. In a `wait` it captures the source of the
   observation its `from` names, whichever that is, until the application's
@@ -419,7 +432,8 @@ agent needs it.
   source, as the cited observation is once a `capture` names a different
   one, and with `stale_observation` where the controller holds no such
   observation for the connection on the batch's desktop, because it was
-  taken on another desktop or is no longer kept.
+  taken on another desktop or is no longer kept, or holds it without its
+  pixels, which only the eight newest observations keep.
 ## Text entry and the clipboard
 
 - **Clipboard reads.** A `clipboard_read` receipt carries the bytes it read

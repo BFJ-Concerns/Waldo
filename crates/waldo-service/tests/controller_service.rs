@@ -607,6 +607,18 @@ async fn start_act(
     client_name: &str,
     actions: impl FnOnce(waldo_protocol::ObservationId) -> Vec<Action>,
 ) -> tokio::net::UnixStream {
+    start_act_verified(path, client_name, actions, |_| Vec::new()).await
+}
+
+/// Observes the test output, then asks to act on that observation with
+/// `actions` and `verification`, each given the observation, and returns
+/// the stream the result will come on.
+async fn start_act_verified(
+    path: &PathBuf,
+    client_name: &str,
+    actions: impl FnOnce(waldo_protocol::ObservationId) -> Vec<Action>,
+    verification: impl FnOnce(waldo_protocol::ObservationId) -> Vec<Predicate>,
+) -> tokio::net::UnixStream {
     let mut stream = tokio::net::UnixStream::connect(path).await.unwrap();
     write_message(
         &mut stream,
@@ -646,7 +658,7 @@ async fn start_act(
             request: waldo_protocol::ActRequest {
                 observation_id: observation.id,
                 actions: actions(observation.id),
-                verification: Vec::new(),
+                verification: verification(observation.id),
             },
         },
     )
@@ -2623,6 +2635,578 @@ async fn a_new_source_whose_first_sample_outlasts_a_second_is_still_compared() {
     );
     assert!(result.completion_evidence.settle_deadline_reached);
     assert_eq!(result.application_outcome, ApplicationOutcome::Completed);
+}
+
+/// One frame of a script: the frame without the pointer, and the frame
+/// delivered with it.
+struct ScriptedFrame {
+    application: Vec<u8>,
+    delivered: Vec<u8>,
+}
+
+/// Answers each frame from a script, taking `capture` to capture each pair,
+/// and repeats the script's last frame once it has run out.
+struct ScriptedFrameCapturer {
+    frames: Vec<ScriptedFrame>,
+    capture: Duration,
+    taken: AtomicUsize,
+}
+
+impl ScriptedFrameCapturer {
+    /// Frames whose bytes are no image, the same with the pointer and
+    /// without it.
+    fn placeholders(frames: &[&[u8]], capture: Duration) -> Self {
+        Self::new(
+            frames
+                .iter()
+                .map(|frame| ScriptedFrame {
+                    application: frame.to_vec(),
+                    delivered: frame.to_vec(),
+                })
+                .collect(),
+            capture,
+        )
+    }
+
+    /// Frames of `images`, captured every 30 milliseconds, each delivered
+    /// with a pointer drawn on it in a new place, so that a comparison of the
+    /// delivered frames sees a change wider than a caret at every one.
+    fn images(images: Vec<image::RgbaImage>) -> Self {
+        Self::new(
+            images
+                .into_iter()
+                .enumerate()
+                .map(|(index, image)| {
+                    let mut delivered = image.clone();
+                    let left = (index as u32 * 7) % (delivered.width() - 12);
+                    for x in left..left + 12 {
+                        for y in 0..delivered.height().min(16) {
+                            delivered.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
+                        }
+                    }
+                    ScriptedFrame {
+                        application: png(&image),
+                        delivered: png(&delivered),
+                    }
+                })
+                .collect(),
+            Duration::from_millis(30),
+        )
+    }
+
+    fn new(frames: Vec<ScriptedFrame>, capture: Duration) -> Self {
+        Self {
+            frames,
+            capture,
+            taken: AtomicUsize::new(0),
+        }
+    }
+
+    fn frame(&self, index: usize, bytes: impl Fn(&ScriptedFrame) -> &Vec<u8>) -> Capture {
+        Capture {
+            png: bytes(&self.frames[index.min(self.frames.len() - 1)]).clone(),
+            width: 1920,
+            height: 1080,
+            captured_at_unix_ms: index as u64,
+        }
+    }
+}
+
+impl ScreenCapturer for ScriptedFrameCapturer {
+    fn available(&self) -> bool {
+        true
+    }
+
+    fn capture_output(&self, _output_name: &str) -> Result<Capture, CaptureError> {
+        std::thread::sleep(self.capture);
+        Ok(self.frame(self.taken.load(Ordering::SeqCst), |frame| &frame.delivered))
+    }
+
+    fn capture_region(
+        &self,
+        output_name: &str,
+        _x: i32,
+        _y: i32,
+        _width: i32,
+        _height: i32,
+    ) -> Result<Capture, CaptureError> {
+        self.capture_output(output_name)
+    }
+
+    fn capture_application_output(&self, _output_name: &str) -> Result<Capture, CaptureError> {
+        Ok(
+            self.frame(self.taken.fetch_add(1, Ordering::SeqCst), |frame| {
+                &frame.application
+            }),
+        )
+    }
+}
+
+/// The test output, at `scale` physical pixels to the logical pixel.
+struct ScaledInspector(f64);
+
+impl SessionInspector for ScaledInspector {
+    fn inspect(&self, include_windows: bool) -> Result<NiriSnapshot, waldo_niri::InspectionError> {
+        let mut snapshot = FixedInspector.inspect(include_windows)?;
+        snapshot.outputs[0].scale = self.0;
+        Ok(snapshot)
+    }
+}
+
+/// Observes the output, the script's first frame, on an output at `scale`,
+/// then acts on it, and returns the result. `actions` and `verification`
+/// are given the observation acted on.
+async fn act_on_scripted_frames_with(
+    capturer: ScriptedFrameCapturer,
+    scale: f64,
+    actions: impl FnOnce(waldo_protocol::ObservationId) -> Vec<Action>,
+    verification: impl FnOnce(waldo_protocol::ObservationId) -> Vec<Predicate>,
+) -> ActResult {
+    let path = test_socket();
+    let service = ControllerService::bind_with_all_backends(
+        &path,
+        Duration::from_secs(30),
+        Arc::new(ScaledInspector(scale)),
+        Arc::new(capturer),
+        Arc::new(SuccessfulExecutor),
+    )
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(service.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
+    let mut stream = start_act_verified(&path, "scripted-frames-test", actions, verification).await;
+    let acted: ServerMessage = read_message(&mut stream).await.unwrap();
+    let ServerMessage::Acted { result, .. } = acted else {
+        panic!("Act did not return a result: {acted:?}")
+    };
+
+    drop(stream);
+    shutdown_tx.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+    result
+}
+
+fn key_a(_: waldo_protocol::ObservationId) -> Vec<Action> {
+    vec![Action::KeyChord {
+        keys: vec!["a".into()],
+    }]
+}
+
+fn frame_changed(from: waldo_protocol::ObservationId) -> Vec<Predicate> {
+    vec![Predicate::FrameChanged { from }]
+}
+
+/// Acts with a key on the script's first frame, at a scale of 1, verifying
+/// nothing.
+async fn act_on_scripted_frames(capturer: ScriptedFrameCapturer) -> ActResult {
+    act_on_scripted_frames_with(capturer, 1.0, key_a, |_| Vec::new()).await
+}
+
+#[tokio::test]
+async fn a_slow_capture_that_changes_and_then_holds_still_settles() {
+    // Each frame takes longer than the second the window lasts on a fast
+    // machine, and the change is still under way at the second frame, so
+    // only a window that follows the capture's length sees the third.
+    let result = act_on_scripted_frames(ScriptedFrameCapturer::placeholders(
+        &[b"before", b"during", b"after"],
+        Duration::from_millis(1_100),
+    ))
+    .await;
+
+    assert_eq!(
+        result.completion_evidence.frame_state,
+        ApplicationFrameState::Settled,
+        "{:?}",
+        result.completion_evidence
+    );
+    assert!(!result.completion_evidence.settle_deadline_reached);
+    assert_eq!(result.completion_evidence.frames_compared, Some(3));
+}
+
+fn png(image: &image::RgbaImage) -> Vec<u8> {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    png.into_inner()
+}
+
+const PAPER: image::Rgba<u8> = image::Rgba([250, 250, 250, 255]);
+const INK: image::Rgba<u8> = image::Rgba([20, 20, 20, 255]);
+
+/// A text field with `text` columns of ink in it and, after them, a caret
+/// of `caret` columns: the first in full ink, any further ones in half.
+fn text_field(text: u32, caret: u32) -> image::RgbaImage {
+    let mut field = image::RgbaImage::from_pixel(240, 48, PAPER);
+    for x in 8..8 + text {
+        for y in 18..30 {
+            if x % 4 != 0 {
+                field.put_pixel(x, y, INK);
+            }
+        }
+    }
+    for column in 0..caret {
+        let shade = if column == 0 {
+            INK
+        } else {
+            image::Rgba([135, 135, 135, 255])
+        };
+        for y in 14..34 {
+            field.put_pixel(8 + text + column, y, shade);
+        }
+    }
+    field
+}
+
+/// Frames of a field that takes typed text, after which what follows the
+/// text blinks, by turns `on` columns wide and `off`.
+fn typed_text_then_blinking(on: u32, off: u32) -> Vec<image::RgbaImage> {
+    let mut frames = vec![text_field(0, 1)];
+    for blink in 0..60 {
+        frames.push(text_field(40, if blink % 2 == 0 { on } else { off }));
+    }
+    frames
+}
+
+#[tokio::test]
+async fn typed_text_settles_while_the_caret_after_it_blinks_and_its_change_holds() {
+    let result = act_on_scripted_frames_with(
+        ScriptedFrameCapturer::images(typed_text_then_blinking(1, 0)),
+        1.0,
+        key_a,
+        frame_changed,
+    )
+    .await;
+
+    assert_eq!(
+        result.completion_evidence.frame_state,
+        ApplicationFrameState::Settled,
+        "{:?}",
+        result.completion_evidence
+    );
+    assert!(!result.completion_evidence.settle_deadline_reached);
+    assert_eq!(result.verification, [true]);
+    assert_eq!(result.application_outcome, ApplicationOutcome::Completed);
+}
+
+#[tokio::test]
+async fn typed_text_settles_while_a_red_caret_blinks_on_green() {
+    // The two colours have the same sum of channels, so only the channels
+    // themselves show the caret turning back.
+    let frames = typed_text_then_blinking(1, 0)
+        .into_iter()
+        .map(|mut frame| {
+            for pixel in frame.pixels_mut() {
+                *pixel = if *pixel == PAPER {
+                    image::Rgba([0, 250, 0, 255])
+                } else {
+                    image::Rgba([250, 0, 0, 255])
+                };
+            }
+            frame
+        })
+        .collect();
+    let result = act_on_scripted_frames_with(
+        ScriptedFrameCapturer::images(frames),
+        1.0,
+        key_a,
+        frame_changed,
+    )
+    .await;
+
+    assert_eq!(
+        result.completion_evidence.frame_state,
+        ApplicationFrameState::Settled,
+        "{:?}",
+        result.completion_evidence
+    );
+    assert_eq!(result.application_outcome, ApplicationOutcome::Completed);
+}
+
+#[tokio::test]
+async fn a_caret_by_turns_two_columns_and_one_settles() {
+    let result = act_on_scripted_frames(ScriptedFrameCapturer::images(typed_text_then_blinking(
+        2, 1,
+    )))
+    .await;
+
+    assert_eq!(
+        result.completion_evidence.frame_state,
+        ApplicationFrameState::Settled,
+        "{:?}",
+        result.completion_evidence
+    );
+}
+
+#[tokio::test]
+async fn a_caret_five_pixels_wide_blinks_at_a_scale_of_two() {
+    // Five physical pixels are less than three logical ones at a scale of
+    // two, and more at a scale of one.
+    let result = act_on_scripted_frames_with(
+        ScriptedFrameCapturer::images(typed_text_then_blinking(5, 0)),
+        2.0,
+        key_a,
+        |_| Vec::new(),
+    )
+    .await;
+
+    assert_eq!(
+        result.completion_evidence.frame_state,
+        ApplicationFrameState::Settled,
+        "{:?}",
+        result.completion_evidence
+    );
+}
+
+#[tokio::test]
+async fn a_blink_wider_than_a_caret_keeps_the_frame_changing() {
+    let result = act_on_scripted_frames(ScriptedFrameCapturer::images(typed_text_then_blinking(
+        5, 0,
+    )))
+    .await;
+
+    assert_eq!(
+        result.completion_evidence.frame_state,
+        ApplicationFrameState::Changing,
+        "{:?}",
+        result.completion_evidence
+    );
+    assert!(result.completion_evidence.settle_deadline_reached);
+}
+
+/// Frames of a field holding text whose caret, and nothing else, blinks
+/// from the frame observed on.
+fn only_the_caret_blinking() -> Vec<image::RgbaImage> {
+    (0..80)
+        .map(|blink| text_field(40, if blink % 2 == 0 { 1 } else { 0 }))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_key_after_which_only_the_caret_blinks_leaves_the_frame_unchanged() {
+    let result = act_on_scripted_frames_with(
+        ScriptedFrameCapturer::images(only_the_caret_blinking()),
+        1.0,
+        key_a,
+        frame_changed,
+    )
+    .await;
+
+    assert_eq!(
+        result.completion_evidence.frame_state,
+        ApplicationFrameState::Unchanged,
+        "{:?}",
+        result.completion_evidence
+    );
+    assert!(result.completion_evidence.frames_compared > Some(1));
+    assert_eq!(result.verification, [false]);
+    assert_eq!(result.application_outcome, ApplicationOutcome::Failed);
+}
+
+#[tokio::test]
+async fn a_wait_for_a_frame_change_is_not_met_by_a_caret_blink() {
+    let result = act_on_scripted_frames_with(
+        ScriptedFrameCapturer::images(only_the_caret_blinking()),
+        1.0,
+        |from| {
+            vec![
+                Action::KeyChord {
+                    keys: vec!["a".into()],
+                },
+                Action::Wait {
+                    predicate: Predicate::FrameChanged { from },
+                    timeout_ms: 300,
+                },
+            ]
+        },
+        |_| Vec::new(),
+    )
+    .await;
+
+    assert_eq!(result.stop_reason, StopReason::WaitFailed);
+    assert_eq!(result.receipts[1].status, ReceiptStatus::Failed);
+    assert_ne!(result.application_outcome, ApplicationOutcome::Completed);
+}
+
+#[tokio::test]
+async fn typed_text_beside_a_line_whose_colour_keeps_moving_keeps_the_frame_changing() {
+    // The line is one pixel wide and changes in the same pixels at every
+    // frame, darker each time, and never turns back as a caret does.
+    let mut frames = vec![text_field(0, 0)];
+    frames.extend((0..60u8).map(|step| {
+        let mut frame = text_field(40, 0);
+        let shade = 30 + 2 * step;
+        for y in 4..44 {
+            frame.put_pixel(200, y, image::Rgba([shade, shade, shade, 255]));
+        }
+        frame
+    }));
+    let result = act_on_scripted_frames_with(
+        ScriptedFrameCapturer::images(frames),
+        1.0,
+        key_a,
+        frame_changed,
+    )
+    .await;
+
+    assert_eq!(
+        result.completion_evidence.frame_state,
+        ApplicationFrameState::Changing,
+        "{:?}",
+        result.completion_evidence
+    );
+    assert!(result.completion_evidence.settle_deadline_reached);
+    assert_eq!(result.application_outcome, ApplicationOutcome::Inconclusive);
+}
+
+#[tokio::test]
+async fn a_key_after_which_a_caret_blinks_by_turns_one_column_and_two_leaves_the_frame_unchanged() {
+    let frames = [0, 1, 0, 2]
+        .into_iter()
+        .cycle()
+        .take(80)
+        .map(|caret| text_field(40, caret))
+        .collect();
+    let result = act_on_scripted_frames_with(
+        ScriptedFrameCapturer::images(frames),
+        1.0,
+        key_a,
+        frame_changed,
+    )
+    .await;
+
+    assert_eq!(
+        result.completion_evidence.frame_state,
+        ApplicationFrameState::Unchanged,
+        "{:?}",
+        result.completion_evidence
+    );
+    assert_eq!(result.verification, [false]);
+    assert_eq!(result.application_outcome, ApplicationOutcome::Failed);
+}
+
+#[tokio::test]
+async fn text_that_grows_a_sliver_at_a_time_keeps_the_frame_changing() {
+    // Each frame adds two columns of text and draws no caret, so every
+    // difference is as narrow as a caret but reaches new pixels.
+    let mut frames = vec![text_field(0, 0)];
+    frames.extend((40..160).step_by(2).map(|text| text_field(text, 0)));
+    let result = act_on_scripted_frames(ScriptedFrameCapturer::images(frames)).await;
+
+    assert_eq!(
+        result.completion_evidence.frame_state,
+        ApplicationFrameState::Changing,
+        "{:?}",
+        result.completion_evidence
+    );
+    assert!(result.completion_evidence.settle_deadline_reached);
+}
+
+#[tokio::test]
+async fn a_fill_one_pixel_wide_that_grows_up_a_track_keeps_the_frame_changing() {
+    // The fill grows a pixel up its track at every frame, in one column
+    // and in the rows above the last it reached.
+    let frames = (0..48)
+        .map(|filled| {
+            let mut track = image::RgbaImage::from_pixel(240, 48, PAPER);
+            for y in 47 - filled..48 {
+                track.put_pixel(120, y, INK);
+            }
+            track
+        })
+        .collect();
+    let result = act_on_scripted_frames_with(
+        ScriptedFrameCapturer::images(frames),
+        1.0,
+        key_a,
+        frame_changed,
+    )
+    .await;
+
+    assert_eq!(
+        result.completion_evidence.frame_state,
+        ApplicationFrameState::Changing,
+        "{:?}",
+        result.completion_evidence
+    );
+    assert!(result.completion_evidence.settle_deadline_reached);
+    assert_eq!(result.application_outcome, ApplicationOutcome::Inconclusive);
+}
+
+#[tokio::test]
+async fn a_frame_change_is_refused_against_an_observation_too_old_to_keep_its_pixels() {
+    let path = test_socket();
+    let service = ControllerService::bind_with_all_backends(
+        &path,
+        Duration::from_secs(30),
+        Arc::new(FixedInspector),
+        Arc::new(FixedCapturer),
+        Arc::new(SuccessfulExecutor),
+    )
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(service.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
+    let mut client = ControllerClient::connect(&path, ClientId::new("test-cli").unwrap())
+        .await
+        .unwrap();
+    let mut observations = Vec::new();
+    // One more than the observations that keep their pixels.
+    for request in 0..9 {
+        let observed = client
+            .request(&ClientMessage::Observe {
+                request_id: RequestId::new(10 + request),
+                request: ObserveRequest {
+                    source: SourceSelector::Output {
+                        output_id: OutputId("DP-1".into()),
+                    },
+                    continue_from: None,
+                    include_accessibility: false,
+                    desktop: Some(DesktopSelector::Live {}),
+                },
+            })
+            .await
+            .unwrap();
+        let ServerMessage::Observed { observation, .. } = observed else {
+            panic!("test observation failed: {observed:?}")
+        };
+        observations.push(observation.id);
+    }
+    let (oldest, newest) = (observations[0], observations[8]);
+    let verified = waldo_protocol::ActRequest {
+        observation_id: newest,
+        actions: Vec::new(),
+        verification: vec![Predicate::FrameChanged { from: oldest }],
+    };
+    let waited = waldo_protocol::ActRequest {
+        observation_id: newest,
+        actions: vec![Action::Wait {
+            predicate: Predicate::FrameChanged { from: oldest },
+            timeout_ms: 100,
+        }],
+        verification: Vec::new(),
+    };
+
+    for (request, act) in [verified, waited].into_iter().enumerate() {
+        let refused = client
+            .request(&ClientMessage::Act {
+                request_id: RequestId::new(30 + request as u64),
+                request: act,
+            })
+            .await
+            .unwrap();
+        let ServerMessage::Error { error, .. } = refused else {
+            panic!("the frame change was not refused: {refused:?}")
+        };
+        assert_eq!(error.code, ErrorCode::StaleObservation);
+        assert!(error.message.contains("too old"), "{}", error.message);
+    }
+
+    drop(client);
+    shutdown_tx.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(path.parent().unwrap());
 }
 
 async fn wait_and_capture_batch(

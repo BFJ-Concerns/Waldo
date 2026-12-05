@@ -425,6 +425,10 @@ test_private_desktops() {
         "$gtk_runtime" -p waldo-service --test nested_service
     test_with_prerequisites text_entry_finds_the_focus_input_gave_without_observing_it \
         "$gtk_runtime" -p waldo-service --test nested_service
+    test_with_prerequisites text_typed_into_a_field_settles_while_its_caret_blinks \
+        "$gtk_runtime" -p waldo-service --test nested_service
+    test_with_prerequisites an_accessibility_action_reaches_only_the_window_its_observation_had_focused \
+        "$gtk_runtime" -p waldo-service --test nested_service
     test_with_prerequisites an_application_that_stopped_answering_holds_no_call_and_no_stop \
         "$gtk_runtime" -p waldo-service --test nested_service
     test_with_prerequisites a_clipboard_reader_that_stops_reading_holds_neither_the_paste_nor_the_stop \

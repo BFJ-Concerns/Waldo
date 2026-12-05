@@ -14,10 +14,20 @@
 //! frame that has not changed is waited on for no longer than a
 //! second, as on a fast machine, and the window still closes on a frame that
 //! never stops changing.
+//!
+//! Where a frame's application pixels differ from the one before it only as
+//! narrowly as a text caret, [`crate::caret`] says whether that is a change:
+//! a field with the focus settles once its text has stopped changing, one
+//! where only the caret blinked is unchanged, and a frame does not settle
+//! while a narrow difference is still undecided. The window is held open
+//! for one begun inside it until a caret would have turned back, and one
+//! capture more.
 
 use std::time::{Duration, Instant};
 
 use waldo_protocol::ApplicationFrameState;
+
+use crate::caret::{CARET_TURN, CaretBlinks, Difference, Verdict};
 
 /// The least time the sampling window lasts, from just before the first
 /// capture.
@@ -54,6 +64,7 @@ pub(crate) struct FrameSettling {
     first_change: Option<Instant>,
     last_change: Instant,
     previous: Option<Fingerprints>,
+    caret: CaretBlinks,
     pub(crate) frame_state: ApplicationFrameState,
     pub(crate) frames_compared: u32,
     pub(crate) deadline_reached: bool,
@@ -69,27 +80,45 @@ impl FrameSettling {
             first_change: None,
             last_change: started,
             previous: baseline,
+            caret: CaretBlinks::default(),
             frame_state: ApplicationFrameState::Unchanged,
             frames_compared: 0,
             deadline_reached: false,
         }
     }
 
+    /// The fingerprint without the pointer of the frame the next one is
+    /// compared with, where there is one.
+    pub(crate) fn previous_application_frame(&self) -> Option<u64> {
+        self.previous
+            .map(|(_, application_frame)| application_frame)
+    }
+
     /// Takes into account a frame returned at `now` whose pixels took
     /// `frame_capture` to capture, and says whether to capture again.
+    /// `pixels` says how its application pixels differ from the frame before
+    /// it where they were compared; where they differ by fingerprint and
+    /// were not compared, the difference is a change.
     pub(crate) fn observe(
         &mut self,
         now: Instant,
         frame_capture: Duration,
         frame: Fingerprints,
+        pixels: Option<Difference>,
     ) -> Next {
         self.slowest_frame_capture = self.slowest_frame_capture.max(frame_capture);
-        if let Some((previous_frame, previous_application_frame)) = self.previous.replace(frame) {
+        let previous = self.previous.replace(frame);
+        if previous.is_some() {
             self.frames_compared += 1;
+        }
+        if let Some((previous_frame, previous_application_frame)) = previous {
             if frame.1 != previous_application_frame {
-                self.first_change.get_or_insert(now);
-                self.last_change = now;
-                self.frame_state = ApplicationFrameState::Changing;
+                let difference = pixels.unwrap_or(Difference::Wider);
+                if self.caret.classify(difference, now) == Verdict::Change {
+                    self.first_change.get_or_insert(now);
+                    self.last_change = now;
+                    self.frame_state = ApplicationFrameState::Changing;
+                }
             } else if self.frame_state == ApplicationFrameState::Unchanged
                 && frame.0 != previous_frame
             {
@@ -97,6 +126,7 @@ impl FrameSettling {
             }
         }
         if self.frame_state == ApplicationFrameState::Changing
+            && self.caret.undecided_since().is_none()
             && now.saturating_duration_since(self.last_change) >= SETTLE_QUIET_PERIOD
         {
             self.frame_state = ApplicationFrameState::Settled;
@@ -113,15 +143,21 @@ impl FrameSettling {
     /// When the sampling window closes, given what has been seen so far.
     fn deadline(&self) -> Instant {
         let window_end = self.started + MIN_SETTLE_WINDOW;
-        match self.first_change {
-            Some(first_change) if self.frame_state == ApplicationFrameState::Changing => {
-                let next_capture = self.slowest_frame_capture + SETTLE_POLL_INTERVAL;
-                window_end
-                    .max(self.started + self.slowest_frame_capture * SETTLE_WINDOW_CAPTURES)
-                    .max(first_change + SETTLE_QUIET_PERIOD + next_capture * 2)
-            }
+        let next_capture = self.slowest_frame_capture + SETTLE_POLL_INTERVAL;
+        // A narrow difference first seen inside the window is followed until
+        // it is a blink or a change.
+        let undecided_end = self
+            .caret
+            .undecided_since()
+            .filter(|since| *since < window_end)
+            .map_or(window_end, |since| since + CARET_TURN + next_capture);
+        let deadline = match self.first_change {
+            Some(first_change) if self.frame_state == ApplicationFrameState::Changing => window_end
+                .max(self.started + self.slowest_frame_capture * SETTLE_WINDOW_CAPTURES)
+                .max(first_change + SETTLE_QUIET_PERIOD + next_capture * 2),
             _ => window_end,
-        }
+        };
+        deadline.max(undecided_end)
     }
 }
 
@@ -148,7 +184,7 @@ mod tests {
         let mut capture_started = started;
         for (taken, frame) in frames.into_iter().enumerate() {
             let now = capture_started + capture;
-            if settling.observe(now, now - capture_started, frame) == Next::Stop {
+            if settling.observe(now, now - capture_started, frame, None) == Next::Stop {
                 return (settling, taken + 1);
             }
             capture_started = now + SETTLE_POLL_INTERVAL;
@@ -219,7 +255,7 @@ mod tests {
         let mut stopped_at = None;
         for frame in changing_frames().take(1_000) {
             let now = capture_started + Duration::from_millis(30);
-            if settling.observe(now, now - capture_started, frame) == Next::Stop {
+            if settling.observe(now, now - capture_started, frame, None) == Next::Stop {
                 stopped_at = Some(now);
                 break;
             }
@@ -249,20 +285,20 @@ mod tests {
         let mut settling = FrameSettling::new(started, Some(CITED));
         let fast_end = started + Duration::from_millis(100);
         assert_eq!(
-            settling.observe(fast_end, fast_end - started, CHANGED),
+            settling.observe(fast_end, fast_end - started, CHANGED, None),
             Next::Capture
         );
         let slow_start = fast_end + SETTLE_POLL_INTERVAL;
         let slow_end = slow_start + Duration::from_millis(1_500);
         assert_eq!(
-            settling.observe(slow_end, slow_end - slow_start, (3, 3)),
+            settling.observe(slow_end, slow_end - slow_start, (3, 3), None),
             Next::Capture
         );
         let last_start = slow_end + SETTLE_POLL_INTERVAL;
         let last_end = last_start + Duration::from_millis(1_500);
 
         assert_eq!(
-            settling.observe(last_end, last_end - last_start, (3, 3)),
+            settling.observe(last_end, last_end - last_start, (3, 3), None),
             Next::Stop
         );
         assert_eq!(settling.frame_state, ApplicationFrameState::Settled);
@@ -274,14 +310,14 @@ mod tests {
         let mut settling = FrameSettling::new(started, Some(CITED));
         let mut now = started + Duration::from_secs(3);
         assert_eq!(
-            settling.observe(now, Duration::from_secs(3), CHANGED),
+            settling.observe(now, Duration::from_secs(3), CHANGED, None),
             Next::Capture
         );
         let mut taken = 1;
         for frame in changing_frames() {
             now += SETTLE_POLL_INTERVAL + Duration::from_millis(50);
             taken += 1;
-            if settling.observe(now, Duration::from_millis(50), frame) == Next::Stop {
+            if settling.observe(now, Duration::from_millis(50), frame, None) == Next::Stop {
                 break;
             }
         }
@@ -319,7 +355,7 @@ mod tests {
         let mut now = started;
         loop {
             now += Duration::from_millis(30);
-            if settling.observe(now, Duration::from_millis(30), CITED) == Next::Stop {
+            if settling.observe(now, Duration::from_millis(30), CITED, None) == Next::Stop {
                 break;
             }
             now += SETTLE_POLL_INTERVAL;
@@ -341,12 +377,12 @@ mod tests {
         let mut settling = FrameSettling::new(started, None);
         let mut now = started + Duration::from_secs(2);
         assert_eq!(
-            settling.observe(now, Duration::from_secs(2), CITED),
+            settling.observe(now, Duration::from_secs(2), CITED, None),
             Next::Capture
         );
         for frame in changing_frames() {
             now += SETTLE_POLL_INTERVAL + Duration::from_millis(50);
-            if settling.observe(now, Duration::from_millis(50), frame) == Next::Stop {
+            if settling.observe(now, Duration::from_millis(50), frame, None) == Next::Stop {
                 break;
             }
         }
@@ -366,16 +402,19 @@ mod tests {
         let mut settling = FrameSettling::new(started, Some(CITED));
         let capture = Duration::from_millis(100);
         let first = started + Duration::from_millis(2_100);
-        assert_eq!(settling.observe(first, capture, CHANGED), Next::Capture);
         assert_eq!(
-            settling.observe(first + Duration::from_millis(200), capture, (3, 3)),
+            settling.observe(first, capture, CHANGED, None),
+            Next::Capture
+        );
+        assert_eq!(
+            settling.observe(first + Duration::from_millis(200), capture, (3, 3), None),
             Next::Capture
         );
 
         // The quiet period and two 100 ms captures after the first change,
         // not four of the 2.1 s that passed before it.
         assert_eq!(
-            settling.observe(first + Duration::from_millis(400), capture, (4, 4)),
+            settling.observe(first + Duration::from_millis(400), capture, (4, 4), None),
             Next::Stop
         );
         assert_eq!(settling.frame_state, ApplicationFrameState::Changing);
@@ -425,11 +464,189 @@ mod tests {
             settling.observe(
                 started + Duration::from_secs(2),
                 started + Duration::from_secs(2) - started,
-                CITED
+                CITED,
+                None
             ),
             Next::Capture
         );
         assert_eq!(settling.frames_compared, 0);
         assert_eq!(settling.frame_state, ApplicationFrameState::Unchanged);
+    }
+
+    /// A field, with text in it where `text` is set, and its caret drawn at
+    /// `caret` intensity, 0 for none, and a line one pixel wide at x 150 of
+    /// `line` shade, 250 for none.
+    fn field(text: bool, caret: u8, line: u8) -> image::RgbaImage {
+        let paper = image::Rgba([250, 250, 250, 255]);
+        let mut image = image::RgbaImage::from_pixel(200, 60, paper);
+        let caret_x = if text { 60 } else { 10 };
+        for x in 10..caret_x {
+            for y in 25..35 {
+                if x % 3 != 0 {
+                    image.put_pixel(x, y, image::Rgba([20, 20, 20, 255]));
+                }
+            }
+        }
+        for y in 20..40 {
+            let shade = 250 - caret;
+            image.put_pixel(caret_x, y, image::Rgba([shade, shade, shade, 255]));
+            image.put_pixel(150, y, image::Rgba([line, line, line, 255]));
+        }
+        image
+    }
+
+    /// Feeds `frames` after the cited `first`, one every 50 milliseconds,
+    /// comparing each frame's pixels with the one before it as Act does,
+    /// and returns the run once it stops, with how many frames it took.
+    fn sample_pixels(
+        first: image::RgbaImage,
+        frames: impl IntoIterator<Item = image::RgbaImage>,
+    ) -> (FrameSettling, usize) {
+        let png = |image: &image::RgbaImage| {
+            let mut encoded = std::io::Cursor::new(Vec::new());
+            image
+                .write_to(&mut encoded, image::ImageFormat::Png)
+                .unwrap();
+            encoded.into_inner()
+        };
+        let fingerprint = |png: &[u8]| {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut hasher = DefaultHasher::new();
+            png.hash(&mut hasher);
+            let fingerprint = hasher.finish();
+            (fingerprint, fingerprint)
+        };
+        let mut previous = png(&first);
+        let started = Instant::now();
+        let mut settling = FrameSettling::new(started, Some(fingerprint(&previous)));
+        let mut now = started;
+        for (taken, frame) in frames.into_iter().enumerate() {
+            now += Duration::from_millis(30);
+            let current = png(&frame);
+            let pixels = crate::caret::difference(&previous, &current, 1.0, || false);
+            if settling.observe(
+                now,
+                Duration::from_millis(30),
+                fingerprint(&current),
+                pixels,
+            ) == Next::Stop
+            {
+                return (settling, taken + 1);
+            }
+            previous = current;
+            now += SETTLE_POLL_INTERVAL;
+        }
+        panic!("sampling did not stop");
+    }
+
+    /// A GTK 4 caret's intensity across successive frames once it blinks:
+    /// solid, then fading out and in again.
+    fn fading_caret() -> impl Iterator<Item = u8> {
+        [
+            230, 230, 230, 230, 180, 90, 0, 0, 0, 0, 60, 150, 230, 230, 230,
+        ]
+        .into_iter()
+        .cycle()
+    }
+
+    #[test]
+    fn typed_text_whose_caret_goes_on_blinking_settles() {
+        let (settling, _) = sample_pixels(
+            field(false, 230, 250),
+            fading_caret().map(|caret| field(true, caret, 250)),
+        );
+
+        assert_eq!(settling.frame_state, ApplicationFrameState::Settled);
+        assert!(!settling.deadline_reached);
+    }
+
+    #[test]
+    fn typed_text_settles_once_its_caret_turns_where_it_fades_from_the_first_frame() {
+        let (settling, _) = sample_pixels(
+            field(false, 230, 250),
+            fading_caret().skip(4).map(|caret| field(true, caret, 250)),
+        );
+
+        assert_eq!(settling.frame_state, ApplicationFrameState::Settled);
+        assert!(!settling.deadline_reached);
+    }
+
+    #[test]
+    fn a_caret_that_only_blinks_is_unchanged_and_not_cursor_only() {
+        let (settling, taken) = sample_pixels(
+            field(true, 230, 250),
+            fading_caret().skip(4).map(|caret| field(true, caret, 250)),
+        );
+
+        assert_eq!(settling.frame_state, ApplicationFrameState::Unchanged);
+        assert!(settling.deadline_reached);
+        assert_eq!(settling.frames_compared as usize, taken);
+    }
+
+    #[test]
+    fn a_narrow_line_that_keeps_darkening_after_typed_text_keeps_the_frame_changing() {
+        let (settling, _) = sample_pixels(
+            field(false, 230, 250),
+            (0..).map(|step: u32| field(true, 230, 240 - (step % 120) as u8 * 2)),
+        );
+
+        assert_eq!(settling.frame_state, ApplicationFrameState::Changing);
+        assert!(settling.deadline_reached);
+    }
+
+    #[test]
+    fn a_narrow_line_that_darkens_for_over_a_second_then_holds_still_settles() {
+        // The line darkens one step a frame until just after it has gone on
+        // for as long as a caret takes to turn, then holds still.
+        let line = (1..=22)
+            .map(|step| 250 - 2 * step)
+            .chain(std::iter::repeat(206));
+        let (settling, _) = sample_pixels(
+            field(true, 230, 250),
+            line.map(|line| field(true, 230, line)),
+        );
+
+        assert_eq!(settling.frame_state, ApplicationFrameState::Settled);
+        assert!(!settling.deadline_reached);
+    }
+
+    #[test]
+    fn a_caret_blink_after_a_separate_narrow_update_does_not_settle_the_frame() {
+        // After the typed text, the caret blinks once, a thin line beside it
+        // darkens once and holds, and the caret goes on blinking.
+        let caret = [230, 0, 230, 230]
+            .into_iter()
+            .chain([0, 0, 0, 230, 230, 230].into_iter().cycle());
+        let line = [250, 250, 250, 200]
+            .into_iter()
+            .chain(std::iter::repeat(200));
+        let (settling, _) = sample_pixels(
+            field(false, 230, 250),
+            caret
+                .zip(line)
+                .map(|(caret, line)| field(true, caret, line)),
+        );
+
+        // The line never turns back, so it is never shown to be a blink.
+        assert_eq!(settling.frame_state, ApplicationFrameState::Changing);
+        assert!(settling.deadline_reached);
+    }
+
+    #[test]
+    fn a_narrow_difference_undecided_at_the_window_end_holds_it_open_until_decided() {
+        // The caret holds solid for most of the second, then begins to fade
+        // just before the window closes and turns well after it.
+        let caret = std::iter::repeat_n(230, 17)
+            .chain([180, 90, 0, 0, 0, 0, 0, 0, 60, 150, 230])
+            .chain(std::iter::repeat(230));
+        let (settling, taken) = sample_pixels(
+            field(true, 230, 250),
+            caret.map(|caret| field(true, caret, 250)),
+        );
+
+        // The caret turns at the 26th frame, half a second after the window
+        // would have closed at the 21st.
+        assert_eq!(settling.frame_state, ApplicationFrameState::Unchanged);
+        assert_eq!(taken, 26);
     }
 }

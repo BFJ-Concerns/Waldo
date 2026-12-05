@@ -1,13 +1,14 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{ChildStdin, Command, Stdio},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use niri_ipc::{Action as NiriAction, Request, Response, socket::Socket};
+use niri_ipc::{Action as NiriAction, Request, Response, Workspace, socket::Socket};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use waldo_protocol::{
@@ -26,8 +27,8 @@ use crate::{
     mixed_application::{self, MixedApplicationTask},
     outside_in::{
         self, ChildGuard, RuntimeHarness, ToolObservation, focus_niri_window,
-        observe_window_without_accessibility, parse_observation, write_json,
-        write_redacted_response,
+        observe_window_without_accessibility, observe_without_accessibility, parse_observation,
+        write_json, write_redacted_response,
     },
     toolkit_fixtures::{FixtureSpec, SPECS},
     toolkit_preflight,
@@ -254,12 +255,10 @@ pub(crate) struct LogicalTargets {
 struct FixtureSegmentEvidence {
     state: FixtureState,
     explicit_keys_seen: bool,
+    surface_buttons_seen: bool,
     event_count: usize,
-    /// Every Act in the segment returned one executed receipt per action,
-    /// in action order.
+    /// The input Act returned one executed receipt per action, in action order.
     receipts_complete: bool,
-    window_focused: bool,
-    workspace_focused: bool,
 }
 
 pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error::Error>> {
@@ -328,8 +327,7 @@ pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error:
         ) {
             Ok(segment) => {
                 let passed = segment.state.counters.pointer_moves >= 4
-                    && segment.state.counters.pointer_presses >= 3
-                    && segment.state.counters.pointer_releases >= 3
+                    && segment.surface_buttons_seen
                     && segment.state.counters.clicks >= 2
                     && segment.state.counters.entry_clicks >= 1
                     && segment.state.counters.drags >= 1
@@ -339,16 +337,17 @@ pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error:
                     && segment.explicit_keys_seen
                     && segment.state.text_length > 0
                     && segment.event_count >= 16
-                    && segment.receipts_complete
-                    && segment.window_focused
-                    && segment.workspace_focused;
+                    && segment.receipts_complete;
                 let evidence_paths = vec![
                     format!("toolkits/{}/request.json", spec.name),
                     format!("toolkits/{}/final-state.json", spec.name),
                     format!("toolkits/{}/events.json", spec.name),
                     format!("toolkits/{}/act-response.json", spec.name),
-                    format!("toolkits/{}/window-focus-response.json", spec.name),
+                    format!("toolkits/{}/focus-origin-observe-response.json", spec.name),
                     format!("toolkits/{}/workspace-focus-response.json", spec.name),
+                    format!("toolkits/{}/workspace-focus-state.json", spec.name),
+                    format!("toolkits/{}/window-focus-response.json", spec.name),
+                    format!("toolkits/{}/window-focus-state.json", spec.name),
                 ];
                 cell.outcome = if passed {
                     CampaignOutcome::Passed
@@ -356,11 +355,14 @@ pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error:
                     CampaignOutcome::Failed
                 };
                 cell.reason = (!passed).then(|| {
-                    if segment.explicit_keys_seen {
-                        "one or more action families lacked distinctive application/compositor evidence"
+                    if !segment.surface_buttons_seen {
+                        "the surface journal did not show three pointer presses and three releases"
+                            .to_owned()
+                    } else if !segment.explicit_keys_seen {
+                        "the entry journal did not show the explicit key press, release and chord in order"
                             .to_owned()
                     } else {
-                        "the entry journal did not show the explicit key press, release and chord in order"
+                        "one or more action families lacked distinctive application evidence"
                             .to_owned()
                     }
                 });
@@ -395,6 +397,7 @@ pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error:
         &runtime_identity,
     )?;
 
+    link_failed_cell_replies(&options.evidence_directory, &mut cells)?;
     let coverage = FinalCampaignRecord {
         schema_version: CONFORMANCE_SCHEMA_VERSION,
         evidence_maturity: EvidenceMaturity::Final,
@@ -580,6 +583,10 @@ fn verdict(record: &FinalCampaignRecord, failed: bool, problems: &[&str]) -> Str
     text
 }
 
+fn legacy_evidence_directory(name: &str) -> String {
+    format!("legacy/{name}")
+}
+
 fn run_legacy_circuits(
     options: &Options,
     evidence: &PrivateRoot,
@@ -619,7 +626,7 @@ fn run_legacy_circuits(
             cells.push(cell);
             continue;
         }
-        let relative = format!("legacy/{name}");
+        let relative = legacy_evidence_directory(name);
         let run_options = outside_in::Options {
             evidence_directory: options.evidence_directory.join(&relative),
             waldod: options.waldod.clone(),
@@ -726,6 +733,20 @@ fn explicit_keys_seen(events: &[FixtureEvent]) -> Result<bool, Box<dyn std::erro
     }))
 }
 
+/// The explicit button pair, click and drag each press and release on the
+/// interaction surface. The text-entry click has its own oracle.
+fn surface_buttons_seen(events: &[FixtureEvent]) -> bool {
+    ["pointer_pressed", "pointer_released"]
+        .into_iter()
+        .all(|kind| {
+            events
+                .iter()
+                .filter(|event| event.control == "interaction-surface" && event.kind == kind)
+                .count()
+                >= 3
+        })
+}
+
 fn run_fixture_checks(
     harness: &mut RuntimeHarness,
     spec: FixtureSpec,
@@ -781,14 +802,7 @@ fn run_fixture_checks(
         )?
         .ok_or("toolkit Act exceeded the 45-second campaign limit")?;
     write_redacted_response(directory.join("act-response.json"), &response)?;
-    let final_observation = parse_observation(&response, &directory, "act-result")?;
-    let (window_response, workspace_response) = run_compositor_actions(
-        &mut harness.mcp,
-        &directory,
-        &final_observation,
-        window_id,
-        workspace_id,
-    )?;
+    parse_observation(&response, &directory, "act-result")?;
     let digest = crate::digest::sha256_bytes(marker.as_bytes())?;
     let state = wait_for_fixture_state(&paths.state, |state| {
         state.text_sha256.as_deref() == Some(digest.as_str())
@@ -807,78 +821,135 @@ fn run_fixture_checks(
     harness
         .evidence()
         .write_json(format!("toolkits/{}/events.json", spec.name), &events)?;
-    let (window_focused, workspace_focused) = final_compositor_state(window_id, workspace_id)?;
     let act_events = events
         .get(prior_events..)
         .ok_or("fixture event journal shrank during the toolkit Act")?;
+    run_compositor_actions(
+        &mut harness.mcp,
+        &directory,
+        &initial.descriptor.title,
+        window_id,
+        workspace_id,
+    )?;
     Ok(FixtureSegmentEvidence {
         state,
         explicit_keys_seen: explicit_keys_seen(act_events)?,
+        surface_buttons_seen: surface_buttons_seen(act_events),
         event_count: events.len(),
         receipts_complete: receipts_executed_in_order(
             &response,
             request["actions"].as_array().map_or(0, Vec::len),
-        ) && receipts_executed_in_order(&window_response, 1)
-            && receipts_executed_in_order(&workspace_response, 1),
-        window_focused,
-        workspace_focused,
+        ),
     })
 }
 
 fn run_compositor_actions(
     mcp: &mut outside_in::McpClient,
     directory: &Path,
-    observation: &ToolObservation,
+    fixture_title: &str,
     window_id: u64,
     workspace_id: u64,
-) -> Result<(Value, Value), Box<dyn std::error::Error>> {
-    let window_response = mcp
+) -> Result<(), Box<dyn std::error::Error>> {
+    // An output observation can still be captured after switching to an empty workspace.
+    let output = outside_in::focused_output()?;
+    let observation =
+        observe_without_accessibility(mcp, &output, fixture_title, directory, "focus-origin")?;
+    let workspaces = niri_workspaces()?;
+    let before_workspace = focused_workspace(&workspaces);
+    let destination = workspaces
+        .iter()
+        .find(|workspace| {
+            workspace.id != workspace_id
+                && workspace.output.as_deref() == Some(output.as_str())
+                && !workspace.is_focused
+        })
+        .ok_or("the toolkit journey needs another workspace on the fixture output")?;
+    let workspace_observation = run_focus_act(
+        mcp,
+        directory,
+        "workspace-focus",
+        &observation,
+        json!({
+            "type": "workspace",
+            "workspace_id": destination.id,
+            "operation": {"type": "focus"}
+        }),
+    )?;
+    check_focus_change(
+        directory,
+        "workspace-focus",
+        before_workspace,
+        focused_workspace(&niri_workspaces()?),
+        destination.id,
+    )?;
+
+    let before_window = niri_focused_window()?;
+    run_focus_act(
+        mcp,
+        directory,
+        "window-focus",
+        &workspace_observation,
+        json!({
+            "type": "window",
+            "window_id": window_id.to_string(),
+            "operation": {"type": "focus"}
+        }),
+    )?;
+    check_focus_change(
+        directory,
+        "window-focus",
+        before_window,
+        niri_focused_window()?,
+        window_id,
+    )
+}
+
+fn run_focus_act(
+    mcp: &mut outside_in::McpClient,
+    directory: &Path,
+    label: &str,
+    observation: &ToolObservation,
+    action: Value,
+) -> Result<ToolObservation, Box<dyn std::error::Error>> {
+    let response = mcp
         .call_with_timeout(
             "tools/call",
             json!({
                 "name": "act",
                 "arguments": {
                     "observation_id": observation.id,
-                    "actions": [{
-                        "type": "window",
-                        "window_id": window_id.to_string(),
-                        "operation": {"type": "focus"}
-                    }],
+                    "actions": [action],
                     "verification": []
                 }
             }),
             Duration::from_secs(30),
         )?
-        .ok_or("window-focus Act exceeded the 30-second campaign limit")?;
-    write_redacted_response(
-        directory.join("window-focus-response.json"),
-        &window_response,
+        .ok_or_else(|| format!("{label} Act exceeded the 30-second campaign limit"))?;
+    write_redacted_response(directory.join(format!("{label}-response.json")), &response)?;
+    let observation = parse_observation(&response, directory, label)?;
+    if !receipts_executed_in_order(&response, 1) {
+        return Err(format!("{label} Act did not return one executed receipt").into());
+    }
+    Ok(observation)
+}
+
+fn check_focus_change(
+    directory: &Path,
+    label: &str,
+    before: Option<u64>,
+    after: Option<u64>,
+    target: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    write_json(
+        directory.join(format!("{label}-state.json")),
+        &json!({"before": before, "after": after, "target": target}),
     )?;
-    let window_observation = parse_observation(&window_response, directory, "window-focus")?;
-    let workspace_response = mcp
-        .call_with_timeout(
-            "tools/call",
-            json!({
-                "name": "act",
-                "arguments": {
-                    "observation_id": window_observation.id,
-                    "actions": [{
-                        "type": "workspace",
-                        "workspace_id": workspace_id,
-                        "operation": {"type": "focus"}
-                    }],
-                    "verification": []
-                }
-            }),
-            Duration::from_secs(30),
-        )?
-        .ok_or("workspace-focus Act exceeded the 30-second campaign limit")?;
-    write_redacted_response(
-        directory.join("workspace-focus-response.json"),
-        &workspace_response,
-    )?;
-    parse_observation(&workspace_response, directory, "workspace-focus")?;
-    Ok((window_response, workspace_response))
+    if before == Some(target) || after != Some(target) {
+        return Err(format!(
+            "{label} expected focus to move to {target}. Niri reported {before:?} before and {after:?} after"
+        ).into());
+    }
+    Ok(())
 }
 
 fn mark_unavailable(
@@ -1083,10 +1154,18 @@ fn run_coherent_act(
         paths,
     )?;
 
-    let mut wait_process = wait_command().spawn()?;
-    let wait_pid = wait_process.id();
-    let wait_reaper = thread::spawn(move || wait_process.wait());
-    let sent = (|| {
+    let mut wait_process = ChildGuard(wait_command().spawn()?);
+    let wait_trigger = wait_process
+        .0
+        .stdin
+        .take()
+        .ok_or("wait process has no stdin")?;
+    let wait_pid = wait_process.0.id();
+    let wait_reaper = thread::spawn(move || {
+        let status = wait_process.0.wait()?;
+        Ok::<_, std::io::Error>((status, Instant::now()))
+    });
+    let sent = (|mut trigger: ChildStdin| {
         let request = template.request(&observation, targets, wait_pid)?;
         let saved_document = format!(
             "saved/{}/coherent-act-exact.json",
@@ -1095,13 +1174,15 @@ fn run_coherent_act(
         let saved_path = harness.evidence().write_json(&saved_document, &request)?;
         let saved_document_sha256 = crate::digest::sha256_bytes(&fs::read(&saved_path)?)?;
         let prior_events = complete_fixture_events(&fs::read_to_string(&paths.events)?)?.len();
-        let response = harness
+        let sent_at = Instant::now();
+        let id = harness
             .mcp
-            .call_with_timeout(
-                "tools/call",
-                json!({"name": "act", "arguments": request}),
-                Duration::from_secs(45),
-            )?
+            .send("tools/call", json!({"name": "act", "arguments": request}))?;
+        trigger.write_all(b"\n")?;
+        drop(trigger);
+        let (response, received_at) = harness
+            .mcp
+            .receive_timed(id, Duration::from_secs(45))?
             .ok_or("coherent Act exceeded the 45-second campaign limit")?;
         write_redacted_response(directory.join("act-response.json"), &response)?;
         Ok((
@@ -1109,16 +1190,20 @@ fn run_coherent_act(
             saved_document,
             saved_document_sha256,
             prior_events,
+            sent_at,
+            received_at,
         ))
-    })();
-    let (response, saved_document, saved_document_sha256, prior_events) =
+    })(wait_trigger);
+    let mut reaped_at = None;
+    let (response, saved_document, saved_document_sha256, prior_events, sent_at, received_at) =
         outside_in::after_checks(sent, "reaping the coherent Act wait process", || {
-            let status = wait_reaper
+            let (status, observed_at) = wait_reaper
                 .join()
                 .map_err(|_| "wait-process reaper thread panicked")??;
             if !status.success() {
                 return Err(format!("coherent Act wait process exited with {status}").into());
             }
+            reaped_at = Some(observed_at);
             Ok(())
         })?;
     let final_observation = parse_observation(&response, &directory, "act-result")?;
@@ -1131,12 +1216,19 @@ fn run_coherent_act(
     harness
         .evidence()
         .write_json("coherent-act/final-state.json", &state)?;
-    let mut events = complete_fixture_events(&fs::read_to_string(&paths.events)?)?;
-    if events.len() < prior_events {
-        return Err("GTK fixture event journal shrank during the coherent Act".into());
-    }
-    let events = events.split_off(prior_events);
-    let pointer_move_distinctive = standalone_move_seen(&events, targets);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (events, pointer_move_distinctive) = loop {
+        let mut events = complete_fixture_events(&fs::read_to_string(&paths.events)?)?;
+        if events.len() < prior_events {
+            return Err("GTK fixture event journal shrank during the coherent Act".into());
+        }
+        let events = events.split_off(prior_events);
+        let move_seen = standalone_move_seen(&events, targets);
+        if move_seen || Instant::now() >= deadline {
+            break (events, move_seen);
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
     harness
         .evidence()
         .write_json("coherent-act/events.json", &events)?;
@@ -1148,9 +1240,7 @@ fn run_coherent_act(
         drag_distinctive: state.counters.drags >= 1,
         click_distinctive: state.counters.entry_clicks >= 1,
         text_distinctive: state.text_sha256.as_deref() == Some(text_digest.as_str()),
-        // The Wait's own receipt must report its predicate met; the
-        // verifier reaping the process proves only that it exited at all.
-        wait_process_exited: receipt(&response, 4)["predicate_result"] == true,
+        wait_process_exited: confirmed_exit(&response, sent_at, reaped_at, received_at),
         // The explicit Capture has its own screencopy receipt, apart from
         // the observation every Act returns.
         capture_returned: receipt(&response, 5)["route"] == "screencopy"
@@ -1161,6 +1251,18 @@ fn run_coherent_act(
         final_image_sha256: final_observation.image_digest().to_owned(),
         fixture_process_removed: false,
     })
+}
+
+/// The Wait must report success and the verifier must have reaped the process
+/// during the Act. Once reaped, the PID no longer appears in the process table.
+fn confirmed_exit(
+    response: &Value,
+    sent_at: Instant,
+    reaped_at: Option<Instant>,
+    received_at: Instant,
+) -> bool {
+    receipt(response, 4)["predicate_result"] == true
+        && reaped_at.is_some_and(|reaped_at| sent_at < reaped_at && reaped_at < received_at)
 }
 
 /// GTK's journal uses the painted region as its origin, as do the
@@ -1455,25 +1557,27 @@ pub(crate) fn fixture_window(title: &str) -> Result<(u64, u64), Box<dyn std::err
     Ok((window.id, workspace_id))
 }
 
-fn final_compositor_state(
-    window_id: u64,
-    workspace_id: u64,
-) -> Result<(bool, bool), Box<dyn std::error::Error>> {
+fn niri_focused_window() -> Result<Option<u64>, Box<dyn std::error::Error>> {
     let mut socket = Socket::connect()?;
-    let Response::Windows(windows) = socket.send(Request::Windows)?? else {
-        return Err("Niri returned an unexpected response to Windows".into());
+    let Response::FocusedWindow(window) = socket.send(Request::FocusedWindow)?? else {
+        return Err("Niri returned an unexpected response to FocusedWindow".into());
     };
-    let window_focused = windows
-        .iter()
-        .any(|window| window.id == window_id && window.is_focused);
+    Ok(window.map(|window| window.id))
+}
+
+fn niri_workspaces() -> Result<Vec<Workspace>, Box<dyn std::error::Error>> {
     let mut socket = Socket::connect()?;
     let Response::Workspaces(workspaces) = socket.send(Request::Workspaces)?? else {
         return Err("Niri returned an unexpected response to Workspaces".into());
     };
-    let workspace_focused = workspaces
+    Ok(workspaces)
+}
+
+fn focused_workspace(workspaces: &[Workspace]) -> Option<u64> {
+    workspaces
         .iter()
-        .any(|workspace| workspace.id == workspace_id && workspace.is_focused);
-    Ok((window_focused, workspace_focused))
+        .find(|workspace| workspace.is_focused)
+        .map(|workspace| workspace.id)
 }
 
 pub(crate) fn make_window_floating(window_id: u64) -> Result<(), Box<dyn std::error::Error>> {
@@ -1749,6 +1853,64 @@ fn toolkit_consumers(name: &str) -> Vec<String> {
     ]
 }
 
+/// Includes retained replies even when parsing failed before a segment or step
+/// returned its evidence list.
+pub(crate) fn link_failed_cell_replies(
+    root: &Path,
+    cells: &mut [CampaignCell],
+) -> Result<(), Box<dyn std::error::Error>> {
+    for cell in cells
+        .iter_mut()
+        .filter(|cell| cell.outcome == CampaignOutcome::Failed)
+    {
+        let directory = match cell.id.as_str() {
+            mixed_application::CELL_ID => Some(mixed_application::DIRECTORY.to_owned()),
+            "coherent-act" => Some(cell.id.clone()),
+            id => id
+                .strip_prefix("toolkit-")
+                .and_then(|name| name.strip_suffix("-journey"))
+                .map(|name| format!("toolkits/{name}"))
+                .or_else(|| id.strip_prefix("legacy-").map(legacy_evidence_directory)),
+        };
+        if let Some(directory) = directory {
+            let mut replies = Vec::new();
+            retained_replies(root, Path::new(&directory), &mut replies)?;
+            replies.sort();
+            replies.retain(|reply| !cell.evidence.contains(reply));
+            cell.evidence.extend(replies);
+        }
+    }
+    Ok(())
+}
+
+fn retained_replies(
+    root: &Path,
+    directory: &Path,
+    replies: &mut Vec<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let entries = match fs::read_dir(root.join(directory)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let relative = directory.join(&name);
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            retained_replies(root, &relative, replies)?;
+        } else if kind.is_file()
+            && name.to_str().is_some_and(|name| {
+                name.ends_with("-response.json") || name == outside_in::POST_STOP_HEALTH_REPLY
+            })
+        {
+            replies.push(path_text(&relative)?.to_owned());
+        }
+    }
+    Ok(())
+}
+
 fn verify_evidence_pointers(
     root: &Path,
     cells: &[CampaignCell],
@@ -1807,14 +1969,20 @@ fn path_text(path: &Path) -> Result<&str, Box<dyn std::error::Error>> {
 }
 
 fn wait_command() -> Command {
-    let mut command = Command::new("sleep");
-    command.arg("2").stdout(Stdio::null()).stderr(Stdio::null());
+    // A newline arms the delay. EOF alone cancels it when preparation or
+    // dispatch fails. exec preserves the PID cited by the Wait.
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", "if IFS= read -r trigger; then exec sleep 2; fi"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     command
 }
 
 #[cfg(test)]
-#[path = "tests/sleep_defaults.rs"]
-mod sleep_defaults;
+#[path = "tests/wait_process.rs"]
+mod wait_process;
 
 #[cfg(test)]
 mod corpus_tests {
@@ -2054,6 +2222,35 @@ mod targeting_tests {
     }
 
     #[test]
+    fn entry_events_cannot_replace_a_surface_press_or_release() {
+        let mut journal = Vec::new();
+        for kind in ["pointer_pressed", "pointer_released"] {
+            journal.extend((0..3).map(|_| event(kind, "interaction-surface", None, None)));
+            journal.push(event(kind, "text-entry", None, None));
+        }
+        assert!(super::surface_buttons_seen(&journal));
+        for index in [0, 4] {
+            let mut missing = journal.clone();
+            missing.remove(index);
+            assert!(!super::surface_buttons_seen(&missing));
+        }
+    }
+
+    #[test]
+    fn a_focus_receipt_requires_niri_to_change_focus_to_the_target() {
+        let evidence = PrivateRoot::create_scratch("focus-transition").unwrap();
+        let check = |before, after| {
+            super::check_focus_change(evidence.path(), "test-focus", before, after, 2)
+        };
+        assert!(check(Some(1), Some(2)).is_ok());
+        assert!(check(None, Some(2)).is_ok());
+        assert!(check(Some(2), Some(2)).is_err());
+        assert!(check(Some(1), Some(1)).is_err());
+        assert!(check(Some(1), Some(3)).is_err());
+        assert!(check(Some(1), None).is_err());
+    }
+
+    #[test]
     fn text_events_cannot_replace_any_explicit_key_transition() {
         let key = |kind, name: &str, modifiers: &[&str]| {
             let mut event = event(kind, "text-entry", None, None);
@@ -2115,6 +2312,86 @@ mod targeting_tests {
             final_image_sha256: String::new(),
             fixture_process_removed: true,
         }
+    }
+
+    #[test]
+    fn the_wait_receipt_requires_the_process_to_be_reaped_during_the_act() {
+        use std::time::{Duration, Instant};
+
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        let response = serde_json::json!({"result": {"structuredContent": {"result": {
+            "receipts": [{}, {}, {}, {}, {"predicate_result": true}]
+        }}}});
+        assert!(!super::confirmed_exit(
+            &response,
+            at(10),
+            Some(at(30)),
+            at(20)
+        ));
+        assert!(!super::confirmed_exit(
+            &response,
+            at(10),
+            Some(at(5)),
+            at(20)
+        ));
+        assert!(super::confirmed_exit(
+            &response,
+            at(10),
+            Some(at(15)),
+            at(20)
+        ));
+        assert!(!super::confirmed_exit(
+            &serde_json::Value::Null,
+            at(10),
+            Some(at(15)),
+            at(20)
+        ));
+    }
+
+    #[test]
+    fn a_failed_cell_links_the_replies_in_its_own_directory() {
+        let root = PrivateRoot::create_scratch("failed-cell-replies").unwrap();
+        let reply = "toolkits/gtk/act-response.json";
+        root.write_json(reply, &serde_json::json!({})).unwrap();
+        root.write_json("toolkits/gtk/request.json", &serde_json::json!({}))
+            .unwrap();
+        root.write_json("toolkits/qt/act-response.json", &serde_json::json!({}))
+            .unwrap();
+        let mut cell = super::toolkit_journey_cell(crate::toolkit_fixtures::SPECS[0], None);
+        assert_eq!(cell.id, "toolkit-gtk-journey");
+        cell.outcome = CampaignOutcome::Failed;
+        cell.evidence.clear();
+        super::link_failed_cell_replies(root.path(), std::slice::from_mut(&mut cell)).unwrap();
+        assert_eq!(cell.evidence, [reply]);
+        verify_evidence_pointers(root.path(), &[cell]).unwrap();
+    }
+
+    #[test]
+    fn a_failed_legacy_cell_links_its_nested_replies() {
+        let root = PrivateRoot::create_scratch("legacy-cell-replies").unwrap();
+        let failure = "failures/legacy-coordinate-completion.json";
+        let act = "legacy/coordinate-completion/delayed/act-response.json";
+        let observe = "legacy/coordinate-completion/delayed/observe-response.json";
+        let health = "legacy/coordinate-completion/transparent-interception/post-stop-health.json";
+        for path in [
+            failure,
+            act,
+            observe,
+            health,
+            "legacy/coordinate-completion/delayed/observe-request.json",
+            "legacy/accessibility/accessibility/invoke-response.json",
+        ] {
+            root.write_json(path, &serde_json::json!({})).unwrap();
+        }
+        let mut cell = super::coherent_act_candidate(None);
+        cell.id = "legacy-coordinate-completion".to_owned();
+        cell.outcome = CampaignOutcome::Failed;
+        cell.evidence = vec![failure.to_owned()];
+
+        super::link_failed_cell_replies(root.path(), std::slice::from_mut(&mut cell)).unwrap();
+        assert_eq!(cell.evidence, [failure, act, observe, health]);
+        verify_evidence_pointers(root.path(), &[cell]).unwrap();
     }
 
     #[test]

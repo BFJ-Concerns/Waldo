@@ -56,7 +56,8 @@ request is right.
   `SKILL.md` says how a batch brings these on itself.
 - `stale_observation`: Waldo does not hold an observation the request
   names for you on that desktop. From an Act, it is the one the batch cites
-  or one a `frame_changed` names: Observe again. From an Observe, it is the
+  or one a `frame_changed` names, which also needs to be one of the eight
+  newest observations: Observe again. From an Observe, it is the
   one `continue_from` names, and the same Observe is refused again: send it
   without `continue_from`, or naming an observation Waldo still keeps.
   Where the Observe answers `unknown_desktop`, `SKILL.md` says what that
@@ -67,9 +68,11 @@ request is right.
   case the message names the element's window and nothing is sent. Focus
   the named window before observing again. Observe with
   `include_accessibility` true and take the element's handle from that
-  observation. A `select` answers with the same code where the element now
-  has no parent or no place in its parent to be selected by. If a fresh
-  handle yields the same selection refusal, use the pointer or keyboard.
+  observation. A `select` answers with the same code where the child at
+  the element's current index in its current parent is no longer the
+  element. A `select` whose element has no parent, or gives no index in
+  its parent, is refused `unsupported_capability` instead, which a fresh
+  handle cannot change: use the pointer or keyboard.
   From a text action the code means something else, which
   `references/text-entry.md` gives.
 - `lease_held`: another connection is driving the desktop, a lease on it is

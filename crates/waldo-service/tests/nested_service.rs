@@ -15,8 +15,8 @@ use image::Rgb;
 use waldo_endpoints::DesktopEndpoints;
 use waldo_private_desktop::{DesktopSpec, PREREQUISITES, PrivateDesktop};
 use waldo_protocol::{
-    ActRequest, ActResult, Action, ActionOutput, ClientId, ClientMessage, DesktopId,
-    DesktopSelector, EndDesktopRequest, ErrorCode, InputState, LogicalPoint, LogicalRect,
+    ActRequest, ActResult, Action, ActionOutput, ApplicationOutcome, ClientId, ClientMessage,
+    DesktopId, DesktopSelector, EndDesktopRequest, ErrorCode, InputState, LogicalPoint, LogicalRect,
     MAX_ACTION_DURATION_MS, Observation, ObserveRequest, PointerButton, Predicate, QueryRequest,
     QueryResult, ReceiptStatus, RequestId, SCHEMA_MAJOR_VERSION, ServerMessage, SourceSelector,
     WorkspaceOperation,
@@ -841,6 +841,159 @@ async fn paste_keeps_serving_after_a_clipboard_watcher_reads_it() {
         assert_eq!(STANDARD.decode(data_base64).unwrap(), b"previous selection");
         assert_eq!(text.as_deref(), Some("previous selection"));
     }
+}
+
+#[tokio::test]
+#[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
+async fn text_typed_into_a_field_settles_while_its_caret_blinks() {
+    let root = TestDirectory::new("wdcaret");
+    let ambient =
+        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+    let socket = root.0.join("controller.sock");
+    let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
+    let mut client = connect_daemon(&socket, "caret-blink").await;
+    let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
+
+    let record = root.0.join("text-entry.json");
+    let environment = ambient.launch_environment();
+    let mut command = Command::new("python3");
+    command
+        .arg(
+            Path::new("tests/fixtures/text_entry.py")
+                .canonicalize()
+                .unwrap(),
+        )
+        .arg(&record);
+    for name in environment.unset {
+        command.env_remove(name);
+    }
+    command.envs(environment.set).env("GTK_A11Y", "atspi");
+    let mut app = Process(command.spawn().unwrap());
+    let probe = test_probe(&root, "Waldo text entry probe");
+    wait_for_window(&mut client, &desktop, &probe, &mut app).await;
+    let recorded = || -> serde_json::Value {
+        serde_json::from_str(&fs::read_to_string(&record).unwrap_or_default()).unwrap_or_default()
+    };
+    eventually("field A to hold its text", || {
+        (recorded()["a"] == "alpha").then_some(())
+    })
+    .await;
+    let ready = observe(&mut client, &desktop).await;
+
+    // GTK blinks the caret of the field with the focus for ten seconds
+    // after its last input, so its pixels go on changing once the text is
+    // in. The keys go in by the virtual keyboard, as a person's do.
+    let mut actions = [InputState::Pressed, InputState::Released]
+        .map(|state| Action::Key {
+            key: "End".into(),
+            state,
+        })
+        .to_vec();
+    actions.push(Action::Text {
+        text: " beta".into(),
+        route: waldo_protocol::TextRoutePreference::VirtualKeyboard,
+    });
+    let typed = act_verified(&mut client, &ready, actions).await;
+    eventually("the typed text in field A", || {
+        (recorded()["a"] == "alpha beta").then_some(())
+    })
+    .await;
+    assert_eq!(
+        typed.completion_evidence.frame_state,
+        waldo_protocol::ApplicationFrameState::Settled,
+        "{:?}",
+        typed.completion_evidence
+    );
+    assert!(!typed.completion_evidence.settle_deadline_reached);
+    assert_eq!(typed.verification, [true]);
+    assert_eq!(typed.application_outcome, ApplicationOutcome::Completed);
+
+    // The caret is at the end already, so End moves nothing, and GTK only
+    // starts the caret's blink again.
+    let typed_observation = typed.observation.expect("the Act observed its result");
+    let nothing = act_verified(
+        &mut client,
+        &typed_observation,
+        [InputState::Pressed, InputState::Released]
+            .map(|state| Action::Key {
+                key: "End".into(),
+                state,
+            })
+            .to_vec(),
+    )
+    .await;
+    assert_application_unchanged(&nothing);
+    assert_eq!(nothing.verification, [false]);
+    assert_eq!(nothing.application_outcome, ApplicationOutcome::Failed);
+
+    // GTK holds the caret solid for about a second after a key, then blinks
+    // it for ten. The pointer is put out of the way first, and moved within
+    // the empty corner once the caret blinks, which leaves the application
+    // as it was: the Act's samples differ only as the caret does.
+    let output = desktop.outputs[0].logical_bounds;
+    let corner = |inset: f64| Action::PointerMoveAbsolute {
+        position: LogicalPoint {
+            x: output.origin.x + output.width - inset,
+            y: output.origin.y + output.height - inset,
+        },
+    };
+    act(
+        &mut client,
+        &nothing.observation.expect("the Act observed its result"),
+        vec![corner(8.0)],
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let blinking = observe(&mut client, &desktop).await;
+    let still = act_verified(&mut client, &blinking, vec![corner(4.0)]).await;
+    assert_application_unchanged(&still);
+    assert_eq!(still.verification, [false]);
+    assert_eq!(still.application_outcome, ApplicationOutcome::Failed);
+}
+
+/// Asserts that an Act's samples saw no change to the application: GTK hides
+/// the pointer while keys go in and shows it when it moves, so the pointer's
+/// image alone may have changed.
+fn assert_application_unchanged(result: &ActResult) {
+    assert!(
+        matches!(
+            result.completion_evidence.frame_state,
+            waldo_protocol::ApplicationFrameState::Unchanged
+                | waldo_protocol::ApplicationFrameState::CursorOnly
+        ),
+        "{:?}",
+        result.completion_evidence
+    );
+}
+
+/// Acts on `before`, verifying that the frame changed from it, and returns
+/// the result once every action has run.
+async fn act_verified(
+    client: &mut ControllerClient,
+    before: &Observation,
+    actions: Vec<Action>,
+) -> ActResult {
+    let action_count = actions.len();
+    let reply = request(
+        client,
+        ClientMessage::Act {
+            request_id: RequestId::new(4),
+            request: ActRequest {
+                observation_id: before.id,
+                actions,
+                verification: vec![Predicate::FrameChanged { from: before.id }],
+            },
+        },
+    )
+    .await;
+    let ServerMessage::Acted { result, .. } = reply else {
+        panic!("Act failed: {reply:?}");
+    };
+    assert_eq!(result.receipts.len(), action_count, "{result:?}");
+    for receipt in &result.receipts {
+        assert_eq!(receipt.status, ReceiptStatus::Executed, "{receipt:?}");
+    }
+    result
 }
 
 #[tokio::test]
