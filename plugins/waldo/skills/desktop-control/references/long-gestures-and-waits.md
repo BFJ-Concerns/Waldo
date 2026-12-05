@@ -10,7 +10,8 @@ the point where the one before ended. A drag becomes a button held around
 such paths, because successive `pointer_drag` actions would release the
 button between them. Keep the whole gesture in one batch: a button still
 held when a batch ends is released if the driving lease lapses before the
-next one, which takes only a short time without an Act.
+next one. The idle interval restarts when a batch ends or Waldo handles a
+request from the holder for that desktop, including Query or Observe.
 
 Those paths carry the movement `pointer_drag` would have made for you, and
 a path moves the pointer only at its points, as

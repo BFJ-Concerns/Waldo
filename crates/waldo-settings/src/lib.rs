@@ -43,9 +43,11 @@ pub const SOCKET_PATH: SettingSpec = SettingSpec {
     default: None,
 };
 
-/// Seconds after the driver's last action — Query and Observe do not count —
-/// after which a driving lease lapses; never while a batch is running. It has
-/// a default and cannot be disabled.
+/// Seconds a driving lease can stay idle. The interval starts when the
+/// lease is acquired or handed over. It restarts when a batch ends or
+/// Waldo handles a request from the holder for that desktop, including
+/// Query or Observe.
+/// The timeout cannot be disabled.
 pub const LEASE_IDLE_TIMEOUT_SECONDS: SettingSpec = SettingSpec {
     name: "WALDO_LEASE_IDLE_TIMEOUT_SECONDS",
     default: Some("30"),

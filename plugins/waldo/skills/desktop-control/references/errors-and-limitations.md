@@ -62,12 +62,18 @@ request is right.
   Where the Observe answers `unknown_desktop`, `SKILL.md` says what that
   means under *Naming the desktop*.
 - `stale_accessibility_target`: an element handle no longer resolves to the
-  element it was issued for, or names an element of a window other than
-  the one that had focus in the observation your batch cites, which the
-  message names; nothing was sent. Where the message names a window,
-  focus it first. Then observe with `include_accessibility` true and take the
-  element's handle from that observation. From a text action the
-  code means something else, which `references/text-entry.md` gives.
+  element it was issued for, or names an element of a window other than the
+  one that had focus in the observation your batch cites. In the latter
+  case the message names the element's window and nothing is sent. Focus
+  the named window before observing again. Observe with
+  `include_accessibility` true and take the element's handle from that
+  observation. A `select` answers with the same code where the child at
+  the element's current index in its current parent is no longer the
+  element. A `select` whose element has no parent, or gives no index in
+  its parent, is refused `unsupported_capability` instead, which a fresh
+  handle cannot change: use the pointer or keyboard.
+  From a text action the code means something else, which
+  `references/text-entry.md` gives.
 - `lease_held`: another connection is driving the desktop, a lease on it is
   still being released, or another connection's batch is still running
   there; your own batch still running on any desktop is refused the same
@@ -76,15 +82,19 @@ request is right.
   a Stop of yours withdrew it, which `SKILL.md` covers, or Waldo is
   shutting down. A batch cut short while it ran returns a result
   instead, with `stop_reason` `cancelled`, which does not say what ended
-  it: your own Stop does this, and so does the desktop ending. Its receipts
-  say how far it got, so observe before deciding what to send again.
+  it: your own Stop does this, and so does the desktop ending. *A batch cut
+  short while it ran* says what its receipts then show.
 - `wait_failed`: `references/long-gestures-and-waits.md` says what it
   means and how the wait is repeated.
-- `verification_failed` in a receipt: the application accepted what Waldo
-  asked of it through accessibility, and Waldo did not then see it done, as
-  with an element given focus that does not report itself focused, or a
-  field set to text it does not show. The receipt is `indeterminate`: look
-  at the element before sending anything again. In a `completion_error`
+- `verification_failed` in a receipt: Waldo asked something of the
+  application through accessibility and did not then see it done. Mostly
+  the application had accepted the request, as with an element given focus
+  that does not report itself focused, or a field set to text it does not
+  show. From a text action's `accessibility` route the code also comes
+  where the field did not answer the entry within a second, or answered
+  it with an error, and so may not have taken it. The receipt is
+  `indeterminate`: look at the element before sending anything again. In a
+  `completion_error`
   the same code means something else, that the batch's `verification`
   predicates were false, which `references/outcome-and-frame-evidence.md`
   covers.
@@ -92,6 +102,36 @@ request is right.
   `retryable` says whether the same request can succeed if sent again.
 
 For any other code the message says what happened.
+
+## A batch cut short while it ran
+
+The result's `stop_reason` is `cancelled` wherever the batch was cut short,
+and each receipt says what became of its own action:
+
+- **An action that had finished** keeps the receipt it earned, `executed`
+  among them. A Stop that arrives after the last action, while Waldo
+  watches the screen or takes the result's observation, changes no
+  receipt: every one can be `executed`, and a final `wait` whose timeout
+  had passed stays `failed` with `wait_failed`. The result may then have
+  no `observation`.
+- **An action the Stop caught before Waldo sent anything** is `failed` with
+  the code `cancelled`.
+- **An action the Stop caught after something was sent** is
+  `indeterminate`, with the code `cancelled` in all but three cases. A
+  paste refused for another reason once its text was on offer keeps that
+  refusal's code, and is `indeterminate` because the Stop kept the
+  clipboard from being put back, though no chord was sent:
+  `references/clipboard-paste.md` covers it. A `set_text` stopped between
+  two reads of the field has `verification_failed`, as
+  `references/text-entry.md` says. And text already sent by the
+  `accessibility` route is not interrupted, as *An application that has
+  stopped answering* says.
+- **The actions after it** are `not_executed`. A Stop that arrives between
+  two actions leaves the rest `not_executed` and no receipt `failed` or
+  `indeterminate`.
+
+A batch cut short among its actions returns no `observation`, so Observe
+before deciding what to send again.
 
 ## An application that has stopped answering
 
@@ -115,8 +155,11 @@ anything reached the application:
   look for the focused field through accessibility, and the search ends
   at the first call that goes unanswered. `automatic` then types with the
   virtual keyboard, its receipt naming that route, and `executed` means
-  the keys were sent. A paste then has no field to read back, so one that
-  sends its chord is `indeterminate`. The `accessibility` route, named in the action, is `failed` with
+  the keys were sent. Where the keyboard refuses before it sends anything,
+  as for a character the layout cannot type, `automatic` pastes instead,
+  as `references/text-entry.md` says of that route. A paste then has no
+  field to read back, so one that sends its chord is `indeterminate`. The
+  `accessibility` route, named in the action, is `failed` with
   `unsupported_capability`, having entered nothing.
 
 Pointer, keyboard and window actions do not use the accessibility bus, so
@@ -128,11 +171,19 @@ do not send input again because the frame did not change. Observe with
 action again only once it does and the frame shows the earlier one did not
 arrive.
 
-A Stop does not wait for the application: it returns while a call is still
-unanswered and releases the lease. The batch it cut short returns
-`stop_reason` `cancelled`, and its action's receipt, with the code
-`cancelled`, is `failed` where the request to act had not been
-sent and `indeterminate` where it had.
+A Stop does not wait for the application. Waldo gives up the unanswered
+call of an accessibility action, an element predicate or a search for the
+focused field within a moment, and the Stop then returns and releases the
+lease. The batch's receipts are as *A batch cut short while it ran* gives
+them: the interrupted action is `failed` where the request to act had not
+been sent and `indeterminate` where it had, with the code `cancelled`.
+
+One entry is not given up. Text that a text action's `accessibility` route
+has already sent to the field is waited for without a look at the Stop: up
+to a second for the field to take it, and up to another for the field to
+show it. The Stop returns after that, and the action's receipt is the one
+the entry earned, `executed` where the field showed the text and
+`indeterminate` with `verification_failed` where it did not.
 
 Waldo does not end an application that has stopped answering, and a window
 `close` only asks it to close. One you launched is yours to shut down by
