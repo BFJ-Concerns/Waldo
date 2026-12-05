@@ -24,12 +24,14 @@ use waldo_protocol::{
     AccessibilityNode, AccessibilityOperation, Action, ActionRoute, ElementHandle, ErrorCode,
     LogicalPoint, LogicalRect, LogicalSize, ProtocolError, WindowState,
 };
-use zbus::blocking::{Connection, Proxy, connection::Builder as ConnectionBuilder};
+use zbus::blocking::Connection;
 
-use crate::x11_owner::X11Owner;
+use crate::{
+    bus::{Bus, Object, Unfinished},
+    x11_owner::X11Owner,
+};
 
-#[cfg(test)]
-mod read_tests;
+mod bus;
 mod x11_owner;
 
 const MAX_NODES: usize = 256;
@@ -156,25 +158,19 @@ impl AccessibilityBackend {
         let session_bus = endpoints.session_bus().map_err(|missing| {
             ProtocolError::unsupported_capability(format!("connect to session D-Bus: {missing}"))
         })?;
-        let session = ConnectionBuilder::address(session_bus)
-            .and_then(|builder| builder.build())
-            .map_err(|error| {
-                ProtocolError::backend_failure(format!("connect to session D-Bus: {error}"), true)
-            })?;
-        let bus = Proxy::new(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus").map_err(
-            |error| {
-                ProtocolError::backend_failure(format!("open AT-SPI bus proxy: {error}"), false)
-            },
-        )?;
-        let address: String = bus.call("GetAddress", &()).map_err(|error| {
-            ProtocolError::backend_failure(format!("read AT-SPI bus address: {error}"), true)
+        let session = bus::connect(session_bus).map_err(|error| {
+            ProtocolError::backend_failure(format!("connect to session D-Bus: {error}"), true)
         })?;
-        let connection = ConnectionBuilder::address(address.as_str())
-            .and_then(|builder| builder.build())
+        let address: String = Bus::uncancelled(&session)
+            .object("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus")?
+            .call("GetAddress", &())
             .map_err(|error| {
-                ProtocolError::backend_failure(format!("connect to AT-SPI bus: {error}"), true)
+                ProtocolError::backend_failure(format!("read AT-SPI bus address: {error}"), true)
             })?;
-        registry_children(&connection)?;
+        let connection = bus::connect(&address).map_err(|error| {
+            ProtocolError::backend_failure(format!("connect to AT-SPI bus: {error}"), true)
+        })?;
+        registry_children(&Bus::uncancelled(&connection))?;
 
         Ok(Self {
             state: Mutex::new(BackendState {
@@ -194,10 +190,16 @@ impl AccessibilityBackend {
     /// a window Niri shows through its X11 bridge, to the process the X
     /// server records as owning the window. Otherwise the snapshot holds no
     /// elements and says why the window's tree was not found.
+    ///
+    /// An application that does not answer a read within Waldo's limit
+    /// ends the snapshot with an error that says so, and so does
+    /// `cancellation`, where an action batch takes the snapshot, being
+    /// cancelled.
     pub fn snapshot(
         &self,
         window: &WindowState,
         observed_region: LogicalRect,
+        cancellation: Option<&ExecutionToken>,
     ) -> Result<AccessibilitySnapshot, ProtocolError> {
         let mut state = self.state.lock().map_err(|_| {
             ProtocolError::backend_failure(
@@ -206,8 +208,9 @@ impl AccessibilityBackend {
             )
         })?;
         let connection = state.connection.clone();
+        let cancelled = || cancellation.is_some_and(ExecutionToken::is_cancelled);
         let source = BusSource {
-            connection: &connection,
+            bus: Bus::cancellable(&connection, &cancelled),
             endpoints: &self.endpoints,
         };
         take_snapshot(&source, &mut state.registry, window, observed_region)
@@ -232,8 +235,9 @@ impl AccessibilityBackend {
             )
         })?;
         let connection = state.connection.clone();
+        let cancelled = || cancellation.is_cancelled();
         let source = BusSource {
-            connection: &connection,
+            bus: Bus::cancellable(&connection, &cancelled),
             endpoints: &self.endpoints,
         };
         find_focus(
@@ -246,23 +250,36 @@ impl AccessibilityBackend {
     }
 
     /// Checks whether a previously issued opaque handle still resolves to
-    /// the element it was issued for.
-    pub fn element_exists(&self, element: &ElementHandle) -> Result<bool, ProtocolError> {
-        Ok(self.resolved_element(element)?.is_some())
+    /// the element it was issued for. The reads end once `cancellation` is
+    /// cancelled.
+    pub fn element_exists(
+        &self,
+        element: &ElementHandle,
+        cancellation: &ExecutionToken,
+    ) -> Result<bool, ProtocolError> {
+        let connection = self.connection()?;
+        let cancelled = || cancellation.is_cancelled();
+        let bus = Bus::cancellable(&connection, &cancelled);
+        Ok(self.resolved_element(&bus, element)?.is_some())
     }
 
     /// Checks a fresh AT-SPI state bit on a previously issued element;
-    /// `None` when the element no longer resolves.
+    /// `None` when the element no longer resolves. The reads end once
+    /// `cancellation` is cancelled.
     pub fn element_state(
         &self,
         element: &ElementHandle,
         expected: &str,
+        cancellation: &ExecutionToken,
     ) -> Result<Option<bool>, ProtocolError> {
         require_known_state(expected)?;
-        let Some((connection, key)) = self.resolved_element(element)? else {
+        let connection = self.connection()?;
+        let cancelled = || cancellation.is_cancelled();
+        let bus = Bus::cancellable(&connection, &cancelled);
+        let Some(key) = self.resolved_element(&bus, element)? else {
             return Ok(None);
         };
-        let accessible = proxy(&connection, &key, ACCESSIBLE)?;
+        let accessible = proxy(&bus, &key, ACCESSIBLE)?;
         let Some(states) = read_states(&accessible).or_gone()? else {
             return Ok(None);
         };
@@ -273,13 +290,25 @@ impl AccessibilityBackend {
         ))
     }
 
+    /// The connection to the accessibility bus.
+    fn connection(&self) -> Result<Connection, ProtocolError> {
+        let state = self.state.lock().map_err(|_| {
+            ProtocolError::backend_failure(
+                "accessibility handle registry is poisoned".to_owned(),
+                false,
+            )
+        })?;
+        Ok(state.connection.clone())
+    }
+
     /// The element a handle was issued for, when its object still exists
     /// and still carries the identity it was observed with.
     fn resolved_element(
         &self,
+        bus: &Bus<'_>,
         element: &ElementHandle,
-    ) -> Result<Option<(Connection, ObjectKey)>, ProtocolError> {
-        let (connection, observed) = {
+    ) -> Result<Option<ObjectKey>, ProtocolError> {
+        let observed = {
             let state = self.state.lock().map_err(|_| {
                 ProtocolError::backend_failure(
                     "accessibility handle registry is poisoned".to_owned(),
@@ -289,11 +318,11 @@ impl AccessibilityBackend {
             let Some(observed) = state.registry.handles.get(element).cloned() else {
                 return Ok(None);
             };
-            (state.connection.clone(), observed)
+            observed
         };
         Ok(
-            object_matches_observed_identity(&connection, &observed.key, &observed.accessible_id)?
-                .then_some((connection, observed.key)),
+            object_matches_observed_identity(bus, &observed.key, &observed.accessible_id)?
+                .then_some(observed.key),
         )
     }
 
@@ -301,6 +330,7 @@ impl AccessibilityBackend {
         &self,
         element: &ElementHandle,
         operation: &AccessibilityOperation,
+        cancellation: &ExecutionToken,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
         let state = self.state.lock().map_err(|_| {
             ActionExecutionFailure::not_executed(ProtocolError::backend_failure(
@@ -320,34 +350,37 @@ impl AccessibilityBackend {
             })?;
         let connection = state.connection.clone();
         drop(state);
+        let cancelled = || cancellation.is_cancelled();
+        let bus = Bus::cancellable(&connection, &cancelled);
         let key = self.resolve_action_element(
+            &bus,
             element,
             observed,
             matches!(operation, AccessibilityOperation::SetValue { .. }),
         )?;
         let accessible =
-            proxy(&connection, &key, ACCESSIBLE).map_err(ActionExecutionFailure::not_executed)?;
-        confirm_resolved(required(
+            proxy(&bus, &key, ACCESSIBLE).map_err(ActionExecutionFailure::not_executed)?;
+        read_before_action(required(
             &accessible,
             accessible.call::<_, _, String>("GetRoleName", &()),
             "confirm accessibility element before action",
-        ))
-        .map_err(ActionExecutionFailure::not_executed)?;
-        let interfaces: InterfaceSet = confirm_resolved(required(
+        ))?;
+        let interfaces: InterfaceSet = read_before_action(required(
             &accessible,
             accessible.call("GetInterfaces", &()),
             "read accessibility interfaces before action",
-        ))
-        .map_err(ActionExecutionFailure::not_executed)?;
+        ))?;
 
         match operation {
             AccessibilityOperation::Invoke { action } => {
                 require_interface(&interfaces, Interface::Action, "actions")?;
-                let proxy = proxy(&connection, &key, ACTION)
-                    .map_err(ActionExecutionFailure::not_executed)?;
-                let actions: Vec<AtspiAction> = proxy
-                    .call("GetActions", &())
-                    .map_err(|error| action_error("enumerate element actions", error))?;
+                let proxy =
+                    proxy(&bus, &key, ACTION).map_err(ActionExecutionFailure::not_executed)?;
+                let actions: Vec<AtspiAction> = read_before_action(required(
+                    &proxy,
+                    proxy.call("GetActions", &()),
+                    "enumerate element actions",
+                ))?;
                 let index = actions
                     .iter()
                     .position(|candidate| candidate.name == *action)
@@ -363,7 +396,7 @@ impl AccessibilityBackend {
             }
             AccessibilityOperation::SetText { text } => {
                 require_interface(&interfaces, Interface::EditableText, "editable text")?;
-                let proxy = proxy(&connection, &key, EDITABLE_TEXT)
+                let proxy = proxy(&bus, &key, EDITABLE_TEXT)
                     .map_err(ActionExecutionFailure::not_executed)?;
                 require_true(
                     proxy.call("SetTextContents", &(text.as_str())),
@@ -374,20 +407,15 @@ impl AccessibilityBackend {
                 require_interface(&interfaces, Interface::Value, "numeric value")?;
                 let value =
                     parse_finite_value(value).map_err(ActionExecutionFailure::not_executed)?;
-                let proxy = proxy(&connection, &key, VALUE)
-                    .map_err(ActionExecutionFailure::not_executed)?;
+                let proxy =
+                    proxy(&bus, &key, VALUE).map_err(ActionExecutionFailure::not_executed)?;
                 proxy
                     .set_property("CurrentValue", value)
                     .map_err(|error| action_error("set accessibility value", error.into()))?;
             }
             AccessibilityOperation::Focus {} => {
                 require_interface(&interfaces, Interface::Component, "component focus")?;
-                let states: StateSet = accessible.call("GetState", &()).map_err(|error| {
-                    ActionExecutionFailure::not_executed(ProtocolError::backend_failure(
-                        format!("read accessibility focus capability: {error}"),
-                        false,
-                    ))
-                })?;
+                let states = read_before_action(read_states(&accessible))?;
                 if !states.contains(atspi_common::State::Focusable) {
                     return Err(ActionExecutionFailure::not_executed(
                         ProtocolError::unsupported_capability(
@@ -395,18 +423,12 @@ impl AccessibilityBackend {
                         ),
                     ));
                 }
-                let proxy = proxy(&connection, &key, COMPONENT)
-                    .map_err(ActionExecutionFailure::not_executed)?;
+                let proxy =
+                    proxy(&bus, &key, COMPONENT).map_err(ActionExecutionFailure::not_executed)?;
                 focus_element(proxy.call("GrabFocus", &()))?;
-                let states: StateSet = accessible.call("GetState", &()).map_err(|error| {
-                    ActionExecutionFailure::indeterminate(
-                        ActionRoute::Accessibility,
-                        ProtocolError::backend_failure(
-                            format!("verify accessibility focus after dispatch: {error}"),
-                            false,
-                        ),
-                    )
-                })?;
+                let states: StateSet = accessible
+                    .call("GetState", &())
+                    .map_err(|error| after_dispatch("verify accessibility focus", error))?;
                 if !states.contains(atspi_common::State::Focused) {
                     return Err(ActionExecutionFailure::indeterminate(
                         ActionRoute::Accessibility,
@@ -420,42 +442,45 @@ impl AccessibilityBackend {
                 }
             }
             AccessibilityOperation::Select {} => {
-                let parent: ObjectRefOwned = accessible
-                    .get_property("Parent")
-                    .map_err(|error| action_error("resolve selection parent", error))?;
+                let parent: ObjectRefOwned = read_before_action(required(
+                    &accessible,
+                    accessible.get_property("Parent"),
+                    "resolve selection parent",
+                ))?;
                 let Some(parent) = object_key(&parent) else {
                     return Err(ActionExecutionFailure::not_executed(stale_target(
                         "accessibility element has no selectable parent",
                     )));
                 };
-                let index: i32 = accessible
-                    .call("GetIndexInParent", &())
-                    .map_err(|error| action_error("resolve selection index", error))?;
+                let index: i32 = read_before_action(required(
+                    &accessible,
+                    accessible.call("GetIndexInParent", &()),
+                    "resolve selection index",
+                ))?;
                 if index < 0 {
                     return Err(ActionExecutionFailure::not_executed(stale_target(
                         "accessibility element has no current selection index",
                     )));
                 }
-                let parent_accessible = proxy(&connection, &parent, ACCESSIBLE)
+                let parent_accessible = proxy(&bus, &parent, ACCESSIBLE)
                     .map_err(ActionExecutionFailure::not_executed)?;
-                let parent_interfaces: InterfaceSet = parent_accessible
-                    .call("GetInterfaces", &())
-                    .map_err(|error| {
-                        ActionExecutionFailure::not_executed(ProtocolError::backend_failure(
-                            format!("read selection parent interfaces: {error}"),
-                            true,
-                        ))
-                    })?;
+                let parent_interfaces: InterfaceSet = read_before_action(required(
+                    &parent_accessible,
+                    parent_accessible.call("GetInterfaces", &()),
+                    "read selection parent interfaces",
+                ))?;
                 require_interface(&parent_interfaces, Interface::Selection, "selection")?;
-                let indexed_child: ObjectRefOwned = parent_accessible
-                    .call("GetChildAtIndex", &index)
-                    .map_err(|error| action_error("resolve indexed selection child", error))?;
+                let indexed_child: ObjectRefOwned = read_before_action(required(
+                    &parent_accessible,
+                    parent_accessible.call("GetChildAtIndex", &index),
+                    "resolve indexed selection child",
+                ))?;
                 if object_key(&indexed_child).as_ref() != Some(&key) {
                     return Err(ActionExecutionFailure::not_executed(stale_target(
                         "accessibility selection parent no longer contains the observed child",
                     )));
                 }
-                let selection = proxy(&connection, &parent, SELECTION)
+                let selection = proxy(&bus, &parent, SELECTION)
                     .map_err(ActionExecutionFailure::not_executed)?;
                 require_true(
                     selection.call("SelectChild", &index),
@@ -463,13 +488,7 @@ impl AccessibilityBackend {
                 )?;
                 let selected: bool =
                     selection.call("IsChildSelected", &index).map_err(|error| {
-                        ActionExecutionFailure::indeterminate(
-                            ActionRoute::Accessibility,
-                            ProtocolError::backend_failure(
-                                format!("verify selected accessibility child: {error}"),
-                                false,
-                            ),
-                        )
+                        after_dispatch("verify selected accessibility child", error)
                     })?;
                 if !selected {
                     return Err(ActionExecutionFailure::indeterminate(
@@ -488,23 +507,13 @@ impl AccessibilityBackend {
 
     fn resolve_action_element(
         &self,
+        bus: &Bus<'_>,
         element: &ElementHandle,
         observed: ObservedElement,
         allow_identity_refresh: bool,
     ) -> Result<ObjectKey, ActionExecutionFailure> {
-        let connection = self
-            .state
-            .lock()
-            .map_err(|_| {
-                ActionExecutionFailure::not_executed(ProtocolError::backend_failure(
-                    "accessibility handle registry is poisoned".to_owned(),
-                    false,
-                ))
-            })?
-            .connection
-            .clone();
         let Some(accessible_id) = observed.accessible_id.as_deref() else {
-            if object_matches_observed_identity(&connection, &observed.key, &None)
+            if object_matches_observed_identity(bus, &observed.key, &None)
                 .map_err(ActionExecutionFailure::not_executed)?
             {
                 return Ok(observed.key);
@@ -514,7 +523,7 @@ impl AccessibilityBackend {
             )));
         };
         if !allow_identity_refresh {
-            if object_matches_observed_identity(&connection, &observed.key, &observed.accessible_id)
+            if object_matches_observed_identity(bus, &observed.key, &observed.accessible_id)
                 .map_err(ActionExecutionFailure::not_executed)?
             {
                 return Ok(observed.key);
@@ -523,14 +532,13 @@ impl AccessibilityBackend {
                 "accessibility element no longer resolves",
             )));
         }
-        let refreshed =
-            find_unique_accessible_id(&connection, &observed.window_root, accessible_id)
-                .map_err(ActionExecutionFailure::not_executed)?
-                .ok_or_else(|| {
-                    ActionExecutionFailure::not_executed(stale_target(
-                        "accessibility element identity no longer resolves uniquely",
-                    ))
-                })?;
+        let refreshed = find_unique_accessible_id(bus, &observed.window_root, accessible_id)
+            .map_err(ActionExecutionFailure::not_executed)?
+            .ok_or_else(|| {
+                ActionExecutionFailure::not_executed(stale_target(
+                    "accessibility element identity no longer resolves uniquely",
+                ))
+            })?;
         let mut state = self.state.lock().map_err(|_| {
             ActionExecutionFailure::not_executed(ProtocolError::backend_failure(
                 "accessibility handle registry is poisoned".to_owned(),
@@ -633,7 +641,7 @@ impl ActionExecutor for AccessibilityBackend {
                 ProtocolError::unsupported_capability("this action has no accessibility route"),
             ));
         };
-        self.execute_accessibility(element, operation)
+        self.execute_accessibility(element, operation, cancellation)
     }
 
     fn supports(&self, route: ActionRoute) -> bool {
@@ -661,28 +669,28 @@ trait AccessibilitySource {
 
 /// The desktop's accessibility bus and X server, as a snapshot reads them.
 struct BusSource<'a> {
-    connection: &'a Connection,
+    bus: Bus<'a>,
     endpoints: &'a DesktopEndpoints,
 }
 
 impl AccessibilitySource for BusSource<'_> {
     fn applications(&self) -> Result<Vec<ObjectKey>, ProtocolError> {
-        Ok(registry_children(self.connection)?
+        Ok(registry_children(&self.bus)?
             .iter()
             .filter_map(object_key)
             .collect())
     }
 
     fn application_process(&self, application: &ObjectKey) -> Result<Option<u32>, ProtocolError> {
-        peer_pid(self.connection, &application.name)
+        peer_pid(&self.bus, &application.name)
     }
 
     fn read(&self, key: &ObjectKey) -> Result<RawNode, ReadError> {
-        read_node(self.connection, key)
+        read_node(&self.bus, key)
     }
 
     fn read_focus(&self, key: &ObjectKey) -> Result<FocusNode, ReadError> {
-        read_focus_node(self.connection, key)
+        read_focus_node(&self.bus, key)
     }
 
     fn x11_owner(&self, window: &WindowState, size: Option<LogicalSize>) -> X11Owner {
@@ -872,6 +880,7 @@ fn find_focus_until(
         Err(not_found) => return Ok(Err(format!("{TREE_NOT_FOUND}: {not_found}"))),
     };
     let mut focused = None;
+    let unanswered = std::cell::Cell::new(false);
     let walked = bounded_walk(
         root.clone(),
         FocusNode::from(root_node),
@@ -879,6 +888,12 @@ fn find_focus_until(
         |key| {
             check()?;
             let read = source.read_focus(key);
+            // An application that did not answer is reported as such, not
+            // as a search that ran out of time waiting for it.
+            if let Err(ReadError::Unanswered(error)) = read {
+                unanswered.set(true);
+                return Err(error);
+            }
             check()?;
             read.or_gone()
         },
@@ -892,7 +907,9 @@ fn find_focus_until(
             }
         },
     );
-    check()?;
+    if !unanswered.get() {
+        check()?;
+    }
     let complete = walked?;
     Ok(match focused {
         Some((key, accessible_id)) => Ok(registry.handle_for(key, root, accessible_id)),
@@ -1073,7 +1090,8 @@ impl Search {
 /// from at most [`MAX_TOP_LEVELS`] attempted reads, whether they succeed or
 /// not. An application or window that cannot be read, or that has gone, is
 /// counted in `search` and passed over, leaving the caller to judge what
-/// the gap hides.
+/// the gap hides. An application that does not answer ends the search with
+/// an error that says so, since every later read of it would wait as long.
 fn top_levels(
     source: &dyn AccessibilitySource,
     application_roots: Vec<ObjectKey>,
@@ -1084,6 +1102,9 @@ fn top_levels(
     let mut attempted = 0;
     for application_root in application_roots {
         let application = source.read(&application_root);
+        if let Err(ReadError::Unanswered(error)) = application {
+            return Err(error);
+        }
         check()?;
         let application = match application {
             Ok(application) => application,
@@ -1091,7 +1112,7 @@ fn top_levels(
                 search.gone += 1;
                 continue;
             }
-            Err(ReadError::Failed(_)) => {
+            Err(ReadError::Failed(_) | ReadError::Unanswered(_)) => {
                 search.owner_unread += 1;
                 continue;
             }
@@ -1103,11 +1124,14 @@ fn top_levels(
             }
             attempted += 1;
             let read = source.read(&child);
+            if let Err(ReadError::Unanswered(error)) = read {
+                return Err(error);
+            }
             check()?;
             match read {
                 Ok(raw) => top_levels.push((child, raw)),
                 Err(ReadError::Gone) => search.gone += 1,
-                Err(ReadError::Failed(_)) => search.owner_unread += 1,
+                Err(ReadError::Failed(_) | ReadError::Unanswered(_)) => search.owner_unread += 1,
             }
         }
     }
@@ -1255,36 +1279,32 @@ fn sizes_near(bounds: LogicalRect, size: LogicalSize) -> bool {
         && (bounds.height - size.height).abs() <= TOLERANCE
 }
 
-fn registry_children(connection: &Connection) -> Result<Vec<ObjectRefOwned>, ProtocolError> {
-    proxy(
-        connection,
-        &ObjectKey {
-            name: "org.a11y.atspi.Registry".into(),
-            path: "/org/a11y/atspi/accessible/root".into(),
-        },
+fn registry_children(bus: &Bus<'_>) -> Result<Vec<ObjectRefOwned>, ProtocolError> {
+    let registry = bus.object(
+        "org.a11y.atspi.Registry",
+        "/org/a11y/atspi/accessible/root",
         ACCESSIBLE,
-    )?
-    .call("GetChildren", &())
-    .map_err(|error| {
-        ProtocolError::backend_failure(format!("enumerate AT-SPI applications: {error}"), true)
-    })
+    )?;
+    let operation = "enumerate AT-SPI applications";
+    registry
+        .call("GetChildren", &())
+        .map_err(|error| match unfinished_read(&error, operation) {
+            Some(ReadError::Failed(error) | ReadError::Unanswered(error)) => error,
+            _ => ProtocolError::backend_failure(format!("{operation}: {error}"), true),
+        })
 }
 
 /// The process behind an AT-SPI application's bus connection; `None` when
 /// the connection has gone.
-fn peer_pid(connection: &Connection, name: &str) -> Result<Option<u32>, ProtocolError> {
-    let bus = Proxy::new(
-        connection,
+fn peer_pid(bus: &Bus<'_>, name: &str) -> Result<Option<u32>, ProtocolError> {
+    let daemon = bus.object(
         "org.freedesktop.DBus",
         "/org/freedesktop/DBus",
         "org.freedesktop.DBus",
-    )
-    .map_err(|error| {
-        ProtocolError::backend_failure(format!("open AT-SPI D-Bus proxy: {error}"), false)
-    })?;
+    )?;
     required(
-        &bus,
-        bus.call("GetConnectionUnixProcessID", &(name)),
+        &daemon,
+        daemon.call("GetConnectionUnixProcessID", &(name)),
         "resolve AT-SPI peer process",
     )
     .or_gone()
@@ -1296,6 +1316,9 @@ enum ReadError {
     Gone,
     /// The bus or the application failed; what was read is incomplete.
     Failed(ProtocolError),
+    /// The application did not answer within Waldo's limit, and a later
+    /// read of it would wait as long.
+    Unanswered(ProtocolError),
 }
 
 trait OrGone<T> {
@@ -1309,7 +1332,7 @@ impl<T> OrGone<T> for Result<T, ReadError> {
         match self {
             Ok(value) => Ok(Some(value)),
             Err(ReadError::Gone) => Ok(None),
-            Err(ReadError::Failed(error)) => Err(error),
+            Err(ReadError::Failed(error) | ReadError::Unanswered(error)) => Err(error),
         }
     }
 }
@@ -1348,16 +1371,22 @@ fn path_registered(result: zbus::fdo::Result<String>) -> Option<bool> {
 
 /// A required read can fail because its object went away or because the
 /// backend failed. An optional read can also be absent on a live object.
+///
+/// A call that ended without the application's answer fails the read as
+/// unanswered, or, where its request was cancelled, as cancelled.
 fn read_value<T>(
     result: Result<T, zbus::Error>,
     operation: &str,
     may_be_absent: bool,
-    probe: impl FnOnce() -> Option<bool>,
+    probe: impl FnOnce() -> Result<Option<bool>, ReadError>,
 ) -> Result<Option<T>, ReadError> {
     let error = match result {
         Ok(value) => return Ok(Some(value)),
         Err(error) => error,
     };
+    if let Some(unfinished) = unfinished_read(&error, operation) {
+        return Err(unfinished);
+    }
     if reports_gone(&error) {
         return Err(ReadError::Gone);
     }
@@ -1365,7 +1394,7 @@ fn read_value<T>(
     if name.as_deref() == Some("org.freedesktop.DBus.Error.UnknownMethod") {
         // GDBus uses UnknownMethod for both an unregistered path and a
         // missing method. Probe that same path without reading the message.
-        match probe() {
+        match probe()? {
             Some(false) => return Err(ReadError::Gone),
             Some(true) if may_be_absent => return Ok(None),
             _ => {}
@@ -1388,30 +1417,47 @@ fn read_value<T>(
     )))
 }
 
+/// How a call that ended without the application's answer fails the read
+/// it served; `None` for any other failure.
+fn unfinished_read(error: &zbus::Error, operation: &str) -> Option<ReadError> {
+    Some(match bus::unfinished(error)? {
+        Unfinished::Unanswered => ReadError::Unanswered(bus::unanswered(operation)),
+        Unfinished::Abandoned { .. } => ReadError::Failed(bus::abandoned_call(operation)),
+    })
+}
+
+/// Whether the path of `object` holds an object, asked of the path's own
+/// introspection.
+fn probe_path(object: &Object<'_>) -> Result<Option<bool>, ReadError> {
+    let introspection = object.introspect();
+    if let Err(zbus::fdo::Error::ZBus(error)) = &introspection
+        && let Some(unfinished) = unfinished_read(error, "introspect accessibility object")
+    {
+        return Err(unfinished);
+    }
+    Ok(path_registered(introspection))
+}
+
 fn required<T>(
-    object: &Proxy<'_>,
+    object: &Object<'_>,
     result: Result<T, zbus::Error>,
     operation: &str,
 ) -> Result<T, ReadError> {
-    read_value(result, operation, false, || {
-        path_registered(object.introspect())
-    })
-    .map(|value| value.expect("required reads return a value or an error"))
+    read_value(result, operation, false, || probe_path(object))
+        .map(|value| value.expect("required reads return a value or an error"))
 }
 
 fn optional<T>(
-    object: &Proxy<'_>,
+    object: &Object<'_>,
     result: Result<T, zbus::Error>,
     operation: &str,
 ) -> Result<Option<T>, ReadError> {
-    read_value(result, operation, true, || {
-        path_registered(object.introspect())
-    })
+    read_value(result, operation, true, || probe_path(object))
 }
 
 /// GLib returns InvalidArgs for an absent property.
 fn optional_property<T>(
-    object: &Proxy<'_>,
+    object: &Object<'_>,
     result: Result<T, zbus::Error>,
     operation: &str,
 ) -> Result<Option<T>, ReadError> {
@@ -1432,7 +1478,7 @@ impl From<ProtocolError> for ReadError {
     }
 }
 
-fn read_states(accessible: &Proxy<'_>) -> Result<StateSet, ReadError> {
+fn read_states(accessible: &Object<'_>) -> Result<StateSet, ReadError> {
     required(
         accessible,
         accessible.call("GetState", &()),
@@ -1456,8 +1502,8 @@ pub fn require_known_state(name: &str) -> Result<(), ProtocolError> {
     }
 }
 
-fn read_node(connection: &Connection, key: &ObjectKey) -> Result<RawNode, ReadError> {
-    let accessible = proxy(connection, key, ACCESSIBLE)?;
+fn read_node(bus: &Bus<'_>, key: &ObjectKey) -> Result<RawNode, ReadError> {
+    let accessible = proxy(bus, key, ACCESSIBLE)?;
     let interfaces: InterfaceSet = required(
         &accessible,
         accessible.call("GetInterfaces", &()),
@@ -1497,7 +1543,7 @@ fn read_node(connection: &Connection, key: &ObjectKey) -> Result<RawNode, ReadEr
     let bounds = if interfaces.contains(Interface::Component) {
         optional(
             &accessible,
-            proxy(connection, key, COMPONENT)?
+            proxy(bus, key, COMPONENT)?
                 .call::<_, _, (i32, i32, i32, i32)>("GetExtents", &CoordType::Window),
             "read accessibility bounds",
         )?
@@ -1517,7 +1563,7 @@ fn read_node(connection: &Connection, key: &ObjectKey) -> Result<RawNode, ReadEr
     let text = if interfaces.contains(Interface::Text) {
         optional(
             &accessible,
-            proxy(connection, key, TEXT)?
+            proxy(bus, key, TEXT)?
                 .call::<_, _, String>("GetText", &(0_i32, MAX_TEXT_CHARACTERS as i32)),
             "read accessibility text",
         )?
@@ -1531,7 +1577,7 @@ fn read_node(connection: &Connection, key: &ObjectKey) -> Result<RawNode, ReadEr
     let value = if interfaces.contains(Interface::Value) {
         optional_property(
             &accessible,
-            proxy(connection, key, VALUE)?.get_property::<f64>("CurrentValue"),
+            proxy(bus, key, VALUE)?.get_property::<f64>("CurrentValue"),
             "read accessibility value",
         )?
         .map(|value| value.to_string())
@@ -1541,7 +1587,7 @@ fn read_node(connection: &Connection, key: &ObjectKey) -> Result<RawNode, ReadEr
     let actions = if interfaces.contains(Interface::Action) {
         optional(
             &accessible,
-            proxy(connection, key, ACTION)?.call::<_, _, Vec<AtspiAction>>("GetActions", &()),
+            proxy(bus, key, ACTION)?.call::<_, _, Vec<AtspiAction>>("GetActions", &()),
             "read accessibility actions",
         )?
         .map(|actions| actions.into_iter().map(|action| action.name).collect())
@@ -1564,8 +1610,8 @@ fn read_node(connection: &Connection, key: &ObjectKey) -> Result<RawNode, ReadEr
     })
 }
 
-fn read_focus_node(connection: &Connection, key: &ObjectKey) -> Result<FocusNode, ReadError> {
-    let accessible = proxy(connection, key, ACCESSIBLE)?;
+fn read_focus_node(bus: &Bus<'_>, key: &ObjectKey) -> Result<FocusNode, ReadError> {
+    let accessible = proxy(bus, key, ACCESSIBLE)?;
     let focused = read_states(&accessible)?.contains(atspi_common::State::Focused);
     let children: Vec<ObjectRefOwned> = optional(
         &accessible,
@@ -1594,11 +1640,11 @@ fn read_focus_node(connection: &Connection, key: &ObjectKey) -> Result<FocusNode
 /// still carries it. A gone object, or one whose identity can no longer
 /// be read, does not match; a failed read is an error.
 fn object_matches_observed_identity(
-    connection: &Connection,
+    bus: &Bus<'_>,
     key: &ObjectKey,
     accessible_id: &Option<String>,
 ) -> Result<bool, ProtocolError> {
-    let accessible = proxy(connection, key, ACCESSIBLE)?;
+    let accessible = proxy(bus, key, ACCESSIBLE)?;
     if required(
         &accessible,
         accessible.call::<_, _, String>("GetRoleName", &()),
@@ -1679,7 +1725,7 @@ fn bounded_walk<K: Clone, N>(
 /// when there is none or more than one. Any branch that could not be read
 /// is an error, since it could hold a second match.
 fn find_unique_accessible_id(
-    connection: &Connection,
+    bus: &Bus<'_>,
     window_root: &ObjectKey,
     accessible_id: &str,
 ) -> Result<Option<ObjectKey>, ProtocolError> {
@@ -1688,7 +1734,7 @@ fn find_unique_accessible_id(
     let mut visited = 0;
     while let Some(key) = queue.pop_front() {
         visited += 1;
-        let accessible = proxy(connection, &key, ACCESSIBLE)?;
+        let accessible = proxy(bus, &key, ACCESSIBLE)?;
         // An element that vanished during the walk holds no identity.
         let Some(candidate) = optional_property(
             &accessible,
@@ -1725,13 +1771,11 @@ fn find_unique_accessible_id(
 }
 
 fn proxy<'a>(
-    connection: &'a Connection,
+    bus: &Bus<'a>,
     key: &'a ObjectKey,
     interface: &'static str,
-) -> Result<Proxy<'a>, ProtocolError> {
-    Proxy::new(connection, key.name.as_str(), key.path.as_str(), interface).map_err(|error| {
-        ProtocolError::backend_failure(format!("open accessibility object proxy: {error}"), true)
-    })
+) -> Result<Object<'a>, ProtocolError> {
+    bus.object(key.name.as_str(), key.path.as_str(), interface)
 }
 
 fn object_key(reference: &ObjectRefOwned) -> Option<ObjectKey> {
@@ -1778,13 +1822,7 @@ fn focus_element(result: Result<bool, zbus::Error>) -> Result<(), ActionExecutio
                 "AT-SPI does not support focusing this element: {error}"
             )),
         )),
-        Err(error) => Err(ActionExecutionFailure::indeterminate(
-            ActionRoute::Accessibility,
-            ProtocolError::backend_failure(
-                format!("could not focus accessibility element: {error}"),
-                false,
-            ),
-        )),
+        Err(error) => Err(action_error("focus accessibility element", error)),
     }
 }
 
@@ -1815,20 +1853,54 @@ fn require_interface(
     }
 }
 
+/// Classifies the failure of the call that asks the application to act.
+/// A call cancelled before it was sent did nothing; one sent and then given
+/// up, unanswered, or failed otherwise may still have acted.
 fn action_error(operation: &str, error: zbus::Error) -> ActionExecutionFailure {
-    ActionExecutionFailure::indeterminate(
-        ActionRoute::Accessibility,
-        ProtocolError::backend_failure(format!("could not {operation}: {error}"), true),
-    )
+    match bus::unfinished(&error) {
+        Some(Unfinished::Abandoned { sent: false }) => {
+            ActionExecutionFailure::not_executed(bus::abandoned_call(operation))
+        }
+        Some(Unfinished::Abandoned { sent: true }) => ActionExecutionFailure::indeterminate(
+            ActionRoute::Accessibility,
+            bus::abandoned_call(operation),
+        ),
+        Some(Unfinished::Unanswered) => ActionExecutionFailure::indeterminate(
+            ActionRoute::Accessibility,
+            bus::unanswered(operation),
+        ),
+        None => ActionExecutionFailure::indeterminate(
+            ActionRoute::Accessibility,
+            ProtocolError::backend_failure(format!("could not {operation}: {error}"), true),
+        ),
+    }
+}
+
+/// Classifies the failure of a read made after the application was asked
+/// to act, which leaves the action's effect unknown.
+fn after_dispatch(operation: &str, error: zbus::Error) -> ActionExecutionFailure {
+    let error = match bus::unfinished(&error) {
+        Some(Unfinished::Unanswered) => bus::unanswered(operation),
+        Some(Unfinished::Abandoned { .. }) => bus::abandoned_call(operation),
+        None => ProtocolError::backend_failure(format!("{operation}: {error}"), false),
+    };
+    ActionExecutionFailure::indeterminate(ActionRoute::Accessibility, error)
+}
+
+/// Classifies a read made before the application is asked to act, whose
+/// failure leaves the action not executed. A vanished object makes the
+/// target stale; other read failures retain their own error.
+fn read_before_action<T>(result: Result<T, ReadError>) -> Result<T, ActionExecutionFailure> {
+    confirm_resolved(result).map_err(ActionExecutionFailure::not_executed)
 }
 
 /// Classifies a pre-action read. A vanished object makes the target stale.
-/// Other read failures retain their original backend error.
+/// Other read failures retain their original error.
 fn confirm_resolved<T>(result: Result<T, ReadError>) -> Result<T, ProtocolError> {
     match result {
         Ok(value) => Ok(value),
         Err(ReadError::Gone) => Err(stale_target("accessibility element no longer resolves")),
-        Err(ReadError::Failed(error)) => Err(error),
+        Err(ReadError::Failed(error) | ReadError::Unanswered(error)) => Err(error),
     }
 }
 
@@ -2069,7 +2141,7 @@ mod tests {
                     Err(error.clone()),
                     "read accessibility role",
                     optional,
-                    || super::path_registered(Ok(xml.to_owned())),
+                    || Ok(super::path_registered(Ok(xml.to_owned()))),
                 )
             };
             let empty = "<node><node name='child'/></node>";
@@ -2088,7 +2160,9 @@ mod tests {
             }
             assert!(matches!(
                 super::read_value::<String>(Err(error), "read accessibility role", true, || {
-                    super::path_registered(Err(zbus::fdo::Error::Timeout("timeout".into())))
+                    Ok(super::path_registered(Err(zbus::fdo::Error::Timeout(
+                        "timeout".into(),
+                    ))))
                 },),
                 Err(ReadError::Failed(_)),
             ));
@@ -2823,3 +2897,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod read_tests;
