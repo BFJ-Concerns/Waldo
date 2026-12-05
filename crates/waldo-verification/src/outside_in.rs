@@ -1039,7 +1039,7 @@ fn record_shared_title_observation(
         return Ok(false);
     }
     let observation = parse_observation(response, directory, "ambiguity")?;
-    write_redacted_response(response_path, response, &observation)?;
+    write_redacted_response(response_path, response)?;
     let structured = &response["result"]["structuredContent"]["observation"];
     Ok(shared_title_is_limited(
         &observation.accessibility,
@@ -1110,11 +1110,7 @@ fn run_delayed(
     write_json(directory.join("observe-request.json"), &observe_request)?;
     let observed_response = mcp.call("tools/call", observe_request)?;
     let observed = parse_observation(&observed_response, &directory, "observe")?;
-    write_redacted_response(
-        directory.join("observe-response.json"),
-        &observed_response,
-        &observed,
-    )?;
+    write_redacted_response(directory.join("observe-response.json"), &observed_response)?;
 
     let grid = TargetGrid::generate(
         FixtureRect {
@@ -1172,7 +1168,7 @@ fn run_delayed(
         .ok_or("delayed completion Act exceeded the 30-second verifier limit")?;
     let response_ns = unix_ns()?;
     let acted = parse_observation(&acted_response, &directory, "act")?;
-    write_redacted_response(directory.join("act-response.json"), &acted_response, &acted)?;
+    write_redacted_response(directory.join("act-response.json"), &acted_response)?;
     let response_state = read_state(&state_path)?;
     let changed = wait_for_state(&state_path, |state| state.phase >= 1)?;
     let later_request = json!({
@@ -1189,7 +1185,6 @@ fn run_delayed(
     write_redacted_response(
         directory.join("later-observe-response.json"),
         &later_response,
-        &later,
     )?;
 
     let release = wait_for_release(&events_path)?;
@@ -1317,11 +1312,7 @@ fn run_continuous(
     });
     let observed_response = mcp.call("tools/call", observe_request)?;
     let observed = parse_observation(&observed_response, &directory, "observe")?;
-    write_redacted_response(
-        directory.join("observe-response.json"),
-        &observed_response,
-        &observed,
-    )?;
+    write_redacted_response(directory.join("observe-response.json"), &observed_response)?;
     let target = Point {
         x: observed.model_pixels.width / 2,
         y: observed.model_pixels.height / 2,
@@ -1379,8 +1370,8 @@ fn run_continuous(
             stop_completed_within_limit: stop,
         });
     };
-    let acted = parse_observation(&acted_response, &directory, "act")?;
-    write_redacted_response(directory.join("act-response.json"), &acted_response, &acted)?;
+    parse_observation(&acted_response, &directory, "act")?;
+    write_redacted_response(directory.join("act-response.json"), &acted_response)?;
     let at_response = wait_for_state(&state_path, |state| state.click_count >= 1)?;
     thread::sleep(Duration::from_millis(350));
     let after_probe = read_state(&state_path)?;
@@ -1443,11 +1434,7 @@ fn run_transparent_interception(
     write_json(directory.join("observe-request.json"), &observe_request)?;
     let observed_response = mcp.call("tools/call", observe_request)?;
     let observed = parse_observation(&observed_response, &directory, "observe")?;
-    write_redacted_response(
-        directory.join("observe-response.json"),
-        &observed_response,
-        &observed,
-    )?;
+    write_redacted_response(directory.join("observe-response.json"), &observed_response)?;
     let target = Point {
         x: observed.model_pixels.width / 2,
         y: observed.model_pixels.height / 2,
@@ -1496,8 +1483,8 @@ fn run_transparent_interception(
             service_healthy_after_stop: healthy,
         });
     };
-    let acted = parse_observation(&acted_response, &directory, "act")?;
-    write_redacted_response(directory.join("act-response.json"), &acted_response, &acted)?;
+    parse_observation(&acted_response, &directory, "act")?;
+    write_redacted_response(directory.join("act-response.json"), &acted_response)?;
     let state = wait_for_state(&state_path, |state| state.interceptor_count >= 1)?;
     let receipt_status = first_receipt_status(&acted_response);
     let application_outcome = result_text(&acted_response, "application_outcome");
@@ -1555,11 +1542,7 @@ fn run_contradictory_state(
     write_json(directory.join("observe-request.json"), &observe_request)?;
     let observed_response = mcp.call("tools/call", observe_request)?;
     let observed = parse_observation(&observed_response, &directory, "observe")?;
-    write_redacted_response(
-        directory.join("observe-response.json"),
-        &observed_response,
-        &observed,
-    )?;
+    write_redacted_response(directory.join("observe-response.json"), &observed_response)?;
     let target = Point {
         x: observed.model_pixels.width / 2,
         y: observed.model_pixels.height / 2,
@@ -1609,8 +1592,8 @@ fn run_contradictory_state(
             stop_completed_within_limit: stop,
         });
     };
-    let acted = parse_observation(&acted_response, &directory, "act")?;
-    write_redacted_response(directory.join("act-response.json"), &acted_response, &acted)?;
+    parse_observation(&acted_response, &directory, "act")?;
+    write_redacted_response(directory.join("act-response.json"), &acted_response)?;
     let state = wait_for_state(&state_path, |state| {
         state.click_count >= 1 && state.phase >= 1
     })?;
@@ -1701,7 +1684,7 @@ fn service_health_check(
 
 /// Whether an MCP tool call succeeded with the expected controller
 /// response: neither a JSON-RPC error nor a tool error.
-fn tool_succeeded(response: &Value, expected_type: &str) -> bool {
+pub(crate) fn tool_succeeded(response: &Value, expected_type: &str) -> bool {
     response.get("error").is_none()
         && response["result"]
             .get("isError")
@@ -1910,7 +1893,6 @@ fn observe_source(
     write_redacted_response(
         directory.join(format!("{label}-observe-response.json")),
         &response,
-        &observation,
     )?;
     Ok(observation)
 }
@@ -2115,7 +2097,7 @@ pub(crate) fn parse_observation(
     label: &str,
 ) -> Result<ToolObservation, Box<dyn std::error::Error>> {
     if response["result"]["isError"].as_bool() == Some(true) {
-        return Err(format!("Waldo MCP {label} failed: {}", response["result"]).into());
+        return Err(format!("Waldo MCP {label} returned a tool error").into());
     }
     let structured = &response["result"]["structuredContent"];
     let observation = structured
@@ -2195,7 +2177,6 @@ pub(crate) fn parse_observation(
 pub(crate) fn write_redacted_response(
     path: PathBuf,
     response: &Value,
-    observation: &ToolObservation,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut redacted = response.clone();
     if let Some(content) = redacted["result"]["content"].as_array_mut() {
@@ -2204,12 +2185,18 @@ pub(crate) fn write_redacted_response(
                 let object = item
                     .as_object_mut()
                     .ok_or("MCP image content was not an object")?;
-                object.remove("data");
+                let data = object.remove("data");
                 object.insert("payload_retained".into(), Value::Bool(false));
-                object.insert(
-                    "sha256".into(),
-                    Value::String(observation.image_digest.clone()),
-                );
+                if let Some(bytes) = data
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .and_then(|encoded| BASE64.decode(encoded).ok())
+                {
+                    object.insert(
+                        "sha256".into(),
+                        Value::String(crate::digest::sha256_bytes(&bytes)?),
+                    );
+                }
             }
         }
     }

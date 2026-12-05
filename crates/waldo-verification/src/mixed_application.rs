@@ -22,6 +22,7 @@ use niri_ipc::{
 };
 use serde::Serialize;
 use serde_json::{Value, json};
+use waldo_protocol::ApplicationOutcome;
 use waldo_verification::{CampaignCell, CampaignOutcome, FixtureState, FixtureToolkit};
 
 use crate::{
@@ -31,7 +32,8 @@ use crate::{
     },
     outside_in::{
         ChildGuard, RuntimeHarness, accessibility_action, focus_niri_window,
-        observe_window_with_accessibility, parse_observation, write_redacted_response,
+        observe_window_with_accessibility, parse_observation, tool_succeeded,
+        write_redacted_response,
     },
     toolkit_fixtures::{FixtureSpec, SPECS},
     toolkit_preflight::ToolkitPreflight,
@@ -109,6 +111,8 @@ struct Dispatched {
     /// The error code when Waldo refused the Act as a whole.
     refused: Option<String>,
     stop_reason: Option<String>,
+    application_outcome: Option<ApplicationOutcome>,
+    tool_succeeded: bool,
     /// Each receipt's status, in action order.
     receipts: Vec<String>,
     /// Whether there was one executed receipt per action, in order.
@@ -128,13 +132,17 @@ struct Completed {
 impl Dispatched {
     fn from_response(response: &Value, actions: usize) -> Self {
         let structured = &response["result"]["structuredContent"];
-        let refused = (response["result"]["isError"] == true)
+        let refused = (response.get("error").is_none()
+            && response["result"]["isError"] == true
+            && structured["type"] == "error")
             .then(|| structured["error"]["code"].as_str().map(str::to_owned))
             .flatten();
         let result = &structured["result"];
         Self {
             refused,
             stop_reason: result["stop_reason"].as_str().map(str::to_owned),
+            application_outcome: serde_json::from_value(result["application_outcome"].clone()).ok(),
+            tool_succeeded: tool_succeeded(response, "acted"),
             receipts: result["receipts"]
                 .as_array()
                 .map(|receipts| {
@@ -149,20 +157,23 @@ impl Dispatched {
     }
 }
 
-/// Whether a step did what it meant to: an action step needs every action
-/// executed and its effect seen by the fixture; the stale Act needs Waldo
-/// to have refused it for the moved window, before any action ran, and the
-/// fixture to have received nothing.
+/// Action steps require a complete dispatch, an inconclusive application
+/// outcome (the requests have no closing predicate), and independent
+/// evidence from the fixture. The stale Act must be refused before dispatch.
 fn step_passed(step: Step, dispatched: &Dispatched, completed: &Completed) -> bool {
     match step {
         Step::StaleActRefused => {
             dispatched.refused.as_deref() == Some("geometry_changed")
                 && dispatched.receipts.is_empty()
+                && dispatched.stop_reason.is_none()
+                && dispatched.application_outcome.is_none()
                 && !completed.effect_seen
         }
         _ => {
-            dispatched.refused.is_none()
+            dispatched.tool_succeeded
+                && dispatched.stop_reason.as_deref() == Some("completed")
                 && dispatched.every_action_executed
+                && dispatched.application_outcome == Some(ApplicationOutcome::Inconclusive)
                 && completed.effect_seen
         }
     }
@@ -175,21 +186,28 @@ fn task_outcome(steps: &[StepRecord], error: Option<&str>) -> (CampaignOutcome, 
         return (CampaignOutcome::Failed, Some(error.to_owned()));
     }
     if let Some(step) = steps.iter().find(|step| !step.passed) {
-        let reason = match (
-            step.dispatched.every_action_executed,
-            step.completed.effect_seen,
-        ) {
-            _ if step.step == Step::StaleActRefused => format!(
+        let dispatch = &step.dispatched;
+        let reason = match step.step {
+            Step::StaleActRefused => format!(
                 "the Act on the moved XWayland window was not refused as geometry_changed with nothing reaching the fixture: refused {:?}, {}",
-                step.dispatched.refused, step.completed.account
+                dispatch.refused, step.completed.account
             ),
-            (true, false) => format!(
-                "{:?} was dispatched but did not complete: {}",
-                step.step, step.completed.account
+            _ if !dispatch.tool_succeeded
+                || dispatch.stop_reason.as_deref() != Some("completed")
+                || !dispatch.every_action_executed =>
+            {
+                format!(
+                    "{:?} did not return a complete Act: refused {:?}, stop reason {:?}, receipts {:?}",
+                    step.step, dispatch.refused, dispatch.stop_reason, dispatch.receipts
+                )
+            }
+            _ if dispatch.application_outcome != Some(ApplicationOutcome::Inconclusive) => format!(
+                "{:?} reported application outcome {:?} without a completion predicate",
+                step.step, dispatch.application_outcome
             ),
             _ => format!(
-                "{:?} was not dispatched whole: refused {:?}, receipts {:?}",
-                step.step, step.dispatched.refused, step.dispatched.receipts
+                "{:?} was dispatched but did not complete: {}",
+                step.step, step.completed.account
             ),
         };
         return (CampaignOutcome::Failed, Some(reason));
@@ -407,10 +425,7 @@ fn run_steps(
         fixture(fixtures, FixtureToolkit::Electron),
         &marker,
     )?);
-    let (refused, restored) =
-        staleness_steps(harness, fixture(fixtures, FixtureToolkit::Xwayland))?;
-    steps.push(refused);
-    steps.push(restored);
+    staleness_steps(harness, fixture(fixtures, FixtureToolkit::Xwayland), steps)?;
     Ok(())
 }
 
@@ -534,7 +549,8 @@ fn paste_step(
 fn staleness_steps(
     harness: &mut RuntimeHarness,
     xwayland: &RunningFixture,
-) -> Result<(StepRecord, StepRecord), Box<dyn std::error::Error>> {
+    steps: &mut Vec<StepRecord>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let marker = format!("mixed-restored-{:04x}", xwayland.seed & 0xffff);
     fit_window(xwayland.window_id)?;
     let (observation, targets) = observe(harness, xwayland, "stale")?;
@@ -556,22 +572,13 @@ fn staleness_steps(
     thread::sleep(REFUSAL_SETTLE);
     let after =
         read_state(&xwayland.paths.state).ok_or("the XWayland fixture's state is unreadable")?;
-    let reached = input_reached(&before, &after);
-    let refused = record(
-        Step::StaleActRefused,
-        &["xwayland"],
+    steps.push(record_stale_act(
+        harness.evidence(),
         dispatched,
-        reached,
-        if reached {
-            format!(
-                "input reached the XWayland fixture: counters {:?}",
-                after.counters
-            )
-        } else {
-            "no click, key or text reached the XWayland fixture".to_owned()
-        },
+        &before,
+        &after,
         evidence,
-    );
+    )?);
 
     let (observation, targets) = observe(harness, xwayland, "re-observed")?;
     let request = json!({
@@ -586,24 +593,57 @@ fn staleness_steps(
             && state.text_sha256.as_deref() == Some(digest.as_str())
     });
     let account = text_account("XWayland", state.as_ref(), &digest);
-    let restored = record(
+    steps.push(record(
         Step::ReObservedAct,
         &["xwayland"],
         dispatched,
         effect_seen,
         account,
         evidence,
-    );
-    Ok((refused, restored))
+    ));
+    Ok(())
 }
 
-/// Whether any pointer press, entry click, key or text reached a fixture
-/// between two of its states.
+fn record_stale_act(
+    root: &waldo_verification::PrivateRoot,
+    dispatched: Dispatched,
+    before: &FixtureState,
+    after: &FixtureState,
+    mut evidence: Vec<String>,
+) -> Result<StepRecord, Box<dyn std::error::Error>> {
+    for (name, state) in [("before", before), ("after", after)] {
+        let path = format!("{DIRECTORY}/stale-{name}-state.json");
+        root.write_json(&path, state)?;
+        evidence.push(path);
+    }
+    let reached = input_reached(before, after);
+    let account = if reached {
+        format!(
+            "input reached the XWayland fixture: counters {:?}",
+            after.counters
+        )
+    } else {
+        "no click, key or text reached the XWayland fixture".to_owned()
+    };
+    Ok(record(
+        Step::StaleActRefused,
+        &["xwayland"],
+        dispatched,
+        reached,
+        account,
+        evidence,
+    ))
+}
+
+/// Whether a button or key transition, an entry click, or text reached
+/// the fixture. Motion alone can accompany the window's repositioning.
 fn input_reached(before: &FixtureState, after: &FixtureState) -> bool {
     let (b, a) = (&before.counters, &after.counters);
     a.pointer_presses != b.pointer_presses
+        || a.pointer_releases != b.pointer_releases
         || a.entry_clicks != b.entry_clicks
         || a.key_presses != b.key_presses
+        || a.key_releases != b.key_releases
         || a.text_changes != b.text_changes
         || after.text_sha256 != before.text_sha256
 }
@@ -673,7 +713,6 @@ fn act(
     request: &Value,
 ) -> Result<(Dispatched, Vec<String>), Box<dyn std::error::Error>> {
     let request_path = format!("{DIRECTORY}/{label}-request.json");
-    let response_path = format!("{DIRECTORY}/{label}-response.json");
     harness.evidence().write_json(&request_path, request)?;
     let response = harness
         .mcp
@@ -683,23 +722,29 @@ fn act(
             Duration::from_secs(45),
         )?
         .ok_or_else(|| format!("the {label} Act exceeded the 45-second campaign limit"))?;
-    let directory = harness.evidence().path().join(DIRECTORY);
-    match parse_observation(&response, &directory, &format!("{label}-act-result")) {
-        Ok(observation) => write_redacted_response(
-            harness.evidence().path().join(&response_path),
-            &response,
-            &observation,
-        )?,
-        // A refused Act carries no observation, and so no image to redact.
-        Err(_) => {
-            harness.evidence().write_json(&response_path, &response)?;
-        }
-    }
+    let response_path = retain_act_response(harness.evidence().path(), label, &response)?;
     let actions = request["actions"].as_array().map_or(0, Vec::len);
     Ok((
         Dispatched::from_response(&response, actions),
         vec![request_path, response_path],
     ))
+}
+
+fn retain_act_response(
+    root: &Path,
+    label: &str,
+    response: &Value,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let response_path = format!("{DIRECTORY}/{label}-response.json");
+    write_redacted_response(root.join(&response_path), response)?;
+    if tool_succeeded(response, "acted") {
+        parse_observation(
+            response,
+            &root.join(DIRECTORY),
+            &format!("{label}-act-result"),
+        )?;
+    }
+    Ok(response_path)
 }
 
 /// Waits for the fixture to show `predicate`, returning whether it did and
@@ -844,110 +889,151 @@ fn move_window(window_id: u64) -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-    use waldo_verification::{CampaignOutcome, FixtureToolkit};
+    use std::fs;
+
+    use serde_json::{Value, json};
+    use waldo_verification::{CampaignOutcome, FixtureState, FixtureToolkit, PrivateRoot};
 
     use super::{
-        Completed, Dispatched, STEPS, Step, StepRecord, step_passed, task_outcome,
-        unavailable_toolkits,
+        Dispatched, STEPS, Step, StepRecord, record, record_stale_act, retain_act_response,
+        task_outcome, unavailable_toolkits,
     };
 
-    fn executed(actions: usize) -> Dispatched {
+    fn acted_response(actions: usize) -> Value {
         let receipts: Vec<_> = (0..actions)
             .map(|index| json!({"index": index, "status": "executed"}))
             .collect();
-        Dispatched::from_response(
-            &json!({"result": {"structuredContent": {"result": {
-                "stop_reason": "completed", "receipts": receipts
-            }}}}),
-            actions,
-        )
+        json!({"result": {"structuredContent": {"type": "acted", "result": {
+            "stop_reason": "completed", "receipts": receipts, "application_outcome": "inconclusive"
+        }}}})
     }
 
     fn refused(code: &str) -> Dispatched {
         Dispatched::from_response(
-            &json!({"result": {"isError": true, "structuredContent": {"error": {"code": code}}}}),
+            &json!({"result": {"isError": true, "structuredContent": {
+                "type": "error", "error": {"code": code}
+            }}}),
             2,
         )
     }
 
-    fn seen(effect_seen: bool) -> Completed {
-        Completed {
-            effect_seen,
-            account: String::new(),
-        }
-    }
-
     fn step(step: Step, dispatched: Dispatched, effect_seen: bool) -> StepRecord {
-        let completed = seen(effect_seen);
-        StepRecord {
+        record(
             step,
-            fixtures: Vec::new(),
-            passed: step_passed(step, &dispatched, &completed),
+            &[],
             dispatched,
-            completed,
-            evidence: Vec::new(),
-        }
+            effect_seen,
+            String::new(),
+            Vec::new(),
+        )
     }
 
     #[test]
     fn a_receipt_without_the_fixture_s_effect_is_dispatch_not_completion() {
-        assert!(step_passed(
-            Step::ClipboardHandOff,
-            &executed(2),
-            &seen(true)
-        ));
-        assert!(!step_passed(
-            Step::ClipboardHandOff,
-            &executed(2),
-            &seen(false)
-        ));
-
-        let (outcome, reason) =
-            task_outcome(&[step(Step::ClipboardHandOff, executed(2), false)], None);
+        let dispatched = Dispatched::from_response(&acted_response(2), 2);
+        assert!(step(Step::ClipboardHandOff, dispatched.clone(), true).passed);
+        let incomplete = step(Step::ClipboardHandOff, dispatched, false);
+        assert!(!incomplete.passed);
+        let (outcome, reason) = task_outcome(&[incomplete], None);
         assert_eq!(outcome, CampaignOutcome::Failed);
         assert!(reason.unwrap().contains("dispatched but did not complete"));
     }
 
     #[test]
-    fn an_effect_with_an_unexecuted_receipt_fails_the_step() {
-        let mut partial = executed(2);
-        partial.receipts[1] = "not_attempted".to_owned();
-        partial.every_action_executed = false;
-        assert!(!step_passed(
-            Step::VisualActionAndCopy,
-            &partial,
-            &seen(true)
-        ));
-        assert!(!step_passed(
-            Step::VisualActionAndCopy,
-            &refused("focus_changed"),
-            &seen(true)
-        ));
+    fn a_fixture_effect_needs_a_complete_act_without_a_completion_claim() {
+        for (field, value) in [
+            ("stop_reason", json!("capture_failed")),
+            ("application_outcome", json!("completed")),
+            ("application_outcome", Value::Null),
+        ] {
+            let mut response = acted_response(2);
+            response["result"]["structuredContent"]["result"][field] = value;
+            let dispatched = Dispatched::from_response(&response, 2);
+            assert!(!step(Step::VisualActionAndCopy, dispatched, true).passed);
+        }
+
+        let mut response = acted_response(2);
+        response["result"]["isError"] = json!(true);
+        let dispatched = Dispatched::from_response(&response, 2);
+        assert!(!step(Step::VisualActionAndCopy, dispatched, true).passed);
+
+        let mut response = acted_response(2);
+        response["result"]["structuredContent"]["result"]["receipts"][1]["status"] =
+            json!("not_attempted");
+        let dispatched = Dispatched::from_response(&response, 2);
+        assert!(!step(Step::VisualActionAndCopy, dispatched, true).passed);
     }
 
     #[test]
-    fn the_stale_act_passes_only_refused_for_geometry_with_nothing_received() {
-        assert!(step_passed(
-            Step::StaleActRefused,
-            &refused("geometry_changed"),
-            &seen(false)
-        ));
-        assert!(!step_passed(
-            Step::StaleActRefused,
-            &refused("geometry_changed"),
-            &seen(true)
-        ));
-        assert!(!step_passed(
-            Step::StaleActRefused,
-            &refused("focus_changed"),
-            &seen(false)
-        ));
-        assert!(!step_passed(
-            Step::StaleActRefused,
-            &executed(2),
-            &seen(false)
-        ));
+    fn the_stale_act_records_both_states_and_fails_when_the_fixture_received_input() {
+        let root = PrivateRoot::create_scratch("mixed-stale-test").unwrap();
+        let before: FixtureState = serde_json::from_value(json!({
+            "descriptor": {
+                "schema_version": waldo_verification::CONFORMANCE_SCHEMA_VERSION,
+                "fixture_version": "test",
+                "toolkit": "xwayland",
+                "display_route": "xwayland",
+                "seed": 0,
+                "title": "test",
+                "capabilities": {
+                    "pointer": true, "keyboard": true, "text": true, "scroll": true,
+                    "drag": true, "delayed_state": false, "final_consumer_log": true
+                }
+            },
+            "runtime_backend": "xcb", "recorded_at_unix_ns": 0, "sequence": 0,
+            "ready": true, "phase": "ready", "text_length": 0,
+            "counters": waldo_verification::FixtureCounters::default()
+        }))
+        .unwrap();
+        let build = |code, after| {
+            record_stale_act(&root, refused(code), &before, after, Vec::new()).unwrap()
+        };
+        assert!(build("geometry_changed", &before).passed);
+        assert!(!build("focus_changed", &before).passed);
+
+        let mut after = before.clone();
+        after.counters.key_presses = 1;
+        let record = build("geometry_changed", &after);
+        assert!(!record.passed);
+        for (path, state) in record.evidence.iter().zip([before, after]) {
+            let saved = fs::read(root.path().join(path)).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<FixtureState>(&saved).unwrap(),
+                state
+            );
+        }
+        assert_eq!(record.evidence.len(), 2);
+    }
+
+    #[test]
+    fn a_failed_act_keeps_the_reply_and_redacts_even_an_unparseable_image() {
+        let root = PrivateRoot::create_scratch("mixed-response-test").unwrap();
+        for (label, data, expected_digest) in [
+            (
+                "partial",
+                "YWJj",
+                json!("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+            ),
+            ("malformed", "malformed-image!", Value::Null),
+        ] {
+            let mut response = acted_response(2);
+            response["result"]["isError"] = json!(true);
+            response["result"]["structuredContent"]["result"]["stop_reason"] =
+                json!("execution_failed");
+            response["result"]["content"] =
+                json!([{"type": "image", "mimeType": "image/png", "data": data}]);
+            let file = retain_act_response(root.path(), label, &response).unwrap();
+            let saved: Value =
+                serde_json::from_slice(&fs::read(root.path().join(file)).unwrap()).unwrap();
+            assert_eq!(
+                saved["result"]["structuredContent"],
+                response["result"]["structuredContent"]
+            );
+            let image = &saved["result"]["content"][0];
+            assert!(image.get("data").is_none());
+            assert_eq!(image["payload_retained"], false);
+            assert_eq!(image["sha256"], expected_digest);
+        }
     }
 
     #[test]
@@ -957,7 +1043,7 @@ mod tests {
                 .iter()
                 .map(|&kind| match kind {
                     Step::StaleActRefused => step(kind, stale.clone(), false),
-                    _ => step(kind, executed(1), true),
+                    _ => step(kind, Dispatched::from_response(&acted_response(1), 1), true),
                 })
                 .collect::<Vec<_>>()
         };
@@ -966,7 +1052,7 @@ mod tests {
             (CampaignOutcome::Passed, None)
         );
         assert_eq!(
-            task_outcome(&all(executed(2)), None).0,
+            task_outcome(&all(Dispatched::from_response(&acted_response(2), 2)), None).0,
             CampaignOutcome::Failed
         );
         assert_eq!(
