@@ -32,6 +32,18 @@ enum Reply {
     /// The same length to this property read and every later call of the
     /// same method, until the client goes: a field that keeps what it holds.
     RepeatedCount(i32),
+    /// A plain `i32` return value.
+    Int(i32),
+    /// The element's actions, as `GetActions` answers: each a name, a
+    /// description and a key binding.
+    Actions(&'static [(&'static str, &'static str, &'static str)]),
+    /// The element's states, as `GetState` answers.
+    States(StateSet),
+    /// A reference to the peer's own object, as a method returns it.
+    Itself,
+    /// The object's properties, as `GetAll` answers, with the peer's own
+    /// object as its `Parent`.
+    ItselfAsParent,
     /// No answer at all, as from an application stopped by SIGSTOP.
     Silence,
     /// Cancel only after the peer has received the expected call.
@@ -55,6 +67,11 @@ fn with_peer<const N: usize, R: Into<Reply> + Send>(
     script: [(&str, &str, R); N],
     read: impl FnOnce(Connection),
 ) {
+    with_script(Vec::from(script), read);
+}
+
+/// [`with_peer`] for a script assembled as it runs.
+fn with_script<R: Into<Reply> + Send>(script: Vec<(&str, &str, R)>, read: impl FnOnce(Connection)) {
     let (client, server) = UnixStream::pair().unwrap();
     thread::scope(|scope| {
         let server = scope.spawn(move || {
@@ -92,6 +109,17 @@ fn with_peer<const N: usize, R: Into<Reply> + Send>(
                             connection.reply(&header, &value).unwrap();
                         }
                     }
+                    Reply::Int(value) => connection.reply(&header, &value).unwrap(),
+                    Reply::Actions(actions) => connection.reply(&header, &actions).unwrap(),
+                    Reply::States(states) => connection.reply(&header, &states).unwrap(),
+                    Reply::Itself => connection.reply(&header, &itself()).unwrap(),
+                    Reply::ItselfAsParent => {
+                        let properties = std::collections::HashMap::from([(
+                            "Parent",
+                            zbus::zvariant::Value::from(itself()),
+                        )]);
+                        connection.reply(&header, &properties).unwrap();
+                    }
                     Reply::Silence => {}
                     Reply::Cancel(cancellation) => cancellation.cancel(),
                 }
@@ -108,6 +136,14 @@ fn with_peer<const N: usize, R: Into<Reply> + Send>(
         read(client);
         server.join().unwrap();
     });
+}
+
+/// The peer's object as AT-SPI refers to an object: its bus name and path.
+fn itself() -> (String, zbus::zvariant::ObjectPath<'static>) {
+    (
+        NAME.to_owned(),
+        zbus::zvariant::ObjectPath::from_static_str(PATH).unwrap(),
+    )
 }
 
 fn key() -> ObjectKey {
@@ -533,19 +569,64 @@ fn set_text_script(
     ]
 }
 
-#[test]
-fn focus_that_leaves_the_window_while_the_element_is_read_sends_nothing() {
-    let operations: [(AccessibilityOperation, &'static [&'static str]); 2] = [
-        (set_text(), &[ACCESSIBLE, EDITABLE_TEXT, TEXT]),
+/// The calls a peer expects, in order, each with its answer.
+type Script = Vec<(&'static str, &'static str, Reply)>;
+
+/// The reads each operation makes of the peer's object before the one call
+/// that changes it, which the peer is never asked for. A selection reads
+/// the element's parent, which the peer answers with the element itself:
+/// the peer is one object, and the selection only asks that the parent's
+/// child at the element's index is the element.
+fn reads_before_the_change() -> Vec<(AccessibilityOperation, Script)> {
+    let confirmed = |interfaces: &'static [&'static str]| {
+        vec![
+            (ACCESSIBLE, "GetRoleName", Reply::Text("button")),
+            (ACCESSIBLE, "GetRoleName", Reply::Text("button")),
+            (ACCESSIBLE, "GetInterfaces", Reply::Names(interfaces)),
+        ]
+    };
+    let mut invoke_reads = confirmed(&[ACCESSIBLE, ACTION]);
+    invoke_reads.push((
+        ACTION,
+        "GetActions",
+        Reply::Actions(&[("click", "Clicks the button", "")]),
+    ));
+    let mut focus_reads = confirmed(&[ACCESSIBLE, COMPONENT]);
+    focus_reads.push((
+        ACCESSIBLE,
+        "GetState",
+        Reply::States(StateSet::new(atspi_common::State::Focusable)),
+    ));
+    let mut select_reads = confirmed(&[ACCESSIBLE, SELECTION]);
+    select_reads.extend([
+        (PROPERTIES, "GetAll", Reply::ItselfAsParent),
+        (ACCESSIBLE, "GetIndexInParent", Reply::Int(0)),
+        (
+            ACCESSIBLE,
+            "GetInterfaces",
+            Reply::Names(&[ACCESSIBLE, SELECTION]),
+        ),
+        (ACCESSIBLE, "GetChildAtIndex", Reply::Itself),
+    ]);
+    let [role, confirm, interfaces, _] = set_text_script(&[ACCESSIBLE, EDITABLE_TEXT, TEXT]);
+    let [value_role, value_confirm, value_interfaces, _] = set_text_script(&[ACCESSIBLE, VALUE]);
+    vec![
+        (invoke(), invoke_reads),
+        (set_text(), vec![role, confirm, interfaces]),
         (
             AccessibilityOperation::SetValue { value: "1".into() },
-            &[ACCESSIBLE, VALUE],
+            vec![value_role, value_confirm, value_interfaces],
         ),
-    ];
-    for (operation, interfaces) in operations {
-        let [role, confirm, interfaces, _] = set_text_script(interfaces);
+        (AccessibilityOperation::Focus {}, focus_reads),
+        (AccessibilityOperation::Select {}, select_reads),
+    ]
+}
+
+#[test]
+fn focus_that_leaves_the_window_while_the_element_is_read_sends_nothing() {
+    for (operation, reads) in reads_before_the_change() {
         // The peer answers the reads and receives nothing after them.
-        with_peer([role, confirm, interfaces], |connection| {
+        with_script(reads, |connection| {
             let (backend, handle) = backend(connection);
             let checks = std::cell::Cell::new(0);
             let window_held = || {
