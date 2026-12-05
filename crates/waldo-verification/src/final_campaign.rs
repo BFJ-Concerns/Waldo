@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -10,6 +10,10 @@ use std::{
 use niri_ipc::{Action as NiriAction, Request, Response, socket::Socket};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use waldo_protocol::{
+    ActRequest, Action, LogicalPoint, ObservationId, ObserveRequest, PointerButton, Predicate,
+    TextRoutePreference,
+};
 use waldo_verification::{
     AdmissionOutcome, CONFORMANCE_SCHEMA_VERSION, CampaignCell, CampaignOutcome, EvidenceMaturity,
     FinalCampaignRecord, FixtureEvent, FixtureState, FixtureTargetGeometry, FixtureToolkit,
@@ -132,6 +136,107 @@ struct CorpusDocument {
     file: String,
 }
 
+const CORPUS_ACT_DOCUMENTS: [&str; 10] = [
+    "pointer",
+    "keyboard-text",
+    "clipboard",
+    "accessibility",
+    "window",
+    "workspace",
+    "wait-capture",
+    "coherent-act",
+    "invalid-order",
+    "stopped-batch",
+];
+
+struct CoherentActTemplate {
+    drag_button: PointerButton,
+    drag_duration_ms: u32,
+    click_button: PointerButton,
+    click_count: u8,
+    text: String,
+    text_route: TextRoutePreference,
+    verification: Vec<Predicate>,
+}
+
+impl CoherentActTemplate {
+    fn from_request(request: ActRequest) -> Result<Self, Box<dyn std::error::Error>> {
+        let [
+            Action::PointerDrag {
+                button: drag_button,
+                duration_ms,
+                ..
+            },
+            Action::PointerClick {
+                button: click_button,
+                count,
+                ..
+            },
+            Action::PointerMoveAbsolute { .. },
+            Action::Text { text, route },
+            Action::Wait {
+                predicate: Predicate::ProcessExited { .. },
+                ..
+            },
+            Action::Capture { .. },
+        ] = request.actions.as_slice()
+        else {
+            return Err("coherent-act.json must contain drag, click, move, text, process-exit wait and capture in that order".into());
+        };
+        Ok(Self {
+            drag_button: *drag_button,
+            drag_duration_ms: *duration_ms,
+            click_button: *click_button,
+            click_count: *count,
+            text: text.clone(),
+            text_route: *route,
+            verification: request.verification,
+        })
+    }
+
+    fn request(
+        &self,
+        observation: &ToolObservation,
+        targets: LogicalTargets,
+        wait_pid: u32,
+    ) -> Result<ActRequest, serde_json::Error> {
+        let position = |(x, y)| LogicalPoint { x, y };
+        Ok(ActRequest {
+            observation_id: ObservationId::new(observation.id),
+            actions: vec![
+                Action::PointerDrag {
+                    from: position(targets.drag_from),
+                    to: position(targets.drag_to),
+                    button: self.drag_button,
+                    duration_ms: self.drag_duration_ms,
+                },
+                Action::PointerClick {
+                    position: position(targets.entry),
+                    button: self.click_button,
+                    count: self.click_count,
+                },
+                // Leave the pointer here for the rest of the batch so the
+                // compositor and GTK can deliver this position.
+                Action::PointerMoveAbsolute {
+                    position: position(targets.boundary_a),
+                },
+                Action::Text {
+                    text: self.text.clone(),
+                    route: self.text_route,
+                },
+                Action::Wait {
+                    predicate: Predicate::ProcessExited { pid: wait_pid },
+                    timeout_ms: 5000,
+                },
+                Action::Capture {
+                    source: serde_json::from_value(observation.source.clone())?,
+                },
+            ],
+            verification: self.verification.clone(),
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct LogicalTargets {
     boundary_a: (f64, f64),
@@ -157,8 +262,9 @@ struct FixtureSegmentEvidence {
 }
 
 pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error::Error>> {
+    let (corpus, coherent_template) = load_saved_corpus(&options.corpus_directory)?;
     let evidence = PrivateRoot::create_retained(&options.evidence_directory)?;
-    let identity = campaign_identity(&options)?;
+    let identity = campaign_identity(&options, corpus)?;
     evidence.write_json("campaign-identity.json", &identity)?;
 
     let admission = toolkit_preflight::run(toolkit_preflight::Options {
@@ -265,7 +371,7 @@ pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error:
     cells.push(mixed_cell);
 
     let (coherent_cell, coherent_act, coherent_fixture_removed) =
-        coherent_act_cell(&options, &mut harness, gtk)?;
+        coherent_act_cell(&options, &mut harness, gtk, &coherent_template)?;
     fixture_processes_removed &= coherent_fixture_removed;
     cells.push(coherent_cell);
 
@@ -779,6 +885,7 @@ fn coherent_act_cell(
     options: &Options,
     harness: &mut RuntimeHarness,
     gtk: Option<&toolkit_preflight::ToolkitPreflight>,
+    template: &CoherentActTemplate,
 ) -> Result<(CampaignCell, Option<CoherentActEvidence>, bool), Box<dyn std::error::Error>> {
     let mut cell = coherent_act_candidate(gtk);
     if cell.reason.is_some() {
@@ -795,7 +902,7 @@ fn coherent_act_cell(
     let result = launch_fixture(options, spec, seed, &paths, harness.evidence(), "coherent")
         .and_then(|mut fixture| {
             let pid = fixture.0.id();
-            let mut result = run_coherent_act(options, harness, seed, &paths);
+            let mut result = run_coherent_act(harness, seed, &paths, template);
             let termination = fixture.terminate_checked();
             fixture_removed =
                 termination.is_ok() && !Path::new("/proc").join(pid.to_string()).exists();
@@ -857,10 +964,10 @@ fn coherent_act_cell(
 }
 
 fn run_coherent_act(
-    options: &Options,
     harness: &mut RuntimeHarness,
     seed: u64,
     paths: &FixturePaths,
+    template: &CoherentActTemplate,
 ) -> Result<CoherentActEvidence, Box<dyn std::error::Error>> {
     let initial = wait_for_fixture_state(&paths.state, |state| state.ready)?;
     focus_niri_window(&initial.descriptor.title)?;
@@ -879,22 +986,7 @@ fn run_coherent_act(
     let mut wait_process = wait_command().spawn()?;
     let wait_pid = wait_process.id();
     let wait_reaper = thread::spawn(move || wait_process.wait());
-    let template_path = options.corpus_directory.join("coherent-act.json");
-    let mut request: Value = serde_json::from_slice(&fs::read(&template_path)?)?;
-    request["observation_id"] = observation.id.into();
-    request["actions"][0]["from"] = point(targets.drag_from);
-    request["actions"][0]["to"] = point(targets.drag_to);
-    request["actions"][1]["position"] = point(targets.entry);
-    // Leave the pointer here for the rest of the batch so the compositor
-    // and GTK can deliver this position without a later move replacing it.
-    request["actions"][2]["position"] = point(targets.boundary_a);
-    let text = request["actions"][3]["text"]
-        .as_str()
-        .ok_or("the saved coherent-act document's fourth action types no text")?
-        .to_owned();
-    request["actions"][4]["predicate"]["pid"] = wait_pid.into();
-    request["actions"][4]["timeout_ms"] = 5000.into();
-    request["actions"][5]["source"] = observation.source.clone();
+    let request = template.request(&observation, targets, wait_pid)?;
     let saved_document = format!(
         "saved/{}/coherent-act-exact.json",
         saved_corpus_directory_name()
@@ -921,7 +1013,7 @@ fn run_coherent_act(
         .join()
         .map_err(|_| "wait-process reaper thread panicked")??
         .success();
-    let text_digest = crate::digest::sha256_bytes(text.as_bytes())?;
+    let text_digest = crate::digest::sha256_bytes(template.text.as_bytes())?;
     let state = wait_for_fixture_state(&paths.state, |state| {
         state.text_sha256.as_deref() == Some(text_digest.as_str())
             && state.counters.drags >= 1
@@ -1382,9 +1474,12 @@ fn run_cli_binary(
     })
 }
 
-fn campaign_identity(options: &Options) -> Result<CampaignIdentity, Box<dyn std::error::Error>> {
-    let manifest_path = options.corpus_directory.join("manifest.json");
-    let manifest: CorpusManifest = serde_json::from_slice(&fs::read(&manifest_path)?)?;
+fn load_saved_corpus(
+    directory: &Path,
+) -> Result<(SavedCorpusIdentity, CoherentActTemplate), Box<dyn std::error::Error>> {
+    let manifest_path = directory.join("manifest.json");
+    let manifest_bytes = read_corpus_file(&manifest_path)?;
+    let manifest: CorpusManifest = serde_json::from_slice(&manifest_bytes)?;
     if manifest.schema_major != waldo_protocol::SCHEMA_MAJOR_VERSION
         || manifest.deferred != ["mcp-handover"]
     {
@@ -1394,11 +1489,65 @@ fn campaign_identity(options: &Options) -> Result<CampaignIdentity, Box<dyn std:
         )
         .into());
     }
-    let mut documents = Vec::new();
-    for document in manifest.documents {
-        let path = options.corpus_directory.join(&document.file);
-        documents.push(file_identity(&document.name, &path)?);
+
+    let mut missing = BTreeSet::from(CORPUS_ACT_DOCUMENTS);
+    for document in &manifest.documents {
+        if !missing.remove(document.name.as_str()) {
+            return Err(format!("unexpected or duplicate saved request {}", document.name).into());
+        }
+        if document.file != format!("{}.json", document.name) {
+            return Err(format!("invalid file name for saved request {}", document.name).into());
+        }
     }
+    if !missing.is_empty() {
+        return Err(format!("saved corpus is missing requests: {missing:?}").into());
+    }
+
+    let observe_path = directory.join("observe.json");
+    let observe_bytes = read_corpus_file(&observe_path)?;
+    serde_json::from_slice::<ObserveRequest>(&observe_bytes)
+        .map_err(|error| format!("invalid saved request {}: {error}", observe_path.display()))?;
+    let mut documents = vec![file_identity_from_bytes(
+        "observe",
+        &observe_path,
+        &observe_bytes,
+    )?];
+    let mut coherent = None;
+    for document in manifest.documents {
+        let path = directory.join(&document.file);
+        let bytes = read_corpus_file(&path)?;
+        let request: ActRequest = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("invalid saved request {}: {error}", path.display()))?;
+        if document.name == "coherent-act" {
+            coherent = Some(CoherentActTemplate::from_request(request)?);
+        }
+        documents.push(file_identity_from_bytes(&document.name, &path, &bytes)?);
+    }
+    let identity = SavedCorpusIdentity {
+        schema_major: manifest.schema_major,
+        deferred: manifest.deferred,
+        manifest_sha256: crate::digest::sha256_bytes(&manifest_bytes)?,
+        documents,
+    };
+    Ok((
+        identity,
+        coherent.ok_or("saved corpus lacks a coherent Act request")?,
+    ))
+}
+
+fn read_corpus_file(path: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let file_error = |error| format!("reading saved corpus file {}: {error}", path.display());
+    let metadata = fs::symlink_metadata(path).map_err(file_error)?;
+    if !metadata.is_file() {
+        return Err(format!("saved corpus file {} is not a regular file", path.display()).into());
+    }
+    Ok(fs::read(path).map_err(file_error)?)
+}
+
+fn campaign_identity(
+    options: &Options,
+    saved_corpus: SavedCorpusIdentity,
+) -> Result<CampaignIdentity, Box<dyn std::error::Error>> {
     let mut files = vec![
         file_identity("waldod", &options.waldod)?,
         file_identity("waldo-mcp", &options.mcp)?,
@@ -1425,20 +1574,23 @@ fn campaign_identity(options: &Options) -> Result<CampaignIdentity, Box<dyn std:
         source_tree_clean: git_output(&["status", "--porcelain"])?.is_empty(),
         seed: options.seed,
         files,
-        saved_corpus: SavedCorpusIdentity {
-            schema_major: manifest.schema_major,
-            deferred: manifest.deferred,
-            manifest_sha256: crate::digest::sha256_bytes(&fs::read(&manifest_path)?)?,
-            documents,
-        },
+        saved_corpus,
     })
 }
 
 fn file_identity(name: &str, path: &Path) -> Result<FileIdentity, Box<dyn std::error::Error>> {
+    file_identity_from_bytes(name, path, &fs::read(path)?)
+}
+
+fn file_identity_from_bytes(
+    name: &str,
+    path: &Path,
+    bytes: &[u8],
+) -> Result<FileIdentity, Box<dyn std::error::Error>> {
     Ok(FileIdentity {
         name: name.to_owned(),
         path: path.display().to_string(),
-        sha256: crate::digest::sha256_bytes(&fs::read(path)?)?,
+        sha256: crate::digest::sha256_bytes(bytes)?,
     })
 }
 
@@ -1566,6 +1718,63 @@ fn wait_command() -> Command {
 #[cfg(test)]
 #[path = "tests/sleep_defaults.rs"]
 mod sleep_defaults;
+
+#[cfg(test)]
+mod corpus_tests {
+    use super::*;
+
+    #[test]
+    fn supplied_corpus_requires_the_settled_documents_and_coherent_action_order() {
+        let shipped = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("corpus")
+            .join(saved_corpus_directory_name());
+        let corpus = PrivateRoot::create_scratch("campaign-corpus").unwrap();
+        for entry in fs::read_dir(shipped).unwrap() {
+            let entry = entry.unwrap();
+            fs::copy(entry.path(), corpus.path().join(entry.file_name())).unwrap();
+        }
+        let (identity, _) = load_saved_corpus(corpus.path()).unwrap();
+        assert_eq!(identity.documents.len(), CORPUS_ACT_DOCUMENTS.len() + 1);
+        let manifest_path = corpus.path().join("manifest.json");
+        let manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        let check = |document: &str, content: &Value, reason: &str| {
+            corpus.write_json(document, content).unwrap();
+            let error = load_saved_corpus(corpus.path())
+                .err()
+                .expect("accepted invalid corpus");
+            assert!(error.to_string().contains(reason), "{error}");
+        };
+
+        let mut invalid = manifest.clone();
+        invalid["documents"].as_array_mut().unwrap().pop();
+        check("manifest.json", &invalid, "is missing requests");
+        let mut invalid = manifest.clone();
+        invalid["documents"][1] = invalid["documents"][0].clone();
+        check("manifest.json", &invalid, "duplicate saved request");
+        let mut invalid = manifest.clone();
+        invalid["documents"][0]["file"] = "../pointer.json".into();
+        check("manifest.json", &invalid, "invalid file name");
+        corpus.write_json("manifest.json", &manifest).unwrap();
+
+        let template_path = corpus.path().join("coherent-act.json");
+        let template: Value = serde_json::from_slice(&fs::read(&template_path).unwrap()).unwrap();
+        let mut invalid = template.clone();
+        invalid["actions"].as_array_mut().unwrap().pop();
+        check(
+            "coherent-act.json",
+            &invalid,
+            "must contain drag, click, move",
+        );
+        let mut invalid = template;
+        invalid["actions"][4]["predicate"] = json!({"type": "frame_changed", "from": 0});
+        check("coherent-act.json", &invalid, "process-exit wait");
+        check(
+            "coherent-act.json",
+            &json!({"actions": []}),
+            "invalid saved request",
+        );
+    }
+}
 
 #[cfg(test)]
 mod targeting_tests {

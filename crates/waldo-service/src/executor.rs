@@ -681,14 +681,14 @@ impl<C: PasteClipboard, K: PasteKeyboard> ActionExecutor for DesktopActionExecut
         }
     }
 
-    fn execute_grounded_niri(
+    fn execute_with_recheck(
         &self,
         action: &Action,
+        recheck: &dyn Fn() -> Result<(), ActionExecutionFailure>,
         cancellation: &ExecutionToken,
-        revalidate: &dyn Fn() -> Result<(), ActionExecutionFailure>,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
         self.niri
-            .execute_grounded_niri(action, cancellation, revalidate)
+            .execute_with_recheck(action, recheck, cancellation)
     }
 
     fn supports(&self, route: ActionRoute) -> bool {

@@ -445,9 +445,19 @@ impl PrivateDesktop {
 
     /// Asks the compositor to exit while its off-screen display is still
     /// available, then stops the desktop's process scope and cleans up its
-    /// files. Returns a payload-free reason when cleanup is incomplete.
+    /// files. Returns a payload-free reason when something of the desktop
+    /// is left behind. A supervisor that failed behind a desktop that was
+    /// then ended in full leaves nothing, so it is written to standard
+    /// error and the desktop is reported as ended.
     pub fn end(self) -> Option<String> {
-        self.runtime.end().problems()
+        let ending = self.runtime.end();
+        let limitation = ending.cleanup_limitation();
+        if limitation.is_none()
+            && let Some(problems) = ending.problems()
+        {
+            eprintln!("Waldo private desktop ended in full after: {problems}");
+        }
+        limitation
     }
 }
 

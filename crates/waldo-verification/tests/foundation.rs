@@ -1,4 +1,4 @@
-use std::os::unix::fs::PermissionsExt;
+use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
 use waldo_verification::{
     AdmissionOutcome, BinaryIdentity, BoundaryTargets, CONFORMANCE_SCHEMA_VERSION, CampaignCell,
@@ -62,6 +62,43 @@ fn valid_record() -> RunRecord {
             redacted: Vec::new(),
         },
     }
+}
+
+#[test]
+fn validate_record_checks_relative_evidence_files_and_digests() {
+    let root = PrivateRoot::create_scratch("validate-record").unwrap();
+    let mut record = valid_record();
+    record.evidence[0].location = "topology.json".to_owned();
+    record.evidence[0].digest = Some(digest(
+        "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855",
+    ));
+    let run = |record: &RunRecord| {
+        let record_path = root.write_json("record.json", record).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_waldo-verification"))
+            .arg("validate-record")
+            .arg(record_path)
+            .output()
+            .unwrap()
+    };
+    let path = root.path().join("topology.json");
+    fs::write(&path, "").unwrap();
+    let result = run(&record);
+    assert!(result.status.success(), "{:?}", result);
+    fs::write(&path, "changed").unwrap();
+    let result = run(&record);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("has SHA-256"));
+
+    record.evidence[0].digest = None;
+    assert!(run(&record).status.success());
+    fs::remove_file(&path).unwrap();
+    let result = run(&record);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("topology.json"));
+    fs::create_dir(&path).unwrap();
+    let result = run(&record);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("not a regular file"));
 }
 
 #[test]

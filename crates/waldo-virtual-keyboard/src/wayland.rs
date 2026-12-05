@@ -417,7 +417,11 @@ mod tests {
             ScriptedCompositor::pair(Duration::from_secs(5)).unwrap();
         let (finished, hold_open) = std::sync::mpsc::channel::<()>();
         let started = Instant::now();
-        let deadline = started + Duration::from_secs(1);
+        let deadline = started + Duration::from_secs(2);
+        // Late, so that a later stage given a deadline of its own would end
+        // no sooner than three seconds in, and early enough that a peer
+        // thread started late still answers within the deadline.
+        let answer_at = started + Duration::from_secs(1);
         let peer = std::thread::spawn(move || {
             let registry = compositor.read_until_sync().unwrap();
             let id = registry.registry().unwrap();
@@ -425,9 +429,7 @@ mod tests {
                 .global(id, 1, "zwp_virtual_keyboard_manager_v1", 1)
                 .unwrap();
             compositor.global(id, 2, "wl_seat", 7).unwrap();
-            // Late, so that a later stage given a deadline of its own
-            // would outlast the set-up's.
-            std::thread::sleep(Duration::from_millis(700));
+            std::thread::sleep(answer_at.saturating_duration_since(Instant::now()));
             compositor.done(&registry).unwrap();
             if answered >= 2 {
                 let bound = compositor.read_until_sync().unwrap();
@@ -459,7 +461,7 @@ mod tests {
                 "{error:?}"
             );
             assert!(
-                took < std::time::Duration::from_millis(1400),
+                took < std::time::Duration::from_millis(2500),
                 "{stage} took {took:?}"
             );
         }

@@ -1275,6 +1275,7 @@ name = "waldo-niri"
 version = "0.1.0"
 dependencies = [
  "niri-ipc",
+ "nix",
  "serde_json",
  "waldo-action",
  "waldo-controller",
