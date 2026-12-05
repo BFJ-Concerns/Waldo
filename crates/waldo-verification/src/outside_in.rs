@@ -1677,6 +1677,8 @@ fn stop_and_record(
     Ok(verdict.is_ok())
 }
 
+pub(crate) const POST_STOP_HEALTH_REPLY: &str = "post-stop-health.json";
+
 fn service_health_check(
     mcp: &mut McpClient,
     directory: &Path,
@@ -1687,7 +1689,7 @@ fn service_health_check(
         Duration::from_secs(5),
     )?;
     if let Some(response) = &response {
-        write_json(directory.join("post-stop-health.json"), response)?;
+        write_json(directory.join(POST_STOP_HEALTH_REPLY), response)?;
     }
     Ok(response
         .as_ref()

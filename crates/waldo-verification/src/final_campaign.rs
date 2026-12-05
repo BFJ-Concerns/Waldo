@@ -581,6 +581,10 @@ fn verdict(record: &FinalCampaignRecord, failed: bool, problems: &[&str]) -> Str
     text
 }
 
+fn legacy_evidence_directory(name: &str) -> String {
+    format!("legacy/{name}")
+}
+
 fn run_legacy_circuits(
     options: &Options,
     evidence: &PrivateRoot,
@@ -620,7 +624,7 @@ fn run_legacy_circuits(
             cells.push(cell);
             continue;
         }
-        let relative = format!("legacy/{name}");
+        let relative = legacy_evidence_directory(name);
         let run_options = outside_in::Options {
             evidence_directory: options.evidence_directory.join(&relative),
             waldod: options.waldod.clone(),
@@ -1790,7 +1794,8 @@ pub(crate) fn link_failed_cell_replies(
             id => id
                 .strip_prefix("toolkit-")
                 .and_then(|name| name.strip_suffix("-journey"))
-                .map(|name| format!("toolkits/{name}")),
+                .map(|name| format!("toolkits/{name}"))
+                .or_else(|| id.strip_prefix("legacy-").map(legacy_evidence_directory)),
         };
         if let Some(directory) = directory {
             let mut replies = Vec::new();
@@ -1815,11 +1820,16 @@ fn retained_replies(
     };
     for entry in entries {
         let entry = entry?;
-        let relative = directory.join(entry.file_name());
+        let name = entry.file_name();
+        let relative = directory.join(&name);
         let kind = entry.file_type()?;
         if kind.is_dir() {
             retained_replies(root, &relative, replies)?;
-        } else if kind.is_file() && path_text(&relative)?.ends_with("-response.json") {
+        } else if kind.is_file()
+            && name.to_str().is_some_and(|name| {
+                name.ends_with("-response.json") || name == outside_in::POST_STOP_HEALTH_REPLY
+            })
+        {
             replies.push(path_text(&relative)?.to_owned());
         }
     }
@@ -2244,6 +2254,33 @@ mod targeting_tests {
         cell.evidence.clear();
         super::link_failed_cell_replies(root.path(), std::slice::from_mut(&mut cell)).unwrap();
         assert_eq!(cell.evidence, [reply]);
+        verify_evidence_pointers(root.path(), &[cell]).unwrap();
+    }
+
+    #[test]
+    fn a_failed_legacy_cell_links_its_nested_replies() {
+        let root = PrivateRoot::create_scratch("legacy-cell-replies").unwrap();
+        let failure = "failures/legacy-coordinate-completion.json";
+        let act = "legacy/coordinate-completion/delayed/act-response.json";
+        let observe = "legacy/coordinate-completion/delayed/observe-response.json";
+        let health = "legacy/coordinate-completion/transparent-interception/post-stop-health.json";
+        for path in [
+            failure,
+            act,
+            observe,
+            health,
+            "legacy/coordinate-completion/delayed/observe-request.json",
+            "legacy/accessibility/accessibility/invoke-response.json",
+        ] {
+            root.write_json(path, &serde_json::json!({})).unwrap();
+        }
+        let mut cell = super::coherent_act_candidate(None);
+        cell.id = "legacy-coordinate-completion".to_owned();
+        cell.outcome = CampaignOutcome::Failed;
+        cell.evidence = vec![failure.to_owned()];
+
+        super::link_failed_cell_replies(root.path(), std::slice::from_mut(&mut cell)).unwrap();
+        assert_eq!(cell.evidence, [failure, act, observe, health]);
         verify_evidence_pointers(root.path(), &[cell]).unwrap();
     }
 
