@@ -65,6 +65,8 @@ pub(crate) struct WaylandState {
     has_keyboard: bool,
     /// The most recent keymap the seat reported, not yet taken.
     pending_keymap: Option<Result<String, ProtocolError>>,
+    #[cfg(test)]
+    injected_keymap: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl Device {
@@ -177,6 +179,10 @@ impl Device {
             .map_err(|error| {
                 ProtocolError::backend_failure(format!("dispatch Wayland events: {error}"), true)
             })?;
+        #[cfg(test)]
+        if let Some(text) = self.state.injected_keymap.lock().unwrap().take() {
+            self.state.pending_keymap = Some(Ok(text));
+        }
         Ok(self.state.pending_keymap.take())
     }
 
@@ -193,8 +199,9 @@ impl Device {
     }
 
     #[cfg(test)]
-    pub(crate) fn queue_keymap_for_test(&mut self, text: String) {
-        self.state.pending_keymap = Some(Ok(text));
+    pub(crate) fn keymap_injector_for_test(&self) -> impl Fn(String) + use<> {
+        let pending = self.state.injected_keymap.clone();
+        move |text| *pending.lock().unwrap() = Some(text)
     }
 
     #[cfg(test)]

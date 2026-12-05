@@ -74,7 +74,7 @@ pub(crate) async fn read_place(
     })
 }
 
-pub(crate) async fn require_focus(
+async fn require_focus(
     connection: &Connection,
     element: &ObservedElement,
 ) -> Result<(), PlaceUnread> {
