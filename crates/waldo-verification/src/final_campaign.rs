@@ -253,6 +253,7 @@ pub(crate) struct LogicalTargets {
 #[derive(Debug)]
 struct FixtureSegmentEvidence {
     state: FixtureState,
+    explicit_keys_seen: bool,
     event_count: usize,
     /// Every Act in the segment returned one executed receipt per action,
     /// in action order.
@@ -335,8 +336,7 @@ pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error:
                     && (!requires_scroll(spec)
                         || (segment.state.counters.horizontal_scrolls >= 1
                             && segment.state.counters.vertical_scrolls >= 1))
-                    && segment.state.counters.key_presses >= 2
-                    && segment.state.counters.key_releases >= 2
+                    && segment.explicit_keys_seen
                     && segment.state.text_length > 0
                     && segment.event_count >= 16
                     && segment.receipts_complete
@@ -356,8 +356,13 @@ pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error:
                     CampaignOutcome::Failed
                 };
                 cell.reason = (!passed).then(|| {
-                    "one or more action families lacked distinctive application/compositor evidence"
-                        .to_owned()
+                    if segment.explicit_keys_seen {
+                        "one or more action families lacked distinctive application/compositor evidence"
+                            .to_owned()
+                    } else {
+                        "the entry journal did not show the explicit key press, release and chord in order"
+                            .to_owned()
+                    }
                 });
                 cell.evidence = evidence_paths;
             }
@@ -380,7 +385,7 @@ pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error:
     cells.push(mixed_cell);
 
     let (coherent_cell, coherent_act, coherent_fixture_removed) =
-        coherent_act_cell(&options, &mut harness, gtk, &coherent_template)?;
+        coherent_act_cell(&options, &mut harness, gtk, &coherent_template);
     fixture_processes_removed &= coherent_fixture_removed;
     cells.push(coherent_cell);
 
@@ -673,6 +678,54 @@ fn run_fixture_segment(
     })
 }
 
+// These non-printing keys cannot be produced by the text action.
+const JOURNEY_KEY: &str = "F6";
+const JOURNEY_CHORD_KEY: &str = "F7";
+
+fn explicit_keys_seen(events: &[FixtureEvent]) -> Result<bool, Box<dyn std::error::Error>> {
+    let digest = |key: &str| crate::digest::sha256_bytes(key.as_bytes());
+    let key = digest(JOURNEY_KEY)?;
+    let chord_key = digest(JOURNEY_CHORD_KEY)?;
+    let control = [
+        digest("Control")?,
+        digest("Control_L")?,
+        digest("Control_R")?,
+    ];
+    let unmodified: &[&str] = &[];
+    let with_control: &[&str] = &["control"];
+    let expected = [
+        ("key_pressed", std::slice::from_ref(&key), Some(unmodified)),
+        ("key_released", std::slice::from_ref(&key), Some(unmodified)),
+        ("key_pressed", &control, None),
+        (
+            "key_pressed",
+            std::slice::from_ref(&chord_key),
+            Some(with_control),
+        ),
+        (
+            "key_released",
+            std::slice::from_ref(&chord_key),
+            Some(with_control),
+        ),
+        ("key_released", &control, None),
+    ];
+    let mut keys = events.iter().filter(|event| {
+        event.control == "text-entry"
+            && matches!(event.kind.as_str(), "key_pressed" | "key_released")
+    });
+    Ok(expected.into_iter().all(|(kind, digests, modifier)| {
+        keys.next().is_some_and(|event| {
+            event.kind == kind
+                && event
+                    .logical_key_sha256
+                    .as_ref()
+                    .is_some_and(|sha| digests.contains(sha))
+                // Toolkits disagree on modifier state on Control's own transition.
+                && modifier.is_none_or(|names| event.modifiers == names)
+        })
+    }))
+}
+
 fn run_fixture_checks(
     harness: &mut RuntimeHarness,
     spec: FixtureSpec,
@@ -708,9 +761,9 @@ fn run_fixture_checks(
             {"type": "pointer_path", "points": [point(targets.drag_to), point(targets.centre)], "duration_ms": 120},
             {"type": "scroll", "delta": {"x": 5.0, "y": 7.0}},
             {"type": "pointer_click", "position": point(targets.entry), "button": "primary", "count": 1},
-            {"type": "key", "key": "a", "state": "pressed"},
-            {"type": "key", "key": "a", "state": "released"},
-            {"type": "key_chord", "keys": ["ctrl", "a"]},
+            {"type": "key", "key": JOURNEY_KEY, "state": "pressed"},
+            {"type": "key", "key": JOURNEY_KEY, "state": "released"},
+            {"type": "key_chord", "keys": ["ctrl", JOURNEY_CHORD_KEY]},
             {"type": "text", "text": marker, "route": "virtual_keyboard"}
         ],
         "verification": []
@@ -718,6 +771,7 @@ fn run_fixture_checks(
     harness
         .evidence()
         .write_json(format!("toolkits/{}/request.json", spec.name), &request)?;
+    let prior_events = complete_fixture_events(&fs::read_to_string(&paths.events)?)?.len();
     let response = harness
         .mcp
         .call_with_timeout(
@@ -726,12 +780,8 @@ fn run_fixture_checks(
             Duration::from_secs(45),
         )?
         .ok_or("toolkit Act exceeded the 45-second campaign limit")?;
+    write_redacted_response(directory.join("act-response.json"), &response)?;
     let final_observation = parse_observation(&response, &directory, "act-result")?;
-    write_redacted_response(
-        directory.join("act-response.json"),
-        &response,
-        &final_observation,
-    )?;
     let (window_response, workspace_response) = run_compositor_actions(
         &mut harness.mcp,
         &directory,
@@ -758,8 +808,12 @@ fn run_fixture_checks(
         .evidence()
         .write_json(format!("toolkits/{}/events.json", spec.name), &events)?;
     let (window_focused, workspace_focused) = final_compositor_state(window_id, workspace_id)?;
+    let act_events = events
+        .get(prior_events..)
+        .ok_or("fixture event journal shrank during the toolkit Act")?;
     Ok(FixtureSegmentEvidence {
         state,
+        explicit_keys_seen: explicit_keys_seen(act_events)?,
         event_count: events.len(),
         receipts_complete: receipts_executed_in_order(
             &response,
@@ -796,12 +850,11 @@ fn run_compositor_actions(
             Duration::from_secs(30),
         )?
         .ok_or("window-focus Act exceeded the 30-second campaign limit")?;
-    let window_observation = parse_observation(&window_response, directory, "window-focus")?;
     write_redacted_response(
         directory.join("window-focus-response.json"),
         &window_response,
-        &window_observation,
     )?;
+    let window_observation = parse_observation(&window_response, directory, "window-focus")?;
     let workspace_response = mcp
         .call_with_timeout(
             "tools/call",
@@ -820,13 +873,11 @@ fn run_compositor_actions(
             Duration::from_secs(30),
         )?
         .ok_or("workspace-focus Act exceeded the 30-second campaign limit")?;
-    let workspace_observation =
-        parse_observation(&workspace_response, directory, "workspace-focus")?;
     write_redacted_response(
         directory.join("workspace-focus-response.json"),
         &workspace_response,
-        &workspace_observation,
     )?;
+    parse_observation(&workspace_response, directory, "workspace-focus")?;
     Ok((window_response, workspace_response))
 }
 
@@ -909,10 +960,10 @@ fn coherent_act_cell(
     harness: &mut RuntimeHarness,
     gtk: Option<&toolkit_preflight::ToolkitPreflight>,
     template: &CoherentActTemplate,
-) -> Result<(CampaignCell, Option<CoherentActEvidence>, bool), Box<dyn std::error::Error>> {
-    let mut cell = coherent_act_candidate(gtk);
+) -> (CampaignCell, Option<CoherentActEvidence>, bool) {
+    let cell = coherent_act_candidate(gtk);
     if cell.reason.is_some() {
-        return Ok((cell, None, true));
+        return (cell, None, true);
     }
 
     let spec = SPECS
@@ -920,34 +971,45 @@ fn coherent_act_cell(
         .find(|spec| spec.toolkit == FixtureToolkit::Gtk)
         .expect("the coherent Act has a GTK fixture");
     let seed = options.seed.wrapping_add(0x2000);
-    let paths = fixture_paths(harness.scratch(), "coherent", spec.name)?;
     let mut fixture_removed = true;
-    let result = launch_fixture(options, spec, seed, &paths, harness.evidence(), "coherent")
-        .and_then(|mut fixture| {
-            let pid = fixture.0.id();
-            let mut result = run_coherent_act(harness, seed, &paths, template);
-            let termination = fixture.terminate_checked();
-            fixture_removed =
-                termination.is_ok() && !Path::new("/proc").join(pid.to_string()).exists();
-            if let Ok(evidence) = &mut result {
-                evidence.fixture_process_removed = fixture_removed;
-            }
-            if let Err(error) = termination {
-                let error = match result {
-                    Ok(_) => format!("could not terminate the coherent Act fixture: {error}"),
-                    Err(run) => {
-                        format!("{run}; could not terminate the coherent Act fixture: {error}")
-                    }
-                };
-                return Err(error.into());
-            }
-            result
-        });
+    let mut paths = None;
+    let result = (|| {
+        let prepared = fixture_paths(harness.scratch(), "coherent", spec.name)?;
+        let paths = paths.insert(prepared);
+        let mut fixture =
+            launch_fixture(options, spec, seed, paths, harness.evidence(), "coherent")?;
+        let result = run_coherent_act(harness, seed, paths, template);
+        let mut evidence =
+            outside_in::after_checks(result, "terminating the coherent Act fixture", || {
+                let termination = fixture.terminate_checked();
+                fixture_removed = termination.is_ok();
+                termination.map_err(Into::into)
+            })?;
+        evidence.fixture_process_removed = fixture_removed;
+        Ok(evidence)
+    })();
+    let (cell, evidence) = record_coherent_act(cell, harness.evidence(), paths.as_ref(), result);
+    (cell, evidence, fixture_removed)
+}
+
+fn record_coherent_act(
+    mut cell: CampaignCell,
+    root: &PrivateRoot,
+    paths: Option<&FixturePaths>,
+    result: Result<CoherentActEvidence, Box<dyn std::error::Error>>,
+) -> (CampaignCell, Option<CoherentActEvidence>) {
+    const RESULT: &str = "coherent-act/result.json";
+    const ORACLE: [&str; 3] = [
+        "coherent-act/final-state.json",
+        "coherent-act/events.json",
+        "coherent-act/act-response.json",
+    ];
+    let result = result.and_then(|evidence| {
+        root.write_json(RESULT, &evidence)?;
+        Ok(evidence)
+    });
     match result {
         Ok(evidence) => {
-            harness
-                .evidence()
-                .write_json("coherent-act/result.json", &evidence)?;
             let passed = coherent_act_verdict(&evidence);
             cell.outcome = if passed {
                 CampaignOutcome::Passed
@@ -957,31 +1019,46 @@ fn coherent_act_cell(
             cell.reason = (!passed).then(|| {
                 "the coherent Act lacked final-consumer or fixture-cleanup evidence".to_owned()
             });
-            cell.evidence.extend([
-                evidence.saved_document.clone(),
-                "coherent-act/final-state.json".to_owned(),
-                "coherent-act/events.json".to_owned(),
-                "coherent-act/act-response.json".to_owned(),
-                "coherent-act/result.json".to_owned(),
-            ]);
-            Ok((cell, Some(evidence), fixture_removed))
+            cell.evidence.push(evidence.saved_document.clone());
+            cell.evidence.push(RESULT.to_owned());
+            cell.evidence.extend(ORACLE.map(str::to_owned));
+            (cell, Some(evidence))
         }
         Err(error) => {
-            let reason = error.to_string();
-            retain_failed_fixture_oracle(harness.evidence(), "coherent-act", &paths, &reason)?;
+            let mut reason = error.to_string();
+            const FAILURE: &str = "failures/coherent-act-oracle.json";
+            let retained = match paths {
+                Some(paths) => retain_failed_fixture_oracle(root, "coherent-act", paths, &reason),
+                None => root
+                    .write_json(FAILURE, &json!({"error": reason}))
+                    .map(|_| ())
+                    .map_err(Into::into),
+            };
+            match retained {
+                Ok(()) => cell.evidence.push(FAILURE.to_owned()),
+                Err(error) => {
+                    reason = format!("{reason}; retaining the fixture oracle also failed: {error}")
+                }
+            }
             cell.outcome = CampaignOutcome::Failed;
             cell.reason = Some(reason);
-            cell.evidence
-                .push("failures/coherent-act-oracle.json".to_owned());
-            if options
-                .evidence_directory
-                .join("coherent-act/final-state.json")
-                .is_file()
-            {
+            cell.evidence.extend(
+                ORACLE
+                    .into_iter()
+                    .filter(|path| {
+                        root.path()
+                            .join(path)
+                            .symlink_metadata()
+                            .is_ok_and(|metadata| metadata.is_file())
+                    })
+                    .map(str::to_owned),
+            );
+            if cell.evidence.is_empty() {
+                // Admission is recorded even where the circuit could not write its own evidence.
                 cell.evidence
-                    .push("coherent-act/final-state.json".to_owned());
+                    .push("admission/toolkits/gtk/result.json".to_owned());
             }
-            Ok((cell, None, fixture_removed))
+            (cell, None)
         }
     }
 }
@@ -1009,33 +1086,42 @@ fn run_coherent_act(
     let mut wait_process = wait_command().spawn()?;
     let wait_pid = wait_process.id();
     let wait_reaper = thread::spawn(move || wait_process.wait());
-    let request = template.request(&observation, targets, wait_pid)?;
-    let saved_document = format!(
-        "saved/{}/coherent-act-exact.json",
-        saved_corpus_directory_name()
-    );
-    let saved_path = harness.evidence().write_json(&saved_document, &request)?;
-    let saved_document_sha256 = crate::digest::sha256_bytes(&fs::read(&saved_path)?)?;
-
-    let prior_events = complete_fixture_events(&fs::read_to_string(&paths.events)?)?.len();
-    let response = harness
-        .mcp
-        .call_with_timeout(
-            "tools/call",
-            json!({"name": "act", "arguments": request}),
-            Duration::from_secs(45),
-        )?
-        .ok_or("coherent Act exceeded the 45-second campaign limit")?;
+    let sent = (|| {
+        let request = template.request(&observation, targets, wait_pid)?;
+        let saved_document = format!(
+            "saved/{}/coherent-act-exact.json",
+            saved_corpus_directory_name()
+        );
+        let saved_path = harness.evidence().write_json(&saved_document, &request)?;
+        let saved_document_sha256 = crate::digest::sha256_bytes(&fs::read(&saved_path)?)?;
+        let prior_events = complete_fixture_events(&fs::read_to_string(&paths.events)?)?.len();
+        let response = harness
+            .mcp
+            .call_with_timeout(
+                "tools/call",
+                json!({"name": "act", "arguments": request}),
+                Duration::from_secs(45),
+            )?
+            .ok_or("coherent Act exceeded the 45-second campaign limit")?;
+        write_redacted_response(directory.join("act-response.json"), &response)?;
+        Ok((
+            response,
+            saved_document,
+            saved_document_sha256,
+            prior_events,
+        ))
+    })();
+    let (response, saved_document, saved_document_sha256, prior_events) =
+        outside_in::after_checks(sent, "reaping the coherent Act wait process", || {
+            let status = wait_reaper
+                .join()
+                .map_err(|_| "wait-process reaper thread panicked")??;
+            if !status.success() {
+                return Err(format!("coherent Act wait process exited with {status}").into());
+            }
+            Ok(())
+        })?;
     let final_observation = parse_observation(&response, &directory, "act-result")?;
-    write_redacted_response(
-        directory.join("act-response.json"),
-        &response,
-        &final_observation,
-    )?;
-    let wait_process_exited = wait_reaper
-        .join()
-        .map_err(|_| "wait-process reaper thread panicked")??
-        .success();
     let text_digest = crate::digest::sha256_bytes(template.text.as_bytes())?;
     let state = wait_for_fixture_state(&paths.state, |state| {
         state.text_sha256.as_deref() == Some(text_digest.as_str())
@@ -1045,8 +1131,12 @@ fn run_coherent_act(
     harness
         .evidence()
         .write_json("coherent-act/final-state.json", &state)?;
-    let (events, pointer_move_distinctive) =
-        wait_for_coherent_move(&paths.events, prior_events, targets)?;
+    let mut events = complete_fixture_events(&fs::read_to_string(&paths.events)?)?;
+    if events.len() < prior_events {
+        return Err("GTK fixture event journal shrank during the coherent Act".into());
+    }
+    let events = events.split_off(prior_events);
+    let pointer_move_distinctive = standalone_move_seen(&events, targets);
     harness
         .evidence()
         .write_json("coherent-act/events.json", &events)?;
@@ -1060,8 +1150,7 @@ fn run_coherent_act(
         text_distinctive: state.text_sha256.as_deref() == Some(text_digest.as_str()),
         // The Wait's own receipt must report its predicate met; the
         // verifier reaping the process proves only that it exited at all.
-        wait_process_exited: wait_process_exited
-            && receipt(&response, 4)["predicate_result"] == true,
+        wait_process_exited: receipt(&response, 4)["predicate_result"] == true,
         // The explicit Capture has its own screencopy receipt, apart from
         // the observation every Act returns.
         capture_returned: receipt(&response, 5)["route"] == "screencopy"
@@ -1072,25 +1161,6 @@ fn run_coherent_act(
         final_image_sha256: final_observation.image_digest().to_owned(),
         fixture_process_removed: false,
     })
-}
-
-fn wait_for_coherent_move(
-    path: &Path,
-    prior_events: usize,
-    targets: LogicalTargets,
-) -> Result<(Vec<FixtureEvent>, bool), Box<dyn std::error::Error>> {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let mut events = complete_fixture_events(&fs::read_to_string(path)?)?;
-        if events.len() < prior_events {
-            return Err("GTK fixture event journal shrank during the coherent Act".into());
-        }
-        let seen = standalone_move_seen(&events[prior_events..], targets);
-        if seen || Instant::now() >= deadline {
-            return Ok((events.split_off(prior_events), seen));
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
 }
 
 /// GTK's journal uses the painted region as its origin, as do the
@@ -1109,11 +1179,15 @@ fn standalone_move_seen(events: &[FixtureEvent], targets: LogicalTargets) -> boo
         .is_some_and(|press| near(press, targets.drag_from));
     drag_started_at_target
         && events.any(|event| event.control == "text-entry" && event.kind == "pointer_pressed")
-        && events.any(|event| {
-            event.control == "interaction-surface"
-                && matches!(event.kind.as_str(), "pointer_entered" | "pointer_moved")
-                && near(event, targets.boundary_a)
-        })
+        && events
+            .rfind(|event| {
+                event.control == "interaction-surface"
+                    && matches!(
+                        event.kind.as_str(),
+                        "pointer_entered" | "pointer_moved" | "pointer_left"
+                    )
+            })
+            .is_some_and(|event| near(event, targets.boundary_a))
 }
 
 pub(crate) struct FixturePaths {
@@ -1759,6 +1833,7 @@ mod corpus_tests {
         let (identity, template) = load_saved_corpus(corpus.path()).unwrap();
         let mut observation =
             ToolObservation::of_image(image::RgbaImage::new(1, 1), (0.0, 0.0), (1.0, 1.0));
+        observation.id = 74;
         observation.source = json!({"type": "output", "output_id": "TEST"});
         let targets = LogicalTargets {
             centre: (21.0, 22.0),
@@ -1772,8 +1847,9 @@ mod corpus_tests {
         };
         let request =
             serde_json::to_value(template.request(&observation, targets, 1234).unwrap()).unwrap();
-        assert_eq!(request["observation_id"], json!(1));
+        assert_eq!(request["observation_id"], json!(74));
         assert_eq!(request["actions"][0]["from"], json!({"x": 31.0, "y": 32.0}));
+        assert_eq!(request["actions"][0]["to"], json!({"x": 41.0, "y": 42.0}));
         assert_eq!(
             request["actions"][1]["position"],
             json!({"x": 51.0, "y": 52.0})
@@ -1855,13 +1931,14 @@ mod targeting_tests {
     use image::{Rgba, RgbaImage};
 
     use waldo_verification::{
-        CONFORMANCE_SCHEMA_VERSION, DisplayRoute, FixtureEvent, FixtureTargetGeometry,
-        FixtureTargetRect, FixtureToolkit,
+        CONFORMANCE_SCHEMA_VERSION, CampaignOutcome, DisplayRoute, FixtureEvent,
+        FixtureTargetGeometry, FixtureTargetRect, FixtureToolkit, PrivateRoot,
     };
 
     use super::{
-        CoherentActEvidence, coherent_act_candidate, coherent_act_verdict, standalone_move_seen,
-        surface_region, targets,
+        CoherentActEvidence, coherent_act_candidate, coherent_act_verdict, explicit_keys_seen,
+        record_coherent_act, standalone_move_seen, surface_region, targets,
+        verify_evidence_pointers,
     };
     use crate::outside_in::ToolObservation;
 
@@ -1885,6 +1962,30 @@ mod targeting_tests {
             }
         }
         ToolObservation::of_image(image, (1000.0, 500.0), (600.0, 400.0))
+    }
+
+    fn event(kind: &str, control: &str, x: Option<f64>, y: Option<f64>) -> FixtureEvent {
+        FixtureEvent {
+            schema_version: CONFORMANCE_SCHEMA_VERSION,
+            fixture_version: "test".to_owned(),
+            toolkit: FixtureToolkit::Gtk,
+            display_route: DisplayRoute::NativeWayland,
+            seed: 0,
+            sequence: 0,
+            recorded_at_unix_ns: 0,
+            kind: kind.to_owned(),
+            control: control.to_owned(),
+            x,
+            y,
+            button: None,
+            horizontal_delta: None,
+            vertical_delta: None,
+            physical_key: None,
+            logical_key_sha256: None,
+            modifiers: Vec::new(),
+            text_length: None,
+            text_sha256: None,
+        }
     }
 
     #[test]
@@ -1915,27 +2016,6 @@ mod targeting_tests {
             entry: rect(10.0, 120.0, 200.0, 30.0),
         };
         let planned = targets(&observation, region, &geometry).unwrap();
-        let event = |kind: &str, control: &str, x, y| FixtureEvent {
-            schema_version: CONFORMANCE_SCHEMA_VERSION,
-            fixture_version: "test".to_owned(),
-            toolkit: FixtureToolkit::Gtk,
-            display_route: DisplayRoute::NativeWayland,
-            seed: 0,
-            sequence: 0,
-            recorded_at_unix_ns: 0,
-            kind: kind.to_owned(),
-            control: control.to_owned(),
-            x,
-            y,
-            button: None,
-            horizontal_delta: None,
-            vertical_delta: None,
-            physical_key: None,
-            logical_key_sha256: None,
-            modifiers: Vec::new(),
-            text_length: None,
-            text_sha256: None,
-        };
         let surface = "interaction-surface";
         let mut journal = vec![
             event("pointer_pressed", surface, Some(66.0), Some(49.0)),
@@ -1958,9 +2038,54 @@ mod targeting_tests {
         journal.last_mut().unwrap().y = Some(10.0);
         assert!(!standalone_move_seen(&journal, planned));
 
-        // A common translation of both the drag and the move is still a miss.
+        journal.last_mut().unwrap().y = Some(5.0);
+        assert!(standalone_move_seen(&journal, planned));
+        // The target crossing remains in the journal when the pointer ends elsewhere.
+        journal.push(event("pointer_moved", surface, Some(10.0), Some(5.0)));
+        assert!(!standalone_move_seen(&journal, planned));
+        journal.pop();
+        journal.push(event("pointer_left", surface, None, None));
+        assert!(!standalone_move_seen(&journal, planned));
+        journal.pop();
+
+        // A displaced drag fails even though the final move is in place.
         journal[0].y = Some(54.0);
         assert!(!standalone_move_seen(&journal, planned));
+    }
+
+    #[test]
+    fn text_events_cannot_replace_any_explicit_key_transition() {
+        let key = |kind, name: &str, modifiers: &[&str]| {
+            let mut event = event(kind, "text-entry", None, None);
+            event.logical_key_sha256 = Some(crate::digest::sha256_bytes(name.as_bytes()).unwrap());
+            event.modifiers = modifiers
+                .iter()
+                .map(|modifier| (*modifier).to_owned())
+                .collect();
+            event
+        };
+        let keys = vec![
+            key("key_pressed", "F6", &[]),
+            key("key_released", "F6", &[]),
+            key("key_pressed", "Control_L", &[]),
+            key("key_pressed", "F7", &["control"]),
+            key("key_released", "F7", &["control"]),
+            key("key_released", "Control_L", &["control"]),
+            key("key_pressed", "a", &[]),
+            key("key_released", "a", &[]),
+        ];
+        assert!(explicit_keys_seen(&keys).unwrap());
+        for index in 0..6 {
+            let mut missing = keys.clone();
+            missing.remove(index);
+            assert!(
+                !explicit_keys_seen(&missing).unwrap(),
+                "accepted without transition {index}"
+            );
+        }
+        let mut no_control = keys;
+        no_control[3].modifiers.clear();
+        assert!(!explicit_keys_seen(&no_control).unwrap());
     }
 
     #[test]
@@ -1974,12 +2099,11 @@ mod targeting_tests {
         assert!(cell.reason.is_some());
     }
 
-    #[test]
-    fn a_missing_move_or_unconfirmed_cleanup_fails_the_coherent_act() {
-        let mut evidence = CoherentActEvidence {
+    fn complete_coherent_act() -> CoherentActEvidence {
+        CoherentActEvidence {
             saved_document: String::new(),
             saved_document_sha256: String::new(),
-            pointer_move_distinctive: false,
+            pointer_move_distinctive: true,
             drag_distinctive: true,
             click_distinctive: true,
             text_distinctive: true,
@@ -1990,12 +2114,58 @@ mod targeting_tests {
             application_event_count: 10,
             final_image_sha256: String::new(),
             fixture_process_removed: true,
-        };
+        }
+    }
+
+    #[test]
+    fn a_missing_move_or_unconfirmed_cleanup_fails_the_coherent_act() {
+        let mut evidence = complete_coherent_act();
+        assert!(coherent_act_verdict(&evidence));
+        evidence.pointer_move_distinctive = false;
         assert!(!coherent_act_verdict(&evidence));
         evidence.pointer_move_distinctive = true;
-        assert!(coherent_act_verdict(&evidence));
         evidence.fixture_process_removed = false;
         assert!(!coherent_act_verdict(&evidence));
+    }
+
+    #[test]
+    fn coherent_act_records_setup_and_result_write_failures_as_failed_cells() {
+        let root = PrivateRoot::create_scratch("coherent-record-test").unwrap();
+        let setup = || {
+            let mut cell = coherent_act_candidate(None);
+            cell.reason = None;
+            cell.evidence.clear();
+            cell
+        };
+        let (cell, result) = record_coherent_act(
+            setup(),
+            &root,
+            None,
+            Err("could not prepare control.json".into()),
+        );
+        assert_eq!(cell.outcome, CampaignOutcome::Failed);
+        assert!(result.is_none());
+        assert!(cell.reason.as_deref().unwrap().contains("control.json"));
+        verify_evidence_pointers(root.path(), &[cell]).unwrap();
+
+        root.create_directory("coherent-act/result.json").unwrap();
+        let paths = super::fixture_paths(&root, "coherent", "gtk").unwrap();
+        root.write_json(
+            "coherent-act/final-state.json",
+            &serde_json::json!({"ready": true}),
+        )
+        .unwrap();
+        let (cell, result) =
+            record_coherent_act(setup(), &root, Some(&paths), Ok(complete_coherent_act()));
+        assert_eq!(cell.outcome, CampaignOutcome::Failed);
+        assert!(result.is_none());
+        assert!(cell.reason.as_deref().unwrap().contains("result.json"));
+        assert!(
+            cell.evidence
+                .iter()
+                .any(|path| path == "coherent-act/final-state.json")
+        );
+        verify_evidence_pointers(root.path(), &[cell]).unwrap();
     }
 
     #[test]

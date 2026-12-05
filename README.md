@@ -167,9 +167,8 @@ command-line client, image coordinates and what Waldo's results mean.
 
 ### Taking back control
 
-Press Esc in the agent's session — Claude Code, the Codex CLI or the
-Antigravity CLI — to interrupt the agent so that it plans no further
-actions. When the agent's driving lease has been idle for 30 seconds
+Interrupt the agent in its own session, with whatever its client provides
+for that, so that it plans no further actions. When the agent's driving lease has been idle for 30 seconds
 (`WALDO_LEASE_IDLE_TIMEOUT_SECONDS`), it lapses and Waldo releases any held
 keys or buttons. A running batch keeps its lease. The idle interval starts
 when the batch ends. Only the connection that holds the lease can end it
@@ -218,11 +217,13 @@ installer's.
   The installer installs and proves the plugin in each supported agent on
   `PATH`, and any agent's failure fails the installation.
 - On each desktop Waldo drives the foreground, with one driver at a time.
-  It cannot send input to an application in the background, and on your
-  live desktop that foreground is yours. Query reports whether the
+  Its pointer, keyboard and clipboard input go to the application in the
+  foreground, and on your live desktop that foreground is yours. An
+  accessibility action by an element's handle reaches that element
+  whichever window has focus. Query reports whether the
   controller can serve a private desktop, and why when it cannot.
 - It is a development tool for your own machine, not for a shared
-  workstation, and there are no packaged releases yet.
+  workstation.
 
 [Scope and limits](docs/usage.md#scope-and-limits) has the details.
 

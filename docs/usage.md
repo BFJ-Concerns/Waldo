@@ -225,7 +225,11 @@ session with Stop.
 
 The controller checks each action's request shape before running the batch.
 Pointer drags, pointer paths and waits accept durations up to 60,000
-milliseconds. Inputs that depend on desktop state are checked during
+milliseconds. A pointer action (a move, button, click, drag, path or
+scroll) cannot follow a wait in the same batch: such a batch is refused
+whole before anything runs, with a retryable `invalid_request`, and the
+pointer action goes in a new batch planned from a fresh observation.
+Inputs that depend on desktop state are checked during
 execution against the current desktop.
 
 When an action may change the screen, Act samples the returned source for
@@ -262,13 +266,14 @@ runs in the desktop's environment:
 
 Only the environment changes: the program sees the same files as the shell
 that launched it. An application that keeps one instance per profile, as
-browsers do, finds its profile under the desktop's home and its session bus
-as the desktop's own, so it does not find an instance running on the live
-desktop: it starts one of its own on the private desktop, and a second
-launch into the same desktop joins it. Given your home or profile directory
-on its command line, it hands the launch to your running instance instead,
-which opens it on the live desktop, and opens nothing on the private
-desktop.
+browsers commonly do, looks for its profile under the desktop's home and
+for a running instance on the desktop's own session bus, where it finds
+none of yours, so it can start an instance of its own on the private
+desktop. Given your home or profile directory on its command line, it can
+find your running instance through that profile and hand the launch to it,
+which then opens on the live desktop. Waldo does not detect either: it
+only sets the environment, and which instance takes a launch is the
+application's own behaviour.
 
 When the controller refuses the launch, nothing is run: the refusal is
 printed and the exit status is 1. The live desktop's identifier is refused,
@@ -301,7 +306,9 @@ controller refuses, it prints the refusal and writes nothing.
 Full-output, region and supported foreground-window captures are oriented to
 the logical desktop. Buffer row inversion and output rotation or reflection
 are applied before PNG encoding. `coordinates.transform` describes the output;
-it has already been accounted for in the image.
+it has already been accounted for in the image. A frame whose flags carry a
+bit Waldo does not know fails the capture, since its orientation cannot be
+established.
 
 `source_pixels` gives the desktop-oriented capture dimensions.
 `model_image_pixels` gives the delivered image dimensions. MCP preserves aspect
@@ -343,6 +350,42 @@ Batches stop at a failed or unverifiable execution boundary. Earlier actions
 keep their effects. After a dispatch refusal, Act attempts one fresh observation
 and returns its receipts. An indeterminate receipt means an action may have
 executed.
+
+### A batch a Stop interrupts
+
+A Stop ends a running batch once the action under way returns, and the
+result's `stop_reason` is `cancelled`. The interrupted action is `failed`
+with the code `cancelled` where it had sent nothing, as for a wait, a
+capture whose last frame the Stop overtook, or keys not yet queued. It is
+`indeterminate` with `cancelled` where something may have reached the
+application, such as keyboard events already queued, a pointer path under
+way or an accessibility call already sent. The actions after it are
+`not_executed`. Four cases differ:
+
+- A `set_text` the application has accepted, stopped while Waldo reads
+  the field back, is `indeterminate`: with `verification_failed` where the
+  Stop came between reads, and with `cancelled` where it gave up a read
+  under way.
+- Text the accessibility route has already sent finishes without looking
+  at the Stop, within about two seconds. Its receipt is `executed` where
+  the field shows the text, `failed` with `unsupported_capability` where
+  the field refused the edit before changing anything, and otherwise
+  `indeterminate` with `verification_failed`.
+- A paste whose text is already on offer is `indeterminate` whether or not
+  its chord was sent, as
+  [When text entry refuses](#when-text-entry-refuses) describes.
+- A Stop that arrives once every action has run, while Act takes its
+  closing observation, leaves the receipts as they were, all `executed`.
+
+The result of a batch the Stop interrupted carries no observation. One
+whose closing observation the Stop interrupted carries the last frame
+read whole before it, or none where the Stop came during the first. Where
+the cited observation asked for accessibility state and Waldo was to read
+it from the focused window's application, that state is read once
+sampling ends, and a Stop then or earlier in the closing observation
+leaves the result with no observation.
+Verification is skipped unless it had already begun; a Stop that comes
+during verification leaves the closing observation in the result.
 
 ## Accessibility limitations
 
@@ -397,7 +440,9 @@ answer its accessibility bus within 2000 ms", as a retryable
   unanswered, is `indeterminate`. A wait on an element predicate fails at
   the first read that goes unanswered, without waiting out its timeout.
 - Text entry ends its search for the focused field at the first unanswered
-  call. The automatic route then types with the virtual keyboard, the
+  call. The automatic route then types with the virtual keyboard, and
+  pastes with nothing to read back where the keyboard refuses before
+  sending anything, as for a character the layout cannot type. The
   clipboard-paste route pastes with nothing to read back, and the
   accessibility route refuses with `unsupported_capability`.
 
@@ -407,19 +452,30 @@ that is not answering may handle what it was sent once it answers again.
 
 A Stop does not wait for the application. It gives up a call that is still
 unanswered and releases the lease, and the batch it interrupted returns
-`stop_reason` `cancelled`. That batch's action is `failed` where the request
-to act had not been sent and `indeterminate` where it had, with the code
-`cancelled` in both. Waldo does not end the application.
+`stop_reason` `cancelled`. An accessibility action it interrupted is
+`failed` where its request to act had not been sent and `indeterminate`
+where it had, with the code `cancelled` in both. Text the accessibility
+route has already sent is the exception: the edit waits up to a second for
+the application to take it, and the read-back up to a second more, without
+looking at the Stop, so an application that does not answer leaves the
+receipt `indeterminate` with `verification_failed`. [A batch a Stop
+interrupts](#a-batch-a-stop-interrupts) gives the other receipts. Waldo
+does not end the application.
 
 ## Clipboard reads
 
 A `clipboard_read` takes the MIME type it names as the clipboard offers
 it. A `text/*` type named without a parameter, such as `text/plain`, is
-also answered from the same type offered as `charset=utf-8` and nothing
-else, which is how GTK applications offer text; no other charset stands
-in. A read of a type the clipboard does not offer fails with a retryable
-`backend_failure` whose message lists the types on offer, at most sixteen
-of them. The receipt returns the MIME type the bytes were offered under
+also answered from the same type offered as `charset=utf-8` (or `utf8`,
+in any letter case) and nothing else, which is how GTK applications offer
+text; no other charset stands in. A read of a type the clipboard does not
+offer fails with a retryable `backend_failure` whose message names the
+first sixteen types on offer and counts the rest as `and N more`. A name
+longer than 96 bytes is cut there and marked `…`, so it cannot be asked
+for as printed. A read of an empty clipboard fails with a retryable
+`backend_failure` saying the clipboard is empty, and names no types. A
+representation larger than 16 MiB fails the read with
+`unsupported_capability`, and no bytes are returned. The receipt returns the MIME type the bytes were offered under
 and the original bytes in `data_base64`. Supported text representations also provide a
 decoded `text` string. Waldo supports UTF-8, US-ASCII and ISO-8859-1 for
 `text/*`, assumes UTF-8 if no charset is given, and decodes the Wayland and
@@ -435,7 +491,9 @@ Focus moved by a click or a key earlier in the same batch counts once the
 application has acted on it; a click it has not yet handled leaves the
 earlier field found.
 
-A text action names its route or takes `automatic`. The automatic route
+A text action names its route in `route`, which is required:
+`automatic`, `accessibility`, `clipboard_paste` or `virtual_keyboard`. A
+text action without it is refused as an invalid request. The automatic route
 tries the accessibility route first. Where that is unavailable, it pastes
 where it could read the focused field, and so can check the paste
 afterwards, and otherwise types with the virtual keyboard, trying the
@@ -443,8 +501,13 @@ other of the two only where the first refused before sending anything. It
 tries no other route after a `focus_changed`, `stale_accessibility_target`
 or `cancelled` refusal, nor once a route is `indeterminate`.
 
-Every text route makes the same edit: the text goes in at the caret, or in
-place of the selection, and the rest of the field stays as it was. The
+Every text route places its text the same way: at the caret, or in place
+of the selection, with the rest of the field as it was. Line breaks and
+tabs differ by route. The virtual keyboard types a line break (`\n`, `\r`
+or `\r\n`) as one Return key press and a tab as a Tab key press, which the
+application handles as keys: a single-line field may submit, and Tab may
+move focus, where a paste or the accessibility route would insert the
+characters. The
 accessibility route sets that edit through the field's editable-text
 interface and leaves the caret after the text, as a paste or typing would;
 it enters ASCII text only, since toolkits count the length of other text
@@ -460,13 +523,16 @@ before the deadline.
 
 The clipboard-paste route offers the text until the paste is confirmed or
 its deadline expires. Other clipboard readers can take a copy during that
-time. When the paste ends, failed or not, Waldo puts back what the
+time. Waldo stops writing to a reader that has taken nothing for a second,
+as it does for every clipboard offer it serves, so a reader that stalls can
+end up with only part of the text. When the paste ends, failed or not, Waldo puts back what the
 clipboard held before, while the clipboard still holds the paste's own
 offer; a program that took the clipboard in the meantime keeps it, and the
 receipt does not change for that. That holds for the paste's own
 restoration. Where the lease also holds a `clipboard_preserve` guard when
 it ends, Waldo then puts the guard's snapshot back with no such check, over
-whatever a program has offered since. Where Waldo has seen a program take
+whatever a program has offered since, unless the paste's own restoration
+has failed for good, as below. Where Waldo has seen a program take
 the clipboard before the paste chord, no chord is sent and the paste fails
 with a retryable `backend_failure`; the last check before the chord asks
 the compositor nothing, so a takeover Waldo has not yet been told of is
@@ -486,17 +552,30 @@ follows depends on how it failed:
 - If restoration fails before writing, Waldo retries at lease end when
   it can still check ownership. Stop also defers restoration to lease end.
   The clipboard's `limitation` in Query explains why writes are blocked.
-- If restoration begins writing and fails, or lease cleanup cannot
-  restore the saved contents, Waldo gives up. It tries to withdraw only
-  its own offer by disconnecting the source,
-  and discards the saved contents and any `clipboard_preserve` guard.
-  Whatever ended the lease reports any failure in its
-  `cleanup_limitation`: a Stop, a handover or `waldo end-desktop`. It
-  gives no confirmation of what the clipboard now holds. A failed withdrawal
-  can leave the pasted text on offer. The next lease can write again.
+- If restoration begins writing and fails, or the attempt at lease end
+  fails, Waldo gives up. It tries to withdraw only its own offer by
+  disconnecting the source, and discards the saved contents and any
+  `clipboard_preserve` guard, whose snapshot is then not put back. It
+  gives no confirmation of what the clipboard now holds. A failed
+  withdrawal can leave the pasted text on offer. The next lease can write
+  again.
 
 A `clipboard_restore` of a preservation the lease holds still runs while the refusals last, and lifts them where it
 succeeds.
+
+Where putting a guard's snapshot back fails at the end of a lease, Waldo
+keeps the guard, and clipboard writes, `clipboard_preserve`,
+`clipboard_keep` and pastes stay refused in later leases until the end of
+one of them puts the snapshot back.
+
+A clean-up that fails at the end of a lease is reported in the
+`cleanup_limitation` of the Stop or `waldo end-desktop` that ended it, or
+of a handover that succeeded; a handover that fails after the clean-up
+adds it to its error's message. A lease that lapses, whose connection
+closes, whose private desktop ends without `waldo end-desktop`, or that
+the controller's shutdown ends has no reply to carry the report, and the
+controller writes it to its log instead
+(`journalctl --user -u waldod`).
 
 Readback needs an editable field that is not a password
 field, with a readable selection or caret, and checks values up to 512
@@ -552,6 +631,13 @@ keys held by earlier actions. An active layout outside the keymap in
 use is refused, before any keys are planned, with a retryable `backend_failure`
 that lasts until the compositor's active layout and keymap agree, so
 sending the action again can meet it again.
+
+Typed text is refused with `unsupported_capability` while a modifier key
+that a `key` action pressed is held, or while a lock that Waldo's own key
+presses turned on, such as Caps Lock, is still on. The refusal lasts until
+a `key` action releases the modifier, or turns the lock off: a lock key
+still held is released first, and then pressed and released once more.
+The `automatic` route pastes instead where it can.
 
 A chord uses keys that earlier actions are holding. It presses and
 releases each remaining key once, leaving the earlier keys held. Typed
@@ -627,7 +713,10 @@ reports which backends are available and, for each unavailable one, its
   made once the kept answer is a minute old still reports it and starts a
   new check in the background, so installing or removing the service shows
   in a later Query; a private desktop that starts, or fails because its
-  accessibility bus gives no answer, also updates the answer.
+  accessibility bus gives no answer, also updates the answer. A check that
+  could not end the processes it started is not repeated: from then until
+  the controller restarts, only a private desktop's start updates the
+  answer.
 - Query's `capabilities.x11` describes the desktop queried. Private
   desktops use Niri's XWayland integration, which needs Xwayland and
   xwayland-satellite with on-demand activation support. When X11 is
@@ -651,12 +740,14 @@ reports which backends are available and, for each unavailable one, its
   exits without ending them, a separate supervisor for each desktop stops
   its processes and removes its runtime directory, the home directory
   launched applications used included.
-- On each desktop, operation is foreground-only and single-driver. One
-  connection holds a desktop's driving lease, and pointer, keyboard and
-  clipboard input land on that desktop's foreground; only window and
-  workspace operations can target an unfocused window by its ID. Background
-  application input and an independent seat on the live desktop are not
-  supported.
+- On each desktop, operation is single-driver: one connection holds a
+  desktop's driving lease. Pointer, keyboard and clipboard input land on
+  that desktop's foreground. Window and workspace operations can target an
+  unfocused window by its ID, and an accessibility action by an element's
+  handle, which may come from an earlier observation of another window,
+  reaches that element whichever window has focus. Pointer or keyboard
+  input to an application in the background and an independent seat on
+  the live desktop are not supported.
 - Niri is the only supported compositor. The installer installs and proves
   the plugin in each of Claude Code, the Codex CLI and the Antigravity CLI
   that is on `PATH`, needs at least one, and fails if any of their proofs
@@ -664,4 +755,4 @@ reports which backends are available and, for each unavailable one, its
   installation. A failed proof records the installation as unavailable and
   names the failed stage.
 - Waldo is a development tool for your own machine, not for a shared
-  workstation, and no packaged releases exist.
+  workstation.
