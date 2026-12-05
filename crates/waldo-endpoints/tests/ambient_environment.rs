@@ -53,10 +53,31 @@ fn rust_sources(directory: &Path, sources: &mut Vec<std::path::PathBuf>) {
     }
 }
 
-/// The shipped part of a source: everything before its first unit-test
-/// module, whose session guards read the environment on purpose.
+/// The shipped part of a source: everything before its first inline
+/// unit-test module, whose session guards read the environment on purpose.
+/// A test module declared without a body (`mod name;`) ships nothing of its
+/// own, so the source goes on past it.
 fn shipped(text: &str) -> &str {
-    text.split("#[cfg(test)]\nmod ").next().unwrap_or(text)
+    const TEST_MODULE: &str = "#[cfg(test)]\nmod ";
+    let mut from = 0;
+    while let Some(found) = text[from..].find(TEST_MODULE) {
+        let start = from + found;
+        let after = start + TEST_MODULE.len();
+        let declaration = text[after..].lines().next().unwrap_or_default();
+        if declaration.trim_end().ends_with('{') {
+            return &text[..start];
+        }
+        from = after;
+    }
+    text
+}
+
+#[test]
+fn a_test_module_declared_without_a_body_does_not_end_what_ships() {
+    let source = "mod a;\n#[cfg(test)]\nmod read_tests;\nfn connect() {}\n\n#[cfg(test)]\nmod tests {\n    fn guard() {}\n}\n";
+    let shipped = shipped(source);
+    assert!(shipped.contains("fn connect()"), "{shipped}");
+    assert!(!shipped.contains("fn guard()"), "{shipped}");
 }
 
 #[test]
