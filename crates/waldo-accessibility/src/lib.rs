@@ -52,6 +52,7 @@ const EDITABLE_TEXT: &str = "org.a11y.atspi.EditableText";
 const SELECTION: &str = "org.a11y.atspi.Selection";
 const TEXT: &str = "org.a11y.atspi.Text";
 const VALUE: &str = "org.a11y.atspi.Value";
+const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
 /// Checks accessibility arguments independently of the desktop and element.
 pub fn validate_action_shape(action: &Action) -> Result<(), ProtocolError> {
@@ -1830,18 +1831,34 @@ fn confirm_text_held(
             "the application accepted the text, but the field gives no text to read it back",
         ));
     }
-    let field = proxy(bus, key, TEXT).map_err(|error| {
-        ActionExecutionFailure::indeterminate(ActionRoute::Accessibility, error)
-    })?;
-    // One character beyond the text, so that a field holding more shows it.
-    let end = i32::try_from(text.chars().count().saturating_add(1)).unwrap_or(i32::MAX);
+    let opened = |interface| {
+        proxy(bus, key, interface).map_err(|error| {
+            ActionExecutionFailure::indeterminate(ActionRoute::Accessibility, error)
+        })
+    };
+    let field = opened(TEXT)?;
+    // Asked of the properties interface on each read: a proxy's property
+    // cache follows change signals, which applications do not send for a
+    // field's length.
+    let properties = opened(PROPERTIES)?;
+    // The field's length must be the text's too, so that a field holding
+    // more is not read as holding the text, whether its offsets count
+    // characters or, as some toolkits do, UTF-16 units: there a length that
+    // differs from the character count leaves the operation unconfirmed.
+    let length = i32::try_from(text.chars().count()).unwrap_or(i32::MAX);
     let deadline = Instant::now() + SET_TEXT_READBACK_DEADLINE;
     loop {
-        let held: String = field
-            .call("GetText", &(0_i32, end))
-            .map_err(|error| after_dispatch("read back accessibility text", error))?;
-        if held == text {
-            return Ok(());
+        let count: zbus::zvariant::OwnedValue =
+            properties
+                .call("Get", &(TEXT, "CharacterCount"))
+                .map_err(|error| after_dispatch("read back accessibility text length", error))?;
+        if i32::try_from(count).is_ok_and(|count| count == length) {
+            let held: String = field
+                .call("GetText", &(0_i32, length))
+                .map_err(|error| after_dispatch("read back accessibility text", error))?;
+            if held == text {
+                return Ok(());
+            }
         }
         if cancellation.is_cancelled() {
             return Err(text_unconfirmed(

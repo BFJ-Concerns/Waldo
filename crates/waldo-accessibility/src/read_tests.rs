@@ -18,6 +18,7 @@ mod gtk;
 const NAME: &str = ":1.42";
 const PATH: &str = "/org/a11y/atspi/accessible/42";
 const INTROSPECTABLE: &str = "org.freedesktop.DBus.Introspectable";
+const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
 /// How the peer answers one call.
 enum Reply {
@@ -25,9 +26,12 @@ enum Reply {
     Names(&'static [&'static str]),
     Error(fdo::Error),
     Bool(bool),
-    /// The same text to this call and every later one of the same method,
-    /// until the client goes: a field that keeps what it holds.
-    Repeated(&'static str),
+    /// An `i32` property value, as `org.freedesktop.DBus.Properties.Get`
+    /// answers.
+    Count(i32),
+    /// The same length to this property read and every later call of the
+    /// same method, until the client goes: a field that keeps what it holds.
+    RepeatedCount(i32),
     /// No answer at all, as from an application stopped by SIGSTOP.
     Silence,
 }
@@ -74,7 +78,11 @@ fn with_peer<const N: usize, R: Into<Reply> + Send>(
                     Reply::Names(names) => connection.reply(&header, &names).unwrap(),
                     Reply::Error(error) => connection.reply_dbus_error(&header, error).unwrap(),
                     Reply::Bool(value) => connection.reply(&header, &value).unwrap(),
-                    Reply::Repeated(value) => {
+                    Reply::Count(value) => connection
+                        .reply(&header, &zbus::zvariant::Value::from(value))
+                        .unwrap(),
+                    Reply::RepeatedCount(value) => {
+                        let value = zbus::zvariant::Value::from(value);
                         connection.reply(&header, &value).unwrap();
                         while let Some(Ok(message)) = incoming.next() {
                             let header = message.header();
@@ -420,6 +428,7 @@ fn set_text_is_executed_when_the_field_holds_the_text() {
             confirm,
             interfaces,
             set,
+            (PROPERTIES, "Get", Reply::Count(5)),
             (TEXT, "GetText", Reply::Text("Waldo")),
         ],
         |connection| {
@@ -434,7 +443,8 @@ fn set_text_is_executed_when_the_field_holds_the_text() {
 
 #[test]
 fn set_text_accepted_but_not_held_is_indeterminate_at_the_deadline() {
-    for held in ["old text", "Waldo!"] {
+    // Lengths of "old text" and of "Waldo!", neither the text's own.
+    for held in [8, 6] {
         let [role, confirm, interfaces, set] = set_text_script(&[ACCESSIBLE, EDITABLE_TEXT, TEXT]);
         with_peer(
             [
@@ -442,7 +452,7 @@ fn set_text_accepted_but_not_held_is_indeterminate_at_the_deadline() {
                 confirm,
                 interfaces,
                 set,
-                (TEXT, "GetText", Reply::Repeated(held)),
+                (PROPERTIES, "Get", Reply::RepeatedCount(held)),
             ],
             |connection| {
                 let (backend, handle) = backend(connection);
@@ -470,6 +480,33 @@ fn set_text_accepted_but_not_held_is_indeterminate_at_the_deadline() {
 fn set_text_on_a_field_that_gives_no_text_is_indeterminate() {
     with_peer(
         set_text_script(&[ACCESSIBLE, EDITABLE_TEXT]),
+        |connection| {
+            let (backend, handle) = backend(connection);
+            let error = backend
+                .execute_accessibility(&handle, &set_text(), &token())
+                .unwrap_err();
+            assert!(
+                matches!(error, ActionExecutionFailure::Indeterminate { .. }),
+                "{error:?}"
+            );
+            assert_eq!(error.error().code, ErrorCode::VerificationFailed);
+        },
+    );
+}
+
+#[test]
+fn set_text_on_a_field_holding_other_text_of_its_length_is_not_executed() {
+    let [role, confirm, interfaces, set] = set_text_script(&[ACCESSIBLE, EDITABLE_TEXT, TEXT]);
+    with_peer(
+        [
+            role,
+            confirm,
+            interfaces,
+            set,
+            (PROPERTIES, "Get", Reply::Count(5)),
+            (TEXT, "GetText", Reply::Text("Walda")),
+            (PROPERTIES, "Get", Reply::RepeatedCount(4)),
+        ],
         |connection| {
             let (backend, handle) = backend(connection);
             let error = backend
