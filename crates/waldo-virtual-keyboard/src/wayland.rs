@@ -83,7 +83,7 @@ impl Device {
         Self::connect_on(connection, deadline)
     }
 
-    fn connect_on(
+    pub(crate) fn connect_on(
         connection: Connection,
         deadline: Instant,
     ) -> Result<(Self, Option<String>), ProtocolError> {
