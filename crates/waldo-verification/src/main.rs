@@ -9,6 +9,7 @@ mod clipboard_outside_in;
 mod digest;
 mod final_campaign;
 mod fixture_poll;
+mod mixed_application;
 mod outside_in;
 mod private_json;
 mod toolkit_fixtures;
@@ -286,7 +287,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             skip_legacy,
         } => {
             let summary = final_campaign::run(final_campaign::Options {
-                evidence_directory,
+                evidence_directory: evidence_directory.clone(),
                 waldod,
                 mcp,
                 cli,
@@ -298,7 +299,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 seed,
                 skip_legacy,
             })?;
-            emit_json(&summary, None)?;
+            // The whole summary is in summary.json; the command ends with
+            // the verdict a person reads.
+            print!("{}", summary.verdict(&evidence_directory));
+            if summary.failed {
+                return Err(
+                    "final desktop conformance campaign failed; inspect retained evidence".into(),
+                );
+            }
         }
     }
     Ok(())

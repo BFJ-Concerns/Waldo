@@ -263,7 +263,8 @@ fn preflight_fixture(
     }
 
     result.graphical_launch_attempted = true;
-    let mut child = match launch_fixture(options, spec, &state, &events, &control) {
+    let log = evidence.create_file(format!("{evidence_prefix}/fixture-output.log"))?;
+    let mut child = match launch_fixture(options, spec, &state, &events, &control, log) {
         Ok(child) => ChildGuard(child),
         Err(error) => {
             result.limitation = Some(format!("fixture launch failed: {error}"));
@@ -429,6 +430,7 @@ fn launch_fixture(
     state: &Path,
     events: &Path,
     control: &Path,
+    log: std::fs::File,
 ) -> Result<Child, std::io::Error> {
     spec.command(
         &options.fixture_directory,
@@ -439,6 +441,9 @@ fn launch_fixture(
     .args(["--state", state.to_string_lossy().as_ref()])
     .args(["--events", events.to_string_lossy().as_ref()])
     .args(["--control", control.to_string_lossy().as_ref()])
+    // The fixture's diagnostics are kept with its result, not printed
+    // among the verifier's own output.
+    .stderr(log)
     .spawn()
 }
 

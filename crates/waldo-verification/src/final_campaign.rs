@@ -19,6 +19,7 @@ use waldo_verification::{
 
 use crate::{
     clipboard_outside_in,
+    mixed_application::{self, MixedApplicationTask},
     outside_in::{
         self, ChildGuard, RuntimeHarness, ToolObservation, focus_niri_window,
         observe_window_without_accessibility, parse_observation, write_json,
@@ -53,11 +54,15 @@ pub struct FinalCampaignSummary {
     coverage: FinalCampaignRecord,
     coverage_totals: CoverageTotals,
     coherent_act: Option<CoherentActEvidence>,
+    mixed_application_task: MixedApplicationTask,
+    /// A diagnostic run that skipped the legacy circuits, which never
+    /// passes.
+    legacy_circuits_skipped: bool,
     controller_runtime_removed: bool,
     fixture_processes_removed: bool,
     privacy_scan: PrivacyScan,
     sensitive_payloads_retained: bool,
-    failed: bool,
+    pub(crate) failed: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -128,7 +133,7 @@ struct CorpusDocument {
 }
 
 #[derive(Clone, Copy)]
-struct LogicalTargets {
+pub(crate) struct LogicalTargets {
     boundary_a: (f64, f64),
     boundary_b: (f64, f64),
     surface_origin: (f64, f64),
@@ -136,7 +141,7 @@ struct LogicalTargets {
     drag_from: (f64, f64),
     drag_to: (f64, f64),
     centre: (f64, f64),
-    entry: (f64, f64),
+    pub(crate) entry: (f64, f64),
 }
 
 #[derive(Debug)]
@@ -254,6 +259,11 @@ pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error:
         cells.push(cell);
     }
 
+    let (mixed_cell, mixed_application_task, mixed_fixtures_removed) =
+        mixed_application::run(&options, &mut harness, &admission.toolkits)?;
+    fixture_processes_removed &= mixed_fixtures_removed;
+    cells.push(mixed_cell);
+
     let (coherent_cell, coherent_act, coherent_fixture_removed) =
         coherent_act_cell(&options, &mut harness, gtk)?;
     fixture_processes_removed &= coherent_fixture_removed;
@@ -303,6 +313,8 @@ pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error:
         coverage,
         coverage_totals,
         coherent_act,
+        mixed_application_task,
+        legacy_circuits_skipped: options.skip_legacy,
         controller_runtime_removed,
         fixture_processes_removed,
         sensitive_payloads_retained: !privacy_scan.leaks.is_empty(),
@@ -310,10 +322,139 @@ pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error:
         failed,
     };
     write_json(options.evidence_directory.join("summary.json"), &summary)?;
-    if failed {
-        return Err("final desktop conformance campaign failed; inspect retained evidence".into());
-    }
     Ok(summary)
+}
+
+impl FinalCampaignSummary {
+    /// The campaign's verdict for a person: whether it passed, each
+    /// toolkit's cells by outcome, the mixed-application task by name,
+    /// every cell that did not pass with its reason, and whatever else
+    /// failed the campaign outside its cells.
+    pub(crate) fn verdict(&self, evidence_directory: &Path) -> String {
+        let mut problems = Vec::new();
+        if self.legacy_circuits_skipped {
+            problems.push("the legacy circuits were skipped, which makes a diagnostic run");
+        }
+        if !self.source_tree_clean {
+            problems.push("the checkout had uncommitted changes");
+        }
+        if !self.controller_runtime_removed {
+            problems.push("the controller's runtime was not removed");
+        }
+        if !self.fixture_processes_removed {
+            problems.push("a fixture process outlived its phase");
+        }
+        if self.sensitive_payloads_retained {
+            problems.push("the evidence retained a private payload");
+        }
+        let mut text = verdict(&self.coverage, self.failed, &problems);
+        text.push_str(&format!(
+            "Evidence: {}\n",
+            evidence_directory.join("summary.json").display()
+        ));
+        text
+    }
+}
+
+/// The toolkit a cell's fixture belongs to, by its id; the legacy circuits
+/// and the coherent Act run on the GTK fixture. Cells of no one toolkit,
+/// such as the environment's outputs or the CLI, belong to the desktop.
+fn cell_toolkit(id: &str) -> &'static str {
+    if id.starts_with("legacy-") || id == "coherent-act" {
+        return "GTK";
+    }
+    let segments: Vec<&str> = id.split('-').collect();
+    [
+        ("gtk", "GTK"),
+        ("qt", "Qt"),
+        ("electron", "Electron"),
+        ("xwayland", "XWayland"),
+    ]
+    .into_iter()
+    .find(|(name, _)| segments.contains(name))
+    .map_or("Desktop", |(_, label)| label)
+}
+
+fn outcome_word(outcome: CampaignOutcome) -> &'static str {
+    match outcome {
+        CampaignOutcome::Passed => "passed",
+        CampaignOutcome::Failed => "failed",
+        CampaignOutcome::Inconclusive => "inconclusive",
+        CampaignOutcome::Unavailable => "unavailable",
+    }
+}
+
+fn verdict(record: &FinalCampaignRecord, failed: bool, problems: &[&str]) -> String {
+    let mut text = format!(
+        "Conformance campaign {}\n\n{:<10}{:>8}{:>8}{:>14}{:>13}\n",
+        if failed { "FAILED" } else { "passed" },
+        "",
+        "passed",
+        "failed",
+        "inconclusive",
+        "unavailable"
+    );
+    for group in ["GTK", "Qt", "Electron", "XWayland", "Desktop"] {
+        let count = |outcome| {
+            record
+                .cells
+                .iter()
+                .filter(|cell| cell.id != mixed_application::CELL_ID)
+                .filter(|cell| cell_toolkit(&cell.id) == group && cell.outcome == outcome)
+                .count()
+        };
+        text.push_str(&format!(
+            "{group:<10}{:>8}{:>8}{:>14}{:>13}\n",
+            count(CampaignOutcome::Passed),
+            count(CampaignOutcome::Failed),
+            count(CampaignOutcome::Inconclusive),
+            count(CampaignOutcome::Unavailable),
+        ));
+    }
+    if let Some(task) = record
+        .cells
+        .iter()
+        .find(|cell| cell.id == mixed_application::CELL_ID)
+    {
+        text.push_str(&format!(
+            "\nMixed-application task: {}{}\n",
+            outcome_word(task.outcome),
+            task.reason
+                .as_ref()
+                .map(|reason| format!(" ({reason})"))
+                .unwrap_or_default()
+        ));
+    }
+    for outcome in [
+        CampaignOutcome::Failed,
+        CampaignOutcome::Inconclusive,
+        CampaignOutcome::Unavailable,
+    ] {
+        let cells: Vec<_> = record
+            .cells
+            .iter()
+            .filter(|cell| cell.outcome == outcome && cell.id != mixed_application::CELL_ID)
+            .collect();
+        if cells.is_empty() {
+            continue;
+        }
+        text.push_str(&format!("\n{} cells:\n", outcome_word(outcome)));
+        for cell in cells {
+            text.push_str(&format!(
+                "  {}: {}\n",
+                cell.id,
+                cell.reason.as_deref().unwrap_or("no reason recorded")
+            ));
+        }
+    }
+    if !problems.is_empty() {
+        text.push_str("\nAlso failed:\n");
+        for problem in problems {
+            text.push_str(&format!("  {problem}\n"));
+        }
+    }
+    text.push('\n');
+    text
 }
 
 fn run_legacy_circuits(
@@ -404,7 +545,7 @@ fn run_fixture_segment(
 ) -> Result<FixtureSegmentEvidence, Box<dyn std::error::Error>> {
     let seed = options.seed.wrapping_add(0x1000 + offset);
     let paths = fixture_paths(harness.scratch(), "toolkit", spec.name)?;
-    let mut fixture = launch_fixture(options, spec, seed, &paths)?;
+    let mut fixture = launch_fixture(options, spec, seed, &paths, harness.evidence(), "toolkit")?;
     let fixture_pid = fixture.0.id();
     let initial = wait_for_fixture_state(&paths.state, |state| state.ready)?;
     focus_niri_window(&initial.descriptor.title)?;
@@ -651,23 +792,27 @@ fn coherent_act_cell(
     let seed = options.seed.wrapping_add(0x2000);
     let paths = fixture_paths(harness.scratch(), "coherent", spec.name)?;
     let mut fixture_removed = true;
-    let result = launch_fixture(options, spec, seed, &paths).and_then(|mut fixture| {
-        let pid = fixture.0.id();
-        let mut result = run_coherent_act(options, harness, seed, &paths);
-        let termination = fixture.terminate_checked();
-        fixture_removed = termination.is_ok() && !Path::new("/proc").join(pid.to_string()).exists();
-        if let Ok(evidence) = &mut result {
-            evidence.fixture_process_removed = fixture_removed;
-        }
-        if let Err(error) = termination {
-            let error = match result {
-                Ok(_) => format!("could not terminate the coherent Act fixture: {error}"),
-                Err(run) => format!("{run}; could not terminate the coherent Act fixture: {error}"),
-            };
-            return Err(error.into());
-        }
-        result
-    });
+    let result = launch_fixture(options, spec, seed, &paths, harness.evidence(), "coherent")
+        .and_then(|mut fixture| {
+            let pid = fixture.0.id();
+            let mut result = run_coherent_act(options, harness, seed, &paths);
+            let termination = fixture.terminate_checked();
+            fixture_removed =
+                termination.is_ok() && !Path::new("/proc").join(pid.to_string()).exists();
+            if let Ok(evidence) = &mut result {
+                evidence.fixture_process_removed = fixture_removed;
+            }
+            if let Err(error) = termination {
+                let error = match result {
+                    Ok(_) => format!("could not terminate the coherent Act fixture: {error}"),
+                    Err(run) => {
+                        format!("{run}; could not terminate the coherent Act fixture: {error}")
+                    }
+                };
+                return Err(error.into());
+            }
+            result
+        });
     match result {
         Ok(evidence) => {
             harness
@@ -856,13 +1001,13 @@ fn standalone_move_seen(events: &[FixtureEvent], targets: LogicalTargets) -> boo
         })
 }
 
-struct FixturePaths {
-    state: PathBuf,
+pub(crate) struct FixturePaths {
+    pub(crate) state: PathBuf,
     events: PathBuf,
     control: PathBuf,
 }
 
-fn fixture_paths(
+pub(crate) fn fixture_paths(
     scratch: &PrivateRoot,
     group: &str,
     name: &str,
@@ -877,12 +1022,18 @@ fn fixture_paths(
     })
 }
 
-fn launch_fixture(
+/// Launches a fixture for the `group` phase, its diagnostic output kept in
+/// `fixture-output/<group>-<name>.log` under the evidence rather than
+/// written among the campaign's own.
+pub(crate) fn launch_fixture(
     options: &Options,
     spec: FixtureSpec,
     seed: u64,
     paths: &FixturePaths,
+    evidence: &PrivateRoot,
+    group: &str,
 ) -> Result<ChildGuard, Box<dyn std::error::Error>> {
+    let log = evidence.create_file(format!("fixture-output/{group}-{}.log", spec.name))?;
     let child = spec
         .command(
             &options.fixture_directory,
@@ -893,11 +1044,12 @@ fn launch_fixture(
         .args(["--state", path_text(&paths.state)?])
         .args(["--events", path_text(&paths.events)?])
         .args(["--control", path_text(&paths.control)?])
+        .stderr(log)
         .spawn()?;
     Ok(ChildGuard(child))
 }
 
-fn wait_for_fixture_state(
+pub(crate) fn wait_for_fixture_state(
     path: &Path,
     predicate: impl Fn(&FixtureState) -> bool,
 ) -> Result<FixtureState, Box<dyn std::error::Error>> {
@@ -916,7 +1068,7 @@ fn wait_for_fixture_state(
 /// while it lies partly outside the output, and targets planned on it
 /// land beside the controls; such an observation is taken again until the
 /// wait ends.
-fn observe_targets(
+pub(crate) fn observe_targets(
     harness: &mut RuntimeHarness,
     window_id: u64,
     title: &str,
@@ -1091,12 +1243,12 @@ fn retain_failed_fixture_oracle(
     Ok(())
 }
 
-fn point(value: (f64, f64)) -> Value {
+pub(crate) fn point(value: (f64, f64)) -> Value {
     json!({"x": value.0, "y": value.1})
 }
 
 /// The Niri window and workspace ids of the one window titled `title`.
-fn fixture_window(title: &str) -> Result<(u64, u64), Box<dyn std::error::Error>> {
+pub(crate) fn fixture_window(title: &str) -> Result<(u64, u64), Box<dyn std::error::Error>> {
     let mut socket = Socket::connect()?;
     let Response::Windows(windows) = socket.send(Request::Windows)?? else {
         return Err("Niri returned an unexpected response to Windows".into());
@@ -1135,7 +1287,7 @@ fn final_compositor_state(
     Ok((window_focused, workspace_focused))
 }
 
-fn make_window_floating(window_id: u64) -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) fn make_window_floating(window_id: u64) -> Result<(), Box<dyn std::error::Error>> {
     let mut socket = Socket::connect()?;
     let reply = socket.send(Request::Action(NiriAction::MoveWindowToFloating {
         id: Some(window_id),
@@ -1168,7 +1320,7 @@ fn receipt(response: &Value, index: usize) -> &Value {
 
 /// Whether an Act returned exactly `actions` receipts, each executed and
 /// carrying its action's index in order.
-fn receipts_executed_in_order(response: &Value, actions: usize) -> bool {
+pub(crate) fn receipts_executed_in_order(response: &Value, actions: usize) -> bool {
     response["result"]["structuredContent"]["result"]["receipts"]
         .as_array()
         .is_some_and(|receipts| {
@@ -1605,5 +1757,79 @@ mod receipt_tests {
             &act(json!([executed(0), {"index": 1, "status": "failed"}])),
             2
         ));
+    }
+}
+
+#[cfg(test)]
+mod verdict_tests {
+    use waldo_verification::{
+        CONFORMANCE_SCHEMA_VERSION, CampaignCell, CampaignOutcome, EvidenceMaturity,
+        FinalCampaignRecord,
+    };
+
+    use super::{cell_toolkit, verdict};
+
+    fn cell(id: &str, outcome: CampaignOutcome, reason: Option<&str>) -> CampaignCell {
+        CampaignCell {
+            id: id.to_owned(),
+            action_families: vec!["family".to_owned()],
+            outcome,
+            reason: reason.map(str::to_owned),
+            final_consumers: vec!["consumer".to_owned()],
+            evidence: vec!["evidence.json".to_owned()],
+        }
+    }
+
+    #[test]
+    fn cells_are_counted_under_the_toolkit_whose_fixture_ran_them() {
+        assert_eq!(cell_toolkit("environment-toolkit-xwayland"), "XWayland");
+        assert_eq!(cell_toolkit("toolkit-qt-journey"), "Qt");
+        assert_eq!(cell_toolkit("legacy-clipboard"), "GTK");
+        assert_eq!(cell_toolkit("coherent-act"), "GTK");
+        assert_eq!(cell_toolkit("environment-scale-2.0"), "Desktop");
+        assert_eq!(cell_toolkit("cli-binary"), "Desktop");
+    }
+
+    #[test]
+    fn the_verdict_names_the_mixed_task_and_every_cell_that_did_not_pass() {
+        let record = FinalCampaignRecord {
+            schema_version: CONFORMANCE_SCHEMA_VERSION,
+            evidence_maturity: EvidenceMaturity::Final,
+            binding_shapes_settled: true,
+            corpus_schema_major: waldo_protocol::SCHEMA_MAJOR_VERSION,
+            generated_at: "unix:0".to_owned(),
+            cells: vec![
+                cell("toolkit-gtk-journey", CampaignOutcome::Passed, None),
+                cell(
+                    "toolkit-qt-journey",
+                    CampaignOutcome::Failed,
+                    Some("no drag"),
+                ),
+                cell(
+                    "environment-scale-2.0",
+                    CampaignOutcome::Unavailable,
+                    Some("one output"),
+                ),
+                cell(
+                    "mixed-application-task",
+                    CampaignOutcome::Unavailable,
+                    Some("the electron fixture cannot run: no electron"),
+                ),
+            ],
+        };
+
+        let text = verdict(&record, true, &["the checkout had uncommitted changes"]);
+
+        assert!(text.starts_with("Conformance campaign FAILED"));
+        assert!(text.contains("\nGTK              1       0             0            0\n"));
+        assert!(text.contains("\nQt               0       1             0            0\n"));
+        assert!(text.contains("\nDesktop          0       0             0            1\n"));
+        assert!(text.contains(
+            "Mixed-application task: unavailable (the electron fixture cannot run: no electron)"
+        ));
+        assert!(text.contains("failed cells:\n  toolkit-qt-journey: no drag\n"));
+        assert!(text.contains("unavailable cells:\n  environment-scale-2.0: one output\n"));
+        assert!(!text.contains("  mixed-application-task:"));
+        assert!(text.contains("Also failed:\n  the checkout had uncommitted changes\n"));
     }
 }

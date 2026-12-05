@@ -52,10 +52,56 @@ the versions those binaries require.
 
 ## Reading the evidence
 
-Read the outcomes and reasons in `summary.json`, including any topology
-or lifecycle prerequisites missing from the disposable session, which has
-one output and one keyboard layout. Keep the full command output with the
-evidence directory for the conformance record.
+The command ends with the campaign's verdict: whether it passed; a row
+for each of GTK, Qt, Electron and XWayland, and one for the desktop's own
+cells, counting the cells passed, failed, inconclusive and unavailable;
+the mixed-application task by name; and every cell that did not pass,
+with its reason. The legacy circuits and the coherent Act are counted
+under GTK, whose fixture they run. Anything else that failed the
+campaign, such as uncommitted changes in the checkout, is listed last.
+Unavailable cells include the topology and lifecycle prerequisites
+missing from the disposable session, which has one output and one
+keyboard layout. `summary.json` holds the same outcomes in full, with the
+evidence for each cell. Keep the command output with the evidence
+directory for the conformance record. Each fixture's own diagnostics are
+in the evidence, not the command output: the campaign's under
+`fixture-output/`, and the preflight's beside each toolkit's admission
+result as `fixture-output.log`.
+
+### The mixed-application task
+
+The mixed-application task is one journey on the campaign's live
+desktop with the GTK, Qt, Electron and XWayland fixtures open together.
+It drives the installed MCP binding through five steps:
+
+1. An accessibility action: the GTK fixture's delayed-completion button
+   is invoked through AT-SPI.
+2. A visual action: the Qt fixture's entry is clicked at a place found in
+   an observed frame, text is typed, then selected and copied with
+   Ctrl+A and Ctrl+C.
+3. A clipboard hand-off: the Electron fixture's entry, found the same
+   way, is clicked and pasted into with Ctrl+V.
+4. Induced staleness: the XWayland fixture's window is observed and then
+   moved through Niri, and an Act citing that observation must be
+   refused as `geometry_changed`, with no input reaching the fixture.
+5. Re-observation: the moved window is observed again, and the same Act
+   citing the new observation must type its text into the entry.
+
+`mixed-application/task.json` records each step twice: under
+`dispatched`, what Waldo's response reported (a refusal code, the stop
+reason and each receipt's status), and under `completed`, what the
+fixture's own state showed. A step passes only when both agree with what
+it meant to do, so a receipt that reports an action executed while the
+fixture shows nothing fails the step as dispatched but not completed.
+The fixtures' states record digests of their text, never the text.
+
+The task is unavailable when any of the four fixtures was not admitted;
+its reason names each fixture that could not run and why, and its
+evidence points at their admission results. On a machine with only some
+of the runtimes, the task is unavailable while the other toolkits' cells
+still run. The scenario is the campaign's own script: it shows the
+runtime tells dispatch from completion in its receipts, not that an agent
+does, which the agent journeys judge.
 
 `admission/toolkits/<toolkit>/result.json` records each fixture's preflight.
 A toolkit is admitted only where its display route was seen from outside
