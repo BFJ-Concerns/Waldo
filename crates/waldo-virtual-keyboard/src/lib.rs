@@ -203,7 +203,8 @@ impl VirtualKeyboardExecutor {
             state.group = layout.index;
             let mut model = state.model.clone();
             model.set_group(layout.index);
-            let prepared = state.prepare(action, cancellation).map_err(refuse)?;
+            let prepared = KeyboardState::prepare(action, state.group_table(), cancellation)
+                .map_err(refuse)?;
             let transitions = model.plan(prepared, token).map_err(refuse)?;
             check_stopped()?;
             prepare()?;
@@ -421,25 +422,27 @@ impl KeyboardState {
         })
     }
 
+    /// Resolves an action's keys on `table`, the active layout's, looking
+    /// for a Stop at each key and character as it goes.
     fn prepare(
-        &self,
         action: &Action,
+        table: &GroupTable,
         cancellation: &ExecutionToken,
     ) -> Result<PreparedKeyboardAction, ProtocolError> {
-        check_cancellation(Some(cancellation))?;
+        let resolve = |key: &str| {
+            check_cancellation(Some(cancellation))?;
+            Self::resolve_key(key, table)
+        };
         match action {
             Action::Key { key, state } => Ok(PreparedKeyboardAction::Key {
-                keycode: self.resolve_key(key)?,
+                keycode: resolve(key)?,
                 state: *state,
             }),
             Action::KeyChord { keys } => {
                 require_chord_keys(keys)?;
                 Ok(PreparedKeyboardAction::Chord(
                     keys.iter()
-                        .map(|key| {
-                            check_cancellation(Some(cancellation))?;
-                            self.resolve_key(key)
-                        })
+                        .map(|key| resolve(key))
                         .collect::<Result<Vec<_>, _>>()?,
                 ))
             }
@@ -451,7 +454,7 @@ impl KeyboardState {
                 }
                 Ok(PreparedKeyboardAction::Text(Self::resolve_text(
                     text,
-                    self.group_table(),
+                    table,
                     Some(cancellation),
                 )?))
             }
@@ -461,9 +464,8 @@ impl KeyboardState {
         }
     }
 
-    fn resolve_key(&self, name: &str) -> Result<u32, ProtocolError> {
+    fn resolve_key(name: &str, table: &GroupTable) -> Result<u32, ProtocolError> {
         let keysym = require_named_keysym(name)?;
-        let table = self.group_table();
         table
             .named_keycodes
             .get(&keysym.raw())
@@ -715,6 +717,48 @@ mod text_limit_tests {
         let error = require_typeable_length(&"é".repeat(MAX_TEXT_CHARACTERS + 1)).unwrap_err();
         assert_eq!(error.code, waldo_protocol::ErrorCode::InvalidRequest);
         assert!(error.message.contains("clipboard"));
+    }
+}
+
+#[cfg(test)]
+mod preparation_tests {
+    use std::time::Duration;
+
+    use waldo_protocol::{Action, ErrorCode, InputState, TextRoutePreference};
+
+    use super::{KeyboardState, keymap::tests::keymap};
+
+    #[test]
+    fn a_stop_is_looked_for_at_each_key_and_character_as_an_action_is_prepared() {
+        let keymap = keymap("gb");
+        let table = keymap.group(0).unwrap();
+        let mut controller = waldo_controller::Controller::new(Duration::from_secs(30));
+        let connection = controller.connect();
+        let authority = controller
+            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
+            .unwrap();
+        let stop = authority.cancellation();
+        stop.cancel();
+        for action in [
+            Action::Key {
+                key: "a".into(),
+                state: InputState::Pressed,
+            },
+            Action::KeyChord {
+                keys: vec!["ctrl".into(), "a".into()],
+            },
+            Action::Text {
+                text: "abc".into(),
+                route: TextRoutePreference::VirtualKeyboard,
+            },
+        ] {
+            let refused = KeyboardState::prepare(&action, table, stop)
+                .err()
+                .unwrap_or_else(|| panic!("{action:?} was prepared after a Stop"));
+            assert_eq!(refused.code, ErrorCode::Cancelled, "{action:?}");
+        }
+        let refused = KeyboardState::resolve_text("abc", table, Some(stop)).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Cancelled);
     }
 }
 

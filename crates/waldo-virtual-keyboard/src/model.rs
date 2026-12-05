@@ -89,7 +89,8 @@ impl KeyboardModel {
         prepared: PreparedKeyboardAction,
         cancellation: Option<&ExecutionToken>,
     ) -> Result<Vec<KeyboardTransition>, ProtocolError> {
-        check_cancellation(cancellation)?;
+        // A Stop is looked for at each key, chord key and stroke as it is
+        // planned, so one that arrives partway ends the plan there.
         // Refuse before recording anything: a plan that fails emits no
         // transition, so it must leave no announcement behind either.
         if matches!(prepared, PreparedKeyboardAction::Text(_)) && self.has_active_modifiers() {
@@ -115,6 +116,7 @@ impl KeyboardModel {
         }
         match prepared {
             PreparedKeyboardAction::Key { keycode, state } => {
+                check_cancellation(cancellation)?;
                 self.push_key(&mut transitions, keycode, state);
             }
             PreparedKeyboardAction::Chord(keycodes) => {
@@ -453,6 +455,83 @@ mod tests {
             .unwrap();
         assert_eq!(typed, vec![pressed(b), released(b)]);
         assert_eq!(model.held_keys(), vec![a]);
+    }
+
+    fn stopped() -> waldo_controller::ExecutionToken {
+        let mut controller = waldo_controller::Controller::new(std::time::Duration::from_secs(30));
+        let connection = controller.connect();
+        let token = controller
+            .begin_execution(
+                controller.live_desktop(),
+                connection,
+                std::time::Duration::ZERO,
+            )
+            .unwrap()
+            .cancellation()
+            .clone();
+        token.cancel();
+        token
+    }
+
+    #[test]
+    fn a_stop_ends_the_plan_of_a_key_a_chord_and_text_alike() {
+        let keymap = keymap("gb");
+        let a = named(&keymap, xkb::Keysym::from_char('a').raw());
+        let stop = stopped();
+        for prepared in [
+            PreparedKeyboardAction::Key {
+                keycode: a,
+                state: InputState::Pressed,
+            },
+            PreparedKeyboardAction::Chord(vec![a]),
+            PreparedKeyboardAction::Text(vec![vec![KeyStroke {
+                keycode: a,
+                held: Vec::new(),
+            }]]),
+        ] {
+            let mut model = model(&keymap, 0);
+            model.announced_group = Some(0);
+            let refused = model.plan(prepared, Some(&stop)).unwrap_err();
+            assert_eq!(refused.code, ErrorCode::Cancelled);
+            assert!(model.held_keys().is_empty());
+        }
+    }
+
+    #[test]
+    fn an_interrupted_plans_queued_modifiers_locks_and_group_are_recorded() {
+        let keymap = keymap("gb,us");
+        let mut model = model(&keymap, 0);
+        let ctrl = named(&keymap, xkb::keysyms::KEY_Control_L);
+        let ctrl_mask = keymap.modifiers_by_keycode[&ctrl];
+        let caps = named(&keymap, xkb::keysyms::KEY_Caps_Lock);
+        let lock_mask = keymap.locking_modifiers_by_keycode[&caps];
+
+        model.record_emitted(modifiers(0, 0, 1));
+        model.record_emitted(pressed(ctrl));
+        model.record_emitted(modifiers(ctrl_mask, lock_mask, 1));
+
+        assert_eq!(model.held_keys(), vec![ctrl]);
+        assert!(model.has_active_modifiers());
+        // The group the prefix announced is the one the model goes on with,
+        // so the next key needs no announcement of it.
+        let a = named(&keymap, xkb::Keysym::from_char('a').raw());
+        let next = model
+            .plan(
+                PreparedKeyboardAction::Key {
+                    keycode: a,
+                    state: InputState::Released,
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(next, vec![released(a)]);
+        // Cleanup clears the depressed mask and the lock on that group.
+        assert_eq!(model.clear_modifier_state(), Some(modifiers(0, 0, 1)));
+
+        // A lock alone, with no key held, is still state to clear.
+        let mut locked = self::model(&keymap, 0);
+        locked.record_emitted(modifiers(0, lock_mask, 0));
+        assert!(locked.has_active_modifiers());
     }
 
     #[test]

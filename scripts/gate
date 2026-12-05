@@ -151,7 +151,7 @@ test_live_session() {
         "$niri" -p waldo-screencopy --test live_capture
     test_with_prerequisites observation_grounding_reaches_capture_and_fail_closed_target_checks \
         "$niri" -p waldo-service --test live_observe
-    test_with_prerequisites the_compositor_keymap_is_the_one_typed_with \
+    test_with_prerequisites a_virtual_keyboard_initialises_in_the_live_session \
         "$niri" -p waldo-virtual-keyboard --test live_session
     test_with_prerequisites an_active_layout_outside_the_keymap_is_a_distinct_mismatch_report \
         "$niri" -p waldo-virtual-keyboard --test live_session

@@ -1,6 +1,9 @@
-//! Pinned live test: inside a Niri session the compositor's own keymap is
-//! obtained, compiles, and a virtual keyboard initialises against it.
-//! The gate opts into these tests when a live Niri session is available.
+//! Pinned live tests: inside a Niri session a virtual keyboard initialises
+//! and reports an active layout its keymap lacks as a distinct mismatch.
+//! That the keymap it types with is the compositor's own, and not the XKB
+//! environment's, is held by `live_dispatch_honours_refusal_and_recovers_the_keymap`
+//! inside the crate, which can read the keymap in use. The gate opts into
+//! these tests when a live Niri session is available.
 
 use std::sync::Arc;
 
@@ -10,7 +13,7 @@ use waldo_virtual_keyboard::{ActiveLayout, VirtualKeyboardExecutor};
 
 #[test]
 #[ignore = "requires a live Niri session"]
-fn the_compositor_keymap_is_the_one_typed_with() {
+fn a_virtual_keyboard_initialises_in_the_live_session() {
     VirtualKeyboardExecutor::initialise(
         DesktopEndpoints::from_process_environment(),
         Arc::new(|| {
@@ -20,7 +23,7 @@ fn the_compositor_keymap_is_the_one_typed_with() {
             })
         }),
     )
-    .expect("the live seat exposes a keyboard whose keymap compiles");
+    .expect("the live session offers a virtual keyboard with a keymap that compiles");
 }
 
 #[test]
