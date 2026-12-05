@@ -627,6 +627,12 @@ impl Ending {
         self.unended.is_some()
     }
 
+    /// Everything that went wrong where something outlived the end, or
+    /// `None` when nothing did.
+    pub(super) fn cleanup_limitation(&self) -> Option<String> {
+        self.left_behind().then(|| self.problems()).flatten()
+    }
+
     /// Everything that went wrong, or `None` when the runtime ended cleanly.
     pub(super) fn problems(&self) -> Option<String> {
         match (&self.supervisor, &self.unended) {
@@ -773,11 +779,22 @@ pub(super) fn check_accessibility_service(bus_config: Option<&Path>) -> Accessib
     let directory = std::env::var_os("XDG_RUNTIME_DIR")
         .map_or_else(std::env::temp_dir, PathBuf::from)
         .join(format!("waldo-a11y-{}", runtime_identifier()));
-    let mut runtime = Runtime::new(directory);
-    let answered = runtime
-        .start_scope("sleep", ["infinity"])
-        .and_then(|()| runtime.start_scope_process())
-        .and_then(|()| runtime.start_session_bus(None, bus_config));
+    check_in_runtime(Runtime::new(directory), |runtime| {
+        runtime
+            .start_scope("sleep", ["infinity"])
+            .and_then(|()| runtime.start_scope_process())
+            .and_then(|()| runtime.start_session_bus(None, bus_config))
+            .map(drop)
+    })
+}
+
+/// Asks the service through `ask` in `runtime`, then ends the runtime and
+/// judges both.
+fn check_in_runtime(
+    mut runtime: Runtime,
+    ask: impl FnOnce(&mut Runtime) -> Result<(), StartError>,
+) -> AccessibilityCheck {
+    let answered = ask(&mut runtime);
     accessibility_check(answered, &runtime.end())
 }
 
@@ -870,15 +887,19 @@ mod tests {
         fs,
         io::{BufRead, BufReader, Write},
         os::unix::net::UnixListener,
-        path::Path,
-        process::Command,
+        path::{Path, PathBuf},
+        process::{Command, Stdio},
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
         thread,
         time::{Duration, Instant},
     };
 
     use super::{
         AccessibilityCheck, Ending, NIRI_CONFIG, Runtime, accessibility_check,
-        check_accessibility_service, spawn_ready_supervisor,
+        check_accessibility_service, check_in_runtime, spawn_ready_supervisor,
     };
     use crate::StartError;
 
@@ -954,14 +975,28 @@ mod tests {
 
     #[test]
     fn a_failed_supervisor_behind_a_desktop_that_ended_in_full_leaves_nothing() {
-        use std::process::Stdio;
-
         let root = nix::unistd::mkdtemp(&std::env::temp_dir().join("waldo-end-XXXXXX")).unwrap();
         let directory = root.join("desktop");
         fs::create_dir(&directory).unwrap();
-        let mut runtime = Runtime::new(directory.clone());
-        // A supervisor that fails as it is told to stop, over a scope the
-        // kernel has already emptied and removed.
+        let runtime = failing_supervisor_runtime(&root, directory.clone());
+
+        let ending = runtime.end();
+        let removed = !directory.exists();
+        fs::remove_dir_all(root).unwrap();
+        assert!(removed);
+        assert!(!ending.left_behind());
+        assert_eq!(ending.cleanup_limitation(), None);
+        let problems = ending.problems().unwrap();
+        assert!(
+            problems.contains("exited with exit status: 3"),
+            "{problems}"
+        );
+    }
+
+    /// A runtime in `directory` whose supervisor fails as it is told to
+    /// stop, over a scope the kernel has already emptied and removed.
+    fn failing_supervisor_runtime(root: &Path, directory: PathBuf) -> Runtime {
+        let mut runtime = Runtime::new(directory);
         runtime.scope_group = Some(root.join("removed-group"));
         let mut supervisor = Command::new("sh")
             .args(["-c", "read -r _; exit 3"])
@@ -970,17 +1005,39 @@ mod tests {
             .unwrap();
         let keep_open = supervisor.stdin.take().unwrap();
         runtime.supervisor = Some((supervisor, keep_open));
+        runtime
+    }
 
-        let ending = runtime.end();
-        let removed = !directory.exists();
+    #[test]
+    fn a_check_whose_supervisor_alone_failed_is_asked_again() {
+        let root =
+            nix::unistd::mkdtemp(&std::env::temp_dir().join("waldo-recheck-XXXXXX")).unwrap();
+        let checks = Arc::new(AtomicUsize::new(0));
+        let readiness = crate::Readiness::with_check(Duration::ZERO, {
+            let root = root.clone();
+            let checks = Arc::clone(&checks);
+            move || {
+                let check = checks.fetch_add(1, Ordering::SeqCst);
+                let directory = root.join(format!("check-{check}"));
+                fs::create_dir(&directory).unwrap();
+                check_in_runtime(failing_supervisor_runtime(&root, directory), |_| Ok(()))
+            }
+        });
+
+        let limitation = readiness.accessibility_limitation().unwrap();
+        assert!(limitation.contains("ended badly"), "{limitation}");
+        assert!(limitation.contains("exit status: 3"), "{limitation}");
+        // The old answer comes back at once and a second check begins
+        // behind it, since the first left nothing behind.
+        assert!(readiness.accessibility_limitation().is_some());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while checks.load(Ordering::SeqCst) < 2 || readiness.kept().checking {
+            assert!(Instant::now() < deadline, "no second check began");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let leftovers = fs::read_dir(&root).unwrap().count();
         fs::remove_dir_all(root).unwrap();
-        assert!(removed);
-        assert!(!ending.left_behind());
-        let problems = ending.problems().unwrap();
-        assert!(
-            problems.contains("exited with exit status: 3"),
-            "{problems}"
-        );
+        assert_eq!(leftovers, 0, "a check left its runtime directory");
     }
 
     #[test]
@@ -1197,7 +1254,10 @@ rm() {{
             }
             let events = start_sleeping_scope(&mut runtime);
             if !group_kept {
+                // Forgotten, the group leaves only the user manager to
+                // stop the scope.
                 fs::remove_file(directory.join("scope-group")).unwrap();
+                runtime.scope_group = None;
             }
 
             let (supervisor, _) = runtime.supervisor.as_ref().unwrap();
@@ -1214,6 +1274,7 @@ rm() {{
             let problems = ending.problems().unwrap();
             assert!(problems.contains("supervisor"), "{case}: {problems}");
             assert!(!ending.left_behind(), "{case}: {problems}");
+            assert_eq!(ending.cleanup_limitation(), None, "{case}");
             assert_eq!(kill(supervisor, None), Err(Errno::ESRCH), "{case}");
             assert!(!directory.exists(), "{case}");
             assert_emptied(&events);
