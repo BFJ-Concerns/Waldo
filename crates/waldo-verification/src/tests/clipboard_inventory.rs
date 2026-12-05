@@ -1,73 +1,22 @@
-use std::{
-    os::unix::fs::PermissionsExt,
-    sync::{Mutex, MutexGuard},
-};
+use std::os::unix::fs::symlink;
 
 use super::*;
 use waldo_verification::PrivateRoot;
 
-// Keep newly written executables out of concurrent process-spawn windows.
-static FAKE_PASTE: Mutex<()> = Mutex::new(());
-
 struct FakePaste {
     root: PrivateRoot,
     executable: PathBuf,
-    _guard: MutexGuard<'static, ()>,
 }
 
 impl FakePaste {
     fn new() -> Self {
-        let guard = FAKE_PASTE.lock().unwrap_or_else(|error| error.into_inner());
         let root = PrivateRoot::create_scratch("clipboard-inventory").unwrap();
         let executable = root.path().join("wl-paste");
-        fs::write(
-            &executable,
-            r#"#!/bin/sh
-set -eu
-directory=${0%/*}
-[ "$1" = --seat ]
-scenario=$2
-shift 2
-printf '%s\n' "$*" >> "$directory/calls"
-case "$1" in
-    --list-types)
-        case "$scenario" in
-            list-failure)
-                printf 'Verbindung fehlgeschlagen\n' >&2
-                exit 1 ;;
-            empty)
-                printf 'Nothing is copied\n' >&2
-                exit 1 ;;
-            other-failure)
-                printf 'Nothing is copied\n' >&2
-                exit 8 ;;
-        esac
-        printf 'text/plain\napplication/octet-stream\napplication/x-empty\n'
-        ;;
-    --no-newline)
-        [ "$2" = --type ]
-        if [ "$scenario" = mime-failure ]; then
-            printf 'Lecture impossible\n' >&2
-            exit 1
-        fi
-        case "$3" in
-            text/plain) printf hello ;;
-            application/octet-stream) printf '\000\377\001' ;;
-            application/x-empty) : ;;
-            *) exit 8 ;;
-        esac
-        ;;
-    *) exit 9 ;;
-esac
-"#,
-        )
-        .unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-        Self {
-            root,
-            executable,
-            _guard: guard,
-        }
+        // The script is already executable. Each link gives it a private
+        // directory for its call log without opening the script for writing.
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/wl-paste");
+        symlink(script, &executable).unwrap();
+        Self { root, executable }
     }
 
     fn inventory(
