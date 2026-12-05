@@ -974,22 +974,41 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_supervisor_behind_a_desktop_that_ended_in_full_leaves_nothing() {
+    fn ending_a_desktop_reports_a_limitation_when_something_is_left_behind() {
         let root = nix::unistd::mkdtemp(&std::env::temp_dir().join("waldo-end-XXXXXX")).unwrap();
-        let directory = root.join("desktop");
-        fs::create_dir(&directory).unwrap();
-        let runtime = failing_supervisor_runtime(&root, directory.clone());
+        let clean = root.join("desktop");
+        fs::create_dir(&clean).unwrap();
+        let blocked = root.join("unexpected-file");
+        fs::write(&blocked, b"blocks directory removal").unwrap();
 
-        let ending = runtime.end();
-        let removed = !directory.exists();
+        let end = |path| {
+            crate::PrivateDesktop {
+                runtime: failing_supervisor_runtime(&root, path),
+                endpoints: waldo_endpoints::DesktopEndpoints::new(
+                    root.join("wayland"),
+                    root.join("niri"),
+                    String::new(),
+                ),
+                x11_display: Err("unused in this test".into()),
+            }
+            .end()
+        };
+        let clean_result = end(clean.clone());
+        let blocked_result = end(blocked.clone());
+        let (directory_removed, file_remains) = (!clean.exists(), blocked.is_file());
         fs::remove_dir_all(root).unwrap();
-        assert!(removed);
-        assert!(!ending.left_behind());
-        assert_eq!(ending.cleanup_limitation(), None);
-        let problems = ending.problems().unwrap();
+
+        assert!(directory_removed);
+        assert_eq!(clean_result, None);
+        assert!(file_remains);
+        let limitation = blocked_result.expect("the desktop left a file behind");
         assert!(
-            problems.contains("exited with exit status: 3"),
-            "{problems}"
+            limitation.contains("could not remove the runtime directory"),
+            "{limitation}"
+        );
+        assert!(
+            limitation.contains("exited with exit status: 3"),
+            "{limitation}"
         );
     }
 
