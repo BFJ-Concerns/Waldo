@@ -347,10 +347,11 @@ to the schema.
   held still, `changing` one still under way when sampling stopped,
   `cursor_only` a change in the pointer's image alone, and `unchanged` no
   difference between any two frames compared. A difference no wider than a
-  text caret counts as none, since a field with the focus blinks its caret
-  for some seconds after its last input, so typing settles once the text
-  holds still; something wider that keeps changing, such as a terminal's
-  block cursor or a spinner, keeps the frame `changing`. Sampling stops when its time
+  text caret, in the place the last such difference took, counts as none,
+  since a field with the focus blinks its caret for some seconds after its
+  last input, so typing settles once the text holds still; something wider
+  that keeps changing, such as a terminal's block cursor or a spinner, or a
+  narrow change that moves, keeps the frame `changing`. Sampling stops when its time
   runs out, which `settle_deadline_reached` reports; sooner, as usually
   happens, once a frame that changed has held still for a short quiet
   period, which `settled` reports; and sooner still where a Stop or a

@@ -2730,6 +2730,32 @@ async fn a_blink_wider_than_a_caret_keeps_the_frame_changing() {
     assert!(result.completion_evidence.settle_deadline_reached);
 }
 
+#[tokio::test]
+async fn text_that_grows_a_sliver_at_a_time_keeps_the_frame_changing() {
+    // Each frame adds two columns of text and draws no caret, so every
+    // difference is as narrow as a caret but lies in a new place.
+    let mut frames = vec![text_field_png(0, false, 1)];
+    frames.extend(
+        (40..160)
+            .step_by(2)
+            .map(|text| text_field_png(text, false, 1)),
+    );
+    let result = act_on_scripted_frames(ScriptedFrameCapturer {
+        frames,
+        capture: Duration::from_millis(30),
+        taken: AtomicUsize::new(0),
+    })
+    .await;
+
+    assert_eq!(
+        result.completion_evidence.frame_state,
+        ApplicationFrameState::Changing,
+        "{:?}",
+        result.completion_evidence
+    );
+    assert!(result.completion_evidence.settle_deadline_reached);
+}
+
 async fn wait_and_capture_batch(
     slow_first_sample: bool,
     verification: Vec<Predicate>,

@@ -11,7 +11,7 @@ use waldo_protocol::{
 
 use crate::{
     batch::BatchActionExecutor,
-    caret::difference_fits_a_caret,
+    caret::{CaretBlinks, Difference, difference},
     desktop::Desktop,
     dispatch::lease_error,
     observe::{
@@ -317,6 +317,7 @@ async fn capture_post_action_observation(
     ));
     let mut settling = FrameSettling::new(Instant::now(), baseline);
     let mut last_frame: Option<SampledFrame> = None;
+    let mut caret_blinks = CaretBlinks::default();
     let mut completion_error = None;
     // Frames are sampled bare; accessibility state is read once, for the
     // frame that is returned, so an application that stopped answering holds
@@ -360,12 +361,12 @@ async fn capture_post_action_observation(
                     sampled.application_png(),
                     sampled.scale(),
                 );
-                tokio::task::spawn_blocking(move || {
-                    difference_fits_a_caret(&previous, &current, scale)
-                })
-                .await
-                // A comparison that did not finish counts as a change.
-                .unwrap_or(false)
+                let measured =
+                    tokio::task::spawn_blocking(move || difference(&previous, &current, scale))
+                        .await
+                        // A comparison that did not finish counts as a change.
+                        .unwrap_or(Difference::Wider);
+                caret_blinks.is_blink(measured)
             }
             _ => false,
         };

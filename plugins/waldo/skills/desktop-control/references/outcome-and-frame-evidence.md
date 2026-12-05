@@ -88,11 +88,13 @@ stopped (*A batch that an action stopped*).
 
 A text caret's blink is not counted as a change. A field with the focus
 blinks its caret for some seconds after its last input, so where two frames
-differ only within a strip as narrow as a caret, Waldo takes it for the
-blink. A batch that types into a field is therefore `settled` once the text
-holds still. Anything wider that goes on changing still counts: a
-terminal's block cursor that blinks, a spinner or a clock keeps the frame
-`changing`, and the outcome `inconclusive`.
+differ only within a strip as narrow as a caret, in the place the last such
+difference took, Waldo takes it for the blink. A batch that types into a
+field is therefore `settled` once the text holds still. Anything wider that
+goes on changing still counts, and so does a narrow change that moves: a
+terminal's block cursor that blinks, a spinner, a clock or text drawn a
+sliver at a time keeps the frame `changing`, and the outcome
+`inconclusive`.
 
 `settle_deadline_reached` is true where sampling ended because that time
 had passed without a change settling, and false where it ended for any
