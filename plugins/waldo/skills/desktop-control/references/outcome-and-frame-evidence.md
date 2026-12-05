@@ -68,7 +68,13 @@ the batch held a `capture` action, the source its last `capture` named.
 After a batch holding an action that can change the screen, which is any
 pointer, key, text, accessibility, window or workspace action, Waldo
 captures that source repeatedly for a bounded time and compares each frame
-with the one before it. `frames_compared` is how many frames it compared so.
+with the one before it. Waldo starts no capture once that time has passed,
+though the last one may end after it. The time is a second, and it does
+not pass before one frame has been compared. Once the application's pixels
+have changed it lasts as long as four of the slowest captures where that
+is longer, and always long enough for two more captures after the first
+change, so the change can be seen to hold still however slow capturing
+is. `frames_compared` is how many frames it compared so.
 It does this after a batch that ran to its end and after one that stopped
 at a `wait` whose timeout passed, and not after one that any other action
 stopped (*A batch that an action stopped*).
@@ -80,19 +86,18 @@ stopped (*A batch that an action stopped*).
 - `cursor_only`: only the pointer's own image changed.
 - `unchanged`: no frame differed from the one it was compared with.
 
-`settle_deadline_reached` is true where Waldo sampled for the whole of that
-time without seeing a change settle, and false where the sampling ended
-sooner for any reason.
+`settle_deadline_reached` is true where sampling ended because that time
+had passed without a change settling, and false where it ended for any
+other reason.
 
 What `unchanged` tells you depends on what was compared:
 
 - **`frames_compared` is 0.** This is the count after a batch holding no
   action that can change the screen, only waits, clipboard actions and
   captures, for which Waldo takes one frame; after a batch that an action
-  other than a timed-out `wait` stopped, for which it also takes one; in a
-  result whose first capture failed, so that it carries no observation;
-  and after a `capture` of another source whose first frame took all the
-  time there was. A capture that fails later also leaves the result with
+  other than a timed-out `wait` stopped, for which it also takes one; and
+  in a result whose first capture failed, so that it carries no
+  observation. A capture that fails later also leaves the result with
   no observation, but keeps the count and the `frame_state` of the frames
   before it.
 - **The result shows the source the batch cited.** The comparison starts

@@ -1,6 +1,7 @@
 //! SHA-256 identities for evidence, computed by the system's sha256sum.
 
 use std::{
+    fs::File,
     io::Write,
     path::Path,
     process::{Command, Stdio},
@@ -53,4 +54,17 @@ fn parse_sha256(output: &[u8]) -> Result<String, Box<dyn std::error::Error>> {
         return Err(format!("sha256sum returned an invalid digest {digest:?}").into());
     }
     Ok(digest)
+}
+
+/// Hash the contents through the descriptor already opened by the caller.
+pub(crate) fn sha256_open_file(file: File) -> Result<String, Box<dyn std::error::Error>> {
+    let output = Command::new("sha256sum").stdin(file).output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "sha256sum failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into());
+    }
+    parse_sha256(&output.stdout)
 }

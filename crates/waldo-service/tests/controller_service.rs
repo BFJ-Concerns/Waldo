@@ -108,7 +108,7 @@ impl ScreenCapturer for FixedCapturer {
 /// The crop always differs from the full output, even when nothing moves.
 struct DifferentCropCapturer {
     crops: AtomicUsize,
-    slow_final_sample: bool,
+    slow_first_sample: bool,
 }
 
 impl ScreenCapturer for DifferentCropCapturer {
@@ -129,8 +129,10 @@ impl ScreenCapturer for DifferentCropCapturer {
         height: i32,
     ) -> Result<Capture, CaptureError> {
         let index = self.crops.fetch_add(1, Ordering::SeqCst);
-        if self.slow_final_sample && index == 2 {
-            // The capture action takes two crops before Act samples its result.
+        if self.slow_first_sample && index == 2 {
+            // The capture action takes two crops before Act samples its
+            // result, so this is the first sample, slower than the least
+            // settle window.
             std::thread::sleep(Duration::from_millis(1100));
         }
         Ok(Capture {
@@ -2534,7 +2536,7 @@ async fn wait_and_capture_actions_return_predicate_and_selected_frame_evidence()
 }
 
 #[tokio::test]
-async fn a_new_source_with_only_one_sample_is_inconclusive_even_when_verification_holds() {
+async fn a_new_source_whose_first_sample_outlasts_a_second_is_still_compared() {
     let result = wait_and_capture_batch(
         true,
         vec![Predicate::FocusedWindow {
@@ -2545,19 +2547,25 @@ async fn a_new_source_with_only_one_sample_is_inconclusive_even_when_verificatio
 
     assert_eq!(result.stop_reason, StopReason::Completed);
     assert_eq!(result.verification, vec![true]);
-    assert_eq!(result.application_outcome, ApplicationOutcome::Inconclusive);
-    assert_eq!(result.completion_evidence.frames_compared, Some(0));
+    // The window stays open until a frame after the baseline has been
+    // compared, and that frame held still.
+    assert!(result.completion_evidence.frames_compared >= Some(1));
+    assert_eq!(
+        result.completion_evidence.frame_state,
+        ApplicationFrameState::Unchanged
+    );
     assert!(result.completion_evidence.settle_deadline_reached);
+    assert_eq!(result.application_outcome, ApplicationOutcome::Completed);
 }
 
 async fn wait_and_capture_batch(
-    slow_final_sample: bool,
+    slow_first_sample: bool,
     verification: Vec<Predicate>,
 ) -> ActResult {
     let path = test_socket();
     let capturer = Arc::new(DifferentCropCapturer {
         crops: AtomicUsize::new(0),
-        slow_final_sample,
+        slow_first_sample,
     });
     let service = ControllerService::bind_with_all_backends(
         &path,
@@ -2630,7 +2638,7 @@ async fn wait_and_capture_batch(
     // the first gives this source its baseline and each subsequent pair counts.
     let crop_reads = capturer.crops.load(Ordering::SeqCst);
     let sampled_frames = crop_reads / 2 - 1;
-    if !slow_final_sample {
+    if !slow_first_sample {
         assert!(sampled_frames >= 3, "expected several post-action samples");
     }
     assert_eq!(
@@ -3215,6 +3223,135 @@ async fn a_failed_handover_leaves_the_session_executable_and_reports_its_cleanup
     shutdown_tx.send(()).unwrap();
     task.await.unwrap().unwrap();
     let _ = fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// Holds Shift through an Act on a virtual keyboard whose compositor
+/// records what it is sent, optionally cuts the keyboard's transport, and
+/// returns Stop's `cleanup_limitation` with the keys the compositor saw.
+async fn stop_after_holding_shift(
+    disconnect: bool,
+) -> (
+    Option<String>,
+    Vec<waldo_virtual_keyboard::scripted::SentInput>,
+    u32,
+) {
+    use waldo_virtual_keyboard::scripted::ScriptedKeyboard;
+
+    let keyboard = ScriptedKeyboard::start("us");
+    let shift = keyboard.keycode("shift");
+    let path = test_socket();
+    let service = ControllerService::bind_with_all_backends(
+        &path,
+        Duration::from_secs(30),
+        Arc::new(FixedInspector),
+        Arc::new(FixedCapturer),
+        keyboard.executor(),
+    )
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(service.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
+    let mut client = ControllerClient::connect(&path, ClientId::new("keyboard-stop").unwrap())
+        .await
+        .unwrap();
+    let ServerMessage::Observed { observation, .. } = client
+        .request(&ClientMessage::Observe {
+            request_id: RequestId::new(2),
+            request: ObserveRequest {
+                source: SourceSelector::Output {
+                    output_id: OutputId("DP-1".into()),
+                },
+                continue_from: None,
+                include_accessibility: false,
+                desktop: Some(DesktopSelector::Live {}),
+            },
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("test observation failed")
+    };
+    let acted = client
+        .request(&ClientMessage::Act {
+            request_id: RequestId::new(3),
+            request: waldo_protocol::ActRequest {
+                observation_id: observation.id,
+                actions: vec![Action::Key {
+                    key: "shift".into(),
+                    state: waldo_protocol::InputState::Pressed,
+                }],
+                verification: Vec::new(),
+            },
+        })
+        .await
+        .unwrap();
+    let ServerMessage::Acted { result, .. } = &acted else {
+        panic!("the Act did not answer: {acted:?}")
+    };
+    assert_eq!(
+        result.receipts[0].status,
+        ReceiptStatus::Executed,
+        "{acted:?}"
+    );
+    if disconnect {
+        keyboard.disconnect();
+    }
+
+    let stopped = client
+        .request(&ClientMessage::Stop {
+            request_id: RequestId::new(4),
+            request: StopRequest::default(),
+        })
+        .await
+        .unwrap();
+    let ServerMessage::Stopped { result, .. } = stopped else {
+        panic!("Stop did not answer")
+    };
+    drop(client);
+    shutdown_tx.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+    let sent = tokio::task::spawn_blocking(move || keyboard.finish())
+        .await
+        .unwrap();
+    (result.cleanup_limitation, sent, shift)
+}
+
+#[tokio::test]
+async fn stop_releases_a_key_an_act_held_and_reports_no_limitation() {
+    use waldo_virtual_keyboard::scripted::SentInput;
+
+    let (limitation, sent, shift) = stop_after_holding_shift(false).await;
+    assert_eq!(limitation, None);
+    let keys: Vec<_> = sent
+        .iter()
+        .filter(|input| matches!(input, SentInput::Key { .. }))
+        .copied()
+        .collect();
+    assert_eq!(
+        keys,
+        vec![
+            SentInput::Key {
+                keycode: shift,
+                pressed: true
+            },
+            SentInput::Key {
+                keycode: shift,
+                pressed: false
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn stop_reports_keys_whose_release_did_not_reach_the_compositor() {
+    let (limitation, _, _) = stop_after_holding_shift(true).await;
+    let limitation = limitation.expect("a release that could not be flushed is reported");
+    assert!(
+        limitation.contains("keys may still be held"),
+        "{limitation}"
+    );
 }
 
 #[tokio::test]

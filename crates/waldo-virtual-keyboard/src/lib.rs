@@ -12,6 +12,8 @@
 mod keymap;
 mod model;
 mod names;
+#[cfg(any(test, feature = "scripted-compositor"))]
+pub mod scripted;
 mod wayland;
 
 use std::{env, fmt, sync::Arc, sync::Mutex};
@@ -203,7 +205,8 @@ impl VirtualKeyboardExecutor {
             state.group = layout.index;
             let mut model = state.model.clone();
             model.set_group(layout.index);
-            let prepared = state.prepare(action, cancellation).map_err(refuse)?;
+            let prepared = KeyboardState::prepare(action, state.group_table(), cancellation)
+                .map_err(refuse)?;
             let transitions = model.plan(prepared, token).map_err(refuse)?;
             check_stopped()?;
             prepare()?;
@@ -421,25 +424,27 @@ impl KeyboardState {
         })
     }
 
+    /// Resolves an action's keys on `table`, the active layout's, looking
+    /// for a Stop at each key and character as it goes.
     fn prepare(
-        &self,
         action: &Action,
+        table: &GroupTable,
         cancellation: &ExecutionToken,
     ) -> Result<PreparedKeyboardAction, ProtocolError> {
-        check_cancellation(Some(cancellation))?;
+        let resolve = |key: &str| {
+            check_cancellation(Some(cancellation))?;
+            Self::resolve_key(key, table)
+        };
         match action {
             Action::Key { key, state } => Ok(PreparedKeyboardAction::Key {
-                keycode: self.resolve_key(key)?,
+                keycode: resolve(key)?,
                 state: *state,
             }),
             Action::KeyChord { keys } => {
                 require_chord_keys(keys)?;
                 Ok(PreparedKeyboardAction::Chord(
                     keys.iter()
-                        .map(|key| {
-                            check_cancellation(Some(cancellation))?;
-                            self.resolve_key(key)
-                        })
+                        .map(|key| resolve(key))
                         .collect::<Result<Vec<_>, _>>()?,
                 ))
             }
@@ -451,7 +456,7 @@ impl KeyboardState {
                 }
                 Ok(PreparedKeyboardAction::Text(Self::resolve_text(
                     text,
-                    self.group_table(),
+                    table,
                     Some(cancellation),
                 )?))
             }
@@ -461,9 +466,8 @@ impl KeyboardState {
         }
     }
 
-    fn resolve_key(&self, name: &str) -> Result<u32, ProtocolError> {
+    fn resolve_key(name: &str, table: &GroupTable) -> Result<u32, ProtocolError> {
         let keysym = require_named_keysym(name)?;
-        let table = self.group_table();
         table
             .named_keycodes
             .get(&keysym.raw())
@@ -715,6 +719,197 @@ mod text_limit_tests {
         let error = require_typeable_length(&"é".repeat(MAX_TEXT_CHARACTERS + 1)).unwrap_err();
         assert_eq!(error.code, waldo_protocol::ErrorCode::InvalidRequest);
         assert!(error.message.contains("clipboard"));
+    }
+}
+
+#[cfg(test)]
+mod preparation_tests {
+    use std::time::Duration;
+
+    use waldo_protocol::{Action, ErrorCode, InputState, TextRoutePreference};
+
+    use super::{KeyboardState, keymap::tests::keymap};
+
+    #[test]
+    fn a_stop_is_looked_for_at_each_key_and_character_as_an_action_is_prepared() {
+        let keymap = keymap("gb");
+        let table = keymap.group(0).unwrap();
+        let mut controller = waldo_controller::Controller::new(Duration::from_secs(30));
+        let connection = controller.connect();
+        let authority = controller
+            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
+            .unwrap();
+        let stop = authority.cancellation();
+        stop.cancel();
+        for action in [
+            Action::Key {
+                key: "a".into(),
+                state: InputState::Pressed,
+            },
+            Action::KeyChord {
+                keys: vec!["ctrl".into(), "a".into()],
+            },
+            Action::Text {
+                text: "abc".into(),
+                route: TextRoutePreference::VirtualKeyboard,
+            },
+        ] {
+            let refused = KeyboardState::prepare(&action, table, stop)
+                .err()
+                .unwrap_or_else(|| panic!("{action:?} was prepared after a Stop"));
+            assert_eq!(refused.code, ErrorCode::Cancelled, "{action:?}");
+        }
+        let refused = KeyboardState::resolve_text("abc", table, Some(stop)).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Cancelled);
+    }
+}
+
+#[cfg(test)]
+mod recorded_dispatch_tests {
+    use std::time::Duration;
+
+    use waldo_action::{ActionExecutionFailure, ActionExecutor};
+    use waldo_controller::{Controller, ExecutionToken};
+    use waldo_protocol::{Action, ErrorCode, InputState};
+
+    use crate::scripted::{ScriptedKeyboard, SentInput};
+
+    fn keys(sent: &[SentInput]) -> Vec<(u32, bool)> {
+        sent.iter()
+            .filter_map(|input| match *input {
+                SentInput::Key { keycode, pressed } => Some((keycode, pressed)),
+                SentInput::Modifiers { .. } => None,
+            })
+            .collect()
+    }
+
+    fn token(controller: &mut Controller) -> ExecutionToken {
+        let connection = controller.connect();
+        controller
+            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
+            .unwrap()
+            .cancellation()
+            .clone()
+    }
+
+    fn chord() -> Action {
+        Action::KeyChord {
+            keys: vec!["ctrl".into(), "a".into()],
+        }
+    }
+
+    #[test]
+    fn an_action_through_the_entry_point_reaches_the_compositor() {
+        let keyboard = ScriptedKeyboard::start("us");
+        let (ctrl, a) = (keyboard.keycode("ctrl"), keyboard.keycode("a"));
+        let mut controller = Controller::new(Duration::from_secs(30));
+        keyboard
+            .executor()
+            .execute(&chord(), &token(&mut controller))
+            .unwrap();
+        assert_eq!(
+            keys(&keyboard.finish()),
+            vec![(ctrl, true), (a, true), (a, false), (ctrl, false)]
+        );
+    }
+
+    #[test]
+    fn a_stop_after_the_last_check_sends_none_of_the_actions_keys() {
+        let keyboard = ScriptedKeyboard::start("us");
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let stop = token(&mut controller);
+        let refused = keyboard
+            .executor()
+            .execute_after_refresh(
+                &chord(),
+                &stop,
+                || Ok(()),
+                || Ok(()),
+                || {
+                    stop.cancel();
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                &refused,
+                ActionExecutionFailure::NotExecuted { error } if error.code == ErrorCode::Cancelled
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(keys(&keyboard.finish()), Vec::new());
+    }
+
+    #[test]
+    fn a_stop_during_dispatch_through_the_entry_point_queues_no_more_keys_and_releases_the_rest() {
+        let keyboard = ScriptedKeyboard::start("us");
+        let (shift, ctrl, a) = (
+            keyboard.keycode("shift"),
+            keyboard.keycode("ctrl"),
+            keyboard.keycode("a"),
+        );
+        let executor = keyboard.executor();
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let stop = token(&mut controller);
+        executor
+            .execute(
+                &Action::Key {
+                    key: "shift".into(),
+                    state: InputState::Pressed,
+                },
+                &stop,
+            )
+            .unwrap();
+        // The Stop arrives as the chord's `a` is queued, with the releases
+        // of `a` and Control still to go.
+        executor
+            .with_state(|state| {
+                let stop = stop.clone();
+                state.device.on_key = Some(Box::new(move |keycode, pressed| {
+                    if keycode == a && pressed {
+                        stop.cancel();
+                    }
+                }));
+                Ok(())
+            })
+            .unwrap();
+        let interrupted = executor.execute(&chord(), &stop).unwrap_err();
+        assert!(
+            matches!(
+                &interrupted,
+                ActionExecutionFailure::Indeterminate { error, .. }
+                    if error.code == ErrorCode::Cancelled
+            ),
+            "{interrupted:?}"
+        );
+        assert_eq!(executor.release_all(), None);
+        drop(executor);
+
+        let sent = keyboard.finish();
+        let pressed = keys(&sent);
+        let interrupted_at = pressed.iter().position(|&key| key == (a, true)).unwrap();
+        assert_eq!(
+            pressed[..=interrupted_at],
+            [(shift, true), (ctrl, true), (a, true)]
+        );
+        let mut released = pressed[interrupted_at + 1..].to_vec();
+        released.sort_unstable();
+        let mut expected = vec![(shift, false), (ctrl, false), (a, false)];
+        expected.sort_unstable();
+        assert_eq!(released, expected);
+        assert!(
+            matches!(
+                sent.last(),
+                Some(SentInput::Modifiers {
+                    depressed: 0,
+                    latched: 0,
+                    locked: 0,
+                    ..
+                })
+            ),
+            "{sent:?}"
+        );
     }
 }
 

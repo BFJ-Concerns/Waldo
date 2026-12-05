@@ -11,7 +11,7 @@
 # Without a Niri session, the gate runs the session tests on a disposable
 # desktop. With --all, the Python suite still runs if that session fails
 # before the suite can run. Live clipboard tests remain opt-in.
-# The private desktop clipboard tests run when their prerequisites are met.
+# The final summary reports test omissions and their reasons.
 set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
@@ -115,11 +115,17 @@ run_one_ignored_test() {
     fi
 }
 
+omit_test() {
+    local name="$1" reason="$2"
+    printf 'Omitted %s (%s)\n' "$name" "$reason" | tee -a "$test_omissions" || return 1
+    [[ "$require_test_prerequisites" != 1 ]]
+}
+
 test_with_prerequisites() {
     local name="$1" missing="$2"
     shift 2
     if [[ -n "$missing" ]]; then
-        printf 'Omitted %s (%s)\n' "$name" "$missing"
+        stage "$name" omit_test "$name" "$missing"
     else
         stage "$name" run_one_ignored_test "$name" "$@"
     fi
@@ -151,7 +157,7 @@ test_live_session() {
         "$niri" -p waldo-screencopy --test live_capture
     test_with_prerequisites observation_grounding_reaches_capture_and_fail_closed_target_checks \
         "$niri" -p waldo-service --test live_observe
-    test_with_prerequisites the_compositor_keymap_is_the_one_typed_with \
+    test_with_prerequisites a_virtual_keyboard_initialises_in_the_live_session \
         "$niri" -p waldo-virtual-keyboard --test live_session
     test_with_prerequisites an_active_layout_outside_the_keymap_is_a_distinct_mismatch_report \
         "$niri" -p waldo-virtual-keyboard --test live_session
@@ -166,7 +172,24 @@ test_live_session() {
 }
 
 test_python_launchers() {
-    stage "Python launcher tests" bounded 10m "${WALDO_GATE_PYTHON:-python3}" -m unittest discover -s scripts/tests -v
+    stage "Python launcher tests" bounded 10m "${WALDO_GATE_PYTHON:-python3}" - "$test_omissions" <<'PYTHON'
+import sys
+import unittest
+
+class GateTestResult(unittest.TextTestResult):
+    def addSkip(self, test, reason):
+        with open(sys.argv[1], "a", encoding="utf-8") as omissions:
+            summary_reason = " ".join(reason.splitlines())
+            print(f"Omitted {test.id()} ({summary_reason})", file=omissions)
+        super().addSkip(test, reason)
+
+
+unittest.main(
+    module=None,
+    argv=["unittest", "discover", "-s", "scripts/tests", "-v"],
+    testRunner=unittest.TextTestRunner(resultclass=GateTestResult, verbosity=2),
+)
+PYTHON
 }
 
 test_session() {
@@ -190,7 +213,7 @@ test_session() {
         if [[ "$run_all" == true && ! -f "$python_done" ]]; then
             # Partial session variables from the outer shell cannot stand
             # in for the failed disposable desktop.
-            NIRI_SOCKET= WAYLAND_DISPLAY= test_python_launchers
+            NIRI_SOCKET='' WAYLAND_DISPLAY='' test_python_launchers
         fi
     else
         stage "live-session tests" test_live_session
@@ -202,17 +225,18 @@ test_session() {
 }
 
 private_desktop_cleanup_test() {
-    local name="$1" missing="$2" x11="$3"
+    local name="$1" prerequisite="$2" x11="$3"
     shift 3
     local require_x11=0
-    if [[ -z "$missing" ]]; then
+    if [[ -z "$prerequisite" ]]; then
         if [[ -n "$x11" ]]; then
-            printf 'Omitted X11 socket and lock cleanup check in %s (%s)\n' "$name" "$x11"
+            stage "X11 socket and lock cleanup check in $name" omit_test \
+                "X11 socket and lock cleanup check in $name" "$x11"
         else
             require_x11=1
         fi
     fi
-    WALDO_TEST_REQUIRE_PRIVATE_X11="$require_x11" test_with_prerequisites "$name" "$missing" "$@"
+    WALDO_TEST_REQUIRE_PRIVATE_X11="$require_x11" test_with_prerequisites "$name" "$prerequisite" "$@"
 }
 
 missing_programs() {
@@ -314,15 +338,9 @@ PYTHON
     esac
 }
 
-require_private_desktop_prerequisites() {
-    local missing result=0
-    for missing in "$@"; do
-        if [[ -n "$missing" ]]; then
-            printf 'Required private desktop prerequisite: %s\n' "$missing" >&2
-            result=1
-        fi
-    done
-    return "$result"
+run_private_desktop_tests() {
+    require_test_prerequisites="${WALDO_GATE_REQUIRE_PRIVATE_DESKTOPS:-0}" \
+        stage "private desktop tests" test_private_desktops
 }
 
 test_private_desktops() {
@@ -359,9 +377,6 @@ test_private_desktops() {
     local cgroup=
     if [[ ! -f /sys/fs/cgroup/cgroup.controllers ]]; then
         cgroup="no cgroup v2 hierarchy"
-    fi
-    if [[ "${WALDO_GATE_REQUIRE_PRIVATE_DESKTOPS:-0}" == 1 ]]; then
-        stage "private desktop prerequisites" require_private_desktop_prerequisites "$gtk_runtime" "$french_glib" "$x11" "$cgroup"
     fi
 
     test_with_prerequisites runtime::tests::the_nested_compositor_accepts_its_configuration \
@@ -427,11 +442,30 @@ test_private_desktops() {
         "$runtime" "$x11" -p waldo-service --test private_desktop_failure
 }
 
+report_test_omissions() {
+    printf '\nTest omissions:\n'
+    if [[ -s "$test_omissions" ]]; then
+        cat -- "$test_omissions"
+    else
+        printf 'No test omissions recorded.\n'
+    fi
+    if [[ "$mode" == full || "$mode" == --session-tests ]]; then
+        printf 'Opt-in only (requires a live Niri session with an empty clipboard):\n'
+        printf '  waldo-clipboard: live_ unit tests and the live_session test target\n'
+        printf '  waldo-service: live_clipboard test target\n'
+    fi
+}
+
+require_test_prerequisites=0
 if [[ "$mode" != --check ]]; then
-    # A child running session tests already has its parent's short TMPDIR.
-    if [[ "$mode" != --session-tests || "$use_disposable_session" == true ]]; then
+    # The disposable-session child records omissions alongside its completion
+    # marker. Only the outer gate prints the summary and removes the files.
+    if [[ "$mode" == --session-tests && -n "${WALDO_GATE_SESSION_DONE:-}" ]]; then
+        test_omissions="${WALDO_GATE_SESSION_DONE%/*}/test-omissions"
+    else
         test_directory=$(short_test_directory)
-        trap 'rm -rf -- "$test_directory"' EXIT
+        test_omissions="$test_directory/test-omissions"
+        trap 'report_test_omissions; rm -rf -- "$test_directory"' EXIT
         export TMPDIR="$test_directory"
     fi
     # A headless login can have a user manager without exporting its path.
@@ -444,7 +478,7 @@ if [[ "$mode" != --check ]]; then
 fi
 
 case "$mode" in
-    --private-desktops) stage "private desktop tests" test_private_desktops ;;
+    --private-desktops) run_private_desktop_tests ;;
     --session-tests) test_session || exit 1 ;;
     *)
         stage "cargo fmt --check" bounded 5m cargo fmt --all --check
@@ -453,7 +487,7 @@ case "$mode" in
         stage "systemd-analyze verify" verify_service_file
         if [[ "$mode" == full ]]; then
             stage "cargo test" bounded 20m cargo test --workspace
-            stage "private desktop tests" test_private_desktops
+            run_private_desktop_tests
             test_session || exit 1
         fi
         ;;

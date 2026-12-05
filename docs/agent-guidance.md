@@ -357,7 +357,13 @@ agent needs it.
   observation's source, or the one the batch's last `capture` action named.
   When a batch holds an action that can change the screen and either runs
   to its end or stops at a `wait` with `wait_failed`, Act samples that
-  source for a bounded time and compares successive frames.
+  source for a bounded time and compares successive frames. Act starts no
+  capture once that time has passed, though the last one may end after it.
+  The time is a second, and it does not pass before one frame has been
+  compared. Once the application's pixels have changed it lasts as long as
+  four of the slowest captures where that is longer, and always long
+  enough for two more captures after the first change, so the change can
+  be seen to hold still however slow capturing is.
   `frames_compared` counts those comparisons. `settled` is a change that then
   held still, `changing` one still under way when sampling stopped,
   `cursor_only` a change in the pointer's image alone, and `unchanged` no
@@ -373,8 +379,7 @@ agent needs it.
   `unchanged` and `settle_deadline_reached` is false. If the capture fails,
   the result has no observation and `completion_error` gives the cause.
   A batch of only waits, clipboard actions and captures also gets one
-  frame. The first frame of a newly captured source can take all the
-  sampling time. Whenever `frames_compared` is 0, `unchanged` reports
+  frame. Whenever `frames_compared` is 0, `unchanged` reports
   that nothing was compared. When samples show the cited source, Act
   starts from the cited observation, so `unchanged` means the
   application's pixels there were, at each sample, as that observation
@@ -431,7 +436,12 @@ agent needs it.
   characters, and reads the result. Text sent into a field that
   holds text adds to it. To replace what a field holds, the agent uses the
   accessibility action's `set_text` operation on the field's handle, or
-  selects what is to go and sends the text over the selection.
+  selects what is to go and sends the text over the selection. `set_text`
+  reads the field back: it is `executed` only once the field is seen to
+  hold the text and nothing else, within a second, and `indeterminate`
+  with `verification_failed` when the field gives no text to read, does
+  not hold exactly the text by then, or the batch is stopped first. A
+  field that masks or reformats its text is `indeterminate` every time.
 - **Where entered text lands.** Waldo finds the field, and reads its caret
   and selection, as the text action runs, in the window that has focus
   then, so the agent need not observe with `include_accessibility` first.
@@ -533,24 +543,25 @@ agent needs it.
   plans any keys: the compositor's active layout and its keymap disagree,
   and the refusal lasts until they agree, so sending the action again can
   meet it again. Where it returns, the agent tells the operator.
-- **Typed text beside a held modifier.** The virtual keyboard refuses
-  text with `unsupported_capability` while a modifier key a `key` action
-  pressed is held, or while a lock, such as Caps Lock, that Waldo's keys
-  turned on is still on. Named `virtual_keyboard`, the text comes back
-  `failed`, and sending it again changes nothing until the agent releases
-  the modifier with a `key` whose `state` is `released`, or turns the lock
-  off, releasing a lock key still held and then pressing and releasing it
-  once more; `automatic` pastes instead where it can.
+- **Text over held keys.** Typed text presses and releases every key it
+  types with. While an earlier action holds a modifier or a lock, all typed
+  text is refused with `unsupported_capability`; while it holds any other
+  key, text typed with that key is refused the same way, before any key is
+  sent, and text that needs none of the held keys still goes out. The agent
+  releases the held key, or turns the lock off, before sending the text: a
+  lock key still held is released first and then pressed and released once
+  more, since a press of a key already held does not toggle the lock.
+  Named `virtual_keyboard`, such text comes back `failed`; `automatic`
+  pastes it instead where it can.
 - **Keys held from one action to the next.** A `key` whose `state` is
-  `pressed` stays held until a `key` releases it, typed text types that
-  same key (it is pressed and released for the character and is no longer
-  held), Waldo adopts a replacement keymap as above, or the lease ends. A
-  `key_chord` sent while keys are held uses them as they are: it presses
-  and releases each of its other keys once and leaves the held keys held.
-  A Stop during a keyboard action leaves it `failed` with `cancelled` where
-  none of its keys had been queued, and `indeterminate` with `cancelled`
-  where some had, since those may have reached the application; the Stop
-  then releases every key the lease holds.
+  `pressed` stays held until a `key` releases it, Waldo adopts a
+  replacement keymap as above, or the lease ends. A `key_chord` sent while
+  keys are held uses them as they are: it presses and releases each of its
+  other keys once and leaves the held keys held. A Stop during a keyboard
+  action leaves it `failed` with `cancelled` where none of its keys had
+  been queued, and `indeterminate` with `cancelled` where some had, since
+  those may have reached the application; the Stop then releases every key
+  the lease holds.
 - **Pasted text.** The `clipboard_paste` text route offers the text on the
   desktop's clipboard, sends the focused application the paste chord, and
   when it finishes, failed or not, puts back what the clipboard held

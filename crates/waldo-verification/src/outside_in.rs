@@ -15,6 +15,7 @@ use image::{DynamicImage, GenericImageView, ImageFormat};
 use niri_ipc::{Action as NiriAction, Request, Response, socket::Socket};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use waldo_protocol::{LogicalPoint, LogicalRect};
 use waldo_verification::{
     FixtureRect, PrivacyScan, PrivateRoot, TargetGrid, capture_niri_topology, scan_private_root,
 };
@@ -68,15 +69,31 @@ impl OutsideInSummary {
             self.continuous_completion.outcome == "passed",
             "continuous completion",
         );
+        require(
+            self.continuous_completion.stop_completed_within_limit,
+            "continuous completion Stop",
+        );
         match &self.transparent_interception {
-            Some(result) => require(result.outcome == "passed", "transparent interception"),
+            Some(result) => {
+                require(result.outcome == "passed", "transparent interception");
+                require(
+                    result.stop_completed_within_limit,
+                    "transparent interception Stop",
+                );
+            }
             None => require(
                 false,
-                "transparent interception (not run: continuous completion did not pass)",
+                "transparent interception (not run: continuous completion or its Stop failed)",
             ),
         }
         match &self.contradictory_state {
-            Some(result) => require(result.outcome == "passed", "contradictory state"),
+            Some(result) => {
+                require(result.outcome == "passed", "contradictory state");
+                require(
+                    result.stop_completed_within_limit,
+                    "contradictory state Stop",
+                );
+            }
             None => require(
                 false,
                 "contradictory state (not run: an earlier circuit did not pass)",
@@ -231,7 +248,7 @@ struct ContradictoryStateResult {
     act_external_deadline_reached: bool,
     receipt_status: Option<String>,
     application_outcome: Option<String>,
-    verification_results: Vec<bool>,
+    verification_results: Option<[bool; 2]>,
     verification_agreement: Option<String>,
     fixture_clicks: u64,
     fixture_phase: u64,
@@ -706,20 +723,20 @@ pub fn run(options: Options) -> Result<OutsideInSummary, Box<dyn std::error::Err
     let delayed = run_delayed(&options, &mut harness.mcp)?;
     require_stop(&mut harness.mcp)?;
     let continuous = run_continuous(&options, &mut harness.mcp)?;
-    require_stop(&mut harness.mcp)?;
-    let (transparent_interception, contradictory_state) = if continuous.outcome == "passed" {
-        {
+    let (transparent_interception, contradictory_state) =
+        if continuous.outcome == "passed" && continuous.stop_completed_within_limit {
             let interception = run_transparent_interception(&options, &mut harness.mcp)?;
-            let contradiction = if interception.service_healthy_after_stop {
+            let contradiction = if interception.stop_completed_within_limit
+                && interception.service_healthy_after_stop
+            {
                 Some(run_contradictory_state(&options, &mut harness.mcp)?)
             } else {
                 None
             };
             (Some(interception), contradiction)
-        }
-    } else {
-        (None, None)
-    };
+        } else {
+            (None, None)
+        };
 
     let output_id = delayed.output_id.clone();
     let (identity, controller_socket_removed) = harness.shutdown()?;
@@ -1315,14 +1332,7 @@ fn run_continuous(
                 "independent_oracle_still_changing": still_changing
             }),
         )?;
-        let stop = mcp.call_with_timeout(
-            "tools/call",
-            json!({"name": "stop", "arguments": {}}),
-            Duration::from_secs(5),
-        )?;
-        if let Some(response) = &stop {
-            write_json(directory.join("stop-response.json"), response)?;
-        }
+        let stop = stop_and_record(mcp, &directory)?;
         fixture.terminate_checked()?;
         return Ok(ContinuousCompletionResult {
             outcome: if still_changing {
@@ -1339,9 +1349,7 @@ fn run_continuous(
             frames_after_probe: after_probe.frame_count,
             independent_oracle_still_changing: still_changing,
             later_image_digest_changed: None,
-            stop_completed_within_limit: stop
-                .as_ref()
-                .is_some_and(|stop| tool_succeeded(stop, "stopped")),
+            stop_completed_within_limit: stop,
         });
     };
     let acted = parse_observation(&acted_response, &directory, "act")?;
@@ -1360,14 +1368,7 @@ fn run_continuous(
         && frame_state.as_deref() == Some("changing")
         && settle_deadline_reached == Some(true)
         && still_changing;
-    let stop = mcp.call_with_timeout(
-        "tools/call",
-        json!({"name": "stop", "arguments": {}}),
-        Duration::from_secs(5),
-    )?;
-    if let Some(response) = &stop {
-        write_json(directory.join("stop-response.json"), response)?;
-    }
+    let stop = stop_and_record(mcp, &directory)?;
     fixture.terminate_checked()?;
 
     Ok(ContinuousCompletionResult {
@@ -1381,9 +1382,7 @@ fn run_continuous(
         frames_after_probe: after_probe.frame_count,
         independent_oracle_still_changing: still_changing,
         later_image_digest_changed: None,
-        stop_completed_within_limit: stop
-            .as_ref()
-            .is_some_and(|stop| tool_succeeded(stop, "stopped")),
+        stop_completed_within_limit: stop,
     })
 }
 
@@ -1576,7 +1575,7 @@ fn run_contradictory_state(
             act_external_deadline_reached: true,
             receipt_status: None,
             application_outcome: None,
-            verification_results: Vec::new(),
+            verification_results: None,
             verification_agreement: None,
             fixture_clicks: state.click_count,
             fixture_phase: state.phase,
@@ -1590,15 +1589,13 @@ fn run_contradictory_state(
     })?;
     let receipt_status = first_receipt_status(&acted_response);
     let application_outcome = result_text(&acted_response, "application_outcome");
-    let verification_results =
-        acted_response["result"]["structuredContent"]["result"]["verification"]
-            .as_array()
-            .map(|results| results.iter().filter_map(Value::as_bool).collect())
-            .unwrap_or_default();
+    let verification_results = decode_verification_results(
+        &acted_response["result"]["structuredContent"]["result"]["verification"],
+    );
     let verification_agreement = completion_text(&acted_response, "verification_agreement");
     let passed = receipt_status.as_deref() == Some("executed")
         && application_outcome.as_deref() == Some("inconclusive")
-        && verification_results == [true, false]
+        && verification_results == Some([true, false])
         && verification_agreement.as_deref() == Some("contradictory")
         && state.click_count == 1
         && state.phase >= 1;
@@ -1616,6 +1613,10 @@ fn run_contradictory_state(
         fixture_phase: state.phase,
         stop_completed_within_limit: stop,
     })
+}
+
+fn decode_verification_results(results: &Value) -> Option<[bool; 2]> {
+    <[bool; 2]>::deserialize(results).ok()
 }
 
 fn stop_and_record(
@@ -1654,7 +1655,9 @@ fn service_health_check(
 /// response: neither a JSON-RPC error nor a tool error.
 fn tool_succeeded(response: &Value, expected_type: &str) -> bool {
     response.get("error").is_none()
-        && response["result"]["isError"].as_bool() != Some(true)
+        && response["result"]
+            .get("isError")
+            .is_none_or(|flag| flag.as_bool() == Some(false))
         && response["result"]["structuredContent"]["type"] == expected_type
 }
 
@@ -1663,10 +1666,14 @@ fn tool_succeeded(response: &Value, expected_type: &str) -> bool {
 /// batch.
 pub(crate) fn require_stop(mcp: &mut McpClient) -> Result<(), Box<dyn std::error::Error>> {
     let response = mcp.call("tools/call", json!({"name": "stop", "arguments": {}}))?;
-    if tool_succeeded(&response, "stopped") {
+    check_stop_response(&response)
+}
+
+pub(crate) fn check_stop_response(response: &Value) -> Result<(), Box<dyn std::error::Error>> {
+    if tool_succeeded(response, "stopped") {
         Ok(())
     } else {
-        Err(format!("Stop between circuits failed: {response}").into())
+        Err(format!("Stop failed: {response}").into())
     }
 }
 
@@ -2035,6 +2042,17 @@ fn wait_for_accessibility_state(
     )?)
 }
 
+fn usable_observation_bounds(bounds: LogicalRect, source_pixels: PixelSize) -> bool {
+    let valid_axis = |origin: f64, extent: f64| {
+        let end = origin + extent;
+        origin.is_finite() && extent > 0.0 && end.is_finite() && end > origin
+    };
+    source_pixels.width > 0
+        && source_pixels.height > 0
+        && valid_axis(bounds.origin.x, bounds.width)
+        && valid_axis(bounds.origin.y, bounds.height)
+}
+
 pub(crate) fn parse_observation(
     response: &Value,
     directory: &Path,
@@ -2058,6 +2076,26 @@ pub(crate) fn parse_observation(
     let image_digest = crate::digest::sha256_bytes(&image_bytes)?;
     let source_pixels: PixelSize =
         serde_json::from_value(observation["coordinates"]["source_pixels"].clone())?;
+    let bounds = &observation["coordinates"]["logical_bounds"];
+    let bounds = LogicalRect {
+        origin: LogicalPoint {
+            x: bounds["origin"]["x"]
+                .as_f64()
+                .ok_or("logical origin x is not numeric")?,
+            y: bounds["origin"]["y"]
+                .as_f64()
+                .ok_or("logical origin y is not numeric")?,
+        },
+        width: bounds["width"]
+            .as_f64()
+            .ok_or("logical width is not numeric")?,
+        height: bounds["height"]
+            .as_f64()
+            .ok_or("logical height is not numeric")?,
+    };
+    if !usable_observation_bounds(bounds, source_pixels) {
+        return Err(format!("MCP {label} observation has unusable coordinate bounds").into());
+    }
     let model_pixels: PixelSize =
         serde_json::from_value(observation["coordinates"]["model_image_pixels"].clone())?;
     if image.dimensions() != (model_pixels.width, model_pixels.height) {
@@ -2084,19 +2122,11 @@ pub(crate) fn parse_observation(
         source_pixels,
         model_pixels,
         logical_origin: FloatPoint {
-            x: observation["coordinates"]["logical_bounds"]["origin"]["x"]
-                .as_f64()
-                .ok_or("logical origin x is not numeric")?,
-            y: observation["coordinates"]["logical_bounds"]["origin"]["y"]
-                .as_f64()
-                .ok_or("logical origin y is not numeric")?,
+            x: bounds.origin.x,
+            y: bounds.origin.y,
         },
-        logical_width: observation["coordinates"]["logical_bounds"]["width"]
-            .as_f64()
-            .ok_or("logical width is not numeric")?,
-        logical_height: observation["coordinates"]["logical_bounds"]["height"]
-            .as_f64()
-            .ok_or("logical height is not numeric")?,
+        logical_width: bounds.width,
+        logical_height: bounds.height,
         image,
         image_digest,
         accessibility: observation["accessibility"]
@@ -2155,10 +2185,11 @@ fn select_target(grid: &TargetGrid) -> (&waldo_verification::FixturePoint, Cell)
 fn model_to_logical(observation: &ToolObservation, x: u32, y: u32) -> FloatPoint {
     FloatPoint {
         x: observation.logical_origin.x
-            + f64::from(x) * observation.logical_width / f64::from(observation.model_pixels.width),
+            + (f64::from(x) / f64::from(observation.model_pixels.width))
+                * observation.logical_width,
         y: observation.logical_origin.y
-            + f64::from(y) * observation.logical_height
-                / f64::from(observation.model_pixels.height),
+            + (f64::from(y) / f64::from(observation.model_pixels.height))
+                * observation.logical_height,
     }
 }
 
@@ -2485,18 +2516,99 @@ mod tests {
     }
 
     #[test]
+    fn contradictory_state_requires_exactly_two_boolean_results() {
+        use serde_json::json;
+
+        assert_eq!(
+            super::decode_verification_results(&json!([true, false])),
+            Some([true, false])
+        );
+        for malformed in [
+            json!([true, "invalid", false]),
+            json!([true, "invalid"]),
+            json!([true]),
+            json!([true, false, true]),
+            json!(null),
+        ] {
+            assert_eq!(
+                super::decode_verification_results(&malformed),
+                None,
+                "{malformed}"
+            );
+        }
+    }
+
+    #[test]
+    fn observation_bounds_must_cover_real_pixels_and_a_finite_rectangle() {
+        use waldo_protocol::{LogicalPoint, LogicalRect};
+
+        let pixels = PixelSize {
+            width: 640,
+            height: 480,
+        };
+        let valid = LogicalRect {
+            origin: LogicalPoint {
+                x: -640.0,
+                y: -480.0,
+            },
+            width: 640.0,
+            height: 480.0,
+        };
+        assert!(super::usable_observation_bounds(valid, pixels));
+        for invalid in [
+            LogicalRect {
+                width: 0.0,
+                ..valid
+            },
+            LogicalRect {
+                height: -1.0,
+                ..valid
+            },
+            LogicalRect {
+                origin: LogicalPoint {
+                    x: f64::MAX,
+                    y: 0.0,
+                },
+                width: f64::MAX,
+                ..valid
+            },
+            LogicalRect {
+                origin: LogicalPoint {
+                    x: 0.0,
+                    y: f64::NEG_INFINITY,
+                },
+                ..valid
+            },
+        ] {
+            assert!(!super::usable_observation_bounds(invalid, pixels));
+        }
+        assert!(!super::usable_observation_bounds(
+            valid,
+            PixelSize { width: 0, ..pixels }
+        ));
+    }
+
+    #[test]
     fn only_the_expected_successful_response_counts_as_success() {
         use serde_json::json;
 
         let stopped = json!({"result": {"structuredContent": {"type": "stopped"}}});
         let tool_error =
-            json!({"result": {"isError": true, "structuredContent": {"type": "error"}}});
+            json!({"result": {"isError": true, "structuredContent": {"type": "stopped"}}});
         let rpc_error = json!({"error": {"code": -32603, "message": "internal"}});
 
-        assert!(super::tool_succeeded(&stopped, "stopped"));
-        assert!(!super::tool_succeeded(&stopped, "queried"));
-        assert!(!super::tool_succeeded(&tool_error, "stopped"));
-        assert!(!super::tool_succeeded(&rpc_error, "queried"));
+        assert!(super::check_stop_response(&stopped).is_ok());
+        assert!(super::check_stop_response(&tool_error).is_err());
+        let mut malformed_flag = stopped.clone();
+        malformed_flag["result"]["isError"] = json!("true");
+        assert!(super::check_stop_response(&malformed_flag).is_err());
+        assert!(super::check_stop_response(&rpc_error).is_err());
+        assert!(
+            super::check_stop_response(
+                &json!({"result": {"structuredContent": {"type": "queried"}}})
+            )
+            .is_err()
+        );
     }
     #[test]
     fn selected_seeded_target_stays_well_inside_its_expected_cell() {

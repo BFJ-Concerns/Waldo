@@ -92,6 +92,58 @@ mod tests {
     use niri_ipc::Response;
 
     #[test]
+    fn a_write_after_its_deadline_sends_nothing() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let error = write_request(&mut client, b"{}\n", Instant::now()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        server.set_nonblocking(true).unwrap();
+        let mut byte = [0; 1];
+        assert_eq!(
+            io::Read::read(&mut &server, &mut byte).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn one_deadline_bounds_a_write_to_a_peer_that_reads_slowly() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        // The peer reads a little now and then, so each write makes some
+        // progress: a deadline started afresh at each write would never
+        // elapse, and the write would last until the peer gives up.
+        let (finished, stop_reading) = std::sync::mpsc::channel::<()>();
+        let peer = std::thread::spawn(move || {
+            let started = Instant::now();
+            let mut chunk = [0; 4096];
+            server
+                .set_read_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
+            while started.elapsed() < Duration::from_secs(3)
+                && matches!(
+                    stop_reading.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                )
+            {
+                std::thread::sleep(Duration::from_millis(50));
+                if matches!(io::Read::read(&mut &server, &mut chunk), Ok(0)) {
+                    break;
+                }
+            }
+        });
+        let request = vec![b' '; 16 * 1024 * 1024];
+        let started = Instant::now();
+        let error =
+            write_request(&mut client, &request, started + Duration::from_millis(400)).unwrap_err();
+        let took = started.elapsed();
+        drop(finished);
+        peer.join().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error:?}");
+        assert!(
+            took >= Duration::from_millis(400) && took < Duration::from_millis(1500),
+            "{took:?}"
+        );
+    }
+
+    #[test]
     fn each_read_consumes_only_one_newline_delimited_reply() {
         let (client, mut server) = UnixStream::pair().unwrap();
         server

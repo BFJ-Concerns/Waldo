@@ -6,7 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use waldo_controller::ExecutionToken;
 use waldo_protocol::{InputState, ProtocolError};
 
-use crate::{check_cancellation, keymap::KeySequence};
+use crate::{
+    check_cancellation,
+    keymap::{KeySequence, KeyStroke},
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum KeyboardTransition {
@@ -86,12 +89,25 @@ impl KeyboardModel {
         prepared: PreparedKeyboardAction,
         cancellation: Option<&ExecutionToken>,
     ) -> Result<Vec<KeyboardTransition>, ProtocolError> {
-        check_cancellation(cancellation)?;
+        // A Stop is looked for at each key, chord key and stroke as it is
+        // planned, so one that arrives partway ends the plan there.
         // Refuse before recording anything: a plan that fails emits no
         // transition, so it must leave no announcement behind either.
         if matches!(prepared, PreparedKeyboardAction::Text(_)) && self.has_active_modifiers() {
             return Err(ProtocolError::unsupported_capability(
                 "virtual-keyboard text is unavailable while an explicit modifier or lock state is active",
+            ));
+        }
+        // Text presses and releases every key it types with, so a key an
+        // earlier action holds would come up partway through the text.
+        if let PreparedKeyboardAction::Text(sequences) = &prepared
+            && sequences
+                .iter()
+                .flatten()
+                .any(|stroke| self.holds_any(stroke))
+        {
+            return Err(ProtocolError::unsupported_capability(
+                "virtual-keyboard text is unavailable while an earlier action holds a key the text is typed with; release that key first",
             ));
         }
         let mut transitions = Vec::new();
@@ -100,6 +116,7 @@ impl KeyboardModel {
         }
         match prepared {
             PreparedKeyboardAction::Key { keycode, state } => {
+                check_cancellation(cancellation)?;
                 self.push_key(&mut transitions, keycode, state);
             }
             PreparedKeyboardAction::Chord(keycodes) => {
@@ -191,6 +208,11 @@ impl KeyboardModel {
                 .fold(0, |state, mask| state | mask);
             transitions.push(self.modifiers_transition());
         }
+    }
+
+    fn holds_any(&self, stroke: &KeyStroke) -> bool {
+        self.held_keys.contains(&stroke.keycode)
+            || stroke.held.iter().any(|key| self.held_keys.contains(key))
     }
 
     /// Returns whether the key was already held.
@@ -330,6 +352,35 @@ mod tests {
         assert_eq!(transitions, vec![pressed(a), released(a)]);
         assert_eq!(model.held_keys(), vec![ctrl]);
         assert!(model.has_active_modifiers());
+
+        // An ordinary key held as well is neither pressed again nor
+        // released by a chord that names it.
+        let shift = keymap.level_keys.shift.unwrap();
+        model
+            .plan(
+                PreparedKeyboardAction::Key {
+                    keycode: a,
+                    state: InputState::Pressed,
+                },
+                None,
+            )
+            .unwrap();
+        let transitions = model
+            .plan(PreparedKeyboardAction::Chord(vec![shift, a]), None)
+            .unwrap();
+        assert!(
+            transitions
+                .iter()
+                .all(|transition| !matches!(transition, KeyboardTransition::Key { keycode, .. } if *keycode == a)),
+            "{transitions:?}"
+        );
+        assert!(transitions.contains(&pressed(shift)));
+        assert!(transitions.contains(&released(shift)));
+        let mut held = model.held_keys();
+        held.sort_unstable();
+        let mut expected = vec![ctrl, a];
+        expected.sort_unstable();
+        assert_eq!(held, expected);
     }
 
     #[test]
@@ -364,6 +415,123 @@ mod tests {
                 released(four),
             ]
         );
+    }
+
+    #[test]
+    fn text_is_refused_while_an_earlier_action_holds_a_key_it_types_with() {
+        let keymap = keymap("gb");
+        let mut model = model(&keymap, 0);
+        model.announced_group = Some(0);
+        let a = named(&keymap, xkb::Keysym::from_char('a').raw());
+        let b = named(&keymap, xkb::Keysym::from_char('b').raw());
+        model
+            .plan(
+                PreparedKeyboardAction::Key {
+                    keycode: a,
+                    state: InputState::Pressed,
+                },
+                None,
+            )
+            .unwrap();
+        let stroke = |keycode| {
+            vec![KeyStroke {
+                keycode,
+                held: Vec::new(),
+            }]
+        };
+
+        let refused = model
+            .plan(
+                PreparedKeyboardAction::Text(vec![stroke(b), stroke(a)]),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(refused.code, ErrorCode::UnsupportedCapability);
+        assert_eq!(model.held_keys(), vec![a]);
+
+        // Text that needs none of the held keys goes out around them.
+        let typed = model
+            .plan(PreparedKeyboardAction::Text(vec![stroke(b)]), None)
+            .unwrap();
+        assert_eq!(typed, vec![pressed(b), released(b)]);
+        assert_eq!(model.held_keys(), vec![a]);
+    }
+
+    fn stopped() -> waldo_controller::ExecutionToken {
+        let mut controller = waldo_controller::Controller::new(std::time::Duration::from_secs(30));
+        let connection = controller.connect();
+        let token = controller
+            .begin_execution(
+                controller.live_desktop(),
+                connection,
+                std::time::Duration::ZERO,
+            )
+            .unwrap()
+            .cancellation()
+            .clone();
+        token.cancel();
+        token
+    }
+
+    #[test]
+    fn a_stop_ends_the_plan_of_a_key_a_chord_and_text_alike() {
+        let keymap = keymap("gb");
+        let a = named(&keymap, xkb::Keysym::from_char('a').raw());
+        let stop = stopped();
+        for prepared in [
+            PreparedKeyboardAction::Key {
+                keycode: a,
+                state: InputState::Pressed,
+            },
+            PreparedKeyboardAction::Chord(vec![a]),
+            PreparedKeyboardAction::Text(vec![vec![KeyStroke {
+                keycode: a,
+                held: Vec::new(),
+            }]]),
+        ] {
+            let mut model = model(&keymap, 0);
+            model.announced_group = Some(0);
+            let refused = model.plan(prepared, Some(&stop)).unwrap_err();
+            assert_eq!(refused.code, ErrorCode::Cancelled);
+            assert!(model.held_keys().is_empty());
+        }
+    }
+
+    #[test]
+    fn an_interrupted_plans_queued_modifiers_locks_and_group_are_recorded() {
+        let keymap = keymap("gb,us");
+        let mut model = model(&keymap, 0);
+        let ctrl = named(&keymap, xkb::keysyms::KEY_Control_L);
+        let ctrl_mask = keymap.modifiers_by_keycode[&ctrl];
+        let caps = named(&keymap, xkb::keysyms::KEY_Caps_Lock);
+        let lock_mask = keymap.locking_modifiers_by_keycode[&caps];
+
+        model.record_emitted(modifiers(0, 0, 1));
+        model.record_emitted(pressed(ctrl));
+        model.record_emitted(modifiers(ctrl_mask, lock_mask, 1));
+
+        assert_eq!(model.held_keys(), vec![ctrl]);
+        assert!(model.has_active_modifiers());
+        // The group the prefix announced is the one the model goes on with,
+        // so the next key needs no announcement of it.
+        let a = named(&keymap, xkb::Keysym::from_char('a').raw());
+        let next = model
+            .plan(
+                PreparedKeyboardAction::Key {
+                    keycode: a,
+                    state: InputState::Released,
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(next, vec![released(a)]);
+        // Cleanup clears the depressed mask and the lock on that group.
+        assert_eq!(model.clear_modifier_state(), Some(modifiers(0, 0, 1)));
+
+        // A lock alone, with no key held, is still state to clear.
+        let mut locked = self::model(&keymap, 0);
+        locked.record_emitted(modifiers(0, lock_mask, 0));
+        assert!(locked.has_active_modifiers());
     }
 
     #[test]

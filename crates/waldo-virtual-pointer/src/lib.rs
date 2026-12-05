@@ -913,12 +913,14 @@ mod tests {
     }
 
     /// Answers the pointer's first round trip with a manager and one
-    /// output, late, and then its output names where `name_outputs` is set.
+    /// output, at `answer_at`, and then its output names where
+    /// `name_outputs` is set.
     fn answer_setup(
         compositor: &mut waldo_endpoints::scripted_compositor::ScriptedCompositor,
         name_outputs: bool,
+        answer_at: std::time::Instant,
     ) {
-        use std::time::Duration;
+        use std::time::Instant;
         use waldo_endpoints::scripted_compositor::push_string;
 
         let registry = compositor.read_until_sync().unwrap();
@@ -927,9 +929,7 @@ mod tests {
             .global(id, 1, "zwlr_virtual_pointer_manager_v1", 2)
             .unwrap();
         compositor.global(id, 2, "wl_output", 4).unwrap();
-        // Late, so that a later stage given a deadline of its own would
-        // outlast the set-up's.
-        std::thread::sleep(Duration::from_millis(700));
+        std::thread::sleep(answer_at.saturating_duration_since(Instant::now()));
         compositor.done(&registry).unwrap();
         if name_outputs {
             let bound = compositor.read_until_sync().unwrap();
@@ -951,13 +951,18 @@ mod tests {
             ScriptedCompositor::pair(Duration::from_secs(5)).unwrap();
         let (finished, hold_open) = std::sync::mpsc::channel::<()>();
         let started = Instant::now();
+        let deadline = started + Duration::from_secs(2);
+        // Late, so that the output names' wait given a deadline of its own
+        // would end no sooner than three seconds in, and early enough that
+        // a peer thread started late still answers within the deadline.
+        let answer_at = started + Duration::from_secs(1);
         let peer = std::thread::spawn(move || {
-            answer_setup(&mut compositor, false);
+            answer_setup(&mut compositor, false, answer_at);
             let unanswered = compositor.read_until_sync().unwrap();
             let _ = hold_open.recv_timeout(Duration::from_secs(5));
             unanswered
         });
-        let error = super::PointerState::connect_on(connection, started + Duration::from_secs(1))
+        let error = super::PointerState::connect_on(connection, deadline)
             .err()
             .unwrap();
         let took = started.elapsed();
@@ -972,7 +977,7 @@ mod tests {
             error.message.contains("reply deadline elapsed"),
             "{error:?}"
         );
-        assert!(took < Duration::from_millis(1400), "took {took:?}");
+        assert!(took < Duration::from_millis(2500), "took {took:?}");
     }
 
     #[test]
@@ -984,7 +989,7 @@ mod tests {
             ScriptedCompositor::pair(Duration::from_secs(5)).unwrap();
         let (finished, hold_open) = std::sync::mpsc::channel::<()>();
         let peer = std::thread::spawn(move || {
-            answer_setup(&mut compositor, true);
+            answer_setup(&mut compositor, true, Instant::now());
             // The output check's round trip, which is never answered.
             compositor.read_until_sync().unwrap();
             let _ = hold_open.recv_timeout(Duration::from_secs(5));
@@ -995,9 +1000,23 @@ mod tests {
         pointer
             .held_buttons
             .insert(button_code(PointerButton::Primary));
+        let mut controller = waldo_controller::Controller::new(Duration::from_secs(30));
+        let owner = controller.connect();
+        let authority = controller
+            .begin_execution(controller.live_desktop(), owner, Duration::ZERO)
+            .unwrap();
+        // A move checks the outputs before it is sent, and that check
+        // gives up at the Wayland deadline rather than wait on with the
+        // button held.
         let started = Instant::now();
         let failure = pointer
-            .output_globals_unchanged(started + Duration::from_millis(200))
+            .execute(
+                &DesktopEndpoints::from_process_environment(),
+                &waldo_protocol::Action::PointerMoveRelative {
+                    delta: waldo_protocol::LogicalDelta { x: 1.0, y: 0.0 },
+                },
+                authority.cancellation(),
+            )
             .unwrap_err();
         let took = started.elapsed();
         drop(finished);
@@ -1015,7 +1034,7 @@ mod tests {
             error.message.contains("reply deadline elapsed"),
             "{error:?}"
         );
-        assert!(took < Duration::from_secs(1), "took {took:?}");
+        assert!(took < super::WAYLAND_TIMEOUT * 2, "took {took:?}");
     }
 
     #[test]

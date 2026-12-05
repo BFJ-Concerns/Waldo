@@ -18,12 +18,20 @@ mod gtk;
 const NAME: &str = ":1.42";
 const PATH: &str = "/org/a11y/atspi/accessible/42";
 const INTROSPECTABLE: &str = "org.freedesktop.DBus.Introspectable";
+const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
 /// How the peer answers one call.
 enum Reply {
     Text(&'static str),
     Names(&'static [&'static str]),
     Error(fdo::Error),
+    Bool(bool),
+    /// An `i32` property value, as `org.freedesktop.DBus.Properties.Get`
+    /// answers.
+    Count(i32),
+    /// The same length to this property read and every later call of the
+    /// same method, until the client goes: a field that keeps what it holds.
+    RepeatedCount(i32),
     /// No answer at all, as from an application stopped by SIGSTOP.
     Silence,
 }
@@ -69,6 +77,19 @@ fn with_peer<const N: usize, R: Into<Reply> + Send>(
                     Reply::Text(value) => connection.reply(&header, &value).unwrap(),
                     Reply::Names(names) => connection.reply(&header, &names).unwrap(),
                     Reply::Error(error) => connection.reply_dbus_error(&header, error).unwrap(),
+                    Reply::Bool(value) => connection.reply(&header, &value).unwrap(),
+                    Reply::Count(value) => connection
+                        .reply(&header, &zbus::zvariant::Value::from(value))
+                        .unwrap(),
+                    Reply::RepeatedCount(value) => {
+                        let value = zbus::zvariant::Value::from(value);
+                        connection.reply(&header, &value).unwrap();
+                        while let Some(Ok(message)) = incoming.next() {
+                            let header = message.header();
+                            assert_eq!(header.member().unwrap().as_str(), method);
+                            connection.reply(&header, &value).unwrap();
+                        }
+                    }
                     Reply::Silence => {}
                 }
             }
@@ -377,4 +398,125 @@ fn a_call_given_up_after_it_was_sent_leaves_the_action_indeterminate() {
         ActionExecutionFailure::Indeterminate { .. }
     ));
     assert!(unanswered.error().message.contains("did not answer"));
+}
+
+fn set_text() -> AccessibilityOperation {
+    AccessibilityOperation::SetText {
+        text: "Waldo".into(),
+    }
+}
+
+/// The calls that find an editable field and ask it to take "Waldo",
+/// which it accepts.
+fn set_text_script(
+    interfaces: &'static [&'static str],
+) -> [(&'static str, &'static str, Reply); 4] {
+    [
+        (ACCESSIBLE, "GetRoleName", Reply::Text("entry")),
+        (ACCESSIBLE, "GetRoleName", Reply::Text("entry")),
+        (ACCESSIBLE, "GetInterfaces", Reply::Names(interfaces)),
+        (EDITABLE_TEXT, "SetTextContents", Reply::Bool(true)),
+    ]
+}
+
+#[test]
+fn set_text_is_executed_when_the_field_holds_the_text() {
+    let [role, confirm, interfaces, set] = set_text_script(&[ACCESSIBLE, EDITABLE_TEXT, TEXT]);
+    with_peer(
+        [
+            role,
+            confirm,
+            interfaces,
+            set,
+            (PROPERTIES, "Get", Reply::Count(5)),
+            (TEXT, "GetText", Reply::Text("Waldo")),
+        ],
+        |connection| {
+            let (backend, handle) = backend(connection);
+            let execution = backend
+                .execute_accessibility(&handle, &set_text(), &token())
+                .unwrap();
+            assert_eq!(execution.route, ActionRoute::Accessibility);
+        },
+    );
+}
+
+#[test]
+fn set_text_accepted_but_not_held_is_indeterminate_at_the_deadline() {
+    // Lengths of "old text" and of "Waldo!", neither the text's own.
+    for held in [8, 6] {
+        let [role, confirm, interfaces, set] = set_text_script(&[ACCESSIBLE, EDITABLE_TEXT, TEXT]);
+        with_peer(
+            [
+                role,
+                confirm,
+                interfaces,
+                set,
+                (PROPERTIES, "Get", Reply::RepeatedCount(held)),
+            ],
+            |connection| {
+                let (backend, handle) = backend(connection);
+                let started = Instant::now();
+                let error = backend
+                    .execute_accessibility(&handle, &set_text(), &token())
+                    .unwrap_err();
+                let waited = started.elapsed();
+                assert!(
+                    matches!(error, ActionExecutionFailure::Indeterminate { .. }),
+                    "{held}: {error:?}"
+                );
+                assert_eq!(error.error().code, ErrorCode::VerificationFailed);
+                assert!(
+                    waited >= SET_TEXT_READBACK_DEADLINE
+                        && waited < SET_TEXT_READBACK_DEADLINE + Duration::from_secs(1),
+                    "{waited:?}"
+                );
+            },
+        );
+    }
+}
+
+#[test]
+fn set_text_on_a_field_that_gives_no_text_is_indeterminate() {
+    with_peer(
+        set_text_script(&[ACCESSIBLE, EDITABLE_TEXT]),
+        |connection| {
+            let (backend, handle) = backend(connection);
+            let error = backend
+                .execute_accessibility(&handle, &set_text(), &token())
+                .unwrap_err();
+            assert!(
+                matches!(error, ActionExecutionFailure::Indeterminate { .. }),
+                "{error:?}"
+            );
+            assert_eq!(error.error().code, ErrorCode::VerificationFailed);
+        },
+    );
+}
+
+#[test]
+fn set_text_on_a_field_holding_other_text_of_its_length_is_not_executed() {
+    let [role, confirm, interfaces, set] = set_text_script(&[ACCESSIBLE, EDITABLE_TEXT, TEXT]);
+    with_peer(
+        [
+            role,
+            confirm,
+            interfaces,
+            set,
+            (PROPERTIES, "Get", Reply::Count(5)),
+            (TEXT, "GetText", Reply::Text("Walda")),
+            (PROPERTIES, "Get", Reply::RepeatedCount(4)),
+        ],
+        |connection| {
+            let (backend, handle) = backend(connection);
+            let error = backend
+                .execute_accessibility(&handle, &set_text(), &token())
+                .unwrap_err();
+            assert!(
+                matches!(error, ActionExecutionFailure::Indeterminate { .. }),
+                "{error:?}"
+            );
+            assert_eq!(error.error().code, ErrorCode::VerificationFailed);
+        },
+    );
 }

@@ -366,31 +366,34 @@ mod ipc_tests {
     #[test]
     fn a_later_reply_cannot_restart_the_inspection_deadline() {
         let (client, mut server) = UnixStream::pair().unwrap();
-        server
-            .write_all(b"{\"Ok\":{\"Version\":\"fixture\"}}\n")
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_millis(200);
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(300);
         let mut socket = InspectSocket {
             stream: BufReader::new(client),
             deadline,
         };
+        // The first reply comes late, so that the next request goes out
+        // with only a third of the time left. Its reply comes after the
+        // deadline, and before a deadline begun afresh at that request.
+        let replies = std::thread::spawn(move || {
+            let at = |offset| {
+                std::thread::sleep((started + offset).saturating_duration_since(Instant::now()));
+            };
+            at(Duration::from_millis(200));
+            server
+                .write_all(b"{\"Ok\":{\"Version\":\"fixture\"}}\n")
+                .unwrap();
+            at(Duration::from_millis(400));
+            let _ = server.write_all(b"{\"Ok\":{\"Outputs\":{}}}\n");
+            server
+        });
         assert_eq!(
             response_version(socket.send(Request::Version).unwrap()).unwrap(),
             "fixture"
         );
-
-        // The next request goes out in time; its reply comes after the
-        // deadline.
-        let late = std::thread::spawn(move || {
-            std::thread::sleep(
-                (deadline + Duration::from_millis(100)).saturating_duration_since(Instant::now()),
-            );
-            let _ = server.write_all(b"{\"Ok\":{\"Outputs\":{}}}\n");
-            server
-        });
         let result = socket.send(Request::Outputs);
         let finished = Instant::now();
-        drop(late.join().unwrap());
+        drop(replies.join().unwrap());
         assert!(
             matches!(
                 &result,

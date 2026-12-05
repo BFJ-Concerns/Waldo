@@ -28,7 +28,12 @@ here, each example a literal, valid action.
 A single key held or released on its own is
 `{"type":"key","key":"shift","state":"pressed"}` then
 `{"type":"key","key":"shift","state":"released"}`. Key names are those a
-chord takes.
+chord takes. A key left `pressed` stays down through the actions and batches
+that follow, until an action releases it or the driving lease ends. A chord
+sent meanwhile presses and releases only its other keys. Release the key
+before a text action: `references/text-entry.md` says, under *A receipt
+that is not `executed`*, which typed text Waldo refuses while a key is held,
+and what a paste does with one.
 
 ## Windows and workspaces
 
@@ -50,6 +55,9 @@ The other operations are
 `{"type":"accessibility","element":"element-9","operation":{"type":"set_value","value":"42"}}`,
 `{"type":"accessibility","element":"element-9","operation":{"type":"focus"}}` and
 `{"type":"accessibility","element":"element-9","operation":{"type":"select"}}`.
+`set_text` sets the whole of a field, and its receipt says whether Waldo
+then saw the field hold the text: `references/text-entry.md` says what each
+receipt means, under *Replacing what a field holds*.
 `references/accessibility-elements.md` says how to read the element list
 and when a handle serves better than a pointer position.
 

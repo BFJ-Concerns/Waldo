@@ -66,18 +66,24 @@ impl BatchActionExecutor {
         cancellation: &ExecutionToken,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
         let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+        let cancelled = || {
+            ActionExecutionFailure::not_executed(ProtocolError::cancelled(
+                "the action batch was cancelled before this controller-owned wait or capture completed",
+            ))
+        };
         loop {
             if cancellation.is_cancelled() {
-                return Err(ActionExecutionFailure::not_executed(
-                    ProtocolError::cancelled(
-                        "the action batch was cancelled before this controller-owned wait or capture completed",
-                    ),
-                ));
+                return Err(cancelled());
             }
-            if self
+            let held = self
                 .predicate(predicate, cancellation)
-                .map_err(ActionExecutionFailure::not_executed)?
-            {
+                .map_err(ActionExecutionFailure::not_executed)?;
+            // A Stop that arrived while the predicate was read ends the wait
+            // whatever the read answered, so the receipt agrees with the Act.
+            if cancellation.is_cancelled() {
+                return Err(cancelled());
+            }
+            if held {
                 return Ok(ActionRoute::ControllerWait.into());
             }
             let now = Instant::now();
@@ -292,10 +298,11 @@ impl ActionExecutor for BatchActionExecutor {
                         cancellation,
                     )?
                 } else if matches!(action, Action::Window { .. } | Action::Workspace { .. }) {
-                    self.desktop
-                        .execute_grounded_niri(action, cancellation, &|| {
-                            self.validate_before_dispatch(action)
-                        })?
+                    self.desktop.execute_with_recheck(
+                        action,
+                        &|| self.validate_before_dispatch(action),
+                        cancellation,
+                    )?
                 } else {
                     self.desktop.execute(action, cancellation)?
                 };
@@ -465,6 +472,84 @@ mod tests {
     }
 
     #[test]
+    fn window_and_workspace_operations_are_rechecked_against_the_desktop_at_dispatch() {
+        /// Answers the batch's check before dispatch with the window and
+        /// the workspace present, and every later inspection with both gone.
+        struct TargetsGo(AtomicUsize);
+
+        impl SessionInspector for TargetsGo {
+            fn inspect(&self, _include_windows: bool) -> Result<NiriSnapshot, InspectionError> {
+                let mut current = snapshot();
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    current.workspaces = vec![waldo_protocol::WorkspaceState {
+                        id: waldo_protocol::WorkspaceId::new(1),
+                        index: 1,
+                        name: None,
+                        output_id: Some(OutputId("DP-1".into())),
+                        focused: true,
+                        active: true,
+                    }];
+                } else {
+                    current.windows.clear();
+                    current.focused_window = None;
+                }
+                Ok(current)
+            }
+        }
+
+        /// Waits as though for a place in a full queue, then rechecks.
+        struct QueuedDispatch;
+
+        impl ActionExecutor for QueuedDispatch {
+            fn execute(
+                &self,
+                _: &Action,
+                _: &ExecutionToken,
+            ) -> Result<ActionExecution, ActionExecutionFailure> {
+                panic!("a window or workspace operation must be dispatched with its recheck")
+            }
+
+            fn execute_with_recheck(
+                &self,
+                _: &Action,
+                recheck: &dyn Fn() -> Result<(), ActionExecutionFailure>,
+                _: &ExecutionToken,
+            ) -> Result<ActionExecution, ActionExecutionFailure> {
+                recheck()?;
+                Ok(ActionRoute::NiriIpc.into())
+            }
+        }
+
+        for action in [
+            Action::Window {
+                window_id: WindowId("17".into()),
+                operation: WindowOperation::Focus {},
+            },
+            Action::Workspace {
+                workspace_id: waldo_protocol::WorkspaceId::new(1),
+                operation: WorkspaceOperation::Focus {},
+            },
+        ] {
+            let inspector = Arc::new(TargetsGo(AtomicUsize::new(0)));
+            let executor = BatchActionExecutor::new(
+                Arc::new(QueuedDispatch),
+                inspector.clone(),
+                Arc::new(UnavailableCapturer),
+                None,
+                grounding(),
+                BTreeMap::new(),
+            );
+            let execution = execute_batch(&executor, std::slice::from_ref(&action), &test_token());
+            assert_eq!(inspector.0.load(Ordering::SeqCst), 2, "{action:?}");
+            assert_ne!(
+                execution.receipts[0].status,
+                ReceiptStatus::Executed,
+                "{action:?}"
+            );
+        }
+    }
+
+    #[test]
     fn executed_absolute_motion_grounds_following_button_and_scroll_dispatch() {
         let desktop = Arc::new(RecordingExecutor::default());
         let mut recorded = grounding();
@@ -580,6 +665,80 @@ mod tests {
             Some(ErrorCode::GeometryChanged)
         );
         assert_eq!(execution.first_not_executed, Some(1));
+    }
+
+    /// Answers a window read as `snapshot` has it, with a Stop arriving while
+    /// the read is under way.
+    struct StoppedDuringRead {
+        snapshot: NiriSnapshot,
+        stop: ExecutionToken,
+    }
+
+    impl SessionInspector for StoppedDuringRead {
+        fn inspect(&self, _include_windows: bool) -> Result<NiriSnapshot, InspectionError> {
+            self.stop.cancel();
+            Ok(self.snapshot.clone())
+        }
+    }
+
+    fn wait_stopped_during_read(predicate: Predicate, timeout_ms: u32) -> ProtocolError {
+        let token = test_token();
+        let executor = BatchActionExecutor::new(
+            Arc::new(CountingExecutor::default()),
+            Arc::new(StoppedDuringRead {
+                snapshot: snapshot(),
+                stop: token.clone(),
+            }),
+            Arc::new(UnavailableCapturer),
+            None,
+            grounding(),
+            BTreeMap::new(),
+        );
+        executor
+            .execute(
+                &Action::Wait {
+                    predicate,
+                    timeout_ms,
+                },
+                &token,
+            )
+            .expect_err("a wait whose read a Stop interrupted is not receipted as executed")
+            .error()
+            .clone()
+    }
+
+    #[test]
+    fn a_window_read_that_holds_after_a_stop_reports_the_wait_cancelled() {
+        for predicate in [
+            Predicate::WindowExists {
+                window_id: WindowId("17".into()),
+            },
+            Predicate::FocusedWindow {
+                window_id: WindowId("17".into()),
+            },
+        ] {
+            assert_eq!(
+                wait_stopped_during_read(predicate, 1_000).code,
+                ErrorCode::Cancelled
+            );
+        }
+    }
+
+    #[test]
+    fn a_window_read_that_fails_at_the_deadline_after_a_stop_reports_the_wait_cancelled() {
+        for predicate in [
+            Predicate::WindowExists {
+                window_id: WindowId("99".into()),
+            },
+            Predicate::FocusedWindow {
+                window_id: WindowId("99".into()),
+            },
+        ] {
+            assert_eq!(
+                wait_stopped_during_read(predicate, 0).code,
+                ErrorCode::Cancelled
+            );
+        }
     }
 
     fn grounding() -> ObservationGrounding {
