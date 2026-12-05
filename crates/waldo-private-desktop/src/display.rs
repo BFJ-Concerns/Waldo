@@ -81,7 +81,7 @@ fn resize_on_socket(
 #[cfg(test)]
 mod tests {
     use std::{
-        io::Read,
+        io::{ErrorKind, Read},
         os::unix::net::UnixListener,
         sync::mpsc,
         thread,
@@ -99,10 +99,31 @@ mod tests {
         let listener = UnixListener::bind(&path).unwrap();
         let (finished, hold_open) = mpsc::channel::<()>();
         let peer = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            // Read the client's setup request and never answer it.
+            // A client that gave up before it connected leaves nothing to
+            // accept, so the peer stops waiting once the client returns.
+            listener.set_nonblocking(true).unwrap();
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        if let Err(mpsc::RecvTimeoutError::Disconnected) =
+                            hold_open.recv_timeout(Duration::from_millis(5))
+                        {
+                            return;
+                        }
+                    }
+                    Err(error) => panic!("accept the client: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            // Read the client's setup request and never answer it. A client
+            // that gave up part way leaves less to read, which is no fault
+            // of the peer's.
             let mut setup = [0; 12];
-            stream.read_exact(&mut setup).unwrap();
+            let _ = stream.read_exact(&mut setup);
             let _ = hold_open.recv_timeout(Duration::from_secs(5));
         });
         let started = Instant::now();

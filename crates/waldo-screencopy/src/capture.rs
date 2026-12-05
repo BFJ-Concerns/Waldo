@@ -643,7 +643,11 @@ mod tests {
         let (connection, mut compositor) =
             ScriptedCompositor::pair(Duration::from_secs(5)).unwrap();
         let started = Instant::now();
-        let deadline = started + Duration::from_secs(1);
+        let deadline = started + Duration::from_secs(2);
+        // Late, so that the frame's wait given a deadline of its own would
+        // still be open when the frame is answered, and early enough that a
+        // peer thread started late still answers within the deadline.
+        let answer_at = started + Duration::from_secs(1);
         let peer = thread::spawn(move || {
             let registry = compositor.read_until_sync().unwrap();
             let id = registry.registry().unwrap();
@@ -668,9 +672,7 @@ mod tests {
             let mut name = Vec::new();
             push_string(&mut name, "test");
             compositor.event(output, 4, &name).unwrap();
-            // Late, so that the frame's wait given a deadline of its own
-            // would still be open when the frame is answered.
-            thread::sleep(Duration::from_millis(700));
+            thread::sleep(answer_at.saturating_duration_since(Instant::now()));
             compositor.done(&outputs).unwrap();
 
             let frame = loop {
@@ -692,7 +694,7 @@ mod tests {
             matches!(result, Err(CaptureError::TimedOut)),
             "expected the frame's wait to time out"
         );
-        assert!(took < Duration::from_millis(1400), "took {took:?}");
+        assert!(took < Duration::from_millis(2500), "took {took:?}");
     }
 
     #[test]
