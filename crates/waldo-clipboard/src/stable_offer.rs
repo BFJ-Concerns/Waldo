@@ -13,7 +13,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nix::poll::{PollFd, PollFlags, poll};
+use nix::{
+    fcntl::{FcntlArg, OFlag, fcntl},
+    poll::{PollFd, PollFlags, poll},
+};
 use waldo_controller::ExecutionToken;
 use waldo_endpoints::{DesktopEndpoints, WaylandConnectError};
 use waldo_protocol::ProtocolError;
@@ -39,6 +42,12 @@ use wayland_protocols_wlr::data_control::v1::client::{
 };
 
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a consumer may leave an offer it asked for unread before its
+/// transfer is abandoned. The worker that serves the offer answers nothing
+/// else while it writes, so a consumer that stops reading would otherwise
+/// hold it, and the paste and the Stop that wait on it, for as long as the
+/// consumer stays stopped.
+const TRANSFER_STALL_LIMIT: Duration = Duration::from_secs(1);
 const MAX_ROUNDTRIP_EVENTS: usize = 65_536;
 
 /// A named seat on one desktop's compositor: where every clipboard
@@ -1423,9 +1432,12 @@ fn serve_publication(
                 false,
             )
         })?;
-    let mut destination = std::fs::File::from(fd);
-    match destination.write_all(data) {
-        Ok(()) => Ok(Transfer::Completed),
+    match write_unless_stalled(std::fs::File::from(fd), data, TRANSFER_STALL_LIMIT) {
+        Ok(true) => Ok(Transfer::Completed),
+        // A consumer that stopped reading is treated as one that went away:
+        // what it has not taken is never written, and the offer stays valid
+        // for others.
+        Ok(false) => Ok(Transfer::Abandoned),
         // Closing a per-request transfer descriptor abandons only that consumer's
         // read. The advertised offer and its ownership remain valid.
         Err(error)
@@ -1441,6 +1453,34 @@ fn serve_publication(
             true,
         )),
     }
+}
+
+/// Writes `data` to `destination`, giving up once the reader has taken
+/// nothing for `stall_limit`; whether every byte was written.
+fn write_unless_stalled(
+    mut destination: std::fs::File,
+    mut data: &[u8],
+    stall_limit: Duration,
+) -> std::io::Result<bool> {
+    let flags = OFlag::from_bits_truncate(fcntl(&destination, FcntlArg::F_GETFL)?);
+    fcntl(&destination, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+    while !data.is_empty() {
+        match destination.write(data) {
+            Ok(0) => return Err(ErrorKind::WriteZero.into()),
+            Ok(written) => data = &data[written..],
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                let mut descriptors = [PollFd::new(destination.as_fd(), PollFlags::POLLOUT)];
+                match poll(&mut descriptors, poll_timeout_ms(stall_limit)) {
+                    Ok(0) => return Ok(false),
+                    Ok(_) | Err(nix::errno::Errno::EINTR) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(true)
 }
 
 fn bounded_roundtrip(
@@ -1746,6 +1786,53 @@ mod tests {
 
         // The offer survives, but the abandoned read transferred nothing.
         assert_eq!(transfer, Transfer::Abandoned);
+    }
+
+    #[test]
+    fn a_consumer_that_stops_reading_is_abandoned_at_the_stall_limit() {
+        let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        // Far more than the socket buffers hold, so the writer must wait on
+        // a reader that never reads.
+        let payload = vec![b'a'; 16 * 1024 * 1024];
+        let started = Instant::now();
+
+        let transfer = serve_publication(
+            &[("text/plain".into(), payload)],
+            "text/plain",
+            writer.into(),
+        )
+        .unwrap();
+
+        assert_eq!(transfer, Transfer::Abandoned);
+        let waited = started.elapsed();
+        assert!(
+            waited >= super::TRANSFER_STALL_LIMIT
+                && waited < super::TRANSFER_STALL_LIMIT + Duration::from_secs(1),
+            "{waited:?}"
+        );
+        drop(reader);
+    }
+
+    #[test]
+    fn a_consumer_that_keeps_reading_receives_the_whole_offer() {
+        let (mut reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let payload = vec![b'b'; 4 * 1024 * 1024];
+        let expected = payload.len();
+        let consumer = thread::spawn(move || {
+            let mut received = Vec::new();
+            std::io::Read::read_to_end(&mut reader, &mut received).unwrap();
+            received.len()
+        });
+
+        let transfer = serve_publication(
+            &[("text/plain".into(), payload)],
+            "text/plain",
+            writer.into(),
+        )
+        .unwrap();
+
+        assert_eq!(transfer, Transfer::Completed);
+        assert_eq!(consumer.join().unwrap(), expected);
     }
 
     #[test]

@@ -1578,3 +1578,120 @@ async fn daemon_idle_override_closes_the_desktop_and_its_application() {
             .all(|entry| entry.id != desktop.desktop_id)
     );
 }
+
+#[tokio::test]
+#[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject, wl-paste and a systemd user manager"]
+async fn a_clipboard_reader_that_stops_reading_holds_neither_the_paste_nor_the_stop() {
+    let root = TestDirectory::new("wdstall");
+    let ambient =
+        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+    let socket = root.0.join("controller.sock");
+    let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
+    let mut client = connect_daemon(&socket, "stalled-reader").await;
+    let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
+
+    let record = root.0.join("text-entry.json");
+    let environment = ambient.launch_environment();
+    let mut command = Command::new("python3");
+    command
+        .arg(
+            Path::new("tests/fixtures/text_entry.py")
+                .canonicalize()
+                .unwrap(),
+        )
+        .arg(&record);
+    for name in &environment.unset {
+        command.env_remove(name);
+    }
+    command
+        .envs(environment.set.clone())
+        .env("GTK_A11Y", "atspi");
+    let mut app = Process(command.spawn().unwrap());
+    let probe = test_probe(&root, "Waldo text entry probe");
+    wait_for_window(&mut client, &desktop, &probe, &mut app).await;
+
+    // A watcher asks for every new selection and leaves each unread for
+    // eight seconds, then records how much it was given.
+    let watched = root.0.join("watched");
+    let mut watcher = Command::new("wl-paste");
+    for name in &environment.unset {
+        watcher.env_remove(name);
+    }
+    watcher
+        .envs(environment.set)
+        .args(["--watch", "sh", "-c"])
+        .arg(format!(
+            "exec 3<&0; (sleep 8; wc -c <&3 >> '{}') &",
+            watched.display()
+        ));
+    let _watcher = Process(watcher.spawn().unwrap());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    // Far more than a pipe holds, so serving the watcher waits on it.
+    let payload = "a".repeat(400_000);
+    let frame = observe(&mut client, &desktop).await;
+    let started = Instant::now();
+    let reply = request(
+        &mut client,
+        ClientMessage::Act {
+            request_id: RequestId::new(30),
+            request: ActRequest {
+                observation_id: frame.id,
+                actions: vec![Action::Text {
+                    text: payload.clone(),
+                    route: waldo_protocol::TextRoutePreference::ClipboardPaste,
+                }],
+                verification: vec![],
+            },
+        },
+    )
+    .await;
+    let acted = started.elapsed();
+    let ServerMessage::Acted { result, .. } = reply else {
+        panic!("Act failed: {reply:?}");
+    };
+    assert!(acted < Duration::from_secs(6), "{acted:?}: {result:?}");
+
+    let started = Instant::now();
+    let stopped = request(
+        &mut client,
+        ClientMessage::Stop {
+            request_id: RequestId::new(31),
+            request: waldo_protocol::StopRequest {},
+        },
+    )
+    .await;
+    let waited = started.elapsed();
+    assert!(
+        matches!(stopped, ServerMessage::Stopped { .. }),
+        "{stopped:?}"
+    );
+    assert!(waited < Duration::from_secs(2), "Stop took {waited:?}");
+
+    // The field took the paste, which GTK cuts at its length limit.
+    let field = eventually("the pasted field", || {
+        let recorded: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&record).unwrap_or_default())
+                .unwrap_or_default();
+        let length = recorded["a"].as_str()?.len();
+        (length > 1000).then_some(length)
+    })
+    .await;
+    assert!(field > 60_000, "{field}");
+
+    // Once the watcher reads, it finds only what was written before it
+    // stopped reading, not the rest of the paste.
+    let largest = eventually("the watcher's reads", || {
+        let reads = fs::read_to_string(&watched).ok()?;
+        let sizes: Vec<usize> = reads
+            .lines()
+            .filter_map(|line| line.trim().parse().ok())
+            .collect();
+        (sizes.len() >= 2).then(|| sizes.into_iter().max().unwrap_or_default())
+    })
+    .await;
+    assert!(
+        largest > 0 && largest < payload.len(),
+        "the stalled watcher read {largest} bytes"
+    );
+}
