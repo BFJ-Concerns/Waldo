@@ -1,19 +1,46 @@
-use std::{os::unix::net::UnixStream, thread, time::Duration};
+use std::{
+    os::unix::net::UnixStream,
+    thread,
+    time::{Duration, Instant},
+};
 
+use waldo_controller::Controller;
 use waldo_protocol::ErrorCode;
-use zbus::{Guid, blocking::MessageIterator, fdo};
+use zbus::{
+    Guid, blocking::MessageIterator, blocking::connection::Builder as ConnectionBuilder, fdo,
+};
 
 use super::*;
+use crate::bus::CALL_LIMIT;
 
 const NAME: &str = ":1.42";
 const PATH: &str = "/org/a11y/atspi/accessible/42";
 const INTROSPECTABLE: &str = "org.freedesktop.DBus.Introspectable";
 
+/// How the peer answers one call.
+enum Reply {
+    Text(&'static str),
+    Names(&'static [&'static str]),
+    Error(fdo::Error),
+    /// No answer at all, as from an application stopped by SIGSTOP.
+    Silence,
+}
+
+impl From<fdo::Result<&'static str>> for Reply {
+    fn from(result: fdo::Result<&'static str>) -> Self {
+        match result {
+            Ok(text) => Self::Text(text),
+            Err(error) => Self::Error(error),
+        }
+    }
+}
+
 /// An isolated peer that checks the destination, path and order of each
 /// request before replying. Dropping the client ends a script early if the
-/// code under test skips a call.
-fn with_peer<const N: usize>(
-    script: [(&str, &str, fdo::Result<&str>); N],
+/// code under test skips a call. The client's calls end at Waldo's limit,
+/// as they do on the accessibility bus.
+fn with_peer<const N: usize, R: Into<Reply> + Send>(
+    script: [(&str, &str, R); N],
     read: impl FnOnce(Connection),
 ) {
     let (client, server) = UnixStream::pair().unwrap();
@@ -36,9 +63,11 @@ fn with_peer<const N: usize>(
                 assert_eq!(header.path().unwrap().as_str(), PATH);
                 assert_eq!(header.interface().unwrap().as_str(), interface);
                 assert_eq!(header.member().unwrap().as_str(), method);
-                match result {
-                    Ok(value) => connection.reply(&header, &value).unwrap(),
-                    Err(error) => connection.reply_dbus_error(&header, error).unwrap(),
+                match result.into() {
+                    Reply::Text(value) => connection.reply(&header, &value).unwrap(),
+                    Reply::Names(names) => connection.reply(&header, &names).unwrap(),
+                    Reply::Error(error) => connection.reply_dbus_error(&header, error).unwrap(),
+                    Reply::Silence => {}
                 }
             }
             if let Some(Ok(extra)) = incoming.next() {
@@ -47,7 +76,7 @@ fn with_peer<const N: usize>(
         });
         let client = ConnectionBuilder::unix_stream(client)
             .p2p()
-            .method_timeout(Duration::from_secs(5))
+            .method_timeout(CALL_LIMIT)
             .build()
             .unwrap();
         read(client);
@@ -59,6 +88,38 @@ fn key() -> ObjectKey {
     ObjectKey {
         name: NAME.into(),
         path: PATH.into(),
+    }
+}
+
+/// A backend on `connection` that has issued a handle for the peer's
+/// object, with that handle.
+fn backend(connection: Connection) -> (AccessibilityBackend, ElementHandle) {
+    let mut registry = HandleRegistry::new();
+    let handle = registry.handle_for(key(), key(), None);
+    let backend = AccessibilityBackend {
+        state: Mutex::new(BackendState {
+            connection,
+            registry,
+        }),
+        endpoints: DesktopEndpoints::new("unused".into(), "unused".into(), "unused".into()),
+    };
+    (backend, handle)
+}
+
+/// The cancellation of a batch that nothing has cancelled yet.
+fn token() -> ExecutionToken {
+    let mut controller = Controller::new(Duration::from_secs(30));
+    let connection = controller.connect();
+    controller
+        .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
+        .unwrap()
+        .cancellation()
+        .clone()
+}
+
+fn invoke() -> AccessibilityOperation {
+    AccessibilityOperation::Invoke {
+        action: "click".into(),
     }
 }
 
@@ -75,22 +136,9 @@ fn an_element_lost_after_confirmation_is_stale_before_action() {
             ),
         ],
         |connection| {
-            let mut registry = HandleRegistry::new();
-            let handle = registry.handle_for(key(), key(), None);
-            let backend = AccessibilityBackend {
-                state: Mutex::new(BackendState {
-                    connection,
-                    registry,
-                }),
-                endpoints: DesktopEndpoints::new("unused".into(), "unused".into(), "unused".into()),
-            };
+            let (backend, handle) = backend(connection);
             let error = backend
-                .execute_accessibility(
-                    &handle,
-                    &AccessibilityOperation::Invoke {
-                        action: "click".into(),
-                    },
-                )
+                .execute_accessibility(&handle, &invoke(), &token())
                 .unwrap_err();
             assert!(matches!(error, ActionExecutionFailure::NotExecuted { .. }));
             assert_eq!(error.error().code, ErrorCode::StaleAccessibilityTarget);
@@ -120,7 +168,8 @@ fn unknown_method_probes_the_same_object_in_required_and_optional_reads() {
         ],
         |connection| {
             let key = key();
-            let object = proxy(&connection, &key, ACCESSIBLE).unwrap();
+            let bus = Bus::uncancelled(&connection);
+            let object = proxy(&bus, &key, ACCESSIBLE).unwrap();
             let read = || object.call::<_, _, String>("GetRoleName", &());
             assert!(matches!(
                 required(&object, read(), "read role"),
@@ -138,9 +187,10 @@ fn unknown_method_probes_the_same_object_in_required_and_optional_reads() {
 
 #[test]
 fn invalid_arguments_mean_absence_only_for_a_property_read() {
-    with_peer([], |connection| {
+    with_peer::<0, Reply>([], |connection| {
         let key = key();
-        let object = proxy(&connection, &key, ACCESSIBLE).unwrap();
+        let bus = Bus::uncancelled(&connection);
+        let object = proxy(&bus, &key, ACCESSIBLE).unwrap();
         let invalid = || {
             Err::<String, _>(zbus::Error::FDO(Box::new(fdo::Error::InvalidArgs(
                 "No such property \"AccessibleId\"".into(),
@@ -159,4 +209,106 @@ fn invalid_arguments_mean_absence_only_for_a_property_read() {
             Err(ReadError::Failed(_))
         ));
     });
+}
+
+#[test]
+fn an_application_that_does_not_answer_refuses_the_action_at_the_limit() {
+    with_peer(
+        [(ACCESSIBLE, "GetRoleName", Reply::Silence)],
+        |connection| {
+            let (backend, handle) = backend(connection);
+            let started = Instant::now();
+            let error = backend
+                .execute_accessibility(&handle, &invoke(), &token())
+                .unwrap_err();
+            let waited = started.elapsed();
+            assert!(matches!(error, ActionExecutionFailure::NotExecuted { .. }));
+            assert_eq!(error.error().code, ErrorCode::BackendFailure);
+            assert!(
+                error.error().message.contains("did not answer"),
+                "{error:?}"
+            );
+            assert!(
+                waited >= CALL_LIMIT && waited < CALL_LIMIT + Duration::from_secs(1),
+                "{waited:?}"
+            );
+        },
+    );
+}
+
+#[test]
+fn a_cancelled_batch_gives_up_an_unanswered_call_without_waiting_for_it() {
+    with_peer(
+        [(ACCESSIBLE, "GetRoleName", Reply::Silence)],
+        |connection| {
+            let (backend, handle) = backend(connection);
+            let cancellation = token();
+            let stopper = cancellation.clone();
+            let stop = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(100));
+                stopper.cancel();
+            });
+            let started = Instant::now();
+            let error = backend
+                .execute_accessibility(&handle, &invoke(), &cancellation)
+                .unwrap_err();
+            let waited = started.elapsed();
+            stop.join().unwrap();
+            assert!(matches!(error, ActionExecutionFailure::NotExecuted { .. }));
+            assert_eq!(error.error().code, ErrorCode::Cancelled);
+            assert!(waited < CALL_LIMIT / 4, "{waited:?}");
+        },
+    );
+}
+
+#[test]
+fn a_failed_read_ahead_of_the_action_leaves_it_not_executed() {
+    with_peer(
+        [
+            (ACCESSIBLE, "GetRoleName", Reply::Text("button")),
+            (ACCESSIBLE, "GetRoleName", Reply::Text("button")),
+            (
+                ACCESSIBLE,
+                "GetInterfaces",
+                Reply::Names(&[ACCESSIBLE, ACTION]),
+            ),
+            (
+                ACTION,
+                "GetActions",
+                Reply::Error(fdo::Error::Failed("busy".into())),
+            ),
+        ],
+        |connection| {
+            let (backend, handle) = backend(connection);
+            let error = backend
+                .execute_accessibility(&handle, &invoke(), &token())
+                .unwrap_err();
+            assert!(
+                matches!(error, ActionExecutionFailure::NotExecuted { .. }),
+                "{error:?}"
+            );
+            assert!(error.error().message.contains("busy"), "{error:?}");
+        },
+    );
+}
+
+#[test]
+fn a_call_given_up_after_it_was_sent_leaves_the_action_indeterminate() {
+    let sent = action_error("invoke accessibility action", bus::abandoned(true));
+    assert!(matches!(sent, ActionExecutionFailure::Indeterminate { .. }));
+    assert_eq!(sent.error().code, ErrorCode::Cancelled);
+
+    let unsent = action_error("invoke accessibility action", bus::abandoned(false));
+    assert!(matches!(unsent, ActionExecutionFailure::NotExecuted { .. }));
+    assert_eq!(unsent.error().code, ErrorCode::Cancelled);
+
+    let unanswered = action_error(
+        "invoke accessibility action",
+        zbus::Error::InputOutput(std::sync::Arc::new(std::io::ErrorKind::TimedOut.into())),
+    );
+    assert!(matches!(
+        unanswered,
+        ActionExecutionFailure::Indeterminate { .. }
+    ));
+    assert!(unanswered.error().message.contains("did not answer"));
 }

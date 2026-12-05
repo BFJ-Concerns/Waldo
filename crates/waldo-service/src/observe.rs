@@ -203,16 +203,19 @@ pub(crate) async fn capture_observation(
                 let cancellation = cancellation.cloned();
                 match tokio::task::spawn_blocking(move || {
                     check_capture_cancellation(cancellation.as_ref())?;
-                    Ok(match backend.snapshot(&window, logical_bounds) {
-                        Ok(snapshot) => snapshot_evidence(snapshot),
-                        Err(error) => (
-                            Vec::new(),
-                            None,
-                            false,
-                            false,
-                            Some(format!("accessibility snapshot failed: {}", error.message)),
-                        ),
-                    })
+                    Ok(
+                        match backend.snapshot(&window, logical_bounds, cancellation.as_ref()) {
+                            Ok(snapshot) => snapshot_evidence(snapshot),
+                            Err(error) if error.code == ErrorCode::Cancelled => return Err(error),
+                            Err(error) => (
+                                Vec::new(),
+                                None,
+                                false,
+                                false,
+                                Some(format!("accessibility snapshot failed: {}", error.message)),
+                            ),
+                        },
+                    )
                 })
                 .await
                 {

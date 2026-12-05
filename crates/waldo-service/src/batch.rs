@@ -126,14 +126,16 @@ impl BatchActionExecutor {
                 Ok(window_focused(&self.snapshot_windows()?, window_id))
             }
             Predicate::ProcessExited { pid } => process_exited(*pid),
-            Predicate::ElementExists { element } => self.accessibility()?.element_exists(element),
+            Predicate::ElementExists { element } => {
+                self.accessibility()?.element_exists(element, cancellation)
+            }
             Predicate::ElementState {
                 element,
                 state,
                 present,
             } => Ok(self
                 .accessibility()?
-                .element_state(element, state)?
+                .element_state(element, state, cancellation)?
                 .is_some_and(|actual| actual == *present)),
         }
     }
