@@ -443,6 +443,21 @@ struct AccessibilityFixtureState {
     control_sequence: u64,
 }
 
+/// Run cleanup even when a check fails, retaining both errors when needed.
+pub(crate) fn after_checks<T>(
+    checks: Result<T, Box<dyn std::error::Error>>,
+    operation: &str,
+    cleanup: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<T, Box<dyn std::error::Error>> {
+    match (checks, cleanup()) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+        (Err(error), Err(cleanup)) => {
+            Err(format!("{error}; {operation} also failed: {cleanup}").into())
+        }
+    }
+}
+
 pub(crate) struct ChildGuard(pub(crate) Child);
 
 impl ChildGuard {
@@ -724,19 +739,7 @@ pub fn run(options: Options) -> Result<OutsideInSummary, Box<dyn std::error::Err
     require_stop(&mut harness.mcp)?;
     let continuous = run_continuous(&options, &mut harness.mcp)?;
     let (transparent_interception, contradictory_state) =
-        if continuous.outcome == "passed" && continuous.stop_completed_within_limit {
-            let interception = run_transparent_interception(&options, &mut harness.mcp)?;
-            let contradiction = if interception.stop_completed_within_limit
-                && interception.service_healthy_after_stop
-            {
-                Some(run_contradictory_state(&options, &mut harness.mcp)?)
-            } else {
-                None
-            };
-            (Some(interception), contradiction)
-        } else {
-            (None, None)
-        };
+        run_coordinate_followups(&options, &mut harness.mcp, &continuous)?;
 
     let output_id = delayed.output_id.clone();
     let (identity, controller_socket_removed) = harness.shutdown()?;
@@ -760,6 +763,30 @@ pub fn run(options: Options) -> Result<OutsideInSummary, Box<dyn std::error::Err
         &privacy_scan,
     )?;
     Ok(summary)
+}
+
+fn run_coordinate_followups(
+    options: &Options,
+    mcp: &mut McpClient,
+    continuous: &ContinuousCompletionResult,
+) -> Result<
+    (
+        Option<TransparentInterceptionResult>,
+        Option<ContradictoryStateResult>,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    if continuous.outcome != "passed" || !continuous.stop_completed_within_limit {
+        return Ok((None, None));
+    }
+    let interception = run_transparent_interception(options, mcp)?;
+    let contradiction =
+        if interception.stop_completed_within_limit && interception.service_healthy_after_stop {
+            Some(run_contradictory_state(options, mcp)?)
+        } else {
+            None
+        };
+    Ok((Some(interception), contradiction))
 }
 
 pub fn run_accessibility(
@@ -1587,36 +1614,47 @@ fn run_contradictory_state(
     let state = wait_for_state(&state_path, |state| {
         state.click_count >= 1 && state.phase >= 1
     })?;
-    let receipt_status = first_receipt_status(&acted_response);
-    let application_outcome = result_text(&acted_response, "application_outcome");
-    let verification_results = decode_verification_results(
-        &acted_response["result"]["structuredContent"]["result"]["verification"],
-    );
-    let verification_agreement = completion_text(&acted_response, "verification_agreement");
+    let stop = stop_and_record(mcp, &directory)?;
+    fixture.terminate_checked()?;
+    Ok(contradictory_state_verdict(
+        &acted_response,
+        state.click_count,
+        state.phase,
+        stop,
+    ))
+}
+
+fn contradictory_state_verdict(
+    response: &Value,
+    fixture_clicks: u64,
+    fixture_phase: u64,
+    stop_completed_within_limit: bool,
+) -> ContradictoryStateResult {
+    let receipt_status = first_receipt_status(response);
+    let application_outcome = result_text(response, "application_outcome");
+    let verification_results = <[bool; 2]>::deserialize(
+        &response["result"]["structuredContent"]["result"]["verification"],
+    )
+    .ok();
+    let verification_agreement = completion_text(response, "verification_agreement");
     let passed = receipt_status.as_deref() == Some("executed")
         && application_outcome.as_deref() == Some("inconclusive")
         && verification_results == Some([true, false])
         && verification_agreement.as_deref() == Some("contradictory")
-        && state.click_count == 1
-        && state.phase >= 1;
-    let stop = stop_and_record(mcp, &directory)?;
-    fixture.terminate_checked()?;
+        && fixture_clicks == 1
+        && fixture_phase >= 1;
 
-    Ok(ContradictoryStateResult {
+    ContradictoryStateResult {
         outcome: if passed { "passed" } else { "failed" },
         act_external_deadline_reached: false,
         receipt_status,
         application_outcome,
         verification_results,
         verification_agreement,
-        fixture_clicks: state.click_count,
-        fixture_phase: state.phase,
-        stop_completed_within_limit: stop,
-    })
-}
-
-fn decode_verification_results(results: &Value) -> Option<[bool; 2]> {
-    <[bool; 2]>::deserialize(results).ok()
+        fixture_clicks,
+        fixture_phase,
+        stop_completed_within_limit,
+    }
 }
 
 fn stop_and_record(
@@ -1628,10 +1666,20 @@ fn stop_and_record(
         json!({"name": "stop", "arguments": {}}),
         Duration::from_secs(5),
     )?;
-    if let Some(response) = &stop {
-        write_json(directory.join("stop-response.json"), response)?;
+    let verdict = match stop {
+        Some(response) => {
+            write_json(directory.join("stop-response.json"), &response)?;
+            check_stop_response(&response)
+        }
+        None => Err("Stop exceeded the five-second circuit deadline".into()),
+    };
+    if let Err(error) = &verdict {
+        write_json(
+            directory.join("stop-failure.json"),
+            &json!({"error": error.to_string()}),
+        )?;
     }
-    Ok(stop.is_some_and(|stop| tool_succeeded(&stop, "stopped")))
+    Ok(verdict.is_ok())
 }
 
 fn service_health_check(
@@ -1670,11 +1718,19 @@ pub(crate) fn require_stop(mcp: &mut McpClient) -> Result<(), Box<dyn std::error
 }
 
 pub(crate) fn check_stop_response(response: &Value) -> Result<(), Box<dyn std::error::Error>> {
-    if tool_succeeded(response, "stopped") {
-        Ok(())
-    } else {
-        Err(format!("Stop failed: {response}").into())
+    if !tool_succeeded(response, "stopped") {
+        return Err(format!("Stop was refused or returned an unexpected reply: {response}").into());
     }
+    let stop: waldo_protocol::StopResult =
+        waldo_protocol::StopResult::deserialize(&response["result"]["structuredContent"]["result"])
+            .map_err(|error| format!("Stop returned an invalid cleanup result: {error}"))?;
+    if let Some(limitation) = stop.cleanup_limitation {
+        return Err(format!("Stop could not confirm session cleanup: {limitation}").into());
+    }
+    if stop.released_sessions.is_empty() {
+        return Err("Stop did not release a driving session".into());
+    }
+    Ok(())
 }
 
 fn start_fixture(
@@ -2519,96 +2575,174 @@ mod tests {
     fn contradictory_state_requires_exactly_two_boolean_results() {
         use serde_json::json;
 
+        let mut response = json!({"result": {"structuredContent": {"result": {
+            "receipts": [{"status": "executed"}],
+            "application_outcome": "inconclusive",
+            "completion_evidence": {"verification_agreement": "contradictory"},
+            "verification": [true, false]
+        }}}});
         assert_eq!(
-            super::decode_verification_results(&json!([true, false])),
-            Some([true, false])
+            super::contradictory_state_verdict(&response, 1, 1, true).outcome,
+            "passed"
         );
-        for malformed in [
+        for invalid in [
+            json!([false, true]),
+            json!([true, true]),
             json!([true, "invalid", false]),
             json!([true, "invalid"]),
             json!([true]),
             json!([true, false, true]),
             json!(null),
         ] {
+            response["result"]["structuredContent"]["result"]["verification"] = invalid;
             assert_eq!(
-                super::decode_verification_results(&malformed),
-                None,
-                "{malformed}"
+                super::contradictory_state_verdict(&response, 1, 1, true).outcome,
+                "failed"
             );
         }
     }
 
     #[test]
     fn observation_bounds_must_cover_real_pixels_and_a_finite_rectangle() {
-        use waldo_protocol::{LogicalPoint, LogicalRect};
+        use serde_json::json;
 
-        let pixels = PixelSize {
-            width: 640,
-            height: 480,
-        };
-        let valid = LogicalRect {
-            origin: LogicalPoint {
-                x: -640.0,
-                y: -480.0,
-            },
-            width: 640.0,
-            height: 480.0,
-        };
-        assert!(super::usable_observation_bounds(valid, pixels));
+        let root = PrivateRoot::create_scratch("observation-bounds").unwrap();
+        let mut png = std::io::Cursor::new(Vec::new());
+        DynamicImage::new_rgba8(1, 1)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let bounds = json!({"origin": {"x": -640.0, "y": -480.0}, "width": 640.0, "height": 480.0});
+        let mut response = json!({"result": {
+            "structuredContent": {"observation": {
+                "id": 1, "accessibility": [], "coordinates": {
+                    "logical_bounds": bounds, "source_pixels": {"width": 640, "height": 480},
+                    "model_image_pixels": {"width": 1, "height": 1}
+                }
+            }},
+            "content": [{"type": "image", "data": BASE64.encode(png.into_inner())}]
+        }});
+        let parse =
+            |response: &serde_json::Value| super::parse_observation(response, root.path(), "test");
+        assert!(parse(&response).is_ok());
         for invalid in [
-            LogicalRect {
-                width: 0.0,
-                ..valid
-            },
-            LogicalRect {
-                height: -1.0,
-                ..valid
-            },
-            LogicalRect {
-                origin: LogicalPoint {
-                    x: f64::MAX,
-                    y: 0.0,
-                },
-                width: f64::MAX,
-                ..valid
-            },
-            LogicalRect {
-                origin: LogicalPoint {
-                    x: 0.0,
-                    y: f64::NEG_INFINITY,
-                },
-                ..valid
-            },
+            json!({"origin": {"x": -640.0, "y": -480.0}, "width": 0.0, "height": 480.0}),
+            json!({"origin": {"x": -640.0, "y": -480.0}, "width": 640.0, "height": -1.0}),
+            json!({"origin": {"x": f64::MAX, "y": 0.0}, "width": f64::MAX, "height": 480.0}),
         ] {
-            assert!(!super::usable_observation_bounds(invalid, pixels));
+            response["result"]["structuredContent"]["observation"]["coordinates"]["logical_bounds"] =
+                invalid;
+            let Err(error) = parse(&response) else {
+                panic!("accepted unusable bounds")
+            };
+            assert!(
+                error.to_string().contains("unusable coordinate bounds"),
+                "{error}"
+            );
         }
-        assert!(!super::usable_observation_bounds(
-            valid,
-            PixelSize { width: 0, ..pixels }
-        ));
+        let coordinates =
+            &mut response["result"]["structuredContent"]["observation"]["coordinates"];
+        coordinates["logical_bounds"] = bounds;
+        coordinates["source_pixels"]["width"] = json!(0);
+        let Err(error) = parse(&response) else {
+            panic!("accepted zero source width")
+        };
+        assert!(
+            error.to_string().contains("unusable coordinate bounds"),
+            "{error}"
+        );
     }
 
     #[test]
-    fn only_the_expected_successful_response_counts_as_success() {
+    fn recorded_stop_requires_a_released_session_and_confirmed_cleanup() {
         use serde_json::json;
+        use std::process::{Command, Stdio};
+        use std::sync::mpsc;
 
-        let stopped = json!({"result": {"structuredContent": {"type": "stopped"}}});
-        let tool_error =
-            json!({"result": {"isError": true, "structuredContent": {"type": "stopped"}}});
-        let rpc_error = json!({"error": {"code": -32603, "message": "internal"}});
+        let stopped = json!({
+            "id": 1,
+            "result": {"structuredContent": {"type": "stopped", "result": {
+                "released_sessions": [waldo_protocol::ReleasedSession {
+                    desktop_id: waldo_protocol::DesktopId::from_index(0).unwrap(),
+                    driving_session: waldo_protocol::DrivingSessionId::new(1),
+                }]
+            }}}
+        });
+        let mut refused = stopped.clone();
+        refused["result"]["isError"] = json!(true);
+        let mut wrong_flag = stopped.clone();
+        wrong_flag["result"]["isError"] = json!("false");
+        let mut limited = stopped.clone();
+        limited["result"]["structuredContent"]["result"]["cleanup_limitation"] =
+            json!("clipboard was not restored");
+        let mut empty = stopped.clone();
+        empty["result"]["structuredContent"]["result"]["released_sessions"] = json!([]);
+        let mut missing = stopped.clone();
+        missing["result"]["structuredContent"]["result"] = json!({});
+        let mut rpc_error = stopped.clone();
+        rpc_error["error"] = json!({"code": -32603, "message": "internal"});
+        let root = PrivateRoot::create_scratch("stop-verdict").unwrap();
 
-        assert!(super::check_stop_response(&stopped).is_ok());
-        assert!(super::check_stop_response(&tool_error).is_err());
-        let mut malformed_flag = stopped.clone();
-        malformed_flag["result"]["isError"] = json!("true");
-        assert!(super::check_stop_response(&malformed_flag).is_err());
-        assert!(super::check_stop_response(&rpc_error).is_err());
-        assert!(
-            super::check_stop_response(
-                &json!({"result": {"structuredContent": {"type": "queried"}}})
-            )
-            .is_err()
-        );
+        for (index, (reply, error)) in [
+            (stopped, None),
+            (refused, Some("Stop was refused")),
+            (wrong_flag, Some("Stop was refused")),
+            (limited, Some("clipboard was not restored")),
+            (empty, Some("did not release a driving session")),
+            (missing, Some("invalid cleanup result")),
+            (rpc_error, Some("Stop was refused")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut child = Command::new("cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let input = child.stdin.take().unwrap();
+            let (tx, output) = mpsc::channel();
+            tx.send(super::ReaderMessage::Response(reply)).unwrap();
+            let mut mcp = super::McpClient {
+                child: super::ChildGuard(child),
+                input,
+                output,
+                deferred: Default::default(),
+                next_id: 1,
+            };
+            let directory = root.create_directory(index.to_string()).unwrap();
+            let stopped = super::stop_and_record(&mut mcp, &directory).unwrap();
+            assert_eq!(stopped, error.is_none());
+            assert!(directory.join("stop-response.json").is_file());
+            if let Some(error) = error {
+                let evidence = fs::read_to_string(directory.join("stop-failure.json")).unwrap();
+                assert!(evidence.contains(error), "{evidence}");
+                let continuous = super::ContinuousCompletionResult {
+                    outcome: "passed",
+                    product_stop_reason: None,
+                    application_outcome: None,
+                    frame_state: None,
+                    settle_deadline_reached: None,
+                    external_deadline_reached: false,
+                    frames_at_response: 1,
+                    frames_after_probe: 2,
+                    independent_oracle_still_changing: true,
+                    later_image_digest_changed: Some(true),
+                    stop_completed_within_limit: stopped,
+                };
+                let options = super::Options {
+                    evidence_directory: directory.clone(),
+                    waldod: directory.join("missing-waldod"),
+                    mcp: directory.join("missing-mcp"),
+                    fixture: directory.join("missing-fixture"),
+                    python: directory.join("missing-python"),
+                    seed: 0,
+                };
+                let following =
+                    super::run_coordinate_followups(&options, &mut mcp, &continuous).unwrap();
+                assert!(following.0.is_none() && following.1.is_none());
+                assert!(!directory.join("transparent-interception").exists());
+            }
+        }
     }
     #[test]
     fn selected_seeded_target_stays_well_inside_its_expected_cell() {
