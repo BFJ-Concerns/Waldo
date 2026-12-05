@@ -843,6 +843,219 @@ async fn text_entry_finds_the_focus_input_gave_without_observing_it() {
     assert_eq!(recorded()["a"], "alpha");
 }
 
+/// Keeps a process stopped with SIGSTOP, as a hung application is, and
+/// lets it go on when dropped.
+struct Stopped(nix::unistd::Pid);
+
+impl Stopped {
+    fn stop(process: &Process) -> Self {
+        let pid = nix::unistd::Pid::from_raw(process.0.id() as i32);
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGSTOP).unwrap();
+        Self(pid)
+    }
+}
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        let _ = nix::sys::signal::kill(self.0, nix::sys::signal::Signal::SIGCONT);
+    }
+}
+
+/// How long a request against a stopped application may take: well short
+/// of the 300 seconds the accessibility bus itself waits for a reply.
+const HUNG_APPLICATION_DEADLINE: Duration = Duration::from_secs(10);
+
+#[tokio::test]
+#[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
+async fn an_application_that_stopped_answering_holds_no_call_and_no_stop() {
+    let root = TestDirectory::new("wdhung");
+    let ambient =
+        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+    let socket = root.0.join("controller.sock");
+    let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
+    let mut client = connect_daemon(&socket, "hung-application").await;
+    let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
+
+    let record = root.0.join("text-entry.json");
+    let environment = ambient.launch_environment();
+    let mut command = Command::new("python3");
+    command
+        .arg(
+            Path::new("tests/fixtures/text_entry.py")
+                .canonicalize()
+                .unwrap(),
+        )
+        .arg(&record);
+    for name in environment.unset {
+        command.env_remove(name);
+    }
+    command.envs(environment.set).env("GTK_A11Y", "atspi");
+    let mut app = Process(command.spawn().unwrap());
+    let probe = test_probe(&root, "Waldo text entry probe");
+    wait_for_window(&mut client, &desktop, &probe, &mut app).await;
+    let deadline = Instant::now() + FIXTURE_DEADLINE;
+    let (ready, field) = loop {
+        let frame = observe(&mut client, &desktop).await;
+        let field = frame
+            .accessibility
+            .iter()
+            .find(|node| node.name.as_deref() == Some("Waldo field B"))
+            .map(|node| node.handle.clone());
+        if let Some(field) = field {
+            break (frame, field);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "field B was never observed: {:?}",
+            frame.accessibility_limitation
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    };
+    let focus_field = || Action::Accessibility {
+        element: field.clone(),
+        operation: waldo_protocol::AccessibilityOperation::Focus {},
+    };
+    let act_request = |request_id: u64, actions: Vec<Action>| ClientMessage::Act {
+        request_id: RequestId::new(request_id),
+        request: ActRequest {
+            observation_id: ready.id,
+            actions,
+            verification: vec![],
+        },
+    };
+    let observe_request = |request_id: u64| ClientMessage::Observe {
+        request_id: RequestId::new(request_id),
+        request: ObserveRequest {
+            source: SourceSelector::Output {
+                output_id: desktop.outputs[0].id.clone(),
+            },
+            continue_from: None,
+            include_accessibility: true,
+            desktop: Some(DesktopSelector::Existing {
+                desktop_id: desktop.desktop_id,
+            }),
+        },
+    };
+    let timed = async |client: &mut ControllerClient, message: ClientMessage| {
+        let started = Instant::now();
+        let reply = request(client, message).await;
+        let waited = started.elapsed();
+        assert!(waited < HUNG_APPLICATION_DEADLINE, "{waited:?}: {reply:?}");
+        reply
+    };
+
+    let _stopped = Stopped::stop(&app);
+
+    // An observation comes back saying the application did not answer.
+    let reply = timed(&mut client, observe_request(10)).await;
+    let ServerMessage::Observed { observation, .. } = reply else {
+        panic!("Observe failed: {reply:?}");
+    };
+    let limitation = observation.accessibility_limitation.unwrap_or_default();
+    assert!(limitation.contains("did not answer"), "{limitation}");
+
+    // An accessibility action is refused, with nothing sent to act.
+    let reply = timed(&mut client, act_request(11, vec![focus_field()])).await;
+    let ServerMessage::Acted { result, .. } = reply else {
+        panic!("Act failed: {reply:?}");
+    };
+    let receipt = &result.receipts[0];
+    assert_eq!(
+        (receipt.status, receipt.route),
+        (ReceiptStatus::Failed, None),
+        "{receipt:?}"
+    );
+    let message = &receipt.error.as_ref().unwrap().message;
+    assert!(message.contains("did not answer"), "{message}");
+
+    // Text entry does not wait on the stopped application to find focus.
+    let reply = timed(
+        &mut client,
+        act_request(
+            12,
+            vec![Action::Text {
+                text: "x".into(),
+                route: waldo_protocol::TextRoutePreference::Automatic,
+            }],
+        ),
+    )
+    .await;
+    let ServerMessage::Acted { result, .. } = reply else {
+        panic!("Act failed: {reply:?}");
+    };
+    assert_ne!(
+        result.receipts[0].route,
+        Some(waldo_protocol::ActionRoute::Accessibility),
+        "{result:?}"
+    );
+
+    // A Stop overtakes an Act waiting on the stopped application, and the
+    // lease is free while the application is still stopped.
+    let released = request(
+        &mut client,
+        ClientMessage::Stop {
+            request_id: RequestId::new(13),
+            request: waldo_protocol::StopRequest {},
+        },
+    )
+    .await;
+    assert!(
+        matches!(released, ServerMessage::Stopped { .. }),
+        "{released:?}"
+    );
+    let driver = waldo_socket::PipelinedControllerClient::connect(
+        &socket,
+        ClientId::new("hung-driver").unwrap(),
+    )
+    .await
+    .unwrap();
+    let observed = driver.request(observe_request(19)).await.unwrap();
+    let ServerMessage::Observed { observation, .. } = observed else {
+        panic!("Observe failed: {observed:?}");
+    };
+    let blocked = driver
+        .send(ClientMessage::Act {
+            request_id: RequestId::new(20),
+            request: ActRequest {
+                observation_id: observation.id,
+                actions: vec![focus_field()],
+                verification: vec![],
+            },
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let started = Instant::now();
+    let stopped = driver
+        .request(ClientMessage::Stop {
+            request_id: RequestId::new(21),
+            request: waldo_protocol::StopRequest {},
+        })
+        .await
+        .unwrap();
+    let waited = started.elapsed();
+    let ServerMessage::Stopped { result, .. } = stopped else {
+        panic!("Stop failed: {stopped:?}");
+    };
+    assert_eq!(result.released_sessions.len(), 1, "{result:?}");
+    assert!(waited < Duration::from_secs(1), "Stop took {waited:?}");
+    let after = query(
+        &mut client,
+        Some(DesktopSelector::Existing {
+            desktop_id: desktop.desktop_id,
+        }),
+    )
+    .await;
+    assert_eq!(after.driving_session, None);
+    assert!(
+        app.0.try_wait().unwrap().is_none(),
+        "the application must still be stopped, not gone"
+    );
+    let ServerMessage::Acted { result, .. } = blocked.response().await.unwrap() else {
+        panic!("the overtaken Act was not answered");
+    };
+    assert_eq!(result.stop_reason, waldo_protocol::StopReason::Cancelled);
+}
+
 #[tokio::test]
 #[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
 async fn real_backends_address_three_nested_desktops_independently() {
