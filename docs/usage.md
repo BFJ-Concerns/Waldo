@@ -554,7 +554,11 @@ that lasts until the compositor's active layout and keymap agree, so
 sending the action again can meet it again.
 
 A chord uses keys that earlier actions are holding. It presses and
-releases each remaining key once, leaving the earlier keys held.
+releases each remaining key once, leaving the earlier keys held. Typed
+text presses and releases every key it types with, so text that needs a
+key an earlier action is holding is refused with `unsupported_capability`
+before any key is sent, as text is while a modifier or lock is active;
+release the key first.
 
 A Stop during keyboard preparation leaves the action's keys unsent.
 If Stop interrupts dispatch after keyboard events have been queued,
