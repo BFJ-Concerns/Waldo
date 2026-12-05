@@ -1169,8 +1169,9 @@ mod tests {
     use waldo_protocol::{ConnectionId, DesktopId, DesktopKind};
 
     use super::{
-        BackendCleanup, Controller, DesktopCodes, DesktopSlot, FramePixels, LeaseEnding, LeaseError,
-        MAX_RETAINED_OBSERVATIONS, OBSERVATIONS_WITH_PIXELS, ObservationGrounding, SessionCleanup,
+        BackendCleanup, Controller, DesktopCodes, DesktopSlot, FramePixels, LeaseEnding,
+        LeaseError, MAX_RETAINED_OBSERVATIONS, OBSERVATIONS_WITH_PIXELS, ObservationGrounding,
+        SessionCleanup,
     };
 
     const IDLE_TIMEOUT: Duration = Duration::from_secs(30);

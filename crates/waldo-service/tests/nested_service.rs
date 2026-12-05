@@ -16,10 +16,10 @@ use waldo_endpoints::DesktopEndpoints;
 use waldo_private_desktop::{DesktopSpec, PREREQUISITES, PrivateDesktop};
 use waldo_protocol::{
     ActRequest, ActResult, Action, ActionOutput, ApplicationOutcome, ClientId, ClientMessage,
-    DesktopId, DesktopSelector, EndDesktopRequest, ErrorCode, InputState, LogicalPoint, LogicalRect,
-    MAX_ACTION_DURATION_MS, Observation, ObserveRequest, PointerButton, Predicate, QueryRequest,
-    QueryResult, ReceiptStatus, RequestId, SCHEMA_MAJOR_VERSION, ServerMessage, SourceSelector,
-    WorkspaceOperation,
+    DesktopId, DesktopSelector, EndDesktopRequest, ErrorCode, InputState, LogicalPoint,
+    LogicalRect, MAX_ACTION_DURATION_MS, Observation, ObserveRequest, PointerButton, Predicate,
+    QueryRequest, QueryResult, ReceiptStatus, RequestId, SCHEMA_MAJOR_VERSION, ServerMessage,
+    SourceSelector, WorkspaceOperation,
 };
 use waldo_socket::{ControllerClient, read_message, write_message};
 
