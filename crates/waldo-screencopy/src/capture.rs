@@ -608,6 +608,30 @@ mod tests {
     wayland_client::delegate_noop!(TestRegistry: ignore WlRegistry);
 
     #[test]
+    fn buffer_done_cannot_replace_the_unsupported_format_error() {
+        use zwlr_screencopy_frame_v1::Event;
+
+        let state = dispatch_frame(|state, dispatch| {
+            dispatch(
+                state,
+                Event::Buffer {
+                    format: WEnum::Value(wl_shm::Format::Abgr8888),
+                    width: 2,
+                    height: 2,
+                    stride: 8,
+                },
+            );
+            dispatch(state, Event::BufferDone);
+        });
+
+        let error = state.result.unwrap().unwrap_err();
+        assert!(
+            matches!(&error, CaptureError::UnsupportedFormat(format) if format == "Abgr8888"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
     fn known_frame_flags_set_the_orientation_of_the_encoded_rows() {
         use zwlr_screencopy_frame_v1::{Event, Flags};
 
