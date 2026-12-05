@@ -84,17 +84,20 @@ stopped (*A batch that an action stopped*).
   image shows a change under way. Sampling stops when its time runs out,
   and sooner where a Stop or a capture that failed ends it.
 - `cursor_only`: only the pointer's own image changed.
-- `unchanged`: no frame differed from the one it was compared with.
+- `unchanged`: no difference between frames was taken for a change: none
+  differed from the one it was compared with, or only as narrowly as a
+  caret and never shown to be a change.
 
 A text caret's blink is not counted as a change. A field with the focus
 blinks its caret for some seconds after its last input, so a difference
-between two frames that lies within a strip as narrow as a caret is not
-taken for a change at once: it is a blink once its pixels have turned back
+between two frames that lies within a strip no wider than a caret and no
+taller than a line of large text is not taken for a change at once: it is a blink once its pixels have turned back
 the way they came, as a caret's do, and a change where they are still
 going one way a second after the first such difference, as a fill that
 grows, text drawn a sliver at a time or a thin line whose colour keeps
-moving are. Until then the frame is not `settled`, and sampling goes on
-for up to a second longer to see which it is. A batch that types into a
+moving are. Until then the frame is not `settled`, and Waldo goes on
+starting captures until a second and one capture after the first such
+difference to see which it is, and the last of them may end later. A batch that types into a
 field is therefore `settled` once the text holds still, and one after
 which only the caret blinked is `unchanged`. Anything wider that goes on
 changing still counts: a terminal's block cursor that blinks, a spinner or

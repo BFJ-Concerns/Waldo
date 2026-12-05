@@ -183,7 +183,11 @@ agent needs it.
   before it, which have already run; a pointer action cannot follow a wait
   in one batch, so one that was to follow goes in a later batch planned
   from an observation taken once the wait has held. A repeated `frame_changed` wait keeps
-  citing the frame it first compared against. Once the condition has stayed
+  citing the frame it first compared against until that frame loses its
+  pixels: each batch adds an observation, and once eight newer ones of the
+  connection's own are kept, the wait is refused with `stale_observation`.
+  The agent then looks for the change in the newest image and, where it
+  has not come, waits from that observation. Once the condition has stayed
   false for longer than the task could take, the agent stops and tells the
   operator what it was waiting for.
 - **Coordinate conversion.** The linear image-to-logical formula in
@@ -377,14 +381,17 @@ agent needs it.
   `frames_compared` counts those comparisons. `settled` is a change that then
   held still, `changing` one still under way when sampling stopped,
   `cursor_only` a change in the pointer's image alone, and `unchanged` no
-  difference between any two frames compared. A field with the focus
-  blinks its caret for some seconds after its last input, so a difference
-  no wider than a text caret is no change at once: it is a blink once its
+  difference between two frames compared that was taken for a change:
+  none, or only one as narrow as a caret never shown to be a change. A
+  field with the focus blinks its caret for some seconds after its last
+  input, so a difference no wider than a text caret, and no taller than a
+  line of large text, is no change at once: it is a blink once its
   pixels have turned back the way they came, and a change where they still
   go one way a second after the first such difference, as a growing fill,
   text drawn a sliver at a time or a thin line whose colour keeps moving
-  do; until then the frame is not `settled`, and sampling goes on for up
-  to a second longer to see which it is. Typing then settles once the
+  do; until then the frame is not `settled`, and Act goes on starting
+  captures until a second and one capture after the first such difference
+  to see which it is, and the last of them may end later. Typing then settles once the
   text holds still, a key after which only the caret blinked leaves the
   frame `unchanged`, and something wider that keeps changing, such as a
   terminal's block cursor or a spinner, keeps it `changing`. Sampling stops when its time
