@@ -1053,6 +1053,219 @@ mod tests {
         assert_eq!(received, response);
     }
 
+    mod lease_timing {
+        use std::{
+            sync::{Arc, Mutex, mpsc},
+            time::{Duration, Instant},
+        };
+
+        use tokio::sync::oneshot;
+        use waldo_controller::ObservationGrounding;
+        use waldo_niri::{InspectionError, NiriSnapshot, SessionInspector};
+        use waldo_protocol::{
+            ActRequest, ClientMessage, ConnectionId, DesktopId, ErrorCode, LogicalPoint,
+            LogicalRect, OutputId, OutputState, OutputTransform, RequestId, ServerMessage,
+            SourceSelector, StopReason,
+        };
+        use waldo_screencopy::{Capture, CaptureError, ScreenCapturer};
+
+        use super::super::{DesktopBackends, NoPrivateDesktops, ServiceState, dispatch};
+
+        const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+
+        struct OutputInspector(OutputState);
+
+        impl SessionInspector for OutputInspector {
+            fn inspect(&self, _include_windows: bool) -> Result<NiriSnapshot, InspectionError> {
+                let mut snapshot = NiriSnapshot::unavailable("fixture");
+                snapshot.outputs.push(self.0.clone());
+                Ok(snapshot)
+            }
+        }
+
+        struct HeldCapture {
+            gate: Mutex<Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>>,
+        }
+
+        impl ScreenCapturer for HeldCapture {
+            fn available(&self) -> bool {
+                true
+            }
+
+            fn capture_output(&self, _output: &str) -> Result<Capture, CaptureError> {
+                if let Some((entered, resume)) = self.gate.lock().unwrap().take() {
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+                Ok(Capture {
+                    png: b"fixture".to_vec(),
+                    width: 640,
+                    height: 480,
+                    captured_at_unix_ms: 1,
+                })
+            }
+
+            fn capture_region(
+                &self,
+                output: &str,
+                _x: i32,
+                _y: i32,
+                _width: i32,
+                _height: i32,
+            ) -> Result<Capture, CaptureError> {
+                self.capture_output(output)
+            }
+        }
+
+        async fn cited_act(
+            capturer: Option<HeldCapture>,
+            cited_output: &str,
+        ) -> (ServiceState, ConnectionId, DesktopId, ClientMessage) {
+            let bounds = LogicalRect {
+                origin: LogicalPoint { x: 0.0, y: 0.0 },
+                width: 640.0,
+                height: 480.0,
+            };
+            let mut backends =
+                DesktopBackends::inspection_only(Arc::new(OutputInspector(OutputState {
+                    id: OutputId("present".into()),
+                    name: "present".into(),
+                    logical_bounds: bounds,
+                    pixel_size: None,
+                    scale: 1.0,
+                    transform: OutputTransform::Normal,
+                    focused: true,
+                })));
+            if let Some(capturer) = capturer {
+                backends.capturer = Arc::new(capturer);
+            }
+            let mut state = ServiceState::new(
+                IDLE_TIMEOUT,
+                backends,
+                Arc::new(NoPrivateDesktops::new("test only")),
+            );
+            state.started_at = Instant::now() - Duration::from_secs(1);
+
+            let mut controller = state.controller.lock().await;
+            let driver = controller.connect();
+            let desktop = controller.live_desktop();
+            let output_id = OutputId(cited_output.into());
+            let observation_id = controller
+                .record_observation(
+                    driver,
+                    desktop,
+                    ObservationGrounding {
+                        source: SourceSelector::Output {
+                            output_id: output_id.clone(),
+                        },
+                        output_id,
+                        output_logical_bounds: bounds,
+                        observed_logical_bounds: bounds,
+                        scale: 1.0,
+                        transform: OutputTransform::Normal,
+                        focused_window: None,
+                        include_accessibility: false,
+                        cursor_position: None,
+                        frame_fingerprint: 0,
+                        application_frame_fingerprint: 0,
+                    },
+                )
+                .unwrap();
+            drop(controller);
+            let request = ClientMessage::Act {
+                request_id: RequestId::new(1),
+                request: ActRequest {
+                    observation_id,
+                    actions: Vec::new(),
+                    verification: Vec::new(),
+                },
+            };
+            (state, driver, desktop, request)
+        }
+
+        #[tokio::test]
+        async fn refused_grounding_restarts_the_retained_lease_interval() {
+            let (state, driver, desktop, request) = cited_act(None, "gone").await;
+            let retained = state
+                .controller
+                .lock()
+                .await
+                .acquire_driving_lease(desktop, driver, Duration::ZERO)
+                .unwrap();
+
+            let started = state.elapsed();
+            let response = dispatch(request, &state, driver, 0, None).await;
+            assert!(matches!(
+                response,
+                ServerMessage::Error { error, .. } if error.code == ErrorCode::TargetLost
+            ));
+            let answered = state.elapsed();
+
+            let mut controller = state.controller.lock().await;
+            assert_eq!(
+                controller.driving_session(desktop).unwrap().id(),
+                retained.id()
+            );
+            assert!(
+                !controller
+                    .idle_lease_expired(desktop, started + IDLE_TIMEOUT - Duration::from_nanos(1))
+            );
+            let expired = controller
+                .begin_idle_cleanup(answered + IDLE_TIMEOUT)
+                .unwrap();
+            assert_eq!(expired.session(), retained.id());
+        }
+
+        #[tokio::test]
+        async fn idle_interval_starts_after_the_final_capture_returns() {
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (resume_tx, resume_rx) = mpsc::channel();
+            let (state, driver, desktop, request) = cited_act(
+                Some(HeldCapture {
+                    gate: Mutex::new(Some((entered_tx, resume_rx))),
+                }),
+                "present",
+            )
+            .await;
+            let batch = dispatch(request, &state, driver, 0, None);
+            let inspect_during_capture = async {
+                tokio::time::timeout(Duration::from_secs(10), entered_rx)
+                    .await
+                    .expect("Act did not reach its final observation")
+                    .unwrap();
+                let before_resume = state.elapsed();
+                let still_protected = !state
+                    .controller
+                    .lock()
+                    .await
+                    .idle_lease_expired(desktop, before_resume + IDLE_TIMEOUT);
+                resume_tx.send(()).unwrap();
+                assert!(
+                    still_protected,
+                    "idle expiry was allowed during final capture"
+                );
+                before_resume
+            };
+            let (response, before_resume) = tokio::join!(batch, inspect_during_capture);
+            let ServerMessage::Acted { result, .. } = response else {
+                panic!("Act failed: {response:?}");
+            };
+            assert_eq!(result.stop_reason, StopReason::Completed);
+            assert!(result.observation.is_some());
+            let answered = state.elapsed();
+
+            let mut controller = state.controller.lock().await;
+            assert!(!controller.idle_lease_expired(
+                desktop,
+                before_resume + IDLE_TIMEOUT - Duration::from_nanos(1)
+            ));
+            let expired = controller
+                .begin_idle_cleanup(answered + IDLE_TIMEOUT)
+                .unwrap();
+            assert_eq!(expired.session(), result.driving_session);
+        }
+    }
+
     mod stop_order {
         use std::{
             future::{Future, poll_fn},

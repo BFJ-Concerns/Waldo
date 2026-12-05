@@ -876,8 +876,9 @@ impl Controller {
         }
     }
 
-    /// Rolls back provisional authority when pre-dispatch validation fails.
-    /// A lease whose ending began meanwhile is that ending's to end.
+    /// Finishes a batch refused during grounding. Rolls back a provisional
+    /// lease or restarts the idle interval of a retained lease. A lease
+    /// whose ending has already begun stays with that ending.
     pub fn abort_execution(
         &mut self,
         connection: ConnectionId,
@@ -1272,7 +1273,14 @@ mod tests {
 
         let finished_at = IDLE_TIMEOUT * 2;
         assert!(controller.begin_idle_cleanup(finished_at).is_none());
+        let private = controller.open_private_desktop(owner).unwrap();
+        let untouched = controller
+            .acquire_driving_lease(private, owner, finished_at - IDLE_TIMEOUT)
+            .unwrap();
         controller.finish_execution(owner, finished_at);
+        let expired = controller.begin_idle_cleanup(finished_at).unwrap();
+        assert_eq!(expired.session(), untouched.id());
+        controller.end_lease(expired);
         assert!(controller.begin_idle_cleanup(finished_at).is_none());
         assert!(
             controller
@@ -1322,14 +1330,24 @@ mod tests {
         let LeaseEnding::Underway { outcome, .. } = stopping.pop().unwrap() else {
             panic!("Stop should wait for handover");
         };
+        let handed_at = Duration::from_secs(5);
         let transferred = controller
-            .handover(cleanup, cli, Duration::from_secs(1), Some("input held"))
+            .handover(cleanup, cli, handed_at, Some("input held"))
             .unwrap();
 
         assert_eq!(outcome.limitation(), Some("input held"));
         assert_ne!(transferred.id(), original.id());
         assert_eq!(transferred.owner(), cli);
         assert_eq!(controller.driving_session(live), Some(transferred));
+        assert!(
+            controller
+                .begin_idle_cleanup(handed_at + IDLE_TIMEOUT - Duration::from_nanos(1))
+                .is_none()
+        );
+        let expired = controller
+            .begin_idle_cleanup(handed_at + IDLE_TIMEOUT)
+            .unwrap();
+        assert_eq!(expired.session(), transferred.id());
     }
 
     #[test]
@@ -1624,6 +1642,10 @@ mod tests {
         controller.abort_execution(owner, authority.acquired_lease(), Duration::ZERO);
         assert_eq!(controller.driving_session(live), None);
 
+        let private = controller.open_private_desktop(owner).unwrap();
+        controller
+            .acquire_driving_lease(private, owner, Duration::ZERO)
+            .unwrap();
         controller
             .acquire_driving_lease(live, owner, Duration::from_secs(1))
             .unwrap();
@@ -1639,6 +1661,7 @@ mod tests {
                 .idle_lease_expired(live, aborted_at + IDLE_TIMEOUT - Duration::from_millis(1))
         );
         assert!(controller.idle_lease_expired(live, aborted_at + IDLE_TIMEOUT));
+        assert!(controller.idle_lease_expired(private, IDLE_TIMEOUT));
     }
 
     #[test]
