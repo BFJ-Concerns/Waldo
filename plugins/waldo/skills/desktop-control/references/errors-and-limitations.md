@@ -18,6 +18,9 @@ request is right.
   may have been. The actions before it ran and are not undone, and those
   after it are `not_executed`. The call is marked as an error, and its
   receipts and observation still stand.
+  `references/outcome-and-frame-evidence.md` says how long Waldo watched
+  the screen before taking that observation, and when to Observe again
+  before planning from it.
 - **`completion_error`.** Something after the batch failed: the result's
   observation could not be taken, or `verification` could not be measured
   or was false. It comes after a batch that stopped early as well as after

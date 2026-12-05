@@ -3,8 +3,9 @@
 `SKILL.md` says which condition a batch declares, what each
 `application_outcome` means and what a frame state never shows. This file
 gives the rest: how the condition is measured, what to do with an outcome
-that is not `completed`, what each frame state compared, and how a
-`frame_changed` predicate is measured and refused.
+that is not `completed`, what each frame state compared, what the result
+of a batch that an action stopped rests on, and how a `frame_changed`
+predicate is measured and refused.
 
 ## How the declared condition is measured
 
@@ -68,6 +69,9 @@ After a batch holding an action that can change the screen, which is any
 pointer, key, text, accessibility, window or workspace action, Waldo
 captures that source repeatedly for a bounded time and compares each frame
 with the one before it. `frames_compared` is how many frames it compared so.
+It does this after a batch that ran to its end and after one that stopped
+at a `wait` whose timeout passed, and not after one that any other action
+stopped (*A batch that an action stopped*).
 
 - `settled`: the application's pixels changed and then held still.
 - `changing`: they were still changing when Waldo stopped sampling, so the
@@ -84,11 +88,13 @@ What `unchanged` tells you depends on what was compared:
 
 - **`frames_compared` is 0.** This is the count after a batch holding no
   action that can change the screen, only waits, clipboard actions and
-  captures, for which Waldo takes one frame; in a result whose first
-  capture failed, so that it carries no observation; and after a `capture`
-  of another source whose first frame took all the time there was. A
-  capture that fails later also leaves the result with no observation, but
-  keeps the count and the `frame_state` of the frames before it.
+  captures, for which Waldo takes one frame; after a batch that an action
+  other than a timed-out `wait` stopped, for which it also takes one; in a
+  result whose first capture failed, so that it carries no observation;
+  and after a `capture` of another source whose first frame took all the
+  time there was. A capture that fails later also leaves the result with
+  no observation, but keeps the count and the `frame_state` of the frames
+  before it.
 - **The result shows the source the batch cited.** The comparison starts
   from the cited observation, so `unchanged` says that at each sample the
   application's pixels in that source were as that observation showed
@@ -108,6 +114,29 @@ What `unchanged` tells you depends on what was compared:
   one. With observation 52 taken of window 16 and the batch planned from
   observation 55 of the output, that is
   `{"observation_id":55,"actions":[{"type":"pointer_click","position":{"x":3600,"y":250},"button":"primary","count":1},{"type":"capture","source":{"type":"window","window_id":"16"}}],"verification":[{"type":"frame_changed","from":52}]}`.
+
+## A batch that an action stopped
+
+A batch stops at the first action whose receipt is `failed` or
+`indeterminate`. What Waldo does next depends on that action.
+
+- **A `wait` whose timeout passed**, which is `failed` with `wait_failed`.
+  The actions before it were sent, so Waldo watches the screen as it does
+  after a batch that ran to its end, and the frame state reports on them.
+- **Any other action.** Waldo does not watch the screen. It takes one frame
+  at once and returns it with the receipts, so `frames_compared` is 0,
+  `frame_state` is `unchanged` and `settle_deadline_reached` is false
+  whatever the screen was doing. Where that frame cannot be taken, the
+  result has no observation and `completion_error` says why.
+
+That one frame is taken without waiting for anything to finish. The
+actions before the one that stopped the batch ran, and that one may have
+run too where its receipt is `indeterminate`, so the image can show their
+effect complete, part way or not yet begun, and nothing in the frame
+evidence says which. Only where the batch stopped at its first action,
+with a `failed` receipt, has the batch sent nothing, and the image then
+shows the desktop as it stood when the action was refused. In every other
+case Observe again, and plan the next batch from that observation.
 
 ## `frame_changed` predicates
 
