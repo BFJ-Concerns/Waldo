@@ -360,8 +360,10 @@ capture whose last frame the Stop overtook, or keys not yet queued. It is
 `indeterminate` with `cancelled` where something may have reached the
 application, such as keyboard events already queued, a pointer path under
 way or an accessibility call already sent. The actions after it are
-`not_executed`. Three cases differ:
+`not_executed`. Four cases differ:
 
+- A `set_text` the application has accepted, stopped while Waldo reads
+  the field back, is `indeterminate` with `verification_failed`.
 - Text the accessibility route has already sent finishes without looking
   at the Stop, within about two seconds. Its receipt is `executed` where
   the field shows the text, `failed` with `unsupported_capability` where

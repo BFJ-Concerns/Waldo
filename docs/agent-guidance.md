@@ -715,7 +715,9 @@ agent needs it.
   it got. The action the Stop interrupted is `failed` with the code
   `cancelled` where it had sent nothing, a wait or a capture included, and
   `indeterminate` with `cancelled` where something may have reached the
-  application. Three receipts read otherwise: text the accessibility route
+  application. Four receipts read otherwise: a `set_text` the application
+  has accepted and the Stop overtook during its read-back is
+  `indeterminate` with `verification_failed`; text the accessibility route
   has already sent finishes, `executed`, `failed` with
   `unsupported_capability` where the field refused the edit before
   changing anything, or `indeterminate` with `verification_failed`; a paste whose text is on offer is `indeterminate`,
