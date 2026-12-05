@@ -273,7 +273,16 @@ fn acted_schema_exposes_completion_evidence_under_the_result() {
         .expect("the schema publishes Acted");
     assert_eq!(acted["properties"]["result"]["$ref"], "#/$defs/ActResult");
 
-    let result = &server["$defs"]["ActResult"]["properties"];
+    let act_result = &server["$defs"]["ActResult"];
+    assert!(
+        act_result["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|field| field == "completion_evidence"),
+        "ActResult must require completion_evidence"
+    );
+    let result = &act_result["properties"];
     assert_eq!(
         result["application_outcome"]["$ref"],
         "#/$defs/ApplicationOutcome"

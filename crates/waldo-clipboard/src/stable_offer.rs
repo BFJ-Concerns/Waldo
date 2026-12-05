@@ -76,7 +76,11 @@ fn discover(
     cancellation: Option<&ExecutionToken>,
 ) -> Result<Discovered, ProtocolError> {
     let connection = endpoints
-        .connect_wayland_while(deadline, |_| {
+        .connect_wayland_while(deadline, |_retrying| {
+            #[cfg(test)]
+            if _retrying && let Some(callback) = ON_FULL_QUEUE.take() {
+                callback();
+            }
             !cancellation.is_some_and(ExecutionToken::is_cancelled)
         })
         .or_else(|error| {
@@ -268,19 +272,14 @@ fn open_device(
         ))
     })?;
     let qh = discovered.queue.handle();
-    let device = match discovered.data_control_manager() {
-        Some(DataControlManager::Ext(manager)) => {
-            DataControlDevice::Ext(manager.get_data_device(&wl_seat, &qh, ()))
-        }
-        Some(DataControlManager::Wlr(manager)) => {
-            DataControlDevice::Wlr(manager.get_data_device(&wl_seat, &qh, ()))
-        }
-        None => {
-            return Err(ProtocolError::unsupported_capability(
+    let device = discovered
+        .data_control_manager()
+        .ok_or_else(|| {
+            ProtocolError::unsupported_capability(
                 "stable clipboard preservation requires ext-data-control or wlr-data-control",
-            ));
-        }
-    };
+            )
+        })?
+        .get_data_device(&wl_seat, &qh);
     discovered.roundtrip(deadline, operation, cancellation)?;
     // A device the compositor ended reports no selection, which would
     // otherwise read as an empty clipboard.
@@ -293,6 +292,82 @@ fn open_device(
 enum DataControlDevice {
     Ext(ExtDataControlDeviceV1),
     Wlr(ZwlrDataControlDeviceV1),
+}
+
+impl DataControlDevice {
+    /// Asks the compositor to empty the clipboard.
+    fn clear_selection(&self) {
+        match self {
+            Self::Ext(device) => device.set_selection(None),
+            Self::Wlr(device) => device.set_selection(None),
+        }
+    }
+}
+
+impl DataControlManager {
+    fn get_data_device(&self, seat: &WlSeat, qh: &QueueHandle<OfferState>) -> DataControlDevice {
+        match self {
+            Self::Ext(manager) => DataControlDevice::Ext(manager.get_data_device(seat, qh, ())),
+            Self::Wlr(manager) => DataControlDevice::Wlr(manager.get_data_device(seat, qh, ())),
+        }
+    }
+
+    /// Creates a source offering `mime_types`, in order, and a device on
+    /// `seat` to claim the clipboard with it, without claiming it yet.
+    fn prepare_claim<'a>(
+        &self,
+        seat: &WlSeat,
+        qh: &QueueHandle<OfferState>,
+        mime_types: impl IntoIterator<Item = &'a str>,
+    ) -> PreparedClaim {
+        match self {
+            Self::Ext(manager) => {
+                let source = manager.create_data_source(qh, ());
+                for mime_type in mime_types {
+                    source.offer(mime_type.to_owned());
+                }
+                let device = manager.get_data_device(seat, qh, ());
+                PreparedClaim::Ext { device, source }
+            }
+            Self::Wlr(manager) => {
+                let source = manager.create_data_source(qh, ());
+                for mime_type in mime_types {
+                    source.offer(mime_type.to_owned());
+                }
+                let device = manager.get_data_device(seat, qh, ());
+                PreparedClaim::Wlr { device, source }
+            }
+        }
+    }
+}
+
+/// A source and the device that will set it as the clipboard, made under
+/// one protocol so that neither can be paired with the other's.
+enum PreparedClaim {
+    Ext {
+        device: ExtDataControlDeviceV1,
+        source: ExtDataControlSourceV1,
+    },
+    Wlr {
+        device: ZwlrDataControlDeviceV1,
+        source: ZwlrDataControlSourceV1,
+    },
+}
+
+impl PreparedClaim {
+    /// Sets the source as the clipboard and returns it for keeping alive.
+    fn claim(self) -> ClipboardSource {
+        match self {
+            Self::Ext { device, source } => {
+                device.set_selection(Some(&source));
+                ClipboardSource::Ext { _proxy: source }
+            }
+            Self::Wlr { device, source } => {
+                device.set_selection(Some(&source));
+                ClipboardSource::Wlr { _proxy: source }
+            }
+        }
+    }
 }
 
 /// Empties the clipboard on `seat`, so that it offers nothing.
@@ -315,10 +390,7 @@ fn clear_if(
     if !before_claim(deadline)? {
         return Ok(());
     }
-    match device {
-        DataControlDevice::Ext(device) => device.set_selection(None),
-        DataControlDevice::Wlr(device) => device.set_selection(None),
-    }
+    device.clear_selection();
     discovered.acknowledge_selection(deadline, "clear the clipboard")
 }
 
@@ -1009,7 +1081,11 @@ fn serve_owned_publication(
             thread::sleep(Duration::from_millis(1));
             continue;
         };
-        if wait_for_publication_readable(read_guard.connection_fd(), poll_interval)? {
+        if poll_readable(
+            read_guard.connection_fd(),
+            poll_interval,
+            "serve ordered clipboard publication",
+        )? {
             read_guard.read().map_err(|error| {
                 ProtocolError::backend_failure(
                     format!("serve ordered clipboard publication: read events: {error}"),
@@ -1024,15 +1100,19 @@ fn poll_timeout_ms(remaining: Duration) -> u16 {
     remaining.as_millis().clamp(1, u128::from(u16::MAX)) as u16
 }
 
-fn wait_for_publication_readable(
+/// Waits up to `timeout` for `descriptor` to have events to read. Returns
+/// `false` when the time passes with nothing to read, and fails when the
+/// connection hangs up or errors; each caller decides what a quiet wait
+/// means.
+fn poll_readable(
     descriptor: std::os::fd::BorrowedFd<'_>,
     timeout: Duration,
+    operation: &str,
 ) -> Result<bool, ProtocolError> {
     let mut descriptors = [PollFd::new(descriptor, PollFlags::POLLIN)];
-    let timeout_ms = poll_timeout_ms(timeout);
-    let ready = poll(&mut descriptors, timeout_ms).map_err(|error| {
+    let ready = poll(&mut descriptors, poll_timeout_ms(timeout)).map_err(|error| {
         ProtocolError::backend_failure(
-            format!("serve ordered clipboard publication: wait for events: {error}"),
+            format!("{operation}: wait for Wayland events: {error}"),
             true,
         )
     })?;
@@ -1042,13 +1122,13 @@ fn wait_for_publication_readable(
     let events = descriptors[0].revents().unwrap_or_else(PollFlags::empty);
     if events.intersects(PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL) {
         return Err(ProtocolError::backend_failure(
-            "serve ordered clipboard publication: Wayland connection became unavailable",
+            format!("{operation}: Wayland connection became unavailable while waiting for events"),
             true,
         ));
     }
     if !events.contains(PollFlags::POLLIN) {
         return Err(ProtocolError::backend_failure(
-            "serve ordered clipboard publication: poll returned without readable events",
+            format!("{operation}: Wayland poll returned without readable events"),
             true,
         ));
     }
@@ -1092,39 +1172,27 @@ fn prepare_publication(
         ))
     })?;
     let qh = discovered.queue.handle();
-    match discovered.data_control_manager() {
-        Some(DataControlManager::Ext(manager)) => {
-            let source = manager.create_data_source(&qh, ());
-            for (mime_type, _) in &discovered.state.publication {
-                source.offer(mime_type.clone());
-            }
-            let device = manager.get_data_device(&seat, &qh, ());
-            require_deadline(deadline, "claim ordered clipboard publication")?;
-            if !before_claim(deadline)? {
-                return Ok(None);
-            }
-            device.set_selection(Some(&source));
-            discovered.state.owned_source = Some(ClipboardSource::Ext { _proxy: source });
-        }
-        Some(DataControlManager::Wlr(manager)) => {
-            let source = manager.create_data_source(&qh, ());
-            for (mime_type, _) in &discovered.state.publication {
-                source.offer(mime_type.clone());
-            }
-            let device = manager.get_data_device(&seat, &qh, ());
-            require_deadline(deadline, "claim ordered clipboard publication")?;
-            if !before_claim(deadline)? {
-                return Ok(None);
-            }
-            device.set_selection(Some(&source));
-            discovered.state.owned_source = Some(ClipboardSource::Wlr { _proxy: source });
-        }
-        None => {
-            return Err(ProtocolError::unsupported_capability(
+    let claim = discovered
+        .data_control_manager()
+        .ok_or_else(|| {
+            ProtocolError::unsupported_capability(
                 "ordered clipboard publication requires ext-data-control or wlr-data-control",
-            ));
-        }
+            )
+        })?
+        .prepare_claim(
+            &seat,
+            &qh,
+            discovered
+                .state
+                .publication
+                .iter()
+                .map(|(mime_type, _)| mime_type.as_str()),
+        );
+    require_deadline(deadline, "claim ordered clipboard publication")?;
+    if !before_claim(deadline)? {
+        return Ok(None);
     }
+    discovered.state.owned_source = Some(claim.claim());
     discovered.acknowledge_selection(deadline, "acknowledge ordered clipboard publication")?;
     // A temporary source stays available for guarded restoration even if
     // an early consumer failed. Its worker reports that failure before dispatch.
@@ -1160,6 +1228,41 @@ impl OfferState {
             transferred.store(true, Ordering::Release);
         }
     }
+
+    fn record_data_offer(&mut self, proxy: ClipboardOffer) {
+        self.offers.push(Offer {
+            proxy,
+            mime_types: Vec::new(),
+        });
+    }
+
+    fn record_selection(&mut self, offer: Option<ClipboardOffer>) {
+        self.selection = offer;
+        self.selection_generation = self.selection_generation.saturating_add(1);
+    }
+
+    fn record_offered_type(
+        &mut self,
+        offer: &wayland_client::backend::ObjectId,
+        mime_type: String,
+    ) {
+        if let Some(offer) = self
+            .offers
+            .iter_mut()
+            .find(|known| &known.proxy.id() == offer)
+        {
+            offer.mime_types.push(mime_type);
+        }
+    }
+
+    /// Serves one consumer's request for a type Waldo publishes.
+    fn serve_transfer(&mut self, mime_type: &str, fd: OwnedFd) {
+        match serve_publication(&self.publication, mime_type, fd) {
+            Ok(Transfer::Completed) => self.record_completed_transfer(),
+            Ok(Transfer::Abandoned) => {}
+            Err(error) => self.publication_failure = Some(error),
+        }
+    }
 }
 
 /// How one consumer's transfer request ended.
@@ -1172,6 +1275,9 @@ enum Transfer {
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static ON_FULL_QUEUE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const {
+        std::cell::Cell::new(None)
+    };
     pub(crate) static LOSE_SELECTION_ACKNOWLEDGEMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -1334,13 +1440,11 @@ impl Dispatch<ZwlrDataControlDeviceV1, ()> for OfferState {
         _qh: &QueueHandle<Self>,
     ) {
         match event {
-            zwlr_data_control_device_v1::Event::DataOffer { id } => state.offers.push(Offer {
-                proxy: ClipboardOffer::Wlr(id),
-                mime_types: Vec::new(),
-            }),
+            zwlr_data_control_device_v1::Event::DataOffer { id } => {
+                state.record_data_offer(ClipboardOffer::Wlr(id));
+            }
             zwlr_data_control_device_v1::Event::Selection { id } => {
-                state.selection = id.map(ClipboardOffer::Wlr);
-                state.selection_generation = state.selection_generation.saturating_add(1);
+                state.record_selection(id.map(ClipboardOffer::Wlr));
             }
             zwlr_data_control_device_v1::Event::Finished => {
                 proxy.destroy();
@@ -1365,13 +1469,11 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for OfferState {
         _qh: &QueueHandle<Self>,
     ) {
         match event {
-            ext_data_control_device_v1::Event::DataOffer { id } => state.offers.push(Offer {
-                proxy: ClipboardOffer::Ext(id),
-                mime_types: Vec::new(),
-            }),
+            ext_data_control_device_v1::Event::DataOffer { id } => {
+                state.record_data_offer(ClipboardOffer::Ext(id));
+            }
             ext_data_control_device_v1::Event::Selection { id } => {
-                state.selection = id.map(ClipboardOffer::Ext);
-                state.selection_generation = state.selection_generation.saturating_add(1);
+                state.record_selection(id.map(ClipboardOffer::Ext));
             }
             ext_data_control_device_v1::Event::Finished => {
                 proxy.destroy();
@@ -1395,13 +1497,8 @@ impl Dispatch<ZwlrDataControlOfferV1, ()> for OfferState {
         _connection: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if let zwlr_data_control_offer_v1::Event::Offer { mime_type } = event
-            && let Some(offer) = state
-                .offers
-                .iter_mut()
-                .find(|offer| offer.proxy.id() == proxy.id())
-        {
-            offer.mime_types.push(mime_type);
+        if let zwlr_data_control_offer_v1::Event::Offer { mime_type } = event {
+            state.record_offered_type(&proxy.id(), mime_type);
         }
     }
 }
@@ -1415,13 +1512,8 @@ impl Dispatch<ExtDataControlOfferV1, ()> for OfferState {
         _connection: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if let ext_data_control_offer_v1::Event::Offer { mime_type } = event
-            && let Some(offer) = state
-                .offers
-                .iter_mut()
-                .find(|offer| offer.proxy.id() == proxy.id())
-        {
-            offer.mime_types.push(mime_type);
+        if let ext_data_control_offer_v1::Event::Offer { mime_type } = event {
+            state.record_offered_type(&proxy.id(), mime_type);
         }
     }
 }
@@ -1437,13 +1529,7 @@ impl Dispatch<ZwlrDataControlSourceV1, ()> for OfferState {
     ) {
         match event {
             zwlr_data_control_source_v1::Event::Send { mime_type, fd } => {
-                match serve_publication(&state.publication, &mime_type, fd) {
-                    Ok(Transfer::Completed) => state.record_completed_transfer(),
-                    Ok(Transfer::Abandoned) => {}
-                    Err(error) => {
-                        state.publication_failure = Some(error);
-                    }
-                }
+                state.serve_transfer(&mime_type, fd);
             }
             zwlr_data_control_source_v1::Event::Cancelled => {
                 proxy.destroy();
@@ -1465,13 +1551,7 @@ impl Dispatch<ExtDataControlSourceV1, ()> for OfferState {
     ) {
         match event {
             ext_data_control_source_v1::Event::Send { mime_type, fd } => {
-                match serve_publication(&state.publication, &mime_type, fd) {
-                    Ok(Transfer::Completed) => state.record_completed_transfer(),
-                    Ok(Transfer::Abandoned) => {}
-                    Err(error) => {
-                        state.publication_failure = Some(error);
-                    }
-                }
+                state.serve_transfer(&mime_type, fd);
             }
             ext_data_control_source_v1::Event::Cancelled => {
                 proxy.destroy();
@@ -1643,32 +1723,9 @@ fn wait_for_readable(
         } else {
             remaining
         };
-        let mut descriptors = [PollFd::new(descriptor, PollFlags::POLLIN)];
-        let ready = poll(&mut descriptors, poll_timeout_ms(timeout)).map_err(|error| {
-            ProtocolError::backend_failure(
-                format!("{operation}: wait for Wayland events: {error}"),
-                true,
-            )
-        })?;
-        if ready == 0 {
-            continue;
+        if poll_readable(descriptor, timeout, operation)? {
+            return Ok(());
         }
-        let events = descriptors[0].revents().unwrap_or_else(PollFlags::empty);
-        if events.intersects(PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL) {
-            return Err(ProtocolError::backend_failure(
-                format!(
-                    "{operation}: Wayland connection became unavailable while waiting for events"
-                ),
-                true,
-            ));
-        }
-        if !events.contains(PollFlags::POLLIN) {
-            return Err(ProtocolError::backend_failure(
-                format!("{operation}: Wayland poll returned without readable events"),
-                true,
-            ));
-        }
-        return Ok(());
     }
 }
 
@@ -1756,9 +1813,8 @@ mod tests {
     };
 
     use super::{
-        NAMED_OFFERED_TYPES, NAMED_TYPE_BYTES, OfferState, SNAPSHOT_TIMEOUT, Transfer,
-        coordinate_publication, not_offered, offered_type, read_representation, serve_publication,
-        wait_for_publication_readable, wait_for_readable,
+        OfferState, SNAPSHOT_TIMEOUT, Transfer, coordinate_publication, not_offered, offered_type,
+        poll_readable, read_representation, serve_publication, wait_for_readable,
     };
 
     fn types(names: &[&str]) -> Vec<String> {
@@ -1782,6 +1838,15 @@ mod tests {
         assert_eq!(
             offered_type("text/plain;charset=utf-8", &both),
             Some("text/plain;charset=utf-8")
+        );
+        // Any text type asked for bare is answered the same way.
+        assert_eq!(
+            offered_type("text/html", &types(&["text/html;charset=utf-8"])),
+            Some("text/html;charset=utf-8")
+        );
+        assert_eq!(
+            offered_type("text/csv", &types(&["text/csv; charset=UTF-8"])),
+            Some("text/csv; charset=UTF-8")
         );
     }
 
@@ -1819,15 +1884,17 @@ mod tests {
         );
         assert!(error.retryable);
 
-        let long = "é".repeat(NAMED_TYPE_BYTES);
-        let many: Vec<String> = std::iter::once(format!("line\nbreak/{long}"))
-            .chain((0..NAMED_OFFERED_TYPES + 3).map(|index| format!("x/{index}")))
+        // Sixteen names are given and the rest counted; a name is cut at
+        // 96 bytes, on a character boundary, and marked as cut.
+        let long = format!("line\nbreak/{}", "é".repeat(60));
+        let many: Vec<String> = std::iter::once(long.clone())
+            .chain((1..20).map(|index| format!("x/{index}")))
             .collect();
         let message = not_offered("text/plain", &many).message;
-        assert!(message.contains(r#""line\nbreak/"#), "{message}");
+        let cut = &long[..95];
+        assert!(message.contains(&format!("{cut:?}…, ")), "{message}");
+        assert!(message.ends_with(r#", "x/15" and 4 more"#), "{message}");
         assert!(!message.contains('\n'), "{message}");
-        assert!(message.ends_with(" and 4 more"), "{message}");
-        assert!(message.len() < 1024, "{}", message.len());
     }
 
     struct FakeOwnership(Arc<AtomicBool>);
@@ -2010,21 +2077,16 @@ mod tests {
         let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
         let started = Instant::now();
         assert!(
-            !wait_for_publication_readable(reader.as_fd(), std::time::Duration::from_millis(20),)
-                .unwrap()
+            !poll_readable(reader.as_fd(), std::time::Duration::from_millis(20), "test").unwrap()
         );
         assert!(started.elapsed() >= std::time::Duration::from_millis(10));
 
         writer.write_all(b"x").unwrap();
-        assert!(
-            wait_for_publication_readable(reader.as_fd(), std::time::Duration::from_secs(1),)
-                .unwrap()
-        );
+        assert!(poll_readable(reader.as_fd(), std::time::Duration::from_secs(1), "test").unwrap());
 
         drop(writer);
         let error =
-            wait_for_publication_readable(reader.as_fd(), std::time::Duration::from_secs(1))
-                .unwrap_err();
+            poll_readable(reader.as_fd(), std::time::Duration::from_secs(1), "test").unwrap_err();
         assert!(error.message.contains("became unavailable"));
     }
 

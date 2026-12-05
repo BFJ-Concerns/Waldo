@@ -232,6 +232,15 @@ impl DesktopSlot {
             .is_some_and(|(owner, _)| *owner == connection)
     }
 
+    fn finish_execution(&mut self, now: Duration) {
+        if let Some((_, token)) = self.active_execution.take()
+            && let Some(session) = &mut self.driving_session
+            && session.id == token.driving_session()
+        {
+            session.last_activity = now;
+        }
+    }
+
     fn cancel_active_execution(&self) {
         if let Some((_, token)) = &self.active_execution {
             token.cancel();
@@ -754,11 +763,12 @@ impl Controller {
         })
     }
 
-    /// Clears the in-flight marker after the batch has stopped touching backends.
-    pub fn finish_execution(&mut self, connection: ConnectionId) {
+    /// Clears the in-flight marker after the batch has stopped touching backends
+    /// and starts the idle interval for any retained lease that ran it.
+    pub fn finish_execution(&mut self, connection: ConnectionId, now: Duration) {
         for slot in self.desktops.values_mut() {
             if slot.executing_for(connection) {
-                slot.active_execution = None;
+                slot.finish_execution(now);
             }
         }
     }
@@ -868,11 +878,16 @@ impl Controller {
 
     /// Rolls back provisional authority when pre-dispatch validation fails.
     /// A lease whose ending began meanwhile is that ending's to end.
-    pub fn abort_execution(&mut self, connection: ConnectionId, release_lease: bool) {
+    pub fn abort_execution(
+        &mut self,
+        connection: ConnectionId,
+        release_lease: bool,
+        now: Duration,
+    ) {
         for slot in self.desktops.values_mut() {
             if slot.executing_for(connection) {
                 slot.cancel_active_execution();
-                slot.active_execution = None;
+                slot.finish_execution(now);
                 if release_lease && slot.driven_by(connection) && slot.ending.is_none() {
                     slot.driving_session = None;
                 }
@@ -1246,6 +1261,30 @@ mod tests {
     }
 
     #[test]
+    fn a_long_batch_gets_the_full_idle_timeout_after_finishing() {
+        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let live = controller.live_desktop();
+        let owner = controller.connect();
+        let authority = controller
+            .begin_execution(live, owner, Duration::ZERO)
+            .unwrap();
+
+        let finished_at = IDLE_TIMEOUT * 2;
+        assert!(controller.begin_idle_cleanup(finished_at).is_none());
+        controller.finish_execution(owner, finished_at);
+        assert!(controller.begin_idle_cleanup(finished_at).is_none());
+        assert!(
+            controller
+                .begin_idle_cleanup(finished_at + IDLE_TIMEOUT - Duration::from_millis(1))
+                .is_none()
+        );
+        let cleanup = controller
+            .begin_idle_cleanup(finished_at + IDLE_TIMEOUT)
+            .unwrap();
+        assert_eq!(cleanup.session(), authority.session().id());
+    }
+
+    #[test]
     fn only_the_owner_can_stop_the_driving_session() {
         let mut controller = Controller::new(IDLE_TIMEOUT);
         let live = controller.live_desktop();
@@ -1345,7 +1384,7 @@ mod tests {
             controller.begin_execution(live, competitor, Duration::from_secs(1)),
             Err(LeaseError::ExecutionInProgress | LeaseError::HeldBy(_))
         ));
-        controller.finish_execution(owner);
+        controller.finish_execution(owner, Duration::from_secs(1));
         assert!(matches!(
             controller.begin_execution(live, competitor, Duration::from_secs(1)),
             Err(LeaseError::CleanupInProgress)
@@ -1526,7 +1565,7 @@ mod tests {
             Err(LeaseError::ExecutionInProgress)
         ));
 
-        controller.finish_execution(owner);
+        controller.finish_execution(owner, Duration::from_secs(1));
         assert!(
             controller
                 .begin_execution(live, next, Duration::from_secs(2))
@@ -1576,7 +1615,7 @@ mod tests {
             .unwrap();
         assert!(authority.acquired_lease());
 
-        controller.abort_execution(owner, authority.acquired_lease());
+        controller.abort_execution(owner, authority.acquired_lease(), Duration::ZERO);
         assert_eq!(controller.driving_session(live), None);
 
         controller
@@ -1586,8 +1625,14 @@ mod tests {
             .begin_execution(live, owner, Duration::from_secs(2))
             .unwrap();
         assert!(!authority.acquired_lease());
-        controller.abort_execution(owner, authority.acquired_lease());
+        let aborted_at = Duration::from_secs(3);
+        controller.abort_execution(owner, authority.acquired_lease(), aborted_at);
         assert_eq!(controller.driving_session(live).unwrap().owner(), owner);
+        assert!(
+            !controller
+                .idle_lease_expired(live, aborted_at + IDLE_TIMEOUT - Duration::from_millis(1))
+        );
+        assert!(controller.idle_lease_expired(live, aborted_at + IDLE_TIMEOUT));
     }
 
     #[test]
@@ -1742,7 +1787,7 @@ mod tests {
         // Stop begins while the batch is still validating its grounding,
         // and the validation then fails and rolls back what it acquired.
         let ending = granted(controller.begin_stop(driver).unwrap().remove(0));
-        controller.abort_execution(driver, authority.acquired_lease());
+        controller.abort_execution(driver, authority.acquired_lease(), Duration::ZERO);
 
         // The lease is the ending's to end, not the rollback's.
         assert_eq!(controller.driving_session(live), Some(authority.session()));
@@ -1854,7 +1899,7 @@ mod tests {
         let ending = granted(controller.begin_desktop_end(private).unwrap().unwrap());
         assert!(authority.cancellation().is_cancelled());
         assert_eq!(ending.session(), authority.session().id());
-        controller.finish_execution(owner);
+        controller.finish_execution(owner, Duration::from_secs(1));
         controller.end_lease(ending);
         assert!(controller.lease_ended(private, authority.session().id()));
         controller.close_private_desktop(private).unwrap();

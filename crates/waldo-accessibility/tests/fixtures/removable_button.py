@@ -7,6 +7,11 @@ gi.require_version("Gtk", "4.0")
 from gi.repository import GLib, Gtk
 
 locale.setlocale(locale.LC_ALL, "")
+for message in (
+    "Object does not exist at path “%s”",
+    "No such interface “%s” on object at path %s",
+):
+    print(GLib.dgettext("glib20", message))
 window = Gtk.Window(title="Waldo removable element")
 window.set_child(Gtk.Button(label="Waldo removable button"))
 window.present()

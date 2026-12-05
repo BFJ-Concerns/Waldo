@@ -556,12 +556,14 @@ async fn missing_programs_are_explained_and_prevent_private_startup() {
 #[tokio::test]
 #[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
 async fn a_held_pointer_moves_and_is_released_in_the_application() {
+    const LEASE_IDLE: Duration = Duration::from_secs(8);
+    const IDLE_ARM_PATH_MS: u32 = 3_000;
     let root = TestDirectory::new("wdp");
     let ambient =
         PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
     let socket = root.0.join("controller.sock");
     let _daemon = Process(
-        daemon_with_lease_timeout(&socket, &ambient, "8")
+        daemon_with_lease_timeout(&socket, &ambient, &LEASE_IDLE.as_secs().to_string())
             .spawn()
             .unwrap(),
     );
@@ -598,7 +600,10 @@ async fn a_held_pointer_moves_and_is_released_in_the_application() {
     eventually("application to record motion while held", || {
         fs::read_to_string(probe.log.with_extension("drag"))
             .ok()
-            .filter(|motions| motions.lines().any(|line| line == "460 330"))
+            .filter(|motions| {
+                let mut points = motions.lines();
+                points.any(|line| line == "390 330") && points.any(|line| line == "460 330")
+            })
     })
     .await;
     eventually("application release at drag destination", || {
@@ -618,15 +623,21 @@ async fn a_held_pointer_moves_and_is_released_in_the_application() {
         let before = observe(&mut driver, &desktop).await;
         // Space the presses out so GTK does not merge their click counts.
         let position = point(500.0 + index as f64 * 100.0);
-        act(
-            &mut driver,
-            &before,
-            vec![
-                Action::PointerMoveAbsolute { position },
-                button(InputState::Pressed),
-            ],
-        )
-        .await;
+        let mut actions = vec![
+            Action::PointerMoveAbsolute { position },
+            button(InputState::Pressed),
+        ];
+        if ending == "idle expiry" {
+            // Keep the batch running after the press, so an idle clock
+            // starting at dispatch would expire detectably early.
+            actions.push(Action::PointerPath {
+                points: vec![position, position],
+                duration_ms: IDLE_ARM_PATH_MS,
+            });
+        }
+        let sent_at = Instant::now();
+        let result = act(&mut driver, &before, actions).await;
+        assert_eq!(result.stop_reason, waldo_protocol::StopReason::Completed);
         let press = format!("press 1 {:.0} {:.0}", position.x, position.y);
         let release = format!("release 1 {:.0} {:.0}", position.x, position.y);
         eventually("application press before ending the lease", || {
@@ -649,11 +660,36 @@ async fn a_held_pointer_moves_and_is_released_in_the_application() {
                 };
                 assert_eq!(result.released_sessions.len(), 1);
                 assert_eq!(result.cleanup_limitation, None);
+                eventually(ending, || probe.input().contains(&release).then_some(())).await;
             }
-            "disconnect" => drop(driver),
-            _ => {}
+            "disconnect" => {
+                drop(driver);
+                // Even an idle clock measured from Act dispatch could not
+                // release the button before this deadline.
+                let earliest_expiry = sent_at + LEASE_IDLE;
+                loop {
+                    assert!(
+                        Instant::now() < earliest_expiry,
+                        "disconnect did not release the button before idle expiry"
+                    );
+                    if probe.input().contains(&release) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+            "idle expiry" => {
+                // Keep the driver connected and watch for a premature release.
+                let earliest_expiry =
+                    sent_at + Duration::from_millis(u64::from(IDLE_ARM_PATH_MS)) + LEASE_IDLE;
+                let seen_at = eventually(ending, || {
+                    probe.input().contains(&release).then(Instant::now)
+                })
+                .await;
+                assert!(seen_at >= earliest_expiry, "idle lease released early");
+            }
+            _ => unreachable!(),
         }
-        eventually(ending, || probe.input().contains(&release).then_some(())).await;
     }
 }
 
@@ -901,6 +937,85 @@ async fn act_verified(
         assert_eq!(receipt.status, ReceiptStatus::Executed, "{receipt:?}");
     }
     result
+}
+
+#[tokio::test]
+#[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
+async fn a_read_receipt_names_the_type_read_and_a_refusal_its_code() {
+    let root = TestDirectory::new("wdread");
+    let ambient =
+        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+    let socket = root.0.join("controller.sock");
+    let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
+    let mut client = connect_daemon(&socket, "clipboard-read").await;
+    let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
+
+    // GTK offers text under the charset type alone.
+    let offered = "text/plain;charset=utf-8";
+    let text = "Waldo read λ";
+    let ready = root.0.join("gtk-offer-ready");
+    let environment = ambient.launch_environment();
+    let mut command = Command::new("python3");
+    command
+        .args([
+            "-c",
+            include_str!("../../waldo-clipboard/tests/fixtures/gtk_offer.py"),
+        ])
+        .arg(&ready)
+        .args([offered, text]);
+    for name in environment.unset {
+        command.env_remove(name);
+    }
+    command.envs(environment.set).env("GDK_BACKEND", "wayland");
+    let _owner = Process(command.spawn().unwrap());
+    eventually("the GTK clipboard offer", || ready.exists().then_some(())).await;
+
+    let before = observe(&mut client, &desktop).await;
+    let read = act(
+        &mut client,
+        &before,
+        vec![Action::ClipboardRead {
+            mime_type: "text/plain".into(),
+        }],
+    )
+    .await;
+    assert_eq!(
+        read.receipts[0].output,
+        Some(ActionOutput::Clipboard {
+            mime_type: offered.into(),
+            data_base64: STANDARD.encode(text),
+            text: Some(text.into()),
+        })
+    );
+
+    let observation = observe(&mut client, &desktop).await;
+    let reply = request(
+        &mut client,
+        ClientMessage::Act {
+            request_id: RequestId::new(5),
+            request: ActRequest {
+                observation_id: observation.id,
+                actions: vec![Action::ClipboardRead {
+                    mime_type: "text/html".into(),
+                }],
+                verification: vec![],
+            },
+        },
+    )
+    .await;
+    let ServerMessage::Acted { result, .. } = reply else {
+        panic!("the refused read still answers the Act: {reply:?}");
+    };
+    let receipt = &result.receipts[0];
+    assert_eq!(receipt.status, ReceiptStatus::Failed, "{receipt:?}");
+    assert_eq!(receipt.output, None);
+    let error = receipt.error.as_ref().unwrap();
+    assert_eq!(error.code, ErrorCode::BackendFailure, "{error:?}");
+    assert!(error.retryable, "{error:?}");
+    assert_eq!(
+        error.message,
+        r#"the clipboard does not offer "text/html"; it offers "text/plain;charset=utf-8""#
+    );
 }
 
 #[tokio::test]

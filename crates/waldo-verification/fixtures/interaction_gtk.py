@@ -73,6 +73,7 @@ class GtkInteractionFixture(Gtk.Application):
         motion = Gtk.EventControllerMotion()
         motion.connect("enter", self.pointer_enter)
         motion.connect("motion", self.pointer_move)
+        motion.connect("leave", self.pointer_leave)
         surface.add_controller(motion)
         click = Gtk.GestureClick()
         click.connect("pressed", self.pointer_press)
@@ -155,6 +156,9 @@ class GtkInteractionFixture(Gtk.Application):
 
     def pointer_enter(self, _controller, x, y):
         self.oracle.record("pointer_entered", "interaction-surface", x=x - BOUNDARY_INSET, y=y - BOUNDARY_INSET)
+
+    def pointer_leave(self, _controller):
+        self.oracle.record("pointer_left", "interaction-surface")
 
     def pointer_move(self, _controller, x, y):
         self.oracle.count("pointer_moves")

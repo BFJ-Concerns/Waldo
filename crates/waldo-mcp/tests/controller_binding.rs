@@ -330,10 +330,14 @@ async fn invalid_tool_arguments_are_structured_and_do_not_touch_controller_state
             response["result"]["structuredContent"]["error"]["retryable"],
             false
         );
+        let message = response["result"]["structuredContent"]["error"]["message"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            response["result"]["content"],
+            json!([{ "type": "text", "text": format!("invalid_request: {message}") }])
+        );
         if let Some((code, reason)) = detail {
-            let message = response["result"]["structuredContent"]["error"]["message"]
-                .as_str()
-                .unwrap();
             for expected in [code, reason, "desktop_id", "waldo desktops"] {
                 assert!(message.contains(expected), "{message}");
             }

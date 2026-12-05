@@ -834,6 +834,7 @@ mod tests {
     #[derive(Default)]
     struct TestClipboard {
         late_offer_loss: bool,
+        offer_refusal: Option<ActionExecutionFailure>,
         restore_failure: Option<ProtocolError>,
         release_limitation: Option<String>,
         offered: AtomicBool,
@@ -867,7 +868,7 @@ mod tests {
             _: &waldo_controller::ExecutionToken,
         ) -> Result<(), ActionExecutionFailure> {
             self.offered.store(true, Ordering::Relaxed);
-            Ok(())
+            self.offer_refusal.clone().map_or(Ok(()), Err)
         }
         fn confirm_paste_offer(
             &self,
@@ -1336,6 +1337,66 @@ mod tests {
         let clipboard = executor.clipboard.as_ref().unwrap();
         assert!(clipboard.offered.load(Ordering::Relaxed));
         assert!(clipboard.restored.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_paste_offer_refused_for_a_new_owner_leaves_that_owner_in_place() {
+        use waldo_action::ActionExecutor;
+        use waldo_protocol::{Action, TextRoutePreference};
+
+        let settings = waldo_settings::Settings::from_sources(None, [], None).unwrap();
+        let mut controller = waldo_controller::Controller::new(std::time::Duration::from_secs(30));
+        let connection = controller.connect();
+        let authority = controller
+            .begin_execution(
+                controller.live_desktop(),
+                connection,
+                std::time::Duration::ZERO,
+            )
+            .unwrap();
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        // How the clipboard refuses a paste whose snapshot another owner
+        // has replaced: it published nothing, so there is nothing of
+        // Waldo's to take back.
+        let refusal = ActionExecutionFailure::not_executed(ProtocolError::backend_failure(
+            "clipboard ownership changed after the paste snapshot",
+            true,
+        ));
+        let executor = super::DesktopActionExecutor::with_backends(
+            waldo_endpoints::DesktopEndpoints::from_process_environment(),
+            focused_on("17"),
+            None,
+            Arc::new(|| panic!("the injected keyboard needs no layout discovery")),
+            &settings,
+            Err(ProtocolError::internal("this test needs no pointer")),
+            Ok(TestKeyboard {
+                observed: observed.clone(),
+                refusal: None,
+                release_limitation: None,
+            }),
+            Ok(TestClipboard {
+                offer_refusal: Some(refusal.clone()),
+                ..TestClipboard::default()
+            }),
+        )
+        .unwrap();
+
+        let result = executor.execute(
+            &Action::Text {
+                text: "temporary".into(),
+                route: TextRoutePreference::ClipboardPaste,
+            },
+            authority.cancellation(),
+        );
+
+        assert_eq!(result.unwrap_err(), refusal);
+        let clipboard = executor.clipboard.as_ref().unwrap();
+        assert!(clipboard.offered.load(Ordering::Relaxed));
+        assert!(
+            !clipboard.restored.load(Ordering::Relaxed),
+            "the earlier copy is not put back over the new owner"
+        );
+        assert!(observed.lock().unwrap().is_empty());
     }
 
     #[test]

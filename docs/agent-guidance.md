@@ -9,8 +9,7 @@ what an agent needs to drive Waldo well, and anyone adapting Waldo to
 another agent should carry the same facts. The skill is `SKILL.md`, which an
 agent loads whole, and the files under `references/`, each of which
 `SKILL.md` names, by its path from the skill's directory, at the point an
-agent needs it. The protocol tests hold the JSON examples in every file of the skill
-to the schema.
+agent needs it.
 
 ## Desktops, launches and windows
 
@@ -46,16 +45,21 @@ to the schema.
   program, and anything it starts in turn, runs in the private desktop's
   environment; a program the agent starts from its own shell, which has the
   live desktop's environment, opens on the live desktop. An application
-  that keeps one instance per profile, as browsers do, launched this way
-  finds its profile under the desktop's home and its session bus as the
-  desktop's own, so it starts an instance of its own on the private desktop
-  and needs no profile directory made for it; a second launch into the same
-  desktop joins the first. Given the operator's home or profile directory,
-  it hands the launch to the operator's instance, which opens it on the
-  live desktop. A launch that exits at once reporting success with no
-  window of it on the private desktop was most likely taken by an instance
-  elsewhere, which is not the agent's; one that exits at once with a
-  failure did not start. On the live desktop the agent gives such an
+  that keeps one instance per profile, as browsers commonly do, launched
+  this way looks for its profile under the desktop's home and for a
+  running instance on the desktop's own session bus, so it can start an
+  instance of its own on the private desktop without a profile directory
+  made for it. Given the operator's home or profile directory, it can hand
+  the launch to the operator's instance, which opens on the live desktop.
+  Waldo detects neither: which instance takes a launch is the
+  application's own behaviour, so the agent confirms in Query's `windows`
+  where a launch opened. A launch that exits at once reporting success and leaves
+  no window of it on the private desktop opened nothing the agent can use
+  there; a running instance elsewhere taking the launch, as above, is one
+  way that happens, and such an instance is not the agent's. One that exits at once with a
+  failure reports its own failure, and its exit status shows neither
+  that it opened nothing nor that it left nothing behind: the agent reads
+  its output and Query's `windows` before launching it again. On the live desktop the agent gives such an
   application a profile directory created for the task, so the launch does
   not land in the operator's running instance.
 - **The home of a launched program.** A program launched onto a private
@@ -81,9 +85,9 @@ to the schema.
   agent's. The process identifier kept at launch stays the program's
   identity, for `process_exited` and for clean-up, and the process a window
   reports is never signalled in its place.
-- **When a new window can be acted on.** A new window takes the keyboard
-  focus a moment after it opens, and until then keys and text go to the
-  window focused before it. Waldo checks the focused window against the
+- **When a new window can be acted on.** Query can list a new window
+  while Niri still reports the window before it as focused, and keys and
+  text go to the window that has focus. Waldo checks the focused window against the
   one the cited observation recorded, so a batch planned from an
   observation taken after the window opened and before focus moved runs,
   and its keys and text reach the earlier window. The agent therefore
@@ -123,8 +127,10 @@ to the schema.
   gives the program that desktop's own X display. Where it is not, its
   `limitation` says what the machine lacks and the launch offers no X
   display: a program that can run on Wayland still runs there, and a
-  program with no Wayland support exits at start without opening on the
-  live desktop. A task that needs such a program is one the private desktop
+  program with no Wayland support finds no display it can open, on the
+  private desktop or the live one; whether it then exits or keeps running
+  is its own behaviour, so the agent reads its output and Query's
+  `windows`. A task that needs such a program is one the private desktop
   cannot serve, and the live desktop is not offered for it unchecked: X11
   on both desktops rests on the same programs on the machine, so the live
   desktop may lack it too, and one desktop's capability does not answer
@@ -136,8 +142,9 @@ to the schema.
   desktop starts. Where it is not, or that Query fails, the agent reports
   what Waldo said of each desktop and neither offers the live desktop nor
   moves there on a word given in advance, because nothing shows the
-  program would run there: where the live desktop has no X11 it would exit
-  at start, and a failed Query shows nothing either way. The same check comes before the live desktop
+  program would run there: where the live desktop has no X11 it would
+  find no display it can open there either, and a failed Query shows
+  nothing either way. The same check comes before the live desktop
   where no private desktop started and the task needs such a program.
 - **Where a private desktop ends.** The agent recognises the end, tells an
   ended desktop from a lost connection, and recovers as
@@ -276,12 +283,26 @@ to the schema.
   `geometry_changed`, `target_lost` or `stale_observation` the agent
   observes again and plans the batch anew. A batch brings those on itself
   where a pointer, key, text or accessibility action follows a window or
-  workspace action, so that action goes in a new batch. A limitation says
+  workspace action, so that action goes in a new batch. After
+  `stale_accessibility_target` from an accessibility action, the element is
+  no longer as the observation had it: Waldo does not know the handle, the
+  element no longer resolves or no longer resolves to one element, as when
+  its application has removed it, or the handle was retired or changed
+  while Waldo refreshed it; or, for a selection, the element's place in its
+  parent is no longer as observed, because it has no selectable parent, no
+  current selection index, or is no longer in the parent it was observed
+  in. The agent observes again with `include_accessibility` and takes the
+  handle from that observation; where the element was never selectable, a
+  fresh handle does not help a selection. From a text action the code means
+  what *Text entry that refuses* says. A limitation says
   why something is unavailable, partial or not put back: `limitation` on
   each backend under Query's `capabilities` and on a window's `capture`,
   `accessibility_limitation` on an observation, and `cleanup_limitation`
-  on the result of whatever ended a lease, a Stop, a handover or
-  `waldo end-desktop`, which the agent passes on to the operator.
+  on the result of a Stop, a handover or `waldo end-desktop` that ended a
+  lease, which the agent passes on to the operator. A handover that fails
+  after the clean-up puts the report in its error's message, and a lease
+  that lapses, whose connection closes or whose private desktop ends on
+  its own leaves it only in the controller's log.
 - **An application that has stopped answering.** Each call on the
   accessibility bus ends within 2000 ms, and one left unanswered is
   reported as "the application did not answer its accessibility bus within
@@ -292,17 +313,23 @@ to the schema.
   went unanswered and the application was asked to do nothing; in an
   `indeterminate` receipt the request to act was sent and may still be
   carried out. Text entry ends its search for the focused field at the
-  first unanswered call: `automatic` then types, a paste has nothing to
-  read back, and the accessibility route refuses with
+  first unanswered call: `automatic` then types, or pastes with nothing to
+  read back where the keyboard refuses before sending anything, as for a
+  character the layout cannot type; `clipboard_paste` has nothing to read
+  back; and the accessibility route refuses with
   `unsupported_capability`. Pointer, keyboard and window actions are still
   sent, and the application may handle them all once it answers again, so
   the agent does not repeat input because the frame did not change: it
   observes until the application answers and repeats an action only where
   the frame shows it did not arrive. A Stop returns without waiting for
-  the application and releases the lease, and the interrupted batch
-  returns `stop_reason` `cancelled`, its action `failed` where the request
-  to act had not been sent and `indeterminate` where it had. Waldo does
-  not end the application: the agent shuts down one it launched, by the
+  an unanswered accessibility call and releases the lease, and the
+  interrupted batch returns `stop_reason` `cancelled`, its accessibility
+  action `failed` where the request to act had not been sent and
+  `indeterminate` where it had, with the code `cancelled`. Text the
+  accessibility route has already sent does not look at the Stop: it waits
+  up to a second for the application and a second more for the read-back,
+  and an application that does not answer leaves it `indeterminate` with
+  `verification_failed`. Waldo does not end the application: the agent shuts down one it launched, by the
   process it recorded, and tells the operator about any other.
 - **What the outcome claims.** `application_outcome` reports on the
   condition the batch declared and on nothing else: its `verification`
@@ -355,9 +382,12 @@ to the schema.
   runs out, which `settle_deadline_reached` reports; sooner, as usually
   happens, once a frame that changed has held still for a short quiet
   period, which `settled` reports; and sooner still where a Stop or a
-  failed capture ends it; a capture that fails after others leaves the
-  result with no observation, but with the count and `frame_state` of the
-  frames before it. After a dispatch refusal, Act attempts one capture
+  failed capture ends it. A Stop leaves the result the last frame read
+  whole before it, or none where it came during the first, or where the
+  cited observation asked for accessibility state from the focused
+  window's application, which is read once sampling ends; a capture that
+  fails after others leaves the result with no observation, but with the
+  count and `frame_state` of the frames before it. After a dispatch refusal, Act attempts one capture
   with no settling period. `frames_compared` is 0, `frame_state` is
   `unchanged` and `settle_deadline_reached` is false. If the capture fails,
   the result has no observation and `completion_error` gives the cause.
@@ -394,32 +424,45 @@ to the schema.
 ## Text entry and the clipboard
 
 - **Clipboard reads.** A `clipboard_read` receipt carries the bytes it read
-  as base64 in `output.data_base64` and, for a text type, the decoded string
-  in `output.text` as well, which the agent reads where it is present. A
-  read takes the type it names as the clipboard offers it, and a `text/*`
-  type named without a parameter, such as `text/plain`, is also answered
-  from that type offered as `charset=utf-8`, as GTK applications offer
-  text; `output.mime_type` is the type the bytes were offered under. A read
-  of a type the clipboard does not offer is `failed`, and its error lists
-  the types on offer, so the agent reads one of those. Text
-  types are `text/*` in UTF-8, US-ASCII or ISO-8859-1, with UTF-8 assumed
-  where the type names no charset, and the aliases `UTF8_STRING`, `TEXT` and
-  `STRING`. A successful read always carries its original bytes in
-  `data_base64`. The `text` field is omitted for binary data, unsupported
-  encodings, invalid text, or strings that exceed 16 MiB after JSON
-  escaping.
+  as base64 in `output.data_base64` and, for a text type it can decode, the
+  string in `output.text` as well, which the agent reads where it is
+  present; [Clipboard reads](usage.md#clipboard-reads) gives which types
+  match, which encodings decode and the size limits. For text the agent
+  asks for `text/plain`, which GTK's `charset=utf-8` offer also answers;
+  `output.mime_type` is the type the bytes were offered under. Where `text`
+  is missing, the bytes are binary, in an encoding Waldo does not decode or
+  too large to give as a string, and the agent works from `data_base64` or
+  tells the operator. A read of a type the clipboard does not offer is
+  `failed`, and its error names up to sixteen of the types on offer, so the
+  agent asks for one the message names whole: a name it cut, marked `…`,
+  cannot be asked for as printed, and a type it leaves out may still be on
+  offer. An empty clipboard fails the read with a message saying so, and
+  names no types.
 - **Which edit text entry makes.** A text action enters its text into the
-  field that has focus when the action runs, and by every route it makes
-  the same edit: the text goes in at the caret, or in place of the
-  selection, and the rest of the field stays. Text sent into a field that
+  field that has focus when the action runs, and by every route it places
+  the text the same way: at the caret, or in place of the selection, with
+  the rest of the field as it was. Line breaks and tabs are the exception:
+  the virtual keyboard, named or chosen by `automatic`, types a line break
+  (`\n`, `\r` or `\r\n`) as one Return key press and a tab as a Tab key
+  press, which can submit a form or move focus, so the agent sends text
+  holding them by `clipboard_paste` or `accessibility` where it means the
+  characters, and reads the result. Text sent into a field that
   holds text adds to it. To replace what a field holds, the agent uses the
   accessibility action's `set_text` operation on the field's handle, or
   selects what is to go and sends the text over the selection. `set_text`
   reads the field back: it is `executed` only once the field is seen to
-  hold the text and nothing else, within a second, and `indeterminate`
-  with `verification_failed` when the field gives no text to read, does
-  not hold exactly the text by then, or the batch is stopped first. A
-  field that masks or reformats its text is `indeterminate` every time.
+  hold the text and nothing else. Waldo reads for about a second: it
+  checks the deadline after each read, so the last read can start as the
+  second ends and confirm the text after it. The
+  operation is `indeterminate` with `verification_failed` when the field
+  gives no text to read, does not hold exactly the text by then, or the
+  batch is stopped between reads; a Stop that gives up a read under way
+  leaves it `indeterminate` with `cancelled`. What is tested is only
+  whether the field gives back exactly the text sent, so the operation is
+  `indeterminate` whenever it gives back anything else: always for a
+  field that masks its text, and for a field that reformats, whenever it
+  changes the value sent; a value already in the field's format comes
+  back unchanged and is `executed`.
 - **Where entered text lands.** Waldo finds the field, and reads its caret
   and selection, as the text action runs, in the window that has focus
   then, so the agent need not observe with `include_accessibility` first.
@@ -526,51 +569,69 @@ to the schema.
   text is refused with `unsupported_capability`; while it holds any other
   key, text typed with that key is refused the same way, before any key is
   sent, and text that needs none of the held keys still goes out. The agent
-  releases the held key, or presses a lock's key again, before sending the
-  text.
+  releases the held key, or turns the lock off, before sending the text: a
+  lock key still held is released first and then pressed and released once
+  more, since a press of a key already held does not toggle the lock.
+  Named `virtual_keyboard`, such text comes back `failed`; `automatic`
+  pastes it instead where it can.
+- **Keys held from one action to the next.** A `key` whose `state` is
+  `pressed` stays held until a `key` releases it, Waldo adopts a
+  replacement keymap as above, or the lease ends. A `key_chord` sent while
+  keys are held uses them as they are: it presses and releases each of its
+  other keys once and leaves the held keys held. A Stop during a keyboard
+  action leaves it `failed` with `cancelled` where none of its keys had
+  been queued, and `indeterminate` with `cancelled` where some had, since
+  those may have reached the application; the Stop then releases every key
+  the lease holds.
 - **Pasted text.** The `clipboard_paste` text route offers the text on the
   desktop's clipboard, sends the focused application the paste chord, and
   when it finishes, failed or not, puts back what the clipboard held
   before, while the clipboard still holds the paste's own offer: a program
-  that took the clipboard in the meantime keeps it. That holds for the
-  paste's own restoration: a `clipboard_preserve` guard the lease still
-  holds when it ends is put back then with no such check, over whatever a
-  program has offered since, so the agent sends `clipboard_keep` first
-  where the newer contents are to stay. Where Waldo has seen another
-  program take the clipboard before the chord, no chord is sent and the
-  paste comes back `failed` with a retryable `backend_failure`; a takeover
-  Waldo has not yet been told of is followed by the chord. `automatic`
-  goes on to type
-  the text with the virtual keyboard only where it pasted first; where it
-  came to the paste because typing refused before sending anything, that
-  refusal of the paste is its answer. A restoration that fails makes the
-  receipt `indeterminate`, and clipboard writes, `clipboard_preserve`,
-  `clipboard_keep` and pastes are then refused. Where the restoration
-  failed before it began to write the clipboard, and Waldo can still tell
-  whether the clipboard holds the paste's offer, Waldo tries it again when
-  the driving lease ends, and the refusals last until a restoration
-  succeeds or Waldo gives up at lease end. A Stop that interrupts a
-  paste defers its restoration to the end of the lease. If restoration
-  began writing and failed, or the final attempt fails, Waldo tries to
-  disconnect only its temporary source and discards the saved contents
-  and any preservation guard. Whatever ended the lease reports this in
-  its `cleanup_limitation`,
-  a Stop, a handover or `waldo end-desktop`, and the field gives no
-  confirmation of the contents now on offer. Tell the
-  operator if withdrawal failed, since the text may still be on offer.
-  The next lease can write and preserve again. A `clipboard_restore` of
-  a preservation the lease holds still runs while the refusals last and
-  lifts them where it succeeds. Waldo serves what it put back from
-  `waldod`, so it lasts only while `waldod` runs, unless a clipboard
-  manager kept a copy. On the live desktop a clipboard watcher can copy the
-  text while it is on offer. `automatic` can paste too, so the agent reads
-  a paste sent by either route this way. A `failed` paste receipt means
-  Waldo stopped before sending the chord, at times after the text was on
-  offer. The text can be sent again once
-  the cause is gone, as it can after a pre-dispatch Act error. An
-  `indeterminate` receipt means the paste or the clipboard restoration
-  could not be confirmed. The text may already be in the field, and the
-  batch stops there.
+  that took the clipboard in the meantime keeps it. On the live desktop a
+  clipboard watcher can copy the text while it is on offer. Waldo serves
+  what it put back from `waldod`, so it lasts only while `waldod` runs,
+  unless a clipboard manager kept a copy. `automatic` can paste too, so
+  the agent reads a paste sent by either route this way. A `failed` paste
+  receipt means Waldo stopped before sending the chord, at times after the
+  text was on offer; the text can be sent again once the cause is gone, as
+  it can after a pre-dispatch Act error. An `indeterminate` receipt means
+  the paste or the clipboard restoration could not be confirmed: the text
+  may already be in the field, and the batch stops there.
+- **A program that takes the clipboard during a paste.** Where Waldo has
+  seen another program take the clipboard before the chord, no chord is
+  sent and the paste comes back `failed` with a retryable
+  `backend_failure`; a takeover Waldo has not yet been told of is followed
+  by the chord. `automatic` goes on to type the text with the virtual
+  keyboard only where it pasted first; where it came to the paste because
+  typing refused before sending anything, that refusal of the paste is
+  its answer.
+- **A preserved clipboard at the end of the lease.** A `clipboard_preserve`
+  guard the lease still holds when it ends is put back then without the
+  check a paste makes, over whatever a program has offered since, so the
+  agent sends `clipboard_keep` first where the newer contents are to stay.
+  A paste whose restoration has failed for good is the exception, as the
+  next item says. Where putting a guard's snapshot back fails, Waldo keeps
+  the guard, and clipboard writes, `clipboard_preserve`, `clipboard_keep`
+  and pastes stay refused in later leases until the end of one of them
+  puts the snapshot back.
+- **A paste whose restoration failed.** The receipt is `indeterminate`,
+  and clipboard writes, `clipboard_preserve`, `clipboard_keep` and pastes
+  are refused. A `clipboard_restore` of a preservation the lease holds
+  still runs while the refusals last and lifts them where it succeeds.
+  Where the restoration failed before it began to write the clipboard,
+  and Waldo can still tell whether the clipboard holds the paste's offer,
+  Waldo tries it again when the driving lease ends, and the refusals last
+  until a restoration succeeds or Waldo gives up then; a Stop that
+  interrupts a paste also defers its restoration to the end of the lease.
+  Where restoration began writing and failed, or the attempt at lease end
+  fails, Waldo gives up: it tries to disconnect only its temporary source
+  and discards the saved contents and any preservation guard, whose
+  snapshot is then not put back. The Stop, handover or
+  `waldo end-desktop` that ended the lease reports this in its
+  `cleanup_limitation`, as *Errors and limitations* says, and the field
+  gives no confirmation of the contents now on offer. The agent tells the
+  operator where withdrawal failed, since the text may still be on offer.
+  The next lease can write and preserve again.
 - **What an unconfirmed paste establishes.** Readback goes through
   accessibility alone, in the element Waldo found with focus as the action
   ran; that element has to be an editable field that lets its text be read.
@@ -666,8 +727,25 @@ to the schema.
   does not close applications, remove files or end a private desktop.
   A batch cut short while it ran returns a result whose `stop_reason` is
   `cancelled`, which does not say what ended it; its receipts say how far
-  it got. When the operator asks for control, stop and wait for them to
-  hand it back.
+  it got. The action the Stop interrupted is `failed` with the code
+  `cancelled` where it had sent nothing, a wait or a capture included, and
+  `indeterminate` with `cancelled` where something may have reached the
+  application. Four receipts read otherwise: a `set_text` the application
+  has accepted and the Stop overtook during its read-back is
+  `indeterminate`, with `verification_failed` or, where the Stop gave up a
+  read under way, `cancelled`; text the accessibility route
+  has already sent finishes, `executed`, `failed` with
+  `unsupported_capability` where the field refused the edit before
+  changing anything, or `indeterminate` with `verification_failed`; a paste whose text is on offer is `indeterminate`,
+  as *Text entry that refuses* says; and a Stop that comes once every
+  action has run leaves every receipt `executed`. Such a result carries no
+  observation; where the Stop came during the closing observation, it
+  carries the last frame read whole before it, unless accessibility state
+  was to be read from the focused window's application, and where it came during
+  verification, the closing observation. Either way the agent observes
+  before planning.
+  When the operator asks for control, stop and wait for them to hand it
+  back.
 - **Ownership of launched processes.** When an agent launches an application
   for its task, it records the exact process handles, process groups and paths
   at launch and cleans up only those on completion, abandonment or failure.
