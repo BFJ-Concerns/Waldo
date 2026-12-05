@@ -966,6 +966,83 @@ mod tests {
         assert_eq!(controller.connect(), ConnectionId::new(2));
     }
 
+    #[tokio::test]
+    async fn shutdown_abandons_a_blocked_handshake_refusal() {
+        use std::{io::ErrorKind, sync::Arc, time::Duration};
+
+        use tokio::net::UnixStream;
+        use waldo_niri::UnavailableInspector;
+        use waldo_protocol::{ClientId, ClientMessage, RequestId, SCHEMA_MAJOR_VERSION};
+
+        let state = Arc::new(super::ServiceState::new(
+            Duration::from_secs(30),
+            super::DesktopBackends::inspection_only(Arc::new(UnavailableInspector::new(
+                "test only",
+            ))),
+            Arc::new(super::NoPrivateDesktops::new("test only")),
+        ));
+        let (mut client, server) = UnixStream::pair().unwrap();
+        server.writable().await.unwrap();
+        // Prime the outbound buffer without reading from the client. The
+        // inbound half stays free to deliver the incompatible Hello.
+        let filler = [0; 4096];
+        let mut filled = 0;
+        loop {
+            match server.try_write(&filler) {
+                Ok(0) => panic!("socket closed while filling the send buffer"),
+                Ok(count) => filled += count,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) => panic!("could not fill send buffer: {error}"),
+            }
+        }
+        assert!(filled > 0);
+        super::write_message(
+            &mut client,
+            &ClientMessage::Hello {
+                request_id: RequestId::new(1),
+                client_id: ClientId::new("refused-non-reader").unwrap(),
+                schema_major: SCHEMA_MAJOR_VERSION + 1,
+            },
+        )
+        .await
+        .unwrap();
+        server.readable().await.unwrap();
+
+        // With Hello already readable, the first poll reaches the write and
+        // leaves it pending behind the filler.
+        let mut connection = std::pin::pin!(super::handle_connection(server, Arc::clone(&state)));
+        tokio::select! {
+            biased;
+            result = &mut connection => panic!("handshake reply did not block: {result:?}"),
+            () = async {} => {}
+        }
+        state.shutdown.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(2), connection)
+            .await
+            .expect("blocked handshake refusal prevented shutdown")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_delivers_a_reply_that_can_be_written_in_full() {
+        use tokio::{net::UnixStream, sync::watch};
+        use waldo_protocol::{RequestId, ServerMessage};
+        use waldo_socket::read_message;
+
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        server.writable().await.unwrap();
+        let (_shutdown, mut shutdown) = watch::channel(true);
+        let response = super::invalid_request_response(Some(RequestId::new(7)), "invalid request");
+
+        assert!(
+            super::write_unless_shutdown(&mut server, &response, &mut shutdown)
+                .await
+                .unwrap()
+        );
+        let received: ServerMessage = read_message(&mut client).await.unwrap();
+        assert_eq!(received, response);
+    }
+
     mod stop_order {
         use std::{
             future::{Future, poll_fn},
