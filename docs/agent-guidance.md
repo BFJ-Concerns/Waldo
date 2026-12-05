@@ -193,7 +193,8 @@ to the schema.
   by a pointer position, only where the frame shows it, because Waldo does
   not check that for it: the list holds elements that are scrolled out of
   view or covered by something else as well as those the frame shows, a
-  pointer action lands on whatever the frame shows at its position, and an
+  pointer action lands on whatever is at its position when it is sent,
+  which the frame the agent chose the point from may no longer show, and an
   action by handle on a hidden element is not refused, so its `executed`
   receipt is no sign that the element was visible. An element carries a name, a value or
   text only where its application gives one, so an element with no name is
@@ -208,7 +209,9 @@ to the schema.
   such an element in the frame, then acts on it by its handle where its
   `actions` lists one that does what a click would, and otherwise converts
   that image point as any other. A single element with no bounds under no
-  such limitation lies outside the captured frame or has no extent: where
+  such limitation lies outside the captured frame, or its application
+  offers no Component interface for it or returns no extents, which an
+  element in plain view can lack too: where
   the agent cannot find it in the frame, it brings it into one, by
   scrolling to it or by observing a source that includes it, before any
   action on it. Where `accessibility_available` is false nothing is known
@@ -239,7 +242,11 @@ to the schema.
   Verification is measured once the batch has ended, however far it got,
   so the error does not say how many actions ran: the receipts do, and the
   agent reads them and the frame before sending anything again. A batch
-  ended by a Stop or a cancellation is not verified at all. A wait reads the element itself and needs
+  ended by a Stop or a cancellation before verification begins is not
+  verified at all; a Stop that arrives while the predicates are being
+  evaluated leaves their results, or their error, in a result whose
+  `stop_reason` is `cancelled`, and its outcome is `inconclusive` either
+  way. A wait reads the element itself and needs
   nothing from the resulting observation.
 ## Reading results
 
@@ -273,7 +280,30 @@ to the schema.
   why something is unavailable, partial or not put back: `limitation` on
   each backend under Query's `capabilities` and on a window's `capture`,
   `accessibility_limitation` on an observation, and `cleanup_limitation`
-  on a Stop, which the agent passes on to the operator.
+  on the result of whatever ended a lease, a Stop, a handover or
+  `waldo end-desktop`, which the agent passes on to the operator.
+- **An application that has stopped answering.** Each call on the
+  accessibility bus ends within 2000 ms, and one left unanswered is
+  reported as "the application did not answer its accessibility bus within
+  2000 ms", a retryable `backend_failure`. In an observation's
+  `accessibility_limitation` it means the elements were not read, and the
+  image and geometry stand. In a `failed` receipt of an accessibility
+  action, or of a wait on an element predicate, a read ahead of the request
+  went unanswered and the application was asked to do nothing; in an
+  `indeterminate` receipt the request to act was sent and may still be
+  carried out. Text entry ends its search for the focused field at the
+  first unanswered call: `automatic` then types, a paste has nothing to
+  read back, and the accessibility route refuses with
+  `unsupported_capability`. Pointer, keyboard and window actions are still
+  sent, and the application may handle them all once it answers again, so
+  the agent does not repeat input because the frame did not change: it
+  observes until the application answers and repeats an action only where
+  the frame shows it did not arrive. A Stop returns without waiting for
+  the application and releases the lease, and the interrupted batch
+  returns `stop_reason` `cancelled`, its action `failed` where the request
+  to act had not been sent and `indeterminate` where it had. Waldo does
+  not end the application: the agent shuts down one it launched, by the
+  process it recorded, and tells the operator about any other.
 - **What the outcome claims.** `application_outcome` reports on the
   condition the batch declared and on nothing else: its `verification`
   predicates or, where it has none, the `wait` that is its last action.
@@ -355,7 +385,13 @@ to the schema.
 
 - **Clipboard reads.** A `clipboard_read` receipt carries the bytes it read
   as base64 in `output.data_base64` and, for a text type, the decoded string
-  in `output.text` as well, which the agent reads where it is present. Text
+  in `output.text` as well, which the agent reads where it is present. A
+  read takes the type it names as the clipboard offers it, and a `text/*`
+  type named without a parameter, such as `text/plain`, is also answered
+  from that type offered as `charset=utf-8`, as GTK applications offer
+  text; `output.mime_type` is the type the bytes were offered under. A read
+  of a type the clipboard does not offer is `failed`, and its error lists
+  the types on offer, so the agent reads one of those. Text
   types are `text/*` in UTF-8, US-ASCII or ISO-8859-1, with UTF-8 assumed
   where the type names no charset, and the aliases `UTF8_STRING`, `TEXT` and
   `STRING`. A successful read always carries its original bytes in
@@ -417,8 +453,8 @@ to the schema.
   field still had focus; and `cancelled`, where the batch was stopped while
   the action looked for the field or checked its focus. Every route checks
   the focused window, `virtual_keyboard` included: it has to be the one
-  the cited observation recorded, or the one focused as the action began
-  without an observation. An accessibility edit checks the window before
+  the cited observation recorded. An accessibility edit checks the window
+  before
   reading the selection and checks field focus after reading the offsets.
   Keyboard input checks focus before and after the final layout and keymap
   read. The field, found
@@ -440,18 +476,22 @@ to the schema.
   text arrived, so after a `focus_changed` or `stale_accessibility_target`
   refusal the agent observes again, puts focus where the text belongs and
   sends the text again without risk of doubling it. A Stop that comes once
-  a paste's text is on offer leaves the receipt `indeterminate`, with the
-  code `cancelled`, because the clipboard has not yet been put back; where
-  it came after the chord, the text may be in the field.
+  a paste's text is on offer leaves the receipt `indeterminate`, because
+  the clipboard has not yet been put back. Its code is `cancelled` where
+  the Stop itself ended the action; where a check had already refused the
+  chord, the receipt keeps that refusal's code, its message adds the
+  restoration's error, and no chord was sent. Where the Stop came after
+  the chord, the text may be in the field.
   `automatic` also tries no other route once a route is `indeterminate`: the
   text may be in the field, and the agent checks the destination, as for a
   paste below, before sending anything again.
 - **The keyboard's refusals.** Typed text, a paste's chord, and `key` and
   `key_chord` actions share three refusals. `unsupported_capability` saying
-  the compositor's keymap cannot be used means Waldo could not compile the
-  keymap the compositor sent; no retry mends it, Waldo does not fall back
-  to the `XKB_DEFAULT_*` settings, and keys come back once the compositor
-  sends a keymap that compiles, so the agent enters the text by the
+  the compositor's keymap cannot be used means the keymap the compositor
+  sent does not compile, defines no layout or has no Shift key; no retry
+  mends it, Waldo does not fall back to the `XKB_DEFAULT_*` settings, and
+  keys come back once the compositor sends a keymap Waldo can use, so the
+  agent enters the text by the
   accessibility route where the field takes it and otherwise tells the
   operator. Two retryable `backend_failure` refusals withhold the action's
   planned keys. Adopting a replacement keymap releases held keys, so
@@ -459,7 +499,9 @@ to the schema.
   saying the keyboard layout changed before key dispatch means the layout
   or the keymap changed between Waldo planning the keys and sending them;
   the agent sends the action again, and it is planned on the layout then
-  active. One saying the active layout is outside the layouts of the
+  active. Where the keymap that replaced it is one Waldo cannot use, the
+  refusal is the `unsupported_capability` above instead. One saying the
+  active layout is outside the layouts of the
   keymap in use comes from Waldo's first reading of the layout, before it
   plans any keys: the compositor's active layout and its keymap disagree,
   and the refusal lasts until they agree, so sending the action again can
@@ -468,9 +510,15 @@ to the schema.
   desktop's clipboard, sends the focused application the paste chord, and
   when it finishes, failed or not, puts back what the clipboard held
   before, while the clipboard still holds the paste's own offer: a program
-  that took the clipboard in the meantime keeps it. Where another program
-  took it before the chord, no chord is sent and the paste comes back
-  `failed` with a retryable `backend_failure`. `automatic` goes on to type
+  that took the clipboard in the meantime keeps it. That holds for the
+  paste's own restoration: a `clipboard_preserve` guard the lease still
+  holds when it ends is put back then with no such check, over whatever a
+  program has offered since, so the agent sends `clipboard_keep` first
+  where the newer contents are to stay. Where Waldo has seen another
+  program take the clipboard before the chord, no chord is sent and the
+  paste comes back `failed` with a retryable `backend_failure`; a takeover
+  Waldo has not yet been told of is followed by the chord. `automatic`
+  goes on to type
   the text with the virtual keyboard only where it pasted first; where it
   came to the paste because typing refused before sending anything, that
   refusal of the paste is its answer. A restoration that fails makes the
@@ -483,8 +531,10 @@ to the schema.
   paste defers its restoration to the end of the lease. If restoration
   began writing and failed, or the final attempt fails, Waldo tries to
   disconnect only its temporary source and discards the saved contents
-  and any preservation guard. Stop reports this in `cleanup_limitation`,
-  which gives no confirmation of the contents now on offer. Tell the
+  and any preservation guard. Whatever ended the lease reports this in
+  its `cleanup_limitation`,
+  a Stop, a handover or `waldo end-desktop`, and the field gives no
+  confirmation of the contents now on offer. Tell the
   operator if withdrawal failed, since the text may still be on offer.
   The next lease can write and preserve again. A `clipboard_restore` of
   a preservation the lease holds still runs while the refusals last and

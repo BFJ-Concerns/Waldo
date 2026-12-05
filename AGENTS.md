@@ -49,7 +49,7 @@ the `live_` unit tests of `waldo-clipboard`, its `live_session` test target,
 and the `live_clipboard` test target of `waldo-service`. They need a live
 Niri session whose clipboard is empty. Some replace the clipboard's owner.
 The gate's clipboard tests use private desktops.
-[Development](docs/development.md) gives the commands for both sets.
+[Building and testing Waldo](docs/development.md) gives the commands for both sets.
 
 For fast iteration between gate runs, `scripts/gate --check` runs every
 stage but the tests and starts no session, `--private-desktops` and

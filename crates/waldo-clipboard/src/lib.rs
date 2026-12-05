@@ -397,14 +397,17 @@ impl ClipboardExecutor {
         cancellation: &ExecutionToken,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
         validate_mime_type(mime_type).map_err(ActionExecutionFailure::not_executed)?;
-        let data = stable_offer::read(&self.seat, mime_type, MAX_CLIPBOARD_BYTES, cancellation)
-            .map_err(ActionExecutionFailure::not_executed)?;
+        // The receipt names the type the bytes were offered under, which is
+        // not always the one asked for.
+        let (mime_type, data) =
+            stable_offer::read(&self.seat, mime_type, MAX_CLIPBOARD_BYTES, cancellation)
+                .map_err(ActionExecutionFailure::not_executed)?;
         Ok(ActionExecution {
             route: ActionRoute::Clipboard,
             output: Some(ActionOutput::Clipboard {
-                mime_type: mime_type.to_owned(),
-                text: clipboard_text(mime_type, &data),
+                text: clipboard_text(&mime_type, &data),
                 data_base64: BASE64.encode(data),
+                mime_type,
             }),
         })
     }
@@ -1658,16 +1661,10 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(6));
     }
 
-    #[test]
-    #[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
-    fn snapshot_reads_a_gtk_offer_within_its_deadline() {
-        let root = super::desktop_directory::DesktopDirectory::new();
-        let desktop =
-            PrivateDesktop::start(&DesktopSpec::in_directory(root.desktop_path())).unwrap();
-        let executor = ClipboardExecutor::initialise(desktop.endpoints()).unwrap();
+    /// A GTK application on `desktop` that offers `text` on the clipboard
+    /// under `mime` alone, returned once the offer is made.
+    fn gtk_owner(desktop: &PrivateDesktop, mime: &str, text: &str) -> std::process::Child {
         let ready = desktop.directory().join("gtk-offer-ready");
-        let mime = "text/plain;charset=utf-8";
-        let text = "Waldo snapshot λ";
         let environment = desktop.launch_environment();
         let mut builder = Command::new("python3");
         for name in environment.unset {
@@ -1695,6 +1692,19 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(10));
         }
+        child
+    }
+
+    #[test]
+    #[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
+    fn snapshot_reads_a_gtk_offer_within_its_deadline() {
+        let root = super::desktop_directory::DesktopDirectory::new();
+        let desktop =
+            PrivateDesktop::start(&DesktopSpec::in_directory(root.desktop_path())).unwrap();
+        let executor = ClipboardExecutor::initialise(desktop.endpoints()).unwrap();
+        let mime = "text/plain;charset=utf-8";
+        let text = "Waldo snapshot λ";
+        let mut child = gtk_owner(&desktop, mime, text);
 
         let (answer, snapshot) = std::sync::mpsc::sync_channel(1);
         thread::spawn(move || {
@@ -1711,6 +1721,55 @@ mod tests {
                 .unwrap()
                 .sources,
             [(mime.into(), text.as_bytes().to_vec())]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
+    fn a_plain_text_read_is_answered_from_a_gtk_offer_that_names_utf8() {
+        let root = super::desktop_directory::DesktopDirectory::new();
+        let desktop =
+            PrivateDesktop::start(&DesktopSpec::in_directory(root.desktop_path())).unwrap();
+        let executor = ClipboardExecutor::initialise(desktop.endpoints()).unwrap();
+        let offered = "text/plain;charset=utf-8";
+        let text = "Waldo read λ";
+        let mut child = gtk_owner(&desktop, offered, text);
+
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let connection = controller.connect();
+        let authority = controller
+            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
+            .unwrap();
+        let read = |mime_type: &str| {
+            executor.execute(
+                &Action::ClipboardRead {
+                    mime_type: mime_type.into(),
+                },
+                authority.cancellation(),
+            )
+        };
+        let plain = read("text/plain");
+        let other = read("text/html");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(desktop.end(), None);
+
+        assert_eq!(
+            plain.unwrap().output,
+            Some(ActionOutput::Clipboard {
+                mime_type: offered.into(),
+                data_base64: BASE64.encode(text),
+                text: Some(text.into()),
+            })
+        );
+        let refusal = other.unwrap_err();
+        assert!(
+            matches!(refusal, ActionExecutionFailure::NotExecuted { .. }),
+            "{refusal:?}"
+        );
+        assert_eq!(
+            refusal.error().message,
+            r#"the clipboard does not offer "text/html"; it offers "text/plain;charset=utf-8""#
         );
     }
 

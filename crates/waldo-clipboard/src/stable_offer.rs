@@ -339,16 +339,83 @@ pub(crate) fn snapshot(
     read_offer(seat, max_bytes, None, None)
 }
 
+/// Reads one representation of the clipboard: the offered type that
+/// [`offered_type`] gives for `mime_type`, returned with its bytes.
 pub(crate) fn read(
     seat: &Seat,
     mime_type: &str,
     max_bytes: usize,
     cancellation: &ExecutionToken,
-) -> Result<Vec<u8>, ProtocolError> {
+) -> Result<(String, Vec<u8>), ProtocolError> {
     read_offer(seat, max_bytes, Some(mime_type), Some(cancellation))?
         .pop()
-        .map(|(_, data)| data)
         .ok_or_else(|| ProtocolError::backend_failure("the Wayland clipboard is empty", true))
+}
+
+/// The offered type a read of `requested` takes: `requested` itself where
+/// the clipboard offers it. A `text/*` type asked for with no parameter is
+/// otherwise answered from the same type offered as `charset=utf-8` and
+/// nothing else, which is how GTK offers text and holds the bytes Waldo
+/// reads a text type without a charset as. No other charset stands in: its
+/// bytes would mean something else under the type that was asked for.
+fn offered_type<'a>(requested: &str, offered: &'a [String]) -> Option<&'a str> {
+    if let Some(exact) = offered.iter().find(|offered| *offered == requested) {
+        return Some(exact);
+    }
+    let is_text = requested
+        .get(.."text/".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("text/"));
+    if !is_text || requested.contains(';') {
+        return None;
+    }
+    offered
+        .iter()
+        .find(|offered| {
+            let Some((media_type, parameter)) = offered.split_once(';') else {
+                return false;
+            };
+            let Some((name, value)) = parameter.split_once('=') else {
+                return false;
+            };
+            let value = value.trim().trim_matches('"');
+            media_type.trim().eq_ignore_ascii_case(requested)
+                && name.trim().eq_ignore_ascii_case("charset")
+                && (value.eq_ignore_ascii_case("utf-8") || value.eq_ignore_ascii_case("utf8"))
+        })
+        .map(String::as_str)
+}
+
+/// How many offered types a refusal names, and how long a name it gives
+/// in full: the names are the clipboard owner's, in number and in length.
+const NAMED_OFFERED_TYPES: usize = 16;
+const NAMED_TYPE_BYTES: usize = 96;
+
+/// Refuses a read of a type the clipboard does not offer, naming the types
+/// it does offer so the caller can ask for one of them.
+fn not_offered(requested: &str, offered: &[String]) -> ProtocolError {
+    let named: Vec<String> = offered
+        .iter()
+        .take(NAMED_OFFERED_TYPES)
+        .map(|mime_type| {
+            let mut end = mime_type.len().min(NAMED_TYPE_BYTES);
+            while !mime_type.is_char_boundary(end) {
+                end -= 1;
+            }
+            let cut = if end < mime_type.len() { "…" } else { "" };
+            format!("{:?}{cut}", &mime_type[..end])
+        })
+        .collect();
+    let more = match offered.len().saturating_sub(named.len()) {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    ProtocolError::backend_failure(
+        format!(
+            "the clipboard does not offer {requested:?}; it offers {}{more}",
+            named.join(", ")
+        ),
+        true,
+    )
 }
 
 fn read_offer(
@@ -446,13 +513,10 @@ fn read_open_offer(
             ProtocolError::backend_failure("clipboard selection omitted its data offer", true)
         })?;
     let mime_types = match requested_mime {
-        Some(mime) if mime_types.iter().any(|offered| offered == mime) => vec![mime.to_owned()],
-        Some(mime) => {
-            return Err(ProtocolError::backend_failure(
-                format!("the clipboard does not offer {mime}"),
-                true,
-            ));
-        }
+        Some(mime) => match offered_type(mime, &mime_types) {
+            Some(offered) => vec![offered.to_owned()],
+            None => return Err(not_offered(mime, &mime_types)),
+        },
         None => mime_types,
     };
     let mut representations = Vec::with_capacity(mime_types.len());
@@ -1692,9 +1756,79 @@ mod tests {
     };
 
     use super::{
-        OfferState, SNAPSHOT_TIMEOUT, Transfer, coordinate_publication, read_representation,
-        serve_publication, wait_for_publication_readable, wait_for_readable,
+        NAMED_OFFERED_TYPES, NAMED_TYPE_BYTES, OfferState, SNAPSHOT_TIMEOUT, Transfer,
+        coordinate_publication, not_offered, offered_type, read_representation, serve_publication,
+        wait_for_publication_readable, wait_for_readable,
     };
+
+    fn types(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_plain_text_read_takes_the_offer_that_names_utf8() {
+        let gtk = types(&["text/plain;charset=utf-8", "UTF8_STRING"]);
+        assert_eq!(
+            offered_type("text/plain", &gtk),
+            Some("text/plain;charset=utf-8")
+        );
+        assert_eq!(
+            offered_type("TEXT/Plain", &types(&["text/plain; Charset=\"UTF8\""])),
+            Some("text/plain; Charset=\"UTF8\"")
+        );
+        // The type itself is taken first where both are offered.
+        let both = types(&["text/plain;charset=utf-8", "text/plain"]);
+        assert_eq!(offered_type("text/plain", &both), Some("text/plain"));
+        assert_eq!(
+            offered_type("text/plain;charset=utf-8", &both),
+            Some("text/plain;charset=utf-8")
+        );
+    }
+
+    #[test]
+    fn no_other_offer_stands_in_for_the_type_asked_for() {
+        for (requested, offered) in [
+            // Bytes in another charset are not what the bare type means.
+            ("text/plain", "text/plain;charset=iso-8859-1"),
+            ("text/plain", "text/plain;charset=utf-8;format=flowed"),
+            ("text/plain", "text/html;charset=utf-8"),
+            ("text/plain", "UTF8_STRING"),
+            // A request that names a charset is answered by that type only.
+            ("text/plain;charset=utf-8", "text/plain"),
+            ("text/plain;charset=us-ascii", "text/plain;charset=utf-8"),
+            ("image/png", "image/png;charset=utf-8"),
+            ("é", "é;charset=utf-8"),
+        ] {
+            assert_eq!(
+                offered_type(requested, &types(&[offered])),
+                None,
+                "{requested} from {offered}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_read_names_the_types_on_offer_within_bounds() {
+        let error = not_offered(
+            "text/html",
+            &types(&["text/plain;charset=utf-8", "UTF8_STRING"]),
+        );
+        assert_eq!(
+            error.message,
+            r#"the clipboard does not offer "text/html"; it offers "text/plain;charset=utf-8", "UTF8_STRING""#
+        );
+        assert!(error.retryable);
+
+        let long = "é".repeat(NAMED_TYPE_BYTES);
+        let many: Vec<String> = std::iter::once(format!("line\nbreak/{long}"))
+            .chain((0..NAMED_OFFERED_TYPES + 3).map(|index| format!("x/{index}")))
+            .collect();
+        let message = not_offered("text/plain", &many).message;
+        assert!(message.contains(r#""line\nbreak/"#), "{message}");
+        assert!(!message.contains('\n'), "{message}");
+        assert!(message.ends_with(" and 4 more"), "{message}");
+        assert!(message.len() < 1024, "{}", message.len());
+    }
 
     struct FakeOwnership(Arc<AtomicBool>);
 

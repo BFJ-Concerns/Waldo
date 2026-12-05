@@ -29,13 +29,21 @@ A paste's receipt says how far the paste got:
 - `failed` means Waldo stopped before it sent the chord, and the receipt's
   error says why: the desktop has no clipboard or keyboard to paste with,
   for instance, or what the clipboard held could not be kept to put back,
-  or another program took the clipboard after Waldo read it. A program that
-  took it before the chord keeps it, and the error is `backend_failure`,
-  marked retryable. Waldo did not paste the text, so it can be sent again
+  or another program took the clipboard after Waldo read it. Where Waldo
+  has seen a program take it before the chord, that program keeps it, and
+  the error is `backend_failure`, marked retryable. Waldo's last look
+  before the chord asks the compositor nothing, so a takeover it has not
+  yet been told of is followed by the chord: the receipt is then
+  `indeterminate`, not `failed`, and the application may have pasted that
+  program's contents. After a `failed` receipt Waldo did not paste the
+  text, so it can be sent again
   once the cause is gone. The same holds when a pre-dispatch error refused
-  the whole Act. Text entered with `automatic` does not stop at such a
-  refusal: it goes on to the virtual keyboard, and the receipt is that
-  route's.
+  the whole Act, which ran no route at all. Where `automatic` took the
+  paste as its first route, a paste refused this way is not its answer: it
+  goes on to the virtual keyboard, and the receipt is that route's. Where
+  it came to the paste because the keyboard had already refused, as for a
+  character the layout cannot produce in a field Waldo cannot read, the
+  paste's refusal is the receipt.
 - `failed` with the error code `focus_changed` or
   `stale_accessibility_target` is a refusal over where focus was: Waldo
   sent no chord. `references/text-entry.md` says what each code means,
@@ -49,7 +57,9 @@ interrupts a paste once its text is on offer leaves putting the
 clipboard back to the end of the lease, which the Stop brings on, and the
 paste's receipt is `indeterminate`. As the lease ends Waldo puts the earlier
 clipboard back while the paste's offer is still there, and leaves it to a
-program that took it.
+program that took it. A `clipboard_preserve` guard the lease still holds is
+then put back whatever the clipboard holds, as `references/action-shapes.md`
+says.
 
 Where Waldo cannot then show that the clipboard is still its own, it puts
 nothing back, because that could replace what another program has put
@@ -71,11 +81,19 @@ says, that what the clipboard held before the paste was not put back, and
 that Waldo tried to take the pasted text off the clipboard without
 confirming that it had gone. Do not report the clipboard as empty.
 
-A restoration during the paste that failed for a cause that can pass is
-tried again as the lease ends. Until a try succeeds, or Waldo gives the
-restoration up as above, clipboard writes and pastes are refused with
-`unsupported_capability` (`automatic` types instead), and a Query shows
-`capabilities.clipboard` unavailable, with the reason in its `limitation`.
+A restoration during the paste fails in one of two ways. Where it stopped
+before Waldo asked the compositor for the clipboard, as when Waldo could
+not check that the clipboard was still the paste's own, Waldo tries it
+again as the lease ends. Where Waldo had asked for the clipboard and the
+compositor did not acknowledge it, Waldo withdraws the paste's offer at
+once and makes no second try: as the lease ends it reports the earlier
+clipboard as not put back and discards what it had saved, as above. Either
+way, until the lease ends clipboard writes and pastes are refused with
+`unsupported_capability`, and a Query shows `capabilities.clipboard`
+unavailable, with the reason in its `limitation`. `automatic` text types
+instead where the paste would have been its first route, and where it
+comes to the paste after the keyboard refused, that refusal of the paste
+is its receipt.
 
 Waldo reads a field back through accessibility alone, in the element it
 found with focus as the action ran. That element has to be an editable

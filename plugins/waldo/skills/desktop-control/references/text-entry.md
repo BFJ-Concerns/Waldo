@@ -135,9 +135,10 @@ Three refusals come from the keyboard, for typed text and for a paste's
 chord alike, and for `key` and `key_chord` actions too:
 
 - `unsupported_capability`, saying the compositor's keymap cannot be used:
-  Waldo could not compile the keymap the compositor sent. No retry mends it,
+  the keymap the compositor sent does not compile, defines no layout or
+  has no Shift key, and the message says which. No retry mends it,
   and Waldo does not fall back to the `XKB_DEFAULT_*` settings. Keys come
-  back once the compositor sends a keymap that compiles, as after the
+  back once the compositor sends a keymap Waldo can use, as after the
   operator changes the keyboard configuration. Enter the text by the
   `accessibility` route where the field takes it; otherwise tell the
   operator what the message says.
@@ -148,7 +149,9 @@ chord alike, and for `key` and `key_chord` actions too:
   what follows checks focus once more and, for a paste, the offer. The
   refusal means one of them had changed since the keys were planned, and
   none of the action's keys were sent. Send the action again; it is
-  planned on the layout active then.
+  planned on the layout active then. Where the keymap that replaced the
+  planned one cannot be used, the refusal is the `unsupported_capability`
+  above instead.
 - `backend_failure`, marked retryable, saying the active layout is outside
   the layouts of the keymap in use: before planning anything, Waldo read
   the compositor's active layout and found the keymap it holds lacks it,
