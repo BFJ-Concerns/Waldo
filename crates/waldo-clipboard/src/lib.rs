@@ -1577,9 +1577,15 @@ mod tests {
                 cancellation,
             )
             .unwrap();
-        let Some(ActionOutput::Clipboard { data_base64, .. }) = result.output else {
+        let Some(ActionOutput::Clipboard {
+            mime_type: offered,
+            data_base64,
+            ..
+        }) = result.output
+        else {
             panic!("a read of {mime_type} must return clipboard bytes");
         };
+        assert_eq!(offered, mime_type, "the type the clipboard offered");
         BASE64.decode(data_base64).unwrap()
     }
 
@@ -1602,7 +1608,17 @@ mod tests {
             if wlr {
                 super::stable_offer::bind_wlr_on(desktop.endpoints());
             }
-            let wlr_binds = super::stable_offer::WLR_BINDS.load(Acquire);
+            // Each step that changes the clipboard binds the protocol under
+            // test on a connection of its own.
+            let binds_wlr = |step: &str, change: &mut dyn FnMut()| {
+                let before = super::stable_offer::WLR_BINDS.load(Acquire);
+                change();
+                assert_eq!(
+                    super::stable_offer::WLR_BINDS.load(Acquire) > before,
+                    wlr,
+                    "{step} under {binding} bound the wrong protocol"
+                );
+            };
             let executor = ClipboardExecutor::initialise(desktop.endpoints()).unwrap();
             let mut controller = Controller::new(Duration::from_secs(30));
             let connection = controller.connect();
@@ -1635,7 +1651,9 @@ mod tests {
                 );
             };
 
-            executor.execute(&offer, cancellation).unwrap();
+            binds_wlr("the write", &mut || {
+                executor.execute(&offer, cancellation).unwrap();
+            });
             offered(&executor);
 
             let preserved = executor
@@ -1658,24 +1676,27 @@ mod tests {
                 read_clipboard(&executor, plain, cancellation),
                 b"replacement"
             );
-            executor
-                .execute(&Action::ClipboardRestore { preservation_id }, cancellation)
-                .unwrap();
+            binds_wlr("the guard's restore", &mut || {
+                executor
+                    .execute(&Action::ClipboardRestore { preservation_id }, cancellation)
+                    .unwrap();
+            });
             offered(&executor);
 
             let mut snapshot = executor.snapshot_for_paste(cancellation).unwrap();
-            executor
-                .offer_paste_text("temporary", &mut snapshot, cancellation)
-                .unwrap();
+            binds_wlr("the paste's offer", &mut || {
+                executor
+                    .offer_paste_text("temporary", &mut snapshot, cancellation)
+                    .unwrap();
+            });
             assert_eq!(read_clipboard(&executor, plain, cancellation), b"temporary");
-            executor.restore_paste(snapshot, cancellation).unwrap();
+            let mut snapshot = Some(snapshot);
+            binds_wlr("the paste's restore", &mut || {
+                executor
+                    .restore_paste(snapshot.take().unwrap(), cancellation)
+                    .unwrap();
+            });
             offered(&executor);
-
-            assert_eq!(
-                super::stable_offer::WLR_BINDS.load(Acquire) > wlr_binds,
-                wlr,
-                "the {binding} pass bound the wrong protocol"
-            );
         }
         assert_eq!(desktop.end(), None);
     }
