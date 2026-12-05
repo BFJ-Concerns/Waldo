@@ -252,8 +252,10 @@ impl ScreenCapturer for CountingCapturer {
     }
 
     fn capture_output(&self, _output_name: &str) -> Result<Capture, CaptureError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        FixedCapturer.capture_output("fixture")
+        let index = self.calls.fetch_add(1, Ordering::SeqCst);
+        let mut capture = FixedCapturer.capture_output("fixture")?;
+        capture.png = format!("capture {}", index + 1).into_bytes();
+        Ok(capture)
     }
 
     fn capture_region(
@@ -2917,7 +2919,14 @@ async fn a_refused_pointer_action_returns_one_fresh_observation_without_stop() {
         ErrorCode::InvalidRequest
     );
     assert_eq!(result.first_not_executed, Some(2));
-    assert!(result.observation.is_some());
+    let observation = result
+        .observation
+        .expect("refusal must return an observation");
+    assert_eq!(
+        BASE64.decode(&observation.image.data_base64).unwrap(),
+        b"capture 3",
+        "the returned image must be the post-action frame"
+    );
     assert_eq!(result.completion_evidence.frames_compared, Some(0));
     assert!(!result.completion_evidence.settle_deadline_reached);
     // One Observe and one post-action observation, each with and without the cursor.
