@@ -301,7 +301,9 @@ controller refuses, it prints the refusal and writes nothing.
 Full-output, region and supported foreground-window captures are oriented to
 the logical desktop. Buffer row inversion and output rotation or reflection
 are applied before PNG encoding. `coordinates.transform` describes the output;
-it has already been accounted for in the image.
+it has already been accounted for in the image. A frame whose flags carry a
+bit Waldo does not know fails the capture, since its orientation cannot be
+established.
 
 `source_pixels` gives the desktop-oriented capture dimensions.
 `model_image_pixels` gives the delivered image dimensions. MCP preserves aspect
@@ -343,6 +345,32 @@ Batches stop at a failed or unverifiable execution boundary. Earlier actions
 keep their effects. After a dispatch refusal, Act attempts one fresh observation
 and returns its receipts. An indeterminate receipt means an action may have
 executed.
+
+### A batch a Stop interrupts
+
+A Stop ends a running batch once the action under way returns, and the
+result's `stop_reason` is `cancelled`. The interrupted action is `failed`
+with the code `cancelled` where it had sent nothing, as for a wait, a
+capture whose last frame the Stop overtook, or keys not yet queued. It is
+`indeterminate` with `cancelled` where something may have reached the
+application, such as keyboard events already queued, a pointer path under
+way or an accessibility call already sent. The actions after it are
+`not_executed`. Three cases differ:
+
+- Text the accessibility route has already sent finishes without looking
+  at the Stop, within about two seconds, and its receipt is `executed`
+  where the field shows the text, and otherwise `indeterminate` with
+  `verification_failed`.
+- A paste whose text is already on offer is `indeterminate` whether or not
+  its chord was sent, as
+  [When text entry refuses](#when-text-entry-refuses) describes.
+- A Stop that arrives once every action has run, while Act takes its
+  closing observation, leaves the receipts as they were, all `executed`.
+
+The result of a batch the Stop interrupted carries no observation. One
+whose closing observation the Stop interrupted carries the last frame
+read whole before it, or none where the Stop came during the first.
+Verification is skipped unless it had already begun.
 
 ## Accessibility limitations
 
@@ -397,7 +425,9 @@ answer its accessibility bus within 2000 ms", as a retryable
   unanswered, is `indeterminate`. A wait on an element predicate fails at
   the first read that goes unanswered, without waiting out its timeout.
 - Text entry ends its search for the focused field at the first unanswered
-  call. The automatic route then types with the virtual keyboard, the
+  call. The automatic route then types with the virtual keyboard, and
+  pastes with nothing to read back where the keyboard refuses before
+  sending anything, as for a character the layout cannot type. The
   clipboard-paste route pastes with nothing to read back, and the
   accessibility route refuses with `unsupported_capability`.
 
@@ -407,19 +437,27 @@ that is not answering may handle what it was sent once it answers again.
 
 A Stop does not wait for the application. It gives up a call that is still
 unanswered and releases the lease, and the batch it interrupted returns
-`stop_reason` `cancelled`. That batch's action is `failed` where the request
-to act had not been sent and `indeterminate` where it had, with the code
-`cancelled` in both. Waldo does not end the application.
+`stop_reason` `cancelled`. An accessibility action it interrupted is
+`failed` where its request to act had not been sent and `indeterminate`
+where it had, with the code `cancelled` in both. Text the accessibility
+route has already sent is the exception: the edit waits up to a second for
+the application to take it, and the read-back up to a second more, without
+looking at the Stop, so an application that does not answer leaves the
+receipt `indeterminate` with `verification_failed`. [A batch a Stop
+interrupts](#a-batch-a-stop-interrupts) gives the other receipts. Waldo
+does not end the application.
 
 ## Clipboard reads
 
 A `clipboard_read` takes the MIME type it names as the clipboard offers
 it. A `text/*` type named without a parameter, such as `text/plain`, is
-also answered from the same type offered as `charset=utf-8` and nothing
-else, which is how GTK applications offer text; no other charset stands
-in. A read of a type the clipboard does not offer fails with a retryable
-`backend_failure` whose message lists the types on offer, at most sixteen
-of them. The receipt returns the MIME type the bytes were offered under
+also answered from the same type offered as `charset=utf-8` (or `utf8`,
+in any letter case) and nothing else, which is how GTK applications offer
+text; no other charset stands in. A read of a type the clipboard does not
+offer fails with a retryable `backend_failure` whose message names the
+first sixteen types on offer and counts the rest as `and N more`. A name
+longer than 96 bytes is cut there and marked `…`, so it cannot be asked
+for as printed. The receipt returns the MIME type the bytes were offered under
 and the original bytes in `data_base64`. Supported text representations also provide a
 decoded `text` string. Waldo supports UTF-8, US-ASCII and ISO-8859-1 for
 `text/*`, assumes UTF-8 if no charset is given, and decodes the Wayland and
@@ -457,13 +495,16 @@ whole field is the accessibility action's `set_text` operation instead.
 
 The clipboard-paste route offers the text until the paste is confirmed or
 its deadline expires. Other clipboard readers can take a copy during that
-time. When the paste ends, failed or not, Waldo puts back what the
+time. Waldo stops writing to a reader that has taken nothing for a second,
+as it does for every clipboard offer it serves, so a reader that stalls can
+end up with only part of the text. When the paste ends, failed or not, Waldo puts back what the
 clipboard held before, while the clipboard still holds the paste's own
 offer; a program that took the clipboard in the meantime keeps it, and the
 receipt does not change for that. That holds for the paste's own
 restoration. Where the lease also holds a `clipboard_preserve` guard when
 it ends, Waldo then puts the guard's snapshot back with no such check, over
-whatever a program has offered since. Where Waldo has seen a program take
+whatever a program has offered since, unless the paste's own restoration
+has failed for good, as below. Where Waldo has seen a program take
 the clipboard before the paste chord, no chord is sent and the paste fails
 with a retryable `backend_failure`; the last check before the chord asks
 the compositor nothing, so a takeover Waldo has not yet been told of is
@@ -483,17 +524,30 @@ follows depends on how it failed:
 - If restoration fails before writing, Waldo retries at lease end when
   it can still check ownership. Stop also defers restoration to lease end.
   The clipboard's `limitation` in Query explains why writes are blocked.
-- If restoration begins writing and fails, or lease cleanup cannot
-  restore the saved contents, Waldo gives up. It tries to withdraw only
-  its own offer by disconnecting the source,
-  and discards the saved contents and any `clipboard_preserve` guard.
-  Whatever ended the lease reports any failure in its
-  `cleanup_limitation`: a Stop, a handover or `waldo end-desktop`. It
-  gives no confirmation of what the clipboard now holds. A failed withdrawal
-  can leave the pasted text on offer. The next lease can write again.
+- If restoration begins writing and fails, or the attempt at lease end
+  fails, Waldo gives up. It tries to withdraw only its own offer by
+  disconnecting the source, and discards the saved contents and any
+  `clipboard_preserve` guard, whose snapshot is then not put back. It
+  gives no confirmation of what the clipboard now holds. A failed
+  withdrawal can leave the pasted text on offer. The next lease can write
+  again.
 
 A `clipboard_restore` of a preservation the lease holds still runs while the refusals last, and lifts them where it
 succeeds.
+
+Where putting a guard's snapshot back fails at the end of a lease, Waldo
+keeps the guard, and clipboard writes, `clipboard_preserve`,
+`clipboard_keep` and pastes stay refused in later leases until the end of
+one of them puts the snapshot back.
+
+A clean-up that fails at the end of a lease is reported in the
+`cleanup_limitation` of the Stop or `waldo end-desktop` that ended it, or
+of a handover that succeeded; a handover that fails after the clean-up
+adds it to its error's message. A lease that lapses, whose connection
+closes, whose private desktop ends without `waldo end-desktop`, or that
+the controller's shutdown ends has no reply to carry the report, and the
+controller writes it to its log instead
+(`journalctl --user -u waldod`).
 
 Readback needs an editable field that is not a password
 field, with a readable selection or caret, and checks values up to 512
@@ -620,7 +674,10 @@ reports which backends are available and, for each unavailable one, its
   made once the kept answer is a minute old still reports it and starts a
   new check in the background, so installing or removing the service shows
   in a later Query; a private desktop that starts, or fails because its
-  accessibility bus gives no answer, also updates the answer.
+  accessibility bus gives no answer, also updates the answer. A check that
+  could not end the processes it started is not repeated: from then until
+  the controller restarts, only a private desktop's start updates the
+  answer.
 - Query's `capabilities.x11` describes the desktop queried. Private
   desktops use Niri's XWayland integration, which needs Xwayland and
   xwayland-satellite with on-demand activation support. When X11 is
