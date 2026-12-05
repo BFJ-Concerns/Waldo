@@ -380,6 +380,37 @@ The elements were read but are partial where:
 
 Where both apply, the limitation gives each, separated by a semicolon.
 
+## An application that has stopped answering
+
+Every call Waldo makes on the accessibility bus ends within 2000 ms, so
+an application that has hung holds no request longer than that for each
+call it leaves unanswered. What comes back says "the application did not
+answer its accessibility bus within 2000 ms", as a retryable
+`backend_failure` or within a limitation:
+
+- An observation that asked for accessibility state still returns its
+  image and geometry. Its `accessibility_limitation` says the snapshot
+  failed for that reason, and no elements are listed.
+- An accessibility action whose reads ahead of the request went unanswered
+  is `failed`: the application was asked to do nothing. One whose request
+  to act was sent and not answered, or whose read after the request went
+  unanswered, is `indeterminate`. A wait on an element predicate fails at
+  the first read that goes unanswered, without waiting out its timeout.
+- Text entry ends its search for the focused field at the first unanswered
+  call. The automatic route then types with the virtual keyboard, the
+  clipboard-paste route pastes with nothing to read back, and the
+  accessibility route refuses with `unsupported_capability`.
+
+Pointer, keyboard and window actions do not use the accessibility bus and
+are still sent; their receipts confirm dispatch only, and an application
+that is not answering may handle what it was sent once it answers again.
+
+A Stop does not wait for the application. It gives up a call that is still
+unanswered and releases the lease, and the batch it interrupted returns
+`stop_reason` `cancelled`. That batch's action is `failed` where the request
+to act had not been sent and `indeterminate` where it had, with the code
+`cancelled` in both. Waldo does not end the application.
+
 ## Clipboard reads
 
 A `clipboard_read` takes the MIME type it names as the clipboard offers

@@ -282,6 +282,28 @@ to the schema.
   `accessibility_limitation` on an observation, and `cleanup_limitation`
   on the result of whatever ended a lease, a Stop, a handover or
   `waldo end-desktop`, which the agent passes on to the operator.
+- **An application that has stopped answering.** Each call on the
+  accessibility bus ends within 2000 ms, and one left unanswered is
+  reported as "the application did not answer its accessibility bus within
+  2000 ms", a retryable `backend_failure`. In an observation's
+  `accessibility_limitation` it means the elements were not read, and the
+  image and geometry stand. In a `failed` receipt of an accessibility
+  action, or of a wait on an element predicate, a read ahead of the request
+  went unanswered and the application was asked to do nothing; in an
+  `indeterminate` receipt the request to act was sent and may still be
+  carried out. Text entry ends its search for the focused field at the
+  first unanswered call: `automatic` then types, a paste has nothing to
+  read back, and the accessibility route refuses with
+  `unsupported_capability`. Pointer, keyboard and window actions are still
+  sent, and the application may handle them all once it answers again, so
+  the agent does not repeat input because the frame did not change: it
+  observes until the application answers and repeats an action only where
+  the frame shows it did not arrive. A Stop returns without waiting for
+  the application and releases the lease, and the interrupted batch
+  returns `stop_reason` `cancelled`, its action `failed` where the request
+  to act had not been sent and `indeterminate` where it had. Waldo does
+  not end the application: the agent shuts down one it launched, by the
+  process it recorded, and tells the operator about any other.
 - **What the outcome claims.** `application_outcome` reports on the
   condition the batch declared and on nothing else: its `verification`
   predicates or, where it has none, the `wait` that is its last action.

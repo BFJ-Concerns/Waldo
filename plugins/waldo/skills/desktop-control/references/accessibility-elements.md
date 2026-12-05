@@ -65,7 +65,9 @@ action on it: scroll to it, or observe a source that includes it.
 When `accessibility_available` is false no elements were read, and the empty
 `accessibility` beside it says nothing about the window: not that it has no
 elements, and not that the one you want is absent. `accessibility_limitation`
-gives the cause. Where it says no window has focus, focus the window with a
+gives the cause. Where it says the application did not answer,
+`references/errors-and-limitations.md` covers an application that has
+stopped answering. Where it says no window has focus, focus the window with a
 window action and observe again. Where it says the window's accessibility
 tree was not found, the rest of the sentence says which of three things
 happened: no accessible application was shown to be the window's own; its
