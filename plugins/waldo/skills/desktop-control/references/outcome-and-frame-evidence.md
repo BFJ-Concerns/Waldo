@@ -68,10 +68,11 @@ the batch held a `capture` action, the source its last `capture` named.
 After a batch holding an action that can change the screen, which is any
 pointer, key, text, accessibility, window or workspace action, Waldo
 captures that source repeatedly for a bounded time and compares each frame
-with the one before it. That time is a second, or as long as four of the
-slowest captures where a capture takes longer than a quarter of a second,
-so a change can be seen and then seen to hold still however slow capturing
-is. `frames_compared` is how many frames it compared so.
+with the one before it. That time is a second, and it does not end before
+one frame has been compared. Once a change has been seen it lasts as long
+as four of the slowest captures where that is longer, so the change can be
+seen to hold still however slow capturing is. `frames_compared` is how many
+frames it compared so.
 It does this after a batch that ran to its end and after one that stopped
 at a `wait` whose timeout passed, and not after one that any other action
 stopped (*A batch that an action stopped*).
