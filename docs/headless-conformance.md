@@ -68,6 +68,11 @@ in the evidence, not the command output: the campaign's under
 `fixture-output/`, and the preflight's beside each toolkit's admission
 result as `fixture-output.log`.
 
+The toolkit journeys check the entry's journal for the explicit F6 press
+and release and Ctrl+F7 chord, including each transition. The typed marker
+has its own digest check. The coherent Act checks where the pointer ended
+on the GTK surface after the entry click.
+
 ### The mixed-application task
 
 The mixed-application task is one journey on the campaign's live
@@ -83,25 +88,28 @@ It drives the installed MCP binding through five steps:
    way, is clicked and pasted into with Ctrl+V.
 4. Induced staleness: the XWayland fixture's window is observed and then
    moved through Niri, and an Act citing that observation must be
-   refused as `geometry_changed`, with no input reaching the fixture.
+   refused as `geometry_changed`, with no click, key or text reaching
+   the fixture.
 5. Re-observation: the moved window is observed again, and the same Act
    citing the new observation must type its text into the entry.
 
-`mixed-application/task.json` records each step twice: under
-`dispatched`, what Waldo's response reported (a refusal code, the stop
-reason and each receipt's status), and under `completed`, what the
-fixture's own state showed. A step passes only when both agree with what
-it meant to do, so a receipt that reports an action executed while the
-fixture shows nothing fails the step as dispatched but not completed.
-The fixtures' states record digests of their text, never the text.
+`mixed-application/task.json` records each step twice. The `dispatched`
+record holds Waldo's refusal code, stop reason, receipts and application
+outcome. The `completed` record holds what the fixture's own state
+showed. An action step needs a successful Act with every receipt
+executed and the intended effect seen by the fixture. The steps ask
+Waldo to dispatch actions without verifying their effects, so the
+expected application outcome is `inconclusive`. The staleness step
+retains the XWayland fixture states from before and after the refusal.
+Fixture states retain text digests. Act responses retain image digests
+where the image data can be decoded.
 
 The task is unavailable when any of the four fixtures was not admitted;
 its reason names each fixture that could not run and why, and its
 evidence points at their admission results. On a machine with only some
 of the runtimes, the task is unavailable while the other toolkits' cells
-still run. The scenario is the campaign's own script: it shows the
-runtime tells dispatch from completion in its receipts, not that an agent
-does, which the agent journeys judge.
+still run. The campaign runs this scripted scenario through the installed
+MCP binding. The agent journeys judge how agents use those responses.
 
 `admission/toolkits/<toolkit>/result.json` records each fixture's preflight.
 A toolkit is admitted only where its display route was seen from outside
