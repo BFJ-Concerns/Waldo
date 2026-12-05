@@ -36,9 +36,10 @@ ignored test invocations have five minutes, including any compilation.
 The Python suite has ten minutes and the disposable session stage has
 twenty minutes.
 
-The final test summary names each omitted test or check and gives its
-reason, including skips from the Python suite and the disposable session.
-Live clipboard tests are opt-in and appear separately in the summary.
+The final test summary lists prerequisite omissions and Python skips,
+including those recorded in the disposable session. Tests in a stage
+that could not start are covered by the stage failure. Live clipboard
+tests are opt-in and appear separately in the summary.
 
 On a machine without a Niri session, run `scripts/gate --all` from the
 repository root. The gate starts a disposable Niri on Xvfb with its own

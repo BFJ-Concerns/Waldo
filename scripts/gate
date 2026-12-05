@@ -176,14 +176,19 @@ test_python_launchers() {
 import sys
 import unittest
 
-program = unittest.main(
-    module=None, argv=["unittest", "discover", "-s", "scripts/tests", "-v"], exit=False
+class GateTestResult(unittest.TextTestResult):
+    def addSkip(self, test, reason):
+        with open(sys.argv[1], "a", encoding="utf-8") as omissions:
+            summary_reason = " ".join(reason.splitlines())
+            print(f"Omitted {test.id()} ({summary_reason})", file=omissions)
+        super().addSkip(test, reason)
+
+
+unittest.main(
+    module=None,
+    argv=["unittest", "discover", "-s", "scripts/tests", "-v"],
+    testRunner=unittest.TextTestRunner(resultclass=GateTestResult, verbosity=2),
 )
-with open(sys.argv[1], "a", encoding="utf-8") as omissions:
-    for test, reason in program.result.skipped:
-        reason = " ".join(reason.splitlines())
-        print(f"Omitted {test.id()} ({reason})", file=omissions)
-sys.exit(0 if program.result.wasSuccessful() else 1)
 PYTHON
 }
 
@@ -443,7 +448,7 @@ report_test_omissions() {
         printf 'No test omissions recorded.\n'
     fi
     if [[ "$mode" == full || "$mode" == --session-tests ]]; then
-        printf 'Opt-in only (requires a live Wayland clipboard):\n'
+        printf 'Opt-in only (requires a live Niri session with an empty clipboard):\n'
         printf '  waldo-clipboard: live_ unit tests and the live_session test target\n'
         printf '  waldo-service: live_clipboard test target\n'
     fi
