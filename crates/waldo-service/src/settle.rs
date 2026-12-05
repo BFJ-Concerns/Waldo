@@ -144,20 +144,21 @@ impl FrameSettling {
     fn deadline(&self) -> Instant {
         let window_end = self.started + MIN_SETTLE_WINDOW;
         let next_capture = self.slowest_frame_capture + SETTLE_POLL_INTERVAL;
-        // A narrow difference first seen inside the window is followed until
-        // it is a blink or a change.
-        let undecided_end = self
-            .caret
-            .undecided_since()
-            .filter(|since| *since < window_end)
-            .map_or(window_end, |since| since + CARET_TURN + next_capture);
         let deadline = match self.first_change {
             Some(first_change) if self.frame_state == ApplicationFrameState::Changing => window_end
                 .max(self.started + self.slowest_frame_capture * SETTLE_WINDOW_CAPTURES)
                 .max(first_change + SETTLE_QUIET_PERIOD + next_capture * 2),
             _ => window_end,
         };
-        deadline.max(undecided_end)
+        // A narrow difference first seen inside the window, however wide
+        // slow captures have made it, is followed until it is a blink or a
+        // change.
+        self.caret
+            .undecided_since()
+            .filter(|since| *since < deadline)
+            .map_or(deadline, |since| {
+                deadline.max(since + CARET_TURN + next_capture)
+            })
     }
 }
 
@@ -502,6 +503,15 @@ mod tests {
         first: image::RgbaImage,
         frames: impl IntoIterator<Item = image::RgbaImage>,
     ) -> (FrameSettling, usize) {
+        sample_pixels_captured_in(Duration::from_millis(30), first, frames)
+    }
+
+    /// As [`sample_pixels`], with each capture taking `capture`.
+    fn sample_pixels_captured_in(
+        capture: Duration,
+        first: image::RgbaImage,
+        frames: impl IntoIterator<Item = image::RgbaImage>,
+    ) -> (FrameSettling, usize) {
         let png = |image: &image::RgbaImage| {
             let mut encoded = std::io::Cursor::new(Vec::new());
             image
@@ -521,16 +531,10 @@ mod tests {
         let mut settling = FrameSettling::new(started, Some(fingerprint(&previous)));
         let mut now = started;
         for (taken, frame) in frames.into_iter().enumerate() {
-            now += Duration::from_millis(30);
+            now += capture;
             let current = png(&frame);
             let pixels = crate::caret::difference(&previous, &current, 1.0, || false);
-            if settling.observe(
-                now,
-                Duration::from_millis(30),
-                fingerprint(&current),
-                pixels,
-            ) == Next::Stop
-            {
+            if settling.observe(now, capture, fingerprint(&current), pixels) == Next::Stop {
                 return (settling, taken + 1);
             }
             previous = current;
@@ -627,9 +631,37 @@ mod tests {
                 .map(|(caret, line)| field(true, caret, line)),
         );
 
-        // The line never turns back, so it is never shown to be a blink.
+        // The line never turns back, so it is never shown to be a blink:
+        // it is still undecided from its update, the fourth frame, taken
+        // 30 milliseconds after each of three 20-millisecond pauses.
         assert_eq!(settling.frame_state, ApplicationFrameState::Changing);
         assert!(settling.deadline_reached);
+        assert_eq!(
+            settling.caret.undecided_since(),
+            Some(settling.started + Duration::from_millis(4 * 30 + 3 * 20))
+        );
+    }
+
+    #[test]
+    fn a_caret_first_fading_late_in_a_window_widened_by_slow_captures_is_followed() {
+        // Captures of 400 ms end at 0.4, 0.82, 1.24, 1.66 and 2.08 seconds:
+        // the text changes at the first two, the caret first fades at the
+        // third, past the one-second minimum but inside the window four
+        // such captures make, and turns back at the fifth.
+        let frames = [
+            field(true, 230, 250),
+            field(false, 230, 250),
+            field(false, 0, 250),
+            field(false, 0, 250),
+            field(false, 230, 250),
+            field(false, 230, 250),
+        ];
+        let (settling, taken) =
+            sample_pixels_captured_in(Duration::from_millis(400), field(false, 230, 250), frames);
+
+        assert_eq!(settling.frame_state, ApplicationFrameState::Settled);
+        assert!(!settling.deadline_reached);
+        assert_eq!(taken, 5);
     }
 
     #[test]
