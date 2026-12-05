@@ -268,19 +268,14 @@ fn open_device(
         ))
     })?;
     let qh = discovered.queue.handle();
-    let device = match discovered.data_control_manager() {
-        Some(DataControlManager::Ext(manager)) => {
-            DataControlDevice::Ext(manager.get_data_device(&wl_seat, &qh, ()))
-        }
-        Some(DataControlManager::Wlr(manager)) => {
-            DataControlDevice::Wlr(manager.get_data_device(&wl_seat, &qh, ()))
-        }
-        None => {
-            return Err(ProtocolError::unsupported_capability(
+    let device = discovered
+        .data_control_manager()
+        .ok_or_else(|| {
+            ProtocolError::unsupported_capability(
                 "stable clipboard preservation requires ext-data-control or wlr-data-control",
-            ));
-        }
-    };
+            )
+        })?
+        .get_data_device(&wl_seat, &qh);
     discovered.roundtrip(deadline, operation, cancellation)?;
     // A device the compositor ended reports no selection, which would
     // otherwise read as an empty clipboard.
@@ -293,6 +288,82 @@ fn open_device(
 enum DataControlDevice {
     Ext(ExtDataControlDeviceV1),
     Wlr(ZwlrDataControlDeviceV1),
+}
+
+impl DataControlDevice {
+    /// Asks the compositor to empty the clipboard.
+    fn clear_selection(&self) {
+        match self {
+            Self::Ext(device) => device.set_selection(None),
+            Self::Wlr(device) => device.set_selection(None),
+        }
+    }
+}
+
+impl DataControlManager {
+    fn get_data_device(&self, seat: &WlSeat, qh: &QueueHandle<OfferState>) -> DataControlDevice {
+        match self {
+            Self::Ext(manager) => DataControlDevice::Ext(manager.get_data_device(seat, qh, ())),
+            Self::Wlr(manager) => DataControlDevice::Wlr(manager.get_data_device(seat, qh, ())),
+        }
+    }
+
+    /// Creates a source offering `mime_types`, in order, and a device on
+    /// `seat` to claim the clipboard with it, without claiming it yet.
+    fn prepare_claim<'a>(
+        &self,
+        seat: &WlSeat,
+        qh: &QueueHandle<OfferState>,
+        mime_types: impl IntoIterator<Item = &'a str>,
+    ) -> PreparedClaim {
+        match self {
+            Self::Ext(manager) => {
+                let source = manager.create_data_source(qh, ());
+                for mime_type in mime_types {
+                    source.offer(mime_type.to_owned());
+                }
+                let device = manager.get_data_device(seat, qh, ());
+                PreparedClaim::Ext { device, source }
+            }
+            Self::Wlr(manager) => {
+                let source = manager.create_data_source(qh, ());
+                for mime_type in mime_types {
+                    source.offer(mime_type.to_owned());
+                }
+                let device = manager.get_data_device(seat, qh, ());
+                PreparedClaim::Wlr { device, source }
+            }
+        }
+    }
+}
+
+/// A source and the device that will set it as the clipboard, made under
+/// one protocol so that neither can be paired with the other's.
+enum PreparedClaim {
+    Ext {
+        device: ExtDataControlDeviceV1,
+        source: ExtDataControlSourceV1,
+    },
+    Wlr {
+        device: ZwlrDataControlDeviceV1,
+        source: ZwlrDataControlSourceV1,
+    },
+}
+
+impl PreparedClaim {
+    /// Sets the source as the clipboard and returns it for keeping alive.
+    fn claim(self) -> ClipboardSource {
+        match self {
+            Self::Ext { device, source } => {
+                device.set_selection(Some(&source));
+                ClipboardSource::Ext { _proxy: source }
+            }
+            Self::Wlr { device, source } => {
+                device.set_selection(Some(&source));
+                ClipboardSource::Wlr { _proxy: source }
+            }
+        }
+    }
 }
 
 /// Empties the clipboard on `seat`, so that it offers nothing.
@@ -315,10 +386,7 @@ fn clear_if(
     if !before_claim(deadline)? {
         return Ok(());
     }
-    match device {
-        DataControlDevice::Ext(device) => device.set_selection(None),
-        DataControlDevice::Wlr(device) => device.set_selection(None),
-    }
+    device.clear_selection();
     discovered.acknowledge_selection(deadline, "clear the clipboard")
 }
 
@@ -1100,39 +1168,27 @@ fn prepare_publication(
         ))
     })?;
     let qh = discovered.queue.handle();
-    match discovered.data_control_manager() {
-        Some(DataControlManager::Ext(manager)) => {
-            let source = manager.create_data_source(&qh, ());
-            for (mime_type, _) in &discovered.state.publication {
-                source.offer(mime_type.clone());
-            }
-            let device = manager.get_data_device(&seat, &qh, ());
-            require_deadline(deadline, "claim ordered clipboard publication")?;
-            if !before_claim(deadline)? {
-                return Ok(None);
-            }
-            device.set_selection(Some(&source));
-            discovered.state.owned_source = Some(ClipboardSource::Ext { _proxy: source });
-        }
-        Some(DataControlManager::Wlr(manager)) => {
-            let source = manager.create_data_source(&qh, ());
-            for (mime_type, _) in &discovered.state.publication {
-                source.offer(mime_type.clone());
-            }
-            let device = manager.get_data_device(&seat, &qh, ());
-            require_deadline(deadline, "claim ordered clipboard publication")?;
-            if !before_claim(deadline)? {
-                return Ok(None);
-            }
-            device.set_selection(Some(&source));
-            discovered.state.owned_source = Some(ClipboardSource::Wlr { _proxy: source });
-        }
-        None => {
-            return Err(ProtocolError::unsupported_capability(
+    let claim = discovered
+        .data_control_manager()
+        .ok_or_else(|| {
+            ProtocolError::unsupported_capability(
                 "ordered clipboard publication requires ext-data-control or wlr-data-control",
-            ));
-        }
+            )
+        })?
+        .prepare_claim(
+            &seat,
+            &qh,
+            discovered
+                .state
+                .publication
+                .iter()
+                .map(|(mime_type, _)| mime_type.as_str()),
+        );
+    require_deadline(deadline, "claim ordered clipboard publication")?;
+    if !before_claim(deadline)? {
+        return Ok(None);
     }
+    discovered.state.owned_source = Some(claim.claim());
     discovered.acknowledge_selection(deadline, "acknowledge ordered clipboard publication")?;
     // A temporary source stays available for guarded restoration even if
     // an early consumer failed. Its worker reports that failure before dispatch.
@@ -1166,6 +1222,41 @@ impl OfferState {
     fn record_completed_transfer(&self) {
         if let Some(transferred) = &self.transferred {
             transferred.store(true, Ordering::Release);
+        }
+    }
+
+    fn record_data_offer(&mut self, proxy: ClipboardOffer) {
+        self.offers.push(Offer {
+            proxy,
+            mime_types: Vec::new(),
+        });
+    }
+
+    fn record_selection(&mut self, offer: Option<ClipboardOffer>) {
+        self.selection = offer;
+        self.selection_generation = self.selection_generation.saturating_add(1);
+    }
+
+    fn record_offered_type(
+        &mut self,
+        offer: &wayland_client::backend::ObjectId,
+        mime_type: String,
+    ) {
+        if let Some(offer) = self
+            .offers
+            .iter_mut()
+            .find(|known| &known.proxy.id() == offer)
+        {
+            offer.mime_types.push(mime_type);
+        }
+    }
+
+    /// Serves one consumer's request for a type Waldo publishes.
+    fn serve_transfer(&mut self, mime_type: &str, fd: OwnedFd) {
+        match serve_publication(&self.publication, mime_type, fd) {
+            Ok(Transfer::Completed) => self.record_completed_transfer(),
+            Ok(Transfer::Abandoned) => {}
+            Err(error) => self.publication_failure = Some(error),
         }
     }
 }
@@ -1342,13 +1433,11 @@ impl Dispatch<ZwlrDataControlDeviceV1, ()> for OfferState {
         _qh: &QueueHandle<Self>,
     ) {
         match event {
-            zwlr_data_control_device_v1::Event::DataOffer { id } => state.offers.push(Offer {
-                proxy: ClipboardOffer::Wlr(id),
-                mime_types: Vec::new(),
-            }),
+            zwlr_data_control_device_v1::Event::DataOffer { id } => {
+                state.record_data_offer(ClipboardOffer::Wlr(id));
+            }
             zwlr_data_control_device_v1::Event::Selection { id } => {
-                state.selection = id.map(ClipboardOffer::Wlr);
-                state.selection_generation = state.selection_generation.saturating_add(1);
+                state.record_selection(id.map(ClipboardOffer::Wlr));
             }
             zwlr_data_control_device_v1::Event::Finished => {
                 proxy.destroy();
@@ -1373,13 +1462,11 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for OfferState {
         _qh: &QueueHandle<Self>,
     ) {
         match event {
-            ext_data_control_device_v1::Event::DataOffer { id } => state.offers.push(Offer {
-                proxy: ClipboardOffer::Ext(id),
-                mime_types: Vec::new(),
-            }),
+            ext_data_control_device_v1::Event::DataOffer { id } => {
+                state.record_data_offer(ClipboardOffer::Ext(id));
+            }
             ext_data_control_device_v1::Event::Selection { id } => {
-                state.selection = id.map(ClipboardOffer::Ext);
-                state.selection_generation = state.selection_generation.saturating_add(1);
+                state.record_selection(id.map(ClipboardOffer::Ext));
             }
             ext_data_control_device_v1::Event::Finished => {
                 proxy.destroy();
@@ -1403,13 +1490,8 @@ impl Dispatch<ZwlrDataControlOfferV1, ()> for OfferState {
         _connection: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if let zwlr_data_control_offer_v1::Event::Offer { mime_type } = event
-            && let Some(offer) = state
-                .offers
-                .iter_mut()
-                .find(|offer| offer.proxy.id() == proxy.id())
-        {
-            offer.mime_types.push(mime_type);
+        if let zwlr_data_control_offer_v1::Event::Offer { mime_type } = event {
+            state.record_offered_type(&proxy.id(), mime_type);
         }
     }
 }
@@ -1423,13 +1505,8 @@ impl Dispatch<ExtDataControlOfferV1, ()> for OfferState {
         _connection: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if let ext_data_control_offer_v1::Event::Offer { mime_type } = event
-            && let Some(offer) = state
-                .offers
-                .iter_mut()
-                .find(|offer| offer.proxy.id() == proxy.id())
-        {
-            offer.mime_types.push(mime_type);
+        if let ext_data_control_offer_v1::Event::Offer { mime_type } = event {
+            state.record_offered_type(&proxy.id(), mime_type);
         }
     }
 }
@@ -1445,13 +1522,7 @@ impl Dispatch<ZwlrDataControlSourceV1, ()> for OfferState {
     ) {
         match event {
             zwlr_data_control_source_v1::Event::Send { mime_type, fd } => {
-                match serve_publication(&state.publication, &mime_type, fd) {
-                    Ok(Transfer::Completed) => state.record_completed_transfer(),
-                    Ok(Transfer::Abandoned) => {}
-                    Err(error) => {
-                        state.publication_failure = Some(error);
-                    }
-                }
+                state.serve_transfer(&mime_type, fd);
             }
             zwlr_data_control_source_v1::Event::Cancelled => {
                 proxy.destroy();
@@ -1473,13 +1544,7 @@ impl Dispatch<ExtDataControlSourceV1, ()> for OfferState {
     ) {
         match event {
             ext_data_control_source_v1::Event::Send { mime_type, fd } => {
-                match serve_publication(&state.publication, &mime_type, fd) {
-                    Ok(Transfer::Completed) => state.record_completed_transfer(),
-                    Ok(Transfer::Abandoned) => {}
-                    Err(error) => {
-                        state.publication_failure = Some(error);
-                    }
-                }
+                state.serve_transfer(&mime_type, fd);
             }
             ext_data_control_source_v1::Event::Cancelled => {
                 proxy.destroy();
