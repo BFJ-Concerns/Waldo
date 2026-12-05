@@ -10,7 +10,10 @@ use niri_ipc::{Request, Response, socket::Socket};
 use serde::Serialize;
 use serde_json::json;
 
-use crate::toolkit_fixtures::{FixtureSpec, SPECS};
+use crate::{
+    outside_in::ChildGuard,
+    toolkit_fixtures::{FixtureSpec, SPECS},
+};
 use waldo_verification::{
     AdmissionOutcome, CONFORMANCE_SCHEMA_VERSION, DisplayRoute, EvidenceMaturity,
     FixtureDescriptor, FixtureState, FixtureToolkit, MatrixAdmissionRecord, MatrixCellAdmission,
@@ -86,21 +89,6 @@ struct FileIdentity {
     name: String,
     path: String,
     sha256: String,
-}
-
-struct ChildGuard(Child);
-
-impl ChildGuard {
-    fn terminate(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        self.terminate();
-    }
 }
 
 pub fn run(options: Options) -> Result<PreflightSummary, Box<dyn std::error::Error>> {
@@ -318,35 +306,33 @@ fn preflight_fixture(
         Err(error) => result.limitation = Some(error),
     }
 
-    scratch.write_json(&control_relative, &json!({"sequence": 1, "action": "quit"}))?;
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        if child.0.try_wait()?.is_some() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(25));
+    let cleanup = (|| -> Result<_, Box<dyn std::error::Error>> {
+        scratch.write_json(&control_relative, &json!({"sequence": 1, "action": "quit"}))?;
+        finish_fixture(&mut child, Duration::from_secs(3)).map_err(Into::into)
+    })();
+    result.cleanup_complete = cleanup.is_ok();
+    match cleanup {
+        Ok(Some(problem)) => record_limitation(&mut result, problem),
+        Ok(None) => {}
+        Err(error) => record_limitation(&mut result, format!("fixture cleanup failed: {error}")),
     }
-    if child.0.try_wait()?.is_none() {
-        child.terminate();
-    }
-    result.cleanup_complete = child.0.try_wait()?.is_some();
-    match fs::read_to_string(&events) {
-        Ok(contents) => match complete_fixture_events(&contents) {
-            Ok(parsed_events) => {
-                result.event_log_valid = true;
-                result.event_count = parsed_events.len() as u64;
-                result.event_log_sha256 = Some(crate::digest::sha256_file(&events)?);
-            }
-            Err(error) => {
-                result
-                    .limitation
-                    .get_or_insert_with(|| format!("fixture event log is invalid: {error}"));
-            }
-        },
-        Err(error) => {
-            result
-                .limitation
-                .get_or_insert_with(|| format!("fixture event log could not be read: {error}"));
+    if result.cleanup_complete {
+        match fs::read_to_string(&events) {
+            Ok(contents) => match complete_fixture_events(&contents) {
+                Ok(events_parsed) => {
+                    result.event_log_valid = true;
+                    result.event_count = events_parsed.len() as u64;
+                    result.event_log_sha256 = Some(crate::digest::sha256_file(&events)?);
+                }
+                Err(error) => record_limitation(
+                    &mut result,
+                    format!("fixture event log is invalid: {error}"),
+                ),
+            },
+            Err(error) => record_limitation(
+                &mut result,
+                format!("fixture event log could not be read: {error}"),
+            ),
         }
     }
     if result.limitation.is_none() && result.final_consumer_ready && !result.compositor_window_seen
@@ -393,6 +379,34 @@ fn preflight_fixture(
         .evidence
         .push(format!("{evidence_prefix}/result.json"));
     Ok(result)
+}
+
+fn finish_fixture(child: &mut ChildGuard, grace: Duration) -> std::io::Result<Option<String>> {
+    let deadline = Instant::now() + grace;
+    loop {
+        if let Some(status) = child.0.try_wait()? {
+            return Ok(
+                (!status.success()).then(|| format!("fixture exited unsuccessfully: {status}"))
+            );
+        }
+        if Instant::now() >= deadline {
+            child.terminate_checked()?;
+            return Ok(Some(
+                "fixture did not quit before the deadline and was terminated".to_owned(),
+            ));
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn record_limitation(result: &mut ToolkitPreflight, problem: String) {
+    match &mut result.limitation {
+        Some(previous) => {
+            previous.push_str(". ");
+            previous.push_str(&problem);
+        }
+        None => result.limitation = Some(problem),
+    }
 }
 
 fn probe_descriptor(options: &Options, spec: FixtureSpec) -> Result<FixtureDescriptor, String> {
@@ -1125,6 +1139,28 @@ mod tests {
             scale: 1.0,
             transform: TopologyTransform::Normal,
         }
+    }
+
+    #[test]
+    fn fixture_cleanup_records_natural_failure_and_forced_termination() {
+        for (code, expected) in [
+            (0, None),
+            (7, Some("fixture exited unsuccessfully: exit status: 7")),
+        ] {
+            let mut child = ChildGuard(
+                Command::new("sh")
+                    .args(["-c", &format!("exit {code}")])
+                    .spawn()
+                    .unwrap(),
+            );
+            child.0.wait().unwrap();
+            let problem = finish_fixture(&mut child, Duration::ZERO).unwrap();
+            assert_eq!(problem.as_deref(), expected);
+        }
+        let mut child = ChildGuard(Command::new("sleep").arg("30").spawn().unwrap());
+        let problem = finish_fixture(&mut child, Duration::ZERO).unwrap().unwrap();
+        assert!(problem.contains("was terminated"));
+        assert!(child.0.try_wait().unwrap().is_some());
     }
 
     #[test]
