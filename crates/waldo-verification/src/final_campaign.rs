@@ -395,6 +395,7 @@ pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error:
         &runtime_identity,
     )?;
 
+    link_failed_cell_replies(&options.evidence_directory, &mut cells)?;
     let coverage = FinalCampaignRecord {
         schema_version: CONFORMANCE_SCHEMA_VERSION,
         evidence_maturity: EvidenceMaturity::Final,
@@ -1773,6 +1774,58 @@ fn toolkit_consumers(name: &str) -> Vec<String> {
     ]
 }
 
+/// Includes retained replies even when parsing failed before a segment or step
+/// returned its evidence list.
+pub(crate) fn link_failed_cell_replies(
+    root: &Path,
+    cells: &mut [CampaignCell],
+) -> Result<(), Box<dyn std::error::Error>> {
+    for cell in cells
+        .iter_mut()
+        .filter(|cell| cell.outcome == CampaignOutcome::Failed)
+    {
+        let directory = match cell.id.as_str() {
+            mixed_application::CELL_ID => Some(mixed_application::DIRECTORY.to_owned()),
+            "coherent-act" => Some(cell.id.clone()),
+            id => id
+                .strip_prefix("toolkit-")
+                .and_then(|name| name.strip_suffix("-journey"))
+                .map(|name| format!("toolkits/{name}")),
+        };
+        if let Some(directory) = directory {
+            let mut replies = Vec::new();
+            retained_replies(root, Path::new(&directory), &mut replies)?;
+            replies.sort();
+            replies.retain(|reply| !cell.evidence.contains(reply));
+            cell.evidence.extend(replies);
+        }
+    }
+    Ok(())
+}
+
+fn retained_replies(
+    root: &Path,
+    directory: &Path,
+    replies: &mut Vec<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let entries = match fs::read_dir(root.join(directory)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let relative = directory.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            retained_replies(root, &relative, replies)?;
+        } else if kind.is_file() && path_text(&relative)?.ends_with("-response.json") {
+            replies.push(path_text(&relative)?.to_owned());
+        }
+    }
+    Ok(())
+}
+
 fn verify_evidence_pointers(
     root: &Path,
     cells: &[CampaignCell],
@@ -2174,6 +2227,24 @@ mod targeting_tests {
             Some(at(15)),
             at(20)
         ));
+    }
+
+    #[test]
+    fn a_failed_cell_links_the_replies_in_its_own_directory() {
+        let root = PrivateRoot::create_scratch("failed-cell-replies").unwrap();
+        let reply = "toolkits/gtk/act-response.json";
+        root.write_json(reply, &serde_json::json!({})).unwrap();
+        root.write_json("toolkits/gtk/request.json", &serde_json::json!({}))
+            .unwrap();
+        root.write_json("toolkits/qt/act-response.json", &serde_json::json!({}))
+            .unwrap();
+        let mut cell = super::toolkit_journey_cell(crate::toolkit_fixtures::SPECS[0], None);
+        assert_eq!(cell.id, "toolkit-gtk-journey");
+        cell.outcome = CampaignOutcome::Failed;
+        cell.evidence.clear();
+        super::link_failed_cell_replies(root.path(), std::slice::from_mut(&mut cell)).unwrap();
+        assert_eq!(cell.evidence, [reply]);
+        verify_evidence_pointers(root.path(), &[cell]).unwrap();
     }
 
     #[test]

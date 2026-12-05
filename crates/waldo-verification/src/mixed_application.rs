@@ -40,7 +40,7 @@ use crate::{
 };
 
 pub(crate) const CELL_ID: &str = "mixed-application-task";
-const DIRECTORY: &str = "mixed-application";
+pub(crate) const DIRECTORY: &str = "mixed-application";
 const RECORD: &str = "mixed-application/task.json";
 /// The GTK fixture's button whose click starts and then completes its
 /// delayed state.
@@ -1010,6 +1010,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_successful_act_with_no_usable_image_fails_and_its_reply_is_linked() {
+        use super::{DIRECTORY, DRIVER, MixedApplicationTask, cell};
+
+        let root = PrivateRoot::create_scratch("mixed-unusable-image").unwrap();
+        root.create_directory(DIRECTORY).unwrap();
+        let mut response = acted_response(2);
+        response["result"]["structuredContent"]["result"]["observation"] = json!({"id": 2});
+        let task = MixedApplicationTask {
+            outcome: CampaignOutcome::Failed,
+            reason: None,
+            unavailable_fixtures: Vec::new(),
+            driver: DRIVER,
+            steps: Vec::new(),
+        };
+        let mut cell = cell(&task, Vec::new());
+        for (label, content) in [
+            ("missing", json!([])),
+            ("corrupt", json!([{"type": "image", "data": "YWJj"}])),
+        ] {
+            response["result"]["content"] = content;
+            assert!(retain_act_response(root.path(), label, &response).is_err());
+        }
+        crate::final_campaign::link_failed_cell_replies(
+            root.path(),
+            std::slice::from_mut(&mut cell),
+        )
+        .unwrap();
+        assert_eq!(
+            cell.evidence,
+            [
+                "mixed-application/corrupt-response.json",
+                "mixed-application/missing-response.json"
+            ]
+        );
     }
 
     #[test]

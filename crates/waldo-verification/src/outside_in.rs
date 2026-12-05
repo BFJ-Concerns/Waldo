@@ -1901,12 +1901,19 @@ fn observe_source(
                 "Observe exceeded the 30-second verifier limit"
             }
         })?;
-    let observation = parse_observation(&response, directory, &format!("{label}-observe"))?;
+    retain_observe_reply(directory, label, &response)
+}
+
+fn retain_observe_reply(
+    directory: &Path,
+    label: &str,
+    response: &Value,
+) -> Result<ToolObservation, Box<dyn std::error::Error>> {
     write_redacted_response(
         directory.join(format!("{label}-observe-response.json")),
-        &response,
+        response,
     )?;
-    Ok(observation)
+    parse_observation(response, directory, &format!("{label}-observe"))
 }
 
 pub(crate) fn focus_niri_window(title: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -2109,7 +2116,12 @@ pub(crate) fn parse_observation(
     label: &str,
 ) -> Result<ToolObservation, Box<dyn std::error::Error>> {
     if response["result"]["isError"].as_bool() == Some(true) {
-        return Err(format!("Waldo MCP {label} returned a tool error").into());
+        let error = &response["result"]["structuredContent"]["error"];
+        return Err(match error["code"].as_str() {
+            Some(code) => format!("Waldo MCP {label} returned a tool error ({code})"),
+            None => format!("Waldo MCP {label} returned a tool error"),
+        }
+        .into());
     }
     let structured = &response["result"]["structuredContent"];
     let observation = structured
@@ -2648,6 +2660,28 @@ mod tests {
         assert!(
             error.to_string().contains("unusable coordinate bounds"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn an_observe_refusal_names_its_code_and_preserves_the_reply() {
+        let root = PrivateRoot::create_scratch("observe-refusal").unwrap();
+        let reply = serde_json::json!({"result": {
+            "isError": true,
+            "content": [{"type": "text", "text": "geometry_changed: target moved"}],
+            "structuredContent": {
+                "type": "error", "request_id": null,
+                "error": {"code": "geometry_changed", "message": "target moved", "retryable": true}
+            }
+        }});
+        let error = super::retain_observe_reply(root.path(), "initial", &reply)
+            .err()
+            .expect("the Observe was refused");
+        assert!(error.to_string().contains("geometry_changed"), "{error}");
+        let saved = fs::read(root.path().join("initial-observe-response.json")).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&saved).unwrap(),
+            reply
         );
     }
 
