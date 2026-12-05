@@ -1009,7 +1009,11 @@ fn serve_owned_publication(
             thread::sleep(Duration::from_millis(1));
             continue;
         };
-        if wait_for_publication_readable(read_guard.connection_fd(), poll_interval)? {
+        if poll_readable(
+            read_guard.connection_fd(),
+            poll_interval,
+            "serve ordered clipboard publication",
+        )? {
             read_guard.read().map_err(|error| {
                 ProtocolError::backend_failure(
                     format!("serve ordered clipboard publication: read events: {error}"),
@@ -1024,15 +1028,19 @@ fn poll_timeout_ms(remaining: Duration) -> u16 {
     remaining.as_millis().clamp(1, u128::from(u16::MAX)) as u16
 }
 
-fn wait_for_publication_readable(
+/// Waits up to `timeout` for `descriptor` to have events to read. Returns
+/// `false` when the time passes with nothing to read, and fails when the
+/// connection hangs up or errors; each caller decides what a quiet wait
+/// means.
+fn poll_readable(
     descriptor: std::os::fd::BorrowedFd<'_>,
     timeout: Duration,
+    operation: &str,
 ) -> Result<bool, ProtocolError> {
     let mut descriptors = [PollFd::new(descriptor, PollFlags::POLLIN)];
-    let timeout_ms = poll_timeout_ms(timeout);
-    let ready = poll(&mut descriptors, timeout_ms).map_err(|error| {
+    let ready = poll(&mut descriptors, poll_timeout_ms(timeout)).map_err(|error| {
         ProtocolError::backend_failure(
-            format!("serve ordered clipboard publication: wait for events: {error}"),
+            format!("{operation}: wait for Wayland events: {error}"),
             true,
         )
     })?;
@@ -1042,13 +1050,13 @@ fn wait_for_publication_readable(
     let events = descriptors[0].revents().unwrap_or_else(PollFlags::empty);
     if events.intersects(PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL) {
         return Err(ProtocolError::backend_failure(
-            "serve ordered clipboard publication: Wayland connection became unavailable",
+            format!("{operation}: Wayland connection became unavailable while waiting for events"),
             true,
         ));
     }
     if !events.contains(PollFlags::POLLIN) {
         return Err(ProtocolError::backend_failure(
-            "serve ordered clipboard publication: poll returned without readable events",
+            format!("{operation}: Wayland poll returned without readable events"),
             true,
         ));
     }
@@ -1643,32 +1651,9 @@ fn wait_for_readable(
         } else {
             remaining
         };
-        let mut descriptors = [PollFd::new(descriptor, PollFlags::POLLIN)];
-        let ready = poll(&mut descriptors, poll_timeout_ms(timeout)).map_err(|error| {
-            ProtocolError::backend_failure(
-                format!("{operation}: wait for Wayland events: {error}"),
-                true,
-            )
-        })?;
-        if ready == 0 {
-            continue;
+        if poll_readable(descriptor, timeout, operation)? {
+            return Ok(());
         }
-        let events = descriptors[0].revents().unwrap_or_else(PollFlags::empty);
-        if events.intersects(PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL) {
-            return Err(ProtocolError::backend_failure(
-                format!(
-                    "{operation}: Wayland connection became unavailable while waiting for events"
-                ),
-                true,
-            ));
-        }
-        if !events.contains(PollFlags::POLLIN) {
-            return Err(ProtocolError::backend_failure(
-                format!("{operation}: Wayland poll returned without readable events"),
-                true,
-            ));
-        }
-        return Ok(());
     }
 }
 
@@ -1757,8 +1742,8 @@ mod tests {
 
     use super::{
         NAMED_OFFERED_TYPES, NAMED_TYPE_BYTES, OfferState, SNAPSHOT_TIMEOUT, Transfer,
-        coordinate_publication, not_offered, offered_type, read_representation, serve_publication,
-        wait_for_publication_readable, wait_for_readable,
+        coordinate_publication, not_offered, offered_type, poll_readable, read_representation,
+        serve_publication, wait_for_readable,
     };
 
     fn types(names: &[&str]) -> Vec<String> {
@@ -2010,21 +1995,16 @@ mod tests {
         let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
         let started = Instant::now();
         assert!(
-            !wait_for_publication_readable(reader.as_fd(), std::time::Duration::from_millis(20),)
-                .unwrap()
+            !poll_readable(reader.as_fd(), std::time::Duration::from_millis(20), "test").unwrap()
         );
         assert!(started.elapsed() >= std::time::Duration::from_millis(10));
 
         writer.write_all(b"x").unwrap();
-        assert!(
-            wait_for_publication_readable(reader.as_fd(), std::time::Duration::from_secs(1),)
-                .unwrap()
-        );
+        assert!(poll_readable(reader.as_fd(), std::time::Duration::from_secs(1), "test").unwrap());
 
         drop(writer);
         let error =
-            wait_for_publication_readable(reader.as_fd(), std::time::Duration::from_secs(1))
-                .unwrap_err();
+            poll_readable(reader.as_fd(), std::time::Duration::from_secs(1), "test").unwrap_err();
         assert!(error.message.contains("became unavailable"));
     }
 
