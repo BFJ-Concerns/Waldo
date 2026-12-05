@@ -86,6 +86,23 @@ stopped (*A batch that an action stopped*).
 - `cursor_only`: only the pointer's own image changed.
 - `unchanged`: no frame differed from the one it was compared with.
 
+A text caret's blink is not counted as a change. A field with the focus
+blinks its caret for some seconds after its last input, so a difference
+between two frames that lies within a strip as narrow as a caret is not
+taken for a change at once: it is a blink once its pixels have turned back
+the way they came, as a caret's do, and a change where they are still
+going one way a second after the first such difference, as a fill that
+grows, text drawn a sliver at a time or a thin line whose colour keeps
+moving are. Until then the frame is not `settled`, and sampling goes on
+for up to a second longer to see which it is. A batch that types into a
+field is therefore `settled` once the text holds still, and one after
+which only the caret blinked is `unchanged`. Anything wider that goes on
+changing still counts: a terminal's block cursor that blinks, a spinner or
+a clock keeps the frame `changing`, and the outcome `inconclusive`. A thin
+element that changes once and then holds still is never shown to be either
+and keeps the frame from `settled`; one that pulses in place is taken for a
+blink.
+
 `settle_deadline_reached` is true where sampling ended because that time
 had passed without a change settling, and false where it ended for any
 other reason.
@@ -153,7 +170,8 @@ and plan the next batch from that observation.
 
 A `frame_changed` predicate makes a comparison of its own, apart from the
 one behind `frame_state`. Like that one, it does not count a change in the
-pointer's image alone.
+pointer's image alone, and it holds only where the application's pixels
+differ by more than a caret's strip, so a caret's blink never makes it hold.
 
 - **In `verification`** it compares the result's observation with the
   observation its `from` names, which must be one of the source the result
@@ -173,6 +191,7 @@ runs, and the error's code says what to change:
   observation 55 would be in the example above. Name an observation of
   that source.
 - `stale_observation`: Waldo holds no observation of that number for you on
-  the batch's desktop. It was taken on another desktop, or is no longer
-  kept. Observe the source on the batch's desktop and name that
-  observation.
+  the batch's desktop, or holds it without its pixels. It was taken on
+  another desktop, or is no longer kept; and Waldo keeps the pixels of only
+  its eight newest observations, all connections' together. Observe the
+  source on the batch's desktop and name that observation.

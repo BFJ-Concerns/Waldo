@@ -48,3 +48,17 @@ wayland-scanner = { version = "0.31.10" }
 x11rb = "0.14.0"
 xkbcommon = { version = "0.9.0", default-features = false }
 zbus = { version = "5.13.2" }
+
+# Every capture is PNG-encoded. Unoptimised, a debug build takes seconds a
+# frame, slower than a text caret blinks, so tests of a debug daemon would
+# not sample the desktop as the release build does.
+[profile.dev.package]
+image = { opt-level = 3 }
+png = { opt-level = 3 }
+fdeflate = { opt-level = 3 }
+flate2 = { opt-level = 3 }
+miniz_oxide = { opt-level = 3 }
+crc32fast = { opt-level = 3 }
+simd-adler32 = { opt-level = 3 }
+adler2 = { opt-level = 3 }
+waldo-screencopy = { opt-level = 3 }
