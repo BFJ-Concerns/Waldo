@@ -291,8 +291,11 @@ agent needs it.
   while Waldo refreshed it; or, for a selection, the element's place in its
   parent is no longer as observed, because it has no selectable parent, no
   current selection index, or is no longer in the parent it was observed
-  in. The agent observes again with `include_accessibility` and takes the
-  handle from that observation; where the element was never selectable, a
+  in. It is also the answer, with nothing sent, where the element belongs
+  to a window other than the one that had focus in the observation the
+  batch cites, and the message names that window. The agent focuses the
+  element's window where it needs it, observes again with
+  `include_accessibility` and takes the handle from that observation; where the element was never selectable, a
   fresh handle does not help a selection. From a text action the code means
   what *Text entry that refuses* says. A limitation says
   why something is unavailable, partial or not put back: `limitation` on

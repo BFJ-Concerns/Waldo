@@ -556,8 +556,8 @@ async fn missing_programs_are_explained_and_prevent_private_startup() {
 #[tokio::test]
 #[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
 async fn a_held_pointer_moves_and_is_released_in_the_application() {
-    const LEASE_IDLE: Duration = Duration::from_secs(8);
-    const IDLE_ARM_PATH_MS: u32 = 3_000;
+    // Keep idle expiry outside the Stop and disconnect fixture deadlines.
+    const LEASE_IDLE: Duration = Duration::from_secs(600);
     let root = TestDirectory::new("wdp");
     let ambient =
         PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
@@ -612,32 +612,24 @@ async fn a_held_pointer_moves_and_is_released_in_the_application() {
     .await;
 
     let mut first_driver = Some(owner);
-    for (index, ending) in ["stop", "disconnect", "idle expiry"]
-        .into_iter()
-        .enumerate()
-    {
+    for (index, ending) in ["stop", "disconnect"].into_iter().enumerate() {
         let mut driver = match first_driver.take() {
             Some(driver) => driver,
-            None => connect_daemon(&socket, &ending.replace(' ', "-")).await,
+            None => connect_daemon(&socket, "disconnect").await,
         };
         let before = observe(&mut driver, &desktop).await;
         // Space the presses out so GTK does not merge their click counts.
         let position = point(500.0 + index as f64 * 100.0);
-        let mut actions = vec![
-            Action::PointerMoveAbsolute { position },
-            button(InputState::Pressed),
-        ];
-        if ending == "idle expiry" {
-            // Keep the batch running after the press, so an idle clock
-            // starting at dispatch would expire detectably early.
-            actions.push(Action::PointerPath {
-                points: vec![position, position],
-                duration_ms: IDLE_ARM_PATH_MS,
-            });
-        }
         let sent_at = Instant::now();
-        let result = act(&mut driver, &before, actions).await;
-        assert_eq!(result.stop_reason, waldo_protocol::StopReason::Completed);
+        act(
+            &mut driver,
+            &before,
+            vec![
+                Action::PointerMoveAbsolute { position },
+                button(InputState::Pressed),
+            ],
+        )
+        .await;
         let press = format!("press 1 {:.0} {:.0}", position.x, position.y);
         let release = format!("release 1 {:.0} {:.0}", position.x, position.y);
         eventually("application press before ending the lease", || {
@@ -645,51 +637,70 @@ async fn a_held_pointer_moves_and_is_released_in_the_application() {
         })
         .await;
         assert!(!probe.input().contains(&release), "{ending}");
-        match ending {
-            "stop" => {
-                let response = request(
-                    &mut driver,
-                    ClientMessage::Stop {
-                        request_id: RequestId::new(5),
-                        request: waldo_protocol::StopRequest {},
-                    },
-                )
-                .await;
-                let ServerMessage::Stopped { result, .. } = response else {
-                    panic!("Stop failed: {response:?}");
-                };
-                assert_eq!(result.released_sessions.len(), 1);
-                assert_eq!(result.cleanup_limitation, None);
-                eventually(ending, || probe.input().contains(&release).then_some(())).await;
-            }
-            "disconnect" => {
-                drop(driver);
-                // Even an idle clock measured from Act dispatch could not
-                // release the button before this deadline.
-                let earliest_expiry = sent_at + LEASE_IDLE;
-                loop {
-                    assert!(
-                        Instant::now() < earliest_expiry,
-                        "disconnect did not release the button before idle expiry"
-                    );
-                    if probe.input().contains(&release) {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            }
-            "idle expiry" => {
-                // Keep the driver connected and watch for a premature release.
-                let earliest_expiry =
-                    sent_at + Duration::from_millis(u64::from(IDLE_ARM_PATH_MS)) + LEASE_IDLE;
-                let seen_at = eventually(ending, || {
-                    probe.input().contains(&release).then(Instant::now)
-                })
-                .await;
-                assert!(seen_at >= earliest_expiry, "idle lease released early");
-            }
-            _ => unreachable!(),
+        if ending == "stop" {
+            let response = request(
+                &mut driver,
+                ClientMessage::Stop {
+                    request_id: RequestId::new(5),
+                    request: waldo_protocol::StopRequest {},
+                },
+            )
+            .await;
+            let ServerMessage::Stopped { result, .. } = response else {
+                panic!("Stop failed: {response:?}");
+            };
+            assert_eq!(result.released_sessions.len(), 1);
+            assert_eq!(result.cleanup_limitation, None);
+            eventually(ending, || probe.input().contains(&release).then_some(())).await;
+        } else {
+            drop(driver);
+            eventually(ending, || probe.input().contains(&release).then_some(())).await;
         }
+        assert!(
+            sent_at.elapsed() < LEASE_IDLE,
+            "{ending} reached idle expiry"
+        );
+    }
+
+    // Run idle expiry with its own timeout. The service tests hold the
+    // clock boundary, while this probe checks that expiry releases real input.
+    let idle_socket = root.0.join("idle.sock");
+    let _idle_daemon = Process(
+        daemon_with_lease_timeout(&idle_socket, &ambient, "2")
+            .spawn()
+            .unwrap(),
+    );
+    let mut idle_driver = connect_daemon(&idle_socket, "idle").await;
+    let desktop = query(&mut idle_driver, None).await;
+    let idle_probe = Probe {
+        position: point(700.0),
+        log: root.0.join("idle-window"),
+        ..test_probe(&root, "Waldo probe idle pointer")
+    };
+    let _idle_app = idle_probe.launch(&ambient, &idle_socket, &desktop, "wayland");
+    let before = ready_frame(&mut idle_driver, &desktop, &idle_probe).await;
+    act(
+        &mut idle_driver,
+        &before,
+        vec![
+            Action::PointerMoveAbsolute {
+                position: idle_probe.position,
+            },
+            button(InputState::Pressed),
+        ],
+    )
+    .await;
+    let deadline = Instant::now() + FIXTURE_DEADLINE;
+    loop {
+        let input = idle_probe.input();
+        if input
+            .find("press 1 700 330")
+            .is_some_and(|press| input[press..].contains("release 1 700 330"))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "idle expiry events: {input}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -1240,6 +1251,134 @@ impl Drop for Stopped {
 /// How long a request against a stopped application may take: well short
 /// of the 300 seconds the accessibility bus itself waits for a reply.
 const HUNG_APPLICATION_DEADLINE: Duration = Duration::from_secs(10);
+
+#[tokio::test]
+#[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
+async fn an_accessibility_action_reaches_only_the_window_its_observation_had_focused() {
+    let root = TestDirectory::new("wdwindow");
+    let ambient =
+        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+    let socket = root.0.join("controller.sock");
+    let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
+    let mut client = connect_daemon(&socket, "grounded-window").await;
+    let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
+
+    let launch = |record: &Path| {
+        let environment = ambient.launch_environment();
+        let mut command = Command::new("python3");
+        command
+            .arg(
+                Path::new("tests/fixtures/text_entry.py")
+                    .canonicalize()
+                    .unwrap(),
+            )
+            .arg(record);
+        for name in environment.unset {
+            command.env_remove(name);
+        }
+        command.envs(environment.set).env("GTK_A11Y", "atspi");
+        Process(command.spawn().unwrap())
+    };
+    let recorded = |record: &Path| -> serde_json::Value {
+        serde_json::from_str(&fs::read_to_string(record).unwrap_or_default()).unwrap_or_default()
+    };
+    // The observation's focused window, and the handle of its field B,
+    // once the focused window is not `other`.
+    let field_b_of_focused =
+        async |client: &mut ControllerClient, other: Option<&waldo_protocol::WindowId>| {
+            let deadline = Instant::now() + FIXTURE_DEADLINE;
+            loop {
+                let frame = observe(client, &desktop).await;
+                let field = frame
+                    .accessibility
+                    .iter()
+                    .find(|node| {
+                        node.name.as_deref() == Some("Waldo field B")
+                            && node.window_id.is_some()
+                            && node.window_id.as_ref() != other
+                    })
+                    .map(|node| (node.window_id.clone().unwrap(), node.handle.clone()));
+                if let Some((window, field)) = field {
+                    break (frame, window, field);
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "field B of a newly focused window was never observed: {:?}",
+                    frame.accessibility_limitation
+                );
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        };
+    let set_text = |element: &waldo_protocol::ElementHandle, text: &str| Action::Accessibility {
+        element: element.clone(),
+        operation: waldo_protocol::AccessibilityOperation::SetText { text: text.into() },
+    };
+
+    let first_record = root.0.join("first.json");
+    let mut first = launch(&first_record);
+    let probe = test_probe(&root, "Waldo text entry probe");
+    wait_for_window(&mut client, &desktop, &probe, &mut first).await;
+    let (_, first_window, first_field) = field_b_of_focused(&mut client, None).await;
+
+    // A second window opens and takes focus.
+    let second_record = root.0.join("second.json");
+    let mut second = launch(&second_record);
+    // An observation reads accessibility of the focused window alone.
+    let (focused_second, _, second_field) =
+        field_b_of_focused(&mut client, Some(&first_window)).await;
+    assert!(first.0.try_wait().unwrap().is_none());
+    assert!(second.0.try_wait().unwrap().is_none());
+
+    // The handle kept from the first window's observation is refused in a
+    // batch grounded on the second, and nothing reaches the first window.
+    let reply = request(
+        &mut client,
+        ClientMessage::Act {
+            request_id: RequestId::new(20),
+            request: ActRequest {
+                observation_id: focused_second.id,
+                actions: vec![set_text(&first_field, "behind")],
+                verification: vec![],
+            },
+        },
+    )
+    .await;
+    let ServerMessage::Acted { result, .. } = reply else {
+        panic!("Act failed: {reply:?}");
+    };
+    let receipt = &result.receipts[0];
+    assert_eq!(
+        (receipt.status, receipt.route),
+        (ReceiptStatus::Failed, None),
+        "{receipt:?}"
+    );
+    let error = receipt.error.as_ref().unwrap();
+    assert_eq!(error.code, ErrorCode::StaleAccessibilityTarget, "{error:?}");
+    assert!(
+        error
+            .message
+            .contains(&format!("window {}", first_window.0)),
+        "{error:?}"
+    );
+
+    // The same batch reaches the field of the window it is grounded on.
+    act(
+        &mut client,
+        &focused_second,
+        vec![set_text(&second_field, "here")],
+    )
+    .await;
+    eventually("the second window's field B to hold the text", || {
+        (recorded(&second_record)["b"] == "here").then_some(())
+    })
+    .await;
+    assert_eq!(
+        recorded(&first_record)["b"],
+        "",
+        "{}",
+        recorded(&first_record)
+    );
+}
 
 #[tokio::test]
 #[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]

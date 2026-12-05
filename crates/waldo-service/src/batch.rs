@@ -299,7 +299,10 @@ impl ActionExecutor for BatchActionExecutor {
                 self.validate_before_dispatch(action)?;
                 let execution = if matches!(
                     action,
-                    Action::Text { .. } | Action::Key { .. } | Action::KeyChord { .. }
+                    Action::Text { .. }
+                        | Action::Key { .. }
+                        | Action::KeyChord { .. }
+                        | Action::Accessibility { .. }
                 ) {
                     self.desktop.execute_with_focus(
                         action,
@@ -430,16 +433,16 @@ mod tests {
     }
 
     #[test]
-    fn keys_and_chords_pass_the_observed_window_to_dispatch() {
-        struct GroundedKeyboard;
+    fn keys_chords_and_accessibility_actions_pass_the_observed_window_to_dispatch() {
+        struct GroundedDispatch;
 
-        impl ActionExecutor for GroundedKeyboard {
+        impl ActionExecutor for GroundedDispatch {
             fn execute(
                 &self,
                 _: &Action,
                 _: &ExecutionToken,
             ) -> Result<ActionExecution, ActionExecutionFailure> {
-                panic!("keyboard dispatch must receive the observation's focused window")
+                panic!("dispatch must receive the observation's focused window")
             }
 
             fn execute_with_focus(
@@ -454,7 +457,7 @@ mod tests {
         }
 
         let executor = BatchActionExecutor::new(
-            Arc::new(GroundedKeyboard),
+            Arc::new(GroundedDispatch),
             Arc::new(FixedInspector(snapshot())),
             Arc::new(UnavailableCapturer),
             None,
@@ -468,6 +471,10 @@ mod tests {
             },
             Action::KeyChord {
                 keys: vec!["shift".into()],
+            },
+            Action::Accessibility {
+                element: waldo_protocol::ElementHandle("element-1".into()),
+                operation: waldo_protocol::AccessibilityOperation::Focus {},
             },
         ];
         let result = execute_batch(&executor, &actions, &test_token());
