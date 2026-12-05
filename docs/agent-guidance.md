@@ -288,15 +288,13 @@ agent needs it.
   no longer as the observation had it: Waldo does not know the handle, the
   element no longer resolves or no longer resolves to one element, as when
   its application has removed it, or the handle was retired or changed
-  while Waldo refreshed it; or, for a selection, the element's place in its
-  parent is no longer as observed, because it has no selectable parent, no
-  current selection index, or is no longer in the parent it was observed
-  in. It is also the answer, with nothing sent, where the element belongs
-  to a window other than the one that had focus in the observation the
-  batch cites, and the message names that window. The agent focuses the
-  element's window where it needs it, observes again with
-  `include_accessibility` and takes the handle from that observation; where the element was never selectable, a
-  fresh handle does not help a selection. From a text action the code means
+  while Waldo refreshed it; or, for a selection, the element is no longer
+  in the parent it was observed in. It is also the answer, with nothing
+  sent, where the element belongs to a window other than the one that had
+  focus in the observation the batch cites, and the message names that
+  window. The agent focuses the element's window where it needs it,
+  observes again with `include_accessibility` and takes the handle from
+  that observation. From a text action the code means
   what *Text entry that refuses* says. A limitation says
   why something is unavailable, partial or not put back: `limitation` on
   each backend under Query's `capabilities` and on a window's `capture`,

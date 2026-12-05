@@ -455,20 +455,29 @@ impl AccessibilityBackend {
                     accessible.get_property("Parent"),
                     "resolve selection parent",
                 ))?;
+                // An element with no parent has nothing to select it, and a
+                // fresh handle for it would have no parent either.
                 let Some(parent) = object_key(&parent) else {
-                    return Err(ActionExecutionFailure::not_executed(stale_target(
-                        "accessibility element has no selectable parent",
-                    )));
+                    return Err(ActionExecutionFailure::not_executed(
+                        ProtocolError::unsupported_capability(
+                            "accessibility element has no parent that could select it",
+                        ),
+                    ));
                 };
                 let index: i32 = read_before_action(required(
                     &accessible,
                     accessible.call("GetIndexInParent", &()),
                     "resolve selection index",
                 ))?;
+                // An element that gives no index in its parent cannot be
+                // named to the parent, and a fresh handle for it would give
+                // none either.
                 if index < 0 {
-                    return Err(ActionExecutionFailure::not_executed(stale_target(
-                        "accessibility element has no current selection index",
-                    )));
+                    return Err(ActionExecutionFailure::not_executed(
+                        ProtocolError::unsupported_capability(
+                            "accessibility element gives no index in its parent to select it by",
+                        ),
+                    ));
                 }
                 let parent_accessible = proxy(&bus, &parent, ACCESSIBLE)
                     .map_err(ActionExecutionFailure::not_executed)?;
