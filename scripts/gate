@@ -407,6 +407,8 @@ test_private_desktops() {
         "$runtime" -p waldo-clipboard --lib
     test_with_prerequisites stable_offer::tests::a_publication_holds_no_offer_for_each_change_of_the_primary_selection \
         "$runtime" -p waldo-clipboard --lib
+    test_with_prerequisites tests::each_binding_writes_every_type_and_gives_back_what_it_found \
+        "$runtime" -p waldo-clipboard --lib
     test_with_prerequisites executor::tests::a_paste_replaced_after_publication_sends_no_keys_and_leaves_the_new_owner \
         "$runtime" -p waldo-service --lib
     test_with_prerequisites executor::tests::text_dispatch_refuses_when_focus_moves_within_the_window \

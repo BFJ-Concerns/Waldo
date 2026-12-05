@@ -103,6 +103,16 @@ fn discover(
         registry,
         state,
     };
+    #[cfg(test)]
+    {
+        discovered.state.bind_wlr = endpoints.wayland_socket().is_ok_and(|socket| {
+            WLR_DESKTOPS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|desktop| desktop == socket)
+        });
+    }
     discovered.roundtrip(
         deadline,
         &format!("discover Wayland globals {purpose}"),
@@ -187,7 +197,11 @@ impl Discovered {
                 .find(|global| global.interface == interface)
                 .cloned()
         };
-        if let Some(global) = global("ext_data_control_manager_v1") {
+        #[cfg(test)]
+        let prefer_ext = !self.state.bind_wlr;
+        #[cfg(not(test))]
+        let prefer_ext = true;
+        if prefer_ext && let Some(global) = global("ext_data_control_manager_v1") {
             return Some(DataControlManager::Ext(self.registry.bind(
                 global.name,
                 global.version.min(1),
@@ -196,6 +210,8 @@ impl Discovered {
             )));
         }
         global("zwlr_data_control_manager_v1").map(|global| {
+            #[cfg(test)]
+            WLR_BINDS.fetch_add(1, Ordering::AcqRel);
             DataControlManager::Wlr(
                 self.registry
                     .bind(global.name, global.version.min(2), &qh, ()),
@@ -1325,6 +1341,26 @@ thread_local! {
     };
 }
 
+/// Desktops, named by their Wayland socket, on which the backend binds
+/// wlr-data-control even where the compositor also offers ext.
+#[cfg(test)]
+static WLR_DESKTOPS: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
+
+/// How many times the backend has bound wlr-data-control in this process.
+#[cfg(test)]
+pub(crate) static WLR_BINDS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Has every later clipboard operation on `endpoints` bind wlr-data-control.
+#[cfg(test)]
+pub(crate) fn bind_wlr_on(endpoints: &DesktopEndpoints) {
+    let socket = endpoints.wayland_socket().unwrap().to_owned();
+    WLR_DESKTOPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(socket);
+}
+
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct OfferCensus {
@@ -1338,6 +1374,8 @@ struct OfferState {
     lose_selection_acknowledgement: bool,
     #[cfg(test)]
     census: Option<Arc<OfferCensus>>,
+    #[cfg(test)]
+    bind_wlr: bool,
     globals: Vec<GlobalRecord>,
     seats: Vec<SeatRecord>,
     offers: Vec<Offer>,
@@ -1922,6 +1960,8 @@ mod tests {
             // Bytes in another charset are not what the bare type means.
             ("text/plain", "text/plain;charset=iso-8859-1"),
             ("text/plain", "text/plain;charset=utf-8;format=flowed"),
+            // Only a charset parameter names the encoding.
+            ("text/plain", "text/plain;format=utf-8"),
             ("text/plain", "text/html;charset=utf-8"),
             ("text/plain", "UTF8_STRING"),
             // A request that names a charset is answered by that type only.

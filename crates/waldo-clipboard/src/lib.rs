@@ -1563,6 +1563,122 @@ mod tests {
         assert_eq!(desktop.end(), None);
     }
 
+    fn read_clipboard(
+        executor: &ClipboardExecutor,
+        mime_type: &str,
+        cancellation: &waldo_controller::ExecutionToken,
+    ) -> Vec<u8> {
+        let result = executor
+            .execute(
+                &Action::ClipboardRead {
+                    mime_type: mime_type.into(),
+                },
+                cancellation,
+            )
+            .unwrap();
+        let Some(ActionOutput::Clipboard { data_base64, .. }) = result.output else {
+            panic!("a read of {mime_type} must return clipboard bytes");
+        };
+        BASE64.decode(data_base64).unwrap()
+    }
+
+    /// Under each binding the compositor offers, a write offers every type
+    /// it was given, and a restore and a paste each give back what they
+    /// found.
+    #[test]
+    #[ignore = "requires Niri, Xvfb, AT-SPI and a systemd user manager"]
+    fn each_binding_writes_every_type_and_gives_back_what_it_found() {
+        use std::sync::atomic::Ordering::Acquire;
+
+        let root = super::desktop_directory::DesktopDirectory::new();
+        let desktop =
+            PrivateDesktop::start(&DesktopSpec::in_directory(root.desktop_path())).unwrap();
+        let html = "text/html";
+        let plain = "text/plain;charset=utf-8";
+
+        for wlr in [false, true] {
+            let binding = if wlr { "wlr" } else { "ext" };
+            if wlr {
+                super::stable_offer::bind_wlr_on(desktop.endpoints());
+            }
+            let wlr_binds = super::stable_offer::WLR_BINDS.load(Acquire);
+            let executor = ClipboardExecutor::initialise(desktop.endpoints()).unwrap();
+            let mut controller = Controller::new(Duration::from_secs(30));
+            let connection = controller.connect();
+            let authority = controller
+                .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
+                .unwrap();
+            let cancellation = authority.cancellation();
+            let offer = Action::ClipboardWriteOffer {
+                representations: vec![
+                    ClipboardRepresentation {
+                        mime_type: html.into(),
+                        data_base64: BASE64.encode(format!("<b>{binding}</b>")),
+                    },
+                    ClipboardRepresentation {
+                        mime_type: plain.into(),
+                        data_base64: BASE64.encode(binding),
+                    },
+                ],
+            };
+            let offered = |executor: &ClipboardExecutor| {
+                assert_eq!(
+                    read_clipboard(executor, html, cancellation),
+                    format!("<b>{binding}</b>").as_bytes(),
+                    "{binding}"
+                );
+                assert_eq!(
+                    read_clipboard(executor, plain, cancellation),
+                    binding.as_bytes(),
+                    "{binding}"
+                );
+            };
+
+            executor.execute(&offer, cancellation).unwrap();
+            offered(&executor);
+
+            let preserved = executor
+                .execute(&Action::ClipboardPreserve {}, cancellation)
+                .unwrap();
+            let Some(ActionOutput::ClipboardPreservation { preservation_id }) = preserved.output
+            else {
+                panic!("a preserve must return its guard's number");
+            };
+            executor
+                .execute(
+                    &Action::ClipboardWrite {
+                        mime_type: plain.into(),
+                        data_base64: BASE64.encode("replacement"),
+                    },
+                    cancellation,
+                )
+                .unwrap();
+            assert_eq!(
+                read_clipboard(&executor, plain, cancellation),
+                b"replacement"
+            );
+            executor
+                .execute(&Action::ClipboardRestore { preservation_id }, cancellation)
+                .unwrap();
+            offered(&executor);
+
+            let mut snapshot = executor.snapshot_for_paste(cancellation).unwrap();
+            executor
+                .offer_paste_text("temporary", &mut snapshot, cancellation)
+                .unwrap();
+            assert_eq!(read_clipboard(&executor, plain, cancellation), b"temporary");
+            executor.restore_paste(snapshot, cancellation).unwrap();
+            offered(&executor);
+
+            assert_eq!(
+                super::stable_offer::WLR_BINDS.load(Acquire) > wlr_binds,
+                wlr,
+                "the {binding} pass bound the wrong protocol"
+            );
+        }
+        assert_eq!(desktop.end(), None);
+    }
+
     #[test]
     fn oversized_temporary_text_is_refused_before_publication() {
         let executor = unused_seat_executor();
@@ -2071,51 +2187,52 @@ mod tests {
         ));
     }
 
+    /// Each of a guard's number, owner and driving session alone refuses
+    /// a restore or a keep that differs from it, and leaves the guard live.
     #[test]
-    fn restoration_is_scoped_to_the_guard_owner_and_driving_session() {
-        let executor = guarded_executor(ConnectionId::new(9), DrivingSessionId::new(9));
+    fn restoring_and_keeping_are_refused_where_one_of_number_owner_and_session_differs() {
         let mut controller = Controller::new(Duration::from_secs(30));
         let owner = controller.connect();
         let authority = controller
             .begin_execution(controller.live_desktop(), owner, Duration::ZERO)
             .unwrap();
+        let cancellation = authority.cancellation();
+        let caller_owner = cancellation.owner();
+        let caller_session = cancellation.driving_session();
+        let other_owner = ConnectionId::new(caller_owner.get() + 1);
+        let other_session = DrivingSessionId::new(caller_session.get() + 1);
+        let guard_number = ClipboardPreservationId::new(1);
+        let other_number = ClipboardPreservationId::new(2);
 
-        let result = executor.execute(
-            &Action::ClipboardRestore {
-                preservation_id: ClipboardPreservationId::new(1),
-            },
-            authority.cancellation(),
-        );
-
-        assert!(matches!(
-            result,
-            Err(ActionExecutionFailure::NotExecuted { error })
-                if error.code == ErrorCode::NotLeaseOwner
-        ));
-    }
-
-    #[test]
-    fn keeping_is_scoped_to_the_guard_owner_and_driving_session() {
-        let executor = guarded_executor(ConnectionId::new(9), DrivingSessionId::new(9));
-        let mut controller = Controller::new(Duration::from_secs(30));
-        let owner = controller.connect();
-        let authority = controller
-            .begin_execution(controller.live_desktop(), owner, Duration::ZERO)
-            .unwrap();
-
-        let result = executor.execute(
-            &Action::ClipboardKeep {
-                preservation_id: ClipboardPreservationId::new(1),
-            },
-            authority.cancellation(),
-        );
-
-        assert!(matches!(
-            result,
-            Err(ActionExecutionFailure::NotExecuted { error })
-                if error.code == ErrorCode::NotLeaseOwner
-        ));
-        assert!(executor.preservation.lock().unwrap().guard.is_some());
+        for (difference, guard_owner, guard_session, asked_number) in [
+            ("number", caller_owner, caller_session, other_number),
+            ("owner", other_owner, caller_session, guard_number),
+            ("session", caller_owner, other_session, guard_number),
+        ] {
+            let executor = guarded_executor(guard_owner, guard_session);
+            for action in [
+                Action::ClipboardRestore {
+                    preservation_id: asked_number,
+                },
+                Action::ClipboardKeep {
+                    preservation_id: asked_number,
+                },
+            ] {
+                let result = executor.execute(&action, cancellation);
+                assert!(
+                    matches!(
+                        &result,
+                        Err(ActionExecutionFailure::NotExecuted { error })
+                            if error.code == ErrorCode::NotLeaseOwner
+                    ),
+                    "{action:?} with a differing {difference}: {result:?}"
+                );
+                assert!(
+                    executor.preservation.lock().unwrap().guard.is_some(),
+                    "{action:?} with a differing {difference} consumed the guard"
+                );
+            }
+        }
     }
 
     #[test]
