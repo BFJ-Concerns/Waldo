@@ -68,15 +68,31 @@ impl OutsideInSummary {
             self.continuous_completion.outcome == "passed",
             "continuous completion",
         );
+        require(
+            self.continuous_completion.stop_completed_within_limit,
+            "continuous completion Stop",
+        );
         match &self.transparent_interception {
-            Some(result) => require(result.outcome == "passed", "transparent interception"),
+            Some(result) => {
+                require(result.outcome == "passed", "transparent interception");
+                require(
+                    result.stop_completed_within_limit,
+                    "transparent interception Stop",
+                );
+            }
             None => require(
                 false,
-                "transparent interception (not run: continuous completion did not pass)",
+                "transparent interception (not run: continuous completion or its Stop failed)",
             ),
         }
         match &self.contradictory_state {
-            Some(result) => require(result.outcome == "passed", "contradictory state"),
+            Some(result) => {
+                require(result.outcome == "passed", "contradictory state");
+                require(
+                    result.stop_completed_within_limit,
+                    "contradictory state Stop",
+                );
+            }
             None => require(
                 false,
                 "contradictory state (not run: an earlier circuit did not pass)",
@@ -706,20 +722,20 @@ pub fn run(options: Options) -> Result<OutsideInSummary, Box<dyn std::error::Err
     let delayed = run_delayed(&options, &mut harness.mcp)?;
     require_stop(&mut harness.mcp)?;
     let continuous = run_continuous(&options, &mut harness.mcp)?;
-    require_stop(&mut harness.mcp)?;
-    let (transparent_interception, contradictory_state) = if continuous.outcome == "passed" {
-        {
+    let (transparent_interception, contradictory_state) =
+        if continuous.outcome == "passed" && continuous.stop_completed_within_limit {
             let interception = run_transparent_interception(&options, &mut harness.mcp)?;
-            let contradiction = if interception.service_healthy_after_stop {
+            let contradiction = if interception.stop_completed_within_limit
+                && interception.service_healthy_after_stop
+            {
                 Some(run_contradictory_state(&options, &mut harness.mcp)?)
             } else {
                 None
             };
             (Some(interception), contradiction)
-        }
-    } else {
-        (None, None)
-    };
+        } else {
+            (None, None)
+        };
 
     let output_id = delayed.output_id.clone();
     let (identity, controller_socket_removed) = harness.shutdown()?;
@@ -1315,14 +1331,7 @@ fn run_continuous(
                 "independent_oracle_still_changing": still_changing
             }),
         )?;
-        let stop = mcp.call_with_timeout(
-            "tools/call",
-            json!({"name": "stop", "arguments": {}}),
-            Duration::from_secs(5),
-        )?;
-        if let Some(response) = &stop {
-            write_json(directory.join("stop-response.json"), response)?;
-        }
+        let stop = stop_and_record(mcp, &directory)?;
         fixture.terminate_checked()?;
         return Ok(ContinuousCompletionResult {
             outcome: if still_changing {
@@ -1339,9 +1348,7 @@ fn run_continuous(
             frames_after_probe: after_probe.frame_count,
             independent_oracle_still_changing: still_changing,
             later_image_digest_changed: None,
-            stop_completed_within_limit: stop
-                .as_ref()
-                .is_some_and(|stop| tool_succeeded(stop, "stopped")),
+            stop_completed_within_limit: stop,
         });
     };
     let acted = parse_observation(&acted_response, &directory, "act")?;
@@ -1360,14 +1367,7 @@ fn run_continuous(
         && frame_state.as_deref() == Some("changing")
         && settle_deadline_reached == Some(true)
         && still_changing;
-    let stop = mcp.call_with_timeout(
-        "tools/call",
-        json!({"name": "stop", "arguments": {}}),
-        Duration::from_secs(5),
-    )?;
-    if let Some(response) = &stop {
-        write_json(directory.join("stop-response.json"), response)?;
-    }
+    let stop = stop_and_record(mcp, &directory)?;
     fixture.terminate_checked()?;
 
     Ok(ContinuousCompletionResult {
@@ -1381,9 +1381,7 @@ fn run_continuous(
         frames_after_probe: after_probe.frame_count,
         independent_oracle_still_changing: still_changing,
         later_image_digest_changed: None,
-        stop_completed_within_limit: stop
-            .as_ref()
-            .is_some_and(|stop| tool_succeeded(stop, "stopped")),
+        stop_completed_within_limit: stop,
     })
 }
 
