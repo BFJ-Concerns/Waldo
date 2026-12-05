@@ -371,7 +371,10 @@ enum PreparedClaim {
 }
 
 impl PreparedClaim {
-    /// Sets the source as the clipboard and returns it for keeping alive.
+    /// Asks the compositor to make the source the clipboard, and returns
+    /// the source for keeping alive. The compositor has not answered yet:
+    /// the clipboard is the source's once a roundtrip confirms the request
+    /// and the device is still live.
     fn claim(self) -> ClipboardSource {
         match self {
             Self::Ext { device, source } => {
@@ -1120,7 +1123,8 @@ fn poll_timeout_ms(remaining: Duration) -> u16 {
     remaining.as_millis().clamp(1, u128::from(u16::MAX)) as u16
 }
 
-/// Waits up to `timeout` for `descriptor` to have events to read. Returns
+/// Waits up to `timeout`, taken in whole milliseconds between 1 and
+/// 65,535, for `descriptor` to have events to read. Returns
 /// `false` when the time passes with nothing to read, and fails when the
 /// connection hangs up or errors; each caller decides what a quiet wait
 /// means.

@@ -861,8 +861,9 @@ pub fn validate_action_shape(action: &Action) -> Result<(), ProtocolError> {
     }
 }
 
-/// The MIME types and base64 data a clipboard write offers, in order, or
-/// `None` for an action that writes nothing.
+/// The MIME types and base64 data a clipboard write or offer write offers,
+/// in order, or `None` for any other action, a paste and a restore among
+/// them, which change the clipboard by paths of their own.
 fn written_representations(action: &Action) -> Option<Vec<(&str, &str)>> {
     match action {
         Action::ClipboardWrite {
