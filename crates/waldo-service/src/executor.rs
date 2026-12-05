@@ -676,7 +676,12 @@ impl<C: PasteClipboard, K: PasteKeyboard> ActionExecutor for DesktopActionExecut
                         ..ProtocolError::unsupported_capability("AT-SPI backend is unavailable")
                     })
                 })?
-                .execute_with_focus(action, window, cancellation),
+                .execute_in_window(
+                    action,
+                    window,
+                    &|| self.require_window_held(window),
+                    cancellation,
+                ),
             _ => self.execute(action, cancellation),
         }
     }

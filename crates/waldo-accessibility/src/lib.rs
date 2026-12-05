@@ -338,6 +338,7 @@ impl AccessibilityBackend {
         element: &ElementHandle,
         operation: &AccessibilityOperation,
         grounded_window: Option<&WindowId>,
+        window_held: &dyn Fn() -> Result<(), ActionExecutionFailure>,
         cancellation: &ExecutionToken,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
         let state = self.state.lock().map_err(|_| {
@@ -391,6 +392,7 @@ impl AccessibilityBackend {
                             format!("element has no accessibility action named {action:?}"),
                         ))
                     })?;
+                window_held()?;
                 require_true(
                     proxy.call("DoAction", &(index as i32)),
                     "invoke accessibility action",
@@ -400,6 +402,7 @@ impl AccessibilityBackend {
                 require_interface(&interfaces, Interface::EditableText, "editable text")?;
                 let proxy = proxy(&bus, &key, EDITABLE_TEXT)
                     .map_err(ActionExecutionFailure::not_executed)?;
+                window_held()?;
                 require_true(
                     proxy.call("SetTextContents", &(text.as_str())),
                     "set accessibility text",
@@ -412,6 +415,7 @@ impl AccessibilityBackend {
                     parse_finite_value(value).map_err(ActionExecutionFailure::not_executed)?;
                 let proxy =
                     proxy(&bus, &key, VALUE).map_err(ActionExecutionFailure::not_executed)?;
+                window_held()?;
                 proxy
                     .set_property("CurrentValue", value)
                     .map_err(|error| action_error("set accessibility value", error.into()))?;
@@ -428,6 +432,7 @@ impl AccessibilityBackend {
                 }
                 let proxy =
                     proxy(&bus, &key, COMPONENT).map_err(ActionExecutionFailure::not_executed)?;
+                window_held()?;
                 focus_element(proxy.call("GrabFocus", &()))?;
                 let states: StateSet = accessible
                     .call("GetState", &())
@@ -485,6 +490,7 @@ impl AccessibilityBackend {
                 }
                 let selection = proxy(&bus, &parent, SELECTION)
                     .map_err(ActionExecutionFailure::not_executed)?;
+                window_held()?;
                 require_true(
                     selection.call("SelectChild", &index),
                     "select accessibility element",
@@ -655,24 +661,21 @@ impl HandleRegistry {
     }
 }
 
-impl ActionExecutor for AccessibilityBackend {
-    /// Refuses every action: an accessibility action reaches only the
-    /// window its batch is grounded on, which `execute_with_focus` names.
-    fn execute(
-        &self,
-        action: &Action,
-        cancellation: &ExecutionToken,
-    ) -> Result<ActionExecution, ActionExecutionFailure> {
-        self.execute_with_focus(action, None, cancellation)
-    }
-
+impl AccessibilityBackend {
     /// Acts on an element of `grounded_window`, the focused window of the
     /// observation the batch cites, and refuses an element of any other
     /// before anything is sent.
-    fn execute_with_focus(
+    ///
+    /// The element's identity, role, interfaces and state are read before
+    /// the change is sent, and an application may take a while to answer
+    /// them. `window_held` is called once those reads are done, immediately
+    /// before the change is sent, and refuses it, with nothing sent, where
+    /// the grounded window no longer has focus.
+    pub fn execute_in_window(
         &self,
         action: &Action,
         grounded_window: Option<&WindowId>,
+        window_held: &dyn Fn() -> Result<(), ActionExecutionFailure>,
         cancellation: &ExecutionToken,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
         if cancellation.is_cancelled() {
@@ -687,7 +690,26 @@ impl ActionExecutor for AccessibilityBackend {
                 ProtocolError::unsupported_capability("this action has no accessibility route"),
             ));
         };
-        self.execute_accessibility(element, operation, grounded_window, cancellation)
+        self.execute_accessibility(
+            element,
+            operation,
+            grounded_window,
+            window_held,
+            cancellation,
+        )
+    }
+}
+
+impl ActionExecutor for AccessibilityBackend {
+    /// Refuses every action: an accessibility action reaches only the
+    /// window its batch is grounded on, and is sent only while that window
+    /// keeps focus, which `execute_in_window` is given.
+    fn execute(
+        &self,
+        action: &Action,
+        cancellation: &ExecutionToken,
+    ) -> Result<ActionExecution, ActionExecutionFailure> {
+        self.execute_in_window(action, None, &|| Ok(()), cancellation)
     }
 
     fn supports(&self, route: ActionRoute) -> bool {
