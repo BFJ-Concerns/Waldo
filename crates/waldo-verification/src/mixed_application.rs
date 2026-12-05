@@ -28,8 +28,8 @@ use crate::{
         observe_targets, point, receipts_executed_in_order, wait_for_fixture_state,
     },
     outside_in::{
-        ChildGuard, RuntimeHarness, accessibility_action, observe_window_with_accessibility,
-        parse_observation, write_redacted_response,
+        ChildGuard, RuntimeHarness, accessibility_action, focus_niri_window,
+        observe_window_with_accessibility, parse_observation, write_redacted_response,
     },
     toolkit_fixtures::{FixtureSpec, SPECS},
     toolkit_preflight::ToolkitPreflight,
@@ -370,6 +370,9 @@ fn launch_all(
         let fixture = fixtures.last_mut().expect("just pushed");
         let ready = wait_for_fixture_state(&fixture.paths.state, |state| state.ready)
             .map_err(|error| format!("the {} fixture did not become ready: {error}", spec.name))?;
+        // A fixture can report ready before Niri lists its window; focusing
+        // it waits for the window to appear.
+        focus_niri_window(&ready.descriptor.title)?;
         let (window_id, _) = fixture_window(&ready.descriptor.title)?;
         make_window_floating(window_id)?;
         fixture.title = ready.descriptor.title;
