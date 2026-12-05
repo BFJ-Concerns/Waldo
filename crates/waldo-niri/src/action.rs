@@ -1,5 +1,5 @@
 use std::{
-    io::{self, Read, Write},
+    io::{self, BufReader},
     os::unix::net::UnixStream,
     time::{Duration, Instant},
 };
@@ -9,6 +9,8 @@ use waldo_action::{ActionExecution, ActionExecutionFailure, ActionExecutor};
 use waldo_controller::ExecutionToken;
 use waldo_endpoints::{DesktopEndpoints, connect_local_socket_while};
 use waldo_protocol::{Action, ActionRoute, ProtocolError, WindowOperation, WorkspaceOperation};
+
+use crate::ipc;
 
 /// Executes the Waldo actions Niri can target positively: window actions by
 /// window ID and workspace actions by workspace ID.
@@ -139,7 +141,7 @@ fn partial_execution(failure: ActionExecutionFailure) -> ActionExecutionFailure 
 fn connect_to_niri(
     endpoints: &DesktopEndpoints,
     cancellation: &ExecutionToken,
-) -> Result<(UnixStream, bool), ActionExecutionFailure> {
+) -> Result<(BufReader<UnixStream>, bool), ActionExecutionFailure> {
     let path = endpoints.niri_socket().map_err(|error| {
         ActionExecutionFailure::not_executed(ProtocolError::backend_failure(
             error.to_string(),
@@ -159,31 +161,22 @@ fn connect_to_niri(
                 transport_failure("connect to Niri", error)
             })
         })?;
-    Ok((stream, waited))
+    Ok((BufReader::new(stream), waited))
 }
 
 fn dispatch(
-    stream: &mut UnixStream,
+    stream: &mut BufReader<UnixStream>,
     request: Request,
     cancellation: &ExecutionToken,
     waited: bool,
     revalidate: &dyn Fn() -> Result<(), ActionExecutionFailure>,
 ) -> Result<Reply, ActionExecutionFailure> {
-    stream
-        .set_write_timeout(Some(Duration::from_secs(1)))
-        .map_err(|error| {
-            ActionExecutionFailure::not_executed(transport_failure(
-                "configure Niri IPC writes",
-                error,
-            ))
-        })?;
-    let mut message = serde_json::to_vec(&request).map_err(|error| {
+    let message = ipc::encode_request(&request).map_err(|error| {
         ActionExecutionFailure::not_executed(ProtocolError::backend_failure(
             format!("could not encode Niri action: {error}"),
             false,
         ))
     })?;
-    message.push(b'\n');
     let grounding = if waited && !cancellation.is_cancelled() {
         revalidate()
     } else {
@@ -193,7 +186,8 @@ fn dispatch(
         return Err(ActionExecutionFailure::not_executed(cancelled()));
     }
     grounding?;
-    stream.write_all(&message).map_err(|error| {
+    let write_deadline = Instant::now() + Duration::from_secs(1);
+    ipc::write_request(stream.get_mut(), &message, write_deadline).map_err(|error| {
         ActionExecutionFailure::not_executed(transport_failure("send the Niri action", error))
     })?;
     // The newline makes this request actionable. Cancellation cannot retract it,
@@ -202,74 +196,33 @@ fn dispatch(
 }
 
 fn read_dispatched_reply(
-    stream: &mut UnixStream,
+    stream: &mut BufReader<UnixStream>,
     timeout: Duration,
 ) -> Result<Reply, ActionExecutionFailure> {
-    const POLL_INTERVAL: Duration = Duration::from_millis(50);
-    const MAX_REPLY_BYTES: usize = 1024 * 1024;
-
-    stream
-        .set_read_timeout(Some(POLL_INTERVAL))
-        .map_err(|error| indeterminate_transport_failure("configure Niri IPC reads", error))?;
-    let deadline = Instant::now() + timeout;
-    let mut reply = Vec::new();
-    let mut chunk = [0_u8; 4096];
-    loop {
-        if Instant::now() >= deadline {
-            return Err(ActionExecutionFailure::indeterminate(
-                ActionRoute::NiriIpc,
-                ProtocolError::backend_failure(
-                    "Niri did not acknowledge the dispatched action before the reply deadline",
-                    true,
-                ),
-            ));
-        }
-        match stream.read(&mut chunk) {
-            Ok(0) => {
-                return Err(ActionExecutionFailure::indeterminate(
-                    ActionRoute::NiriIpc,
-                    ProtocolError::backend_failure(
-                        "Niri IPC closed after dispatch without returning an action response",
-                        true,
-                    ),
-                ));
-            }
-            Ok(read) => {
-                reply.extend_from_slice(&chunk[..read]);
-                if reply.len() > MAX_REPLY_BYTES {
-                    return Err(ActionExecutionFailure::indeterminate(
-                        ActionRoute::NiriIpc,
-                        ProtocolError::backend_failure(
-                            "Niri IPC returned an oversized action response after dispatch",
-                            false,
-                        ),
-                    ));
-                }
-                if let Some(end) = reply.iter().position(|byte| *byte == b'\n') {
-                    return serde_json::from_slice(&reply[..end]).map_err(|error| {
-                        ActionExecutionFailure::indeterminate(
-                            ActionRoute::NiriIpc,
-                            ProtocolError::backend_failure(
-                                format!("Niri returned an invalid action response: {error}"),
-                                false,
-                            ),
-                        )
-                    });
-                }
-            }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) => {}
-            Err(error) => {
-                return Err(indeterminate_transport_failure(
-                    "read the Niri action response",
-                    error,
-                ));
-            }
-        }
-    }
+    ipc::read_reply(stream, Instant::now() + timeout).map_err(|error| match error.kind() {
+        io::ErrorKind::TimedOut => ActionExecutionFailure::indeterminate(
+            ActionRoute::NiriIpc,
+            ProtocolError::backend_failure(
+                "Niri did not acknowledge the dispatched action before the reply deadline",
+                true,
+            ),
+        ),
+        io::ErrorKind::UnexpectedEof => ActionExecutionFailure::indeterminate(
+            ActionRoute::NiriIpc,
+            ProtocolError::backend_failure(
+                "Niri IPC closed after dispatch without returning a complete action response",
+                true,
+            ),
+        ),
+        io::ErrorKind::InvalidData => ActionExecutionFailure::indeterminate(
+            ActionRoute::NiriIpc,
+            ProtocolError::backend_failure(
+                format!("Niri returned an invalid action response: {error}"),
+                false,
+            ),
+        ),
+        _ => indeterminate_transport_failure("read the Niri action response", error),
+    })
 }
 
 /// Checks arguments Niri cannot represent before inspecting the desktop.
@@ -705,7 +658,8 @@ mod tests {
     fn a_connection_that_waited_sends_nothing_if_grounding_changed() {
         use std::{io::Read, os::unix::net::UnixStream};
 
-        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let mut client = super::BufReader::new(client);
         let failure = ActionExecutionFailure::not_executed(
             waldo_protocol::ProtocolError::backend_failure("grounding changed", false),
         );
@@ -725,7 +679,8 @@ mod tests {
 
     #[test]
     fn a_stalled_post_dispatch_reply_becomes_indeterminate() {
-        let (mut client, _server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (client, _server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut client = super::BufReader::new(client);
 
         let failure =
             super::read_dispatched_reply(&mut client, std::time::Duration::from_millis(75))

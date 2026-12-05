@@ -55,7 +55,9 @@ fn require_text_controls(text: &str) -> Result<(), ProtocolError> {
 }
 
 use waldo_controller::ExecutionToken;
-use waldo_protocol::{Action, ActionRoute, InputState, ProtocolError, TextRoutePreference};
+use waldo_protocol::{
+    Action, ActionRoute, ErrorCode, InputState, ProtocolError, TextRoutePreference,
+};
 
 /// Checks keyboard arguments independently of the compositor's keymap.
 pub fn validate_action_shape(action: &Action) -> Result<(), ProtocolError> {
@@ -108,15 +110,6 @@ pub struct ActiveLayout {
 /// keyboard action.
 pub type ActiveLayoutSource = Arc<dyn Fn() -> Result<ActiveLayout, ProtocolError> + Send + Sync>;
 
-/// Where the keymap in use came from.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum KeymapOrigin {
-    /// The seat's keyboard reported the compositor's keymap.
-    Compositor,
-    /// The operator's `XKB_DEFAULT_*` environment compiled to it.
-    XkbEnvironment,
-}
-
 /// Why the keyboard route is unavailable for this session, in words Query
 /// can disclose as the capability's limitation.
 #[derive(Clone, Debug, PartialEq)]
@@ -138,8 +131,6 @@ impl fmt::Display for KeyboardUnavailable {
 pub struct VirtualKeyboardExecutor {
     endpoints: DesktopEndpoints,
     active_layout: ActiveLayoutSource,
-    origin: KeymapOrigin,
-    layouts: Vec<String>,
     state: Mutex<Option<KeyboardState>>,
 }
 
@@ -151,28 +142,12 @@ impl VirtualKeyboardExecutor {
         endpoints: DesktopEndpoints,
         active_layout: ActiveLayoutSource,
     ) -> Result<Self, KeyboardUnavailable> {
-        let (state, origin) = KeyboardState::connect(&endpoints, &active_layout)?;
+        let state = KeyboardState::connect(&endpoints, &active_layout)?;
         Ok(Self {
             endpoints,
             active_layout,
-            origin,
-            layouts: state
-                .keymap
-                .layout_names()
-                .iter()
-                .map(|name| (*name).to_owned())
-                .collect(),
             state: Mutex::new(Some(state)),
         })
-    }
-
-    pub fn keymap_origin(&self) -> &KeymapOrigin {
-        &self.origin
-    }
-
-    /// The layout names the keymap defines, in group order.
-    pub fn layouts(&self) -> &[String] {
-        &self.layouts
     }
 
     fn with_state<T>(
@@ -186,12 +161,18 @@ impl VirtualKeyboardExecutor {
             ))
         })?;
         if guard.is_none() {
-            let (state, _) = KeyboardState::connect(&self.endpoints, &self.active_layout)
+            let state = KeyboardState::connect(&self.endpoints, &self.active_layout)
                 .map_err(|unavailable| ActionExecutionFailure::not_executed(unavailable.error))?;
             *guard = Some(state);
         }
         let result = operation(guard.as_mut().expect("keyboard state was initialised"));
-        if matches!(result, Err(ActionExecutionFailure::Indeterminate { .. })) {
+        // An interrupted batch leaves its held keys to lease cleanup,
+        // which can report any failure to release them.
+        if matches!(
+            &result,
+            Err(ActionExecutionFailure::Indeterminate { error, .. })
+                if error.code != ErrorCode::Cancelled
+        ) {
             guard.take();
         }
         result
@@ -210,41 +191,31 @@ impl VirtualKeyboardExecutor {
         check_target: impl Fn() -> Result<(), ActionExecutionFailure>,
         confirm: impl FnOnce() -> Result<(), ActionExecutionFailure>,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
-        if cancellation.is_cancelled() {
-            return Err(ActionExecutionFailure::not_executed(cancelled()));
-        }
+        let token = Some(cancellation);
+        let refuse = ActionExecutionFailure::not_executed;
+        let check_stopped = || check_cancellation(token).map_err(refuse);
+        check_stopped()?;
         self.with_state(|state| {
-            state
-                .refresh_keymap()
-                .map_err(ActionExecutionFailure::not_executed)?;
-            let layout = active_group(&self.active_layout, &state.keymap)
-                .map_err(ActionExecutionFailure::not_executed)?;
+            check_stopped()?;
+            state.refresh_keymap().map_err(refuse)?;
+            check_stopped()?;
+            let layout = active_group(&self.active_layout, &state.keymap).map_err(refuse)?;
             state.group = layout.index;
             let mut model = state.model.clone();
             model.set_group(layout.index);
-            let prepared = state.prepare(action).map_err(ActionExecutionFailure::not_executed)?;
-            let transitions = model.plan(prepared).map_err(ActionExecutionFailure::not_executed)?;
-            if cancellation.is_cancelled() {
-                return Err(ActionExecutionFailure::not_executed(cancelled()));
-            }
+            let prepared = state.prepare(action, cancellation).map_err(refuse)?;
+            let transitions = model.plan(prepared, token).map_err(refuse)?;
+            check_stopped()?;
             prepare()?;
-            if cancellation.is_cancelled() {
-                return Err(ActionExecutionFailure::not_executed(cancelled()));
-            }
+            check_stopped()?;
             check_target()?;
-            if cancellation.is_cancelled() {
-                return Err(ActionExecutionFailure::not_executed(cancelled()));
-            }
+            check_stopped()?;
             let current = (self.active_layout)().map_err(ActionExecutionFailure::not_executed)?;
-            if cancellation.is_cancelled() {
-                return Err(ActionExecutionFailure::not_executed(cancelled()));
-            }
+            check_stopped()?;
             let keymap_changed = state
                 .refresh_keymap()
                 .map_err(ActionExecutionFailure::not_executed)?;
-            if cancellation.is_cancelled() {
-                return Err(ActionExecutionFailure::not_executed(cancelled()));
-            }
+            check_stopped()?;
             if keymap_changed || current != layout {
                 return Err(ActionExecutionFailure::not_executed(
                     ProtocolError::backend_failure(
@@ -254,14 +225,9 @@ impl VirtualKeyboardExecutor {
                 ));
             }
             check_target()?;
-            if cancellation.is_cancelled() {
-                return Err(ActionExecutionFailure::not_executed(cancelled()));
-            }
+            check_stopped()?;
             confirm()?;
-            if cancellation.is_cancelled() {
-                return Err(ActionExecutionFailure::not_executed(cancelled()));
-            }
-            state.emit_plan(model, transitions)
+            state.emit_plan(model, &transitions, cancellation, KeyboardState::emit)
         })?;
         Ok(ActionRoute::VirtualKeyboard.into())
     }
@@ -317,23 +283,22 @@ impl KeyboardState {
     fn connect(
         endpoints: &DesktopEndpoints,
         active_layout: &ActiveLayoutSource,
-    ) -> Result<(Self, KeymapOrigin), KeyboardUnavailable> {
+    ) -> Result<Self, KeyboardUnavailable> {
         let (mut device, compositor_keymap) =
             Device::connect(endpoints).map_err(|error| KeyboardUnavailable {
                 limitation: format!("virtual keyboard is unavailable: {}", error.message),
                 error,
                 recheck_keymap: false,
             })?;
-        let (keymap, origin) = match compositor_keymap {
-            Some(text) => (
+        let keymap = match compositor_keymap {
+            Some(text) => {
                 compile_compositor_keymap(&text).map_err(|error| KeyboardUnavailable {
                     limitation: error.message.clone(),
                     error,
                     recheck_keymap: true,
-                })?,
-                KeymapOrigin::Compositor,
-            ),
-            None => (xkb_environment_keymap()?, KeymapOrigin::XkbEnvironment),
+                })?
+            }
+            None => xkb_environment_keymap()?,
         };
         device
             .upload_keymap(&keymap.text)
@@ -352,17 +317,14 @@ impl KeyboardState {
             keymap.locking_modifiers_by_keycode.clone(),
             group.index,
         );
-        Ok((
-            Self {
-                device,
-                keymap,
-                group: group.index,
-                model,
-                stale: None,
-                pending_upload: None,
-            },
-            origin,
-        ))
+        Ok(Self {
+            device,
+            keymap,
+            group: group.index,
+            model,
+            stale: None,
+            pending_upload: None,
+        })
     }
 
     /// Adopts a replacement keymap, returning whether it changed.
@@ -430,18 +392,41 @@ impl KeyboardState {
     fn emit_plan(
         &mut self,
         model: KeyboardModel,
-        transitions: Vec<KeyboardTransition>,
+        transitions: &[KeyboardTransition],
+        cancellation: &ExecutionToken,
+        mut emit: impl FnMut(&Self, KeyboardTransition),
     ) -> Result<(), ActionExecutionFailure> {
-        self.model = model;
-        for transition in transitions {
-            self.emit(transition);
+        if let Err(sent) =
+            emit_until_cancelled(transitions, cancellation, |event| emit(self, event))
+        {
+            if sent == 0 {
+                return Err(ActionExecutionFailure::not_executed(cancelled()));
+            }
+            // The Wayland backend can flush as its buffer fills. Treat the
+            // queued prefix as possibly delivered and record it for
+            // the lease's explicit release.
+            for &transition in &transitions[..sent] {
+                self.model.record_emitted(transition);
+            }
+            return Err(ActionExecutionFailure::indeterminate(
+                ActionRoute::VirtualKeyboard,
+                ProtocolError::cancelled(
+                    "the action batch was cancelled during virtual-keyboard dispatch",
+                ),
+            ));
         }
+        self.model = model;
         self.device.settle().map_err(|error| {
             ActionExecutionFailure::indeterminate(ActionRoute::VirtualKeyboard, error)
         })
     }
 
-    fn prepare(&self, action: &Action) -> Result<PreparedKeyboardAction, ProtocolError> {
+    fn prepare(
+        &self,
+        action: &Action,
+        cancellation: &ExecutionToken,
+    ) -> Result<PreparedKeyboardAction, ProtocolError> {
+        check_cancellation(Some(cancellation))?;
         match action {
             Action::Key { key, state } => Ok(PreparedKeyboardAction::Key {
                 keycode: self.resolve_key(key)?,
@@ -451,7 +436,10 @@ impl KeyboardState {
                 require_chord_keys(keys)?;
                 Ok(PreparedKeyboardAction::Chord(
                     keys.iter()
-                        .map(|key| self.resolve_key(key))
+                        .map(|key| {
+                            check_cancellation(Some(cancellation))?;
+                            self.resolve_key(key)
+                        })
                         .collect::<Result<Vec<_>, _>>()?,
                 ))
             }
@@ -464,6 +452,7 @@ impl KeyboardState {
                 Ok(PreparedKeyboardAction::Text(Self::resolve_text(
                     text,
                     self.group_table(),
+                    Some(cancellation),
                 )?))
             }
             _ => Err(ProtocolError::unsupported_capability(
@@ -487,11 +476,16 @@ impl KeyboardState {
             })
     }
 
-    fn resolve_text(text: &str, table: &GroupTable) -> Result<Vec<KeySequence>, ProtocolError> {
+    fn resolve_text(
+        text: &str,
+        table: &GroupTable,
+        cancellation: Option<&ExecutionToken>,
+    ) -> Result<Vec<KeySequence>, ProtocolError> {
         validate_text(text)?;
         let mut characters = text.chars().peekable();
         let mut sequences = Vec::with_capacity(text.chars().count());
         while let Some(mut character) = characters.next() {
+            check_cancellation(cancellation)?;
             if character == '\r' && characters.peek() == Some(&'\n') {
                 characters.next();
                 character = '\n';
@@ -530,10 +524,13 @@ impl KeyboardState {
         for keycode in self.model.held_keys() {
             let transitions = self
                 .model
-                .plan(PreparedKeyboardAction::Key {
-                    keycode,
-                    state: InputState::Released,
-                })
+                .plan(
+                    PreparedKeyboardAction::Key {
+                        keycode,
+                        state: InputState::Released,
+                    },
+                    None,
+                )
                 .expect("a key release never needs text modifiers");
             for transition in transitions {
                 self.emit(transition);
@@ -619,6 +616,31 @@ fn unsupported_layout(limitation: impl Into<String>) -> KeyboardUnavailable {
     }
 }
 
+/// Returns the number of transitions already queued if cancellation intervened.
+fn emit_until_cancelled(
+    transitions: &[KeyboardTransition],
+    cancellation: &ExecutionToken,
+    mut emit: impl FnMut(KeyboardTransition),
+) -> Result<(), usize> {
+    for (sent, &transition) in transitions.iter().enumerate() {
+        if cancellation.is_cancelled() {
+            return Err(sent);
+        }
+        emit(transition);
+    }
+    if cancellation.is_cancelled() {
+        return Err(transitions.len());
+    }
+    Ok(())
+}
+
+fn check_cancellation(cancellation: Option<&ExecutionToken>) -> Result<(), ProtocolError> {
+    if cancellation.is_some_and(ExecutionToken::is_cancelled) {
+        return Err(cancelled());
+    }
+    Ok(())
+}
+
 fn cancelled() -> ProtocolError {
     ProtocolError::cancelled("the action batch was cancelled before virtual-keyboard dispatch")
 }
@@ -669,8 +691,8 @@ mod text_limit_tests {
         let keymap = super::CompiledKeymap::from_names("evdev", "pc105", "us", "", None).unwrap();
         for character in ['\u{8}', '\u{1b}', '\u{7f}', '\u{85}'] {
             let text = format!("a{character}");
-            let error =
-                super::KeyboardState::resolve_text(&text, keymap.group(0).unwrap()).unwrap_err();
+            let error = super::KeyboardState::resolve_text(&text, keymap.group(0).unwrap(), None)
+                .unwrap_err();
             assert_eq!(error.code, waldo_protocol::ErrorCode::InvalidRequest);
             assert!(
                 error
@@ -702,11 +724,47 @@ mod release_tests {
     use std::time::Duration;
 
     #[test]
+    fn dispatch_stops_queuing_at_the_first_cancellation_checkpoint() {
+        let pressed = KeyboardTransition::Key {
+            keycode: 30,
+            state: InputState::Pressed,
+        };
+        let released = KeyboardTransition::Key {
+            keycode: 30,
+            state: InputState::Released,
+        };
+        let transitions = [pressed, released];
+        for stop_after in 0..=transitions.len() {
+            let mut controller = waldo_controller::Controller::new(Duration::from_secs(30));
+            let connection = controller.connect();
+            let authority = controller
+                .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
+                .unwrap();
+            let token = authority.cancellation();
+            if stop_after == 0 {
+                token.cancel();
+            }
+            let mut queued = Vec::new();
+            let result = emit_until_cancelled(&transitions, token, |transition| {
+                queued.push(transition);
+                if queued.len() == stop_after {
+                    token.cancel();
+                }
+            });
+            assert_eq!(result, Err(stop_after));
+            assert_eq!(queued, transitions[..stop_after]);
+        }
+    }
+
+    #[test]
     #[ignore = "requires a live Niri session"]
     fn live_dispatch_honours_refusal_and_recovers_the_keymap() {
         let layout = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let endpoints = DesktopEndpoints::from_process_environment();
+        let (_, compositor_keymap) = Device::connect(&endpoints).unwrap();
+        let compositor_keymap = compositor_keymap.expect("the live seat reports a keymap");
         let executor = VirtualKeyboardExecutor::initialise(
-            DesktopEndpoints::from_process_environment(),
+            endpoints,
             Arc::new({
                 let layout = Arc::clone(&layout);
                 move || {
@@ -767,6 +825,7 @@ mod release_tests {
                 ))
             })
             .unwrap();
+        assert_eq!(original, compositor_keymap);
         let replacement = ["us,de", "de,us"]
             .into_iter()
             .map(|layouts| {
@@ -868,6 +927,43 @@ mod release_tests {
                 authority.cancellation(),
             )
             .unwrap();
+        let cancellation = authority.cancellation();
+        let mut cleanup = None;
+        let interrupted_key = 30;
+        let failure = executor
+            .with_state(|state| {
+                let mut model = state.model.clone();
+                let transitions = model
+                    .plan(PreparedKeyboardAction::Chord(vec![interrupted_key]), None)
+                    .unwrap();
+                state.emit_plan(model, &transitions, cancellation, |state, event| {
+                    state.emit(event);
+                    if matches!(
+                        event,
+                        KeyboardTransition::Key {
+                            state: InputState::Pressed,
+                            ..
+                        }
+                    ) {
+                        cleanup = Some(
+                            controller
+                                .begin_session_cleanup(controller.live_desktop(), connection)
+                                .unwrap(),
+                        );
+                    }
+                })
+            })
+            .unwrap_err();
+        assert!(matches!(
+            failure,
+            ActionExecutionFailure::Indeterminate { error, .. }
+                if error.code == waldo_protocol::ErrorCode::Cancelled
+        ));
+        let state = executor.state.lock().unwrap();
+        let held = state.as_ref().expect("keyboard retained for lease cleanup");
+        assert!(held.model.held_keys().contains(&interrupted_key));
+        assert!(held.model.has_active_modifiers());
+        drop(state);
         // Shut down only this client's transport. The kernel, rather than a
         // mock result, makes flushing the queued key releases fail.
         executor
@@ -883,6 +979,7 @@ mod release_tests {
             limitation.contains("keys may still be held") && limitation.contains("flush"),
             "{limitation}"
         );
+        controller.end_lease(cleanup.expect("cancellation granted lease cleanup"));
         eprintln!("explicit cleanup reported: {limitation}");
     }
 }

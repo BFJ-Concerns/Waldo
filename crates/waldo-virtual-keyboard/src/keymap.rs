@@ -268,13 +268,6 @@ impl CompiledKeymap {
     pub(crate) fn group(&self, index: u32) -> Option<&GroupTable> {
         self.groups.get(index as usize)
     }
-
-    pub(crate) fn layout_names(&self) -> Vec<&str> {
-        self.groups
-            .iter()
-            .map(|group| group.name.as_str())
-            .collect()
-    }
 }
 
 /// Adds only one-dead-key compositions of strokes this group can emit.
@@ -496,7 +489,8 @@ pub(crate) mod tests {
     #[test]
     fn each_group_of_a_multi_layout_keymap_has_its_own_tables() {
         let keymap = keymap("gb,us");
-        assert_eq!(keymap.layout_names(), vec!["English (UK)", "English (US)"]);
+        assert_eq!(keymap.group(0).unwrap().name, "English (UK)");
+        assert_eq!(keymap.group(1).unwrap().name, "English (US)");
         let gb_quote = sequence(&keymap, 0, '"').unwrap();
         let us_quote = sequence(&keymap, 1, '"').unwrap();
         assert_ne!(gb_quote[0].keycode, us_quote[0].keycode);
