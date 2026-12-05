@@ -50,6 +50,30 @@ pub struct PreflightSummary {
     pub finalisation_blockers: Vec<String>,
 }
 
+impl PreflightSummary {
+    pub(crate) fn cleanup_failures(&self) -> Vec<String> {
+        let mut failures = self
+            .toolkits
+            .iter()
+            .filter(|toolkit| !toolkit.cleanup_complete)
+            .map(|toolkit| {
+                format!(
+                    "{:?}: {}",
+                    toolkit.toolkit,
+                    toolkit
+                        .limitation
+                        .as_deref()
+                        .unwrap_or("fixture cleanup was not confirmed")
+                )
+            })
+            .collect::<Vec<_>>();
+        if !self.scratch_removed {
+            failures.push("preflight scratch directory was not removed".to_owned());
+        }
+        failures
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolkitPreflight {
@@ -264,52 +288,68 @@ fn preflight_fixture(
         }
     };
 
-    match wait_for_state(&state, Duration::from_secs(8)) {
-        Ok(fixture_state) => {
-            let expected = descriptor
-                .as_ref()
-                .expect("validated descriptor is present");
-            fixture_state.validate()?;
-            if &fixture_state.descriptor != expected {
-                result.limitation =
-                    Some("live fixture descriptor differs from API probe".to_owned());
-            } else if fixture_state.ready {
-                result.runtime_backend = Some(fixture_state.runtime_backend.clone());
-                result.final_consumer_ready = true;
-                let title = &fixture_state.descriptor.title;
-                match wait_for_window(|| niri_window_client(title)) {
-                    Ok(client) => {
-                        result.compositor_window_seen = client.is_some();
-                        result.window_owned_by_fixture = client
-                            .flatten()
-                            .and_then(|pid| process_descends_from(pid, child.0.id()));
-                    }
-                    Err(error) => {
-                        result.limitation = Some(format!("Niri window probe failed: {error}"));
-                    }
-                }
-                if spec.display_route == DisplayRoute::Xwayland {
-                    match wait_for_window(|| x11_window_seen(title).map(|seen| seen.then_some(())))
-                    {
-                        Ok(seen) => result.x11_root_window_seen = Some(seen.is_some()),
+    let probe = (|| -> Result<(), Box<dyn std::error::Error>> {
+        match wait_for_state(&state, Duration::from_secs(8)) {
+            Ok(fixture_state) => {
+                let expected = descriptor
+                    .as_ref()
+                    .expect("validated descriptor is present");
+                fixture_state.validate()?;
+                if &fixture_state.descriptor != expected {
+                    result.limitation =
+                        Some("live fixture descriptor differs from API probe".to_owned());
+                } else if fixture_state.ready {
+                    result.runtime_backend = Some(fixture_state.runtime_backend.clone());
+                    result.final_consumer_ready = true;
+                    let title = &fixture_state.descriptor.title;
+                    match wait_for_window(|| niri_window_client(title)) {
+                        Ok(client) => {
+                            result.compositor_window_seen = client.is_some();
+                            result.window_owned_by_fixture = client
+                                .flatten()
+                                .and_then(|pid| process_descends_from(pid, child.0.id()));
+                        }
                         Err(error) => {
-                            result.limitation = Some(format!("X11 window probe failed: {error}"));
+                            result.limitation = Some(format!("Niri window probe failed: {error}"));
                         }
                     }
+                    if spec.display_route == DisplayRoute::Xwayland {
+                        match wait_for_window(|| {
+                            x11_window_seen(title).map(|seen| seen.then_some(()))
+                        }) {
+                            Ok(seen) => result.x11_root_window_seen = Some(seen.is_some()),
+                            Err(error) => {
+                                result.limitation =
+                                    Some(format!("X11 window probe failed: {error}"));
+                            }
+                        }
+                    }
+                    evidence.write_json(format!("{evidence_prefix}/state.json"), &fixture_state)?;
+                    result
+                        .evidence
+                        .push(format!("{evidence_prefix}/state.json"));
                 }
-                evidence.write_json(format!("{evidence_prefix}/state.json"), &fixture_state)?;
-                result
-                    .evidence
-                    .push(format!("{evidence_prefix}/state.json"));
             }
+            Err(error) => result.limitation = Some(error),
         }
-        Err(error) => result.limitation = Some(error),
+
+        Ok(())
+    })();
+    if let Err(error) = probe {
+        record_limitation(&mut result, format!("fixture inspection failed: {error}"));
     }
 
-    let cleanup = (|| -> Result<_, Box<dyn std::error::Error>> {
-        scratch.write_json(&control_relative, &json!({"sequence": 1, "action": "quit"}))?;
-        finish_fixture(&mut child, Duration::from_secs(3)).map_err(Into::into)
-    })();
+    let cleanup = scratch
+        .write_json(&control_relative, &json!({"sequence": 1, "action": "quit"}))
+        .map_err(|error| -> Box<dyn std::error::Error> { error.into() });
+    let cleanup = match cleanup {
+        Ok(_) => finish_fixture(&mut child, Duration::from_secs(3)).map_err(Into::into),
+        Err(error) => {
+            crate::outside_in::after_checks(Err(error), "terminating the preflight fixture", || {
+                child.terminate_checked().map_err(Into::into)
+            })
+        }
+    };
     result.cleanup_complete = cleanup.is_ok();
     match cleanup {
         Ok(Some(problem)) => record_limitation(&mut result, problem),
@@ -985,10 +1025,6 @@ fn environment_evidence() -> serde_json::Value {
         "DISPLAY",
         "NIRI_SOCKET",
         "DBUS_SESSION_BUS_ADDRESS",
-        "WALDO_VERIFICATION_SAFE_HOTPLUG",
-        "WALDO_VERIFICATION_CLIPBOARD_MANAGER",
-        "WALDO_VERIFICATION_ATSPI_FOCUS_FIXTURE",
-        "WALDO_VERIFICATION_DISPOSABLE_SESSION",
     ];
     let values = names
         .into_iter()

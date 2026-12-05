@@ -64,6 +64,7 @@ pub struct FinalCampaignSummary {
     legacy_circuits_skipped: bool,
     controller_runtime_removed: bool,
     fixture_processes_removed: bool,
+    preflight_cleanup_failures: Vec<String>,
     privacy_scan: PrivacyScan,
     sensitive_payloads_retained: bool,
     pub(crate) failed: bool,
@@ -258,7 +259,6 @@ struct FixtureSegmentEvidence {
     receipts_complete: bool,
     window_focused: bool,
     workspace_focused: bool,
-    fixture_process_removed: bool,
 }
 
 pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error::Error>> {
@@ -301,7 +301,11 @@ pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error:
     };
     let mut harness = RuntimeHarness::start_prepared(&runtime_options, evidence)?;
     cells.push(run_cli_binary(&options.cli, &harness)?);
-    let mut fixture_processes_removed = true;
+    let preflight_cleanup_failures = admission.cleanup_failures();
+    let mut fixture_processes_removed = admission
+        .toolkits
+        .iter()
+        .all(|toolkit| toolkit.cleanup_complete);
 
     for (index, spec) in SPECS.into_iter().enumerate() {
         let preflight = admission
@@ -314,9 +318,14 @@ pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error:
             continue;
         }
 
-        match run_fixture_segment(&options, &mut harness, spec, index as u64) {
+        match run_fixture_segment(
+            &options,
+            &mut harness,
+            spec,
+            index as u64,
+            &mut fixture_processes_removed,
+        ) {
             Ok(segment) => {
-                fixture_processes_removed &= segment.fixture_process_removed;
                 let passed = segment.state.counters.pointer_moves >= 4
                     && segment.state.counters.pointer_presses >= 3
                     && segment.state.counters.pointer_releases >= 3
@@ -409,6 +418,7 @@ pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error:
         || !identity.source_tree_clean
         || !controller_runtime_removed
         || !fixture_processes_removed
+        || !preflight_cleanup_failures.is_empty()
         || !privacy_scan.leaks.is_empty();
     let summary = FinalCampaignSummary {
         evidence_maturity: EvidenceMaturity::Final,
@@ -423,6 +433,7 @@ pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error:
         legacy_circuits_skipped: options.skip_legacy,
         controller_runtime_removed,
         fixture_processes_removed,
+        preflight_cleanup_failures,
         sensitive_payloads_retained: !privacy_scan.leaks.is_empty(),
         privacy_scan,
         failed,
@@ -448,11 +459,12 @@ impl FinalCampaignSummary {
             problems.push("the controller's runtime was not removed");
         }
         if !self.fixture_processes_removed {
-            problems.push("a fixture process outlived its phase");
+            problems.push("fixture process removal was not confirmed");
         }
         if self.sensitive_payloads_retained {
             problems.push("the evidence retained a private payload");
         }
+        problems.extend(self.preflight_cleanup_failures.iter().map(String::as_str));
         let mut text = verdict(&self.coverage, self.failed, &problems);
         text.push_str(&format!(
             "Evidence: {}\n",
@@ -648,11 +660,25 @@ fn run_fixture_segment(
     harness: &mut RuntimeHarness,
     spec: FixtureSpec,
     offset: u64,
+    fixture_processes_removed: &mut bool,
 ) -> Result<FixtureSegmentEvidence, Box<dyn std::error::Error>> {
     let seed = options.seed.wrapping_add(0x1000 + offset);
     let paths = fixture_paths(harness.scratch(), "toolkit", spec.name)?;
     let mut fixture = launch_fixture(options, spec, seed, &paths, harness.evidence(), "toolkit")?;
-    let fixture_pid = fixture.0.id();
+    let checks = run_fixture_checks(harness, spec, seed, &paths);
+    crate::outside_in::after_checks(checks, "terminating the toolkit fixture", || {
+        let termination = fixture.terminate_checked();
+        *fixture_processes_removed &= termination.is_ok();
+        termination.map_err(Into::into)
+    })
+}
+
+fn run_fixture_checks(
+    harness: &mut RuntimeHarness,
+    spec: FixtureSpec,
+    seed: u64,
+    paths: &FixturePaths,
+) -> Result<FixtureSegmentEvidence, Box<dyn std::error::Error>> {
     let initial = wait_for_fixture_state(&paths.state, |state| state.ready)?;
     focus_niri_window(&initial.descriptor.title)?;
     let directory = harness
@@ -666,7 +692,7 @@ fn run_fixture_segment(
         &initial.descriptor.title,
         &directory,
         seed,
-        &paths,
+        paths,
     )?;
     let marker = format!("{}-{:04x}", spec.name, seed & 0xffff);
     let request = json!({
@@ -721,7 +747,7 @@ fn run_fixture_segment(
                 || (state.counters.horizontal_scrolls >= 1 && state.counters.vertical_scrolls >= 1))
     })
     .or_else(|error| {
-        retain_failed_fixture_oracle(harness.evidence(), spec.name, &paths, &error.to_string())?;
+        retain_failed_fixture_oracle(harness.evidence(), spec.name, paths, &error.to_string())?;
         Err(error)
     })?;
     let events = complete_fixture_events(&fs::read_to_string(&paths.events)?)?;
@@ -732,8 +758,6 @@ fn run_fixture_segment(
         .evidence()
         .write_json(format!("toolkits/{}/events.json", spec.name), &events)?;
     let (window_focused, workspace_focused) = final_compositor_state(window_id, workspace_id)?;
-    fixture.terminate_checked()?;
-    let fixture_process_removed = !Path::new("/proc").join(fixture_pid.to_string()).exists();
     Ok(FixtureSegmentEvidence {
         state,
         event_count: events.len(),
@@ -744,7 +768,6 @@ fn run_fixture_segment(
             && receipts_executed_in_order(&workspace_response, 1),
         window_focused,
         workspace_focused,
-        fixture_process_removed,
     })
 }
 
@@ -1733,7 +1756,34 @@ mod corpus_tests {
             let entry = entry.unwrap();
             fs::copy(entry.path(), corpus.path().join(entry.file_name())).unwrap();
         }
-        let (identity, _) = load_saved_corpus(corpus.path()).unwrap();
+        let (identity, template) = load_saved_corpus(corpus.path()).unwrap();
+        let mut observation =
+            ToolObservation::of_image(image::RgbaImage::new(1, 1), (0.0, 0.0), (1.0, 1.0));
+        observation.source = json!({"type": "output", "output_id": "TEST"});
+        let targets = LogicalTargets {
+            centre: (21.0, 22.0),
+            boundary_a: (11.0, 12.0),
+            boundary_b: (13.0, 14.0),
+            entry: (51.0, 52.0),
+            drag_from: (31.0, 32.0),
+            drag_to: (41.0, 42.0),
+            surface_origin: (0.0, 0.0),
+            surface_scale: (1.0, 1.0),
+        };
+        let request =
+            serde_json::to_value(template.request(&observation, targets, 1234).unwrap()).unwrap();
+        assert_eq!(request["observation_id"], json!(1));
+        assert_eq!(request["actions"][0]["from"], json!({"x": 31.0, "y": 32.0}));
+        assert_eq!(
+            request["actions"][1]["position"],
+            json!({"x": 51.0, "y": 52.0})
+        );
+        assert_eq!(
+            request["actions"][2]["position"],
+            json!({"x": 11.0, "y": 12.0})
+        );
+        assert_eq!(request["actions"][4]["predicate"]["pid"], json!(1234));
+        assert_eq!(request["actions"][5]["source"], observation.source);
         assert_eq!(identity.documents.len(), CORPUS_ACT_DOCUMENTS.len() + 1);
         let manifest_path = corpus.path().join("manifest.json");
         let manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
@@ -1746,6 +1796,9 @@ mod corpus_tests {
         };
 
         let mut invalid = manifest.clone();
+        invalid["schema_major"] = json!(waldo_protocol::SCHEMA_MAJOR_VERSION + 1);
+        check("manifest.json", &invalid, "not the settled");
+        let mut invalid = manifest.clone();
         invalid["documents"].as_array_mut().unwrap().pop();
         check("manifest.json", &invalid, "is missing requests");
         let mut invalid = manifest.clone();
@@ -1755,6 +1808,27 @@ mod corpus_tests {
         invalid["documents"][0]["file"] = "../pointer.json".into();
         check("manifest.json", &invalid, "invalid file name");
         corpus.write_json("manifest.json", &manifest).unwrap();
+
+        let observe = corpus.path().join("observe.json");
+        let original = fs::read(&observe).unwrap();
+        check(
+            "observe.json",
+            &json!({"source": {"type": "bad-source"}}),
+            "invalid saved request",
+        );
+        fs::remove_file(&observe).unwrap();
+        let target = corpus.path().join("external-observe.json");
+        fs::write(&target, &original).unwrap();
+        std::os::unix::fs::symlink(&target, &observe).unwrap();
+        let error = load_saved_corpus(corpus.path()).err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("observe.json is not a regular file"),
+            "{error}"
+        );
+        fs::remove_file(&observe).unwrap();
+        fs::write(&observe, original).unwrap();
 
         let template_path = corpus.path().join("coherent-act.json");
         let template: Value = serde_json::from_slice(&fs::read(&template_path).unwrap()).unwrap();
@@ -1901,7 +1975,7 @@ mod targeting_tests {
     }
 
     #[test]
-    fn a_missing_move_alone_fails_the_coherent_act() {
+    fn a_missing_move_or_unconfirmed_cleanup_fails_the_coherent_act() {
         let mut evidence = CoherentActEvidence {
             saved_document: String::new(),
             saved_document_sha256: String::new(),
@@ -1920,6 +1994,8 @@ mod targeting_tests {
         assert!(!coherent_act_verdict(&evidence));
         evidence.pointer_move_distinctive = true;
         assert!(coherent_act_verdict(&evidence));
+        evidence.fixture_process_removed = false;
+        assert!(!coherent_act_verdict(&evidence));
     }
 
     #[test]

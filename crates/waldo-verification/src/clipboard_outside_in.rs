@@ -17,8 +17,8 @@ use waldo_verification::{PrivacyScan, scan_private_root};
 
 use crate::outside_in::{
     McpClient, Options, RuntimeHarness, accessibility_action, accessibility_handle_with_role,
-    check_stop_response, focused_output, observe_accessibility, observe_accessibility_transient,
-    observe_without_accessibility, require_stop, write_json,
+    after_checks, check_stop_response, focused_output, observe_accessibility,
+    observe_accessibility_transient, observe_without_accessibility, require_stop, write_json,
 };
 
 const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
@@ -114,6 +114,8 @@ struct CleanupEvidence {
 struct KeepEvidence {
     exact_before_cleanup: bool,
     exact_after_cleanup: bool,
+    cleanup_error: Option<String>,
+    original_inventory_restored: bool,
     repeated_keep_failed_without_mutation: bool,
     restore_after_keep_failed_without_mutation: bool,
 }
@@ -257,21 +259,6 @@ fn restore_pending<T: Clone>(
         *pending = None;
     }
     Ok(())
-}
-
-/// Run cleanup even when a check fails, retaining both errors when needed.
-fn after_checks<T>(
-    checks: Result<T, Box<dyn std::error::Error>>,
-    operation: &str,
-    cleanup: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
-) -> Result<T, Box<dyn std::error::Error>> {
-    match (checks, cleanup()) {
-        (Ok(value), Ok(())) => Ok(value),
-        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
-        (Err(error), Err(cleanup)) => {
-            Err(format!("{error}; {operation} also failed: {cleanup}").into())
-        }
-    }
 }
 
 fn run_recoverable(
@@ -847,14 +834,22 @@ fn run_recoverable(
     )?;
     let restore_after_keep_failed_without_mutation = first_status(&restore_after_keep) == "failed"
         && clipboard_inventory(&seat)? == keep_expected;
-    require_stop(&mut harness.mcp).map_err(|error| format!("Keep cleanup: {error}"))?;
-    wait_for_clipboard(&seat, &keep_expected)
-        .map_err(|error| format!("checking the kept clipboard after Stop: {error}"))?;
-    write_stage(&options.evidence_directory, "keep_cleanup_verified")?;
+    let keep_cleanup: Result<(), Box<dyn std::error::Error>> = require_stop(&mut harness.mcp)
+        .map_err(|error| format!("Keep cleanup: {error}").into())
+        .and_then(|()| {
+            wait_for_clipboard(&seat, &keep_expected)
+                .map_err(|error| format!("checking the kept clipboard after Stop: {error}").into())
+        });
+    if keep_cleanup.is_ok() {
+        write_stage(&options.evidence_directory, "keep_cleanup_verified")?;
+    }
 
-    recovery.restore()?;
-    wait_for_clipboard(&seat, &before)?;
-    recovery.discharge();
+    let restoration = recovery
+        .restore()
+        .and_then(|()| wait_for_clipboard(&seat, &before));
+    if restoration.is_ok() {
+        recovery.discharge();
+    }
 
     fixture.0.kill()?;
     fixture.0.wait()?;
@@ -915,7 +910,9 @@ fn run_recoverable(
         },
         keep: KeepEvidence {
             exact_before_cleanup: exact_before_keep_cleanup,
-            exact_after_cleanup: true,
+            exact_after_cleanup: keep_cleanup.is_ok(),
+            cleanup_error: keep_cleanup.as_ref().err().map(ToString::to_string),
+            original_inventory_restored: restoration.is_ok(),
             repeated_keep_failed_without_mutation,
             restore_after_keep_failed_without_mutation,
         },
@@ -928,6 +925,11 @@ fn run_recoverable(
     write_json(
         options.evidence_directory.join("privacy-scan.json"),
         &privacy_scan,
+    )?;
+    after_checks(
+        keep_cleanup,
+        "checking the original clipboard inventory",
+        || restoration,
     )?;
     if !summary.atomic_offer.requested_order_preserved
         || !summary.atomic_offer.invalid_mime_refused_without_mutation

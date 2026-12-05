@@ -69,9 +69,15 @@ fn validate_record_checks_relative_evidence_files_and_digests() {
     let root = PrivateRoot::create_scratch("validate-record").unwrap();
     let mut record = valid_record();
     record.evidence[0].location = "topology.json".to_owned();
-    record.evidence[0].digest = Some(digest(
+    record.evidence[0].digest = None;
+    let mut journal = record.evidence[0].clone();
+    journal.id = "events".to_owned();
+    journal.location = "events.json".to_owned();
+    journal.digest = Some(digest(
         "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855",
     ));
+    record.evidence.push(journal);
+    fs::write(root.path().join("topology.json"), "").unwrap();
     let run = |record: &RunRecord| {
         let record_path = root.write_json("record.json", record).unwrap();
         Command::new(env!("CARGO_BIN_EXE_waldo-verification"))
@@ -80,7 +86,7 @@ fn validate_record_checks_relative_evidence_files_and_digests() {
             .output()
             .unwrap()
     };
-    let path = root.path().join("topology.json");
+    let path = root.path().join("events.json");
     fs::write(&path, "").unwrap();
     let result = run(&record);
     assert!(result.status.success(), "{:?}", result);
@@ -89,12 +95,12 @@ fn validate_record_checks_relative_evidence_files_and_digests() {
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("has SHA-256"));
 
-    record.evidence[0].digest = None;
+    record.evidence[1].digest = None;
     assert!(run(&record).status.success());
     fs::remove_file(&path).unwrap();
     let result = run(&record);
     assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("topology.json"));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("events.json"));
     fs::create_dir(&path).unwrap();
     let result = run(&record);
     assert!(!result.status.success());
