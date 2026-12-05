@@ -372,9 +372,11 @@ enum PreparedClaim {
 
 impl PreparedClaim {
     /// Asks the compositor to make the source the clipboard, and returns
-    /// the source for keeping alive. The compositor has not answered yet:
-    /// the clipboard is the source's once a roundtrip confirms the request
-    /// and the device is still live.
+    /// the source for keeping alive. The compositor has not answered yet.
+    /// A roundtrip after this shows the request was received and the device
+    /// is still live, not that the source still owns the clipboard: another
+    /// owner may have replaced it since, which the source's cancellation
+    /// records.
     fn claim(self) -> ClipboardSource {
         match self {
             Self::Ext { device, source } => {
