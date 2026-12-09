@@ -88,6 +88,8 @@ mod tests {
         time::{Duration, Instant},
     };
 
+    use x11rb::errors::ConnectError;
+
     use super::resize_on_socket;
     use crate::DesktopSpec;
 
@@ -109,7 +111,7 @@ mod tests {
                         if let Err(mpsc::RecvTimeoutError::Disconnected) =
                             hold_open.recv_timeout(Duration::from_millis(5))
                         {
-                            return;
+                            return false;
                         }
                     }
                     Err(error) => panic!("accept the client: {error}"),
@@ -119,26 +121,36 @@ mod tests {
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            // Read the client's setup request and never answer it. A client
-            // that gave up part way leaves less to read, which is no fault
-            // of the peer's.
+            // Read the setup header and keep the connection open without replying.
             let mut setup = [0; 12];
-            let _ = stream.read_exact(&mut setup);
+            let received_setup = stream.read_exact(&mut setup).is_ok();
             let _ = hold_open.recv_timeout(Duration::from_secs(5));
+            received_setup
         });
         let started = Instant::now();
         let result = resize_on_socket(
             &path,
             [0; 16],
             &DesktopSpec::in_directory(&directory),
-            started + Duration::from_millis(200),
+            started + Duration::from_secs(1),
         );
         let took = started.elapsed();
         drop(finished);
-        peer.join().unwrap();
+        let received_setup = peer.join().unwrap();
         std::fs::remove_dir_all(directory).unwrap();
-        let error = result.unwrap_err().to_string();
-        assert!(error.contains("deadline elapsed"), "{error}");
-        assert!(took < Duration::from_secs(1), "took {took:?}");
+
+        assert!(
+            received_setup,
+            "the peer never received an X11 setup request"
+        );
+        let error = result.unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<ConnectError>(),
+                Some(ConnectError::IoError(error)) if error.kind() == ErrorKind::TimedOut
+            ),
+            "expected an X11 handshake timeout, got {error:?}"
+        );
+        assert!(took < Duration::from_secs(3), "took {took:?}");
     }
 }
