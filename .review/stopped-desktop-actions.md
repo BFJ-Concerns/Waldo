@@ -1,6 +1,6 @@
 ---
 title: Stopped Desktop Actions
-relevance: Changes to desktop actions or their backends that make more than one change to the desktop or check an action's cancellation token, and changes to what cancels a running action or to how a lease's cleanup runs
+relevance: Changes to desktop actions or their backends that make more than one change to the desktop or check an action's cancellation token, and changes to what cancels a running action, to how Acts queued behind it are withdrawn, or to how a lease's cleanup runs
 ---
 Whether a desktop action that stops partway leaves the desktop in a state
 the next request, and the operator, can trust.
@@ -33,8 +33,14 @@ cleanup at the end of the lease will find it.
   out or leaves it recorded for the lease's cleanup to release, and
   reports as indeterminate a change it may have made and did not put
   back.
-- Waldo records a change to the desktop before making it, so the
-  cleanup at the end of the lease knows what to release.
+- By the time an action returns, every change it may have made to the
+  desktop is accounted for: undone, or recorded where the lease's cleanup
+  reads it. Recording may follow the change, as when a backend emits
+  input and, on finding the token cancelled, records exactly what it had
+  emitted before returning; what matters is that nothing the action may
+  have changed is missing from the record once it has returned.
+- A Stop withdraws the Acts queued behind the one it overtakes, answering
+  each as cancelled, so none starts after the Stop has returned.
 - What an interrupted action leaves behind is put back at the end of its
   lease: held input released, virtual devices torn down, preserved state
   restored, through the one release path that takes the cleanup the
@@ -59,10 +65,9 @@ both.
 
 The forms it takes:
 
-- The desktop changed before Waldo recorded the change, with a check
-  between the two. A key that goes down before the record that the
-  lease's cleanup reads is made stays down when the action stops in
-  between.
+- An action that returns with a change it may have made neither undone
+  nor recorded. A key that may have gone down but is missing from the
+  record that the lease's cleanup reads stays down after the lease ends.
 - An early return that skips the undo the completed path performs and
   leaves nothing for the lease's cleanup to find, such as a check after
   the clipboard is replaced that returns without putting it back or
@@ -74,6 +79,8 @@ The forms it takes:
   that nothing owns.
 - A new way to cancel a running action, or to end its lease, that does
   not go through the cleanup the controller grants for that lease.
+- A change to how requests queue behind a running Act that lets an Act
+  queued before a Stop start after the Stop has returned.
 
 The only reliable evidence that an action at risk is safe is a
 deterministic test that cancels the token at the check in question, for
@@ -104,6 +111,8 @@ repeats the change. The same faults on a private desktop are confined to
 it and end with it.
 
 A Stop, a lost connection, a handover and a restart of the controller
-are ordinary events for this service, so an action that stops partway is
-not a rare one. What decides the weight is whether the leftover state can
-escape the action and who has to deal with it.
+are ordinary events for this service, but they leave an action partway
+only when they arrive while it runs, at a point after some of its changes
+have landed. Weigh a finding by how readily normal use reaches that
+point, whether the leftover state can escape the action, and who has to
+deal with it.

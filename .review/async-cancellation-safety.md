@@ -75,8 +75,10 @@ deterministic test that drops the future at the point in question and
 asserts what is left. An operation at risk with no such test is a
 finding, and a fix that arrives without one has not been shown to work.
 For a stream, poll the future once so that it is left pending at the
-chosen `.await`, trigger the stop, then assert on what the peer receives:
-partial bytes followed by the end of the stream, never a later frame.
+chosen `.await`, trigger the stop, then assert on what the peer sees. A
+reply cut off partway shows as partial bytes followed by the end of the
+stream, never a later frame; a read cut off partway shows as the
+connection ending with no reply to the request that was being read.
 Such a test proves the stream and says nothing about the desktop; a claim
 about desktop state needs a test that asserts on the desktop, or on a
 fake backend's record of it.
@@ -103,6 +105,8 @@ next driver, or a desktop is released while work on it still runs. A
 desynchronised stream costs the connection it happens on.
 
 A Stop, a lost connection and a restart of the controller are ordinary
-events for this service, so a path that drops a future partway is not a
-rare one. What decides the weight is whether the leftover state can
-escape the operation and who has to deal with it.
+events for this service, but most of the paths they take quiesce or join
+running work rather than drop it. A future is dropped partway only where
+a race or a timeout can win while it is between changes. Weigh a finding
+by how readily normal use reaches that point, whether the leftover state
+can escape the operation, and who has to deal with it.
