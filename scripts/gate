@@ -386,19 +386,27 @@ missing_programs() {
 
 # Print what is missing. A failed probe is a gate error.
 private_desktop_manager_prerequisites() {
-    local names
-    if [[ ! -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus" ]]; then
-        printf 'systemd user bus socket unavailable'
-        return 0
-    fi
-    if ! names=$(env -u DBUS_SESSION_BUS_ADDRESS busctl --user --timeout=10s call \
-        org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ListNames); then
-        printf 'Could not inspect the systemd user bus.\n' >&2
+    local names missing tries deadline=$((SECONDS + 10))
+    # A manager that has just been started takes a moment to open its bus
+    # and to take its name there.
+    for (( tries = 20; ; tries-- )); do
+        names=
+        missing=
+        if [[ ! -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus" ]]; then
+            missing='systemd user bus socket unavailable'
+        elif names=$(env -u DBUS_SESSION_BUS_ADDRESS busctl --user --timeout=10s call \
+            org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ListNames 2>&1); then
+            [[ "$names" != *'"org.freedesktop.systemd1"'* ]] || return 0
+            missing='systemd user manager unavailable'
+        fi
+        (( tries > 1 && SECONDS < deadline )) || break
+        sleep 0.25
+    done
+    if [[ -z "$missing" ]]; then
+        printf '%s\nCould not inspect the systemd user bus.\n' "$names" >&2
         return 1
     fi
-    if [[ "$names" != *'"org.freedesktop.systemd1"'* ]]; then
-        printf 'systemd user manager unavailable'
-    fi
+    printf '%s' "$missing"
 }
 
 private_desktop_bus_prerequisites() (

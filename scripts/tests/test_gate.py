@@ -37,17 +37,19 @@ LIVE = tests_run_by("test_live_session")
 class GateAccountTests(unittest.TestCase):
     """A full run, on a machine with none of the desktop prerequisites."""
 
-    def run_gate(self, ignored, *args, workspace_status=0, fails="", hangs="", **variables):
+    def run_gate(self, ignored, *args, workspace_status=0, fails="", hangs="",
+                 commands=None, **variables):
         """Run the gate with a cargo whose command holding `fails` fails, and
-        interrupt it at the one holding `hangs`."""
+        interrupt it at the one holding `hangs`. `commands` adds others by
+        name, each the body of a shell script."""
         with tempfile.TemporaryDirectory() as directory:
-            commands = Path(directory)
-            cargo = commands / "cargo"
+            programs = Path(directory)
+            cargo = programs / "cargo"
             cargo.write_text("""#!/usr/bin/env bash
 if [[ -n "$FAILS" && " $* " == *" $FAILS "* ]]; then exit 1; fi
 if [[ -n "$HANGS" && " $* " == *" $HANGS "* ]]; then 
     : >"$REACHED"
-    while [[ -e "$REACHED" ]]; do sleep 0.05; done
+    while [[ -e "$REACHED" ]]; do command -p sleep 0.05; done
     exit 1
 fi
 case "$1 $2" in
@@ -56,12 +58,15 @@ case "$1 $2" in
 esac
 """)
             for name in ("systemd-analyze", "test-python", "niri"):
-                (commands / name).write_text("#!/bin/sh\n")
-            for script in commands.iterdir():
+                (programs / name).write_text("#!/bin/sh\n")
+            # Without a user bus, the gate asks for one again after each pause.
+            for name, body in ({"sleep": ""} | (commands or {})).items():
+                (programs / name).write_text(f"#!/bin/sh\n{body}\n")
+            for script in programs.iterdir():
                 script.chmod(0o755)
-            reached = commands / "reached"
+            reached = programs / "reached"
             environment = os.environ | {
-                "PATH": f"{commands}:{os.environ['PATH']}",
+                "PATH": f"{programs}:{os.environ['PATH']}",
                 "FAILS": fails,
                 "HANGS": hangs,
                 "REACHED": str(reached),
@@ -69,7 +74,7 @@ esac
                     f"test {name} ... ignored{reason}\n" for name, reason in ignored
                 ) + "test ran ... ok\n",
                 "WORKSPACE_STATUS": str(workspace_status),
-                "WALDO_GATE_PYTHON": str(commands / "test-python"),
+                "WALDO_GATE_PYTHON": str(programs / "test-python"),
                 "WALDO_GATE_REQUIRE_PRIVATE_DESKTOPS": "0",
                 "WALDO_GATE_REQUIRE_FIXTURE_WINDOWS": "0",
                 "NIRI_SOCKET": "fake-niri",
@@ -175,6 +180,25 @@ esac
                     self.assertIn("Gate failed at: private desktop tests\n", result.stderr)
                     self.assert_not_run(
                         summary, PRIVATE, "a check for the private desktop prerequisites failed")
+
+    def test_the_user_manager_is_asked_for_again_before_it_is_called_missing(self):
+        # The bus answers from the first call. The manager takes its name on
+        # it just before the third, or never.
+        for ready_at, missing in ((3, False), (1000, True)):
+            with self.subTest(ready_at=ready_at), \
+                    tempfile.TemporaryDirectory() as runtime, \
+                    socket.socket(socket.AF_UNIX) as bus:
+                bus.bind(f"{runtime}/bus")
+                calls = Path(runtime, "calls")
+                _, summary = self.run_gate(
+                    [], "--private-desktops", "--all", XDG_RUNTIME_DIR=runtime,
+                    commands={"busctl": f"""
+[ "$1" = --user ] || {{ echo 'as 1 "org.a11y.Bus"'; exit; }}
+echo >>{calls}
+[ "$(wc -l <{calls})" -lt {ready_at} ] || echo 'as 1 "org.freedesktop.systemd1"'
+"""})
+                self.assertEqual("systemd user manager unavailable" in summary, missing, summary)
+                self.assertGreaterEqual(len(calls.read_text().splitlines()), 3)
 
     def test_an_interrupted_run_names_the_tests_it_did_not_finish(self):
         result, summary = self.run_gate([], hangs="--workspace --no-fail-fast")
