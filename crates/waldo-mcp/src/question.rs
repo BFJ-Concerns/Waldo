@@ -243,8 +243,8 @@ pub(crate) struct Questions {
     outgoing: mpsc::UnboundedSender<Value>,
     waiting: StdMutex<HashMap<String, oneshot::Sender<Option<Value>>>>,
     next: AtomicU64,
-    /// Held while a question is out, so that calls made together put one
-    /// question and not one each.
+    /// Held from putting a question until its answer is recorded, so that calls
+    /// made together put one question and not one each.
     turn: Mutex<()>,
 }
 
@@ -258,7 +258,7 @@ impl Questions {
         }
     }
 
-    /// Waits until no other question is out.
+    /// Waits until no other question is out or has its answer unrecorded.
     pub(crate) async fn turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.turn.lock().await
     }

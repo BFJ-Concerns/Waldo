@@ -195,7 +195,9 @@ impl Permissions {
                 return Asked::settled(Outcome::Declined, limitations);
             }
             let question = Question::about(&open);
-            let reply = match channel {
+            // The turn is held until the answer is recorded, so that a call
+            // waiting for it goes by that answer.
+            let (reply, _turn) = match channel {
                 Channel::Unavailable => {
                     return Asked::settled(Outcome::AskInConversation, limitations);
                 }
@@ -203,13 +205,13 @@ impl Permissions {
                     return Asked::PutByClient(question.input_required(*form));
                 }
                 Channel::Session(form, questions) => {
-                    let _turn = questions.turn().await;
+                    let turn = questions.turn().await;
                     // The answer to a question that was out meanwhile may
                     // have settled this one.
                     if self.open(&self.missing(wanted)) != open {
                         continue;
                     }
-                    questions.put(question, *form).await
+                    (questions.put(question, *form).await, turn)
                 }
             };
             if let Some(outcome) = self.settle(question, reply, &mut limitations) {
@@ -422,8 +424,61 @@ fn unreadable(error: &io::Error) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::PermissionRequest;
-    use crate::guidance::SKILL_FILES;
+    use std::{sync::Arc, time::Duration};
+
+    use serde_json::json;
+    use tokio::sync::mpsc;
+    use waldo_settings::{Permission, StandingPermissions};
+
+    use super::{Asked, Outcome, PermissionRequest, Permissions};
+    use crate::{
+        guidance::SKILL_FILES,
+        question::{Channel, Form, Questions},
+    };
+
+    /// A call waiting to ask looks at what stands once it has the turn, so
+    /// having it before the answer is recorded would put the question again.
+    #[test]
+    fn no_other_question_has_its_turn_until_the_answer_is_recorded() {
+        let asker = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        // Has a timer of its own, as the asker's thread is held up below.
+        let waiter = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let nothing_given = std::env::temp_dir().join("waldo-no-permission-given");
+        let permissions = Arc::new(Permissions::new(StandingPermissions::in_directory(
+            nothing_given,
+        )));
+        let (outgoing, mut sent) = mpsc::unbounded_channel();
+        let questions = Arc::new(Questions::new(outgoing));
+        let asking = asker.spawn({
+            let permissions = Arc::clone(&permissions);
+            let channel = Channel::Session(Form::WithAlways, Arc::clone(&questions));
+            async move { permissions.ask(&[Permission::Accounts], &channel).await }
+        });
+        let question = waiter.block_on(sent.recv()).unwrap();
+
+        // Holds the answer up on its way to being recorded.
+        let unrecorded = permissions.this_session();
+        questions.answered(&question["id"], Some(json!({"action": "accept"})));
+        let turn = waiter.block_on(async {
+            tokio::time::timeout(Duration::from_millis(200), questions.turn()).await
+        });
+        assert!(turn.is_err(), "the turn was free before the answer stood");
+        drop(unrecorded);
+
+        assert!(matches!(
+            waiter.block_on(asking).unwrap(),
+            Asked::Settled {
+                outcome: Outcome::Permitted,
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn every_permission_example_in_the_skill_is_one_the_tool_takes() {
