@@ -2475,6 +2475,15 @@ mod tests {
 
     #[test]
     fn a_restored_guard_leaves_no_limitation_for_a_paste_that_failed_to_restore() {
+        // What the restoration publishes: nothing for a clipboard that was
+        // empty, an offer for one that held something.
+        restore_guard_after_a_failed_paste(None);
+        restore_guard_after_a_failed_paste(Some(
+            super::stable_offer::Publication::replaced_for_test(),
+        ));
+    }
+
+    fn restore_guard_after_a_failed_paste(restored: Option<super::stable_offer::Publication>) {
         let executor = guarded_executor(ConnectionId::new(1), DrivingSessionId::new(1));
         let mut controller = Controller::new(Duration::from_secs(30));
         let owner = controller.connect();
@@ -2508,7 +2517,7 @@ mod tests {
             .restore_guard_with(
                 ClipboardPreservationId::new(1),
                 authority.cancellation(),
-                |_| Ok(None),
+                |_| Ok(restored),
             )
             .unwrap();
 
