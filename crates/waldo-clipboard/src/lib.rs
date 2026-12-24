@@ -1515,7 +1515,10 @@ mod tests {
                     );
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                while !super::stable_offer::selection_is_empty(&executor.seat).unwrap() {
+                while !matches!(
+                    super::stable_offer::selection_is_empty(&executor.seat),
+                    Ok(true)
+                ) {
                     assert!(
                         std::time::Instant::now() < deadline,
                         "the compositor retained the temporary selection"

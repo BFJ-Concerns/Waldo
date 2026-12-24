@@ -15,11 +15,11 @@ use image::Rgb;
 use waldo_endpoints::DesktopEndpoints;
 use waldo_private_desktop::{DesktopSpec, PREREQUISITES, PrivateDesktop};
 use waldo_protocol::{
-    ActRequest, ActResult, Action, ActionOutput, ApplicationOutcome, ClientId, ClientMessage,
-    DesktopId, DesktopSelector, EndDesktopRequest, ErrorCode, InputState, LogicalPoint,
-    LogicalRect, MAX_ACTION_DURATION_MS, Observation, ObserveRequest, PointerButton, Predicate,
-    QueryRequest, QueryResult, ReceiptStatus, RequestId, SCHEMA_MAJOR_VERSION, ServerMessage,
-    SourceSelector, WorkspaceOperation,
+    AccessibilityNode, ActRequest, ActResult, Action, ActionOutput, ApplicationOutcome, ClientId,
+    ClientMessage, DesktopId, DesktopSelector, EndDesktopRequest, ErrorCode, InputState,
+    LogicalPoint, LogicalRect, MAX_ACTION_DURATION_MS, Observation, ObserveRequest, PointerButton,
+    Predicate, QueryRequest, QueryResult, ReceiptStatus, RequestId, SCHEMA_MAJOR_VERSION,
+    ServerMessage, SourceSelector, WorkspaceOperation,
 };
 use waldo_socket::{ControllerClient, read_message, write_message};
 
@@ -163,6 +163,16 @@ async fn act(
     actions: Vec<Action>,
 ) -> ActResult {
     let action_count = actions.len();
+    let result = send_act(client, before, actions).await;
+    assert_executed(&result, action_count);
+    result
+}
+
+async fn send_act(
+    client: &mut ControllerClient,
+    before: &Observation,
+    actions: Vec<Action>,
+) -> ActResult {
     let reply = request_patiently(
         client,
         ClientMessage::Act {
@@ -178,13 +188,49 @@ async fn act(
     let ServerMessage::Acted { result, .. } = reply else {
         panic!("Act failed: {reply:?}");
     };
+    result
+}
+
+fn assert_executed(result: &ActResult, action_count: usize) {
     assert_eq!(result.receipts.len(), action_count, "{result:?}");
     for receipt in &result.receipts {
         assert_eq!(receipt.status, ReceiptStatus::Executed, "{receipt:?}");
     }
     assert_eq!(result.first_not_executed, None);
     assert_eq!(result.stop_reason, waldo_protocol::StopReason::Completed);
-    result
+}
+
+/// Runs [`Probe::actions`] on the probe's desktop. A compositor that is slow
+/// to confirm the click's release leaves its receipt indeterminate and stops
+/// the batch there, though the release was sent. What the probe records says
+/// whether it arrived, and the rest of the actions then follow it.
+async fn act_on_probe(
+    client: &mut ControllerClient,
+    desktop: &QueryResult,
+    before: &Observation,
+    probe: &Probe,
+    gate: u32,
+) -> ActResult {
+    let mut actions = probe.actions(gate);
+    let result = send_act(client, before, actions.clone()).await;
+    let click = &result.receipts[0];
+    let unconfirmed_release = click.status == ReceiptStatus::Indeterminate
+        && click.error.as_ref().is_some_and(|error| {
+            error
+                .message
+                .starts_with("confirm virtual-pointer release: ")
+        });
+    if !unconfirmed_release {
+        assert_executed(&result, actions.len());
+        return result;
+    }
+    eprintln!("the release on {} was not confirmed: {click:?}", probe.name);
+    eventually("the unconfirmed release to arrive", || {
+        probe.input().contains("release").then_some(())
+    })
+    .await;
+    let current = observe(client, desktop).await;
+    act(client, &current, actions.split_off(1)).await
 }
 
 struct Probe {
@@ -1178,9 +1224,42 @@ async fn text_entry_finds_the_focus_input_gave_without_observing_it() {
         })
     };
 
+    // The text action looks for the focus as it runs, which can be before
+    // the application has handled the key that moves it. So each text here
+    // waits for the element the key leads to, as an agent is told to.
+    let handle = |what: &str, is_it: fn(&AccessibilityNode) -> bool| {
+        let found = ready.accessibility.iter().find(|node| is_it(node));
+        let node = found.unwrap_or_else(|| panic!("no {what} in {:?}", ready.accessibility));
+        node.handle.clone()
+    };
+    let field_b = handle("field B", |node| {
+        node.name.as_deref() == Some("Waldo field B")
+    });
+    // GTK publishes no name for a drawing area, only that it takes focus.
+    let sink = handle("key sink", |node| {
+        node.name.is_none() && node.states.iter().any(|state| state == "focusable")
+    });
+    let wait_for_focus = |element: &waldo_protocol::ElementHandle| Action::Wait {
+        predicate: Predicate::ElementState {
+            element: element.clone(),
+            state: "focused".into(),
+            present: true,
+        },
+        timeout_ms: MAX_ACTION_DURATION_MS,
+    };
+    // A caret or a selection has no such wait, so the text that depends on
+    // one goes in the next batch, once the application has recorded it.
+    let selected = async |start: usize, end: usize| {
+        eventually("the caret or selection the keys gave field B", || {
+            (recorded()["b_selection"] == serde_json::json!([start, end])).then_some(())
+        })
+        .await;
+    };
+
     // Tab moves focus to field B, which no observation has seen focused,
     // and the text lands there and nowhere else.
     let mut actions = press("Tab").to_vec();
+    actions.push(wait_for_focus(&field_b));
     actions.push(Action::Text {
         text: "Waldo 42!".into(),
         route: waldo_protocol::TextRoutePreference::Automatic,
@@ -1188,10 +1267,10 @@ async fn text_entry_finds_the_focus_input_gave_without_observing_it() {
     actions.extend(press("Return"));
     let entered = act(&mut client, &ready, actions).await;
     assert_eq!(
-        entered.receipts[2].route,
+        entered.receipts[3].route,
         Some(waldo_protocol::ActionRoute::Accessibility),
         "{:?}",
-        entered.receipts[2]
+        entered.receipts[3]
     );
     let after = eventually("field B activated", || {
         let after = recorded();
@@ -1202,18 +1281,23 @@ async fn text_entry_finds_the_focus_input_gave_without_observing_it() {
     assert_eq!(after["b"], "Waldo 42!");
 
     // A paste into that field is read back there.
-    let pasted = act(
+    let chord = |keys: [&str; 2]| Action::KeyChord {
+        keys: keys.map(str::to_owned).to_vec(),
+    };
+    let all = act(
         &mut client,
         &entered.observation.unwrap(),
-        vec![
-            Action::KeyChord {
-                keys: vec!["ctrl".into(), "a".into()],
-            },
-            Action::Text {
-                text: "paste-λ".into(),
-                route: waldo_protocol::TextRoutePreference::ClipboardPaste,
-            },
-        ],
+        vec![chord(["ctrl", "a"])],
+    )
+    .await;
+    selected(0, "Waldo 42!".len()).await;
+    let pasted = act(
+        &mut client,
+        &all.observation.unwrap(),
+        vec![Action::Text {
+            text: "paste-λ".into(),
+            route: waldo_protocol::TextRoutePreference::ClipboardPaste,
+        }],
     )
     .await;
     assert_eq!(recorded()["b"], "paste-λ");
@@ -1221,16 +1305,17 @@ async fn text_entry_finds_the_focus_input_gave_without_observing_it() {
     // Text for an element that gives no text to read back is typed, not
     // pasted.
     let mut actions = press("Tab").to_vec();
+    actions.push(wait_for_focus(&sink));
     actions.push(Action::Text {
         text: "typed".into(),
         route: waldo_protocol::TextRoutePreference::Automatic,
     });
     let typed = act(&mut client, &pasted.observation.unwrap(), actions).await;
     assert_eq!(
-        typed.receipts[2].route,
+        typed.receipts[3].route,
         Some(waldo_protocol::ActionRoute::VirtualKeyboard),
         "{:?}",
-        typed.receipts[2]
+        typed.receipts[3]
     );
     eventually("the key sink's typing", || {
         (recorded()["typed"] == "typed").then_some(())
@@ -1244,14 +1329,17 @@ async fn text_entry_finds_the_focus_input_gave_without_observing_it() {
         text: text.into(),
         route: waldo_protocol::TextRoutePreference::Automatic,
     };
-    let chord = |keys: [&str; 2]| Action::KeyChord {
-        keys: keys.map(str::to_owned).to_vec(),
-    };
-    let mut actions = vec![chord(["shift", "Tab"])];
+    let mut actions = vec![chord(["shift", "Tab"]), wait_for_focus(&field_b)];
     actions.extend(press("End"));
-    actions.extend([text(" end"), text("!")]);
-    let appended = act(&mut client, &typed.observation.unwrap(), actions).await;
-    for receipt in &appended.receipts[3..] {
+    let ended = act(&mut client, &typed.observation.unwrap(), actions).await;
+    selected(7, 7).await;
+    let appended = act(
+        &mut client,
+        &ended.observation.unwrap(),
+        vec![text(" end"), text("!")],
+    )
+    .await;
+    for receipt in &appended.receipts {
         assert_eq!(
             receipt.route,
             Some(waldo_protocol::ActionRoute::Accessibility),
@@ -1268,9 +1356,16 @@ async fn text_entry_finds_the_focus_input_gave_without_observing_it() {
     // at the caret the entry before it left.
     let mut actions = press("Home").to_vec();
     actions.extend((0.."paste".len()).map(|_| chord(["shift", "Right"])));
-    actions.extend([text("copy"), text("λ")]);
-    let replaced = act(&mut client, &appended.observation.unwrap(), actions).await;
-    let routes: Vec<_> = replaced.receipts[replaced.receipts.len() - 2..]
+    let selecting = act(&mut client, &appended.observation.unwrap(), actions).await;
+    selected(0, "paste".len()).await;
+    let replaced = act(
+        &mut client,
+        &selecting.observation.unwrap(),
+        vec![text("copy"), text("λ")],
+    )
+    .await;
+    let routes: Vec<_> = replaced
+        .receipts
         .iter()
         .map(|receipt| receipt.route)
         .collect();
@@ -1739,9 +1834,9 @@ async fn real_backends_address_three_nested_desktops_independently() {
     let mut pair_gate = start_gate();
     let mut blue_gate = start_gate();
     let (a_result, b_result, c_result) = {
-        let a_batch = act(&mut first, &frame_a, a.actions(pair_gate.0.id()));
-        let b_batch = act(&mut second, &frame_b, b.actions(pair_gate.0.id()));
-        let c_batch = act(&mut third, &frame_c, c.actions(blue_gate.0.id()));
+        let a_batch = act_on_probe(&mut first, &one, &frame_a, &a, pair_gate.0.id());
+        let b_batch = act_on_probe(&mut second, &two, &frame_b, &b, pair_gate.0.id());
+        let c_batch = act_on_probe(&mut third, &three, &frame_c, &c, blue_gate.0.id());
         tokio::pin!(a_batch, b_batch, c_batch);
         tokio::select! {
             biased;

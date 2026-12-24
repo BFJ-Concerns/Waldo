@@ -20,7 +20,7 @@ from gi.repository import Gdk, Gio, Gtk
 
 
 record = Path(sys.argv[1])
-state = {"a": "alpha", "b": "", "activated": "", "typed": ""}
+state = {"a": "alpha", "b": "", "b_selection": [0, 0], "activated": "", "typed": ""}
 
 
 def save():
@@ -67,6 +67,16 @@ def activate(app):
             save()
 
         entry.connect("changed", changed)
+
+    # The two ends of field B's selection, both at the caret when it is empty.
+    def selection_changed(*_):
+        bounds = second.get_selection_bounds()
+        caret = second.get_position()
+        state["b_selection"] = list(bounds) if bounds else [caret, caret]
+        save()
+
+    second.connect("notify::cursor-position", selection_changed)
+    second.connect("notify::selection-bound", selection_changed)
 
     def activated(entry):
         state["activated"] = entry.get_text()
