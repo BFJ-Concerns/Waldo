@@ -290,7 +290,7 @@ impl GroundingFailure {
                 "cross-output drag is unsupported and was refused before pointer movement or button press"
             }
             Self::MissingCursorGrounding => {
-                "the action requires a cursor position, but the cited observation and preceding executed actions provide none"
+                "this action acts where the pointer is, and nothing earlier in its batch puts the pointer anywhere: neither an observation nor an Act's result says where it is. Put a pointer_move_absolute before it in the same batch, to a point in the cited observation's picture"
             }
             Self::TargetOutsideObservation => {
                 "a pointer position the action requires lies outside the pixels in the cited observation"

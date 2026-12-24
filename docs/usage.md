@@ -125,7 +125,7 @@ exact fields of each.
 | `pointer_click` | Clicks at a position, once or several times |
 | `pointer_drag` | Drags from one position to another, moving steadily |
 | `pointer_path` | Sends the pointer to each of a list of points in turn |
-| `scroll` | Scrolls where the pointer is |
+| `scroll` | Scrolls where the pointer is, which a pointer action earlier in the same batch has to have set |
 | `key` | Presses one key, which stays held until released, or releases it |
 | `key_chord` | Presses several keys together and releases them |
 | `text` | Enters text in the field that has focus ([Text entry](#text-entry)) |

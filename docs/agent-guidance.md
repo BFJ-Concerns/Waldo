@@ -232,6 +232,11 @@ needs to know this:
   `handle` or `condition` fields. The skill carries literal JSON examples of
   the tagged variants, and `waldo schema` is the authority when an example
   and a guess disagree.
+- **Where the pointer is.** `scroll`, `pointer_button` and
+  `pointer_move_relative` act where the pointer is, and only an earlier
+  pointer action in the same batch tells Waldo where that is: an observation
+  and an Act's result do not. The agent puts a `pointer_move_absolute`
+  before them in every batch that has them.
 - **Gestures and waits longer than a minute.** `duration_ms` on a pointer drag
   or path and `timeout_ms` on a wait are each at most 60,000 milliseconds, and
   a batch carrying a larger value is refused with `invalid_request` before any
