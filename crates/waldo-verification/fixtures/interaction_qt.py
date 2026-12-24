@@ -67,6 +67,8 @@ class ConsumerFilter(QObject):
             elif event.type() == QEvent.Type.KeyRelease:
                 self.fixture.key_event(event, "key_released")
             elif event.type() == QEvent.Type.MouseButtonPress:
+                # The stale-Act check detects even a lone press on the entry.
+                # The journal identifies the control that received it.
                 self.fixture.oracle.count("pointer_presses")
                 self.fixture.oracle.record("pointer_pressed", "text-entry")
             elif event.type() == QEvent.Type.MouseButtonRelease:

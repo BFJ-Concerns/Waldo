@@ -22,7 +22,7 @@ use std::{
 use nix::unistd::Uid;
 use waldo_accessibility::AccessibilityBackend;
 use waldo_action::{ActionExecutor, UnavailableActionExecutor};
-use waldo_controller::{LeaseEnding, LeaseError, SessionCleanup};
+use waldo_controller::{BackendCleanup, LeaseEnding, LeaseError, SessionCleanup};
 use waldo_endpoints::DesktopEndpoints;
 use waldo_niri::{NiriInspector, SessionInspector};
 use waldo_private_desktop::{DesktopSpec, PrivateDesktop, Readiness};
@@ -397,15 +397,18 @@ impl Desktop {
     /// cleanup, the lease's batch stops touching the backends, the backends
     /// are restored here, and only then does the controller end the lease.
     /// A path with no grant has no lease behind it and restores nothing.
-    pub(crate) fn release_held_input(&self, cleanup: &SessionCleanup) -> Option<String> {
+    pub(crate) fn release_held_input(&self, cleanup: &SessionCleanup) -> BackendCleanup {
         if cleanup.desktop() != self.id {
-            return Some(format!(
-                "held input on desktop {} was not released: the cleanup was granted for desktop {}",
-                self.id,
-                cleanup.desktop()
-            ));
+            return BackendCleanup {
+                other: Some(format!(
+                    "held input on desktop {} was not released: the cleanup was granted for desktop {}",
+                    self.id,
+                    cleanup.desktop()
+                )),
+                ..BackendCleanup::default()
+            };
         }
-        self.executor.release_all()
+        self.executor.release_for_lease_end()
     }
 
     fn prepare_launch(&self, launcher: u32) -> Result<LaunchEnvironment, ProtocolError> {

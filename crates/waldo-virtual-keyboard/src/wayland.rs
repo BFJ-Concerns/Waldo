@@ -224,6 +224,17 @@ impl Device {
         .unwrap();
     }
 
+    #[cfg(test)]
+    pub(crate) fn checkpoint_for_test(&mut self) -> Result<(), ProtocolError> {
+        roundtrip(
+            &self.connection,
+            &mut self.queue,
+            &mut self.state,
+            Instant::now() + SETUP_TIMEOUT,
+        )
+        .map_err(|error| ProtocolError::backend_failure(error.to_string(), false))
+    }
+
     /// Flushes and dispatches after an action; failure means the action's
     /// delivery is unknown.
     pub(crate) fn settle(&mut self) -> Result<(), ProtocolError> {

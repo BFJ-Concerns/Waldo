@@ -207,6 +207,7 @@ pub(crate) async fn record_sampled_frame(
             CapturedFrame {
                 focused_window,
                 focused_window_state,
+                focused_process_windows,
                 output,
                 logical_bounds,
                 provenance,
@@ -279,7 +280,12 @@ pub(crate) async fn record_sampled_frame(
                 match tokio::task::spawn_blocking(move || {
                     check_capture_cancellation(cancellation.as_ref())?;
                     Ok(
-                        match backend.snapshot(&window, logical_bounds, cancellation.as_ref()) {
+                        match backend.snapshot(
+                            &window,
+                            focused_process_windows,
+                            logical_bounds,
+                            cancellation.as_ref(),
+                        ) {
                             Ok(snapshot) => snapshot_evidence(snapshot),
                             Err(error) if error.code == ErrorCode::Cancelled => return Err(error),
                             Err(error) => (
@@ -391,6 +397,8 @@ const UNKNOWN_PROCESS_LIMITATION: &str = "Niri does not report the focused windo
 pub(crate) struct CapturedFrame {
     pub(crate) focused_window: Option<WindowId>,
     pub(crate) focused_window_state: Option<waldo_protocol::WindowState>,
+    /// How many windows Niri shows the focused window's process to have.
+    pub(crate) focused_process_windows: usize,
     pub(crate) output: OutputState,
     pub(crate) logical_bounds: LogicalRect,
     pub(crate) provenance: CaptureProvenance,
@@ -421,11 +429,14 @@ pub(crate) fn capture_frame(
         .inspect(include_windows || matches!(source, SourceSelector::Window { .. }))
         .map_err(|error| ProtocolError::backend_failure(error.to_string(), true))?;
     let resolved = resolve_capture_source(source, &snapshot)?;
-    let focused_window = snapshot.focused_window;
+    let focused_window = snapshot.focused_window.clone();
     let focused_window_state = focused_window
         .as_ref()
         .and_then(|id| snapshot.windows.iter().find(|window| &window.id == id))
         .cloned();
+    let focused_process_windows = focused_window_state
+        .as_ref()
+        .map_or(0, |window| snapshot.windows_of_process(window));
     let output = snapshot
         .outputs
         .into_iter()
@@ -468,6 +479,7 @@ pub(crate) fn capture_frame(
     Ok(CapturedFrame {
         focused_window,
         focused_window_state,
+        focused_process_windows,
         output,
         logical_bounds,
         provenance: CaptureProvenance {

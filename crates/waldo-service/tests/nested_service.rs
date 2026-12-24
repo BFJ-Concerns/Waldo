@@ -7,7 +7,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -17,9 +17,9 @@ use waldo_private_desktop::{DesktopSpec, PREREQUISITES, PrivateDesktop};
 use waldo_protocol::{
     ActRequest, ActResult, Action, ActionOutput, ApplicationOutcome, ClientId, ClientMessage,
     DesktopId, DesktopSelector, EndDesktopRequest, ErrorCode, InputState, LogicalPoint,
-    MAX_ACTION_DURATION_MS, Observation, ObserveRequest, PointerButton, Predicate, QueryRequest,
-    QueryResult, ReceiptStatus, RequestId, SCHEMA_MAJOR_VERSION, ServerMessage, SourceSelector,
-    WorkspaceOperation,
+    LogicalRect, MAX_ACTION_DURATION_MS, Observation, ObserveRequest, PointerButton, Predicate,
+    QueryRequest, QueryResult, ReceiptStatus, RequestId, SCHEMA_MAJOR_VERSION, ServerMessage,
+    SourceSelector, WorkspaceOperation,
 };
 use waldo_socket::{ControllerClient, read_message, write_message};
 
@@ -662,11 +662,13 @@ async fn a_held_pointer_moves_and_is_released_in_the_application() {
         );
     }
 
-    // Run idle expiry with its own timeout. The service tests hold the
-    // clock boundary, while this probe checks that expiry releases real input.
+    // The final frame's timestamp is a lower bound on when the Act
+    // finishes. Use a small crop so encoding leaves little slack between
+    // that timestamp and the start of the idle interval.
+    const IDLE_EXPIRY: Duration = Duration::from_secs(2);
     let idle_socket = root.0.join("idle.sock");
     let _idle_daemon = Process(
-        daemon_with_lease_timeout(&idle_socket, &ambient, "2")
+        daemon_with_lease_timeout(&idle_socket, &ambient, &IDLE_EXPIRY.as_secs().to_string())
             .spawn()
             .unwrap(),
     );
@@ -679,7 +681,7 @@ async fn a_held_pointer_moves_and_is_released_in_the_application() {
     };
     let _idle_app = idle_probe.launch(&ambient, &idle_socket, &desktop, "wayland");
     let before = ready_frame(&mut idle_driver, &desktop, &idle_probe).await;
-    act(
+    let batch = act(
         &mut idle_driver,
         &before,
         vec![
@@ -687,21 +689,33 @@ async fn a_held_pointer_moves_and_is_released_in_the_application() {
                 position: idle_probe.position,
             },
             button(InputState::Pressed),
+            Action::Capture {
+                source: SourceSelector::Region {
+                    output_id: desktop.outputs[0].id.clone(),
+                    region: LogicalRect {
+                        origin: idle_probe.position,
+                        width: 32.0,
+                        height: 32.0,
+                    },
+                },
+            },
         ],
-    )
-    .await;
-    let deadline = Instant::now() + FIXTURE_DEADLINE;
-    loop {
-        let input = idle_probe.input();
-        if input
-            .find("press 1 700 330")
-            .is_some_and(|press| input[press..].contains("release 1 700 330"))
-        {
-            break;
-        }
-        assert!(Instant::now() < deadline, "idle expiry events: {input}");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    );
+    let (result, seen_at) = tokio::join!(batch, async {
+        eventually("idle expiry to release the pressed button", || {
+            let input = idle_probe.input();
+            let press = input.find("press 1 700 330")?;
+            input[press..]
+                .contains("release 1 700 330")
+                .then(|| SystemTime::now().duration_since(UNIX_EPOCH).unwrap())
+        })
+        .await
+    });
+    let final_frame = Duration::from_millis(result.observation.unwrap().captured_at_unix_ms);
+    assert!(
+        seen_at >= final_frame + IDLE_EXPIRY,
+        "idle lease released early"
+    );
 }
 
 #[tokio::test]

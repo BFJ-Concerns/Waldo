@@ -103,6 +103,16 @@ fn discover(
         registry,
         state,
     };
+    #[cfg(test)]
+    {
+        discovered.state.bind_wlr = endpoints.wayland_socket().is_ok_and(|socket| {
+            WLR_DESKTOPS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|desktop| desktop == socket)
+        });
+    }
     discovered.roundtrip(
         deadline,
         &format!("discover Wayland globals {purpose}"),
@@ -187,7 +197,11 @@ impl Discovered {
                 .find(|global| global.interface == interface)
                 .cloned()
         };
-        if let Some(global) = global("ext_data_control_manager_v1") {
+        #[cfg(test)]
+        let prefer_ext = !self.state.bind_wlr;
+        #[cfg(not(test))]
+        let prefer_ext = true;
+        if prefer_ext && let Some(global) = global("ext_data_control_manager_v1") {
             return Some(DataControlManager::Ext(self.registry.bind(
                 global.name,
                 global.version.min(1),
@@ -196,6 +210,8 @@ impl Discovered {
             )));
         }
         global("zwlr_data_control_manager_v1").map(|global| {
+            #[cfg(test)]
+            WLR_BINDS.fetch_add(1, Ordering::AcqRel);
             DataControlManager::Wlr(
                 self.registry
                     .bind(global.name, global.version.min(2), &qh, ()),
@@ -355,7 +371,12 @@ enum PreparedClaim {
 }
 
 impl PreparedClaim {
-    /// Sets the source as the clipboard and returns it for keeping alive.
+    /// Asks the compositor to make the source the clipboard, and returns
+    /// the source for keeping alive. The compositor has not answered yet.
+    /// A roundtrip after this shows the request was received and the device
+    /// is still live, not that the source still owns the clipboard: another
+    /// owner may have replaced it since, which the source's cancellation
+    /// records.
     fn claim(self) -> ClipboardSource {
         match self {
             Self::Ext { device, source } => {
@@ -738,6 +759,8 @@ fn publish_offer(
     let worker_ended = Arc::clone(&publication.worker_ended);
     #[cfg(test)]
     let lose_selection_acknowledgement = LOSE_SELECTION_ACKNOWLEDGEMENT.take();
+    #[cfg(test)]
+    let census = OFFER_CENSUS.take();
     let claimed = coordinate_publication(
         SNAPSHOT_TIMEOUT,
         move |deadline| {
@@ -749,6 +772,8 @@ fn publish_offer(
                     selection_lost: Some(selection_lost),
                     #[cfg(test)]
                     lose_selection_acknowledgement,
+                    #[cfg(test)]
+                    census,
                     ..OfferState::default()
                 },
                 deadline,
@@ -1100,7 +1125,8 @@ fn poll_timeout_ms(remaining: Duration) -> u16 {
     remaining.as_millis().clamp(1, u128::from(u16::MAX)) as u16
 }
 
-/// Waits up to `timeout` for `descriptor` to have events to read. Returns
+/// Waits up to `timeout`, taken in whole milliseconds between 1 and
+/// 65,535, for `descriptor` to have events to read. Returns
 /// `false` when the time passes with nothing to read, and fails when the
 /// connection hangs up or errors; each caller decides what a quiet wait
 /// means.
@@ -1234,11 +1260,46 @@ impl OfferState {
             proxy,
             mime_types: Vec::new(),
         });
+        #[cfg(test)]
+        if let Some(census) = &self.census {
+            census.announced.fetch_add(1, Ordering::AcqRel);
+        }
+        self.count_held_offers();
     }
 
+    fn count_held_offers(&self) {
+        #[cfg(test)]
+        if let Some(census) = &self.census {
+            census.held.store(self.offers.len(), Ordering::Release);
+        }
+    }
+
+    /// Takes `offer` as the clipboard and lets go of the offer it replaces.
     fn record_selection(&mut self, offer: Option<ClipboardOffer>) {
-        self.selection = offer;
+        let replaced = std::mem::replace(&mut self.selection, offer);
+        if let Some(replaced) = replaced
+            && self.selection.as_ref().map(ClipboardOffer::id) != Some(replaced.id())
+        {
+            self.forget_offer(&replaced);
+        }
         self.selection_generation = self.selection_generation.saturating_add(1);
+    }
+
+    /// Lets go of a primary selection's offer as soon as it is announced:
+    /// Waldo reads and preserves only the regular clipboard, and the
+    /// primary selection changes whenever someone selects text.
+    fn record_primary_selection(&mut self, offer: Option<ClipboardOffer>) {
+        if let Some(offer) = offer {
+            self.forget_offer(&offer);
+        }
+    }
+
+    /// Destroys `offer` and drops it from the offers this connection holds.
+    fn forget_offer(&mut self, offer: &ClipboardOffer) {
+        let id = offer.id();
+        self.offers.retain(|known| known.proxy.id() != id);
+        offer.destroy();
+        self.count_held_offers();
     }
 
     fn record_offered_type(
@@ -1279,12 +1340,48 @@ thread_local! {
         std::cell::Cell::new(None)
     };
     pub(crate) static LOSE_SELECTION_ACKNOWLEDGEMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Given to the next publication made on this thread, which counts on
+    /// it the offers its connection is told of and the offers it holds.
+    pub(crate) static OFFER_CENSUS: std::cell::Cell<Option<Arc<OfferCensus>>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+/// Desktops, named by their Wayland socket, on which the backend binds
+/// wlr-data-control even where the compositor also offers ext.
+#[cfg(test)]
+static WLR_DESKTOPS: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
+
+/// How many times the backend has bound wlr-data-control in this process.
+#[cfg(test)]
+pub(crate) static WLR_BINDS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Has every later clipboard operation on `endpoints` bind wlr-data-control.
+#[cfg(test)]
+pub(crate) fn bind_wlr_on(endpoints: &DesktopEndpoints) {
+    let socket = endpoints.wayland_socket().unwrap().to_owned();
+    WLR_DESKTOPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(socket);
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct OfferCensus {
+    pub(crate) announced: std::sync::atomic::AtomicUsize,
+    pub(crate) held: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Default)]
 struct OfferState {
     #[cfg(test)]
     lose_selection_acknowledgement: bool,
+    #[cfg(test)]
+    census: Option<Arc<OfferCensus>>,
+    #[cfg(test)]
+    bind_wlr: bool,
     globals: Vec<GlobalRecord>,
     seats: Vec<SeatRecord>,
     offers: Vec<Offer>,
@@ -1340,6 +1437,13 @@ impl ClipboardOffer {
         match self {
             Self::Ext(offer) => offer.receive(mime_type, descriptor),
             Self::Wlr(offer) => offer.receive(mime_type, descriptor),
+        }
+    }
+
+    fn destroy(&self) {
+        match self {
+            Self::Ext(offer) => offer.destroy(),
+            Self::Wlr(offer) => offer.destroy(),
         }
     }
 }
@@ -1446,6 +1550,9 @@ impl Dispatch<ZwlrDataControlDeviceV1, ()> for OfferState {
             zwlr_data_control_device_v1::Event::Selection { id } => {
                 state.record_selection(id.map(ClipboardOffer::Wlr));
             }
+            zwlr_data_control_device_v1::Event::PrimarySelection { id } => {
+                state.record_primary_selection(id.map(ClipboardOffer::Wlr));
+            }
             zwlr_data_control_device_v1::Event::Finished => {
                 proxy.destroy();
                 state.device_finished = true;
@@ -1474,6 +1581,9 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for OfferState {
             }
             ext_data_control_device_v1::Event::Selection { id } => {
                 state.record_selection(id.map(ClipboardOffer::Ext));
+            }
+            ext_data_control_device_v1::Event::PrimarySelection { id } => {
+                state.record_primary_selection(id.map(ClipboardOffer::Ext));
             }
             ext_data_control_device_v1::Event::Finished => {
                 proxy.destroy();
@@ -1856,6 +1966,8 @@ mod tests {
             // Bytes in another charset are not what the bare type means.
             ("text/plain", "text/plain;charset=iso-8859-1"),
             ("text/plain", "text/plain;charset=utf-8;format=flowed"),
+            // Only a charset parameter names the encoding.
+            ("text/plain", "text/plain;format=utf-8"),
             ("text/plain", "text/html;charset=utf-8"),
             ("text/plain", "UTF8_STRING"),
             // A request that names a charset is answered by that type only.
@@ -2128,5 +2240,84 @@ mod tests {
         assert!(error.message.contains("snapshot limit"));
         assert!(started.elapsed() < SNAPSHOT_TIMEOUT);
         writer.join().unwrap();
+    }
+
+    /// Changes the primary selection `times` times from a client of its
+    /// own, each time to a new source, and returns once the compositor has
+    /// answered every change.
+    fn change_primary_selection(seat: &super::Seat, times: usize) {
+        use wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1;
+
+        let deadline = Instant::now() + SNAPSHOT_TIMEOUT;
+        let mut discovered =
+            super::discover(&seat.endpoints, OfferState::default(), deadline, "", None).unwrap();
+        let qh = discovered.queue.handle();
+        let wl_seat = discovered.seat(&seat.name).unwrap();
+        let global = discovered
+            .state
+            .globals
+            .iter()
+            .find(|global| global.interface == "zwlr_data_control_manager_v1")
+            .cloned()
+            .expect("the compositor offers wlr-data-control");
+        assert!(global.version >= 2, "primary selection needs wlr version 2");
+        let manager: ZwlrDataControlManagerV1 = discovered.registry.bind(global.name, 2, &qh, ());
+        let device = manager.get_data_device(&wl_seat, &qh, ());
+        let mut sources = Vec::with_capacity(times);
+        for _ in 0..times {
+            let source = manager.create_data_source(&qh, ());
+            source.offer("text/plain;charset=utf-8".to_owned());
+            device.set_primary_selection(Some(&source));
+            sources.push(source);
+        }
+        discovered
+            .roundtrip(deadline, "change the primary selection", None)
+            .unwrap();
+        device.set_primary_selection(None);
+        discovered
+            .roundtrip(deadline, "empty the primary selection", None)
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires Niri, Xvfb, AT-SPI and a systemd user manager"]
+    fn a_publication_holds_no_offer_for_each_change_of_the_primary_selection() {
+        use std::sync::atomic::Ordering::Acquire;
+        use waldo_private_desktop::{DesktopSpec, PrivateDesktop};
+
+        const CHANGES: usize = 200;
+        let root = crate::desktop_directory::DesktopDirectory::new();
+        let desktop =
+            PrivateDesktop::start(&DesktopSpec::in_directory(root.desktop_path())).unwrap();
+        let seat = super::probe(desktop.endpoints()).unwrap();
+        let census = Arc::new(super::OfferCensus::default());
+        super::OFFER_CENSUS.set(Some(Arc::clone(&census)));
+        let publication = super::publish(
+            &seat,
+            vec![("text/plain;charset=utf-8".into(), b"held".to_vec())],
+        )
+        .unwrap();
+        let held_once_published = census.held.load(Acquire);
+        let announced_once_published = census.announced.load(Acquire);
+
+        change_primary_selection(&seat, CHANGES);
+        // The worker records each offer before the event that says what it
+        // is for, so the count is read once every change has been told.
+        let deadline = Instant::now() + SNAPSHOT_TIMEOUT;
+        while (census.announced.load(Acquire) < announced_once_published + CHANGES
+            || census.held.load(Acquire) != held_once_published)
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(
+            census.announced.load(Acquire) >= announced_once_published + CHANGES,
+            "the publication was told of {} offers after {CHANGES} changes",
+            census.announced.load(Acquire) - announced_once_published
+        );
+        assert_eq!(census.held.load(Acquire), held_once_published);
+        assert!(publication.failure().is_none());
+        assert_eq!(desktop.end(), None);
     }
 }

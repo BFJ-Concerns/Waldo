@@ -18,8 +18,8 @@ Check the description first:
   warning, and zcode shortens each to 249 characters and past its budget lists names and
   paths only (`references/skill-contracts.md`, *Limits*).
 
-Debug technique: ask the agent in a fresh session, "When would you use the <name> skill?" The
-answer mirrors the description the tool exposed. Adjust what is missing.
+Read the description as the tool lists it (`references/skill-contracts.md`, *Checking a skill is
+listed*), which may be a shortened copy of the one in the file.
 
 ## The skill triggers too often
 

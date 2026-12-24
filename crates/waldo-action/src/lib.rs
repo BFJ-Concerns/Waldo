@@ -1,6 +1,6 @@
 //! Backend-independent safety checks for observation-grounded action batches.
 
-use waldo_controller::{ExecutionToken, ObservationGrounding};
+use waldo_controller::{BackendCleanup, ExecutionToken, ObservationGrounding};
 use waldo_protocol::{
     Action, ActionOutput, ActionReceipt, ActionRoute, ErrorCode, LogicalPoint, LogicalRect,
     OutputState, ProtocolError, ReceiptStatus, SourceSelector, StopReason, WindowId,
@@ -89,6 +89,16 @@ pub trait ActionExecutor: Send + Sync {
     /// report the failure.
     fn release_all(&self) -> Option<String> {
         None
+    }
+
+    /// Reports an ending's cleanup by backend so a retained lease can
+    /// distinguish retryable restoration from unconfirmed input release.
+    /// With no distinction available, retain the report conservatively.
+    fn release_for_lease_end(&self) -> BackendCleanup {
+        BackendCleanup {
+            other: self.release_all(),
+            ..BackendCleanup::default()
+        }
     }
 }
 

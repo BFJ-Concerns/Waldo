@@ -405,6 +405,10 @@ test_private_desktops() {
         "$runtime" -p waldo-clipboard --lib
     test_with_prerequisites tests::a_temporary_worker_records_its_exit \
         "$runtime" -p waldo-clipboard --lib
+    test_with_prerequisites stable_offer::tests::a_publication_holds_no_offer_for_each_change_of_the_primary_selection \
+        "$runtime" -p waldo-clipboard --lib
+    test_with_prerequisites tests::each_binding_writes_every_type_and_gives_back_what_it_found \
+        "$runtime" -p waldo-clipboard --lib
     test_with_prerequisites executor::tests::a_paste_replaced_after_publication_sends_no_keys_and_leaves_the_new_owner \
         "$runtime" -p waldo-service --lib
     test_with_prerequisites executor::tests::text_dispatch_refuses_when_focus_moves_within_the_window \
@@ -426,6 +430,8 @@ test_private_desktops() {
     test_with_prerequisites text_entry_finds_the_focus_input_gave_without_observing_it \
         "$gtk_runtime" -p waldo-service --test nested_service
     test_with_prerequisites text_typed_into_a_field_settles_while_its_caret_blinks \
+        "$gtk_runtime" -p waldo-service --test nested_service
+    test_with_prerequisites an_accessibility_action_reaches_only_the_window_its_observation_had_focused \
         "$gtk_runtime" -p waldo-service --test nested_service
     test_with_prerequisites an_application_that_stopped_answering_holds_no_call_and_no_stop \
         "$gtk_runtime" -p waldo-service --test nested_service

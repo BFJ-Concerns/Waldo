@@ -193,9 +193,9 @@ impl VirtualKeyboardExecutor {
         check_target: impl Fn() -> Result<(), ActionExecutionFailure>,
         confirm: impl FnOnce() -> Result<(), ActionExecutionFailure>,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
-        let token = Some(cancellation);
         let refuse = ActionExecutionFailure::not_executed;
-        let check_stopped = || check_cancellation(token).map_err(refuse);
+        let stopped = || check_cancellation(cancellation);
+        let check_stopped = || stopped().map_err(refuse);
         check_stopped()?;
         self.with_state(|state| {
             check_stopped()?;
@@ -205,9 +205,9 @@ impl VirtualKeyboardExecutor {
             state.group = layout.index;
             let mut model = state.model.clone();
             model.set_group(layout.index);
-            let prepared = KeyboardState::prepare(action, state.group_table(), cancellation)
+            let prepared = KeyboardState::prepare(action, state.group_table(), stopped)
                 .map_err(refuse)?;
-            let transitions = model.plan(prepared, token).map_err(refuse)?;
+            let transitions = model.plan(prepared, stopped).map_err(refuse)?;
             check_stopped()?;
             prepare()?;
             check_stopped()?;
@@ -429,10 +429,10 @@ impl KeyboardState {
     fn prepare(
         action: &Action,
         table: &GroupTable,
-        cancellation: &ExecutionToken,
+        mut check_stopped: impl FnMut() -> Result<(), ProtocolError>,
     ) -> Result<PreparedKeyboardAction, ProtocolError> {
-        let resolve = |key: &str| {
-            check_cancellation(Some(cancellation))?;
+        let mut resolve = |key: &str| {
+            check_stopped()?;
             Self::resolve_key(key, table)
         };
         match action {
@@ -457,7 +457,7 @@ impl KeyboardState {
                 Ok(PreparedKeyboardAction::Text(Self::resolve_text(
                     text,
                     table,
-                    Some(cancellation),
+                    check_stopped,
                 )?))
             }
             _ => Err(ProtocolError::unsupported_capability(
@@ -483,13 +483,13 @@ impl KeyboardState {
     fn resolve_text(
         text: &str,
         table: &GroupTable,
-        cancellation: Option<&ExecutionToken>,
+        mut check_stopped: impl FnMut() -> Result<(), ProtocolError>,
     ) -> Result<Vec<KeySequence>, ProtocolError> {
         validate_text(text)?;
         let mut characters = text.chars().peekable();
         let mut sequences = Vec::with_capacity(text.chars().count());
         while let Some(mut character) = characters.next() {
-            check_cancellation(cancellation)?;
+            check_stopped()?;
             if character == '\r' && characters.peek() == Some(&'\n') {
                 characters.next();
                 character = '\n';
@@ -533,7 +533,7 @@ impl KeyboardState {
                         keycode,
                         state: InputState::Released,
                     },
-                    None,
+                    || Ok(()),
                 )
                 .expect("a key release never needs text modifiers");
             for transition in transitions {
@@ -638,8 +638,8 @@ fn emit_until_cancelled(
     Ok(())
 }
 
-fn check_cancellation(cancellation: Option<&ExecutionToken>) -> Result<(), ProtocolError> {
-    if cancellation.is_some_and(ExecutionToken::is_cancelled) {
+fn check_cancellation(cancellation: &ExecutionToken) -> Result<(), ProtocolError> {
+    if cancellation.is_cancelled() {
         return Err(cancelled());
     }
     Ok(())
@@ -695,8 +695,9 @@ mod text_limit_tests {
         let keymap = super::CompiledKeymap::from_names("evdev", "pc105", "us", "", None).unwrap();
         for character in ['\u{8}', '\u{1b}', '\u{7f}', '\u{85}'] {
             let text = format!("a{character}");
-            let error = super::KeyboardState::resolve_text(&text, keymap.group(0).unwrap(), None)
-                .unwrap_err();
+            let error =
+                super::KeyboardState::resolve_text(&text, keymap.group(0).unwrap(), || Ok(()))
+                    .unwrap_err();
             assert_eq!(error.code, waldo_protocol::ErrorCode::InvalidRequest);
             assert!(
                 error
@@ -728,50 +729,74 @@ mod preparation_tests {
 
     use waldo_protocol::{Action, ErrorCode, InputState, TextRoutePreference};
 
-    use super::{KeyboardState, keymap::tests::keymap};
+    use super::{KeyboardState, check_cancellation, keymap::tests::keymap};
 
     #[test]
     fn a_stop_is_looked_for_at_each_key_and_character_as_an_action_is_prepared() {
         let keymap = keymap("gb");
         let table = keymap.group(0).unwrap();
-        let mut controller = waldo_controller::Controller::new(Duration::from_secs(30));
-        let connection = controller.connect();
-        let authority = controller
-            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
-            .unwrap();
-        let stop = authority.cancellation();
-        stop.cancel();
-        for action in [
-            Action::Key {
-                key: "a".into(),
-                state: InputState::Pressed,
-            },
-            Action::KeyChord {
-                keys: vec!["ctrl".into(), "a".into()],
-            },
-            Action::Text {
-                text: "abc".into(),
-                route: TextRoutePreference::VirtualKeyboard,
-            },
+        for (action, items) in [
+            (
+                Action::Key {
+                    key: "a".into(),
+                    state: InputState::Pressed,
+                },
+                1,
+            ),
+            (
+                Action::KeyChord {
+                    keys: vec!["ctrl".into(), "a".into(), "b".into()],
+                },
+                3,
+            ),
+            (
+                Action::Text {
+                    text: "abc".into(),
+                    route: TextRoutePreference::VirtualKeyboard,
+                },
+                3,
+            ),
         ] {
-            let refused = KeyboardState::prepare(&action, table, stop)
+            for stop_at in 1..=items {
+                let mut controller = waldo_controller::Controller::new(Duration::from_secs(30));
+                let connection = controller.connect();
+                let authority = controller
+                    .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
+                    .unwrap();
+                let stop = authority.cancellation();
+                let mut checked = 0;
+                let refused = KeyboardState::prepare(&action, table, || {
+                    checked += 1;
+                    if checked == stop_at {
+                        stop.cancel();
+                    }
+                    check_cancellation(stop)
+                })
                 .err()
                 .unwrap_or_else(|| panic!("{action:?} was prepared after a Stop"));
-            assert_eq!(refused.code, ErrorCode::Cancelled, "{action:?}");
+                assert_eq!(refused.code, ErrorCode::Cancelled, "{action:?}");
+                assert_eq!(checked, stop_at);
+            }
         }
-        let refused = KeyboardState::resolve_text("abc", table, Some(stop)).unwrap_err();
-        assert_eq!(refused.code, ErrorCode::Cancelled);
     }
 }
 
 #[cfg(test)]
 mod recorded_dispatch_tests {
-    use std::time::Duration;
+    use std::{
+        cell::Cell,
+        sync::{
+            Arc,
+            atomic::{AtomicU32, Ordering},
+        },
+        time::Duration,
+    };
 
     use waldo_action::{ActionExecutionFailure, ActionExecutor};
     use waldo_controller::{Controller, ExecutionToken};
-    use waldo_protocol::{Action, ErrorCode, InputState};
+    use waldo_protocol::{Action, ErrorCode, InputState, ProtocolError, TextRoutePreference};
 
+    use crate::ActiveLayout;
     use crate::scripted::{ScriptedKeyboard, SentInput};
 
     fn keys(sent: &[SentInput]) -> Vec<(u32, bool)> {
@@ -813,6 +838,295 @@ mod recorded_dispatch_tests {
         );
     }
 
+    fn key(keycode: u32, pressed: bool) -> SentInput {
+        SentInput::Key { keycode, pressed }
+    }
+
+    fn modifiers(depressed: u32, group: u32) -> SentInput {
+        SentInput::Modifiers {
+            depressed,
+            latched: 0,
+            locked: 0,
+            group,
+        }
+    }
+
+    #[test]
+    fn shifted_text_reuses_one_shift_press_and_release_on_the_wire() {
+        let keyboard = ScriptedKeyboard::start("us");
+        let (shift, a, b) = (
+            keyboard.keycode("shift"),
+            keyboard.keycode("a"),
+            keyboard.keycode("b"),
+        );
+        let text = Action::Text {
+            text: "AAB".into(),
+            route: TextRoutePreference::VirtualKeyboard,
+        };
+        let mut controller = Controller::new(Duration::from_secs(30));
+        keyboard
+            .executor()
+            .execute(&text, &token(&mut controller))
+            .unwrap();
+        let shift_mask = 1
+            << xkbcommon::xkb::Keymap::new_from_names(
+                &xkbcommon::xkb::Context::new(xkbcommon::xkb::CONTEXT_NO_ENVIRONMENT_NAMES),
+                "evdev",
+                "pc105",
+                "us",
+                "",
+                None,
+                xkbcommon::xkb::COMPILE_NO_FLAGS,
+            )
+            .unwrap()
+            .mod_get_index("Shift");
+        keyboard.expect_sent(&[
+            modifiers(0, 0),
+            key(shift, true),
+            modifiers(shift_mask, 0),
+            key(a, true),
+            key(a, false),
+            key(a, true),
+            key(a, false),
+            key(b, true),
+            key(b, false),
+            key(shift, false),
+            modifiers(0, 0),
+        ]);
+        assert_eq!(keyboard.checkpoint().len(), 11);
+    }
+
+    #[test]
+    fn a_stop_during_shifted_text_leaves_only_the_delivered_prefix_for_cleanup() {
+        let keyboard = ScriptedKeyboard::start("us");
+        let (shift, a, b) = (
+            keyboard.keycode("shift"),
+            keyboard.keycode("a"),
+            keyboard.keycode("b"),
+        );
+        let executor = keyboard.executor();
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let stop = token(&mut controller);
+        executor
+            .with_state(|state| {
+                let stop = stop.clone();
+                state.device.on_key = Some(Box::new(move |key, pressed| {
+                    if key == a && !pressed {
+                        stop.cancel();
+                    }
+                }));
+                Ok(())
+            })
+            .unwrap();
+        let text = Action::Text {
+            text: "AB".into(),
+            route: TextRoutePreference::VirtualKeyboard,
+        };
+        let interrupted = executor.execute(&text, &stop).unwrap_err();
+        assert!(matches!(
+            interrupted,
+            ActionExecutionFailure::Indeterminate { error, .. } if error.code == ErrorCode::Cancelled
+        ));
+        let prefix = keyboard.checkpoint();
+        assert_eq!(keys(&prefix), [(shift, true), (a, true), (a, false)]);
+        assert_eq!(executor.release_all(), None);
+        let sent = keyboard.finish();
+        assert_eq!(sent[..prefix.len()], prefix);
+        assert_eq!(
+            keys(&sent[prefix.len()..]),
+            [(shift, false)],
+            "the later key {b} must stay up"
+        );
+        assert!(matches!(
+            sent.last(),
+            Some(SentInput::Modifiers { depressed: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn switching_between_valid_layouts_refuses_and_replans_on_retry() {
+        let layout = Arc::new(AtomicU32::new(0));
+        let keyboard = ScriptedKeyboard::with_layout_source(
+            "us,de",
+            Arc::new({
+                let layout = Arc::clone(&layout);
+                move || {
+                    Ok(ActiveLayout {
+                        index: layout.load(Ordering::Relaxed),
+                        name: None,
+                    })
+                }
+            }),
+        );
+        // The German layout types z on the key that types y on US.
+        let german_z = keyboard.keycode("y");
+        let text = Action::Text {
+            text: "z".into(),
+            route: TextRoutePreference::VirtualKeyboard,
+        };
+        let executor = keyboard.executor();
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let stop = token(&mut controller);
+        let checks = Cell::new(0);
+        let refusal = executor
+            .execute_after_refresh(
+                &text,
+                &stop,
+                || Ok(()),
+                || {
+                    checks.set(checks.get() + 1);
+                    layout.store(1, Ordering::Relaxed);
+                    Ok(())
+                },
+                || panic!("a layout change must refuse before final confirmation"),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                &refusal,
+                ActionExecutionFailure::NotExecuted { error }
+                    if error.retryable && error.message.contains("layout changed")
+            ),
+            "{refusal:?}"
+        );
+        assert_eq!(checks.get(), 1);
+        assert!(keyboard.checkpoint().is_empty());
+
+        executor.execute(&text, &stop).unwrap();
+        let expected = [modifiers(0, 1), key(german_z, true), key(german_z, false)];
+        keyboard.expect_sent(&expected);
+        assert_eq!(keyboard.checkpoint(), expected);
+    }
+
+    #[test]
+    fn stop_during_the_post_refresh_target_check_prevents_confirmation_and_input() {
+        let layout_reads = Arc::new(AtomicU32::new(0));
+        let keyboard = ScriptedKeyboard::with_layout_source(
+            "us",
+            Arc::new({
+                let layout_reads = Arc::clone(&layout_reads);
+                move || {
+                    layout_reads.fetch_add(1, Ordering::Relaxed);
+                    Ok(ActiveLayout {
+                        index: 0,
+                        name: None,
+                    })
+                }
+            }),
+        );
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let stop = token(&mut controller);
+        let checks = Cell::new(0);
+        let refusal = keyboard
+            .executor()
+            .execute_after_refresh(
+                &chord(),
+                &stop,
+                || {
+                    assert_eq!(layout_reads.load(Ordering::Relaxed), 1);
+                    Ok(())
+                },
+                || {
+                    let check = checks.get() + 1;
+                    checks.set(check);
+                    assert_eq!(layout_reads.load(Ordering::Relaxed), check);
+                    if check == 2 {
+                        stop.cancel();
+                    }
+                    Ok(())
+                },
+                || panic!("a Stop during the second check must prevent confirmation"),
+            )
+            .unwrap_err();
+        assert_eq!(checks.get(), 2);
+        assert!(matches!(
+            refusal,
+            ActionExecutionFailure::NotExecuted { error } if error.code == ErrorCode::Cancelled
+        ));
+        assert!(keyboard.checkpoint().is_empty());
+    }
+
+    #[test]
+    fn a_keymap_refresh_failure_prevents_the_second_target_check() {
+        let keyboard = ScriptedKeyboard::start("us");
+        let executor = keyboard.executor();
+        let queue_keymap = executor
+            .with_state(|state| Ok(state.device.keymap_injector_for_test()))
+            .unwrap();
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let checked = Cell::new(false);
+        let refusal = executor
+            .execute_after_refresh(
+                &chord(),
+                &token(&mut controller),
+                || Ok(()),
+                || {
+                    assert!(
+                        !checked.replace(true),
+                        "target checked again before the refresh"
+                    );
+                    queue_keymap("invalid keymap".into());
+                    Ok(())
+                },
+                || panic!("the keymap refresh refused the action"),
+            )
+            .unwrap_err();
+        assert!(checked.get());
+        assert!(matches!(
+            refusal,
+            ActionExecutionFailure::NotExecuted { error }
+                if error.code == ErrorCode::UnsupportedCapability
+        ));
+        assert!(keyboard.checkpoint().is_empty());
+    }
+
+    #[test]
+    fn refusal_at_the_second_target_check_prevents_confirmation_and_input() {
+        let keyboard = ScriptedKeyboard::start("us");
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let failure = ProtocolError::focus_changed("the target moved during refresh");
+        let checked = Cell::new(false);
+        let refusal = keyboard
+            .executor()
+            .execute_after_refresh(
+                &chord(),
+                &token(&mut controller),
+                || Ok(()),
+                || {
+                    if checked.replace(true) {
+                        Err(ActionExecutionFailure::not_executed(failure.clone()))
+                    } else {
+                        Ok(())
+                    }
+                },
+                || panic!("the second target check refused the action"),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(refusal, ActionExecutionFailure::NotExecuted { error } if error == failure)
+        );
+        assert!(keyboard.checkpoint().is_empty());
+    }
+
+    #[test]
+    fn a_final_confirmation_refusal_sends_no_input() {
+        let keyboard = ScriptedKeyboard::start("us");
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let failure = ProtocolError::focus_changed("the final check refused dispatch");
+        let refusal = keyboard
+            .executor()
+            .execute_after_refresh(
+                &chord(),
+                &token(&mut controller),
+                || Ok(()),
+                || Ok(()),
+                || Err(ActionExecutionFailure::not_executed(failure.clone())),
+            )
+            .unwrap_err();
+        assert_eq!(refusal.error(), &failure);
+        assert!(keyboard.checkpoint().is_empty());
+    }
+
     #[test]
     fn a_stop_after_the_last_check_sends_none_of_the_actions_keys() {
         let keyboard = ScriptedKeyboard::start("us");
@@ -838,7 +1152,7 @@ mod recorded_dispatch_tests {
             ),
             "{refused:?}"
         );
-        assert_eq!(keys(&keyboard.finish()), Vec::new());
+        assert!(keyboard.checkpoint().is_empty());
     }
 
     #[test]
@@ -883,17 +1197,15 @@ mod recorded_dispatch_tests {
             ),
             "{interrupted:?}"
         );
+        let before_cleanup = keyboard.checkpoint();
+        let pressed = keys(&before_cleanup);
+        assert_eq!(pressed, [(shift, true), (ctrl, true), (a, true)]);
+
         assert_eq!(executor.release_all(), None);
         drop(executor);
-
         let sent = keyboard.finish();
-        let pressed = keys(&sent);
-        let interrupted_at = pressed.iter().position(|&key| key == (a, true)).unwrap();
-        assert_eq!(
-            pressed[..=interrupted_at],
-            [(shift, true), (ctrl, true), (a, true)]
-        );
-        let mut released = pressed[interrupted_at + 1..].to_vec();
+        assert_eq!(sent[..before_cleanup.len()], before_cleanup);
+        let mut released = keys(&sent[before_cleanup.len()..]);
         released.sort_unstable();
         let mut expected = vec![(shift, false), (ctrl, false), (a, false)];
         expected.sort_unstable();
@@ -1129,7 +1441,9 @@ mod release_tests {
             .with_state(|state| {
                 let mut model = state.model.clone();
                 let transitions = model
-                    .plan(PreparedKeyboardAction::Chord(vec![interrupted_key]), None)
+                    .plan(PreparedKeyboardAction::Chord(vec![interrupted_key]), || {
+                        Ok(())
+                    })
                     .unwrap();
                 state.emit_plan(model, &transitions, cancellation, |state, event| {
                     state.emit(event);

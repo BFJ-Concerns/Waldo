@@ -11,7 +11,7 @@ use std::{collections::HashSet, sync::Mutex};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use waldo_action::{ActionExecution, ActionExecutionFailure, ActionExecutor};
-use waldo_controller::ExecutionToken;
+use waldo_controller::{BackendCleanup, ExecutionToken};
 use waldo_endpoints::DesktopEndpoints;
 use waldo_protocol::{
     Action, ActionOutput, ActionRoute, ClipboardPreservationId, ConnectionId, DrivingSessionId,
@@ -629,22 +629,21 @@ impl ClipboardExecutor {
         }
     }
 
-    /// Attempts restoration at every driving-session cleanup boundary, and
-    /// returns the restoration failure the clipboard is still blocked on.
-    pub fn cleanup_preservation(&self) -> Result<(), ProtocolError> {
-        self.cleanup_with(Self::restore_snapshot)
-    }
-
+    /// Retries snapshot restoration. A pending paste without confirmed
+    /// ownership gives up its saved contents at this boundary.
     fn cleanup_with(
         &self,
         restore: impl FnOnce(
             &ClipboardSnapshot,
         ) -> Result<Option<stable_offer::Publication>, ProtocolError>,
-    ) -> Result<(), ProtocolError> {
+    ) -> Result<(), CleanupFailure> {
         let mut state = self.preservation.lock().map_err(|_| {
-            ProtocolError::internal("clipboard preservation state lock is poisoned")
+            CleanupFailure::Unconfirmed(ProtocolError::internal(
+                "clipboard preservation state lock is poisoned",
+            ))
         })?;
-        Self::restore_pending_paste(&mut state, None, stable_offer::restore_if_owned)?;
+        Self::restore_pending_paste(&mut state, None, stable_offer::restore_if_owned)
+            .map_err(CleanupFailure::Unconfirmed)?;
         Self::promote_publication_failure(&mut state);
         let snapshot = state
             .guard
@@ -661,7 +660,7 @@ impl ClipboardExecutor {
             }
             Err(error) => {
                 state.failure = Some(error.clone());
-                Err(error)
+                Err(CleanupFailure::Restoration(error))
             }
         }
     }
@@ -808,10 +807,28 @@ impl ActionExecutor for ClipboardExecutor {
     }
 
     fn release_all(&self) -> Option<String> {
-        self.cleanup_preservation()
-            .err()
-            .map(|error| self.limitation().unwrap_or(error.message))
+        self.release_for_lease_end().limitation()
     }
+
+    fn release_for_lease_end(&self) -> BackendCleanup {
+        let mut report = BackendCleanup::default();
+        match self.cleanup_with(Self::restore_snapshot) {
+            Ok(()) => {}
+            Err(CleanupFailure::Unconfirmed(error)) => {
+                report.clipboard = Some(self.limitation().unwrap_or(error.message));
+            }
+            Err(CleanupFailure::Restoration(error)) => {
+                report.clipboard_restore = Some(self.limitation().unwrap_or(error.message));
+            }
+        }
+        report
+    }
+}
+
+#[derive(Debug)]
+enum CleanupFailure {
+    Unconfirmed(ProtocolError),
+    Restoration(ProtocolError),
 }
 
 /// Validates the full advertised size and reports whether to offer STRING.
@@ -861,8 +878,9 @@ pub fn validate_action_shape(action: &Action) -> Result<(), ProtocolError> {
     }
 }
 
-/// The MIME types and base64 data a clipboard write offers, in order, or
-/// `None` for an action that writes nothing.
+/// The MIME types and base64 data a clipboard write or offer write offers,
+/// in order, or `None` for any other action, a paste and a restore among
+/// them, which change the clipboard by paths of their own.
 fn written_representations(action: &Action) -> Option<Vec<(&str, &str)>> {
     match action {
         Action::ClipboardWrite {
@@ -1214,7 +1232,9 @@ mod tests {
 
         controller.finish_execution(owner, Duration::ZERO);
         let cleanup = controller.begin_session_cleanup(desktop, owner).unwrap();
-        let limitation = executor.release_all().unwrap();
+        let report = executor.release_for_lease_end();
+        assert!(report.clipboard_restore.is_none());
+        let limitation = report.clipboard.unwrap();
         controller.end_lease(cleanup);
         assert!(limitation.contains("paste acknowledgement failed"));
         assert!(limitation.contains("preservation guard"), "{limitation}");
@@ -1560,6 +1580,143 @@ mod tests {
         executor.restore_paste(snapshot, cancellation).unwrap_err();
         assert!(executor.release_all().unwrap().contains("worker ended"));
         assert!(executor.ensure_mutation_allowed().is_ok());
+        assert_eq!(desktop.end(), None);
+    }
+
+    fn read_clipboard(
+        executor: &ClipboardExecutor,
+        mime_type: &str,
+        cancellation: &waldo_controller::ExecutionToken,
+    ) -> Vec<u8> {
+        let result = executor
+            .execute(
+                &Action::ClipboardRead {
+                    mime_type: mime_type.into(),
+                },
+                cancellation,
+            )
+            .unwrap();
+        let Some(ActionOutput::Clipboard {
+            mime_type: offered,
+            data_base64,
+            ..
+        }) = result.output
+        else {
+            panic!("a read of {mime_type} must return clipboard bytes");
+        };
+        assert_eq!(offered, mime_type, "the type the clipboard offered");
+        BASE64.decode(data_base64).unwrap()
+    }
+
+    /// Under each binding the compositor offers, a write offers every type
+    /// it was given, and a restore and a paste each give back what they
+    /// found.
+    #[test]
+    #[ignore = "requires Niri, Xvfb, AT-SPI and a systemd user manager"]
+    fn each_binding_writes_every_type_and_gives_back_what_it_found() {
+        use std::sync::atomic::Ordering::Acquire;
+
+        let root = super::desktop_directory::DesktopDirectory::new();
+        let desktop =
+            PrivateDesktop::start(&DesktopSpec::in_directory(root.desktop_path())).unwrap();
+        let html = "text/html";
+        let plain = "text/plain;charset=utf-8";
+
+        for wlr in [false, true] {
+            let binding = if wlr { "wlr" } else { "ext" };
+            if wlr {
+                super::stable_offer::bind_wlr_on(desktop.endpoints());
+            }
+            // Each step that changes the clipboard binds the protocol under
+            // test on a connection of its own.
+            let binds_wlr = |step: &str, change: &mut dyn FnMut()| {
+                let before = super::stable_offer::WLR_BINDS.load(Acquire);
+                change();
+                assert_eq!(
+                    super::stable_offer::WLR_BINDS.load(Acquire) > before,
+                    wlr,
+                    "{step} under {binding} bound the wrong protocol"
+                );
+            };
+            let executor = ClipboardExecutor::initialise(desktop.endpoints()).unwrap();
+            let mut controller = Controller::new(Duration::from_secs(30));
+            let connection = controller.connect();
+            let authority = controller
+                .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
+                .unwrap();
+            let cancellation = authority.cancellation();
+            let offer = Action::ClipboardWriteOffer {
+                representations: vec![
+                    ClipboardRepresentation {
+                        mime_type: html.into(),
+                        data_base64: BASE64.encode(format!("<b>{binding}</b>")),
+                    },
+                    ClipboardRepresentation {
+                        mime_type: plain.into(),
+                        data_base64: BASE64.encode(binding),
+                    },
+                ],
+            };
+            let offered = |executor: &ClipboardExecutor| {
+                assert_eq!(
+                    read_clipboard(executor, html, cancellation),
+                    format!("<b>{binding}</b>").as_bytes(),
+                    "{binding}"
+                );
+                assert_eq!(
+                    read_clipboard(executor, plain, cancellation),
+                    binding.as_bytes(),
+                    "{binding}"
+                );
+            };
+
+            binds_wlr("the write", &mut || {
+                executor.execute(&offer, cancellation).unwrap();
+            });
+            offered(&executor);
+
+            let preserved = executor
+                .execute(&Action::ClipboardPreserve {}, cancellation)
+                .unwrap();
+            let Some(ActionOutput::ClipboardPreservation { preservation_id }) = preserved.output
+            else {
+                panic!("a preserve must return its guard's number");
+            };
+            executor
+                .execute(
+                    &Action::ClipboardWrite {
+                        mime_type: plain.into(),
+                        data_base64: BASE64.encode("replacement"),
+                    },
+                    cancellation,
+                )
+                .unwrap();
+            assert_eq!(
+                read_clipboard(&executor, plain, cancellation),
+                b"replacement"
+            );
+            binds_wlr("the guard's restore", &mut || {
+                executor
+                    .execute(&Action::ClipboardRestore { preservation_id }, cancellation)
+                    .unwrap();
+            });
+            offered(&executor);
+
+            let mut snapshot = executor.snapshot_for_paste(cancellation).unwrap();
+            binds_wlr("the paste's offer", &mut || {
+                executor
+                    .offer_paste_text("temporary", &mut snapshot, cancellation)
+                    .unwrap();
+            });
+            assert_eq!(read_clipboard(&executor, plain, cancellation), b"temporary");
+            let mut snapshot = Some(snapshot);
+            binds_wlr("the paste's restore", &mut || {
+                executor
+                    .restore_paste(snapshot.take().unwrap(), cancellation)
+                    .unwrap();
+            });
+            offered(&executor);
+        }
         assert_eq!(desktop.end(), None);
     }
 
@@ -1962,7 +2119,10 @@ mod tests {
                 ))
             })
             .unwrap_err();
-        assert!(failure.message.contains("acknowledgement loss"));
+        assert!(matches!(
+            failure, super::CleanupFailure::Restoration(error)
+                if error.message.contains("acknowledgement loss")
+        ));
 
         assert!(executor.ensure_mutation_allowed().is_err());
         let limitation = executor.limitation().unwrap();
@@ -2071,51 +2231,52 @@ mod tests {
         ));
     }
 
+    /// Each of a guard's number, owner and driving session alone refuses
+    /// a restore or a keep that differs from it, and leaves the guard live.
     #[test]
-    fn restoration_is_scoped_to_the_guard_owner_and_driving_session() {
-        let executor = guarded_executor(ConnectionId::new(9), DrivingSessionId::new(9));
+    fn restoring_and_keeping_are_refused_where_one_of_number_owner_and_session_differs() {
         let mut controller = Controller::new(Duration::from_secs(30));
         let owner = controller.connect();
         let authority = controller
             .begin_execution(controller.live_desktop(), owner, Duration::ZERO)
             .unwrap();
+        let cancellation = authority.cancellation();
+        let caller_owner = cancellation.owner();
+        let caller_session = cancellation.driving_session();
+        let other_owner = ConnectionId::new(caller_owner.get() + 1);
+        let other_session = DrivingSessionId::new(caller_session.get() + 1);
+        let guard_number = ClipboardPreservationId::new(1);
+        let other_number = ClipboardPreservationId::new(2);
 
-        let result = executor.execute(
-            &Action::ClipboardRestore {
-                preservation_id: ClipboardPreservationId::new(1),
-            },
-            authority.cancellation(),
-        );
-
-        assert!(matches!(
-            result,
-            Err(ActionExecutionFailure::NotExecuted { error })
-                if error.code == ErrorCode::NotLeaseOwner
-        ));
-    }
-
-    #[test]
-    fn keeping_is_scoped_to_the_guard_owner_and_driving_session() {
-        let executor = guarded_executor(ConnectionId::new(9), DrivingSessionId::new(9));
-        let mut controller = Controller::new(Duration::from_secs(30));
-        let owner = controller.connect();
-        let authority = controller
-            .begin_execution(controller.live_desktop(), owner, Duration::ZERO)
-            .unwrap();
-
-        let result = executor.execute(
-            &Action::ClipboardKeep {
-                preservation_id: ClipboardPreservationId::new(1),
-            },
-            authority.cancellation(),
-        );
-
-        assert!(matches!(
-            result,
-            Err(ActionExecutionFailure::NotExecuted { error })
-                if error.code == ErrorCode::NotLeaseOwner
-        ));
-        assert!(executor.preservation.lock().unwrap().guard.is_some());
+        for (difference, guard_owner, guard_session, asked_number) in [
+            ("number", caller_owner, caller_session, other_number),
+            ("owner", other_owner, caller_session, guard_number),
+            ("session", caller_owner, other_session, guard_number),
+        ] {
+            let executor = guarded_executor(guard_owner, guard_session);
+            for action in [
+                Action::ClipboardRestore {
+                    preservation_id: asked_number,
+                },
+                Action::ClipboardKeep {
+                    preservation_id: asked_number,
+                },
+            ] {
+                let result = executor.execute(&action, cancellation);
+                assert!(
+                    matches!(
+                        &result,
+                        Err(ActionExecutionFailure::NotExecuted { error })
+                            if error.code == ErrorCode::NotLeaseOwner
+                    ),
+                    "{action:?} with a differing {difference}: {result:?}"
+                );
+                assert!(
+                    executor.preservation.lock().unwrap().guard.is_some(),
+                    "{action:?} with a differing {difference} consumed the guard"
+                );
+            }
+        }
     }
 
     #[test]
