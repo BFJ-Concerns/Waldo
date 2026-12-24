@@ -1026,7 +1026,7 @@ fn withdrawn_by_stop() -> ProtocolError {
 fn repeated_act() -> ProtocolError {
     ProtocolError {
         code: waldo_protocol::ErrorCode::Cancelled,
-        message: "Waldo is no longer waiting for the answer this act brings: the act was made again with it already, or the question was put before this server started or given up since. None of the actions in this copy ran".into(),
+        message: "Waldo has already taken the operator's answer that came with this act, or is no longer waiting for it, as after a restart. None of the actions in this copy ran, but an earlier copy of the act may have run: go by that copy's result or, without one, observe the desktop before you decide whether anything is still to be sent".into(),
         retryable: false,
     }
 }
