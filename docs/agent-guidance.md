@@ -598,7 +598,9 @@ put back:
   Such a call is never answered, so this comes once, on the next result. Waldo
   stopped the batch and released every desktop the server was driving, and the
   entry's `receipts` say how far the batch got. It can carry a
-  `cleanup_limitation` of its own, read as the one above.
+  `cleanup_limitation` of its own, read as the one above. An interruption with
+  no Act running releases nothing: an agent that was driving a desktop still
+  is, and sends a Stop to hand it back.
 - **`previous_lease_limitation`** on an Act result: the same for an earlier
   lease on that desktop that lapsed or lost its connection, or whose Stop was
   answered to a client that had gone. It comes once and

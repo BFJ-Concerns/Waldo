@@ -5,8 +5,8 @@ A private desktop ends when its compositor stops, when somebody closes it with
 Waldo shuts down. You find out in one of three ways:
 
 - **An Act cut short.** The desktop ended while the batch ran. The result has
-  `stop_reason` `cancelled` and a `completion_error` with the code
-  `unknown_desktop`. Keyboard and pointer input the batch had sent is
+  a `completion_error` with the code `unknown_desktop`, and its `stop_reason`
+  is `cancelled` or, where the end made an action fail, that failure's. Keyboard and pointer input the batch had sent is
   `indeterminate` with that code, because the window may have closed before
   taking it in.
 - **A refusal.** A request naming the desktop by its `desktop_id` answers
