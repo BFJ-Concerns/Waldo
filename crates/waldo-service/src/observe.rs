@@ -788,14 +788,14 @@ mod tests {
             TreeCoverage::CutShort,
             &[
                 waldo_accessibility::UNANCHORED_BOUNDS_LIMITATION,
-                waldo_accessibility::INCOMPLETE_TREE_LIMITATION,
+                waldo_accessibility::HIDDEN_LEFT_OUT_LIMITATION,
             ],
         ));
         assert!(available);
         assert!(!complete);
         let limitation = limitation.expect("a cut-short tree must be explained");
         assert!(
-            limitation.contains("too large to read whole"),
+            limitation.contains("more elements than are listed"),
             "{limitation}"
         );
         assert!(limitation.contains("could not be anchored"), "{limitation}");

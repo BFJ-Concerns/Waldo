@@ -39,11 +39,18 @@ enum Reply {
     Actions(&'static [(&'static str, &'static str, &'static str)]),
     /// The element's states, as `GetState` answers.
     States(StateSet),
+    /// The same states to this call and every later one, until the client
+    /// goes: an element that never changes.
+    RepeatedStates(StateSet),
     /// A reference to the peer's own object, as a method returns it.
     Itself,
     /// A reference to the peer's own object, as `Get` answers for a
     /// property that holds one.
     ItselfAsProperty,
+    /// A string property value, as `Get` answers.
+    Property(&'static str),
+    /// An empty set of attributes, as `GetAttributes` answers.
+    NoAttributes,
     /// No answer at all, as from an application stopped by SIGSTOP.
     Silence,
     /// Cancel only after the peer has received the expected call.
@@ -91,7 +98,7 @@ fn with_script<R: Into<Reply> + Send>(script: Vec<(&str, &str, R)>, read: impl F
                     .unwrap();
                 let header = message.header();
                 assert_eq!(header.destination().unwrap().as_str(), NAME);
-                assert_eq!(header.path().unwrap().as_str(), PATH);
+                assert!([PATH, APPLICATION_ROOT].contains(&header.path().unwrap().as_str()));
                 assert_eq!(header.interface().unwrap().as_str(), interface);
                 assert_eq!(header.member().unwrap().as_str(), method);
                 match result.into() {
@@ -114,9 +121,23 @@ fn with_script<R: Into<Reply> + Send>(script: Vec<(&str, &str, R)>, read: impl F
                     Reply::Int(value) => connection.reply(&header, &value).unwrap(),
                     Reply::Actions(actions) => connection.reply(&header, &actions).unwrap(),
                     Reply::States(states) => connection.reply(&header, &states).unwrap(),
+                    Reply::RepeatedStates(states) => {
+                        connection.reply(&header, &states).unwrap();
+                        while let Some(Ok(message)) = incoming.next() {
+                            let header = message.header();
+                            assert_eq!(header.member().unwrap().as_str(), method);
+                            connection.reply(&header, &states).unwrap();
+                        }
+                    }
                     Reply::Itself => connection.reply(&header, &itself()).unwrap(),
                     Reply::ItselfAsProperty => connection
                         .reply(&header, &zbus::zvariant::Value::from(itself()))
+                        .unwrap(),
+                    Reply::Property(value) => connection
+                        .reply(&header, &zbus::zvariant::Value::from(value))
+                        .unwrap(),
+                    Reply::NoAttributes => connection
+                        .reply(&header, &HashMap::<String, String>::new())
                         .unwrap(),
                     Reply::Silence => {}
                     Reply::Cancel(cancellation) => cancellation.cancel(),
@@ -557,6 +578,34 @@ fn set_text_script(
 /// The calls a peer expects, in order, each with its answer.
 type Script = Vec<(&'static str, &'static str, Reply)>;
 
+/// The reads that find an option, in `states`, that takes actions.
+fn option_script(states: StateSet) -> Script {
+    vec![
+        (ACCESSIBLE, "GetRoleName", Reply::Text("list item")),
+        (ACCESSIBLE, "GetRoleName", Reply::Text("list item")),
+        (
+            ACCESSIBLE,
+            "GetInterfaces",
+            Reply::Names(&[ACCESSIBLE, ACTION]),
+        ),
+        (ACCESSIBLE, "GetState", Reply::States(states)),
+    ]
+}
+
+/// The reads that learn a browser's names for an option's actions, which it
+/// leaves out where it gives them all at once.
+fn select_action_reads() -> Script {
+    vec![
+        (
+            ACTION,
+            "GetActions",
+            Reply::Actions(&[("", "", ""), (";;", ";;", ";;"), ("menu", "", "")]),
+        ),
+        (ACTION, "GetName", Reply::Text("showContextMenu")),
+        (ACTION, "GetName", Reply::Text("select")),
+    ]
+}
+
 /// The reads each operation makes of the peer's object before the one call
 /// that changes it, which the peer is never asked for. A selection reads
 /// the element's parent, which the peer answers with the element itself:
@@ -584,6 +633,7 @@ fn reads_before_the_change() -> Vec<(AccessibilityOperation, Script)> {
     ));
     let mut select_reads = confirmed(&[ACCESSIBLE, SELECTION]);
     select_reads.extend([
+        (ACCESSIBLE, "GetState", Reply::States(StateSet::empty())),
         (PROPERTIES, "Get", Reply::ItselfAsProperty),
         (ACCESSIBLE, "GetIndexInParent", Reply::Int(0)),
         (
@@ -593,6 +643,8 @@ fn reads_before_the_change() -> Vec<(AccessibilityOperation, Script)> {
         ),
         (ACCESSIBLE, "GetChildAtIndex", Reply::Itself),
     ]);
+    let mut choose_reads = option_script(StateSet::empty());
+    choose_reads.extend(select_action_reads());
     let [role, confirm, interfaces, _] = set_text_script(&[ACCESSIBLE, EDITABLE_TEXT, TEXT]);
     let [value_role, value_confirm, value_interfaces, _] = set_text_script(&[ACCESSIBLE, VALUE]);
     vec![
@@ -604,6 +656,7 @@ fn reads_before_the_change() -> Vec<(AccessibilityOperation, Script)> {
         ),
         (AccessibilityOperation::Focus {}, focus_reads),
         (AccessibilityOperation::Select {}, select_reads),
+        (AccessibilityOperation::Select {}, choose_reads),
     ]
 }
 
@@ -737,4 +790,208 @@ fn set_text_accepted_by_a_field_holding_other_text_of_its_length_is_indeterminat
             assert_eq!(error.error().code, ErrorCode::VerificationFailed);
         },
     );
+}
+
+fn select(
+    connection: Connection,
+    cancellation: &ExecutionToken,
+) -> Result<ActionExecution, ActionExecutionFailure> {
+    let (backend, handle) = backend(connection);
+    backend.execute_accessibility(
+        &handle,
+        &AccessibilityOperation::Select {},
+        &[&window()],
+        &|_| Ok(()),
+        cancellation,
+    )
+}
+
+#[test]
+fn an_option_is_chosen_by_its_own_action_and_waited_for() {
+    let selected = StateSet::new(atspi_common::State::Selected);
+    let mut script = option_script(StateSet::empty());
+    script.extend(select_action_reads());
+    script.extend([
+        (ACTION, "DoAction", Reply::Bool(true)),
+        (ACCESSIBLE, "GetState", Reply::States(StateSet::empty())),
+        (ACCESSIBLE, "GetState", Reply::States(selected)),
+    ]);
+    with_script(script, |connection| {
+        select(connection, &token()).unwrap();
+    });
+}
+
+#[test]
+fn an_option_already_chosen_is_left_alone() {
+    // The peer fails the test at any call after its state is read.
+    let selected = StateSet::new(atspi_common::State::Selected);
+    with_script(option_script(selected), |connection| {
+        select(connection, &token()).unwrap();
+    });
+}
+
+#[test]
+fn an_option_that_never_shows_as_chosen_is_indeterminate_at_the_deadline() {
+    let mut script = option_script(StateSet::empty());
+    script.extend(select_action_reads());
+    script.extend([
+        (ACTION, "DoAction", Reply::Bool(true)),
+        (
+            ACCESSIBLE,
+            "GetState",
+            Reply::RepeatedStates(StateSet::empty()),
+        ),
+    ]);
+    with_script(script, |connection| {
+        let started = Instant::now();
+        let error = select(connection, &token()).unwrap_err();
+        assert!(started.elapsed() >= Duration::from_secs(1));
+        assert!(matches!(
+            error,
+            ActionExecutionFailure::Indeterminate { .. }
+        ));
+        assert_eq!(error.error().code, ErrorCode::VerificationFailed);
+    });
+}
+
+#[test]
+fn an_element_selected_through_its_parent_is_waited_for() {
+    let (_, mut script) = reads_before_the_change()
+        .into_iter()
+        .find(|(operation, _)| matches!(operation, AccessibilityOperation::Select {}))
+        .unwrap();
+    script.extend([
+        (SELECTION, "SelectChild", Reply::Bool(true)),
+        (SELECTION, "IsChildSelected", Reply::Bool(false)),
+        (SELECTION, "IsChildSelected", Reply::Bool(true)),
+    ]);
+    with_script(script, |connection| {
+        select(connection, &token()).unwrap();
+    });
+}
+
+#[test]
+fn an_action_is_invoked_at_the_index_its_own_name_has() {
+    let mut script = option_script(StateSet::empty());
+    script.pop();
+    script.extend(select_action_reads());
+    script.push((ACTION, "DoAction", Reply::Bool(true)));
+    with_script(script, |connection| {
+        let (backend, handle) = backend(connection);
+        let operation = AccessibilityOperation::Invoke {
+            action: "select".into(),
+        };
+        backend
+            .execute_accessibility(&handle, &operation, &[&window()], &|_| Ok(()), &token())
+            .unwrap();
+    });
+}
+
+#[test]
+fn chromium_alone_is_asked_for_its_page() {
+    let asked = |script: Script| {
+        let answer = std::sync::Mutex::new(None);
+        with_script(script, |connection| {
+            let peer = key();
+            *answer.lock().unwrap() = ask_for_page(&Bus::uncancelled(&connection), &peer).ok();
+        });
+        answer.into_inner().unwrap()
+    };
+    let toolkit = |name| (PROPERTIES, "Get", Reply::Property(name));
+    assert_eq!(asked(vec![toolkit("Gecko")]), Some(false));
+    assert_eq!(
+        asked(vec![
+            toolkit("Chromium"),
+            (ACCESSIBLE, "GetAttributes", Reply::NoAttributes),
+        ]),
+        Some(true)
+    );
+}
+
+#[test]
+fn a_click_chooses_an_option_in_firefox_alone() {
+    let clicked = |rest: Script| {
+        let mut script = option_script(StateSet::empty());
+        script.push((ACTION, "GetActions", Reply::Actions(&[("click", "", "")])));
+        script.extend(rest);
+        script
+    };
+    let firefox = clicked(vec![
+        (PROPERTIES, "Get", Reply::Property("Gecko")),
+        (ACTION, "DoAction", Reply::Bool(true)),
+        (
+            ACCESSIBLE,
+            "GetState",
+            Reply::States(StateSet::new(atspi_common::State::Selected)),
+        ),
+    ]);
+    with_script(firefox, |connection| {
+        select(connection, &token()).unwrap();
+    });
+
+    // Elsewhere the element's parent is what selects it, and here it has no
+    // way to.
+    let other = clicked(vec![
+        (PROPERTIES, "Get", Reply::Property("gtk")),
+        (PROPERTIES, "Get", Reply::ItselfAsProperty),
+        (ACCESSIBLE, "GetIndexInParent", Reply::Int(0)),
+        (ACCESSIBLE, "GetInterfaces", Reply::Names(&[ACCESSIBLE])),
+    ]);
+    with_script(other, |connection| {
+        let error = select(connection, &token()).unwrap_err();
+        assert!(matches!(error, ActionExecutionFailure::NotExecuted { .. }));
+        assert_eq!(error.error().code, ErrorCode::UnsupportedCapability);
+    });
+}
+
+#[test]
+fn an_option_that_leaves_the_screen_with_its_menu_was_chosen() {
+    let showing = StateSet::new(atspi_common::State::Showing);
+    let left: [fn() -> Script; 3] = [
+        || {
+            let defunct = atspi_common::State::Showing | atspi_common::State::Defunct;
+            vec![(
+                ACCESSIBLE,
+                "GetState",
+                Reply::States(StateSet::new(defunct)),
+            )]
+        },
+        || vec![(ACCESSIBLE, "GetState", Reply::States(StateSet::empty()))],
+        || {
+            vec![(
+                ACCESSIBLE,
+                "GetState",
+                Reply::Error(fdo::Error::UnknownObject("closed".into())),
+            )]
+        },
+    ];
+    for left in left {
+        let mut script = option_script(showing);
+        script.extend(select_action_reads());
+        script.extend([
+            (ACTION, "DoAction", Reply::Bool(true)),
+            (ACCESSIBLE, "GetState", Reply::States(showing)),
+        ]);
+        script.extend(left());
+        with_script(script, |connection| {
+            select(connection, &token()).unwrap();
+        });
+    }
+
+    // One that was off the screen to begin with has not left it.
+    let mut script = option_script(StateSet::empty());
+    script.extend(select_action_reads());
+    script.push((ACTION, "DoAction", Reply::Bool(true)));
+    script.push((
+        ACCESSIBLE,
+        "GetState",
+        Reply::Error(fdo::Error::UnknownObject("closed".into())),
+    ));
+    with_script(script, |connection| {
+        let error = select(connection, &token()).unwrap_err();
+        assert!(matches!(
+            error,
+            ActionExecutionFailure::Indeterminate { .. }
+        ));
+    });
 }

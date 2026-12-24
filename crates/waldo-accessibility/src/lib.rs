@@ -1,14 +1,16 @@
 //! AT-SPI observation of one window and deterministic element actions.
 
+mod choice;
 mod focused_field;
 mod introspection;
+mod listing;
 mod paste;
 mod text_entry;
 
 pub use paste::{FocusedPaste, PasteReadback};
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     ops::ControlFlow,
     sync::Mutex,
     thread,
@@ -29,13 +31,13 @@ use zbus::blocking::Connection;
 
 use crate::{
     bus::{Bus, Object, Unfinished},
+    listing::{LeftOut, MAX_NODES, Reach, most_useful, walk},
     x11_owner::X11Owner,
 };
 
 mod bus;
 mod x11_owner;
 
-const MAX_NODES: usize = 256;
 /// How many applications on the accessibility bus a snapshot searches for
 /// the window's own.
 const MAX_APPLICATIONS: usize = 128;
@@ -46,12 +48,24 @@ const MAX_TEXT_CHARACTERS: usize = 512;
 const SET_TEXT_READBACK_DEADLINE: Duration = Duration::from_secs(1);
 const SET_TEXT_READBACK_POLL: Duration = Duration::from_millis(20);
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
+const APPLICATION: &str = "org.a11y.atspi.Application";
 const ACTION: &str = "org.a11y.atspi.Action";
 const COMPONENT: &str = "org.a11y.atspi.Component";
 const EDITABLE_TEXT: &str = "org.a11y.atspi.EditableText";
 const SELECTION: &str = "org.a11y.atspi.Selection";
 const TEXT: &str = "org.a11y.atspi.Text";
 const VALUE: &str = "org.a11y.atspi.Value";
+/// The path of the object every application registers for itself.
+const APPLICATION_ROOT: &str = "/org/a11y/atspi/accessible/root";
+/// The toolkits of Chromium, Electron and the browsers built on Chromium, and
+/// of Firefox, as they name themselves.
+const CHROMIUM: &str = "Chromium";
+const GECKO: &str = "Gecko";
+/// How long Chromium has to list a window's page once it was asked for it.
+const PAGE_DEADLINE: Duration = Duration::from_secs(1);
+const PAGE_POLL: Duration = Duration::from_millis(50);
+/// The role of a page in a browser's window.
+const PAGE_ROLE: &str = "document web";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
 /// Checks accessibility arguments independently of the desktop and element.
@@ -93,7 +107,7 @@ pub struct AccessibilitySnapshot {
 pub enum TreeCoverage {
     /// Every node of the window's tree was read.
     Whole,
-    /// The window's tree was read up to the node budget: an element absent
+    /// The window has more elements than `nodes` holds: an element absent
     /// from the nodes may still exist, and focus beyond them is unknown.
     CutShort,
     /// No tree was shown to be the window's, so the snapshot holds no
@@ -101,8 +115,20 @@ pub enum TreeCoverage {
     NotFound,
 }
 
-/// Tells the agent that elements missing from a cut-short tree may exist.
-pub const INCOMPLETE_TREE_LIMITATION: &str = "the accessibility tree was too large to read whole; elements and focus beyond the nodes listed were not inspected";
+/// Tells the agent that a cut-short list holds what the window shows, and
+/// that hidden elements missing from it may exist.
+pub const HIDDEN_LEFT_OUT_LIMITATION: &str = "the window has more elements than are listed; those its application marks as showing were read first, and what was left out is under elements marked as not showing, such as background tabs and closed menus, or among the choices of a closed drop-down";
+
+/// Tells the agent that elements the window shows may be missing from a
+/// cut-short list.
+pub const SHOWING_LEFT_OUT_LIMITATION: &str = "the window has more elements than are listed, and some that are showing were left out; those that can be acted on were kept before those that only hold text";
+
+/// Tells the agent why an element's text cannot be set by its handle, and what
+/// enters text there instead.
+const UNEDITABLE_FIELD: &str = "the element's application takes no text for it through accessibility, as Chromium browsers and Electron do not for the fields of a page; nothing was sent. A text action enters text there, and needs the field focused in the window that has focus";
+
+/// Tells the agent why a Chromium window's page may be missing.
+pub const NO_PAGE_LIMITATION: &str = "the window's page lists no elements: it is empty, or the browser had not finished listing it, in which case a later observation holds them";
 
 /// Tells the agent why element bounds are absent: the application's
 /// coordinates could not be related to the window's place on the screen.
@@ -155,6 +181,17 @@ struct RawNode {
     actions: Vec<String>,
     children: Vec<ObjectKey>,
     focused: bool,
+}
+
+impl RawNode {
+    /// Whether the node has the AT-SPI state named `state`.
+    fn is(&self, state: &str) -> bool {
+        self.states.iter().any(|held| held == state)
+    }
+
+    fn reach_of_children(&self) -> Reach {
+        Reach::of_children(|state| self.is(state))
+    }
 }
 
 impl AccessibilityBackend {
@@ -395,14 +432,9 @@ impl AccessibilityBackend {
                 require_interface(&interfaces, Interface::Action, "actions")?;
                 let proxy =
                     proxy(&bus, &key, ACTION).map_err(ActionExecutionFailure::not_executed)?;
-                let actions: Vec<AtspiAction> = read_before_action(required(
-                    &proxy,
-                    proxy.call("GetActions", &()),
-                    "enumerate element actions",
-                ))?;
-                let index = actions
+                let index = read_before_action(action_names(&proxy))?
                     .iter()
-                    .position(|candidate| candidate.name == *action)
+                    .position(|name| !name.is_empty() && name == action)
                     .ok_or_else(|| {
                         ActionExecutionFailure::not_executed(ProtocolError::invalid_request(
                             format!("element has no accessibility action named {action:?}"),
@@ -415,7 +447,11 @@ impl AccessibilityBackend {
                 )?;
             }
             AccessibilityOperation::SetText { text } => {
-                require_interface(&interfaces, Interface::EditableText, "editable text")?;
+                if !interfaces.contains(Interface::EditableText) {
+                    return Err(ActionExecutionFailure::not_executed(
+                        ProtocolError::unsupported_capability(UNEDITABLE_FIELD),
+                    ));
+                }
                 let proxy = proxy(&bus, &key, EDITABLE_TEXT)
                     .map_err(ActionExecutionFailure::not_executed)?;
                 window_held()?;
@@ -465,76 +501,14 @@ impl AccessibilityBackend {
                     ));
                 }
             }
-            AccessibilityOperation::Select {} => {
-                let parent: ObjectRefOwned = read_before_action(required(
-                    &accessible,
-                    accessible.get_property("Parent"),
-                    "resolve selection parent",
-                ))?;
-                // An element with no parent has nothing to select it, and a
-                // fresh handle for it would have no parent either.
-                let Some(parent) = object_key(&parent) else {
-                    return Err(ActionExecutionFailure::not_executed(
-                        ProtocolError::unsupported_capability(
-                            "accessibility element has no parent that could select it",
-                        ),
-                    ));
-                };
-                let index: i32 = read_before_action(required(
-                    &accessible,
-                    accessible.call("GetIndexInParent", &()),
-                    "resolve selection index",
-                ))?;
-                // An element that gives no index in its parent cannot be
-                // named to the parent, and a fresh handle for it would give
-                // none either.
-                if index < 0 {
-                    return Err(ActionExecutionFailure::not_executed(
-                        ProtocolError::unsupported_capability(
-                            "accessibility element gives no index in its parent to select it by",
-                        ),
-                    ));
-                }
-                let parent_accessible = proxy(&bus, &parent, ACCESSIBLE)
-                    .map_err(ActionExecutionFailure::not_executed)?;
-                let parent_interfaces: InterfaceSet = read_before_action(required(
-                    &parent_accessible,
-                    parent_accessible.call("GetInterfaces", &()),
-                    "read selection parent interfaces",
-                ))?;
-                require_interface(&parent_interfaces, Interface::Selection, "selection")?;
-                let indexed_child: ObjectRefOwned = read_before_action(required(
-                    &parent_accessible,
-                    parent_accessible.call("GetChildAtIndex", &index),
-                    "resolve indexed selection child",
-                ))?;
-                if object_key(&indexed_child).as_ref() != Some(&key) {
-                    return Err(ActionExecutionFailure::not_executed(stale_target(
-                        "accessibility selection parent no longer contains the observed child",
-                    )));
-                }
-                let selection = proxy(&bus, &parent, SELECTION)
-                    .map_err(ActionExecutionFailure::not_executed)?;
-                window_held()?;
-                require_true(
-                    selection.call("SelectChild", &index),
-                    "select accessibility element",
-                )?;
-                let selected: bool =
-                    selection.call("IsChildSelected", &index).map_err(|error| {
-                        after_dispatch("verify selected accessibility child", error)
-                    })?;
-                if !selected {
-                    return Err(ActionExecutionFailure::indeterminate(
-                        ActionRoute::Accessibility,
-                        ProtocolError {
-                            code: ErrorCode::VerificationFailed,
-                            message: "AT-SPI accepted selection without selecting the child".into(),
-                            retryable: false,
-                        },
-                    ));
-                }
-            }
+            AccessibilityOperation::Select {} => choice::select(
+                &bus,
+                &key,
+                &accessible,
+                &interfaces,
+                &window_held,
+                cancellation,
+            )?,
         }
         Ok(ActionRoute::Accessibility.into())
     }
@@ -753,6 +727,10 @@ trait AccessibilitySource {
     /// What a search for the focused element needs of an object: whether it
     /// has focus, its identity where it does, and its children.
     fn read_focus(&self, key: &ObjectKey) -> Result<FocusNode, ReadError>;
+    /// Asks the application of the window at `root` to list the window's
+    /// page, where it lists one only once asked. Returns whether it is such
+    /// an application, whose page may take a moment to appear.
+    fn ask_for_page(&self, root: &ObjectKey) -> Result<bool, ProtocolError>;
     /// The process the desktop's X server records as owning `window`, where
     /// Niri shows the window through its X11 bridge.
     fn x11_owner(&self, window: &WindowState, size: Option<LogicalSize>) -> X11Owner;
@@ -784,6 +762,12 @@ impl AccessibilitySource for BusSource<'_> {
         read_focus_node(&self.bus, key)
     }
 
+    fn ask_for_page(&self, root: &ObjectKey) -> Result<bool, ProtocolError> {
+        ask_for_page(&self.bus, root)
+            .or_gone()
+            .map(|asked| asked == Some(true))
+    }
+
     fn x11_owner(&self, window: &WindowState, size: Option<LogicalSize>) -> X11Owner {
         x11_owner::x11_owner(self.endpoints, window, size)
     }
@@ -811,16 +795,26 @@ fn take_snapshot(
         }
         Ok(())
     };
+    let not_found = |reason: String| AccessibilitySnapshot {
+        nodes: Vec::new(),
+        focused: None,
+        coverage: TreeCoverage::NotFound,
+        limitations: vec![format!("{TREE_NOT_FOUND}: {reason}")],
+    };
     let (root, root_node) = match find_window_tree(source, window, process_windows, &check)? {
         Ok(found) => found,
-        Err(not_found) => {
-            return Ok(AccessibilitySnapshot {
-                nodes: Vec::new(),
-                focused: None,
-                coverage: TreeCoverage::NotFound,
-                limitations: vec![format!("{TREE_NOT_FOUND}: {not_found}")],
-            });
-        }
+        Err(reason) => return Ok(not_found(reason)),
+    };
+    let Some(ReadTree {
+        root_node,
+        visited,
+        left_out,
+        page_missing,
+    }) = read_tree(source, &root, root_node, &check)?
+    else {
+        return Ok(not_found(
+            "the window went away while it was read".to_owned(),
+        ));
     };
 
     let anchoring = window
@@ -837,34 +831,25 @@ fn take_snapshot(
         .application_id
         .clone()
         .unwrap_or_else(|| "accessible application".into());
-    let window_root = root.clone();
-    let mut visited = Vec::new();
-    let complete = bounded_walk(
-        root,
-        root_node,
-        MAX_NODES,
-        |key| {
-            check()?;
-            source.read(key).or_gone()
-        },
-        |raw| &raw.children,
-        |key, raw, is_root| {
-            visited.push((key, raw, is_root));
-            ControlFlow::Continue(())
-        },
-    )?;
-    if !complete {
-        limitations.push(INCOMPLETE_TREE_LIMITATION.to_owned());
+    let (listed, dropped) = most_useful(visited);
+    let complete = left_out.nothing() && !dropped;
+    if dropped || left_out.showing {
+        limitations.push(SHOWING_LEFT_OUT_LIMITATION.to_owned());
+    } else if left_out.hidden {
+        limitations.push(HIDDEN_LEFT_OUT_LIMITATION.to_owned());
+    }
+    if page_missing {
+        limitations.push(NO_PAGE_LIMITATION.to_owned());
     }
 
-    // Handles are issued only for elements the walk read: a child
-    // reference beyond the node budget names nothing inspected.
-    let handles: BTreeMap<ObjectKey, ElementHandle> = visited
+    // Handles are issued only for elements listed: any other child
+    // reference names nothing the agent is told of.
+    let handles: BTreeMap<ObjectKey, ElementHandle> = listed
         .iter()
-        .map(|(key, raw, _)| {
+        .map(|(key, raw)| {
             let handle = registry.handle_for(
                 key.clone(),
-                window_root.clone(),
+                root.clone(),
                 &window.id,
                 raw.accessible_id.clone(),
             );
@@ -872,9 +857,10 @@ fn take_snapshot(
         })
         .collect();
     let mut focused = None;
-    let nodes = visited
+    let nodes = listed
         .into_iter()
-        .map(|(key, raw, is_root)| {
+        .map(|(key, raw)| {
+            let is_root = key == root;
             let handle = handles[&key].clone();
             if raw.focused {
                 focused = Some(handle.clone());
@@ -920,12 +906,108 @@ fn take_snapshot(
     })
 }
 
+/// A window's tree as a snapshot read it.
+struct ReadTree {
+    root_node: RawNode,
+    visited: Vec<(ObjectKey, RawNode, Reach)>,
+    left_out: LeftOut,
+    /// Whether the application lists pages only once asked, and listed none
+    /// for this window within [`PAGE_DEADLINE`].
+    page_missing: bool,
+}
+
+/// Reads the tree of the window at `root`, first asking an application that
+/// needs it to list the window's page, and waiting for the page to appear.
+/// `None` where the window has gone.
+fn read_tree(
+    source: &dyn AccessibilitySource,
+    root: &ObjectKey,
+    root_node: RawNode,
+    check: &dyn Fn() -> Result<(), ProtocolError>,
+) -> Result<Option<ReadTree>, ProtocolError> {
+    let read = |key: &ObjectKey| {
+        check()?;
+        source.read(key).or_gone()
+    };
+    check()?;
+    let lists_when_asked = source.ask_for_page(root)?;
+    let deadline = Instant::now() + PAGE_DEADLINE;
+    // What the root listed before it was asked leaves out what it lists now.
+    let mut fresh_root = if lists_when_asked {
+        read(root)?
+    } else {
+        Some(root_node)
+    };
+    loop {
+        let Some(root_node) = fresh_root else {
+            return Ok(None);
+        };
+        let mut visited = Vec::new();
+        let left_out = walk(
+            root.clone(),
+            root_node.clone(),
+            read,
+            |node: &RawNode| (node.reach_of_children(), &node.children),
+            |key, node, reach| {
+                visited.push((key, node, reach));
+                ControlFlow::Continue(())
+            },
+        )?;
+        let page_missing = lists_when_asked
+            && !visited
+                .iter()
+                .any(|(_, node, _)| node.role == PAGE_ROLE && !node.children.is_empty());
+        if !page_missing || Instant::now() >= deadline {
+            return Ok(Some(ReadTree {
+                root_node,
+                visited,
+                left_out,
+                page_missing,
+            }));
+        }
+        check()?;
+        thread::sleep(PAGE_POLL);
+        fresh_root = read(root)?;
+    }
+}
+
+/// Asks a Chromium application for the attributes of the window at `root`.
+/// Chromium lists its windows on the accessibility bus but builds the tree of
+/// a page only once a client reads an element's attributes, and may stop
+/// keeping it up to date where none has for a while, so it is asked on every
+/// snapshot. Returns whether the application is Chromium.
+fn ask_for_page(bus: &Bus<'_>, root: &ObjectKey) -> Result<bool, ReadError> {
+    if toolkit(bus, root)?.as_deref() != Some(CHROMIUM) {
+        return Ok(false);
+    }
+    let window = proxy(bus, root, ACCESSIBLE)?;
+    optional(
+        &window,
+        window.call::<_, _, HashMap<String, String>>("GetAttributes", &()),
+        "read accessibility attributes",
+    )?;
+    Ok(true)
+}
+
+/// The toolkit that the application of the element at `key` says it is built
+/// with.
+fn toolkit(bus: &Bus<'_>, key: &ObjectKey) -> Result<Option<String>, ReadError> {
+    let application = bus.object(&key.name, APPLICATION_ROOT, APPLICATION)?;
+    optional_property(
+        &application,
+        application.get_property("ToolkitName"),
+        "read accessibility toolkit",
+    )
+}
+
 /// An object as a search for the focused element reads it.
 #[derive(Clone, Debug)]
 struct FocusNode {
     focused: bool,
     /// Read only where the object has focus.
     accessible_id: Option<String>,
+    /// How soon the children are searched.
+    reach_of_children: Reach,
     children: Vec<ObjectKey>,
 }
 
@@ -933,6 +1015,7 @@ impl From<RawNode> for FocusNode {
     fn from(node: RawNode) -> Self {
         Self {
             focused: node.focused,
+            reach_of_children: node.reach_of_children(),
             accessible_id: node.accessible_id,
             children: node.children,
         }
@@ -943,9 +1026,8 @@ impl From<RawNode> for FocusNode {
 /// that has focus before entering the text without it.
 pub const FOCUS_SEARCH_DEADLINE: Duration = Duration::from_secs(1);
 
-/// The element of `window` that has focus, searched for breadth-first in
-/// the window's tree as a snapshot reads it and within the same node
-/// budget, issuing its handle from `registry`; otherwise why none was found.
+/// The element of `window` that has focus, searched for in the window's
+/// tree in the order a snapshot reads it and within the same limits, issuing its handle from `registry`; otherwise why none was found.
 /// The search ends unfinished at `deadline`, and with a cancellation error
 /// once `cancelled` says so.
 fn find_focus(
@@ -995,10 +1077,9 @@ fn find_focus_until(
     };
     let mut focused = None;
     let unanswered = std::cell::Cell::new(false);
-    let walked = bounded_walk(
+    let walked = walk(
         root.clone(),
         FocusNode::from(root_node),
-        MAX_NODES,
         |key| {
             check()?;
             let read = source.read_focus(key);
@@ -1011,7 +1092,7 @@ fn find_focus_until(
             check()?;
             read.or_gone()
         },
-        |node| &node.children,
+        |node: &FocusNode| (node.reach_of_children, &node.children),
         |key, node, _| {
             if node.focused {
                 focused = Some((key, node.accessible_id));
@@ -1024,13 +1105,13 @@ fn find_focus_until(
     if !unanswered.get() {
         check()?;
     }
-    let complete = walked?;
+    let left_out = walked?;
     Ok(match focused {
         Some((key, accessible_id)) => Ok(registry.handle_for(key, root, &window.id, accessible_id)),
-        None if complete => Err("no element of the focused window has focus".to_owned()),
-        None => Err(format!(
-            "no element among the first {MAX_NODES} of the focused window's accessibility tree has focus, and the rest were not inspected"
-        )),
+        None if left_out.nothing() => Err("no element of the focused window has focus".to_owned()),
+        None => Err(
+            "no element read of the focused window's accessibility tree has focus, and it was too large to read whole".to_owned(),
+        ),
     })
 }
 
@@ -1699,6 +1780,9 @@ fn read_node(bus: &Bus<'_>, key: &ObjectKey) -> Result<RawNode, ReadError> {
         None
     }
     .and_then(non_empty)
+    // Browsers put this character where an element holds another, so a text
+    // of nothing else says only what the element's children do.
+    .filter(|text| text.chars().any(|character| character != '\u{fffc}'))
     // Only the opening characters are asked for, but an application that
     // answers with more is cut to the same limit.
     .map(|text| text.chars().take(MAX_TEXT_CHARACTERS).collect());
@@ -1713,16 +1797,13 @@ fn read_node(bus: &Bus<'_>, key: &ObjectKey) -> Result<RawNode, ReadError> {
         None
     };
     let actions = if interfaces.contains(Interface::Action) {
-        optional(
-            &accessible,
-            proxy(bus, key, ACTION)?.call::<_, _, Vec<AtspiAction>>("GetActions", &()),
-            "read accessibility actions",
-        )?
-        .map(|actions| actions.into_iter().map(|action| action.name).collect())
+        action_names(&proxy(bus, key, ACTION)?)?
+            .into_iter()
+            .filter(|name| !name.is_empty())
+            .collect()
     } else {
-        None
-    }
-    .unwrap_or_default();
+        Vec::new()
+    };
 
     Ok(RawNode {
         accessible_id,
@@ -1738,9 +1819,40 @@ fn read_node(bus: &Bus<'_>, key: &ObjectKey) -> Result<RawNode, ReadError> {
     })
 }
 
+/// The names of an element's actions, each at the index that invokes it, and
+/// empty where the application gives none. `GetActions` answers for them all
+/// at once, but Chromium leaves the names in it blank and Firefox puts `;;`
+/// there, and both give them one at a time.
+fn action_names(element: &Object<'_>) -> Result<Vec<String>, ReadError> {
+    let actions: Vec<AtspiAction> = optional(
+        element,
+        element.call("GetActions", &()),
+        "read accessibility actions",
+    )?
+    .unwrap_or_default();
+    actions
+        .into_iter()
+        .enumerate()
+        .map(|(index, action)| {
+            if !action.name.trim_matches([';', ' ']).is_empty() {
+                return Ok(action.name);
+            }
+            let name: Option<String> = optional(
+                element,
+                element.call("GetName", &(index as i32)),
+                "read accessibility action name",
+            )?;
+            Ok(name.unwrap_or_default())
+        })
+        .collect()
+}
+
 fn read_focus_node(bus: &Bus<'_>, key: &ObjectKey) -> Result<FocusNode, ReadError> {
     let accessible = proxy(bus, key, ACCESSIBLE)?;
-    let focused = read_states(&accessible)?.contains(atspi_common::State::Focused);
+    let states = read_states(&accessible)?;
+    let focused = states.contains(atspi_common::State::Focused);
+    let reach_of_children =
+        Reach::of_children(|name| states.iter().any(|state| state.to_static_str() == name));
     let children: Vec<ObjectRefOwned> = optional(
         &accessible,
         accessible.call("GetChildren", &()),
@@ -1759,6 +1871,7 @@ fn read_focus_node(bus: &Bus<'_>, key: &ObjectKey) -> Result<FocusNode, ReadErro
     };
     Ok(FocusNode {
         focused,
+        reach_of_children,
         accessible_id,
         children: children.iter().filter_map(object_key).collect(),
     })
@@ -1797,56 +1910,6 @@ fn object_matches_observed_identity(
         None => return Ok(false),
     };
     Ok(actual.as_ref() == Some(expected))
-}
-
-/// Visits a tree breadth-first from its prefetched root, reading each later
-/// node with `read`, and admits at most `limit` nodes, the root included,
-/// so neither the visits nor the queue of nodes waiting to be read grows
-/// past it. Returns whether every reachable node was visited, or, where
-/// `visit` breaks the walk off, whether no node had been left out by then.
-/// A node `read` reports gone is skipped: an element that vanished mid-walk
-/// is simply no longer there. Any other read failure ends the walk as an
-/// error.
-fn bounded_walk<K: Clone, N>(
-    root: K,
-    root_node: N,
-    limit: usize,
-    mut read: impl FnMut(&K) -> Result<Option<N>, ProtocolError>,
-    children: impl Fn(&N) -> &[K],
-    mut visit: impl FnMut(K, N, bool) -> ControlFlow<()>,
-) -> Result<bool, ProtocolError> {
-    if limit == 0 {
-        return Ok(false);
-    }
-    let mut queue = VecDeque::from([(root, Some(root_node), true)]);
-    let mut admitted = 1;
-    let mut complete = true;
-    while let Some((key, prefetched, is_root)) = queue.pop_front() {
-        let node = match prefetched {
-            Some(node) => node,
-            None => match read(&key)? {
-                Some(node) => node,
-                None => continue,
-            },
-        };
-        let waiting = children(&node);
-        let room = limit - admitted;
-        if waiting.len() > room {
-            complete = false;
-        }
-        let taken = waiting.len().min(room);
-        queue.extend(
-            waiting[..taken]
-                .iter()
-                .cloned()
-                .map(|child| (child, None, false)),
-        );
-        admitted += taken;
-        if visit(key, node, is_root).is_break() {
-            break;
-        }
-    }
-    Ok(complete)
 }
 
 /// The one element below `window_root` carrying `accessible_id`, or `None`
@@ -2236,30 +2299,6 @@ mod tests {
     }
 
     #[test]
-    fn a_walk_cut_at_the_node_budget_reports_the_tree_incomplete() {
-        // A root whose children are leaves: `leaves + 1` nodes in all.
-        let walk = |leaves: usize| {
-            let mut visited = Vec::new();
-            let complete = super::bounded_walk(
-                0_usize,
-                (1..=leaves).collect::<Vec<_>>(),
-                super::MAX_NODES,
-                |_| Ok(Some(Vec::new())),
-                |children: &Vec<usize>| children.as_slice(),
-                |key, _, _| {
-                    visited.push(key);
-                    std::ops::ControlFlow::Continue(())
-                },
-            )
-            .unwrap();
-            (complete, visited.len())
-        };
-
-        assert_eq!(walk(super::MAX_NODES), (false, super::MAX_NODES));
-        assert_eq!(walk(super::MAX_NODES - 1), (true, super::MAX_NODES));
-    }
-
-    #[test]
     fn semantic_bounds_are_filtered_to_the_observed_frame() {
         let frame = LogicalRect {
             origin: LogicalPoint { x: 100.0, y: 50.0 },
@@ -2338,32 +2377,6 @@ mod tests {
     }
 
     #[test]
-    fn the_node_budget_bounds_the_children_waiting_to_be_read() {
-        let mut reads = 0;
-        let mut visited = 0;
-        // Every node has a thousand children.
-        let complete = super::bounded_walk(
-            0_usize,
-            (1..=1000).collect::<Vec<_>>(),
-            super::MAX_NODES,
-            |key| {
-                reads += 1;
-                Ok(Some((key * 1000 + 1..=key * 1000 + 1000).collect()))
-            },
-            |children: &Vec<usize>| children.as_slice(),
-            |_, _, _| {
-                visited += 1;
-                std::ops::ControlFlow::Continue(())
-            },
-        )
-        .unwrap();
-
-        assert!(!complete);
-        assert_eq!(visited, super::MAX_NODES);
-        assert_eq!(reads, super::MAX_NODES - 1);
-    }
-
-    #[test]
     fn unknown_method_checks_the_path_without_reading_the_error_message() {
         let reply = zbus::message::Message::method_call("/", "GetRoleName")
             .unwrap()
@@ -2429,6 +2442,10 @@ mod tests {
         process_lookups: Cell<usize>,
         reads: Cell<usize>,
         focus_reads: Cell<usize>,
+        /// A window that lists the page at the given key only once asked, and
+        /// after it was read that many times since.
+        page: Option<(ObjectKey, ObjectKey, usize)>,
+        reads_since_asked: Cell<Option<usize>>,
     }
 
     impl FakeDesktop {
@@ -2441,6 +2458,8 @@ mod tests {
                 process_lookups: Cell::new(0),
                 reads: Cell::new(0),
                 focus_reads: Cell::new(0),
+                page: None,
+                reads_since_asked: Cell::new(None),
             }
         }
 
@@ -2544,6 +2563,17 @@ mod tests {
 
         fn read(&self, key: &ObjectKey) -> Result<RawNode, ReadError> {
             self.reads.set(self.reads.get() + 1);
+            if let Some((window, page, after)) = &self.page
+                && key == window
+                && let Some(reads) = self.reads_since_asked.get()
+            {
+                self.reads_since_asked.set(Some(reads + 1));
+                if reads >= *after {
+                    let mut listing = self.objects[window].clone().unwrap();
+                    listing.children.push(page.clone());
+                    return Ok(listing);
+                }
+            }
             match self.objects.get(key) {
                 Some(Some(node)) => Ok(node.clone()),
                 Some(None) => Err(ReadError::Failed(ProtocolError::backend_failure(
@@ -2557,6 +2587,17 @@ mod tests {
         fn read_focus(&self, key: &ObjectKey) -> Result<super::FocusNode, ReadError> {
             self.focus_reads.set(self.focus_reads.get() + 1);
             self.read(key).map(super::FocusNode::from)
+        }
+
+        fn ask_for_page(&self, root: &ObjectKey) -> Result<bool, ProtocolError> {
+            let asked = self
+                .page
+                .as_ref()
+                .is_some_and(|(window, ..)| window == root);
+            if asked {
+                self.reads_since_asked.set(Some(0));
+            }
+            Ok(asked)
         }
 
         fn x11_owner(&self, _: &WindowState, _: Option<LogicalSize>) -> X11Owner {
@@ -2889,34 +2930,100 @@ mod tests {
         assert!(registry.handles.is_empty());
     }
 
-    #[test]
-    fn a_focus_search_stops_at_the_focused_element() {
-        let mut reads = 0;
-        let mut found = None;
-        // A root whose children are leaves; the third leaf has focus.
-        let complete = super::bounded_walk(
-            0_usize,
-            (1..=10).collect::<Vec<_>>(),
-            super::MAX_NODES,
-            |_| {
-                reads += 1;
-                Ok(Some(Vec::new()))
-            },
-            |children: &Vec<usize>| children.as_slice(),
-            |key, _, _| {
-                if key == 3 {
-                    found = Some(key);
-                    std::ops::ControlFlow::Break(())
-                } else {
-                    std::ops::ControlFlow::Continue(())
-                }
-            },
-        )
-        .unwrap();
+    /// A browser window whose page, holding one link, is listed once the
+    /// window was asked for it and then read `after` times.
+    fn browser(after: usize) -> (FakeDesktop, WindowState) {
+        let bounds = rect(0.0, 0.0, 300.0, 200.0);
+        let mut desktop = FakeDesktop::new();
+        desktop.application(":1.1", Some(7), &[("Page", bounds)]);
+        let key = |path: &str| ObjectKey {
+            name: ":1.1".into(),
+            path: path.into(),
+        };
+        let mut page = node(Some("Page"), None);
+        page.role = super::PAGE_ROLE.into();
+        page.children = vec![key("/link")];
+        desktop.objects.insert(key("/page"), Some(page));
+        desktop
+            .objects
+            .insert(key("/link"), Some(node(Some("Terms"), None)));
+        desktop.page = Some((FakeDesktop::window_key(":1.1", 0), key("/page"), after));
+        (desktop, observed(7, Some("Page"), Some(bounds)))
+    }
 
-        assert!(complete);
-        assert_eq!(found, Some(3));
-        assert_eq!(reads, 3);
+    #[test]
+    fn a_browser_is_asked_for_its_page_and_waited_for() {
+        for after in [0, 2] {
+            let (desktop, window) = browser(after);
+            let snapshot = snapshot_of(&desktop, &window);
+            assert!(names(&snapshot).contains(&"Terms"), "{snapshot:?}");
+            assert_eq!(snapshot.coverage, TreeCoverage::Whole);
+            assert_eq!(snapshot.limitations, Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn a_page_that_never_comes_is_reported_beside_what_was_listed() {
+        let (desktop, window) = browser(usize::MAX);
+        let started = std::time::Instant::now();
+        let snapshot = snapshot_of(&desktop, &window);
+        assert!(started.elapsed() >= super::PAGE_DEADLINE);
+        assert_eq!(names(&snapshot), ["Page", "Page button"]);
+        assert_eq!(snapshot.limitations, [super::NO_PAGE_LIMITATION]);
+    }
+
+    #[test]
+    fn a_stop_ends_the_wait_for_a_page() {
+        let (desktop, window) = browser(usize::MAX);
+        let started = std::time::Instant::now();
+        let error = take_snapshot(
+            &desktop,
+            &mut HandleRegistry::new(),
+            &window,
+            PROCESS_WINDOWS,
+            SCREEN,
+            &|| desktop.reads_since_asked.get() > Some(1),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, waldo_protocol::ErrorCode::Cancelled);
+        assert!(started.elapsed() < super::PAGE_DEADLINE);
+    }
+
+    #[test]
+    fn a_window_with_too_much_to_list_says_whether_what_it_shows_was_left_out() {
+        for (states, limitation) in [
+            (
+                vec!["showing".to_owned()],
+                super::SHOWING_LEFT_OUT_LIMITATION,
+            ),
+            (Vec::new(), super::HIDDEN_LEFT_OUT_LIMITATION),
+        ] {
+            let bounds = rect(0.0, 0.0, 300.0, 200.0);
+            let mut desktop = FakeDesktop::new();
+            desktop.application(":1.1", Some(7), &[("Editor", bounds)]);
+            let window = FakeDesktop::window_key(":1.1", 0);
+            let children: Vec<_> = (0..super::MAX_NODES)
+                .map(|index| ObjectKey {
+                    name: ":1.1".into(),
+                    path: format!("/row/{index}"),
+                })
+                .collect();
+            for child in &children {
+                desktop
+                    .objects
+                    .insert(child.clone(), Some(node(Some("Row"), None)));
+            }
+            let top_level = desktop.objects.get_mut(&window).unwrap().as_mut().unwrap();
+            top_level.states = states;
+            top_level.children = children;
+
+            let snapshot = snapshot_of(&desktop, &observed(7, Some("Editor"), Some(bounds)));
+            assert_eq!(snapshot.nodes.len(), super::MAX_NODES);
+            assert_eq!(snapshot.coverage, TreeCoverage::CutShort);
+            assert_eq!(snapshot.limitations, [limitation]);
+            // The window names only the children the list holds.
+            assert_eq!(snapshot.nodes[0].children.len(), super::MAX_NODES - 1);
+        }
     }
 
     #[test]

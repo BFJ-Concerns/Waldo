@@ -1,0 +1,24 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Waldo order</title>
+<!-- The title says what the page itself was told, in order, for a test to
+     read without the accessibility tree. -->
+<script>
+const told = [];
+function tell(what) {
+  told.push(what);
+  document.title = "Waldo order: " + told.join(", ");
+}
+</script>
+<button onclick="tell('placed')">Place order</button>
+<label>Name <input oninput="tell('name ' + this.value)"></label>
+<label>Size
+  <select onchange="tell('size ' + this.value)">
+    <option>Small<option>Medium<option>Large
+  </select>
+</label>
+<label>Fruit
+  <select size="3" onchange="tell('fruit ' + this.value)">
+    <option>Apple<option>Banana<option>Cherry
+  </select>
+</label>
