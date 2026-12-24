@@ -170,20 +170,34 @@ def verify_publication_failure(reason):
     else:
         override = mock.patch.object(FieldNotes, "get_clipboard", autospec=True)
 
+    moments = {}
+    fail = FieldNotes.fail_clipboard
+
+    def failed(window, reason):
+        moments["failed"] = time.monotonic()
+        fail(window, reason)
+
     with tempfile.TemporaryDirectory() as directory:
         record = Path(directory) / "notes.jsonl"
         with override as intercepted, mock.patch.object(sys, "argv", [str(SCRIPT), "--record", str(record)]):
             if reason == "gtk_rejected_offer":
                 intercepted.return_value.set_content.return_value = False
-            start = time.monotonic()
-            check.assertEqual(main(), 1)
-            elapsed = time.monotonic() - start
+            else:
+                # Mapping the window is what first asks for the offer.
+                intercepted.side_effect = (
+                    lambda *_arguments: moments.setdefault("mapped", time.monotonic()))
+            started = time.monotonic()
+            with mock.patch.object(FieldNotes, "fail_clipboard", failed):
+                check.assertEqual(main(), 1)
 
         if reason == "clipboard_publication_timed_out":
-            check.assertGreaterEqual(elapsed, 10)
-            check.assertLess(elapsed, 15, "The fixture should time out near ten seconds")
             check.assertTrue(any(len(call.args) == 2 for call in intercepted.call_args_list),
                              "The fixture should map before timing out")
+            check.assertGreaterEqual(moments["failed"] - started, 10)
+            # The timer starts before the window maps. What GTK and the
+            # display take to start and to close is no part of its length.
+            check.assertLess(moments["failed"] - moments["mapped"], 15,
+                             "The fixture should time out near ten seconds")
         else:
             intercepted.return_value.set_content.assert_called_once()
 
