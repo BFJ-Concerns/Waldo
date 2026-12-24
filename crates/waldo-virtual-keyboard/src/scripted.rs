@@ -46,6 +46,8 @@ pub struct ScriptedKeyboard {
     sent: Arc<(Mutex<Vec<SentInput>>, Condvar)>,
     seat: SeatKeyboard,
     answering: Arc<AtomicBool>,
+    #[cfg(test)]
+    reading: Arc<(Mutex<bool>, Condvar)>,
 }
 
 /// The seat's keyboard as the compositor holds it, through which it reports
@@ -141,6 +143,8 @@ impl ScriptedKeyboard {
         let (seat_tx, seat_rx) = mpsc::channel();
         let answering = Arc::new(AtomicBool::new(true));
         let still_answering = Arc::clone(&answering);
+        let reading = Arc::new((Mutex::new(true), Condvar::new()));
+        let may_read = Arc::clone(&reading);
         let recorder = thread::spawn(move || {
             let (manager, seat) = answer_setup(&mut compositor, XKB_V1, &reported);
             seat_tx.send(seat).unwrap();
@@ -148,6 +152,12 @@ impl ScriptedKeyboard {
             // The client closing its end, or going quiet past the
             // compositor's patience, ends the record.
             while let Ok(request) = compositor.read_request() {
+                let (reading, resumed) = &*may_read;
+                drop(
+                    resumed
+                        .wait_while(reading.lock().unwrap(), |reading| !*reading)
+                        .unwrap(),
+                );
                 if request.object == manager && request.opcode == MANAGER_CREATE {
                     keyboard = Some(request.word(1));
                 } else if request.object == 1 && request.opcode == 0 {
@@ -188,6 +198,7 @@ impl ScriptedKeyboard {
             endpoints: DesktopEndpoints::new("unused".into(), "unused".into(), "unused".into()),
             active_layout,
             state: Mutex::new(Some(state)),
+            left_held: Mutex::new(None),
         });
         Self {
             executor,
@@ -195,7 +206,18 @@ impl ScriptedKeyboard {
             sent,
             seat,
             answering,
+            #[cfg(test)]
+            reading,
         }
+    }
+
+    /// Has the compositor stop reading what it is sent, or go on again, as
+    /// one that has fallen behind and one that has caught up.
+    #[cfg(test)]
+    pub(super) fn set_reading(&self, reads: bool) {
+        let (reading, resumed) = &*self.reading;
+        *reading.lock().unwrap() = reads;
+        resumed.notify_all();
     }
 
     /// From here on the compositor reads what it is sent and answers no

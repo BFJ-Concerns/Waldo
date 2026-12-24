@@ -15,7 +15,7 @@ use std::{
 use nix::sys::memfd::{MFdFlags, memfd_create};
 use waldo_endpoints::{
     DesktopEndpoints,
-    wayland_wait::{bind_global, roundtrip, update_globals},
+    wayland_wait::{bind_global, flush_unless, roundtrip, roundtrip_unless, update_globals},
 };
 use waldo_protocol::ProtocolError;
 use wayland_client::{
@@ -46,6 +46,9 @@ use protocol::client::{
 
 const SETUP_TIMEOUT: Duration = Duration::from_secs(1);
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long a compositor that has fallen behind is waited for partway
+/// through an action's keys, each time it falls behind.
+const CATCH_UP_TIMEOUT: Duration = Duration::from_secs(10);
 const KEYMAP_FORMAT_XKB_V1: u32 = 1;
 const KEY_RELEASED: u32 = 0;
 const KEY_PRESSED: u32 = 1;
@@ -58,6 +61,8 @@ pub(crate) struct Device {
     state: WaylandState,
     keyboard: ZwpVirtualKeyboardV1,
     _seat_keyboard: Option<wl_keyboard::WlKeyboard>,
+    /// [`CATCH_UP_TIMEOUT`], which a test shortens.
+    pub(crate) catch_up_timeout: Duration,
     /// Called with each key as it is queued, so a test can act partway
     /// through a dispatch.
     #[cfg(test)]
@@ -128,6 +133,7 @@ impl Device {
                 state,
                 keyboard,
                 _seat_keyboard: seat_keyboard,
+                catch_up_timeout: CATCH_UP_TIMEOUT,
                 #[cfg(test)]
                 on_key: None,
             },
@@ -228,22 +234,57 @@ impl Device {
         })
     }
 
-    /// Flushes and dispatches after an action; failure means the action's
-    /// delivery is unknown.
-    pub(crate) fn settle(&mut self) -> Result<(), ProtocolError> {
-        self.connection.flush().map_err(|error| {
-            ProtocolError::backend_failure(format!("flush virtual-keyboard action: {error}"), true)
-        })?;
+    /// Waits for the compositor to have read the keys queued so far, so that
+    /// a long action never outruns it. Returns false where `stopped` ended
+    /// the wait first.
+    pub(crate) fn catch_up(&mut self, stopped: &dyn Fn() -> bool) -> Result<bool, ProtocolError> {
+        roundtrip_unless(
+            &self.connection,
+            &mut self.queue,
+            &mut self.state,
+            Instant::now() + self.catch_up_timeout,
+            Some(stopped),
+        )
+        .map_err(|error| undelivered("wait for the compositor to take the keys", &error))
+    }
+
+    /// Sends what an action queued, waiting for room where the connection is
+    /// full. Returns false where `stopped` ended the wait first; an error
+    /// means the action's delivery is unknown.
+    pub(crate) fn settle(&mut self, stopped: &dyn Fn() -> bool) -> Result<bool, ProtocolError> {
+        let sent = flush_unless(
+            &self.connection,
+            Instant::now() + self.catch_up_timeout,
+            Some(stopped),
+        )
+        .map_err(|error| undelivered("flush virtual-keyboard action", &error))?;
+        self.dispatch_events()?;
+        Ok(sent)
+    }
+
+    /// Sends the releases queued, without the wait of [`Self::confirm`] for
+    /// the compositor to have read them.
+    pub(crate) fn flush_release(&mut self) -> Result<(), ProtocolError> {
+        flush_unless(&self.connection, Instant::now() + CONFIRM_TIMEOUT, None)
+            .map_err(|error| undelivered("flush virtual-keyboard release", &error))?;
+        self.dispatch_events()
+    }
+
+    fn dispatch_events(&mut self) -> Result<(), ProtocolError> {
         self.queue
             .dispatch_pending(&mut self.state)
-            .map_err(|error| {
-                ProtocolError::backend_failure(
-                    format!("dispatch virtual-keyboard protocol state: {error}"),
-                    true,
-                )
-            })?;
-        Ok(())
+            .map(drop)
+            .map_err(|error| undelivered("dispatch virtual-keyboard protocol state", &error))
     }
+}
+
+/// A failure once keys were queued. Some may have arrived, so the action is
+/// never one to repeat as it stands.
+fn undelivered(doing: &str, error: &dyn std::fmt::Display) -> ProtocolError {
+    ProtocolError::backend_failure(
+        format!("{doing}: {error}; some of the keys may have arrived"),
+        false,
+    )
 }
 
 impl Drop for Device {
