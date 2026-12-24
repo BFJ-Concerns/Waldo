@@ -405,6 +405,8 @@ test_private_desktops() {
         "$runtime" -p waldo-clipboard --lib
     test_with_prerequisites tests::a_temporary_worker_records_its_exit \
         "$runtime" -p waldo-clipboard --lib
+    test_with_prerequisites stable_offer::tests::stalled_readers_do_not_cost_a_stop_the_clipboard_it_restores \
+        "$runtime" -p waldo-clipboard --lib
     test_with_prerequisites stable_offer::tests::a_publication_holds_no_offer_for_each_change_of_the_primary_selection \
         "$runtime" -p waldo-clipboard --lib
     test_with_prerequisites tests::each_binding_writes_every_type_and_gives_back_what_it_found \

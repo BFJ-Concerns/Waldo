@@ -48,6 +48,9 @@ const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
 /// hold it, and the paste and the Stop that wait on it, for as long as the
 /// consumer stays stopped.
 const TRANSFER_STALL_LIMIT: Duration = Duration::from_secs(1);
+/// How often a transfer waiting on its consumer looks for the consumers
+/// having been dismissed.
+const DISMISSAL_POLL: Duration = Duration::from_millis(20);
 const MAX_ROUNDTRIP_EVENTS: usize = 65_536;
 
 /// A named seat on one desktop's compositor: where every clipboard
@@ -670,6 +673,14 @@ pub(crate) fn publish(
 
 /// Restores the previous offer only while the temporary source still owns
 /// the clipboard. A failed acknowledgement leaves the change uncertain.
+///
+/// With no `cancellation` this is the attempt at the lease's end: the last
+/// one, which a Stop waits for and nothing can cut short. The worker that
+/// says who owns the clipboard also writes the temporary text to whoever
+/// asked for it, so there it stops waiting for them. A reader that is slow
+/// or has stopped would otherwise use up the attempt's time, and what the
+/// clipboard held before the paste would be lost for the sake of text the
+/// Stop has already interrupted.
 pub(crate) fn restore_if_owned(
     seat: &Seat,
     representations: &[(String, Vec<u8>)],
@@ -678,6 +689,9 @@ pub(crate) fn restore_if_owned(
 ) -> Result<Option<Publication>, (ProtocolError, bool)> {
     if owner.selection_lost() {
         return Ok(None);
+    }
+    if cancellation.is_none() {
+        owner.dismiss_readers();
     }
     let attempted = Arc::new(AtomicBool::new(false));
     let mark = Arc::clone(&attempted);
@@ -748,6 +762,7 @@ fn publish_offer(
         transferred: Arc::new(AtomicBool::new(false)),
         selection_lost: Arc::new(AtomicBool::new(false)),
         worker_ended: Arc::new(AtomicBool::new(false)),
+        readers_dismissed: Arc::new(AtomicBool::new(false)),
         scope: temporary.then(Arc::default),
         probe: temporary.then_some(probe_tx),
     };
@@ -757,6 +772,7 @@ fn publish_offer(
     let transferred = Arc::clone(&publication.transferred);
     let selection_lost = Arc::clone(&publication.selection_lost);
     let worker_ended = Arc::clone(&publication.worker_ended);
+    let readers_dismissed = Arc::clone(&publication.readers_dismissed);
     #[cfg(test)]
     let lose_selection_acknowledgement = LOSE_SELECTION_ACKNOWLEDGEMENT.take();
     #[cfg(test)]
@@ -770,6 +786,7 @@ fn publish_offer(
                     publication: representations,
                     transferred: Some(transferred),
                     selection_lost: Some(selection_lost),
+                    readers_dismissed,
                     #[cfg(test)]
                     lose_selection_acknowledgement,
                     #[cfg(test)]
@@ -883,6 +900,8 @@ pub(crate) struct Publication {
     selection_lost: Arc<AtomicBool>,
     probe: Option<Sender<OwnershipProbe>>,
     worker_ended: Arc<AtomicBool>,
+    /// Set once the worker is to wait for no consumer any longer.
+    readers_dismissed: Arc<AtomicBool>,
 }
 
 struct OwnershipProbe {
@@ -902,6 +921,13 @@ impl Publication {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Has the worker wait for no consumer from here on: one that has not
+    /// taken all it asked for is left with what it has. A consumer still
+    /// gets whatever it can take without being waited for.
+    fn dismiss_readers(&self) {
+        self.readers_dismissed.store(true, Ordering::Release);
     }
 
     /// Synchronises with the compositor on the source's connection, so
@@ -1028,6 +1054,7 @@ impl Publication {
             selection_lost: Arc::new(AtomicBool::new(true)),
             probe: None,
             worker_ended: Arc::new(AtomicBool::new(true)),
+            readers_dismissed: Arc::default(),
         }
     }
 
@@ -1040,6 +1067,7 @@ impl Publication {
             selection_lost: Arc::default(),
             probe: None,
             worker_ended: Arc::new(AtomicBool::new(true)),
+            readers_dismissed: Arc::default(),
         }
     }
 }
@@ -1318,7 +1346,7 @@ impl OfferState {
 
     /// Serves one consumer's request for a type Waldo publishes.
     fn serve_transfer(&mut self, mime_type: &str, fd: OwnedFd) {
-        match serve_publication(&self.publication, mime_type, fd) {
+        match serve_publication(&self.publication, mime_type, fd, &self.readers_dismissed) {
             Ok(Transfer::Completed) => self.record_completed_transfer(),
             Ok(Transfer::Abandoned) => {}
             Err(error) => self.publication_failure = Some(error),
@@ -1392,6 +1420,7 @@ struct OfferState {
     owned_source: Option<ClipboardSource>,
     publication_cancelled: bool,
     selection_lost: Option<Arc<AtomicBool>>,
+    readers_dismissed: Arc<AtomicBool>,
     publication_failure: Option<ProtocolError>,
     transferred: Option<Arc<AtomicBool>>,
     device_finished: bool,
@@ -1676,6 +1705,7 @@ fn serve_publication(
     representations: &[(String, Vec<u8>)],
     mime_type: &str,
     fd: OwnedFd,
+    dismissed: &AtomicBool,
 ) -> Result<Transfer, ProtocolError> {
     let (_, data) = representations
         .iter()
@@ -1686,7 +1716,12 @@ fn serve_publication(
                 false,
             )
         })?;
-    match write_unless_stalled(std::fs::File::from(fd), data, TRANSFER_STALL_LIMIT) {
+    match write_unless_stalled(
+        std::fs::File::from(fd),
+        data,
+        TRANSFER_STALL_LIMIT,
+        dismissed,
+    ) {
         Ok(true) => Ok(Transfer::Completed),
         // A consumer that stopped reading is treated as one that went away:
         // what it has not taken is never written, and the offer stays valid
@@ -1710,23 +1745,35 @@ fn serve_publication(
 }
 
 /// Writes `data` to `destination`, giving up once the reader has taken
-/// nothing for `stall_limit`; whether every byte was written.
+/// nothing for `stall_limit`, or once `dismissed` is set and the reader has
+/// to be waited for; whether every byte was written.
 fn write_unless_stalled(
     mut destination: std::fs::File,
     mut data: &[u8],
     stall_limit: Duration,
+    dismissed: &AtomicBool,
 ) -> std::io::Result<bool> {
     let flags = OFlag::from_bits_truncate(fcntl(&destination, FcntlArg::F_GETFL)?);
     fcntl(&destination, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+    let mut last_taken = Instant::now();
     while !data.is_empty() {
         match destination.write(data) {
             Ok(0) => return Err(ErrorKind::WriteZero.into()),
-            Ok(written) => data = &data[written..],
+            Ok(written) => {
+                data = &data[written..];
+                last_taken = Instant::now();
+            }
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
             Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                let remaining = stall_limit.saturating_sub(last_taken.elapsed());
+                if remaining.is_zero() || dismissed.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
                 let mut descriptors = [PollFd::new(destination.as_fd(), PollFlags::POLLOUT)];
-                match poll(&mut descriptors, poll_timeout_ms(stall_limit)) {
-                    Ok(0) => return Ok(false),
+                match poll(
+                    &mut descriptors,
+                    poll_timeout_ms(remaining.min(DISMISSAL_POLL)),
+                ) {
                     Ok(_) | Err(nix::errno::Errno::EINTR) => {}
                     Err(error) => return Err(error.into()),
                 }
@@ -2033,6 +2080,7 @@ mod tests {
             selection_lost: Arc::default(),
             probe: Some(probe),
             worker_ended: Arc::default(),
+            readers_dismissed: Arc::default(),
         };
         thread::scope(|scope| {
             let (finished, result) = super::sync_channel(1);
@@ -2094,6 +2142,7 @@ mod tests {
             &[("text/plain".into(), b"payload".to_vec())],
             "text/plain",
             writer.into(),
+            &AtomicBool::new(false),
         )
         .unwrap();
 
@@ -2113,6 +2162,7 @@ mod tests {
             &[("text/plain".into(), payload)],
             "text/plain",
             writer.into(),
+            &AtomicBool::new(false),
         )
         .unwrap();
 
@@ -2124,6 +2174,100 @@ mod tests {
             "{waited:?}"
         );
         drop(reader);
+    }
+
+    /// Dismissing the readers ends the wait for one that has stopped, and
+    /// for each that asks afterwards, and a reader that need not be waited
+    /// for still gets all it asked for.
+    #[test]
+    fn dismissed_readers_are_not_waited_for() {
+        let large = [("text/plain".to_owned(), vec![b'a'; 16 * 1024 * 1024])];
+        let small = [("text/plain".to_owned(), b"short".to_vec())];
+        let dismissed = AtomicBool::new(false);
+        let (mut stopped, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        thread::scope(|scope| {
+            let (finished, transfer) = super::sync_channel(1);
+            let (offer, flag) = (&large, &dismissed);
+            scope.spawn(move || {
+                let transfer = serve_publication(offer, "text/plain", writer.into(), flag);
+                finished.send((transfer, Instant::now())).unwrap();
+            });
+            // Bytes to read show the transfer has begun; the rest of the
+            // offer is more than the socket holds.
+            std::io::Read::read_exact(&mut stopped, &mut [0]).unwrap();
+            let dismissed_at = Instant::now();
+            dismissed.store(true, Ordering::Release);
+            let (transfer, finished_at) = transfer.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(transfer.unwrap(), Transfer::Abandoned);
+            let waited = finished_at.saturating_duration_since(dismissed_at);
+            assert!(waited < super::TRANSFER_STALL_LIMIT / 2, "{waited:?}");
+        });
+
+        let started = Instant::now();
+        let mut open = vec![stopped];
+        for _ in 0..8 {
+            let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+            assert_eq!(
+                serve_publication(&large, "text/plain", writer.into(), &dismissed).unwrap(),
+                Transfer::Abandoned
+            );
+            open.push(reader);
+        }
+        assert!(started.elapsed() < super::TRANSFER_STALL_LIMIT);
+
+        let (mut reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert_eq!(
+            serve_publication(&small, "text/plain", writer.into(), &dismissed).unwrap(),
+            Transfer::Completed
+        );
+        let mut received = Vec::new();
+        std::io::Read::read_to_end(&mut reader, &mut received).unwrap();
+        assert_eq!(received, b"short");
+    }
+
+    /// The stall limit runs from the last bytes the consumer took, so one
+    /// that is slow overall and keeps taking gets the whole offer.
+    #[test]
+    fn a_slow_consumer_is_waited_for_past_the_stall_limit() {
+        const LIMIT: Duration = Duration::from_millis(400);
+        let (mut reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        // Each byte says where in the offer it belongs, so a part written
+        // twice or out of place shows.
+        let payload: Vec<u8> = (0..4 * 1024 * 1024_u32)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        let expected = payload.clone();
+        let consumer = thread::spawn(move || {
+            let mut received = Vec::new();
+            let mut part = vec![0; 128 * 1024];
+            loop {
+                match std::io::Read::read(&mut reader, &mut part).unwrap() {
+                    0 => return received,
+                    read => received.extend_from_slice(&part[..read]),
+                }
+                // The first few pauses alone add up to more than the limit.
+                if received.len() < 2 * 1024 * 1024 {
+                    thread::sleep(LIMIT / 8);
+                }
+            }
+        });
+
+        let started = Instant::now();
+        let whole = super::write_unless_stalled(
+            std::fs::File::from(std::os::fd::OwnedFd::from(writer)),
+            &payload,
+            LIMIT,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let waited = started.elapsed();
+
+        assert!(whole);
+        assert!(waited > LIMIT, "{waited:?}");
+        assert!(
+            consumer.join().unwrap() == expected,
+            "the offer arrived changed"
+        );
     }
 
     #[test]
@@ -2141,6 +2285,7 @@ mod tests {
             &[("text/plain".into(), payload)],
             "text/plain",
             writer.into(),
+            &AtomicBool::new(false),
         )
         .unwrap();
 
@@ -2173,6 +2318,7 @@ mod tests {
             &[("text/plain".into(), b"private-value".to_vec())],
             "text/plain",
             destination.into(),
+            &AtomicBool::new(false),
         )
         .unwrap_err();
 
@@ -2277,6 +2423,67 @@ mod tests {
         discovered
             .roundtrip(deadline, "empty the primary selection", None)
             .unwrap();
+    }
+
+    /// Readers that asked for the pasted text and then stopped reading would
+    /// each hold the paste's worker for the stall limit, and there are enough
+    /// of them here to outlast the restoration's own deadline.
+    #[test]
+    #[ignore = "requires Niri, Xvfb, AT-SPI and a systemd user manager"]
+    fn stalled_readers_do_not_cost_a_stop_the_clipboard_it_restores() {
+        use waldo_action::ActionExecutor as _;
+        use waldo_private_desktop::{DesktopSpec, PrivateDesktop};
+
+        const READERS: usize = 7;
+        let root = crate::desktop_directory::DesktopDirectory::new();
+        let desktop =
+            PrivateDesktop::start(&DesktopSpec::in_directory(root.desktop_path())).unwrap();
+        let executor = crate::ClipboardExecutor::initialise(desktop.endpoints()).unwrap();
+        let earlier = vec![("text/plain".to_owned(), b"before the paste".to_vec())];
+        let _earlier_owner = super::publish(&executor.seat, earlier.clone()).unwrap();
+        let mut controller = waldo_controller::Controller::new(Duration::from_secs(30));
+        let connection = controller.connect();
+        let authority = controller
+            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
+            .unwrap();
+        let cancellation = authority.cancellation();
+        let mut paste = executor.snapshot_for_paste(cancellation).unwrap();
+        executor
+            .offer_paste_text(&"a".repeat(2 * 1024 * 1024), &mut paste, cancellation)
+            .unwrap();
+
+        let (client, _device) = super::open_device(
+            &executor.seat,
+            Instant::now() + SNAPSHOT_TIMEOUT,
+            "ask for the pasted text",
+            None,
+        )
+        .unwrap();
+        let offer = client.state.selection.clone().unwrap();
+        let mut readers: Vec<_> = (0..READERS)
+            .map(|_| {
+                let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+                offer.receive("text/plain".into(), writer.as_fd());
+                client.connection.flush().unwrap();
+                reader
+            })
+            .collect();
+        // The first byte shows the worker has begun on the readers.
+        readers[0].set_read_timeout(Some(SNAPSHOT_TIMEOUT)).unwrap();
+        std::io::Read::read_exact(&mut readers[0], &mut [0]).unwrap();
+
+        cancellation.cancel();
+        executor.restore_paste(paste, cancellation).unwrap_err();
+        let started = Instant::now();
+        assert_eq!(executor.release_all(), None);
+        let waited = started.elapsed();
+        assert!(waited < Duration::from_secs(2), "{waited:?}");
+        assert_eq!(
+            super::snapshot(&executor.seat, crate::MAX_CLIPBOARD_BYTES).unwrap(),
+            earlier
+        );
+        drop(readers);
+        assert_eq!(desktop.end(), None);
     }
 
     #[test]

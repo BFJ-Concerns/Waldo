@@ -529,7 +529,9 @@ The clipboard-paste route offers the text until the paste is confirmed or
 its deadline expires. Other clipboard readers can take a copy during that
 time. Waldo stops writing to a reader that has taken nothing for a second,
 as it does for every clipboard offer it serves, so a reader that stalls can
-end up with only part of the text. When the paste ends, failed or not, Waldo puts back what the
+end up with only part of the text. Where the driving lease ends before Waldo
+has put the clipboard back, as after a Stop during the paste, Waldo waits for
+no reader at all: one still reading keeps what it has so far. When the paste ends, failed or not, Waldo puts back what the
 clipboard held before, while the clipboard still holds the paste's own
 offer; a program that took the clipboard in the meantime keeps it, and the
 receipt does not change for that. That holds for the paste's own
