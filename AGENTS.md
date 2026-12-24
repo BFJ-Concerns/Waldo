@@ -16,6 +16,9 @@ and runs the Cargo workspace, private desktop, live-session and Python
 launcher tests. CI runs `scripts/gate --all` on every push and pull
 request, including documentation changes. With `--all`, the gate
 continues through later stages after a failure and names failed stages.
+Its closing summary names each test it left out and why, and a full run
+fails where Cargo ignored a test that `scripts/gate` neither runs nor lists
+as opt-in.
 The hosted job has a 60-minute limit.
 
 The gate runs from any shell and needs no Niri login. Its environment
@@ -41,8 +44,8 @@ The private desktop tests use neither session: those that need a compositor
 start nested ones of their own, and the gate names each test it omits and
 the prerequisite that was missing. The Python tests that open a fixture
 window give it a virtual X display of its own. `cargo test --workspace`
-alone reports the live-session tests and the private desktop tests that
-need a running desktop as ignored.
+alone reports the live-session tests, the private desktop tests that need a
+running desktop and the Qt fixture test as ignored.
 
 The live clipboard tests stay outside the gate, whichever session it uses:
 the `live_` unit tests of `waldo-clipboard`, its `live_session` test target,

@@ -11,7 +11,8 @@
 # Without a Niri session, the gate runs the session tests on a disposable
 # desktop. With --all, the Python suite still runs if that session fails
 # before the suite can run. Live clipboard tests remain opt-in.
-# The final summary reports test omissions and their reasons.
+# The final summary names every test left out and why. A full run fails where
+# Cargo ignored a test that this script neither runs nor lists as opt-in.
 set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
@@ -115,6 +116,47 @@ run_one_ignored_test() {
     fi
 }
 
+# Tests the gate never runs: each needs a live Niri session whose clipboard is
+# empty, and some replace the clipboard's owner.
+opt_in_tests=(
+    tests::live_snapshot_returns_within_its_hard_deadline
+    tests::live_ordered_publication_advertises_and_restores_one_exact_generation
+    an_owner_that_never_closes_its_pipe_hits_the_read_deadline
+    cancelling_a_read_waiting_on_an_owner_returns_promptly
+    a_completed_read_returns_the_owners_exact_bytes
+    empty_clipboard_preservation_returns_through_the_service
+)
+
+run_workspace_tests() {
+    local status=0
+    local -a args=()
+    if [[ "$run_all" == true ]]; then
+        args+=(--no-fail-fast)
+    fi
+    bounded 20m cargo test --workspace "${args[@]}" | tee "$test_directory/workspace-tests" || status=$?
+    # A test's name, a tab, and the reason its #[ignore] gives.
+    sed -nE $'s/\x1b\\[[0-9;]*m//g; s/^test (.+) \\.\\.\\. ignored(, (.*))?$/\\1\t\\3/p' \
+        "$test_directory/workspace-tests" >"$ignored_tests" || return 1
+    return "$status"
+}
+
+# Print the line in $ignored_tests of each test that was not run, omitted or
+# listed as opt-in.
+unaccounted_tests() {
+    awk -F '\t' 'NR == FNR { accounted[$1]++; next } accounted[$1]-- <= 0' \
+        <(printf '%s\n' "${opt_in_tests[@]}"; cat -- "$accounted_tests") "$ignored_tests"
+}
+
+check_every_test_is_accounted_for() {
+    local name reason status=0
+    while IFS=$'\t' read -r name reason; do
+        printf 'Cargo ignores %s (%s), and scripts/gate neither runs it nor lists it as opt-in.\n' \
+            "$name" "${reason:-no reason given}" >&2
+        status=1
+    done < <(unaccounted_tests)
+    return "$status"
+}
+
 omit_test() {
     local name="$1" reason="$2"
     printf 'Omitted %s (%s)\n' "$name" "$reason" | tee -a "$test_omissions" || return 1
@@ -124,6 +166,7 @@ omit_test() {
 test_with_prerequisites() {
     local name="$1" missing="$2"
     shift 2
+    printf '%s\n' "$name" >>"$accounted_tests" || return 1
     if [[ -n "$missing" ]]; then
         stage "$name" omit_test "$name" "$missing"
     else
@@ -338,6 +381,42 @@ PYTHON
     esac
 }
 
+qt_fixture_prerequisites() {
+    local missing status=0
+    missing=$(missing_programs python3)
+    if [[ -n "$missing" ]]; then
+        printf '%s' "$missing"
+        return 0
+    fi
+    bounded 30s python3 - <<'PYTHON' || status=$?
+import sys
+
+try:
+    from PySide6 import QtCore, QtTest, QtWidgets
+except ModuleNotFoundError as error:
+    if (error.name or "").split(".")[0] != "PySide6":
+        raise
+    sys.exit(3)
+PYTHON
+    case "$status" in
+        0) ;;
+        3) printf 'Python 3 with PySide6 unavailable' ;;
+        *) return "$status" ;;
+    esac
+}
+
+test_fixtures() {
+    local qt
+    qt=$(qt_fixture_prerequisites) || return 1
+    test_with_prerequisites qt_entry_reports_each_button_transition_and_names_its_control \
+        "$qt" -p waldo-verification --test qt_fixture
+}
+
+run_fixture_tests() {
+    require_test_prerequisites="${WALDO_GATE_REQUIRE_FIXTURE_WINDOWS:-0}" \
+        stage "fixture tests" test_fixtures
+}
+
 run_private_desktop_tests() {
     require_test_prerequisites="${WALDO_GATE_REQUIRE_PRIVATE_DESKTOPS:-0}" \
         stage "private desktop tests" test_private_desktops
@@ -454,6 +533,15 @@ test_private_desktops() {
 
 report_test_omissions() {
     printf '\nTest omissions:\n'
+    # Where a stage failed, tests of the stages after it may never have been
+    # reached; where none did, check_every_test_is_accounted_for has failed.
+    if [[ -s "$ignored_tests" ]]; then
+        local name reason
+        while IFS=$'\t' read -r name reason; do
+            printf 'Omitted %s (never run by this gate; ignored by Cargo: %s)\n' \
+                "$name" "${reason:-no reason given}"
+        done < <(unaccounted_tests) >>"$test_omissions"
+    fi
     if [[ -s "$test_omissions" ]]; then
         cat -- "$test_omissions"
     else
@@ -461,23 +549,27 @@ report_test_omissions() {
     fi
     if [[ "$mode" == full || "$mode" == --session-tests ]]; then
         printf 'Opt-in only (requires a live Niri session with an empty clipboard):\n'
-        printf '  waldo-clipboard: live_ unit tests and the live_session test target\n'
-        printf '  waldo-service: live_clipboard test target\n'
+        printf '  %s\n' "${opt_in_tests[@]}"
     fi
 }
 
 require_test_prerequisites=0
 if [[ "$mode" != --check ]]; then
-    # The disposable-session child records omissions alongside its completion
-    # marker. Only the outer gate prints the summary and removes the files.
+    # The disposable-session child records omissions and the tests it ran
+    # alongside its completion marker. Only the outer gate prints the summary and removes the files.
     if [[ "$mode" == --session-tests && -n "${WALDO_GATE_SESSION_DONE:-}" ]]; then
-        test_omissions="${WALDO_GATE_SESSION_DONE%/*}/test-omissions"
+        test_directory="${WALDO_GATE_SESSION_DONE%/*}"
     else
         test_directory=$(short_test_directory)
-        test_omissions="$test_directory/test-omissions"
         trap 'report_test_omissions; rm -rf -- "$test_directory"' EXIT
         export TMPDIR="$test_directory"
     fi
+    test_omissions="$test_directory/test-omissions"
+    # The names of the ignored tests this run ran or omitted.
+    accounted_tests="$test_directory/accounted-tests"
+    # What Cargo ignored in the workspace suite, which only a full run has.
+    ignored_tests="$test_directory/ignored-tests"
+    touch -- "$accounted_tests"
     # A headless login can have a user manager without exporting its path.
     if [[ -z "${XDG_RUNTIME_DIR:-}" && -S "/run/user/$UID/bus" ]]; then
         export XDG_RUNTIME_DIR="/run/user/$UID"
@@ -496,9 +588,13 @@ case "$mode" in
         stage "clippy (warnings denied)" bounded 20m cargo clippy --workspace --all-targets -- -D warnings
         stage "systemd-analyze verify" verify_service_file
         if [[ "$mode" == full ]]; then
-            stage "cargo test" bounded 20m cargo test --workspace
+            stage "cargo test" run_workspace_tests
+            run_fixture_tests
             run_private_desktop_tests
             test_session || exit 1
+            if [[ ${#failed[@]} -eq 0 ]]; then
+                stage "every ignored test accounted for" check_every_test_is_accounted_for
+            fi
         fi
         ;;
 esac
