@@ -1633,14 +1633,28 @@ async fn an_element_action_reaches_a_window_beside_the_focused_one_and_leaves_fo
     assert_eq!(beside.focus.window_id.as_ref(), Some(&second_window));
     assert_eq!(beside.focus.element, None);
 
-    // An action on one reaches it in view, and focus stays where it was.
+    let button = beside
+        .accessibility
+        .iter()
+        .find(|node| node.name.as_deref() == Some("Waldo button") && !node.actions.is_empty())
+        .unwrap_or_else(|| panic!("the button offers no action: {:?}", beside.accessibility));
+
+    // Text and a press reach it in view, and focus stays where it was.
     let reply = request(
         &mut client,
         ClientMessage::Act {
             request_id: RequestId::new(21),
             request: ActRequest {
                 observation_id: beside.id,
-                actions: vec![set_text(&first_field, "beside")],
+                actions: vec![
+                    set_text(&first_field, "beside"),
+                    Action::Accessibility {
+                        element: button.handle.clone(),
+                        operation: waldo_protocol::AccessibilityOperation::Invoke {
+                            action: button.actions[0].clone(),
+                        },
+                    },
+                ],
                 verification: vec![Predicate::FrameChanged { from: beside.id }],
             },
         },
@@ -1649,17 +1663,18 @@ async fn an_element_action_reaches_a_window_beside_the_focused_one_and_leaves_fo
     let ServerMessage::Acted { result, .. } = reply else {
         panic!("Act failed: {reply:?}");
     };
-    assert_eq!(
-        result.receipts[0].status,
-        ReceiptStatus::Executed,
-        "{result:?}"
-    );
+    assert_eq!(result.receipts.len(), 2, "{result:?}");
+    for receipt in &result.receipts {
+        assert_eq!(receipt.status, ReceiptStatus::Executed, "{result:?}");
+    }
     assert_eq!(result.verification, [true]);
-    eventually("the first window's field B to hold the text", || {
-        (recorded_fields(&first_record)["b"] == "beside").then_some(())
+    eventually("the text and the press to reach the first window", || {
+        let first = recorded_fields(&first_record);
+        (first["b"] == "beside" && first["pressed"] == 1).then_some(())
     })
     .await;
-    assert_eq!(recorded_fields(&second_record)["b"], "");
+    let second = recorded_fields(&second_record);
+    assert_eq!((&second["b"], &second["pressed"]), (&"".into(), &0.into()));
 
     // The closing observation reads the same window again.
     let closing = result.observation.unwrap();

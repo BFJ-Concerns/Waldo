@@ -1,4 +1,4 @@
-"""Two labelled fields and a key sink, recording what each holds or was typed.
+"""Two labelled fields, a key sink and a button, recording what reached each.
 
 Field A has focus when the window opens. Every change rewrites the record,
 a JSON object at the path given, so a test reads where text arrived. A frame
@@ -20,7 +20,7 @@ from gi.repository import Gdk, Gio, Gtk
 
 
 record = Path(sys.argv[1])
-state = {"a": "alpha", "b": "", "b_selection": [0, 0], "activated": "", "typed": ""}
+state = {"a": "alpha", "b": "", "b_selection": [0, 0], "activated": "", "typed": "", "pressed": 0}
 
 
 def save():
@@ -102,7 +102,17 @@ def activate(app):
     keys.connect("key-pressed", key_pressed)
     sink.add_controller(keys)
 
-    for widget in (first, second, sink):
+    # Last in the column, so the fields and the sink keep their places and the
+    # order in which Tab reaches them.
+    button = Gtk.Button(label="Waldo button")
+
+    def pressed(_button):
+        state["pressed"] += 1
+        save()
+
+    button.connect("clicked", pressed)
+
+    for widget in (first, second, sink, button):
         column.append(widget)
     window.set_child(column)
     window.present()
