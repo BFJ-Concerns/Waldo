@@ -151,7 +151,10 @@ agent needs it.
   acts. Where focus moves to another window after the agent observed, a
   pointer, key, text, accessibility or clipboard action is refused
   `focus_changed`: the whole Act before anything runs where the move came
-  first, or that action's receipt where it came while the batch ran. A key,
+  first, or that action's receipt where it came while the batch ran. An
+  accessibility action other than `focus` is not refused so where the cited
+  observation named a window in `accessibility_window` and the element is in
+  it. A key,
   key chord or text action reads the focused window once more just before
   it sends anything, so a move that comes while it is being prepared
   refuses it too. The agent observes again and plans from the new
@@ -280,7 +283,8 @@ agent needs it.
 ## Accessibility elements
 
 - **Accessibility elements.** An observation taken with
-  `include_accessibility` lists the focused window's elements, each with a
+  `include_accessibility` lists the elements of the focused window, or of
+  the window its `accessibility_window` names, each with a
   handle, role, states, actions and, where Waldo could place it on the
   screen, `bounds` in logical desktop coordinates, which a pointer position
   uses unconverted. The agent acts on an element, by its handle as much as
@@ -319,6 +323,15 @@ agent needs it.
   last can pass, so the agent observes again before anything else; where
   the limitation returns, and in the other two cases, it works in that
   window from the frame.
+- **A window without focus.** Where a window's elements can do the job, the
+  agent names the window in `accessibility_window` and acts by handle in
+  place of focusing it, above all on the operator's live desktop, where
+  taking the focus sends what they are typing to another window. It first
+  sees in the frame that the window and the element are in plain sight,
+  since Waldo cannot tell that of a tiled window. It takes the focus or uses
+  the pointer only where the elements cannot do the job or could not be read,
+  where something has to be brought into view, or where the task needs keys,
+  typed text, a paste, pointer input or the accessibility `focus` operation.
 - **Element predicates.** `element_exists` and `element_state` are measured
   on accessibility evidence. In `verification` that is the batch's
   resulting observation, taken after the actions the way the cited one was,
@@ -381,10 +394,15 @@ agent needs it.
   in its parent, yields `unsupported_capability`, as does a parent without
   selection support; a fresh handle does not change either, so the agent
   uses the pointer or keyboard instead. The stale target code also covers
-  an element whose window did not have focus in the observation the batch
-  cites. In that case the message names the element's window, and nothing
-  is sent. Focus that window if needed, observe again with
-  `include_accessibility`, and take the handle from the new observation.
+  an element whose window neither had focus in the observation the batch
+  cites nor was named in its `accessibility_window`, and a `focus`
+  operation on an element of a window that did not have focus. In those
+  cases the message names the element's window, and nothing is sent. The
+  handle to act on comes from a new observation with
+  `include_accessibility`: one that names the window, or, for `focus`, one
+  taken once the window has focus. An element of a named window that has
+  closed, or that the observed output no longer shows, is refused with
+  `target_lost` instead.
   From a text action the code means
   what *Text entry that refuses* says. A limitation says
   why something is unavailable, partial or not put back: `limitation` on
@@ -488,8 +506,8 @@ agent needs it.
   period, which `settled` reports; and sooner still where a Stop or a
   failed capture ends it. A Stop leaves the result the last frame read
   whole before it, or none where it came during the first, or where the
-  cited observation asked for accessibility state from the focused
-  window's application, which is read once sampling ends; a capture that
+  cited observation asked for accessibility state from a window's
+  application, which is read once sampling ends; a capture that
   fails after others leaves the result with no observation, but with the
   count and `frame_state` of the frames before it. After a dispatch refusal, Act attempts one capture
   with no settling period. `frames_compared` is 0, `frame_state` is
@@ -862,7 +880,7 @@ agent needs it.
   receipt `failed` or `indeterminate`. Such a result carries no
   observation; where the Stop came during the closing observation, it
   carries the last frame read whole before it, unless accessibility state
-  was to be read from the focused window's application, and where it came during
+  was to be read from a window's application, and where it came during
   verification, the closing observation. Either way the agent observes
   before planning.
   When the operator asks for control, stop and wait for them to hand it

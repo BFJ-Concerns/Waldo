@@ -77,21 +77,24 @@ pub struct Observation {
     pub coordinates: CoordinateMapping,
     pub focus: FocusState,
     pub accessibility: Vec<AccessibilityNode>,
-    /// Whether `accessibility` holds the focused window's semantics: false
-    /// where none were requested and where none could be read, so an empty
+    /// Whether `accessibility` holds the semantics of the window the request
+    /// asked for, the focused one unless it named another: false where none
+    /// were requested and where none could be read, so an empty
     /// `accessibility` beside it says nothing of what the window contains.
     pub accessibility_available: bool,
     /// Why requested accessibility evidence is missing, partial or without
     /// screen positions, one clause per cause joined by "; ". The causes:
     /// the desktop has no accessibility backend, with the reason it failed
-    /// to start where it had one; no window has focus; Niri does not report
-    /// the focused window's process; the window's tree was not found,
-    /// because no accessible application was shown to be the window's own
-    /// or none of that application's windows was shown to be the observed
-    /// one; the snapshot failed; the tree was too large to read whole; and
-    /// the application's coordinates could not be placed on the screen, so
-    /// elements below the window carry no bounds. Without the first five,
-    /// `accessibility_available` is true.
+    /// to start where it had one; no window has focus and the request named
+    /// none; the window it named is not open, or is not on the workspace the
+    /// observed output shows; Niri does not report the window's process; the
+    /// window's tree was not found, because no accessible application was
+    /// shown to be the window's own or none of that application's windows was
+    /// shown to be the observed one; the snapshot failed; the tree was too
+    /// large to read whole; and the application's coordinates could not be
+    /// placed on the screen, so elements below the window carry no bounds.
+    /// Only with the last two is `accessibility_available` true beside a
+    /// cause.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accessibility_limitation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1,7 +1,8 @@
 # Accessibility elements
 
 An observation taken with `include_accessibility` true lists the elements of
-the focused window, and of no other, in `accessibility`. Each has a `handle`,
+the focused window, or of the window its `accessibility_window` names in
+place of it, and of no other, in `accessibility`. Each has a `handle`,
 a `role`, its `states` and the `actions` it offers. An element has a `name`,
 a `value` or `text` only where its application gives it one, so an element
 with no name is an ordinary one, told from its neighbours by its role and by
@@ -28,6 +29,53 @@ there, uncovered, before clicking it.
 Where the limitation says the tree was too large to read whole, the list
 stops short: an element missing from it is not thereby absent from the
 window.
+
+## Working in a window without focus
+
+On the live desktop the focus is the operator's. Take it, and what they are
+typing goes to another window, and the view they are looking at can scroll
+away. So where a window's elements can do the job, leave the focus alone:
+Query with `include_windows` true for the window's `id`, and name it in
+`accessibility_window` when you observe the output that shows it:
+`{"source":{"type":"output","output_id":"DP-1"},"include_accessibility":true,"accessibility_window":"16","desktop":{"type":"live"}}`.
+
+The list then holds that window's elements in place of the focused one's.
+Act on them with `invoke`, `set_text`, `set_value` or `select`, in a batch
+that cites that observation. None of the four needs the window focused, so
+no focus action comes before them, and none is needed afterwards to put the
+focus back. `set_text` fills a field that a text action could reach only with
+focus. The result's observation reads the same window again, so the next
+batch can go on from it. Keep actions that do need focus out of the batch:
+with one in it, the whole batch is refused `focus_changed` if the operator
+moves to another window before it runs.
+
+Before you act, see in the image that both the window and the element are in
+plain sight. Waldo checks only that the window is on the workspace the output
+shows. For a tiled window it cannot tell whether the window is scrolled out
+of view or covered by another, and it lists and acts on the elements either
+way. To read a window's elements without acting, the workspace is enough.
+
+Take the focus or use the pointer only where this does not serve:
+
+- none of the actions an element lists, and none of the other three
+  operations, does the job;
+- the window's elements could not be read (*A window whose elements were not
+  read*);
+- the window or the element has to be brought into view before you may act on
+  it;
+- the task needs keys, typed text, a paste, pointer input or the
+  accessibility `focus` operation, all of which need the window focused.
+
+Then focus the window with a window action, and observe again before you act.
+On your private desktop the focus is your own, and a window there often has
+to be focused to be in view at all, so take it whenever that is simpler.
+
+An application can move the focus itself in answer to an action, as by
+opening a dialog. `focus.window_id` in the result's observation names the
+window that has it now, whichever window's elements were read. A dialog that
+is a window of its own is not in the list: observe again with that window
+named. `focus.element` is there only where the window read is the one with
+focus.
 
 ## Elements with no bounds
 
@@ -67,21 +115,37 @@ When `accessibility_available` is false no elements were read, and the empty
 elements, and not that the one you want is absent. `accessibility_limitation`
 gives the cause. Where it says the application did not answer,
 `references/errors-and-limitations.md` covers an application that has
-stopped answering. Where it says no window has focus, focus the window with a
-window action and observe again. Where it says the window's accessibility
-tree was not found, the rest of the sentence says which of three things
-happened: no accessible application was shown to be the window's own; its
-application was found and none of that application's windows could be told
-to be this one, as when several carry the same title; or the search was
-left incomplete, as when some applications or windows of the window's owner
-could not be read, so that no window could be shown to be the only one that
-is this one. The third can pass, since what could not be read at one moment
-may be readable at the next: observe again with `include_accessibility`
-true before anything else, and use the elements where they are now read.
-Where the limitation returns, and under the first two causes from the
-start, there are no handles to act on: work in that window from the frame,
-with pointer and keyboard input, and verify with `frame_changed` or a
-window predicate.
+stopped answering.
+
+Three causes are mended by what you ask for:
+
+- **No window has focus**, and the observation named none. Observe again with
+  the window you want named in `accessibility_window`; it need not be
+  focused.
+- **The named window is not open.** It has closed, or the identifier is not
+  one of this desktop's. Query the windows again.
+- **The named window is not on the workspace the observed output shows.**
+  Query gives the window's `output_id` and `workspace_id`, and `active` on a
+  workspace says whether its output shows it. Where another output shows the
+  window's workspace, observe that output with the window named. Otherwise
+  the window is out of sight, and working in it takes a window `focus`, which
+  on the live desktop changes what the operator is looking at.
+
+Where it says the window's accessibility tree was not found, the rest of
+the sentence says which of three things happened: no accessible application
+was shown to be the window's own; its application was found and none of that
+application's windows could be told to be this one, as when several carry
+the same title; or the search was left incomplete, as when some
+applications or windows of the window's owner could not be read, so that no
+window could be shown to be the only one that is this one. The third can
+pass, since what could not be read at one moment may be readable at the
+next: observe again with `include_accessibility`
+true, naming the window if you named it before, and use the elements where
+they are now read. Where the limitation returns, under the first two causes
+from the start, and where Niri does not report the window's process, there
+are no handles to act on: focus the window, work in it from the frame, with
+pointer and keyboard input, and verify with `frame_changed` or a window
+predicate.
 
 ## Element predicates
 
@@ -99,8 +163,9 @@ where that evidence comes from, and so what they mean, differs between
   is refused with `invalid_request`. `element_exists` holds where the
   handle is in that observation's element list, and `element_state` needs
   the element in that list too, even with `present` false. The list holds
-  what the resulting observation read, so where focus moved to another
-  window, both read false of an element that is still there.
+  what the resulting observation read, so where the cited observation named
+  no window in `accessibility_window` and focus moved to another window,
+  both read false of an element that is still there.
 - **In a `wait`** they are measured on the element itself, afresh at each
   check, so the batch may cite any observation. `element_exists` holds
   while the handle still resolves to the element it was issued for. The handle comes from an
@@ -122,9 +187,10 @@ the frame.
 A batch with an element predicate in `verification` that passes those
 checks can still end with nothing to measure. What decides it is the
 resulting observation, not the cited one: where its
-elements were not read, as when the actions left no window focused or moved
-focus to a window whose tree is not found, or where its list stops short
-before the element, the result carries a `completion_error` saying the
+elements were not read, as when the window named in `accessibility_window`
+has closed, or none was named and the actions left no window focused or
+moved focus to a window whose tree is not found, or where its list stops
+short before the element, the result carries a `completion_error` saying the
 element could not be measured, and why. That reports missing evidence, not
 a failed action, and it does not say how many of the actions ran: read the
 receipts for that, and the frame for what they did, before sending anything

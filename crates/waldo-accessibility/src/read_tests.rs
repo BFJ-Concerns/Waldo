@@ -41,9 +41,9 @@ enum Reply {
     States(StateSet),
     /// A reference to the peer's own object, as a method returns it.
     Itself,
-    /// The object's properties, as `GetAll` answers, with the peer's own
-    /// object as its `Parent`.
-    ItselfAsParent,
+    /// A reference to the peer's own object, as `Get` answers for a
+    /// property that holds one.
+    ItselfAsProperty,
     /// No answer at all, as from an application stopped by SIGSTOP.
     Silence,
     /// Cancel only after the peer has received the expected call.
@@ -115,13 +115,9 @@ fn with_script<R: Into<Reply> + Send>(script: Vec<(&str, &str, R)>, read: impl F
                     Reply::Actions(actions) => connection.reply(&header, &actions).unwrap(),
                     Reply::States(states) => connection.reply(&header, &states).unwrap(),
                     Reply::Itself => connection.reply(&header, &itself()).unwrap(),
-                    Reply::ItselfAsParent => {
-                        let properties = std::collections::HashMap::from([(
-                            "Parent",
-                            zbus::zvariant::Value::from(itself()),
-                        )]);
-                        connection.reply(&header, &properties).unwrap();
-                    }
+                    Reply::ItselfAsProperty => connection
+                        .reply(&header, &zbus::zvariant::Value::from(itself()))
+                        .unwrap(),
                     Reply::Silence => {}
                     Reply::Cancel(cancellation) => cancellation.cancel(),
                 }
@@ -197,7 +193,7 @@ fn invoke() -> AccessibilityOperation {
 #[test]
 fn an_element_of_a_window_the_batch_is_not_grounded_on_is_refused_before_any_call() {
     let other = WindowId("8".into());
-    for grounded in [Some(&other), None] {
+    for grounded in [&[&other][..], &[]] {
         for operation in [
             invoke(),
             set_text(),
@@ -212,7 +208,7 @@ fn an_element_of_a_window_the_batch_is_not_grounded_on_is_refused_before_any_cal
                     operation,
                 };
                 let error = backend
-                    .execute_in_window(&action, grounded, &|| Ok(()), &token())
+                    .execute_on_element(&action, grounded, &|_| Ok(()), &token())
                     .unwrap_err();
                 assert!(matches!(error, ActionExecutionFailure::NotExecuted { .. }));
                 assert_eq!(error.error().code, ErrorCode::StaleAccessibilityTarget);
@@ -252,7 +248,7 @@ fn an_element_lost_after_confirmation_is_stale_before_action() {
         |connection| {
             let (backend, handle) = backend(connection);
             let error = backend
-                .execute_accessibility(&handle, &invoke(), Some(&window()), &|| Ok(()), &token())
+                .execute_accessibility(&handle, &invoke(), &[&window()], &|_| Ok(()), &token())
                 .unwrap_err();
             assert!(matches!(error, ActionExecutionFailure::NotExecuted { .. }));
             assert_eq!(error.error().code, ErrorCode::StaleAccessibilityTarget);
@@ -396,7 +392,7 @@ fn an_application_that_does_not_answer_refuses_the_action_at_the_limit() {
             let (backend, handle) = backend(connection);
             let started = Instant::now();
             let error = backend
-                .execute_accessibility(&handle, &invoke(), Some(&window()), &|| Ok(()), &token())
+                .execute_accessibility(&handle, &invoke(), &[&window()], &|_| Ok(()), &token())
                 .unwrap_err();
             let waited = started.elapsed();
             assert!(matches!(error, ActionExecutionFailure::NotExecuted { .. }));
@@ -422,13 +418,7 @@ fn a_cancelled_batch_gives_up_an_unanswered_call_without_waiting_for_it() {
         |connection| {
             let (backend, handle) = backend(connection);
             let error = backend
-                .execute_accessibility(
-                    &handle,
-                    &invoke(),
-                    Some(&window()),
-                    &|| Ok(()),
-                    &cancellation,
-                )
+                .execute_accessibility(&handle, &invoke(), &[&window()], &|_| Ok(()), &cancellation)
                 .unwrap_err();
             assert!(matches!(error, ActionExecutionFailure::NotExecuted { .. }));
             assert_eq!(error.error().code, ErrorCode::Cancelled);
@@ -482,13 +472,7 @@ fn a_cancelled_dbus_probe_reports_that_the_probe_was_cancelled() {
         |connection| {
             let (backend, handle) = backend(connection);
             let error = backend
-                .execute_accessibility(
-                    &handle,
-                    &invoke(),
-                    Some(&window()),
-                    &|| Ok(()),
-                    &cancellation,
-                )
+                .execute_accessibility(&handle, &invoke(), &[&window()], &|_| Ok(()), &cancellation)
                 .unwrap_err();
             assert!(matches!(error, ActionExecutionFailure::NotExecuted { .. }));
             assert_eq!(
@@ -519,7 +503,7 @@ fn a_failed_read_ahead_of_the_action_leaves_it_not_executed() {
         |connection| {
             let (backend, handle) = backend(connection);
             let error = backend
-                .execute_accessibility(&handle, &invoke(), Some(&window()), &|| Ok(()), &token())
+                .execute_accessibility(&handle, &invoke(), &[&window()], &|_| Ok(()), &token())
                 .unwrap_err();
             assert!(
                 matches!(error, ActionExecutionFailure::NotExecuted { .. }),
@@ -600,7 +584,7 @@ fn reads_before_the_change() -> Vec<(AccessibilityOperation, Script)> {
     ));
     let mut select_reads = confirmed(&[ACCESSIBLE, SELECTION]);
     select_reads.extend([
-        (PROPERTIES, "GetAll", Reply::ItselfAsParent),
+        (PROPERTIES, "Get", Reply::ItselfAsProperty),
         (ACCESSIBLE, "GetIndexInParent", Reply::Int(0)),
         (
             ACCESSIBLE,
@@ -630,7 +614,8 @@ fn focus_that_leaves_the_window_while_the_element_is_read_sends_nothing() {
         with_script(reads, |connection| {
             let (backend, handle) = backend(connection);
             let checks = std::cell::Cell::new(0);
-            let window_held = || {
+            let window_held = |held: &WindowId| {
+                assert_eq!(held, &window());
                 checks.set(checks.get() + 1);
                 Err(ActionExecutionFailure::not_executed(
                     ProtocolError::focus_changed("focus moved to another window"),
@@ -641,7 +626,7 @@ fn focus_that_leaves_the_window_while_the_element_is_read_sends_nothing() {
                 operation,
             };
             let error = backend
-                .execute_in_window(&action, Some(&window()), &window_held, &token())
+                .execute_on_element(&action, &[&window()], &window_held, &token())
                 .unwrap_err();
             assert!(matches!(error, ActionExecutionFailure::NotExecuted { .. }));
             assert_eq!(error.error().code, ErrorCode::FocusChanged);
@@ -665,7 +650,7 @@ fn set_text_is_executed_when_the_field_holds_the_text() {
         |connection| {
             let (backend, handle) = backend(connection);
             let execution = backend
-                .execute_accessibility(&handle, &set_text(), Some(&window()), &|| Ok(()), &token())
+                .execute_accessibility(&handle, &set_text(), &[&window()], &|_| Ok(()), &token())
                 .unwrap();
             assert_eq!(execution.route, ActionRoute::Accessibility);
         },
@@ -692,8 +677,8 @@ fn set_text_accepted_but_not_held_is_indeterminate_at_the_deadline() {
                     .execute_accessibility(
                         &handle,
                         &set_text(),
-                        Some(&window()),
-                        &|| Ok(()),
+                        &[&window()],
+                        &|_| Ok(()),
                         &token(),
                     )
                     .unwrap_err();
@@ -716,7 +701,7 @@ fn set_text_on_a_field_that_gives_no_text_is_indeterminate() {
         |connection| {
             let (backend, handle) = backend(connection);
             let error = backend
-                .execute_accessibility(&handle, &set_text(), Some(&window()), &|| Ok(()), &token())
+                .execute_accessibility(&handle, &set_text(), &[&window()], &|_| Ok(()), &token())
                 .unwrap_err();
             assert!(
                 matches!(error, ActionExecutionFailure::Indeterminate { .. }),
@@ -743,7 +728,7 @@ fn set_text_accepted_by_a_field_holding_other_text_of_its_length_is_indeterminat
         |connection| {
             let (backend, handle) = backend(connection);
             let error = backend
-                .execute_accessibility(&handle, &set_text(), Some(&window()), &|| Ok(()), &token())
+                .execute_accessibility(&handle, &set_text(), &[&window()], &|_| Ok(()), &token())
                 .unwrap_err();
             assert!(
                 matches!(error, ActionExecutionFailure::Indeterminate { .. }),

@@ -644,9 +644,18 @@ impl<C: PasteClipboard, K: PasteKeyboard> ActionExecutor for DesktopActionExecut
                 .as_ref()
                 .map_err(|error| unavailable_backend("clipboard", error))?
                 .execute(action, cancellation),
-            Action::Key { .. } | Action::KeyChord { .. } | Action::Accessibility { .. } => {
+            Action::Key { .. } | Action::KeyChord { .. } => {
                 let window = self.focused_window()?;
                 self.execute_with_focus(action, window.as_ref(), cancellation)
+            }
+            Action::Accessibility { .. } => {
+                let window = self.focused_window()?;
+                self.execute_on_element(
+                    action,
+                    &window.iter().collect::<Vec<_>>(),
+                    &|window| self.require_window_held(Some(window)),
+                    cancellation,
+                )
             }
             _ => self.niri.execute(action, cancellation),
         }
@@ -669,23 +678,26 @@ impl<C: PasteClipboard, K: PasteKeyboard> ActionExecutor for DesktopActionExecut
                 || self.require_window_held(window),
                 || Ok(()),
             ),
-            Action::Accessibility { .. } => self
-                .accessibility
-                .as_ref()
-                .ok_or_else(|| {
-                    ActionExecutionFailure::not_executed(ProtocolError {
-                        retryable: true,
-                        ..ProtocolError::unsupported_capability("AT-SPI backend is unavailable")
-                    })
-                })?
-                .execute_in_window(
-                    action,
-                    window,
-                    &|| self.require_window_held(window),
-                    cancellation,
-                ),
             _ => self.execute(action, cancellation),
         }
+    }
+
+    fn execute_on_element(
+        &self,
+        action: &Action,
+        windows: &[&WindowId],
+        window_held: &dyn Fn(&WindowId) -> Result<(), ActionExecutionFailure>,
+        cancellation: &ExecutionToken,
+    ) -> Result<ActionExecution, ActionExecutionFailure> {
+        self.accessibility
+            .as_ref()
+            .ok_or_else(|| {
+                ActionExecutionFailure::not_executed(ProtocolError {
+                    retryable: true,
+                    ..ProtocolError::unsupported_capability("AT-SPI backend is unavailable")
+                })
+            })?
+            .execute_on_element(action, windows, window_held, cancellation)
     }
 
     fn execute_with_recheck(

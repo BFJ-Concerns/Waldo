@@ -118,7 +118,7 @@ fn a_removed_gtk_element_is_stale_with_a_french_dbus_reply() {
     );
 
     let error = backend
-        .execute_accessibility(&handle, &invoke(), Some(&window()), &|| Ok(()), &token())
+        .execute_accessibility(&handle, &invoke(), &[&window()], &|_| Ok(()), &token())
         .unwrap_err();
     assert!(matches!(error, ActionExecutionFailure::NotExecuted { .. }));
     assert_eq!(error.error().code, ErrorCode::StaleAccessibilityTarget);

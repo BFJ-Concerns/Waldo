@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Action, Capabilities, ClientId, CompatibilityProfile, ConnectionId, DesktopId, DesktopSelector,
     DesktopState, DrivingSessionId, LaunchEnvironment, Observation, ObservationId, OutputState,
-    Predicate, ProtocolError, RequestId, SourceSelector, WindowState, WorkspaceState,
+    Predicate, ProtocolError, RequestId, SourceSelector, WindowId, WindowState, WorkspaceState,
 };
 
 /// Parameters for a fresh or continued visual observation.
@@ -14,6 +14,18 @@ pub struct ObserveRequest {
     pub source: SourceSelector,
     pub continue_from: Option<ObservationId>,
     pub include_accessibility: bool,
+    /// The window whose elements to read in place of the focused window's, by
+    /// its `id` from a Query with `include_windows` true. It has to be on the
+    /// workspace the observed output shows, and needs no focus. Nor do the
+    /// accessibility operations `invoke`, `set_text`, `set_value` and
+    /// `select` on its elements, in a batch citing this observation. The
+    /// operation `focus`, keys, text, pastes and pointer input still need the
+    /// window focused. Waldo cannot tell whether a tiled window is scrolled
+    /// out of view or covered, so act on an element only where the image
+    /// shows it in plain sight. Refused as `invalid_request` unless
+    /// `include_accessibility` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accessibility_window: Option<WindowId>,
     /// The desktop to observe. A request naming none observes the caller's
     /// own private desktop, standing it up as `private` would.
     pub desktop: Option<DesktopSelector>,

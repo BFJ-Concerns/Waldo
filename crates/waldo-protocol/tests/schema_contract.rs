@@ -1,7 +1,7 @@
 use waldo_protocol::{
     ActRequest, Action, ClientMessage, ClipboardPreservationId, ClipboardRepresentation,
     LogicalPoint, LogicalSize, ObservationId, PointerButton, RequestId, ServerMessage, StopResult,
-    published_schema,
+    WindowId, published_schema,
 };
 
 #[test]
@@ -87,6 +87,27 @@ fn unknown_action_variants_fail_closed() {
     let error = serde_json::from_str::<ClientMessage>(json).unwrap_err();
 
     assert!(error.to_string().contains("unknown variant"));
+}
+
+#[test]
+fn an_observation_names_a_window_to_read_only_where_it_is_asked_to() {
+    let unnamed = r#"{"type":"observe","request_id":2,"request":{"source":{"type":"output","output_id":"DP-1"},"include_accessibility":true}}"#;
+    let mut message: ClientMessage = serde_json::from_str(unnamed).unwrap();
+    // A controller that does not know the field refuses it, so it is sent
+    // only where a window is named.
+    let sent = serde_json::to_value(&message).unwrap();
+    assert_eq!(sent["request"].get("accessibility_window"), None);
+
+    let ClientMessage::Observe { request, .. } = &mut message else {
+        panic!("an Observe was decoded as another request");
+    };
+    request.accessibility_window = Some(WindowId("7".into()));
+    let sent = serde_json::to_value(&message).unwrap();
+    assert_eq!(sent["request"]["accessibility_window"], "7");
+    assert_eq!(
+        serde_json::from_value::<ClientMessage>(sent).unwrap(),
+        message
+    );
 }
 
 #[test]

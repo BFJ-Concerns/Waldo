@@ -303,6 +303,7 @@ async fn observe(
                 },
                 continue_from: None,
                 include_accessibility: false,
+                accessibility_window: None,
                 desktop,
             },
         })

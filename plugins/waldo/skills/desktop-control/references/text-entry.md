@@ -10,7 +10,8 @@ into a field that already holds text therefore adds to it.
 - **With the field's handle**, from an observation taken with
   `include_accessibility` true, the accessibility action's `set_text`
   operation sets the whole field, whatever it held and wherever its caret
-  was:
+  was, and without focus where the observation named the field's window in
+  `accessibility_window`:
   `{"type":"accessibility","element":"element-9","operation":{"type":"set_text","text":"Waldo"}}`.
 - **Without one**, select what is to go and send the text over the
   selection. The application's select-all chord, in most fields

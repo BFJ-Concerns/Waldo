@@ -1,4 +1,4 @@
-//! Focused-window AT-SPI observation and deterministic element actions.
+//! AT-SPI observation of one window and deterministic element actions.
 
 mod focused_field;
 mod introspection;
@@ -188,9 +188,9 @@ impl AccessibilityBackend {
         })
     }
 
-    /// Returns the semantics of `window`, the focused Niri window, keeping
-    /// the elements that fall within `observed_region`, the logical area the
-    /// observation's frame shows. `process_windows` is how many windows Niri
+    /// Returns the semantics of `window`, whether or not it has focus,
+    /// keeping the elements that fall within `observed_region`, the logical
+    /// area the observation's frame shows. `process_windows` is how many windows Niri
     /// shows the window's process to have, the window included.
     ///
     /// The elements come only from an application shown to be the window's
@@ -349,8 +349,8 @@ impl AccessibilityBackend {
         &self,
         element: &ElementHandle,
         operation: &AccessibilityOperation,
-        grounded_window: Option<&WindowId>,
-        window_held: &dyn Fn() -> Result<(), ActionExecutionFailure>,
+        windows: &[&WindowId],
+        window_held: &dyn Fn(&WindowId) -> Result<(), ActionExecutionFailure>,
         cancellation: &ExecutionToken,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
         let state = self.state.lock().map_err(|_| {
@@ -361,8 +361,10 @@ impl AccessibilityBackend {
         })?;
         let observed = state
             .registry
-            .observed_for_action(element, grounded_window)
+            .observed_for_action(element, windows, operation)
             .map_err(ActionExecutionFailure::not_executed)?;
+        let window = observed.window.clone();
+        let window_held = || window_held(&window);
         let connection = state.connection.clone();
         drop(state);
         let cancelled = || cancellation.is_cancelled();
@@ -609,26 +611,34 @@ impl HandleRegistry {
     }
 
     /// The element an action names, where its handle was issued for an
-    /// element of `grounded_window`: the window that had focus in the
-    /// observation the action's batch cites. An element of any other
-    /// window, or an action grounded on no focused window, is refused, so
-    /// Waldo never acts in a window the operator may not be able to see.
+    /// element of one of `windows`: those the observation the action's batch
+    /// cites grounds `operation` in. An element of any other window is
+    /// refused, so an action never lands in a window other than the one the
+    /// agent planned it from.
     fn observed_for_action(
         &self,
         element: &ElementHandle,
-        grounded_window: Option<&WindowId>,
+        windows: &[&WindowId],
+        operation: &AccessibilityOperation,
     ) -> Result<ObservedElement, ProtocolError> {
         let observed = self
             .handles
             .get(element)
             .ok_or_else(|| stale_target("accessibility handle is unknown"))?;
-        if grounded_window != Some(&observed.window) {
+        if !windows.contains(&&observed.window) {
+            let window = &observed.window.0;
+            let message = if matches!(operation, AccessibilityOperation::Focus {}) {
+                format!(
+                    "the element is in window {window}, which did not have focus in the cited observation, and the focus operation acts only in the window that has it; nothing was sent. To set the element's text, value or selection, or to invoke it, no focus is needed: observe with accessibility_window naming that window. Where the element itself must have focus, focus that window with a window action, observe again with include_accessibility true, and use the handle that observation gives"
+                )
+            } else {
+                format!(
+                    "the element is in window {window}, which the cited observation neither had focused nor named in accessibility_window; nothing was sent. Without focusing that window, observe again with include_accessibility true and accessibility_window naming it, and use the handle that observation gives"
+                )
+            };
             return Err(ProtocolError {
                 code: ErrorCode::StaleAccessibilityTarget,
-                message: format!(
-                    "the element is in window {}, which was not the focused window in the cited observation; nothing was sent. Focus that window, observe it with accessibility, and act on the handle that observation gives",
-                    observed.window.0
-                ),
+                message,
                 retryable: false,
             });
         }
@@ -682,21 +692,30 @@ impl HandleRegistry {
     }
 }
 
-impl AccessibilityBackend {
-    /// Acts on an element of `grounded_window`, the focused window of the
-    /// observation the batch cites, and refuses an element of any other
-    /// before anything is sent.
+impl ActionExecutor for AccessibilityBackend {
+    /// Refuses every action: an accessibility action reaches only a window
+    /// its batch is grounded in, and is sent only while `window_held` allows
+    /// it, both of which `execute_on_element` is given.
+    fn execute(
+        &self,
+        action: &Action,
+        cancellation: &ExecutionToken,
+    ) -> Result<ActionExecution, ActionExecutionFailure> {
+        self.execute_on_element(action, &[], &|_| Ok(()), cancellation)
+    }
+
+    /// Acts on an element of one of `windows`, and refuses an element of any
+    /// other before anything is sent.
     ///
     /// The element's identity, role, interfaces and state are read before
     /// the change is sent, and an application may take a while to answer
     /// them. `window_held` is called once those reads are done, immediately
-    /// before the change is sent, and refuses it, with nothing sent, where
-    /// the grounded window no longer has focus.
-    pub fn execute_in_window(
+    /// before the change is sent.
+    fn execute_on_element(
         &self,
         action: &Action,
-        grounded_window: Option<&WindowId>,
-        window_held: &dyn Fn() -> Result<(), ActionExecutionFailure>,
+        windows: &[&WindowId],
+        window_held: &dyn Fn(&WindowId) -> Result<(), ActionExecutionFailure>,
         cancellation: &ExecutionToken,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
         if cancellation.is_cancelled() {
@@ -711,26 +730,7 @@ impl AccessibilityBackend {
                 ProtocolError::unsupported_capability("this action has no accessibility route"),
             ));
         };
-        self.execute_accessibility(
-            element,
-            operation,
-            grounded_window,
-            window_held,
-            cancellation,
-        )
-    }
-}
-
-impl ActionExecutor for AccessibilityBackend {
-    /// Refuses every action: an accessibility action reaches only the
-    /// window its batch is grounded on, and is sent only while that window
-    /// keeps focus, which `execute_in_window` is given.
-    fn execute(
-        &self,
-        action: &Action,
-        cancellation: &ExecutionToken,
-    ) -> Result<ActionExecution, ActionExecutionFailure> {
-        self.execute_in_window(action, None, &|| Ok(()), cancellation)
+        self.execute_accessibility(element, operation, windows, window_held, cancellation)
     }
 
     fn supports(&self, route: ActionRoute) -> bool {
@@ -2164,12 +2164,20 @@ mod tests {
         assert_eq!(registry.handles[&moved].window, second_window);
         assert!(
             registry
-                .observed_for_action(&moved, Some(&first_window))
+                .observed_for_action(
+                    &moved,
+                    &[&first_window],
+                    &super::AccessibilityOperation::Select {},
+                )
                 .is_err()
         );
         assert!(
             registry
-                .observed_for_action(&moved, Some(&second_window))
+                .observed_for_action(
+                    &moved,
+                    &[&second_window],
+                    &super::AccessibilityOperation::Select {},
+                )
                 .is_ok()
         );
     }

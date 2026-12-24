@@ -8,8 +8,9 @@ use std::{fmt, future::Future, io, sync::Arc, time::Duration};
 
 use futures_lite::future;
 use zbus::{
-    blocking::{Connection, Proxy},
+    blocking::{Connection, Proxy, proxy},
     names::MemberName,
+    proxy::CacheProperties,
     zvariant::{self, OwnedValue, Value},
 };
 
@@ -59,13 +60,23 @@ impl<'a> Bus<'a> {
     }
 
     /// `interface` of the object at `path` on the bus connection `name`.
+    /// Each property is asked for by itself: a proxy that caches them asks
+    /// for them all first, which Qt answers with an error for its elements.
     pub(crate) fn object(
         &self,
         name: &'a str,
         path: &'a str,
         interface: &'static str,
     ) -> Result<Object<'a>, ProtocolError> {
-        let proxy = Proxy::new(self.connection, name, path, interface).map_err(|error| {
+        let open = || {
+            proxy::Builder::new(self.connection)
+                .destination(name)?
+                .path(path)?
+                .interface(interface)?
+                .cache_properties(CacheProperties::No)
+                .build()
+        };
+        let proxy = open().map_err(|error: zbus::Error| {
             ProtocolError::backend_failure(
                 format!("open accessibility object proxy: {error}"),
                 true,

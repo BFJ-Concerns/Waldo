@@ -57,9 +57,14 @@ request is right.
 - `focus_changed`, `geometry_changed`, `target_lost`: the desktop is no
   longer as the cited observation recorded it. The focused window is
   another one; the observed window or its output moved or changed size; or
-  a window, workspace or output the batch names has gone. Observe again and
-  plan the batch from that observation, with coordinates taken from it.
-  `SKILL.md` says how a batch brings these on itself.
+  a window, workspace or output the batch names has gone. On an
+  accessibility action `target_lost` means that the window named in
+  `accessibility_window` has closed or left the workspace the output shows,
+  and nothing was sent. Observe again and plan the batch from that
+  observation, with coordinates taken from it. Where the focus moved and the
+  batch does nothing but act on elements, by any operation but `focus`, name
+  their window in `accessibility_window` as you observe, instead of focusing
+  it again. `SKILL.md` says how a batch brings these on itself.
 - `stale_observation`: Waldo does not hold an observation the request
   names for you on that desktop. From an Act, it is the one the batch cites,
   which may never have reached you, as when its Observe was cancelled, or
@@ -71,12 +76,14 @@ request is right.
   Where the Observe answers `unknown_desktop`, `SKILL.md` says what that
   means under *Naming the desktop*.
 - `stale_accessibility_target`: an element handle no longer resolves to the
-  element it was issued for, or names an element of a window other than the
-  one that had focus in the observation your batch cites. In the latter
-  case the message names the element's window and nothing is sent. Focus
-  the named window before observing again. Observe with
-  `include_accessibility` true and take the element's handle from that
-  observation. A `select` answers with the same code where the child at
+  element it was issued for, or names an element of a window that neither had
+  focus in the observation your batch cites nor, for any operation but
+  `focus`, was named in its `accessibility_window`. In the latter
+  case the message names the element's window and nothing is sent. Observe
+  again with `include_accessibility` true and that window in
+  `accessibility_window`, without focusing it, and take the element's handle
+  from that observation. Only the `focus` operation needs the window focused
+  before you observe. A `select` answers with the same code where the child at
   the element's current index in its current parent is no longer the
   element. A `select` whose element has no parent, or gives no index in
   its parent, is refused `unsupported_capability` instead, which a fresh
@@ -161,7 +168,7 @@ bus within 2000 ms", after the name of the call that went unanswered. The error 
 `backend_failure` marked retryable, and where the words stand says whether
 anything reached the application:
 
-- **In an observation's `accessibility_limitation`.** The focused window's
+- **In an observation's `accessibility_limitation`.** The window's
   elements were not read: `accessibility_available` is false and the list
   is empty. The image and the geometry beside them stand.
 - **In a `failed` receipt of an accessibility action**, or of a `wait` on

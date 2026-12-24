@@ -387,8 +387,10 @@ installer's.
   is yours. Clipboard reads and writes act on the desktop's clipboard,
   whichever application is in the foreground. An accessibility action
   reaches only an element of the window that had focus in the observation
-  its batch cites. An action on an element of any other window is refused
-  without dispatch. Query reports whether the
+  its batch cites, or of a window that observation named to read. The
+  named window needs no focus, so an agent can press a button in it while
+  you work in another. An action on an element of any other window is
+  refused without dispatch. Query reports whether the
   controller can serve a private desktop, and why when it cannot.
 - It is a development tool for your own machine, not for a shared
   workstation.

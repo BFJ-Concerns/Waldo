@@ -9,8 +9,8 @@ use std::{
 use niri_ipc::{KeyboardLayouts, Output, Request, Response, Window, Workspace};
 use waldo_endpoints::{DesktopEndpoints, connect_local_socket};
 use waldo_protocol::{
-    BackendCapability, Capabilities, CompatibilityProfile, OutputState, ProtocolAdvertisement,
-    WindowId, WindowState, WorkspaceState,
+    BackendCapability, Capabilities, CompatibilityProfile, OutputId, OutputState,
+    ProtocolAdvertisement, WindowId, WindowState, WorkspaceState,
 };
 
 use crate::{InspectionError, convert, ipc, wayland_registry};
@@ -61,6 +61,20 @@ impl NiriSnapshot {
                 .iter()
                 .filter(|other| other.pid == Some(pid))
                 .count()
+        })
+    }
+
+    /// Whether `window` is on the workspace `output` shows now. Niri does
+    /// not report where a tiled window is within its workspace's view, so
+    /// one scrolled out of that view, or covered by another window, still
+    /// counts as shown.
+    pub fn shows(&self, window: &WindowState, output: &OutputId) -> bool {
+        window.workspace_id.is_some_and(|workspace_id| {
+            self.workspaces.iter().any(|workspace| {
+                workspace.id == workspace_id
+                    && workspace.active
+                    && workspace.output_id.as_ref() == Some(output)
+            })
         })
     }
 }
@@ -456,7 +470,9 @@ mod ipc_tests {
 
 #[cfg(test)]
 mod snapshot_tests {
-    use waldo_protocol::{WindowCaptureCapability, WindowId, WindowState};
+    use waldo_protocol::{
+        OutputId, WindowCaptureCapability, WindowId, WindowState, WorkspaceId, WorkspaceState,
+    };
 
     use super::NiriSnapshot;
 
@@ -488,5 +504,32 @@ mod snapshot_tests {
         assert_eq!(snapshot.windows_of_process(&snapshot.windows[0]), 2);
         assert_eq!(snapshot.windows_of_process(&snapshot.windows[1]), 1);
         assert_eq!(snapshot.windows_of_process(&snapshot.windows[3]), 0);
+    }
+
+    #[test]
+    fn an_output_shows_the_windows_of_its_active_workspace_alone() {
+        let workspace = |id, output: &str, active| WorkspaceState {
+            id: WorkspaceId::new(id),
+            index: 1,
+            name: None,
+            output_id: Some(OutputId(output.into())),
+            active,
+            focused: false,
+        };
+        let on = |id| WindowState {
+            workspace_id: Some(WorkspaceId::new(id)),
+            ..window("1", None)
+        };
+        let mut snapshot = NiriSnapshot::unavailable("test");
+        snapshot.workspaces = vec![
+            workspace(1, "DP-1", true),
+            workspace(2, "DP-1", false),
+            workspace(3, "DP-2", true),
+        ];
+        let output = OutputId("DP-1".into());
+        assert!(snapshot.shows(&on(1), &output));
+        assert!(!snapshot.shows(&on(2), &output));
+        assert!(!snapshot.shows(&on(3), &output));
+        assert!(!snapshot.shows(&window("1", None), &output));
     }
 }

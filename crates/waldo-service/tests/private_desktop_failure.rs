@@ -271,6 +271,7 @@ async fn a_desktop_whose_compositor_died_is_closed_and_its_owner_given_a_new_one
                 },
                 continue_from: None,
                 include_accessibility: false,
+                accessibility_window: None,
                 desktop: Some(DesktopSelector::Private {}),
             },
         },
