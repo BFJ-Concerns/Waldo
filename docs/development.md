@@ -104,9 +104,9 @@ test needs Niri. The accessibility check needs D-Bus, AT-SPI and a running
 systemd user manager. The remaining tests, save the two supervisor recovery
 tests, need those services plus Niri and Xvfb. The GTK fixture tests,
 including the clipboard snapshot, also need Python 3 with PyGObject and
-GTK 4, and the test of a Qt application's elements needs PySide6. The test
-for a removed GTK element needs the `fr_FR.UTF-8` locale
-and French GLib message catalogue.
+GTK 4, and the test of a Qt application's elements needs PySide6 and Qt's
+Wayland platform plugin. The test for a removed GTK element needs the
+`fr_FR.UTF-8` locale and French GLib message catalogue.
 The stalled clipboard reader test in `nested_service` also needs
 `wl-paste` from the `wl-clipboard` package.
 The X11 window tests need Xwayland and xwayland-satellite with on-demand
