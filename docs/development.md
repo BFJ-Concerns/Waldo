@@ -43,14 +43,10 @@ twenty minutes.
 The final test summary names each test left out and why: a missing
 prerequisite, a Python skip, or a stage, a failed check or an interruption
 that ended the run before it. The workspace suite and the Python suite are
-each named as a whole where they never started. The summary includes what
-the disposable session left out. The live clipboard tests are opt-in and
-are named separately.
-
-`#[ignore]` a Rust test that needs something the machine may lack, and add
-it to `scripts/gate` with a check for what it needs, or to the script's
-opt-in list. A full run fails, naming the test, where neither was done. A
-test that finds its prerequisite missing and returns is counted as passed.
+each named as a whole where they never started, and so is the rest of the
+workspace suite where it ran out of time. The summary includes what the
+disposable session left out. The live clipboard tests are opt-in and are
+named separately.
 
 On a machine without a Niri session, run `scripts/gate --all` from the
 repository root. The gate starts a disposable Niri on Xvfb with its own
@@ -152,30 +148,22 @@ after `--ignored` in the `nested_service` command. On a machine with it, set
 nested Niri that opens no X11 display passes the checks that its
 sockets and locks are removed, having compared nothing.
 
-These checks cover Niri configuration, the accessibility check, the X
-server's record of which process owns an X11 window, runtime
-startup and cleanup, routing and overlapping batches through the daemon,
-X11 launch isolation, the accessibility tree of an X11 window shown
-through Niri's X11 bridge, clipboard paste while a watcher reads every offer,
-a paste whose clipboard another program takes once its text is on offer,
-text entry refused when focus moves within its window,
-an action on an element of a window beside the focused one,
-Wayland launches without X11, idle expiry through the
-daemon argument, and the end of a desktop whose compositor died. On hosts
-where nested Niri serves X11, the compositor-death test checks that both a
-crashed desktop and its explicitly closed replacement release their X11
-sockets and locks, and the three-desktop test checks the same of the
-desktops whose controller it kills, one of them with an X11 client
-connected.
-
 ## Outside-in verification
 
 `waldo-verification` runs the real Waldo binaries against disposable
-application fixtures and checks what each application actually received.
-Its fixtures need GTK 4, Qt through PySide6, wxPython and Electron; the
-clipboard circuit also needs wl-clipboard (`wl-copy` and `wl-paste`).
-`scripts/verify-transformed-output.py` starts a disposable nested Niri to
-check captures and pointer input on a transformed output.
+applications built with GTK, Qt, Electron and X11, and checks what each one
+actually received. The gate does not run it. This command does, in a container
+that brings the applications' runtimes, and writes its evidence to a directory
+that must not exist yet:
+
+```sh
+scripts/conformance-container/conformance-container /path/to/evidence
+```
+
+It passes only where the command exits 0.
+[Conformance fixtures on a headless builder](headless-conformance.md) gives
+what the command needs, how to read the verdict it prints, how to run the same
+checks without a container, and the separate check of a transformed output.
 
 ## Permission and presence
 
