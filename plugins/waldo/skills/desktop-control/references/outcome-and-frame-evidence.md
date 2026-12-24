@@ -105,10 +105,9 @@ field is therefore `settled` once the text holds still, and one after
 which only the caret blinked is `unchanged`. A terminal's block cursor
 that blinks in an empty cell, turning the whole cell from one flat colour
 to another, is judged in the same way, but one such cell that changes and
-then holds still is a change once a second has passed, or at once where
-frames come more than 400 ms apart. Where the first frame compared does not
-show the cursor and a later one does, it may have blinked there or have come
-there, as it does when a space is typed: the frame is `changing`, and the
+then holds still is a change once a second has passed. Where the first
+frame compared does not show the cursor and a later one does, it may have
+blinked there or have come there, as it does when a space is typed: the frame is `changing`, and the
 outcome `inconclusive`. Anything else wider
 that goes on changing still counts: a spinner, a clock or a block cursor
 blinking over a character keeps the frame `changing`, and the outcome

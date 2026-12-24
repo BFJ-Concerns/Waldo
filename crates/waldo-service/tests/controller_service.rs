@@ -3316,6 +3316,31 @@ async fn a_flat_cell_changed_once_settles_while_a_caret_blinks_elsewhere() {
 }
 
 #[tokio::test]
+async fn a_flat_cell_changed_during_a_gtk_carets_blink_settles() {
+    // GTK shows its caret for 0.8 seconds of each 1.2.
+    for (changed_at, phase) in [(10, 16), (16, 2), (16, 10)] {
+        let frames = (0..90)
+            .map(|frame| {
+                let width = if frame < changed_at { 40 } else { 60 };
+                with_caret(flat_bar(width), (frame + phase) % 24 < 16)
+            })
+            .collect();
+        assert_settles_as_a_change(frames, Duration::from_millis(30)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_flat_cell_first_seen_changed_in_the_last_frame_of_the_look_settles() {
+    for (capture, changed_at) in [(100, 9), (350, 3)] {
+        for (from, to) in [(40, 60), (60, 40)] {
+            let mut frames = vec![flat_bar(from); changed_at];
+            frames.push(flat_bar(to));
+            assert_settles_as_a_change(frames, Duration::from_millis(capture)).await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_flat_cell_changed_after_a_narrow_step_settles() {
     for widths in [[60, 58, 40], [40, 42, 60]] {
         let frames = widths.map(flat_bar).to_vec();
@@ -3324,7 +3349,7 @@ async fn a_flat_cell_changed_after_a_narrow_step_settles() {
 }
 
 #[tokio::test]
-async fn a_flat_cell_changed_once_settles_where_captures_are_too_slow_to_see_a_cursor_turn() {
+async fn a_flat_cell_changed_once_settles_on_slow_captures() {
     let [drawn, ..] = flat_changes();
     assert_settles_as_a_change(drawn.to_vec(), Duration::from_millis(500)).await;
 }

@@ -26,12 +26,17 @@
 //! capture more. Where captures are too far apart to follow a caret, and the
 //! frames go on differing, it is held for as many as a change then takes to
 //! show.
+//!
+//! A cell that goes from one flat colour to another may be a block cursor's
+//! blink or a change, and takes up to a second to tell. Until then
+//! [`FrameSettling`] weighs the frames both ways, and the window is held open
+//! for it.
 
 use std::time::{Duration, Instant};
 
 use waldo_protocol::ApplicationFrameState;
 
-use crate::caret::{CaretBlinks, Difference, Verdict};
+use crate::caret::{CARET_TURN, CaretBlinks, ChangedPixels, Difference, StandingBlock, Verdict};
 
 /// The least time the sampling window lasts, from just before the first
 /// capture.
@@ -60,15 +65,91 @@ pub(crate) enum Next {
     Stop,
 }
 
+/// What the frames compared so far come to.
+#[derive(Clone, Debug)]
+struct Reading {
+    first_change: Option<Instant>,
+    last_change: Instant,
+    caret: CaretBlinks,
+    state: ApplicationFrameState,
+}
+
+impl Reading {
+    /// Takes into account how the application's pixels in the frame returned
+    /// at `now` differ from the frame before it, where `pointer_moved` says
+    /// that the pointer's own image is all that does.
+    fn observe(&mut self, now: Instant, difference: Difference, pointer_moved: bool) {
+        if self.caret.classify(difference, now) == Verdict::Change {
+            self.first_change.get_or_insert(now);
+            self.last_change = now;
+            self.state = ApplicationFrameState::Changing;
+        } else if pointer_moved && self.state == ApplicationFrameState::Unchanged {
+            self.state = ApplicationFrameState::CursorOnly;
+        }
+        if self.state == ApplicationFrameState::Changing
+            && self.caret.undecided_since().is_none()
+            && now.saturating_duration_since(self.last_change) >= SETTLE_QUIET_PERIOD
+        {
+            self.state = ApplicationFrameState::Settled;
+        }
+    }
+
+    fn settled(&self) -> bool {
+        self.state == ApplicationFrameState::Settled
+    }
+
+    /// When the sampling window, `started` then, closes on this reading where
+    /// the slowest capture took `slowest_frame_capture`.
+    fn deadline(&self, started: Instant, slowest_frame_capture: Duration) -> Instant {
+        let window_end = started + MIN_SETTLE_WINDOW;
+        let next_capture = slowest_frame_capture + SETTLE_POLL_INTERVAL;
+        let deadline = match self.first_change {
+            Some(first_change) if self.state == ApplicationFrameState::Changing => window_end
+                .max(started + slowest_frame_capture * SETTLE_WINDOW_CAPTURES)
+                .max(first_change + SETTLE_QUIET_PERIOD + next_capture * 2),
+            _ => window_end,
+        };
+        // A narrow difference first seen inside the window, however wide
+        // slow captures have made it, is followed until it is a blink or a
+        // change.
+        self.caret
+            .undecided_since()
+            .filter(|since| *since < deadline)
+            .map_or(deadline, |since| {
+                deadline.max(since + self.caret.time_to_decide(next_capture))
+            })
+    }
+}
+
+/// A block that may be a cursor's blink, and what the frames come to if it is
+/// a change.
+#[derive(Debug)]
+struct Doubt {
+    block: StandingBlock,
+    if_changed: Reading,
+}
+
 /// The state of one post-action sampling run.
+///
+/// While a block may be a cursor's blink, `reading` leaves it out and its
+/// [`Doubt`] counts it as any other change. A block that turns back takes its
+/// doubt with it, and the first to stand for longer than a cursor would leaves
+/// its own reading as the only one. So a cell that stays is reported as a
+/// change wider than any cursor is, only later.
 #[derive(Debug)]
 pub(crate) struct FrameSettling {
     started: Instant,
     slowest_frame_capture: Duration,
-    first_change: Option<Instant>,
-    last_change: Instant,
     previous: Option<Fingerprints>,
-    caret: CaretBlinks,
+    reading: Reading,
+    /// The earliest block first.
+    doubts: Vec<Doubt>,
+    /// Whether a cursor blinked where the frame before shows an empty cell.
+    unplaced_blink: bool,
+    /// When the window closed while a doubt was still being followed.
+    closed: Option<Instant>,
+    /// Until when a change told only after the window closed may settle.
+    settle_by: Option<Instant>,
     pub(crate) frame_state: ApplicationFrameState,
     pub(crate) frames_compared: u32,
     pub(crate) deadline_reached: bool,
@@ -81,10 +162,17 @@ impl FrameSettling {
         Self {
             started,
             slowest_frame_capture: Duration::ZERO,
-            first_change: None,
-            last_change: started,
             previous: baseline,
-            caret: CaretBlinks::default(),
+            reading: Reading {
+                first_change: None,
+                last_change: started,
+                caret: CaretBlinks::default(),
+                state: ApplicationFrameState::Unchanged,
+            },
+            doubts: Vec::new(),
+            unplaced_blink: false,
+            closed: None,
+            settle_by: None,
             frame_state: ApplicationFrameState::Unchanged,
             frames_compared: 0,
             deadline_reached: false,
@@ -111,69 +199,126 @@ impl FrameSettling {
         pixels: Option<Difference>,
     ) -> Next {
         self.slowest_frame_capture = self.slowest_frame_capture.max(frame_capture);
-        let previous = self.previous.replace(frame);
-        if previous.is_some() {
+        if let Some((previous_frame, previous_application_frame)) = self.previous.replace(frame) {
             self.frames_compared += 1;
-        }
-        if let Some((previous_frame, previous_application_frame)) = previous {
             let same_application_frame = frame.1 == previous_application_frame;
             let difference = if same_application_frame {
                 Difference::None
             } else {
                 pixels.unwrap_or(Difference::Wider)
             };
-            let changed_at = match self.caret.classify(difference, now) {
-                Verdict::Change => Some(now),
-                // It has held still since it changed, not since it was told
-                // from a cursor.
-                Verdict::ChangeSince(changed) => Some(changed),
-                Verdict::NoChange | Verdict::Undecided => None,
-            };
-            if let Some(changed_at) = changed_at {
-                self.first_change.get_or_insert(changed_at);
-                self.last_change = self.last_change.max(changed_at);
-                self.frame_state = ApplicationFrameState::Changing;
-            } else if same_application_frame
-                && self.frame_state == ApplicationFrameState::Unchanged
-                && frame.0 != previous_frame
-            {
-                self.frame_state = ApplicationFrameState::CursorOnly;
-            }
+            self.weigh(
+                now,
+                difference,
+                same_application_frame && frame.0 != previous_frame,
+            );
         }
-        if self.frame_state == ApplicationFrameState::Changing
-            && self.caret.undecided_since().is_none()
-            && now.saturating_duration_since(self.last_change) >= SETTLE_QUIET_PERIOD
-        {
-            self.frame_state = ApplicationFrameState::Settled;
-            return Next::Stop;
-        }
-        // The window has closed where the next capture would start after it.
-        if self.frames_compared > 0 && now + SETTLE_POLL_INTERVAL >= self.deadline() {
+        let next = self.next(now);
+        self.frame_state = self.reading.state;
+        if next == Next::Stop && !self.settled() {
             self.deadline_reached = true;
-            // A cursor blinks where the frame before shows none, and may have
-            // come there: that is neither no change nor a settled one.
-            if self.first_change.is_none() && self.caret.block_appeared() {
+            // A block still in doubt is neither no change nor a settled one.
+            // Nor is a cursor that blinks where the frame before shows none,
+            // and may have come there.
+            if !self.doubts.is_empty() || self.unplaced_blink {
                 self.frame_state = ApplicationFrameState::Changing;
             }
-            return Next::Stop;
         }
-        Next::Capture
+        next
     }
 
-    /// When the sampling window closes, given what has been seen so far.
-    fn deadline(&self) -> Instant {
-        let window_end = self.started + MIN_SETTLE_WINDOW;
-        let next_capture = self.slowest_frame_capture + SETTLE_POLL_INTERVAL;
-        let deadline = match self.first_change {
-            Some(first_change) if self.frame_state == ApplicationFrameState::Changing => window_end
-                .max(self.started + self.slowest_frame_capture * SETTLE_WINDOW_CAPTURES)
-                .max(first_change + SETTLE_QUIET_PERIOD + next_capture * 2),
-            _ => window_end,
+    /// Brings every reading up to the frame returned at `now`.
+    fn weigh(&mut self, now: Instant, difference: Difference, pointer_moved: bool) {
+        // What a block changed that no block in doubt holds: one that turns
+        // another back is no further one.
+        let further = match &difference {
+            Difference::Block(block) => {
+                let others = self.doubts.iter().map(|doubt| &doubt.block);
+                StandingBlock::new(block, now, others)
+            }
+            _ => None,
         };
-        // A narrow difference first seen inside the window, however wide
-        // slow captures have made it, is followed until it is a blink or a
-        // change.
-        self.caret.decided_by(deadline, next_capture)
+        match &difference {
+            Difference::None => {}
+            Difference::CaretSized(changed) => self.move_blocks(changed),
+            Difference::Block(block) => self.move_blocks(&block.pixels),
+            Difference::Wider => self.doubts.clear(),
+        }
+        let doubt = further.map(|block| {
+            let mut if_changed = self.reading.clone();
+            if_changed.observe(now, difference.clone(), pointer_moved);
+            Doubt { block, if_changed }
+        });
+        for other in &mut self.doubts {
+            other
+                .if_changed
+                .observe(now, difference.clone(), pointer_moved);
+        }
+        self.doubts.extend(doubt);
+        let without_blocks = match difference {
+            Difference::Block(_) => Difference::None,
+            difference => difference,
+        };
+        self.reading.observe(now, without_blocks, pointer_moved);
+        self.confirm(now);
+    }
+
+    /// Records what `changed` does to each block in doubt, and drops those that
+    /// have turned back.
+    fn move_blocks(&mut self, changed: &ChangedPixels) {
+        let unplaced_blink = &mut self.unplaced_blink;
+        self.doubts.retain_mut(|doubt| {
+            let stands = doubt.block.stands_after(changed);
+            if !stands {
+                *unplaced_blink |= doubt.block.appeared();
+            }
+            stands
+        });
+    }
+
+    /// Takes the earliest block in doubt for a change where it has outlasted a
+    /// cursor. Its reading has counted every block since.
+    fn confirm(&mut self, now: Instant) {
+        let confirmed = self
+            .doubts
+            .first()
+            .is_some_and(|doubt| doubt.block.outlasts_a_cursor(now));
+        if confirmed {
+            self.reading = self.doubts.swap_remove(0).if_changed;
+            self.doubts.clear();
+            // The window may have closed by now. The time is given once, so that
+            // it does close.
+            let next_capture = self.slowest_frame_capture + SETTLE_POLL_INTERVAL;
+            self.settle_by
+                .get_or_insert(now + SETTLE_QUIET_PERIOD + next_capture * 2);
+        }
+    }
+
+    /// Whether the frame has settled, whichever way each doubt falls.
+    fn settled(&self) -> bool {
+        self.reading.settled() && self.doubts.iter().all(|doubt| doubt.if_changed.settled())
+    }
+
+    /// Whether to go on after the frame returned at `now`.
+    fn next(&mut self, now: Instant) -> Next {
+        if self.settled() {
+            return Next::Stop;
+        }
+        let deadline = self
+            .reading
+            .deadline(self.started, self.slowest_frame_capture);
+        let deadline = self.settle_by.map_or(deadline, |by| deadline.max(by));
+        // The window has closed where the next capture would start after it.
+        if self.frames_compared == 0 || now + SETTLE_POLL_INTERVAL < deadline {
+            return Next::Capture;
+        }
+        // It is held open until no block is in doubt, though not for ever.
+        let closed = *self.closed.get_or_insert(now);
+        if !self.doubts.is_empty() && now < closed + CARET_TURN * 2 {
+            Next::Capture
+        } else {
+            Next::Stop
+        }
     }
 }
 
@@ -183,7 +328,7 @@ mod tests {
 
     use waldo_protocol::ApplicationFrameState;
 
-    use super::{Fingerprints, FrameSettling, Next, SETTLE_POLL_INTERVAL};
+    use super::{Difference, Fingerprints, FrameSettling, Next, SETTLE_POLL_INTERVAL};
     use crate::caret::difference;
 
     const CITED: Fingerprints = (1, 1);
@@ -653,7 +798,7 @@ mod tests {
         assert_eq!(settling.frame_state, ApplicationFrameState::Changing);
         assert!(settling.deadline_reached);
         assert_eq!(
-            settling.caret.undecided_since(),
+            settling.reading.caret.undecided_since(),
             Some(settling.started + Duration::from_millis(4 * 30 + 3 * 20))
         );
     }
@@ -748,12 +893,14 @@ mod tests {
         assert_eq!(taken, 26);
     }
 
-    /// A bar `width` wide, a block cursor and a text caret, each apart from
-    /// the others.
-    fn drawn(width: u32, cursor: bool, caret: bool) -> Vec<u8> {
+    /// What a script shows at one time: a bar this wide, a block cursor and a
+    /// text caret, each apart from the others.
+    type Shown = (u32, bool, bool);
+
+    fn drawn((width, cursor, caret): Shown) -> Vec<u8> {
         let ink = image::Rgba([20, 20, 20, 255]);
-        let mut frame = image::RgbaImage::from_pixel(100, 40, image::Rgba([250; 4]));
-        for y in 5..35 {
+        let mut frame = image::RgbaImage::from_pixel(100, 34, image::Rgba([250; 4]));
+        for y in 2..32 {
             let bar = 5..5 + width;
             let cursor = if cursor { 80..89 } else { 0..0 };
             let caret = if caret { 95..96 } else { 0..0 };
@@ -768,69 +915,274 @@ mod tests {
         encoded.into_inner()
     }
 
-    /// Runs over the frames `shown` answers by how long after the cited one
-    /// each is taken, 50 milliseconds apart.
-    fn sample_drawn(shown: impl Fn(Duration) -> (u32, bool, bool)) -> FrameSettling {
-        const STEP: Duration = Duration::from_millis(50);
-        let started = Instant::now();
-        let mut settling = FrameSettling::new(started, Some((0, 0)));
-        let mut previous = shown(Duration::ZERO);
-        let mut same = 0;
-        for index in 1..100 {
-            let elapsed = STEP * index;
-            let current = shown(elapsed);
-            let pixels = (current != previous).then(|| {
-                same = u64::from(index);
-                let png = |(width, cursor, caret)| drawn(width, cursor, caret);
-                difference(&png(previous), &png(current), 1.0, || false).unwrap()
-            });
-            previous = current;
-            let capture = STEP - SETTLE_POLL_INTERVAL;
-            if settling.observe(started + elapsed, capture, (same, same), pixels) == Next::Stop {
-                return settling;
+    /// Runs scripts, remembering how each pair of looks differs.
+    #[derive(Default)]
+    struct Scripts(std::collections::HashMap<(Shown, Shown), Difference>);
+
+    impl Scripts {
+        /// Runs over what `shown` answers by the milliseconds since the cited
+        /// frame, each capture taking `capture`. Where `tells_cursors` is not
+        /// set, a block is as wide a change as any.
+        fn run(
+            &mut self,
+            capture: u64,
+            tells_cursors: bool,
+            shown: impl Fn(u64) -> Shown,
+        ) -> FrameSettling {
+            let capture = Duration::from_millis(capture);
+            let started = Instant::now();
+            let mut settling = FrameSettling::new(started, Some((0, 0)));
+            let mut previous = shown(0);
+            let mut same = 0;
+            for index in 1..1_000 {
+                let elapsed = (capture + SETTLE_POLL_INTERVAL) * index;
+                let current = shown(elapsed.as_millis() as u64);
+                let pixels = (current != previous).then(|| {
+                    same = u64::from(index);
+                    let difference = self.0.entry((previous, current)).or_insert_with(|| {
+                        difference(&drawn(previous), &drawn(current), 1.0, || false).unwrap()
+                    });
+                    match difference {
+                        Difference::Block(_) if !tells_cursors => Difference::Wider,
+                        difference => difference.clone(),
+                    }
+                });
+                previous = current;
+                if settling.observe(started + elapsed, capture, (same, same), pixels) == Next::Stop
+                {
+                    return settling;
+                }
+            }
+            panic!("sampling did not stop");
+        }
+    }
+
+    /// What blinks beside the bar.
+    #[derive(Clone, Copy, Debug)]
+    enum Beside {
+        Nothing,
+        /// A block cursor, on and off for as long as this.
+        Cursor(u64),
+        /// A text caret, on for the first of each and off for the second.
+        Caret(u64, u64),
+    }
+
+    impl Beside {
+        /// Whether a cursor and whether a caret shows at `at`.
+        fn shown(self, at: u64) -> (bool, bool) {
+            match self {
+                Self::Nothing => (false, false),
+                Self::Cursor(look) => ((at / look).is_multiple_of(2), false),
+                Self::Caret(on, off) => (false, at % (on + off) < on),
             }
         }
-        panic!("sampling did not stop");
     }
 
     #[test]
-    fn a_flat_step_settles_wherever_a_cursor_or_a_caret_is_in_its_blink() {
-        // The bar takes two steps, the second as a caret may be turning too.
-        for phase in (0..900).step_by(50) {
-            for (cursor, caret) in [(true, false), (false, true)] {
-                let settling = sample_drawn(|elapsed| {
-                    let elapsed = elapsed.as_millis();
-                    let on = (elapsed + phase) / 450 % 2 == 0;
-                    let width = match elapsed {
-                        0 => 60,
-                        1..150 => 50,
-                        _ => 30,
+    fn a_flat_cell_that_stays_settles_wherever_a_wider_change_would() {
+        let mut scripts = Scripts::default();
+        let mut settled = 0;
+        for capture in [10, 30, 80, 100, 180, 250, 350, 500] {
+            for beside in [
+                Beside::Nothing,
+                Beside::Caret(800, 400),
+                Beside::Caret(600, 600),
+                Beside::Caret(500, 500),
+            ] {
+                for phase in (0..1_200).step_by(75) {
+                    if matches!(beside, Beside::Nothing) && phase > 0 {
+                        continue;
+                    }
+                    for changed_at in (1..1_300).step_by(100) {
+                        for (from, to) in [(40, 60), (60, 40)] {
+                            let shown = |at| {
+                                let (cursor, caret) = beside.shown(at + phase);
+                                (if at < changed_at { from } else { to }, cursor, caret)
+                            };
+                            let wider = scripts.run(capture, false, shown);
+                            if wider.frame_state != ApplicationFrameState::Settled {
+                                continue;
+                            }
+                            settled += 1;
+                            let cell = scripts.run(capture, true, shown);
+                            assert_eq!(
+                                (cell.frame_state, cell.deadline_reached),
+                                (ApplicationFrameState::Settled, false),
+                                "capture {capture}, {beside:?} from {phase}, {from} to {to} at {changed_at}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(settled > 5_000, "{settled}");
+    }
+
+    #[test]
+    fn a_flat_cell_that_stays_settles_beside_a_blinking_block_cursor() {
+        let mut scripts = Scripts::default();
+        for capture in [10, 30, 80, 100, 180, 250, 350] {
+            for look in [450, 550, 750] {
+                for phase in (0..2 * look).step_by(75) {
+                    for changed_at in (1..950).step_by(100) {
+                        let settling = scripts.run(capture, true, |at| {
+                            let (cursor, caret) = Beside::Cursor(look).shown(at + phase);
+                            (if at < changed_at { 60 } else { 40 }, cursor, caret)
+                        });
+                        // A cell cannot be seen to change before the window
+                        // closes where no capture is left to see it.
+                        if changed_at + capture + 20 > 1_000 {
+                            continue;
+                        }
+                        assert_eq!(
+                            (settling.frame_state, settling.deadline_reached),
+                            (ApplicationFrameState::Settled, false),
+                            "capture {capture}, look {look} from {phase}, at {changed_at}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_block_cursors_blink_alone_is_no_change_and_one_that_may_have_come_is_changing() {
+        let mut scripts = Scripts::default();
+        for capture in [10, 30, 80, 100, 180, 250, 350] {
+            for look in [450, 550, 750] {
+                for phase in (0..2 * look).step_by(25) {
+                    let settling = scripts.run(capture, true, |at| {
+                        let (cursor, caret) = Beside::Cursor(look).shown(at + phase);
+                        (40, cursor, caret)
+                    });
+                    let shown_first = Beside::Cursor(look).shown(phase).0;
+                    let expected = if shown_first {
+                        ApplicationFrameState::Unchanged
+                    } else {
+                        ApplicationFrameState::Changing
                     };
-                    (width, cursor && on, caret && on)
+                    assert_eq!(
+                        settling.frame_state, expected,
+                        "capture {capture}, look {look} from {phase}"
+                    );
+                    assert!(settling.deadline_reached);
+                    // The window waits for the cursor to turn back once.
+                    let longest = 1_000 + look + 2 * (capture + 20);
+                    assert!(u64::from(settling.frames_compared) * (capture + 20) <= longest);
+                }
+            }
+        }
+    }
+
+    /// The state a bar comes to that takes each width from its time on.
+    fn stepped(capture: u64, steps: &[(u64, u32)]) -> FrameSettling {
+        Scripts::default().run(capture, true, |at| {
+            let (_, width) = steps.iter().rev().find(|(from, _)| at >= *from).unwrap();
+            (*width, false, false)
+        })
+    }
+
+    #[test]
+    fn a_flat_cell_that_changes_more_than_once_settles_once_it_holds_still() {
+        for steps in [
+            // A narrow step before, and a cell that goes part of the way back.
+            [(0, 60), (50, 58), (100, 40)],
+            [(0, 40), (50, 42), (100, 60)],
+            [(0, 40), (50, 60), (100, 50)],
+            // One that turns back as a cursor does, and then stays changed.
+            [(0, 40), (50, 60), (500, 40)],
+        ] {
+            let settling = stepped(30, &steps);
+            if steps[2].1 == steps[0].1 {
+                assert_eq!(settling.frame_state, ApplicationFrameState::Changing);
+            } else {
+                assert_eq!(settling.frame_state, ApplicationFrameState::Settled);
+            }
+        }
+        let blinked = [(0, 60), (50, 40), (500, 60), (950, 40)];
+        assert_eq!(
+            stepped(30, &blinked).frame_state,
+            ApplicationFrameState::Settled
+        );
+        // The last change comes just before the first has stood for a second.
+        let again = stepped(30, &[(0, 60), (50, 40), (1_000, 50)]);
+        assert_eq!(again.frame_state, ApplicationFrameState::Settled);
+        // Twenty frames to the change, then the quiet period's three.
+        assert_eq!(again.frames_compared, 23);
+    }
+
+    #[test]
+    fn a_change_that_comes_while_a_cursor_holds_the_window_open_is_told() {
+        let mut scripts = Scripts::default();
+        // The cursor goes off at 900 milliseconds and comes back at 1350.
+        for (from, to) in [(60, 40), (40, 60), (10, 60)] {
+            for changed_at in (1_000..1_300).step_by(50) {
+                let settling = scripts.run(30, true, |at| {
+                    let (cursor, caret) = Beside::Cursor(900).shown(at);
+                    (
+                        if at < changed_at { from } else { to },
+                        cursor || at >= 1_350,
+                        caret,
+                    )
                 });
                 assert_eq!(
-                    (settling.frame_state, settling.deadline_reached),
-                    (ApplicationFrameState::Settled, false),
-                    "cursor {cursor}, caret {caret}, phase {phase}"
+                    settling.frame_state,
+                    ApplicationFrameState::Settled,
+                    "{from} to {to} at {changed_at}"
                 );
             }
         }
     }
 
     #[test]
-    fn a_flat_cell_that_changes_again_settles_only_once_it_holds_still() {
-        // The last change comes just before the first has stood for a second.
-        let settling = sample_drawn(|elapsed| {
-            let width = match elapsed.as_millis() {
-                0 => 60,
-                1..1000 => 40,
-                _ => 50,
-            };
-            (width, false, false)
-        });
+    fn a_flat_cell_that_follows_a_wider_change_holds_still_before_it_settles() {
+        // The wider change has held still for long enough at the fourth frame.
+        let settling = stepped(30, &[(0, 10), (50, 60), (200, 40)]);
 
         assert_eq!(settling.frame_state, ApplicationFrameState::Settled);
-        // Twenty frames to the change, then the quiet period's three.
-        assert_eq!(settling.frames_compared, 23);
+        assert_eq!(settling.frames_compared, 7);
+    }
+
+    #[test]
+    fn cells_that_go_on_changing_do_not_hold_the_window_open_for_ever() {
+        // Two bars shrink by turns, further each time, and each is back before
+        // it can be told, though never before the other has changed.
+        let frame = |at: u64| {
+            let width = |from: u64| match at.checked_sub(from) {
+                Some(since) if since % 900 < 600 => 36 - 4 * (since / 900) as u32,
+                _ => 40,
+            };
+            let mut frame = image::RgbaImage::from_pixel(100, 40, image::Rgba([250; 4]));
+            for y in 2..38 {
+                for x in (0..width(50)).chain(50..50 + width(500)) {
+                    frame.put_pixel(x, y, image::Rgba([20, 20, 20, 255]));
+                }
+            }
+            frame
+        };
+        let (settling, taken) = sample_pixels(frame(0), (1..).map(|index| frame(50 * index)));
+
+        assert_eq!(settling.frame_state, ApplicationFrameState::Changing);
+        assert!(settling.deadline_reached);
+        // The window closes at a second, and for good two seconds later.
+        assert_eq!(taken, 60);
+    }
+
+    #[test]
+    fn a_bar_that_never_stops_growing_does_not_hold_the_window_open_for_ever() {
+        let mut scripts = Scripts::default();
+        for (capture, growth) in [(30, 4), (350, 4), (500, 4), (700, 4), (1_000, 1)] {
+            let settling = scripts.run(capture, true, |at| {
+                (5 + (at / 100 * growth) as u32 % 70, false, false)
+            });
+
+            assert_eq!(settling.frame_state, ApplicationFrameState::Changing);
+            assert!(settling.deadline_reached);
+            // The window closes after a second or a few captures, a cell is
+            // told within two more, and then has the time to settle once.
+            let longest = 1_000.max(4 * capture) + 2_150 + 3 * (capture + 20);
+            let taken = u64::from(settling.frames_compared) * (capture + 20);
+            assert!(taken <= longest, "capture {capture}: {taken} ms");
+        }
     }
 }

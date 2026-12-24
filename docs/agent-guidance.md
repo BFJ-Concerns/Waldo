@@ -506,10 +506,9 @@ agent needs it.
   spinner, keeps it `changing`. A terminal's block cursor that blinks in an
   empty cell, turning the whole cell from one flat colour to another, is
   judged as a caret is, except that such a cell which changes once and
-  holds still is a change after a second, or at once where frames come more
-  than 400 ms apart. Where the first frame compared does not show the cursor
-  and a later one does, it may have blinked there or have come there with a
-  typed space, and the frame is `changing`. Sampling stops when its time
+  holds still is a change after a second. Where the first frame compared does
+  not show the cursor and a later one does, it may have blinked there or have
+  come there with a typed space, and the frame is `changing`. Sampling stops when its time
   runs out, which `settle_deadline_reached` reports; sooner, as usually
   happens, once a frame that changed has held still for a short quiet
   period, which `settled` reports; and sooner still where a Stop or a
