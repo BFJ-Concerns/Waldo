@@ -15,7 +15,9 @@ into a field that already holds text therefore adds to it.
   `{"type":"accessibility","element":"element-9","operation":{"type":"set_text","text":"Waldo"}}`.
 - **Without one**, select what is to go and send the text over the
   selection. The application's select-all chord, in most fields
-  `{"type":"key_chord","keys":["ctrl","a"]}`, selects a whole field.
+  `{"type":"key_chord","keys":["ctrl","a"]}`, selects a whole field. Leave
+  it out where the field is empty, as *Text after other input in its batch*
+  explains.
 
 `set_text` is receipted on what the field then holds. Once the application
 has accepted the text, Waldo reads the field for up to a second, and
@@ -45,26 +47,56 @@ then holds, not the receipt, shows whether it was set.
 
 Waldo finds the field, and reads its caret and selection, as the text action
 runs, in the window that has focus then. It needs no observation taken with
-`include_accessibility` first. Input sent earlier in the same batch counts
-only once the application has handled it. Text that follows a click straight
-away can find the field that had focus before the click, enter the text
-there and receipt it `executed`; a chord that selects can likewise still be
-unhandled when the selection is read.
+`include_accessibility` first.
 
-So read in the result where the text went. An `executed` receipt says what
-its route checked, as *What each route checks* sets out: at most that the
-text is in the field Waldo found, which is the field you meant only where
-focus had reached it, and by the keyboard route only that the keys were
-sent. Where text in the wrong field, or added to text it was to replace,
-would be hard to put right, let the application catch up before the text is
-sent:
+### Text after other input in its batch
 
-- with the handle of the field the click focuses, put a wait for its focus
-  between the click and the text:
-  `{"type":"wait","predicate":{"type":"element_state","element":"element-17","state":"focused","present":true},"timeout_ms":500}`;
-- otherwise send the click, or the selecting chord, in a batch of its own,
-  see in its result that focus or the selection is where you meant it, and
-  send the text in the next.
+One batch can fill in a form: click the first field, text, `tab`, text,
+`Return`. Text that follows a click, a drag, a key, a chord, earlier typed
+text or an accessibility action is held until the window shows that it
+handled that input: the focus moved to another element, or the focused
+element's length, caret or selection changed. It is then typed or pasted
+behind the input, and so goes where the input led. Pointer movements,
+scrolls, releases and modifier keys pressed alone are not waited for, nor
+are the accessibility operations `focus` and `set_text`, which their own
+receipts confirm.
+
+Where Waldo does not see the input handled, it refuses the text. The receipt
+is `failed` and nothing of the text was entered, but the actions before it
+ran: send only the text and what was to follow it.
+
+- `wait_failed`: the window showed nothing for two seconds, or the focus is
+  on something that takes no text. The input may still be about to act. See
+  in the result's picture where the focus is, and once it is where the text
+  belongs, send the text as the first action of the next batch.
+- `focus_changed`: another window has the focus, as where the input opened a
+  dialog. Observe, and see what that window asks before you go on.
+- `backend_failure`, saying that the text was not entered: the application
+  did not answer. `references/errors-and-limitations.md` covers it under *An
+  application that has stopped answering*.
+- `unsupported_capability`, where the action named the `accessibility`
+  route: that route could overtake the input. Send the text by `automatic`,
+  or as the first action of the next batch.
+
+Two kinds of input need planning for:
+
+- **Input that changes nothing** has the text after it refused, as `ctrl+a`
+  does in an empty field and, in some windows, a click in an empty field
+  that already has the focus. Leave it out. Where you cannot, or where the
+  text is for something other than a text field, such as a canvas, put a
+  wait for the focus of the element the text is for between the input and
+  the text:
+  `{"type":"wait","predicate":{"type":"element_state","element":"element-17","state":"focused","present":true},"timeout_ms":2000}`.
+- **Input that may open a window**, a click or a key, goes in a batch of its
+  own, and the text in the next, once the picture shows where the focus is.
+  Waldo cannot always hold the text back for the new window. An input can
+  change the field first and open the window after, as `Return` can. And in
+  a window that lists no focused element there is nothing to wait for, so
+  text follows the input at once: it reaches the field the input moved to,
+  but not a window that opens later.
+
+Text sent this way is mostly typed, and its `executed` then says only that
+the keys were sent. Read in the result where the text went.
 
 ## What each route checks
 
@@ -75,11 +107,11 @@ that route could check:
 - **`accessibility`** enters the text through the field's own editable-text
   interface and leaves the caret after it. It then reads the field, and
   `executed` means Waldo found the text there, in its place. It is
-  unavailable where no element has focus, where the focused element is not
-  an editable text field, and in a window with no accessibility tree, as a
-  terminal or a canvas usually is. It takes ASCII text only. Text holding
-  any other character, an accented letter, a curly quote or an emoji among
-  them, it refuses with `unsupported_capability` in every field, before it
+  unavailable after other input in the batch, where no element has focus,
+  where the focused element is not an editable text field, and in a window
+  with no accessibility tree, as a terminal or a canvas usually is. It
+  takes ASCII text only. Text holding any other character, an
+  accented letter, a curly quote or an emoji among them, it refuses with `unsupported_capability` in every field, before it
   reads or changes the field: named in the action, the route comes back
   `failed` for such text.
 - **`clipboard_paste`** pastes the text. `references/clipboard-paste.md`
@@ -89,10 +121,10 @@ that route could check:
   the active keyboard layout cannot produce, and text sent while an earlier
   action holds a key that typing it would disturb, which *A receipt that is
   not `executed`* sets out. Named in the action, it looks
-  for no field: the keys go to whatever has focus in the focused window as
-  they are sent. A character the layout produces only through a dead key,
-  as an accented letter often is, is typed as the dead key and then the
-  base key, and it arrives only where the application composes dead keys,
+  for no field, beyond the wait that text after other input has: the keys go
+  to whatever has focus in the focused window as they are sent. A character
+  the layout produces only through a dead key, as an accented letter often is,
+  is typed as the dead key and then the base key, and it arrives only where the application composes dead keys,
   which not every one does. The receipt is `executed` either way. So send
   text beyond plain ASCII by `clipboard_paste`, which offers the string
   whole, in place of typing it; and after typing such text, read in the
@@ -101,20 +133,25 @@ that route could check:
   time.
 - **`automatic`** tries `accessibility` first. Where that is unavailable,
   as it is for all text beyond ASCII, it pastes if it could read the field,
-  and so can check the paste afterwards, and otherwise types. Whichever of
-  those two it takes first, it tries the other only where the first refused
-  before sending anything. Where its receipt names `virtual_keyboard`, what
-  that route's `executed` means holds, dead keys included.
+  and so can check the paste afterwards, and otherwise types. ASCII text
+  after other input in the batch it types first, whether or not it could
+  read the field. Whichever of those two it takes first, it tries the other
+  only where the first refused before sending anything. Where its receipt
+  names `virtual_keyboard`, what that route's `executed` means holds, dead
+  keys included.
 
 ## A receipt that is not `executed`
 
 **`failed`** means no route entered anything, and the receipt's `error`
-says why. After three of its codes `automatic` tries no other route:
+says why. *Text after other input in its batch* gives the refusals that
+come before any route is tried. After three codes `automatic` tries no
+other route:
 
 - `focus_changed`: focus was not where the text was to go. Either the
-  focused window is no longer the one the cited observation recorded, or
-  Waldo saw focus leave the field, or the field's window, after the action
-  found it. Another route would have put the text wherever focus went.
+  focused window is no longer the one the cited observation recorded, as
+  where input earlier in the batch opened a dialog, or Waldo saw focus
+  leave the field, or the field's window, after the action found it.
+  Another route would have put the text wherever focus went.
 - `stale_accessibility_target`: Waldo could no longer read whether the
   field still had focus.
 - `cancelled`: the batch was stopped while the action looked for the field
@@ -128,7 +165,7 @@ the action began: `accessibility`, `clipboard_paste`, and `automatic`
 whichever of the three it takes. `virtual_keyboard` named in the action
 looks for no field, so it types into whatever has focus within that
 window, and `automatic` types with only the window checked where it found
-no field, as in a terminal.
+no field, as in a terminal, and where it types ASCII text after other input.
 
 Where the keyboard sends the input, as it does typed text, a paste's chord
 and a `key` or `key_chord` action, Waldo makes these checks on either side
@@ -155,8 +192,9 @@ and keeps the refusal's code.
 
 None of the text arrived, so sending it again cannot enter it twice: after
 either of the first two, observe again, put focus where the text belongs,
-and send it. Any other code says a route could not run. The message gives
-the cause, and where the action named its route another route may serve.
+and send it. Any other code from a route says that it could not run. The
+message gives the cause, and where the action named its route another route
+may serve.
 
 Three refusals come from the keyboard, for typed text and for a paste's
 chord alike, and for `key` and `key_chord` actions too:

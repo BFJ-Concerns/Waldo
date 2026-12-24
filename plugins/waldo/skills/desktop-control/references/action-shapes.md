@@ -10,9 +10,9 @@ field on an action.
 
 ## Pointer
 
-- relative movement is
+- relative movement, after an action that places the pointer, is
   `{"type":"pointer_move_relative","delta":{"x":40,"y":-10}}`;
-- holding a button is a pair of
+- holding a button, once the pointer is placed in the same way, is a pair of
   `{"type":"pointer_button","button":"primary","state":"pressed"}` and
   `{"type":"pointer_button","button":"primary","state":"released"}` around
   the movement between them; a drag in one declared action, which Waldo
@@ -112,7 +112,10 @@ and when a handle serves better than a pointer position.
   the guard leaving the new contents in place. One guard exists per
   driving session: a second `clipboard_preserve` while one is active is
   refused, and a batch that preserved without restoring or keeping
-  leaves the guard for the next batch to restore or keep. A guard still
+  leaves the guard for the next batch to restore or keep. A number other
+  than your guard's is refused with `invalid_request`, and the message gives
+  the right one; `not_lease_owner` means that the guard on this desktop is
+  another driving session's. A guard still
   held when the lease ends, as at a Stop, is restored then: Waldo puts its
   snapshot back over whatever the clipboard holds, without checking whose
   it is, so contents another program put there since are replaced. Send
