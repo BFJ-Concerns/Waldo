@@ -552,10 +552,12 @@ async fn resized_model_grid_maps_to_the_exact_final_pointer_consumer() {
     )
     .await;
     let observed = receive(&mut client_reader).await;
-    let delivered_png = BASE64
+    assert_eq!(observed["result"]["content"][1]["mimeType"], "image/webp");
+    let delivered_webp = BASE64
         .decode(observed["result"]["content"][1]["data"].as_str().unwrap())
         .unwrap();
-    let delivered = image::load_from_memory_with_format(&delivered_png, ImageFormat::Png).unwrap();
+    let delivered =
+        image::load_from_memory_with_format(&delivered_webp, ImageFormat::WebP).unwrap();
     assert_eq!(delivered.dimensions(), (2048, 1152));
     let mapping = &observed["result"]["structuredContent"]["observation"]["coordinates"];
     assert_eq!(
@@ -620,7 +622,7 @@ async fn resized_model_grid_maps_to_the_exact_final_pointer_consumer() {
 }
 
 #[tokio::test]
-async fn binary_resolves_image_edge_settings_and_reports_delivered_dimensions() {
+async fn binary_resolves_image_settings_and_reports_what_it_delivered() {
     let directory =
         std::env::temp_dir().join(format!("waldo-mcp-image-edge-{}", std::process::id()));
     fs::create_dir_all(directory.join("waldo")).unwrap();
@@ -651,21 +653,27 @@ async fn binary_resolves_image_edge_settings_and_reports_delivered_dimensions() 
     let service_task = tokio::spawn(service.run_until(async {
         let _ = shutdown_rx.await;
     }));
-    for (environment, expected) in [
-        (None, (640, 360)),
-        (Some("1280"), (1280, 720)),
-        (Some("3000"), (2560, 1440)),
+    for (environment, format, expected) in [
+        (None, None, (640, 360)),
+        (Some("1280"), Some("webp"), (1280, 720)),
+        (Some("3000"), None, (2560, 1440)),
+        (Some("1280"), Some("png"), (1280, 720)),
+        (Some("3000"), Some("png"), (2560, 1440)),
     ] {
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_waldo-mcp"));
         command
             .env("XDG_CONFIG_HOME", &directory)
             .env("WALDO_SOCKET_PATH", &path)
             .env_remove("WALDO_MODEL_IMAGE_MAX_EDGE")
+            .env_remove("WALDO_MODEL_IMAGE_FORMAT")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .kill_on_drop(true);
         if let Some(value) = environment {
             command.env("WALDO_MODEL_IMAGE_MAX_EDGE", value);
+        }
+        if let Some(value) = format {
+            command.env("WALDO_MODEL_IMAGE_FORMAT", value);
         }
         let mut child = command.spawn().unwrap();
         let mut writer = child.stdin.take().unwrap();
@@ -685,10 +693,15 @@ async fn binary_resolves_image_edge_settings_and_reports_delivered_dimensions() 
         );
         send(&mut writer, json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"observe","arguments":{"source":{"type":"output","output_id":"GRID-1"},"continue_from":null,"include_accessibility":false,"desktop":{"type":"live"}}}})).await;
         let response = receive(&mut reader).await;
-        let png = BASE64
+        let (mime_type, format) = match format {
+            Some("png") => ("image/png", ImageFormat::Png),
+            _ => ("image/webp", ImageFormat::WebP),
+        };
+        assert_eq!(response["result"]["content"][1]["mimeType"], mime_type);
+        let picture = BASE64
             .decode(response["result"]["content"][1]["data"].as_str().unwrap())
             .unwrap();
-        let delivered = image::load_from_memory_with_format(&png, ImageFormat::Png).unwrap();
+        let delivered = image::load_from_memory_with_format(&picture, format).unwrap();
         assert_eq!(
             delivered.dimensions(),
             expected,

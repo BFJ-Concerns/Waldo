@@ -14,7 +14,8 @@ desktop, and the outside-in verification.
 cargo build --workspace
 ```
 
-This needs Rust 1.88 or later and the libxkbcommon development headers.
+This needs Rust 1.88 or later, a C compiler and the libxkbcommon
+development headers.
 
 ## The gate
 

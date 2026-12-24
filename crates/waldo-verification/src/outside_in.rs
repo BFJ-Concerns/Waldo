@@ -2130,13 +2130,20 @@ pub(crate) fn parse_observation(
         .get("observation")
         .or_else(|| structured.get("result")?.get("observation"))
         .ok_or_else(|| format!("MCP {label} response has no observation"))?;
-    let image_data = response["result"]["content"]
+    let content = response["result"]["content"]
         .as_array()
         .and_then(|content| content.iter().find(|item| item["type"] == "image"))
-        .and_then(|item| item["data"].as_str())
         .ok_or_else(|| format!("MCP {label} response has no image content"))?;
+    let image_data = content["data"]
+        .as_str()
+        .ok_or_else(|| format!("MCP {label} image content has no data"))?;
+    let mime_type = content["mimeType"]
+        .as_str()
+        .ok_or_else(|| format!("MCP {label} image content names no type"))?;
+    let format = ImageFormat::from_mime_type(mime_type)
+        .ok_or_else(|| format!("MCP {label} image is of an unknown type {mime_type}"))?;
     let image_bytes = BASE64.decode(image_data)?;
-    let image = image::load_from_memory_with_format(&image_bytes, ImageFormat::Png)?;
+    let image = image::load_from_memory_with_format(&image_bytes, format)?;
     let image_digest = crate::digest::sha256_bytes(&image_bytes)?;
     let source_pixels: PixelSize =
         serde_json::from_value(observation["coordinates"]["source_pixels"].clone())?;
@@ -2164,13 +2171,13 @@ pub(crate) fn parse_observation(
         serde_json::from_value(observation["coordinates"]["model_image_pixels"].clone())?;
     if image.dimensions() != (model_pixels.width, model_pixels.height) {
         return Err(
-            format!("delivered {label} PNG dimensions do not match model_image_pixels").into(),
+            format!("delivered {label} image dimensions do not match model_image_pixels").into(),
         );
     }
     write_json(
         directory.join(format!("{label}-image-evidence.json")),
         &json!({
-            "mime_type": "image/png",
+            "mime_type": mime_type,
             "byte_length": image_bytes.len(),
             "sha256": image_digest,
             "width": model_pixels.width,
@@ -2632,7 +2639,7 @@ mod tests {
                     "model_image_pixels": {"width": 1, "height": 1}
                 }
             }},
-            "content": [{"type": "image", "data": BASE64.encode(png.into_inner())}]
+            "content": [{"type": "image", "mimeType": "image/png", "data": BASE64.encode(png.into_inner())}]
         }});
         let parse =
             |response: &serde_json::Value| super::parse_observation(response, root.path(), "test");

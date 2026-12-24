@@ -211,7 +211,8 @@ check_codex_marketplace_location() {
 # proof launches the host without these WALDO_* overrides so that only the
 # installed manifests can pass them to its MCP server.
 runtime_settings=(WALDO_SOCKET_PATH WALDO_LEASE_IDLE_TIMEOUT_SECONDS
-    WALDO_CLIPBOARD_PASTE_CHORD WALDO_MODEL_IMAGE_MAX_EDGE)
+    WALDO_CLIPBOARD_PASTE_CHORD WALDO_MODEL_IMAGE_MAX_EDGE
+    WALDO_MODEL_IMAGE_FORMAT)
 # GNU timeout signals the proof's process group, including its MCP server.
 proof_deadline=300
 run_proof() {
@@ -622,7 +623,7 @@ summarise_codex_turn() {
             | select(
                 any(.content[]?;
                     .type == "image"
-                    and .mimeType == "image/png"
+                    and (.mimeType == "image/webp" or .mimeType == "image/png")
                     and (.data | type == "string")
                     and (.data | length > 0)
                 )
@@ -661,11 +662,13 @@ codex_turn_proves() {
 # step_update whose tool_info names call_mcp_tool with the server, namespaced
 # as <plugin>_<server>, and the tool. An MCP tool result reaches the
 # transcript as its text, and an image in it as a line naming the file the
-# CLI saved it to. The CLI gives the model that image in the same turn, but
-# the transcript shows only the saved file, so the summary counts what it
-# shows: saved files that open with a PNG signature and header chunk.
+# CLI saved it to. The CLI shows the model an image of 10,240 bytes or fewer
+# in the same turn and leaves it to open the file of a larger one, but the
+# transcript shows only the saved file either way, so the summary counts what it
+# shows: saved files that open as a WebP or a PNG does, the two formats Waldo
+# delivers.
 summarise_agy_turn() {
-    local transcript="$1" live_id="$2" summary path saved_png_images=0
+    local transcript="$1" live_id="$2" summary path saved_images=0
     summary="$(jq -s --arg live_id "$live_id" '
         . as $events
         | [$events[]
@@ -680,7 +683,7 @@ summarise_agy_turn() {
             | strings
             | {
                 observation: ((split("\n")[0] | fromjson?) // {} | .observation),
-                images: [scan("\\[Resource offloaded to file://(/[^\\]\n]+\\.png)\\]")[0]]
+                images: [scan("\\[Resource offloaded to file://(/[^\\]\n]+\\.(?:webp|png))\\]")[0]]
             }
             | select(.observation.desktop_id == $live_id
                 and .observation.image.delivered_as_content == true
@@ -697,18 +700,21 @@ summarise_agy_turn() {
                 | length)
         }' "$transcript")" || return 1
     while IFS= read -r path; do
-        if [[ "$(head -c 16 -- "$path" 2>/dev/null | od -An -tx1 | tr -d ' \n')" \
-            == 89504e470d0a1a0a????????49484452 ]]; then
-            saved_png_images=$((saved_png_images + 1))
-        fi
+        # RIFF, a length, WEBP and a VP8 chunk; or the PNG signature, a
+        # length and the header chunk.
+        case "$(head -c 16 -- "$path" 2>/dev/null | od -An -tx1 | tr -d ' \n')" in
+            52494646????????57454250565038?? | 89504e470d0a1a0a????????49484452)
+                saved_images=$((saved_images + 1))
+                ;;
+        esac
     done < <(jq -r '.image_paths[]' <<<"$summary")
-    jq --argjson saved_png_images "$saved_png_images" '. + {saved_png_images: $saved_png_images}' <<<"$summary"
+    jq --argjson saved_images "$saved_images" '. + {saved_images: $saved_images}' <<<"$summary"
 }
 
 agy_turn_proves() {
     jq -e '
         .observe_calls == 1
-        and .saved_png_images == 1
+        and .saved_images == 1
         and .mutating_calls == 0
         and .completion_markers >= 1
     ' <<<"$1" >/dev/null

@@ -33,6 +33,7 @@ launched. Restart `waldod` after changing a value it reads.
 | `WALDO_LEASE_IDLE_TIMEOUT_SECONDS` | `30` | Idle seconds before a desktop's driving lease lapses and Waldo releases its held input. The interval starts at acquisition or handover and restarts when a batch ends or Waldo handles a request from the holder for that desktop, including Query or Observe. The timeout takes a whole number of seconds, at least 1. |
 | `WALDO_CLIPBOARD_PASTE_CHORD` | `ctrl+v` | Clipboard-paste key names separated by `+`; whitespace around each name is trimmed and empty names are refused at start-up. Key names use the virtual keyboard vocabulary and are checked against the active layout at paste time; an unavailable key fails without a default-chord fallback. |
 | `WALDO_MODEL_IMAGE_MAX_EDGE` | `2048` | Maximum longest edge in pixels for MCP images. A positive whole number; smaller images are delivered unscaled. Restart the MCP process after changing it. |
+| `WALDO_MODEL_IMAGE_FORMAT` | `webp` | Format of MCP images: `webp`, or `png` for a client or model that cannot read WebP. PNGs are several times larger. Restart the MCP process after changing it. |
 
 ## Keyboard layout
 

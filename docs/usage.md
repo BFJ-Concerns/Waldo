@@ -13,7 +13,7 @@ client and the results they return. The
 | Tool | Request | Result |
 | --- | --- | --- |
 | `query` | `include_windows`, optional `desktop` | One desktop's outputs, workspaces, focus, keyboard layout and lease state, with capabilities and the list of every desktop the controller serves |
-| `observe` | `source`, `include_accessibility`, optional `continue_from` and `desktop` | An observation identifier, coordinates, a PNG and any available accessibility state; where requested accessibility state is missing or partial, `accessibility_limitation` says what and why (see [Accessibility limitations](#accessibility-limitations)) |
+| `observe` | `source`, `include_accessibility`, optional `continue_from` and `desktop` | An observation identifier, coordinates, an image and any available accessibility state; where requested accessibility state is missing or partial, `accessibility_limitation` says what and why (see [Accessibility limitations](#accessibility-limitations)) |
 | `act` | `observation_id`, ordered `actions`, `verification` predicates | Per-action receipts, the application outcome and, when available, a resulting observation. Verification runs once the actions finish: a frame-change or element predicate is judged on that resulting observation, a window predicate on a fresh inspection of the desktop's windows, and `process_exited` on whether the process still exists. An element predicate cited against an observation made without `include_accessibility`, or a frame comparison against another source, is refused before any action. An element predicate whose resulting observation has no accessibility state, because it was unavailable, is reported in `completion_error` as not measured; that comes once the batch has ended, however far it got, and the receipts say which actions ran. A Stop or a cancellation that comes before verification begins skips it; one that arrives while the predicates are being evaluated leaves their results, or their error, in a result whose `stop_reason` is `cancelled` |
 | `stop` | Empty object | Cancels the client's batch, withdraws each `act` sent before it that has not begun, answered `cancelled`, and releases its driving lease and any held input on every desktop it drives, and touches no desktop the client does not drive; `released_sessions` lists each driving session it ended with its `desktop_id`, and `cleanup_limitation` says what cleanup could not restore, such as a preserved clipboard |
 
@@ -305,7 +305,7 @@ controller refuses, it prints the refusal and writes nothing.
 
 Full-output, region and supported foreground-window captures are oriented to
 the logical desktop. Buffer row inversion and output rotation or reflection
-are applied before PNG encoding. `coordinates.transform` describes the output;
+are applied before encoding. `coordinates.transform` describes the output;
 it has already been accounted for in the image. A frame whose flags carry a
 bit Waldo does not know fails the capture, since its orientation cannot be
 established.
@@ -314,7 +314,7 @@ established.
 `model_image_pixels` gives the delivered image dimensions. MCP preserves aspect
 ratio and limits the longest image edge to `WALDO_MODEL_IMAGE_MAX_EDGE`
 (default 2048 pixels), leaving smaller images unscaled; the CLI returns the
-controller image without that presentation resize. An image point maps into
+controller's own PNG at its captured size. An image point maps into
 `logical_bounds` as follows:
 
 ```text
@@ -323,8 +323,23 @@ logical_y = origin.y + image_y * height / model_image_pixels.height
 ```
 
 Positions in actions are desktop-logical coordinates; output and window
-identifiers come from Query. MCP returns the PNG as an image content block and
-marks it `delivered_as_content` in the structured observation.
+identifiers come from Query. MCP returns the image as an image content block
+and marks it `delivered_as_content` in the structured observation.
+
+MCP images are WebP. Windows and text usually arrive lossless; a picture
+that is smaller at quality 60, as one with a photograph in it is, arrives at
+that quality. The format never changes a picture's size in pixels. For a client or
+model that cannot read WebP, set `WALDO_MODEL_IMAGE_FORMAT=png` (see
+[Configuration](configuration.md#runtime-settings)). An image with an edge
+over 16,383 pixels, which WebP cannot hold, is sent as a PNG.
+
+Small text is lost first when a picture is scaled down, by
+`WALDO_MODEL_IMAGE_MAX_EDGE` or by the client. An Observe of a region
+returns that part of the screen as a picture of its own, unscaled where it
+fits the limit. Some clients also treat large pictures differently: the
+Antigravity CLI shows its model a picture of 10,240 bytes or fewer in the
+call that took it, and saves a larger one to a file the model has to open.
+
 Geometry-dependent actions cite the observation used for their coordinates,
 and `continue_from` must name an observation of exactly the same source.
 Changed output layout, geometry or relevant focus can make that grounding

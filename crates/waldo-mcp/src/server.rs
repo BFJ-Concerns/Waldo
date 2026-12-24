@@ -1,6 +1,5 @@
 use std::{
     collections::HashMap,
-    num::NonZeroU32,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -27,7 +26,7 @@ use crate::{
         INVALID_REQUEST, JsonRpcMessage, METHOD_NOT_FOUND, RpcFailure, parse_message, rpc_error,
     },
     resources,
-    result::{tool_failure, tool_response},
+    result::{ImagePresentation, tool_failure, tool_response},
     revision::{
         Era, Handshake, check_modern_request, discover, discovery_needs_metadata,
         no_revision_established,
@@ -39,7 +38,7 @@ use crate::{
 #[derive(Clone)]
 pub struct McpServer {
     socket: Arc<PathBuf>,
-    model_image_max_edge: NonZeroU32,
+    presentation: ImagePresentation,
     client_id: ClientId,
     controller: Arc<Mutex<Option<PipelinedControllerClient>>>,
     next_request_id: Arc<AtomicU64>,
@@ -191,23 +190,23 @@ enum Answer {
 
 impl McpServer {
     pub fn new(socket: impl Into<PathBuf>) -> Self {
-        let default = waldo_settings::Settings::from_sources(None, [], None)
-            .expect("empty settings sources are valid")
-            .model_image_max_edge()
-            .expect("the declared image edge default is valid");
-        Self::with_image_max_edge(socket, default)
+        let defaults = waldo_settings::Settings::from_sources(None, [], None)
+            .expect("empty settings sources are valid");
+        let presentation = ImagePresentation::from_settings(&defaults)
+            .expect("the declared image defaults are valid");
+        Self::with_image_presentation(socket, presentation)
     }
 
-    /// Uses the operator-resolved limit for MCP image presentation.
-    pub fn with_image_max_edge(
+    /// Uses the operator-resolved settings for MCP image presentation.
+    pub fn with_image_presentation(
         socket: impl Into<PathBuf>,
-        model_image_max_edge: NonZeroU32,
+        presentation: ImagePresentation,
     ) -> Self {
         let client_id = ClientId::new(format!("waldo-mcp-{}", std::process::id()))
             .expect("a prefixed process id is never blank");
         Self {
             socket: Arc::new(socket.into()),
-            model_image_max_edge,
+            presentation,
             client_id,
             controller: Arc::new(Mutex::new(None)),
             next_request_id: Arc::new(AtomicU64::new(2)),
@@ -550,7 +549,14 @@ impl McpServer {
             started => started,
         };
         let result = match response {
-            Ok(response) => tool_response(response, self.model_image_max_edge),
+            Ok(response) => {
+                // Encoding a picture takes long enough to hold up a Stop
+                // read meanwhile, were it done on the runtime's own threads.
+                let presentation = self.presentation;
+                tokio::task::spawn_blocking(move || tool_response(response, presentation))
+                    .await
+                    .expect("rendering a tool result does not panic")
+            }
             Err(error) => crate::result::transport_failure(error),
         };
         Some((result, started))

@@ -73,8 +73,8 @@ def tool_result(tool_id, content, structured=None):
         "tool_use_result": result}
 
 
-def image_block(data="iVBORw0KGgo="):
-    return {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}}
+def image_block(data="UklGRg=="):
+    return {"type": "image", "source": {"type": "base64", "media_type": "image/webp", "data": data}}
 
 
 LIVE_DESKTOP_ID = "rampant-badger"
@@ -106,6 +106,8 @@ def png_bytes(width=4, height=2):
 
 
 PNG_BYTES = png_bytes()
+# A complete lossless WebP of one red pixel.
+WEBP_BYTES = bytes.fromhex("524946461c000000574542505650384c0f0000002f000000000710fd8ffe0722a2ff0100")
 
 
 def agy_tool_step(index, tool, output, state="DONE"):
@@ -163,9 +165,9 @@ elif args[0] == "-p":
             or not {"mcp(waldo_waldo/query)", "mcp(waldo_waldo/observe)"} <= set(settings.get("allow", []))
             or not {"mcp(waldo_waldo/act)", "mcp(waldo_waldo/stop)"} <= set(settings.get("deny", []))):
         sys.exit(65)
-    media = home / "antigravity-cli/brain/c/media_0.png"
+    media = home / "antigravity-cli/brain/c/media_0.webp"
     media.parent.mkdir(parents=True, exist_ok=True)
-    media.write_bytes(bytes.fromhex("PNG_HEX"))
+    media.write_bytes(bytes.fromhex("WEBP_HEX"))
     desktop = "quiet-otter" if probe == "agy-proof" else os.environ["LIVE_DESKTOP_ID"]
     observed = {"type": "observed", "observation": {"id": 1, "desktop_id": desktop,
                                                      "image": {"delivered_as_content": True}}}
@@ -179,7 +181,7 @@ elif args[0] == "-p":
         print(json.dumps(event))
 else:
     sys.exit(64)
-'''.replace("PNG_HEX", PNG_BYTES.hex())
+'''.replace("WEBP_HEX", WEBP_BYTES.hex())
 
 
 # The Codex CLI as the entry point drives it: --version, plugin add of the
@@ -230,7 +232,7 @@ elif args[0] == "exec":
                                                      "image": {"delivered_as_content": True}}}
     for item in (
         {"type": "mcp_tool_call", "server": "waldo", "tool": "observe", "result": {
-            "content": [{"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="}],
+            "content": [{"type": "image", "mimeType": "image/webp", "data": "UklGRg=="}],
             "structuredContent": observed}},
         {"type": "agent_message", "text": "MCP_IMAGE_PROOF_OK"},
     ):
@@ -596,7 +598,7 @@ class InstallerTests(unittest.TestCase):
 
     def test_any_one_supported_agent_alone_is_installed_and_proved(self):
         # The count of images each judge records, by what its transcript shows.
-        images = {"claude": "image_results", "codex": "image_results", "agy": "saved_png_images"}
+        images = {"claude": "image_results", "codex": "image_results", "agy": "saved_images"}
         for agent in ("claude", "codex", "agy"):
             with self.subTest(agent=agent):
                 result, profile, install_root = self.rehearsal_entry(agents=(agent,))
@@ -921,7 +923,8 @@ class InstallerTests(unittest.TestCase):
         self.successful_steps('resolve_installation\ninstall_plugin_copy',
                               WALDO_INSTALL_ROOT=str(install_root),
                               WALDO_CARGO_INSTALL_ROOT=str(destination),
-                              WALDO_SOCKET_PATH=socket, WALDO_MODEL_IMAGE_MAX_EDGE="800")
+                              WALDO_SOCKET_PATH=socket, WALDO_MODEL_IMAGE_MAX_EDGE="800",
+                              WALDO_MODEL_IMAGE_FORMAT="png")
         for name, original in sources.items():
             with self.subTest(manifest=name):
                 installed = json.loads((plugin_home / name).read_text())
@@ -930,7 +933,7 @@ class InstallerTests(unittest.TestCase):
                 # The overrides the service receives travel with the server.
                 expected["mcpServers"]["waldo"]["env"] = {
                     "WALDO_SOCKET_PATH": socket, "XDG_CONFIG_HOME": str(install_root / "home/.config"),
-                    "WALDO_MODEL_IMAGE_MAX_EDGE": "800"}
+                    "WALDO_MODEL_IMAGE_MAX_EDGE": "800", "WALDO_MODEL_IMAGE_FORMAT": "png"}
                 self.assertEqual(installed, expected)
                 self.assertEqual((REPO / "plugins/waldo" / name).read_bytes(), original)
         for client in ("claude", "codex", "antigravity"):
@@ -1021,7 +1024,7 @@ class InstallerTests(unittest.TestCase):
         transcript = self.write_transcript("codex-events.jsonl", [
             {"type": "item.completed", "item": {"type": "mcp_tool_call", "server": "waldo",
                 "tool": "observe", "result": {"content": [
-                    {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="}],
+                    {"type": "image", "mimeType": "image/webp", "data": "UklGRg=="}],
                     "structuredContent": observation(True, desktop_id)}}},
             {"type": "item.completed", "item": {"type": "agent_message", "text": "MCP_IMAGE_PROOF_OK"}},
         ])
@@ -1129,34 +1132,38 @@ class InstallerTests(unittest.TestCase):
         summary_text, verdict = output.rsplit("\n", 2)[:2]
         return json.loads(summary_text), verdict == "proves"
 
-    def saved_media(self, name="media_0.png", content=PNG_BYTES):
+    def saved_media(self, name="media_0.webp", content=WEBP_BYTES):
         path = self.root / "brain/steps" / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(content)
         return path
 
-    def test_agy_turn_proof_needs_an_observe_result_with_a_saved_png(self):
-        media = self.saved_media()
-        events = [agy_tool_step(2, "query", '{"type":"queried"}'),
-                  agy_tool_step(3, "observe", None, state="ACTIVE"),
-                  agy_tool_step(3, "observe", agy_observe_output(media)),
-                  agy_result("MCP_IMAGE_PROOF_OK\n")]
-        summary, proves = self.agy_summary(events)
-        self.assertTrue(proves, summary)
-        self.assertEqual(summary, {"observe_calls": 1, "image_paths": [str(media)], "mutating_calls": 0,
-                                   "completion_markers": 1, "saved_png_images": 1})
+    def test_agy_turn_proof_needs_an_observe_result_with_a_saved_image(self):
+        for name, content in (("media_0.webp", WEBP_BYTES), ("media_0.png", PNG_BYTES)):
+            with self.subTest(name=name):
+                media = self.saved_media(name, content)
+                events = [agy_tool_step(2, "query", '{"type":"queried"}'),
+                          agy_tool_step(3, "observe", None, state="ACTIVE"),
+                          agy_tool_step(3, "observe", agy_observe_output(media)),
+                          agy_result("MCP_IMAGE_PROOF_OK\n")]
+                summary, proves = self.agy_summary(events)
+                self.assertTrue(proves, summary)
+                self.assertEqual(summary, {"observe_calls": 1, "image_paths": [str(media)], "mutating_calls": 0,
+                                           "completion_markers": 1, "saved_images": 1})
 
     def test_agy_turn_proof_refuses_a_turn_without_a_live_desktop_image(self):
         # As for Claude Code, the model's words are never the proof.
         media = self.saved_media()
-        not_png = self.saved_media("media_1.png", b"not an image")
+        not_image = self.saved_media("media_1.webp", b"not an image")
+        other_riff = self.saved_media("media_3.webp", b"RIFF" + bytes(4) + b"WAVEfmt " + bytes(16))
         signature_only = self.saved_media("media_2.png", b"\x89PNG\r\n\x1a\n" + bytes(16))
         observe = lambda output: [agy_tool_step(3, "observe", output), agy_result("MCP_IMAGE_PROOF_OK")]
         cases = {
             "no observe call": [agy_result("MCP_IMAGE_PROOF_OK")],
             "observe result without an image": observe(agy_observe_output(None)),
             "image file missing": observe(agy_observe_output(self.root / "brain/missing.png")),
-            "image file not a PNG": observe(agy_observe_output(not_png)),
+            "image file not an image": observe(agy_observe_output(not_image)),
+            "image file a RIFF that is not a WebP": observe(agy_observe_output(other_riff)),
             "image file a PNG signature and no header": observe(agy_observe_output(signature_only)),
             "image the observation did not deliver in-turn": observe(agy_observe_output(media, delivered=False)),
             "another desktop": observe(agy_observe_output(media, desktop_id=OTHER_DESKTOP_ID)),

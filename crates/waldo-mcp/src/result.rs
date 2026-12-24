@@ -1,12 +1,30 @@
 use std::{io::Cursor, num::NonZeroU32};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use image::{GenericImageView, ImageFormat, imageops::FilterType};
+use image::{DynamicImage, ImageFormat, imageops::FilterType};
 use serde_json::{Map, Value, json};
 use waldo_protocol::{ErrorCode, Observation, PixelSize, ProtocolError, ServerMessage, StopReason};
 
-use crate::tools::ToolResult;
+use crate::{tools::ToolResult, webp_image};
+use waldo_settings::{ModelImageFormat, Settings, SettingsError};
 use waldo_socket::TransportError;
+
+/// How observation images are prepared for the model.
+#[derive(Clone, Copy, Debug)]
+pub struct ImagePresentation {
+    /// The longest edge delivered, in pixels.
+    pub max_edge: NonZeroU32,
+    pub format: ModelImageFormat,
+}
+
+impl ImagePresentation {
+    pub fn from_settings(settings: &Settings) -> Result<Self, SettingsError> {
+        Ok(Self {
+            max_edge: settings.model_image_max_edge()?,
+            format: settings.model_image_format()?,
+        })
+    }
+}
 
 /// Renders a controller response as an MCP tool result. `isError` is set for
 /// a protocol error, a batch that did not complete, unfinished desktop or
@@ -14,7 +32,7 @@ use waldo_socket::TransportError;
 /// be presented; an inconclusive application outcome on a completed batch
 /// is not an error. The structured content is the controller's whole
 /// response either way, including any cleanup limitation.
-pub(crate) fn tool_response(mut response: ServerMessage, max_edge: NonZeroU32) -> Value {
+pub(crate) fn tool_response(mut response: ServerMessage, presentation: ImagePresentation) -> Value {
     if let ServerMessage::Error { error, .. } = &response {
         return tool_failure(error.clone());
     }
@@ -29,9 +47,9 @@ pub(crate) fn tool_response(mut response: ServerMessage, max_edge: NonZeroU32) -
         ServerMessage::DesktopEnded { result, .. } => result.cleanup_limitation.is_some(),
         _ => false,
     };
-    let presentation = present_response_images(&mut response, max_edge);
+    let presented = present_response_images(&mut response, presentation);
     let mut response = serde_json::to_value(response).expect("controller responses serialise");
-    if let Err(error) = &presentation {
+    if let Err(error) = &presented {
         // The receipts stay: the actions they report ran whether or not the
         // resulting image can be shown, and repeating them is not safe.
         withhold_image(&mut response);
@@ -53,7 +71,7 @@ pub(crate) fn tool_response(mut response: ServerMessage, max_edge: NonZeroU32) -
     serde_json::to_value(ToolResult {
         content,
         structured_content: Some(structured),
-        is_error: batch_failed || cleanup_failed || presentation.is_err(),
+        is_error: batch_failed || cleanup_failed || presented.is_err(),
     })
     .expect("tool result serialises")
 }
@@ -69,7 +87,7 @@ fn withhold_image(response: &mut Value) {
 
 fn present_response_images(
     response: &mut ServerMessage,
-    max_edge: NonZeroU32,
+    presentation: ImagePresentation,
 ) -> Result<(), String> {
     let observation = match response {
         ServerMessage::Observed { observation, .. } => Some(observation),
@@ -77,16 +95,16 @@ fn present_response_images(
         _ => None,
     };
     if let Some(observation) = observation {
-        present_observation_image(observation, max_edge)?;
+        present_observation_image(observation, presentation)?;
     }
     Ok(())
 }
 
 fn present_observation_image(
     observation: &mut Observation,
-    max_edge: NonZeroU32,
+    presentation: ImagePresentation,
 ) -> Result<(), String> {
-    let max_edge = max_edge.get();
+    let max_edge = presentation.max_edge.get();
     if observation.image.mime_type != "image/png" {
         return Err(format!(
             "unsupported observation image type {}",
@@ -97,7 +115,8 @@ fn present_observation_image(
         .decode(&observation.image.data_base64)
         .map_err(|error| format!("decode controller PNG: {error}"))?;
     let decoded = image::load_from_memory_with_format(&png, ImageFormat::Png)
-        .map_err(|error| format!("decode controller PNG pixels: {error}"))?;
+        .map_err(|error| format!("decode controller PNG pixels: {error}"))?
+        .into_rgba8();
     let (source_width, source_height) = decoded.dimensions();
     let decoded_size = PixelSize {
         width: source_width,
@@ -114,12 +133,21 @@ fn present_observation_image(
     }
 
     let presented = if source_width > max_edge || source_height > max_edge {
-        decoded.resize(max_edge, max_edge, FilterType::Lanczos3)
+        DynamicImage::ImageRgba8(decoded)
+            .resize(max_edge, max_edge, FilterType::Lanczos3)
+            .into_rgba8()
     } else {
         decoded
     };
     let (model_width, model_height) = presented.dimensions();
-    if model_width != source_width || model_height != source_height {
+    let webp = match presentation.format {
+        ModelImageFormat::Webp => webp_image::encode(&presented)?,
+        ModelImageFormat::Png => None,
+    };
+    if let Some(webp) = webp {
+        observation.image.data_base64 = BASE64.encode(webp);
+        observation.image.mime_type = "image/webp".into();
+    } else if model_width != source_width || model_height != source_height {
         let mut png = Cursor::new(Vec::new());
         presented
             .write_to(&mut png, ImageFormat::Png)
@@ -204,7 +232,16 @@ mod tests {
 
     use waldo_protocol::{ErrorCode, ProtocolError};
 
-    use super::{present_observation_image, separate_image, tool_failure};
+    use waldo_settings::ModelImageFormat;
+
+    use super::{ImagePresentation, present_observation_image, separate_image, tool_failure};
+
+    fn presentation(max_edge: u32) -> ImagePresentation {
+        ImagePresentation {
+            max_edge: std::num::NonZeroU32::new(max_edge).unwrap(),
+            format: ModelImageFormat::Webp,
+        }
+    }
 
     #[test]
     fn images_are_emitted_once_as_mcp_image_content() {
@@ -267,7 +304,7 @@ mod tests {
 
     #[test]
     fn a_batch_that_did_not_complete_is_a_tool_error() {
-        let edge = std::num::NonZeroU32::new(64).unwrap();
+        let edge = presentation(64);
 
         let failed = super::tool_response(acted("execution_failed", json!(null)), edge);
         let completed = super::tool_response(acted("completed", json!(null)), edge);
@@ -282,7 +319,7 @@ mod tests {
 
     #[test]
     fn a_stop_whose_cleanup_left_state_unrestored_is_a_tool_error() {
-        let edge = std::num::NonZeroU32::new(64).unwrap();
+        let edge = presentation(64);
         let stopped = |cleanup_limitation: Option<&str>| waldo_protocol::ServerMessage::Stopped {
             request_id: waldo_protocol::RequestId::new(9),
             result: waldo_protocol::StopResult {
@@ -316,7 +353,7 @@ mod tests {
 
     #[test]
     fn an_end_or_handover_with_unfinished_cleanup_is_a_tool_error() {
-        let edge = std::num::NonZeroU32::new(64).unwrap();
+        let edge = presentation(64);
         for mut response in [
             json!({"type": "desktop_ended", "request_id": 9, "result": {"desktop_id": "rampant-badger"}}),
             json!({"type": "handed_over", "request_id": 9, "result": {
@@ -356,10 +393,7 @@ mod tests {
             "accessibility_available": false
         });
 
-        let result = super::tool_response(
-            acted("completed", observation),
-            std::num::NonZeroU32::new(64).unwrap(),
-        );
+        let result = super::tool_response(acted("completed", observation), presentation(64));
 
         assert_eq!(result["isError"], true);
         let structured = &result["structuredContent"];
@@ -380,7 +414,7 @@ mod tests {
     }
 
     #[test]
-    fn model_image_metadata_matches_the_final_resized_png() {
+    fn model_image_metadata_matches_the_final_resized_image() {
         let source = ImageBuffer::from_fn(10, 6, |x, y| {
             let cell = (x / 2) + (y / 2) * 5;
             Rgba([cell as u8 * 11, 255 - cell as u8 * 7, cell as u8 * 3, 255])
@@ -432,10 +466,11 @@ mod tests {
             continuation: None,
         };
 
-        present_observation_image(&mut observation, std::num::NonZeroU32::new(5).unwrap()).unwrap();
+        present_observation_image(&mut observation, presentation(5)).unwrap();
 
+        assert_eq!(observation.image.mime_type, "image/webp");
         let delivered = BASE64.decode(&observation.image.data_base64).unwrap();
-        let decoded = image::load_from_memory_with_format(&delivered, ImageFormat::Png).unwrap();
+        let decoded = image::load_from_memory_with_format(&delivered, ImageFormat::WebP).unwrap();
         assert_eq!(decoded.dimensions(), (5, 3));
         assert_eq!(
             observation.coordinates.model_image_pixels,

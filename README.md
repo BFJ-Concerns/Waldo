@@ -86,8 +86,8 @@ another drives the live one.
 
 - A running [Niri](https://github.com/YaLTeR/niri) session managed by a
   systemd user manager (`systemctl --user` must work), which runs `waldod`.
-- A Rust toolchain with Cargo (Rust 1.88 or later) and the libxkbcommon
-  development headers.
+- A Rust toolchain with Cargo (Rust 1.88 or later), a C compiler and the
+  libxkbcommon development headers.
 - At least one supported agent on `PATH`:
   [Claude Code](https://docs.anthropic.com/en/docs/claude-code) as
   `claude`, the OpenAI Codex CLI as `codex`, or the Antigravity CLI
