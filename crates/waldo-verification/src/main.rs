@@ -8,13 +8,18 @@ use waldo_verification::{
     BoundaryTargets, FixtureRect, RunRecord, TargetGrid, capture_niri_topology,
 };
 
+mod clipboard_holder;
 mod clipboard_outside_in;
 mod digest;
 mod final_campaign;
 mod fixture_poll;
 mod mixed_application;
 mod outside_in;
+mod owned_process;
 mod private_json;
+#[cfg(test)]
+#[path = "tests/scripted_peer.rs"]
+mod scripted_peer;
 mod toolkit_fixtures;
 mod toolkit_preflight;
 
@@ -112,6 +117,9 @@ enum Command {
         #[arg(long, default_value_t = 0xc8e5, value_parser = clap::value_parser!(u64).range(..=MAX_SEED))]
         seed: u64,
     },
+    /// Hold the clipboard for a circuit and give it back; run by the verifier itself.
+    #[command(hide = true)]
+    HoldClipboard,
     /// Preflight equivalent toolkit fixtures and emit provisional matrix admission evidence.
     ToolkitPreflight {
         evidence_directory: PathBuf,
@@ -147,6 +155,10 @@ enum Command {
         electron: PathBuf,
         #[arg(long, default_value_t = 0xf17a, value_parser = clap::value_parser!(u64).range(..=MAX_SEED))]
         seed: u64,
+        /// Where the evidence will be once the command has ended, for the
+        /// verdict to name when something moves it afterwards.
+        #[arg(long)]
+        reported_evidence_directory: Option<PathBuf>,
         /// Skip migrated legacy circuits for a non-acceptance diagnostic run.
         #[arg(long)]
         skip_legacy: bool,
@@ -155,6 +167,7 @@ enum Command {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tokio::spawn(end_when_signalled());
     match Arguments::parse().command {
         Command::ValidateRecord { input } => {
             let record: RunRecord = serde_json::from_slice(&fs::read(&input)?)?;
@@ -258,7 +271,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 seed,
             })?;
             emit_json(&summary, None)?;
+            require_accepted(summary.failures())?;
         }
+        Command::HoldClipboard => clipboard_holder::hold()?,
         Command::ToolkitPreflight {
             evidence_directory,
             fixture_directory,
@@ -274,6 +289,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 electron,
                 seed,
                 probe_only,
+                within_campaign: false,
             })?;
             emit_json(&summary, None)?;
             require_accepted(summary.cleanup_failures())?;
@@ -289,6 +305,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             python,
             electron,
             seed,
+            reported_evidence_directory,
             skip_legacy,
         } => {
             let summary = final_campaign::run(final_campaign::Options {
@@ -306,15 +323,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             })?;
             // The whole summary is in summary.json; the command ends with
             // the verdict a person reads.
-            print!("{}", summary.verdict(&evidence_directory));
-            if summary.failed {
-                return Err(
-                    "final desktop conformance campaign failed; inspect retained evidence".into(),
-                );
-            }
+            let reported = reported_evidence_directory.unwrap_or(evidence_directory);
+            print!("{}", summary.verdict(&reported));
+            summary.conclusion()?;
         }
     }
     Ok(())
+}
+
+/// Ends the fixtures before an interrupt ends the verifier. They run in
+/// process groups of their own, which a terminal's interrupt does not reach.
+async fn end_when_signalled() {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let (Ok(mut interrupt), Ok(mut terminate)) = (
+        signal(SignalKind::interrupt()),
+        signal(SignalKind::terminate()),
+    ) else {
+        return;
+    };
+    let status = tokio::select! {
+        _ = interrupt.recv() => 130,
+        _ = terminate.recv() => 143,
+    };
+    owned_process::end_groups();
+    std::process::exit(status);
 }
 
 fn verify_record_evidence(

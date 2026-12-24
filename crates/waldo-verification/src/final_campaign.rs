@@ -3,12 +3,14 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    process::{ChildStdin, Command, Stdio},
-    thread,
+    process::{ChildStdin, Command, ExitStatus, Stdio},
+    thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use niri_ipc::{Action as NiriAction, Request, Response, Workspace, socket::Socket};
+use niri_ipc::{
+    Action as NiriAction, Request, Response, Workspace, WorkspaceReferenceArg, socket::Socket,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use waldo_protocol::{
@@ -26,10 +28,11 @@ use crate::{
     clipboard_outside_in,
     mixed_application::{self, MixedApplicationTask},
     outside_in::{
-        self, ChildGuard, RuntimeHarness, ToolObservation, focus_niri_window,
+        self, Payloads, RuntimeHarness, ToolObservation, after_checks, failure, focus_niri_window,
         observe_window_without_accessibility, observe_without_accessibility, parse_observation,
-        write_json, write_redacted_response,
+        redact_value, stop_after_failure, write_json, write_redacted_response,
     },
+    owned_process::ChildGuard,
     toolkit_fixtures::{FixtureSpec, SPECS},
     toolkit_preflight,
 };
@@ -64,11 +67,15 @@ pub struct FinalCampaignSummary {
     /// passes.
     legacy_circuits_skipped: bool,
     controller_runtime_removed: bool,
+    controller_shutdown_error: Option<String>,
     fixture_processes_removed: bool,
     preflight_cleanup_failures: Vec<String>,
+    /// Whether a fixture really received the private text the evidence is
+    /// then scanned for. Without it the scan shows nothing.
+    private_marker_typed: bool,
     privacy_scan: PrivacyScan,
     sensitive_payloads_retained: bool,
-    pub(crate) failed: bool,
+    failed: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -259,6 +266,38 @@ struct FixtureSegmentEvidence {
     event_count: usize,
     /// The input Act returned one executed receipt per action, in action order.
     receipts_complete: bool,
+    focus: FocusMoves,
+}
+
+/// Where Niri had focus around one focus Act.
+#[derive(Clone, Copy, Debug, Serialize)]
+struct FocusReading {
+    before: Option<u64>,
+    after: Option<u64>,
+    target: u64,
+}
+
+/// What Niri showed of the journey's focus Acts: to another workspace, then
+/// back to the fixture's window.
+#[derive(Clone, Copy, Debug, Serialize)]
+struct FocusMoves {
+    home_workspace: u64,
+    workspace: FocusReading,
+    window: FocusReading,
+    /// The window's workspace and the focused one once the window had focus
+    /// again. A window brought to the other workspace has focus too, but
+    /// focus never went back.
+    window_workspace_after: Option<u64>,
+    focused_workspace_after: Option<u64>,
+}
+
+/// The text every toolkit's journey types, and the evidence must not hold.
+fn private_marker(seed: u64) -> String {
+    format!("waldo-final-private-{seed:016x}")
+}
+
+fn marker_payload(marker: &str) -> [(&'static str, &[u8]); 1] {
+    [("final-private-marker", marker.as_bytes())]
 }
 
 pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error::Error>> {
@@ -274,6 +313,7 @@ pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error:
         electron: options.electron.clone(),
         seed: options.seed,
         probe_only: false,
+        within_campaign: true,
     })?;
 
     let mut cells = admission
@@ -301,11 +341,11 @@ pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error:
     };
     let mut harness = RuntimeHarness::start_prepared(&runtime_options, evidence)?;
     cells.push(run_cli_binary(&options.cli, &harness)?);
-    let preflight_cleanup_failures = admission.cleanup_failures();
     let mut fixture_processes_removed = admission
         .toolkits
         .iter()
         .all(|toolkit| toolkit.cleanup_complete);
+    let mut private_marker_typed = false;
 
     for (index, spec) in SPECS.into_iter().enumerate() {
         let preflight = admission
@@ -326,18 +366,9 @@ pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error:
             &mut fixture_processes_removed,
         ) {
             Ok(segment) => {
-                let passed = segment.state.counters.pointer_moves >= 4
-                    && segment.surface_buttons_seen
-                    && segment.state.counters.clicks >= 2
-                    && segment.state.counters.entry_clicks >= 1
-                    && segment.state.counters.drags >= 1
-                    && (!requires_scroll(spec)
-                        || (segment.state.counters.horizontal_scrolls >= 1
-                            && segment.state.counters.vertical_scrolls >= 1))
-                    && segment.explicit_keys_seen
-                    && segment.state.text_length > 0
-                    && segment.event_count >= 16
-                    && segment.receipts_complete;
+                // A segment is returned only once its fixture held the text.
+                private_marker_typed = true;
+                let shortfall = journey_shortfall(spec, &segment);
                 let evidence_paths = vec![
                     format!("toolkits/{}/request.json", spec.name),
                     format!("toolkits/{}/final-state.json", spec.name),
@@ -349,23 +380,12 @@ pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error:
                     format!("toolkits/{}/window-focus-response.json", spec.name),
                     format!("toolkits/{}/window-focus-state.json", spec.name),
                 ];
-                cell.outcome = if passed {
+                cell.outcome = if shortfall.is_none() {
                     CampaignOutcome::Passed
                 } else {
                     CampaignOutcome::Failed
                 };
-                cell.reason = (!passed).then(|| {
-                    if !segment.surface_buttons_seen {
-                        "the surface journal did not show three pointer presses and three releases"
-                            .to_owned()
-                    } else if !segment.explicit_keys_seen {
-                        "the entry journal did not show the explicit key press, release and chord in order"
-                            .to_owned()
-                    } else {
-                        "one or more action families lacked distinctive application evidence"
-                            .to_owned()
-                    }
-                });
+                cell.reason = shortfall;
                 cell.evidence = evidence_paths;
             }
             Err(error) => {
@@ -391,89 +411,134 @@ pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error:
     fixture_processes_removed &= coherent_fixture_removed;
     cells.push(coherent_cell);
 
-    let (runtime_identity, controller_runtime_removed) = harness.shutdown()?;
-    write_json(
-        options.evidence_directory.join("runtime-identity.json"),
-        &runtime_identity,
+    // A shutdown that failed fails the campaign, whose cells are still told.
+    let shutdown = harness.shutdown();
+    let controller_shutdown_error = failure(&shutdown);
+    let mut controller_runtime_removed = false;
+    if let Ok((runtime_identity, removed)) = shutdown {
+        controller_runtime_removed = removed;
+        write_json(
+            options.evidence_directory.join("runtime-identity.json"),
+            &runtime_identity,
+        )?;
+    }
+
+    let coverage = finish_coverage(
+        &options.evidence_directory,
+        cells,
+        identity.saved_corpus.schema_major,
     )?;
 
-    link_failed_cell_replies(&options.evidence_directory, &mut cells)?;
-    let coverage = FinalCampaignRecord {
-        schema_version: CONFORMANCE_SCHEMA_VERSION,
-        evidence_maturity: EvidenceMaturity::Final,
-        binding_shapes_settled: true,
-        corpus_schema_major: identity.saved_corpus.schema_major,
-        generated_at: generated_at()?,
-        cells,
-    };
-    coverage.validate()?;
-    verify_evidence_pointers(&options.evidence_directory, &coverage.cells)?;
-    let coverage_totals = totals(&coverage);
-    write_json(options.evidence_directory.join("coverage.json"), &coverage)?;
-
-    let privacy_marker = format!("waldo-final-private-{:016x}", options.seed);
     let privacy_scan = scan_private_root(
         &options.evidence_directory,
-        &[("final-private-marker", privacy_marker.as_bytes())],
+        &marker_payload(&private_marker(options.seed)),
     )?;
     write_json(
         options.evidence_directory.join("privacy-scan.json"),
         &privacy_scan,
     )?;
 
-    let failed = coverage_totals.failed > 0
-        || options.skip_legacy
-        || !identity.source_tree_clean
-        || !controller_runtime_removed
-        || !fixture_processes_removed
-        || !preflight_cleanup_failures.is_empty()
-        || !privacy_scan.leaks.is_empty();
     let summary = FinalCampaignSummary {
         evidence_maturity: EvidenceMaturity::Final,
         binding_shapes_settled: true,
         corpus_schema_major: identity.saved_corpus.schema_major,
         source_commit: identity.source_commit,
         source_tree_clean: identity.source_tree_clean,
+        coverage_totals: totals(&coverage),
         coverage,
-        coverage_totals,
         coherent_act,
         mixed_application_task,
         legacy_circuits_skipped: options.skip_legacy,
         controller_runtime_removed,
+        controller_shutdown_error,
         fixture_processes_removed,
-        preflight_cleanup_failures,
+        preflight_cleanup_failures: admission.cleanup_failures(),
+        private_marker_typed,
         sensitive_payloads_retained: !privacy_scan.leaks.is_empty(),
         privacy_scan,
-        failed,
-    };
+        failed: false,
+    }
+    .settled();
     write_json(options.evidence_directory.join("summary.json"), &summary)?;
     Ok(summary)
 }
 
+/// Links each failed cell to the replies it kept, checks the record and every
+/// file it points at, and writes `coverage.json`.
+pub(crate) fn finish_coverage(
+    root: &Path,
+    mut cells: Vec<CampaignCell>,
+    corpus_schema_major: u16,
+) -> Result<FinalCampaignRecord, Box<dyn std::error::Error>> {
+    link_failed_cell_replies(root, &mut cells)?;
+    let coverage = FinalCampaignRecord {
+        schema_version: CONFORMANCE_SCHEMA_VERSION,
+        evidence_maturity: EvidenceMaturity::Final,
+        binding_shapes_settled: true,
+        corpus_schema_major,
+        generated_at: generated_at()?,
+        cells,
+    };
+    coverage.validate()?;
+    verify_evidence_pointers(root, &coverage.cells)?;
+    write_json(root.join("coverage.json"), &coverage)?;
+    Ok(coverage)
+}
+
 impl FinalCampaignSummary {
+    /// Records whether the campaign failed, from everything else in it.
+    fn settled(mut self) -> Self {
+        self.failed = self.coverage_totals.failed > 0 || !self.problems().is_empty();
+        self
+    }
+
+    /// Whatever failed the campaign outside its cells.
+    fn problems(&self) -> Vec<String> {
+        [
+            (
+                self.legacy_circuits_skipped,
+                "the legacy circuits were skipped, which makes a diagnostic run",
+            ),
+            (
+                !self.source_tree_clean,
+                "the checkout had uncommitted changes",
+            ),
+            (
+                !self.controller_runtime_removed,
+                "the controller's runtime was not removed",
+            ),
+            (
+                !self.fixture_processes_removed,
+                "fixture process removal was not confirmed",
+            ),
+            (
+                self.sensitive_payloads_retained,
+                "the evidence retained a private payload",
+            ),
+        ]
+        .into_iter()
+        .filter(|(failed, _)| *failed)
+        .map(|(_, problem)| problem.to_owned())
+        .chain(self.controller_shutdown_error.iter().cloned())
+        .chain(self.preflight_cleanup_failures.iter().cloned())
+        .collect()
+    }
+
+    /// The command's own result: an error unless the campaign passed.
+    pub(crate) fn conclusion(&self) -> Result<(), String> {
+        if self.failed {
+            Err("final desktop conformance campaign failed; inspect retained evidence".to_owned())
+        } else {
+            Ok(())
+        }
+    }
+
     /// The campaign's verdict for a person: whether it passed, each
     /// toolkit's cells by outcome, the mixed-application task by name,
     /// every cell that did not pass with its reason, and whatever else
     /// failed the campaign outside its cells.
     pub(crate) fn verdict(&self, evidence_directory: &Path) -> String {
-        let mut problems = Vec::new();
-        if self.legacy_circuits_skipped {
-            problems.push("the legacy circuits were skipped, which makes a diagnostic run");
-        }
-        if !self.source_tree_clean {
-            problems.push("the checkout had uncommitted changes");
-        }
-        if !self.controller_runtime_removed {
-            problems.push("the controller's runtime was not removed");
-        }
-        if !self.fixture_processes_removed {
-            problems.push("fixture process removal was not confirmed");
-        }
-        if self.sensitive_payloads_retained {
-            problems.push("the evidence retained a private payload");
-        }
-        problems.extend(self.preflight_cleanup_failures.iter().map(String::as_str));
-        let mut text = verdict(&self.coverage, self.failed, &problems);
+        let mut text = verdict(&self.coverage, self.failed, &self.problems());
         text.push_str(&format!(
             "Evidence: {}\n",
             evidence_directory.join("summary.json").display()
@@ -510,7 +575,7 @@ fn outcome_word(outcome: CampaignOutcome) -> &'static str {
     }
 }
 
-fn verdict(record: &FinalCampaignRecord, failed: bool, problems: &[&str]) -> String {
+fn verdict(record: &FinalCampaignRecord, failed: bool, problems: &[String]) -> String {
     let mut text = format!(
         "Conformance campaign {}\n\n{:<10}{:>8}{:>8}{:>14}{:>13}\n",
         if failed { "FAILED" } else { "passed" },
@@ -638,7 +703,7 @@ fn run_legacy_circuits(
         // A run returns its summary even when checks inside it failed, so
         // the summary's own acceptance decides the cell.
         let result = if clipboard {
-            clipboard_outside_in::run(run_options).map(|_| Vec::new())
+            clipboard_outside_in::run(run_options).map(|summary| summary.failures())
         } else if name == "accessibility" {
             outside_in::run_accessibility(run_options).map(|summary| summary.failures())
         } else {
@@ -675,14 +740,107 @@ fn run_fixture_segment(
     fixture_processes_removed: &mut bool,
 ) -> Result<FixtureSegmentEvidence, Box<dyn std::error::Error>> {
     let seed = options.seed.wrapping_add(0x1000 + offset);
+    let marker = private_marker(options.seed);
+    let home = focused_workspace(&niri_workspaces()?);
     let paths = fixture_paths(harness.scratch(), "toolkit", spec.name)?;
     let mut fixture = launch_fixture(options, spec, seed, &paths, harness.evidence(), "toolkit")?;
-    let checks = run_fixture_checks(harness, spec, seed, &paths);
-    crate::outside_in::after_checks(checks, "terminating the toolkit fixture", || {
-        let termination = fixture.terminate_checked();
-        *fixture_processes_removed &= termination.is_ok();
+    let checks = run_fixture_checks(harness, spec, seed, &marker, &paths);
+    let checks = stop_after_failure(checks, &mut harness.mcp);
+    // The window is still open here, which keeps the workspace it is on:
+    // Niri drops an empty one that loses focus.
+    let checks = after_checks(checks, "returning focus to where it was", || {
+        home.map_or(Ok(()), return_to_workspace)
+    });
+    end_fixture(
+        checks,
+        "terminating the toolkit fixture",
+        || fixture.terminate_checked(),
+        fixture_processes_removed,
+    )
+}
+
+/// Ends a fixture whatever became of its checks, and records in `removed`
+/// where that could not be confirmed.
+fn end_fixture<T>(
+    checks: Result<T, Box<dyn std::error::Error>>,
+    operation: &str,
+    terminate: impl FnOnce() -> std::io::Result<()>,
+    removed: &mut bool,
+) -> Result<T, Box<dyn std::error::Error>> {
+    after_checks(checks, operation, || {
+        let termination = terminate();
+        *removed &= termination.is_ok();
         termination.map_err(Into::into)
     })
+}
+
+/// Everything a journey lacked, or `None` where the fixture and Niri both
+/// showed all of it.
+fn journey_shortfall(spec: FixtureSpec, segment: &FixtureSegmentEvidence) -> Option<String> {
+    let counters = &segment.state.counters;
+    let mut missing: Vec<String> = [
+        (counters.pointer_moves >= 4, "four pointer moves"),
+        (
+            segment.surface_buttons_seen,
+            "exactly three presses of the primary button on the surface, each then released",
+        ),
+        (counters.clicks >= 2, "two clicks"),
+        (counters.entry_clicks >= 1, "a click on the text entry"),
+        (counters.drags >= 1, "a drag"),
+        (
+            !requires_scroll(spec)
+                || (counters.horizontal_scrolls >= 1 && counters.vertical_scrolls >= 1),
+            "a scroll each way",
+        ),
+        (
+            segment.explicit_keys_seen,
+            "the explicit key press, release and chord in order",
+        ),
+        (segment.state.text_length > 0, "the typed text"),
+        (segment.event_count >= 16, "sixteen journalled events"),
+        (
+            segment.receipts_complete,
+            "one executed receipt for each action, in order",
+        ),
+    ]
+    .into_iter()
+    .filter(|(seen, _)| !seen)
+    .map(|(_, what)| what.to_owned())
+    .collect();
+    missing.extend(segment.focus.shortfall());
+    (!missing.is_empty()).then(|| format!("the journey did not show: {}", missing.join("; ")))
+}
+
+impl FocusReading {
+    fn moved_to_target(&self) -> bool {
+        self.before != Some(self.target) && self.after == Some(self.target)
+    }
+}
+
+impl FocusMoves {
+    fn shortfall(&self) -> Vec<String> {
+        let mut missing = Vec::new();
+        for (what, reading) in [
+            ("workspace", &self.workspace),
+            ("the fixture's window", &self.window),
+        ] {
+            if !reading.moved_to_target() {
+                missing.push(format!(
+                    "focus moving to {what} {} (Niri had {:?} before and {:?} after)",
+                    reading.target, reading.before, reading.after
+                ));
+            }
+        }
+        let home = Some(self.home_workspace);
+        if self.window_workspace_after != home || self.focused_workspace_after != home {
+            missing.push(format!(
+                "focus returning to workspace {} with the window still on it (the window was on \
+                 {:?} and {:?} had focus)",
+                self.home_workspace, self.window_workspace_after, self.focused_workspace_after
+            ));
+        }
+        missing
+    }
 }
 
 // These non-printing keys cannot be produced by the text action.
@@ -733,24 +891,32 @@ fn explicit_keys_seen(events: &[FixtureEvent]) -> Result<bool, Box<dyn std::erro
     }))
 }
 
-/// The explicit button pair, click and drag each press and release on the
-/// interaction surface. The text-entry click has its own oracle.
+/// The explicit button pair, click and drag each press and release the primary
+/// button on the interaction surface, and nothing else does. The text-entry
+/// click has its own oracle.
 fn surface_buttons_seen(events: &[FixtureEvent]) -> bool {
-    ["pointer_pressed", "pointer_released"]
-        .into_iter()
-        .all(|kind| {
-            events
-                .iter()
-                .filter(|event| event.control == "interaction-surface" && event.kind == kind)
-                .count()
-                >= 3
+    /// How every fixture journals the primary button.
+    const PRIMARY: Option<u32> = Some(1);
+    events
+        .iter()
+        .filter(|event| {
+            event.control == "interaction-surface"
+                && matches!(event.kind.as_str(), "pointer_pressed" | "pointer_released")
         })
+        .map(|event| (event.kind.as_str(), event.button))
+        .eq(
+            [("pointer_pressed", PRIMARY), ("pointer_released", PRIMARY)]
+                .into_iter()
+                .cycle()
+                .take(6),
+        )
 }
 
 fn run_fixture_checks(
     harness: &mut RuntimeHarness,
     spec: FixtureSpec,
     seed: u64,
+    marker: &str,
     paths: &FixturePaths,
 ) -> Result<FixtureSegmentEvidence, Box<dyn std::error::Error>> {
     let initial = wait_for_fixture_state(&paths.state, |state| state.ready)?;
@@ -768,7 +934,6 @@ fn run_fixture_checks(
         seed,
         paths,
     )?;
-    let marker = format!("{}-{:04x}", spec.name, seed & 0xffff);
     let request = json!({
         "observation_id": observation.id,
         "actions": [
@@ -789,9 +954,10 @@ fn run_fixture_checks(
         ],
         "verification": []
     });
-    harness
-        .evidence()
-        .write_json(format!("toolkits/{}/request.json", spec.name), &request)?;
+    harness.evidence().write_json(
+        format!("toolkits/{}/request.json", spec.name),
+        &without_payloads(&request, &marker_payload(marker)),
+    )?;
     let prior_events = complete_fixture_events(&fs::read_to_string(&paths.events)?)?.len();
     let response = harness
         .mcp
@@ -824,7 +990,7 @@ fn run_fixture_checks(
     let act_events = events
         .get(prior_events..)
         .ok_or("fixture event journal shrank during the toolkit Act")?;
-    run_compositor_actions(
+    let focus = run_compositor_actions(
         &mut harness.mcp,
         &directory,
         &initial.descriptor.title,
@@ -840,7 +1006,15 @@ fn run_fixture_checks(
             &response,
             request["actions"].as_array().map_or(0, Vec::len),
         ),
+        focus,
     })
+}
+
+/// A copy of `value` to keep, with `payloads` replaced by their labels.
+fn without_payloads(value: &Value, payloads: Payloads) -> Value {
+    let mut kept = value.clone();
+    redact_value(&mut kept, payloads);
+    kept
 }
 
 fn run_compositor_actions(
@@ -848,22 +1022,13 @@ fn run_compositor_actions(
     directory: &Path,
     fixture_title: &str,
     window_id: u64,
-    workspace_id: u64,
-) -> Result<(), Box<dyn std::error::Error>> {
+    home_workspace: u64,
+) -> Result<FocusMoves, Box<dyn std::error::Error>> {
+    let (output, destination) = other_workspace(&niri_workspaces()?, home_workspace)?;
     // An output observation can still be captured after switching to an empty workspace.
-    let output = outside_in::focused_output()?;
     let observation =
         observe_without_accessibility(mcp, &output, fixture_title, directory, "focus-origin")?;
-    let workspaces = niri_workspaces()?;
-    let before_workspace = focused_workspace(&workspaces);
-    let destination = workspaces
-        .iter()
-        .find(|workspace| {
-            workspace.id != workspace_id
-                && workspace.output.as_deref() == Some(output.as_str())
-                && !workspace.is_focused
-        })
-        .ok_or("the toolkit journey needs another workspace on the fixture output")?;
+    let before = focused_workspace(&niri_workspaces()?);
     let workspace_observation = run_focus_act(
         mcp,
         directory,
@@ -871,19 +1036,18 @@ fn run_compositor_actions(
         &observation,
         json!({
             "type": "workspace",
-            "workspace_id": destination.id,
+            "workspace_id": destination,
             "operation": {"type": "focus"}
         }),
     )?;
-    check_focus_change(
-        directory,
-        "workspace-focus",
-        before_workspace,
-        focused_workspace(&niri_workspaces()?),
-        destination.id,
-    )?;
+    let workspace = FocusReading {
+        before,
+        after: focused_workspace(&niri_workspaces()?),
+        target: destination,
+    };
+    write_json(directory.join("workspace-focus-state.json"), &workspace)?;
 
-    let before_window = niri_focused_window()?;
+    let before = niri_focused_window()?;
     run_focus_act(
         mcp,
         directory,
@@ -895,13 +1059,59 @@ fn run_compositor_actions(
             "operation": {"type": "focus"}
         }),
     )?;
-    check_focus_change(
-        directory,
-        "window-focus",
-        before_window,
-        niri_focused_window()?,
-        window_id,
-    )
+    let moves = FocusMoves {
+        home_workspace,
+        workspace,
+        window: FocusReading {
+            before,
+            after: niri_focused_window()?,
+            target: window_id,
+        },
+        window_workspace_after: Some(fixture_window(fixture_title)?.1),
+        focused_workspace_after: focused_workspace(&niri_workspaces()?),
+    };
+    write_json(directory.join("window-focus-state.json"), &moves)?;
+    Ok(moves)
+}
+
+/// The output `home` is on, and another workspace of it to give focus to.
+fn other_workspace(
+    workspaces: &[Workspace],
+    home: u64,
+) -> Result<(String, u64), Box<dyn std::error::Error>> {
+    let output = workspaces
+        .iter()
+        .find(|workspace| workspace.id == home)
+        .and_then(|workspace| workspace.output.as_deref())
+        .ok_or("Niri named no output for the fixture's workspace")?;
+    let destination = workspaces
+        .iter()
+        .find(|workspace| workspace.id != home && workspace.output.as_deref() == Some(output))
+        .ok_or_else(|| {
+            format!("the toolkit journey needs another workspace on {output}, the fixture's output")
+        })?;
+    Ok((output.to_owned(), destination.id))
+}
+
+/// Gives focus back to the workspace that had it, where it has moved.
+fn return_to_workspace(home: u64) -> Result<(), Box<dyn std::error::Error>> {
+    if focused_workspace(&niri_workspaces()?) == Some(home) {
+        return Ok(());
+    }
+    let reply = Socket::connect()?.send(Request::Action(NiriAction::FocusWorkspace {
+        reference: WorkspaceReferenceArg::Id(home),
+    }))??;
+    if !matches!(reply, Response::Handled) {
+        return Err("Niri did not acknowledge the return to the first workspace".into());
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while focused_workspace(&niri_workspaces()?) != Some(home) {
+        if Instant::now() >= deadline {
+            return Err(format!("workspace {home} did not get focus back").into());
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    Ok(())
 }
 
 fn run_focus_act(
@@ -931,25 +1141,6 @@ fn run_focus_act(
         return Err(format!("{label} Act did not return one executed receipt").into());
     }
     Ok(observation)
-}
-
-fn check_focus_change(
-    directory: &Path,
-    label: &str,
-    before: Option<u64>,
-    after: Option<u64>,
-    target: u64,
-) -> Result<(), Box<dyn std::error::Error>> {
-    write_json(
-        directory.join(format!("{label}-state.json")),
-        &json!({"before": before, "after": after, "target": target}),
-    )?;
-    if before == Some(target) || after != Some(target) {
-        return Err(format!(
-            "{label} expected focus to move to {target}. Niri reported {before:?} before and {after:?} after"
-        ).into());
-    }
-    Ok(())
 }
 
 fn mark_unavailable(
@@ -986,16 +1177,32 @@ pub(crate) fn toolkit_journey_cell(
     cell
 }
 
-fn coherent_act_verdict(evidence: &CoherentActEvidence) -> bool {
-    evidence.pointer_move_distinctive
-        && evidence.drag_distinctive
-        && evidence.click_distinctive
-        && evidence.text_distinctive
-        && evidence.wait_process_exited
-        && evidence.capture_returned
-        && evidence.screenshot_changed
-        && evidence.ordered_receipts
-        && evidence.fixture_process_removed
+/// Everything the coherent Act lacked, by name.
+fn coherent_act_shortfall(evidence: &CoherentActEvidence) -> Vec<&'static str> {
+    [
+        (evidence.pointer_move_distinctive, "the pointer move"),
+        (evidence.drag_distinctive, "the drag"),
+        (evidence.click_distinctive, "the click"),
+        (evidence.text_distinctive, "the text"),
+        (
+            evidence.wait_process_exited,
+            "the awaited process ending during the Act",
+        ),
+        (evidence.capture_returned, "the capture"),
+        (evidence.screenshot_changed, "a changed screenshot"),
+        (
+            evidence.ordered_receipts,
+            "one executed receipt for each action, in order",
+        ),
+        (
+            evidence.fixture_process_removed,
+            "the fixture's process removed",
+        ),
+    ]
+    .into_iter()
+    .filter(|(seen, _)| !seen)
+    .map(|(_, what)| what)
+    .collect()
 }
 
 fn coherent_act_candidate(gtk: Option<&toolkit_preflight::ToolkitPreflight>) -> CampaignCell {
@@ -1050,12 +1257,12 @@ fn coherent_act_cell(
         let mut fixture =
             launch_fixture(options, spec, seed, paths, harness.evidence(), "coherent")?;
         let result = run_coherent_act(harness, seed, paths, template);
-        let mut evidence =
-            outside_in::after_checks(result, "terminating the coherent Act fixture", || {
-                let termination = fixture.terminate_checked();
-                fixture_removed = termination.is_ok();
-                termination.map_err(Into::into)
-            })?;
+        let mut evidence = end_fixture(
+            stop_after_failure(result, &mut harness.mcp),
+            "terminating the coherent Act fixture",
+            || fixture.terminate_checked(),
+            &mut fixture_removed,
+        )?;
         evidence.fixture_process_removed = fixture_removed;
         Ok(evidence)
     })();
@@ -1081,15 +1288,14 @@ fn record_coherent_act(
     });
     match result {
         Ok(evidence) => {
-            let passed = coherent_act_verdict(&evidence);
-            cell.outcome = if passed {
+            let missing = coherent_act_shortfall(&evidence);
+            cell.outcome = if missing.is_empty() {
                 CampaignOutcome::Passed
             } else {
                 CampaignOutcome::Failed
             };
-            cell.reason = (!passed).then(|| {
-                "the coherent Act lacked final-consumer or fixture-cleanup evidence".to_owned()
-            });
+            cell.reason = (!missing.is_empty())
+                .then(|| format!("the coherent Act did not show: {}", missing.join("; ")));
             cell.evidence.push(evidence.saved_document.clone());
             cell.evidence.push(RESULT.to_owned());
             cell.evidence.extend(ORACLE.map(str::to_owned));
@@ -1154,17 +1360,14 @@ fn run_coherent_act(
         paths,
     )?;
 
-    let mut wait_process = ChildGuard(wait_command().spawn()?);
+    let mut wait_process = ChildGuard::spawn(&mut wait_command())?;
     let wait_trigger = wait_process
-        .0
+        .child
         .stdin
         .take()
         .ok_or("wait process has no stdin")?;
-    let wait_pid = wait_process.0.id();
-    let wait_reaper = thread::spawn(move || {
-        let status = wait_process.0.wait()?;
-        Ok::<_, std::io::Error>((status, Instant::now()))
-    });
+    let wait_pid = wait_process.child.id();
+    let wait_reaper = reap_in_background(wait_process);
     let sent = (|mut trigger: ChildStdin| {
         let request = template.request(&observation, targets, wait_pid)?;
         let saved_document = format!(
@@ -1196,7 +1399,7 @@ fn run_coherent_act(
     })(wait_trigger);
     let mut reaped_at = None;
     let (response, saved_document, saved_document_sha256, prior_events, sent_at, received_at) =
-        outside_in::after_checks(sent, "reaping the coherent Act wait process", || {
+        after_checks(sent, "reaping the coherent Act wait process", || {
             let (status, observed_at) = wait_reaper
                 .join()
                 .map_err(|_| "wait-process reaper thread panicked")??;
@@ -1216,19 +1419,12 @@ fn run_coherent_act(
     harness
         .evidence()
         .write_json("coherent-act/final-state.json", &state)?;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let (events, pointer_move_distinctive) = loop {
-        let mut events = complete_fixture_events(&fs::read_to_string(&paths.events)?)?;
-        if events.len() < prior_events {
-            return Err("GTK fixture event journal shrank during the coherent Act".into());
-        }
-        let events = events.split_off(prior_events);
-        let move_seen = standalone_move_seen(&events, targets);
-        if move_seen || Instant::now() >= deadline {
-            break (events, move_seen);
-        }
-        thread::sleep(Duration::from_millis(25));
-    };
+    let (events, pointer_move_distinctive) = wait_for_standalone_move(
+        &paths.events,
+        prior_events,
+        targets,
+        Duration::from_secs(10),
+    )?;
     harness
         .evidence()
         .write_json("coherent-act/events.json", &events)?;
@@ -1251,6 +1447,41 @@ fn run_coherent_act(
         final_image_sha256: final_observation.image_digest().to_owned(),
         fixture_process_removed: false,
     })
+}
+
+/// Waits for a process on a thread of its own, so that when it ended is known
+/// to the moment and not only once somebody asks.
+fn reap_in_background(
+    mut process: ChildGuard,
+) -> JoinHandle<std::io::Result<(ExitStatus, Instant)>> {
+    thread::spawn(move || {
+        let status = process.child.wait()?;
+        Ok((status, Instant::now()))
+    })
+}
+
+/// Reads the journal past `prior_events` until it shows the coherent Act's
+/// pointer move, whose events can reach it after the Act has returned, or
+/// until `limit`. Returns what the journal held and whether the move was in it.
+fn wait_for_standalone_move(
+    journal: &Path,
+    prior_events: usize,
+    targets: LogicalTargets,
+    limit: Duration,
+) -> Result<(Vec<FixtureEvent>, bool), Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + limit;
+    loop {
+        let mut events = complete_fixture_events(&fs::read_to_string(journal)?)?;
+        if events.len() < prior_events {
+            return Err("GTK fixture event journal shrank during the coherent Act".into());
+        }
+        let events = events.split_off(prior_events);
+        let move_seen = standalone_move_seen(&events, targets);
+        if move_seen || Instant::now() >= deadline {
+            return Ok((events, move_seen));
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
 }
 
 /// The Wait must report success and the verifier must have reaped the process
@@ -1325,8 +1556,8 @@ pub(crate) fn launch_fixture(
     group: &str,
 ) -> Result<ChildGuard, Box<dyn std::error::Error>> {
     let log = evidence.create_file(format!("fixture-output/{group}-{}.log", spec.name))?;
-    let child = spec
-        .command(
+    Ok(ChildGuard::spawn_group(
+        spec.command(
             &options.fixture_directory,
             &options.python,
             &options.electron,
@@ -1335,9 +1566,8 @@ pub(crate) fn launch_fixture(
         .args(["--state", path_text(&paths.state)?])
         .args(["--events", path_text(&paths.events)?])
         .args(["--control", path_text(&paths.control)?])
-        .stderr(log)
-        .spawn()?;
-    Ok(ChildGuard(child))
+        .stderr(log),
+    )?)
 }
 
 pub(crate) fn wait_for_fixture_state(
@@ -1635,7 +1865,8 @@ fn run_cli_binary(
         let value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
         Ok((output.status.success(), value))
     };
-    let socket = harness.socket().to_str().ok_or("non-UTF-8 socket path")?;
+    let socket = harness.socket();
+    let socket = path_text(&socket)?;
     let (schema_ok, schema) = run(&["schema"])?;
     let (query_ok, query) = run(&["--socket", socket, "--desktop", "live", "query"])?;
     harness
@@ -1855,7 +2086,7 @@ fn toolkit_consumers(name: &str) -> Vec<String> {
 
 /// Includes retained replies even when parsing failed before a segment or step
 /// returned its evidence list.
-pub(crate) fn link_failed_cell_replies(
+fn link_failed_cell_replies(
     root: &Path,
     cells: &mut [CampaignCell],
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1902,7 +2133,9 @@ fn retained_replies(
             retained_replies(root, &relative, replies)?;
         } else if kind.is_file()
             && name.to_str().is_some_and(|name| {
-                name.ends_with("-response.json") || name == outside_in::POST_STOP_HEALTH_REPLY
+                name.ends_with("-response.json")
+                    || name == outside_in::POST_STOP_HEALTH_REPLY
+                    || name == outside_in::CAPABILITY_SNAPSHOT
             })
         {
             replies.push(path_text(&relative)?.to_owned());
@@ -2104,8 +2337,9 @@ mod targeting_tests {
     };
 
     use super::{
-        CoherentActEvidence, coherent_act_candidate, coherent_act_verdict, explicit_keys_seen,
-        record_coherent_act, standalone_move_seen, surface_region, targets,
+        CoherentActEvidence, FixtureSegmentEvidence, FocusMoves, FocusReading,
+        coherent_act_candidate, coherent_act_shortfall, explicit_keys_seen, finish_coverage,
+        journey_shortfall, record_coherent_act, standalone_move_seen, surface_region, targets,
         verify_evidence_pointers,
     };
     use crate::outside_in::ToolObservation;
@@ -2221,33 +2455,279 @@ mod targeting_tests {
         assert!(!standalone_move_seen(&journal, planned));
     }
 
-    #[test]
-    fn entry_events_cannot_replace_a_surface_press_or_release() {
+    /// The surface's part of a journey's journal: three clicks of the primary
+    /// button, with the entry's own click after them.
+    fn surface_journal() -> Vec<FixtureEvent> {
         let mut journal = Vec::new();
+        for _ in 0..3 {
+            for kind in ["pointer_pressed", "pointer_released"] {
+                let mut surface = event(kind, "interaction-surface", None, None);
+                surface.button = Some(1);
+                journal.push(surface);
+            }
+        }
         for kind in ["pointer_pressed", "pointer_released"] {
-            journal.extend((0..3).map(|_| event(kind, "interaction-surface", None, None)));
             journal.push(event(kind, "text-entry", None, None));
         }
+        journal
+    }
+
+    #[test]
+    fn the_surface_must_show_three_primary_clicks_in_order_and_nothing_else() {
+        let journal = surface_journal();
         assert!(super::surface_buttons_seen(&journal));
-        for index in [0, 4] {
+
+        for index in 0..6 {
             let mut missing = journal.clone();
             missing.remove(index);
-            assert!(!super::surface_buttons_seen(&missing));
+            assert!(!super::surface_buttons_seen(&missing), "without {index}");
+            let mut other_button = journal.clone();
+            other_button[index].button = Some(3);
+            assert!(!super::surface_buttons_seen(&other_button), "{index}");
+        }
+        let mut out_of_order = journal.clone();
+        out_of_order.swap(1, 2);
+        assert!(!super::surface_buttons_seen(&out_of_order));
+        let mut repeated = journal.clone();
+        repeated.push(journal[0].clone());
+        assert!(!super::surface_buttons_seen(&repeated));
+    }
+
+    fn focus_moves() -> FocusMoves {
+        FocusMoves {
+            home_workspace: 10,
+            workspace: FocusReading {
+                before: Some(10),
+                after: Some(11),
+                target: 11,
+            },
+            window: FocusReading {
+                before: None,
+                after: Some(2),
+                target: 2,
+            },
+            window_workspace_after: Some(10),
+            focused_workspace_after: Some(10),
+        }
+    }
+
+    fn complete_segment() -> FixtureSegmentEvidence {
+        let state = serde_json::from_value(serde_json::json!({
+            "descriptor": {
+                "schema_version": CONFORMANCE_SCHEMA_VERSION, "fixture_version": "test",
+                "toolkit": "gtk", "display_route": "native_wayland", "seed": 1, "title": "test",
+                "capabilities": {
+                    "pointer": true, "keyboard": true, "text": true, "scroll": true,
+                    "drag": true, "delayed_state": true, "final_consumer_log": true
+                }
+            },
+            "runtime_backend": "test", "recorded_at_unix_ns": 0, "sequence": 16, "ready": true,
+            "phase": "ready", "focused_control": null, "text_length": 4, "text_sha256": null,
+            "selection": null, "target_geometry": null, "counters": {
+                "pointer_moves": 4, "pointer_presses": 3, "pointer_releases": 3, "clicks": 2,
+                "entry_clicks": 1, "drags": 1, "horizontal_scrolls": 1, "vertical_scrolls": 1,
+                "key_presses": 3, "key_releases": 3, "text_changes": 1, "delayed_completions": 0
+            }
+        }))
+        .unwrap();
+        FixtureSegmentEvidence {
+            state,
+            explicit_keys_seen: true,
+            surface_buttons_seen: true,
+            event_count: 16,
+            receipts_complete: true,
+            focus: focus_moves(),
         }
     }
 
     #[test]
-    fn a_focus_receipt_requires_niri_to_change_focus_to_the_target() {
-        let evidence = PrivateRoot::create_scratch("focus-transition").unwrap();
-        let check = |before, after| {
-            super::check_focus_change(evidence.path(), "test-focus", before, after, 2)
+    fn a_journey_that_falls_short_names_everything_it_lacked() {
+        let [gtk, _, electron, _] = crate::toolkit_fixtures::SPECS;
+        assert_eq!(journey_shortfall(gtk, &complete_segment()), None);
+
+        let failing: [(fn(&mut FixtureSegmentEvidence), &str); 11] = [
+            (
+                |segment| segment.state.counters.pointer_moves = 3,
+                "pointer moves",
+            ),
+            (|segment| segment.surface_buttons_seen = false, "presses"),
+            (|segment| segment.state.counters.clicks = 1, "two clicks"),
+            (
+                |segment| segment.state.counters.entry_clicks = 0,
+                "text entry",
+            ),
+            (|segment| segment.state.counters.drags = 0, "a drag"),
+            (
+                |segment| segment.state.counters.horizontal_scrolls = 0,
+                "scroll",
+            ),
+            (|segment| segment.explicit_keys_seen = false, "chord"),
+            (|segment| segment.state.text_length = 0, "typed text"),
+            (|segment| segment.event_count = 15, "sixteen"),
+            (|segment| segment.receipts_complete = false, "receipt"),
+            (
+                |segment| segment.focus.window.after = Some(3),
+                "focus moving to the fixture's window",
+            ),
+        ];
+        for (fail, expected) in failing {
+            let mut segment = complete_segment();
+            fail(&mut segment);
+            let reason = journey_shortfall(gtk, &segment).unwrap();
+            assert!(reason.contains(expected), "{reason}");
+        }
+
+        let mut unscrolled = complete_segment();
+        unscrolled.state.counters.vertical_scrolls = 0;
+        assert_eq!(journey_shortfall(electron, &unscrolled), None);
+        unscrolled.explicit_keys_seen = false;
+        let reason = journey_shortfall(gtk, &unscrolled).unwrap();
+        assert!(
+            reason.contains("a scroll each way; the explicit key press"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn focus_must_leave_for_the_other_workspace_and_come_back_with_the_window_in_place() {
+        assert!(focus_moves().shortfall().is_empty());
+        for (before, after) in [
+            (Some(11), Some(11)),
+            (Some(10), Some(10)),
+            (Some(10), Some(12)),
+            (Some(10), None),
+        ] {
+            let mut moves = focus_moves();
+            moves.workspace.before = before;
+            moves.workspace.after = after;
+            assert_eq!(moves.shortfall().len(), 1, "{before:?} to {after:?}");
+        }
+        // Bringing the window to the other workspace focuses it there, with
+        // the first workspace never focused again.
+        let mut brought = focus_moves();
+        brought.window_workspace_after = Some(11);
+        brought.focused_workspace_after = Some(11);
+        let missing = brought.shortfall();
+        assert_eq!(missing.len(), 1);
+        assert!(
+            missing[0].contains("returning to workspace 10"),
+            "{missing:?}"
+        );
+        let mut elsewhere = focus_moves();
+        elsewhere.focused_workspace_after = Some(11);
+        assert_eq!(elsewhere.shortfall().len(), 1);
+    }
+
+    #[test]
+    fn the_other_workspace_is_on_the_fixtures_output_wherever_focus_is() {
+        let workspace = |id, output: &str, is_focused| niri_ipc::Workspace {
+            id,
+            idx: 1,
+            name: None,
+            output: Some(output.to_owned()),
+            is_urgent: false,
+            is_active: is_focused,
+            is_focused,
+            active_window_id: None,
         };
-        assert!(check(Some(1), Some(2)).is_ok());
-        assert!(check(None, Some(2)).is_ok());
-        assert!(check(Some(2), Some(2)).is_err());
-        assert!(check(Some(1), Some(1)).is_err());
-        assert!(check(Some(1), Some(3)).is_err());
-        assert!(check(Some(1), None).is_err());
+        let workspaces = [
+            workspace(1, "OTHER", true),
+            workspace(2, "OTHER", false),
+            workspace(3, "FIXTURE", false),
+            workspace(4, "FIXTURE", false),
+        ];
+        assert_eq!(
+            super::other_workspace(&workspaces, 3).unwrap(),
+            ("FIXTURE".to_owned(), 4)
+        );
+        let error = super::other_workspace(&workspaces[..3], 3).unwrap_err();
+        assert!(error.to_string().contains("on FIXTURE"), "{error}");
+        assert!(super::other_workspace(&workspaces, 9).is_err());
+    }
+
+    #[test]
+    fn a_fixture_that_could_not_be_ended_is_recorded_even_after_a_failed_check() {
+        for (checks, message) in [
+            (Ok(()), "still running"),
+            (
+                Err("the journey failed".into()),
+                "the journey failed; ending it also failed: still running",
+            ),
+        ] {
+            let mut removed = true;
+            let error = super::end_fixture(
+                checks,
+                "ending it",
+                || Err(std::io::Error::other("still running")),
+                &mut removed,
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), message);
+            assert!(!removed);
+        }
+        // One confirmed end does not undo an earlier unconfirmed one.
+        let mut removed = false;
+        super::end_fixture(Ok(()), "ending it", || Ok(()), &mut removed).unwrap();
+        assert!(!removed);
+    }
+
+    #[test]
+    fn the_saved_request_does_not_hold_the_private_text() {
+        let marker = super::private_marker(7);
+        let request = serde_json::json!({"actions": [{"type": "text", "text": marker}]});
+        let kept = super::without_payloads(&request, &super::marker_payload(&marker));
+        assert_eq!(
+            kept["actions"][0]["text"],
+            "<redacted:final-private-marker>"
+        );
+        assert_eq!(request["actions"][0]["text"], marker);
+    }
+
+    #[test]
+    fn a_pointer_move_that_reaches_the_journal_late_is_waited_for() {
+        use std::{io::Write, time::Duration};
+
+        let root = PrivateRoot::create_scratch("late-move").unwrap();
+        let path = root.path().join("events.jsonl");
+        let observation = observed_window();
+        let region = surface_region(&observation, 0).unwrap();
+        let geometry = FixtureTargetGeometry {
+            surface: rect(10.0, 10.0, 200.0, 100.0),
+            entry: rect(10.0, 120.0, 200.0, 30.0),
+        };
+        let planned = targets(&observation, region, &geometry).unwrap();
+        let surface = "interaction-surface";
+        let line = |event: FixtureEvent| serde_json::to_string(&event).unwrap() + "\n";
+        let early = [
+            event("pointer_entered", surface, Some(5.0), Some(5.0)),
+            event("pointer_pressed", surface, Some(66.0), Some(49.0)),
+            event("pointer_pressed", "text-entry", None, None),
+        ]
+        .map(line)
+        .concat();
+        std::fs::write(&path, &early).unwrap();
+
+        // The event before the Act does not count.
+        let (events, seen) =
+            super::wait_for_standalone_move(&path, 1, planned, Duration::ZERO).unwrap();
+        assert_eq!((events.len(), seen), (2, false));
+
+        let late = line(event("pointer_moved", surface, Some(5.0), Some(5.0)));
+        let writer_path = path.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(writer_path)
+                .unwrap()
+                .write_all(late.as_bytes())
+                .unwrap();
+        });
+        let (events, seen) =
+            super::wait_for_standalone_move(&path, 1, planned, Duration::from_secs(20)).unwrap();
+        writer.join().unwrap();
+        assert_eq!((events.len(), seen), (3, true));
+        assert!(super::wait_for_standalone_move(&path, 9, planned, Duration::ZERO).is_err());
     }
 
     #[test]
@@ -2350,6 +2830,22 @@ mod targeting_tests {
     }
 
     #[test]
+    fn a_process_is_timed_as_it_ends_and_not_as_it_is_asked_after() {
+        use std::time::{Duration, Instant};
+
+        let process = crate::owned_process::ChildGuard::spawn(
+            std::process::Command::new("sh").args(["-c", "exit 0"]),
+        )
+        .unwrap();
+        let reaper = super::reap_in_background(process);
+        std::thread::sleep(Duration::from_millis(500));
+        let asked_at = Instant::now();
+        let (status, reaped_at) = reaper.join().unwrap().unwrap();
+        assert!(status.success());
+        assert!(reaped_at < asked_at);
+    }
+
+    #[test]
     fn a_failed_cell_links_the_replies_in_its_own_directory() {
         let root = PrivateRoot::create_scratch("failed-cell-replies").unwrap();
         let reply = "toolkits/gtk/act-response.json";
@@ -2362,9 +2858,30 @@ mod targeting_tests {
         assert_eq!(cell.id, "toolkit-gtk-journey");
         cell.outcome = CampaignOutcome::Failed;
         cell.evidence.clear();
-        super::link_failed_cell_replies(root.path(), std::slice::from_mut(&mut cell)).unwrap();
-        assert_eq!(cell.evidence, [reply]);
-        verify_evidence_pointers(root.path(), &[cell]).unwrap();
+        let mut coherent = coherent_act_candidate(None);
+        coherent.outcome = CampaignOutcome::Failed;
+        coherent.evidence.clear();
+        let coherent_reply = "coherent-act/initial-observe-response.json";
+        root.write_json(coherent_reply, &serde_json::json!({}))
+            .unwrap();
+
+        // Without its links neither cell has evidence, and is refused.
+        let coverage = finish(root.path(), vec![cell, coherent]);
+
+        assert_eq!(coverage.cells[0].evidence, [reply]);
+        assert_eq!(coverage.cells[1].evidence, [coherent_reply]);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.path().join("coverage.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved["cells"][0]["evidence"][0], reply);
+        assert_eq!(saved["cells"][1]["evidence"][0], coherent_reply);
+    }
+
+    fn finish(
+        root: &std::path::Path,
+        cells: Vec<waldo_verification::CampaignCell>,
+    ) -> waldo_verification::FinalCampaignRecord {
+        finish_coverage(root, cells, waldo_protocol::SCHEMA_MAJOR_VERSION).unwrap()
     }
 
     #[test]
@@ -2374,11 +2891,13 @@ mod targeting_tests {
         let act = "legacy/coordinate-completion/delayed/act-response.json";
         let observe = "legacy/coordinate-completion/delayed/observe-response.json";
         let health = "legacy/coordinate-completion/transparent-interception/post-stop-health.json";
+        let query = "legacy/coordinate-completion/capability-snapshot.json";
         for path in [
             failure,
             act,
             observe,
             health,
+            query,
             "legacy/coordinate-completion/delayed/observe-request.json",
             "legacy/accessibility/accessibility/invoke-response.json",
         ] {
@@ -2389,20 +2908,34 @@ mod targeting_tests {
         cell.outcome = CampaignOutcome::Failed;
         cell.evidence = vec![failure.to_owned()];
 
-        super::link_failed_cell_replies(root.path(), std::slice::from_mut(&mut cell)).unwrap();
-        assert_eq!(cell.evidence, [failure, act, observe, health]);
-        verify_evidence_pointers(root.path(), &[cell]).unwrap();
+        let coverage = finish(root.path(), vec![cell]);
+        assert_eq!(
+            coverage.cells[0].evidence,
+            [failure, query, act, observe, health]
+        );
     }
 
     #[test]
-    fn a_missing_move_or_unconfirmed_cleanup_fails_the_coherent_act() {
-        let mut evidence = complete_coherent_act();
-        assert!(coherent_act_verdict(&evidence));
-        evidence.pointer_move_distinctive = false;
-        assert!(!coherent_act_verdict(&evidence));
-        evidence.pointer_move_distinctive = true;
-        evidence.fixture_process_removed = false;
-        assert!(!coherent_act_verdict(&evidence));
+    fn each_thing_the_coherent_act_lacks_fails_it_by_name() {
+        assert!(coherent_act_shortfall(&complete_coherent_act()).is_empty());
+        let failing: [(fn(&mut CoherentActEvidence), &str); 9] = [
+            (|act| act.pointer_move_distinctive = false, "pointer move"),
+            (|act| act.drag_distinctive = false, "drag"),
+            (|act| act.click_distinctive = false, "click"),
+            (|act| act.text_distinctive = false, "text"),
+            (|act| act.wait_process_exited = false, "awaited process"),
+            (|act| act.capture_returned = false, "capture"),
+            (|act| act.screenshot_changed = false, "screenshot"),
+            (|act| act.ordered_receipts = false, "receipt"),
+            (|act| act.fixture_process_removed = false, "removed"),
+        ];
+        for (fail, expected) in failing {
+            let mut evidence = complete_coherent_act();
+            fail(&mut evidence);
+            let missing = coherent_act_shortfall(&evidence);
+            assert_eq!(missing.len(), 1);
+            assert!(missing[0].contains(expected), "{missing:?}");
+        }
     }
 
     #[test]
@@ -2496,10 +3029,11 @@ mod receipt_tests {
 mod verdict_tests {
     use waldo_verification::{
         CONFORMANCE_SCHEMA_VERSION, CampaignCell, CampaignOutcome, EvidenceMaturity,
-        FinalCampaignRecord,
+        FinalCampaignRecord, PrivacyScan,
     };
 
-    use super::{cell_toolkit, verdict};
+    use super::{FinalCampaignSummary, cell_toolkit, totals, verdict};
+    use crate::mixed_application::MixedApplicationTask;
 
     fn cell(id: &str, outcome: CampaignOutcome, reason: Option<&str>) -> CampaignCell {
         CampaignCell {
@@ -2550,7 +3084,11 @@ mod verdict_tests {
             ],
         };
 
-        let text = verdict(&record, true, &["the checkout had uncommitted changes"]);
+        let text = verdict(
+            &record,
+            true,
+            &["the checkout had uncommitted changes".to_owned()],
+        );
 
         assert!(text.starts_with("Conformance campaign FAILED"));
         assert!(text.contains("\nGTK              1       0             0            0\n"));
@@ -2563,5 +3101,115 @@ mod verdict_tests {
         assert!(text.contains("unavailable cells:\n  environment-scale-2.0: one output\n"));
         assert!(!text.contains("  mixed-application-task:"));
         assert!(text.contains("Also failed:\n  the checkout had uncommitted changes\n"));
+    }
+
+    /// A campaign of one cell with this outcome and nothing else wrong.
+    fn summary(outcome: CampaignOutcome) -> FinalCampaignSummary {
+        let reason = (outcome != CampaignOutcome::Passed).then_some("no drag");
+        let coverage = FinalCampaignRecord {
+            schema_version: CONFORMANCE_SCHEMA_VERSION,
+            evidence_maturity: EvidenceMaturity::Final,
+            binding_shapes_settled: true,
+            corpus_schema_major: waldo_protocol::SCHEMA_MAJOR_VERSION,
+            generated_at: "unix:0".to_owned(),
+            cells: vec![cell("toolkit-gtk-journey", outcome, reason)],
+        };
+        FinalCampaignSummary {
+            evidence_maturity: EvidenceMaturity::Final,
+            binding_shapes_settled: true,
+            corpus_schema_major: waldo_protocol::SCHEMA_MAJOR_VERSION,
+            source_commit: "commit".to_owned(),
+            source_tree_clean: true,
+            coverage_totals: totals(&coverage),
+            coverage,
+            coherent_act: None,
+            mixed_application_task: MixedApplicationTask::of_outcome(outcome),
+            legacy_circuits_skipped: false,
+            controller_runtime_removed: true,
+            controller_shutdown_error: None,
+            fixture_processes_removed: true,
+            preflight_cleanup_failures: Vec::new(),
+            private_marker_typed: true,
+            privacy_scan: PrivacyScan {
+                files_scanned: 1,
+                leaks: Vec::new(),
+            },
+            sensitive_payloads_retained: false,
+            failed: false,
+        }
+    }
+
+    #[test]
+    fn a_failed_cell_or_any_other_problem_fails_the_command_and_is_told() {
+        let evidence = std::path::Path::new("/evidence");
+        for outcome in [CampaignOutcome::Passed, CampaignOutcome::Unavailable] {
+            let settled = summary(outcome).settled();
+            assert!(!settled.failed);
+            assert_eq!(settled.conclusion(), Ok(()));
+            let text = settled.verdict(evidence);
+            assert!(text.starts_with("Conformance campaign passed"), "{text}");
+            assert!(
+                text.ends_with("Evidence: /evidence/summary.json\n"),
+                "{text}"
+            );
+        }
+
+        let failed = summary(CampaignOutcome::Failed).settled();
+        assert!(failed.conclusion().is_err());
+        assert!(failed.verdict(evidence).contains("no drag"));
+
+        let failing: [(fn(&mut FinalCampaignSummary), &str); 7] = [
+            (
+                |summary| summary.legacy_circuits_skipped = true,
+                "legacy circuits were skipped",
+            ),
+            (
+                |summary| summary.source_tree_clean = false,
+                "uncommitted changes",
+            ),
+            (
+                |summary| summary.controller_runtime_removed = false,
+                "runtime was not removed",
+            ),
+            (
+                |summary| summary.controller_shutdown_error = Some("waldod remains".into()),
+                "waldod remains",
+            ),
+            (
+                |summary| summary.fixture_processes_removed = false,
+                "process removal was not confirmed",
+            ),
+            (
+                |summary| summary.preflight_cleanup_failures = vec!["Gtk: still running".into()],
+                "Gtk: still running",
+            ),
+            (
+                |summary| summary.sensitive_payloads_retained = true,
+                "retained a private payload",
+            ),
+        ];
+        for (fail, expected) in failing {
+            let mut summary = summary(CampaignOutcome::Passed);
+            fail(&mut summary);
+            let summary = summary.settled();
+            assert!(
+                summary.failed && summary.conclusion().is_err(),
+                "{expected}"
+            );
+            let text = summary.verdict(evidence);
+            assert!(text.starts_with("Conformance campaign FAILED"), "{text}");
+            assert!(text.contains(expected), "{text}");
+            let saved = serde_json::to_value(&summary).unwrap();
+            assert_eq!(saved["failed"], true);
+        }
+    }
+
+    #[test]
+    fn the_summary_holds_the_mixed_task_and_the_skipped_circuits() {
+        let mut summary = summary(CampaignOutcome::Failed);
+        summary.legacy_circuits_skipped = true;
+        let saved = serde_json::to_value(summary.settled()).unwrap();
+        assert_eq!(saved["mixed_application_task"]["outcome"], "failed");
+        assert_eq!(saved["legacy_circuits_skipped"], true);
     }
 }

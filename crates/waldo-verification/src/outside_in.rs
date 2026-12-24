@@ -2,9 +2,9 @@ use std::{
     collections::{BTreeMap, VecDeque},
     fs,
     io::{BufRead, BufReader, Write},
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{ChildStdin, Command, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -15,10 +15,30 @@ use image::{DynamicImage, GenericImageView, ImageFormat};
 use niri_ipc::{Action as NiriAction, Request, Response, socket::Socket};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use waldo_protocol::{LogicalPoint, LogicalRect};
+use waldo_protocol::{LogicalPoint, LogicalRect, StopResult};
 use waldo_verification::{
     FixtureRect, PrivacyScan, PrivateRoot, TargetGrid, capture_niri_topology, scan_private_root,
 };
+
+use crate::{owned_process::ChildGuard, toolkit_fixtures::in_english};
+
+/// The Query reply the coordinate circuits begin by saving.
+pub(crate) const CAPABILITY_SNAPSHOT: &str = "capability-snapshot.json";
+
+/// The longest path, in bytes, a Unix socket's address can hold.
+const SOCKET_PATH_LIMIT: usize = 107;
+
+/// Where the controller's socket goes under the runtime directory, which is
+/// where the MCP server looks for it.
+const SOCKET_NAME: &str = "waldo/controller.sock";
+
+/// Longer than any circuit, so that a clipboard given back after a client
+/// disconnected was given back for the disconnection, and not because its
+/// session had been idle.
+const LEASE_IDLE_SECONDS: &str = "3600";
+
+/// Labelled text that evidence must not hold.
+pub(crate) type Payloads<'a> = &'a [(&'a str, &'a [u8])];
 
 pub struct Options {
     pub evidence_directory: PathBuf,
@@ -111,6 +131,16 @@ impl OutsideInSummary {
 #[derive(Debug, Serialize)]
 pub struct AccessibilitySummary {
     identity: IdentityEvidence,
+    #[serde(flatten)]
+    findings: AccessibilityFindings,
+    controller_socket_removed: bool,
+    privacy_scan: PrivacyScan,
+    sensitive_payloads_retained: bool,
+}
+
+/// What the accessibility fixture showed of each action.
+#[derive(Debug, Serialize)]
+struct AccessibilityFindings {
     invoke_reached_application: bool,
     set_text_reached_application: bool,
     focus_outcome: &'static str,
@@ -119,9 +149,6 @@ pub struct AccessibilitySummary {
     selection_reached_application: bool,
     stale_replacement_refused: bool,
     shared_title_limited_accessibility: bool,
-    controller_socket_removed: bool,
-    privacy_scan: PrivacyScan,
-    sensitive_payloads_retained: bool,
 }
 
 impl AccessibilitySummary {
@@ -129,25 +156,28 @@ impl AccessibilitySummary {
     pub fn failures(&self) -> Vec<String> {
         [
             (
-                self.invoke_reached_application,
+                self.findings.invoke_reached_application,
                 "invoke reached the application",
             ),
             (
-                self.set_text_reached_application,
+                self.findings.set_text_reached_application,
                 "set text reached the application",
             ),
-            (self.focus_truthful, "focus reported truthfully"),
+            (self.findings.focus_truthful, "focus reported truthfully"),
             (
-                self.set_value_identity_refresh_reached_application,
+                self.findings.set_value_identity_refresh_reached_application,
                 "set value after identity refresh reached the application",
             ),
             (
-                self.selection_reached_application,
+                self.findings.selection_reached_application,
                 "selection reached the application",
             ),
-            (self.stale_replacement_refused, "stale replacement refused"),
             (
-                self.shared_title_limited_accessibility,
+                self.findings.stale_replacement_refused,
+                "stale replacement refused",
+            ),
+            (
+                self.findings.shared_title_limited_accessibility,
                 "shared title leaves accessibility unavailable",
             ),
             (self.controller_socket_removed, "controller socket removed"),
@@ -458,26 +488,25 @@ pub(crate) fn after_checks<T>(
     }
 }
 
-pub(crate) struct ChildGuard(pub(crate) Child);
-
-impl ChildGuard {
-    pub(crate) fn terminate(&mut self) {
-        let _ = self.terminate_checked();
-    }
-
-    pub(crate) fn terminate_checked(&mut self) -> std::io::Result<()> {
-        if self.0.try_wait()?.is_none() {
-            self.0.kill()?;
-            self.0.wait()?;
-        }
+/// Reports every clean-up step that failed, each by its name. The steps have
+/// all run by the time this is asked, so one failure hides no other.
+pub(crate) fn every_step(
+    steps: &[(&str, Option<String>)],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let failures = steps
+        .iter()
+        .filter_map(|(step, error)| Some(format!("{step}: {}", error.as_ref()?)))
+        .collect::<Vec<_>>();
+    if failures.is_empty() {
         Ok(())
+    } else {
+        Err(failures.join("; ").into())
     }
 }
 
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        self.terminate();
-    }
+/// The error of `outcome`, for [`every_step`].
+pub(crate) fn failure<T, E: std::fmt::Display>(outcome: &Result<T, E>) -> Option<String> {
+    outcome.as_ref().err().map(ToString::to_string)
 }
 
 pub(crate) struct McpClient {
@@ -496,17 +525,49 @@ enum ReaderMessage {
 
 impl McpClient {
     fn start(binary: &Path, runtime: &Path) -> Result<Self, Box<dyn std::error::Error>> {
-        let mut child = Command::new(binary)
-            .env("XDG_RUNTIME_DIR", runtime)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()?;
+        let child = ChildGuard::spawn(
+            Command::new(binary)
+                .env("XDG_RUNTIME_DIR", runtime)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit()),
+        )?;
+        let mut client = Self::connect(child)?;
+        client.call(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "waldo-verification", "version": env!("CARGO_PKG_VERSION")}
+            }),
+        )?;
+        client.notify("notifications/initialized")?;
+        Ok(client)
+    }
+
+    /// Ends the MCP server and starts another on the same controller, which
+    /// sees its client disconnect without having stopped.
+    pub(crate) fn restart(
+        &mut self,
+        binary: &Path,
+        runtime: &Path,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.child.terminate_checked()?;
+        *self = Self::start(binary, runtime)?;
+        Ok(())
+    }
+
+    /// Speaks to a process whose standard input and output are piped. Each
+    /// reply is stamped as it is read, however long it then waits to be
+    /// asked for.
+    pub(crate) fn connect(mut child: ChildGuard) -> Result<Self, Box<dyn std::error::Error>> {
         let input = child
+            .child
             .stdin
             .take()
             .ok_or("waldo-mcp did not expose standard input")?;
         let output = child
+            .child
             .stdout
             .take()
             .ok_or("waldo-mcp did not expose standard output")?;
@@ -529,23 +590,13 @@ impl McpClient {
             }
             let _ = response_tx.send(ReaderMessage::Closed);
         });
-        let mut client = Self {
-            child: ChildGuard(child),
+        Ok(Self {
+            child,
             input,
             output: response_rx,
             deferred: BTreeMap::new(),
             next_id: 1,
-        };
-        client.call(
-            "initialize",
-            json!({
-                "protocolVersion": "2025-06-18",
-                "capabilities": {},
-                "clientInfo": {"name": "waldo-verification", "version": env!("CARGO_PKG_VERSION")}
-            }),
-        )?;
-        client.notify("notifications/initialized")?;
-        Ok(client)
+        })
     }
 
     pub(crate) fn call(
@@ -642,9 +693,8 @@ impl McpClient {
 }
 
 pub(crate) struct RuntimeHarness {
-    scratch_path: PathBuf,
-    socket: PathBuf,
-    scratch: Option<PrivateRoot>,
+    runtime: PrivateRoot,
+    scratch: PrivateRoot,
     evidence: PrivateRoot,
     controller: ChildGuard,
     pub(crate) mcp: McpClient,
@@ -662,20 +712,21 @@ impl RuntimeHarness {
         evidence: PrivateRoot,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let scratch = PrivateRoot::create_scratch("waldo-verification")?;
-        let scratch_path = scratch.path().to_path_buf();
-        let runtime = scratch.path().join("runtime");
-        let socket_directory = runtime.join("waldo");
-        scratch.create_directory("runtime/waldo")?;
-        let socket = socket_directory.join("controller.sock");
+        let runtime = runtime_root(
+            &[
+                Some(std::env::temp_dir()),
+                std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>(),
+        )?;
+        runtime.create_directory("waldo")?;
+        let socket = runtime.path().join(SOCKET_NAME);
 
-        let controller = ChildGuard(
-            Command::new(&options.waldod)
-                .args(["--socket", socket.to_str().ok_or("non-UTF-8 socket path")?])
-                .stderr(Stdio::inherit())
-                .spawn()?,
-        );
+        let controller = ChildGuard::spawn(&mut controller_command(&options.waldod, &socket)?)?;
         wait_for_path(&socket, Duration::from_secs(5))?;
-        let mcp = McpClient::start(&options.mcp, &runtime)?;
+        let mcp = McpClient::start(&options.mcp, runtime.path())?;
         let current_exe = std::env::current_exe()?;
         let identity = IdentityEvidence {
             checkout_commit: git_ref("HEAD")?,
@@ -689,9 +740,8 @@ impl RuntimeHarness {
         };
         write_json(options.evidence_directory.join("identity.json"), &identity)?;
         Ok(Self {
-            scratch_path,
-            socket,
-            scratch: Some(scratch),
+            runtime,
+            scratch,
             evidence,
             controller,
             mcp,
@@ -700,20 +750,40 @@ impl RuntimeHarness {
     }
 
     /// The controller socket this harness's waldod serves.
-    pub(crate) fn socket(&self) -> &Path {
-        &self.socket
+    pub(crate) fn socket(&self) -> PathBuf {
+        self.runtime.path().join(SOCKET_NAME)
     }
 
-    pub(crate) fn shutdown(
-        mut self,
-    ) -> Result<(IdentityEvidence, bool), Box<dyn std::error::Error>> {
-        self.mcp.child.terminate_checked()?;
-        self.controller.terminate_checked()?;
-        self.scratch
-            .take()
-            .ok_or("runtime scratch root was already removed")?
-            .remove()?;
-        Ok((self.identity, !self.scratch_path.exists()))
+    /// The runtime directory an MCP server finds that socket in.
+    pub(crate) fn runtime_directory(&self) -> &Path {
+        self.runtime.path()
+    }
+
+    /// Ends both processes and removes what they ran on, attempting each
+    /// whatever became of the others.
+    pub(crate) fn shutdown(self) -> Result<(IdentityEvidence, bool), Box<dyn std::error::Error>> {
+        let Self {
+            runtime,
+            scratch,
+            evidence: _,
+            mut controller,
+            mut mcp,
+            identity,
+        } = self;
+        let runtime_path = runtime.path().to_path_buf();
+        every_step(&[
+            (
+                "ending the MCP server",
+                failure(&mcp.child.terminate_checked()),
+            ),
+            (
+                "ending the controller",
+                failure(&controller.terminate_checked()),
+            ),
+            ("removing the runtime directory", failure(&runtime.remove())),
+            ("removing the scratch root", failure(&scratch.remove())),
+        ])?;
+        Ok((identity, !runtime_path.exists()))
     }
 
     pub(crate) fn evidence(&self) -> &PrivateRoot {
@@ -721,50 +791,68 @@ impl RuntimeHarness {
     }
 
     pub(crate) fn scratch(&self) -> &PrivateRoot {
-        self.scratch
-            .as_ref()
-            .expect("runtime scratch root exists until shutdown")
+        &self.scratch
     }
+}
 
-    pub(crate) fn restart_mcp(
-        &mut self,
-        executable: &Path,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        self.mcp.child.terminate_checked()?;
-        self.mcp = McpClient::start(executable, self.scratch().path().join("runtime").as_path())?;
-        Ok(())
+/// A private runtime directory in the first of `bases` whose path leaves
+/// room for the controller's socket.
+fn runtime_root(bases: &[PathBuf]) -> Result<PrivateRoot, Box<dyn std::error::Error>> {
+    let mut refused = Vec::new();
+    for base in bases {
+        let root = match PrivateRoot::create_scratch_in(base, "wv") {
+            Ok(root) => root,
+            Err(error) => {
+                refused.push(error.to_string());
+                continue;
+            }
+        };
+        let length = root.path().join(SOCKET_NAME).as_os_str().len();
+        if length <= SOCKET_PATH_LIMIT {
+            return Ok(root);
+        }
+        root.remove()?;
+        refused.push(format!(
+            "under {} it would be {length} bytes",
+            base.display()
+        ));
     }
+    Err(format!(
+        "nowhere to put the controller's socket, whose path can be at most {SOCKET_PATH_LIMIT} \
+         bytes: {}; set TMPDIR to a directory with a shorter path",
+        refused.join("; ")
+    )
+    .into())
+}
+
+fn controller_command(waldod: &Path, socket: &Path) -> Result<Command, Box<dyn std::error::Error>> {
+    let mut command = Command::new(waldod);
+    command
+        .args(["--socket", socket.to_str().ok_or("non-UTF-8 socket path")?])
+        .env("WALDO_LEASE_IDLE_TIMEOUT_SECONDS", LEASE_IDLE_SECONDS)
+        .stderr(Stdio::inherit());
+    Ok(command)
 }
 
 pub fn run(options: Options) -> Result<OutsideInSummary, Box<dyn std::error::Error>> {
     let mut harness = RuntimeHarness::start(&options)?;
-    let query = harness.mcp.call(
-        "tools/call",
-        json!({"name": "query", "arguments": {"include_windows": false, "desktop": {"type": "live"}}}),
-    )?;
-    write_json(
-        options.evidence_directory.join("capability-snapshot.json"),
-        &query,
-    )?;
-
-    let delayed = run_delayed(&options, &mut harness.mcp)?;
-    require_stop(&mut harness.mcp)?;
-    let continuous = run_continuous(&options, &mut harness.mcp)?;
-    let (transparent_interception, contradictory_state) =
-        run_coordinate_followups(&options, &mut harness.mcp, &continuous)?;
-
-    let output_id = delayed.output_id.clone();
-    let (identity, controller_socket_removed) = harness.shutdown()?;
+    let found = coordinate_circuits(&options, &mut harness.mcp);
+    let found = stop_after_failure(found, &mut harness.mcp);
+    let shutdown = harness.shutdown();
+    let found = after_checks(found, "clean-up", || {
+        every_step(&[("ending the circuit", failure(&shutdown))])
+    })?;
+    let (identity, controller_socket_removed) = shutdown?;
     let privacy_scan = scan_private_root(&options.evidence_directory, &[])?;
 
     let summary = OutsideInSummary {
         identity,
-        output_id,
-        coordinate: delayed.coordinate,
-        delayed_completion: delayed.completion,
-        continuous_completion: continuous,
-        transparent_interception,
-        contradictory_state,
+        output_id: found.delayed.output_id,
+        coordinate: found.delayed.coordinate,
+        delayed_completion: found.delayed.completion,
+        continuous_completion: found.continuous,
+        transparent_interception: found.transparent_interception,
+        contradictory_state: found.contradictory_state,
         controller_socket_removed,
         privacy_scan: privacy_scan.clone(),
         sensitive_payloads_retained: !privacy_scan.leaks.is_empty(),
@@ -775,6 +863,36 @@ pub fn run(options: Options) -> Result<OutsideInSummary, Box<dyn std::error::Err
         &privacy_scan,
     )?;
     Ok(summary)
+}
+
+struct CoordinateFindings {
+    delayed: DelayedRun,
+    continuous: ContinuousCompletionResult,
+    transparent_interception: Option<TransparentInterceptionResult>,
+    contradictory_state: Option<ContradictoryStateResult>,
+}
+
+fn coordinate_circuits(
+    options: &Options,
+    mcp: &mut McpClient,
+) -> Result<CoordinateFindings, Box<dyn std::error::Error>> {
+    let query = mcp.call(
+        "tools/call",
+        json!({"name": "query", "arguments": {"include_windows": false, "desktop": {"type": "live"}}}),
+    )?;
+    write_json(options.evidence_directory.join(CAPABILITY_SNAPSHOT), &query)?;
+
+    let delayed = run_delayed(options, mcp)?;
+    require_stop(mcp)?;
+    let continuous = run_continuous(options, mcp)?;
+    let (transparent_interception, contradictory_state) =
+        run_coordinate_followups(options, mcp, &continuous)?;
+    Ok(CoordinateFindings {
+        delayed,
+        continuous,
+        transparent_interception,
+        contradictory_state,
+    })
 }
 
 fn run_coordinate_followups(
@@ -815,243 +933,240 @@ pub fn run_accessibility(
         control_path.clone(),
         &json!({"sequence": 0, "action": "none"}),
     )?;
-    let mut fixture = start_accessibility_fixture(&options, &state_path, &control_path)?;
-    let initial = wait_for_accessibility_state(&state_path, |_| true)?;
-    thread::sleep(Duration::from_millis(500));
-    let output_id = focused_output()?;
-    write_json(
-        directory.join("niri-topology.json"),
-        &capture_niri_topology()?,
-    )?;
-
-    let fixture_title = initial.title.clone();
-    let observed = observe_accessibility(
-        &mut harness.mcp,
-        &output_id,
-        &fixture_title,
-        &directory,
-        "initial",
-    )?;
-    let (invoke_handle, invoke_action) =
-        accessibility_action(&observed, "Invoke accessibility action")?;
-    let invoke_response = accessibility_act(
-        &mut harness.mcp,
-        &observed,
-        &invoke_handle,
-        json!({"type": "invoke", "action": invoke_action}),
-    )?;
-    write_json(directory.join("invoke-response.json"), &invoke_response)?;
-    let invoked = wait_for_accessibility_state(&state_path, |state| state.invoke_count == 1)?;
-
-    let observed = observe_accessibility(
-        &mut harness.mcp,
-        &output_id,
-        &fixture_title,
-        &directory,
-        "set-text",
-    )?;
-    let entry_handle = accessibility_handle(&observed, "Focus and SetText target")?;
     let entered_text = format!("waldo-accessibility-{:016x}", options.seed);
-    let set_text_response = accessibility_act(
-        &mut harness.mcp,
-        &observed,
-        &entry_handle,
-        json!({"type": "set_text", "text": entered_text.clone()}),
-    )?;
-    write_json(directory.join("set-text-response.json"), &set_text_response)?;
-    let text_set =
-        wait_for_accessibility_state(&state_path, |state| state.entry_text == entered_text)?;
-
-    let observed = observe_accessibility(
-        &mut harness.mcp,
-        &output_id,
-        &fixture_title,
-        &directory,
-        "focus",
-    )?;
-    let entry_handle = accessibility_handle(&observed, "Focus and SetText target")?;
-    let focus_response = accessibility_act(
-        &mut harness.mcp,
-        &observed,
-        &entry_handle,
-        json!({"type": "focus"}),
-    )?;
-    write_json(directory.join("focus-response.json"), &focus_response)?;
-    let focused = read_accessibility_state(&state_path)?;
-    let focus_error = first_receipt_error(&focus_response);
-    let focus_supported =
-        focused.entry_focused && first_receipt_status(&focus_response) == Some("executed".into());
-    let focus_refused = focus_error.as_ref().is_some_and(|error| {
-        error["code"] == "unsupported_capability" && error["retryable"] == false
-    });
-    let (focus_outcome, focus_truthful) = if focus_supported {
-        ("supported_and_focused", true)
-    } else if focus_refused && !focused.entry_focused {
-        ("unsupported_before_mutation", true)
-    } else {
-        ("failed", false)
-    };
-
-    let observed = observe_accessibility(
-        &mut harness.mcp,
-        &output_id,
-        &fixture_title,
-        &directory,
-        "set-value",
-    )?;
-    let value_handle = accessibility_handle(&observed, "SetValue target")?;
-    write_json(
-        control_path.clone(),
-        &json!({"sequence": 1, "action": "refresh_value"}),
-    )?;
-    wait_for_accessibility_state(&state_path, |state| state.spin_generation == 1)?;
-    thread::sleep(Duration::from_millis(200));
-    let set_value_response = accessibility_act(
-        &mut harness.mcp,
-        &observed,
-        &value_handle,
-        json!({"type": "set_value", "value": "37"}),
-    )?;
-    write_json(
-        directory.join("set-value-response.json"),
-        &set_value_response,
-    )?;
-    let valued = wait_for_accessibility_state(&state_path, |state| {
-        (state.spin_value - 37.0).abs() < f64::EPSILON
-    })?;
-
-    let observed = observe_accessibility(
-        &mut harness.mcp,
-        &output_id,
-        &fixture_title,
-        &directory,
-        "select",
-    )?;
-    let selection_handle = accessibility_parent_handle(&observed, "Beta selection")?;
-    let select_response = accessibility_act(
-        &mut harness.mcp,
-        &observed,
-        &selection_handle,
-        json!({"type": "select"}),
-    )?;
-    write_json(directory.join("select-response.json"), &select_response)?;
-    let selected = wait_for_accessibility_state(&state_path, |state| {
-        state.selected_label.as_deref() == Some("Beta selection")
-    })?;
-
-    let observed = observe_accessibility(
-        &mut harness.mcp,
-        &output_id,
-        &fixture_title,
-        &directory,
-        "stale",
-    )?;
-    let stale_handle = accessibility_handle(&observed, "Focus and SetText target")?;
-    write_json(
-        control_path.clone(),
-        &json!({"sequence": 2, "action": "recreate_entry"}),
-    )?;
-    let recreated = wait_for_accessibility_state(&state_path, |state| state.entry_generation == 1)?;
     let refused_text = format!("waldo-stale-refusal-{:016x}", options.seed);
-    let stale_response = accessibility_act(
-        &mut harness.mcp,
-        &observed,
-        &stale_handle,
-        json!({"type": "set_text", "text": refused_text.clone()}),
-    )?;
-    write_json(directory.join("stale-response.json"), &stale_response)?;
-    let after_stale = read_accessibility_state(&state_path)?;
-    let stale_replacement_refused = first_receipt_error(&stale_response)
-        .is_some_and(|error| error["code"] == "stale_accessibility_target")
-        && recreated.entry_text.is_empty()
-        && after_stale.entry_text.is_empty();
+    let payloads = [
+        ("accessibility-entered-text", entered_text.as_bytes()),
+        ("accessibility-refused-text", refused_text.as_bytes()),
+    ];
+    let mut fixture =
+        start_accessibility_fixture(&options, &directory, &state_path, &control_path)?;
+    let checks = AccessibilityCircuit {
+        mcp: &mut harness.mcp,
+        directory: &directory,
+        state_path: &state_path,
+        control_path: &control_path,
+        entered_text: &entered_text,
+        refused_text: &refused_text,
+        payloads: &payloads,
+    }
+    .run();
 
-    write_json(
-        control_path,
-        &json!({"sequence": 3, "action": "open_duplicate"}),
-    )?;
-    let duplicate = wait_for_accessibility_state(&state_path, |state| state.duplicate_open)?;
-    thread::sleep(Duration::from_millis(500));
-    let ambiguous_request = json!({
-        "name": "observe",
-        "arguments": {
-            "source": {"type": "output", "output_id": output_id},
-            "continue_from": null,
-            "include_accessibility": true,
-            "desktop": {"type": "live"}
-        }
-    });
-    let shared_title_limited_accessibility = harness
-        .mcp
-        .call("tools/call", ambiguous_request)
-        .and_then(|response| {
-            record_shared_title_observation(
-                &response,
-                &directory,
-                directory.join("ambiguity-response.json"),
-            )
-        });
-
-    // Finish privacy handling even when the response cannot be decoded.
-    let stop = require_stop(&mut harness.mcp);
+    // Every step below runs whatever became of the checks, and each that
+    // fails is reported beside them.
+    let stop = if checks.is_ok() {
+        require_stop(&mut harness.mcp)
+    } else {
+        stop(&mut harness.mcp).map(drop)
+    };
     let termination = fixture.terminate_checked();
     let shutdown = harness.shutdown();
-    redact_sensitive_evidence(
-        &options.evidence_directory,
-        &[
-            ("accessibility-entered-text", entered_text.as_bytes()),
-            ("accessibility-refused-text", refused_text.as_bytes()),
-        ],
-    )?;
-    let privacy_scan = scan_private_root(
-        &options.evidence_directory,
-        &[
-            ("accessibility-entered-text", entered_text.as_bytes()),
-            ("accessibility-refused-text", refused_text.as_bytes()),
-        ],
-    )?;
-    write_json(
-        options.evidence_directory.join("privacy-scan.json"),
-        &privacy_scan,
-    )?;
-    if !privacy_scan.leaks.is_empty() {
-        return Err("accessibility evidence retained raw or Base64 sensitive text".into());
-    }
-    let shared_title_limited_accessibility = shared_title_limited_accessibility?;
-    stop?;
-    termination?;
+    let privacy = prove_payload_free(&options.evidence_directory, &payloads);
+    let findings = after_checks(checks, "clean-up", || {
+        every_step(&[
+            ("stopping the driving session", failure(&stop)),
+            ("ending the fixture", failure(&termination)),
+            ("ending the circuit", failure(&shutdown)),
+            (
+                "proving the evidence free of entered text",
+                failure(&privacy),
+            ),
+        ])
+    })?;
     let (identity, controller_socket_removed) = shutdown?;
+    let privacy_scan = privacy?;
     let summary = AccessibilitySummary {
         identity,
-        invoke_reached_application: initial.invoke_count == 0 && invoked.invoke_count == 1,
-        set_text_reached_application: text_set.entry_text == entered_text,
-        focus_outcome,
-        focus_truthful,
-        set_value_identity_refresh_reached_application: valued.spin_generation == 1
-            && (valued.spin_value - 37.0).abs() < f64::EPSILON,
-        selection_reached_application: selected.selected_label.as_deref() == Some("Beta selection"),
-        stale_replacement_refused,
-        shared_title_limited_accessibility: duplicate.control_sequence == 3
-            && shared_title_limited_accessibility,
+        findings,
         controller_socket_removed,
         sensitive_payloads_retained: !privacy_scan.leaks.is_empty(),
-        privacy_scan: privacy_scan.clone(),
+        privacy_scan,
     };
     write_json(options.evidence_directory.join("summary.json"), &summary)?;
     Ok(summary)
 }
 
+struct AccessibilityCircuit<'a> {
+    mcp: &'a mut McpClient,
+    directory: &'a Path,
+    state_path: &'a Path,
+    control_path: &'a Path,
+    entered_text: &'a str,
+    refused_text: &'a str,
+    payloads: Payloads<'a>,
+}
+
+impl AccessibilityCircuit<'_> {
+    fn run(&mut self) -> Result<AccessibilityFindings, Box<dyn std::error::Error>> {
+        let initial = wait_for_accessibility_state(self.state_path, |_| true)?;
+        thread::sleep(Duration::from_millis(500));
+        let output_id = focused_output()?;
+        write_json(
+            self.directory.join("niri-topology.json"),
+            &capture_niri_topology()?,
+        )?;
+        let source = json!({"type": "output", "output_id": output_id});
+        let title = initial.title.as_str();
+
+        let observed = self.observe(&source, title, "initial")?;
+        let (element, action) = accessibility_action(&observed, "Invoke accessibility action")?;
+        self.act(
+            &observed,
+            &element,
+            json!({"type": "invoke", "action": action}),
+            "invoke",
+        )?;
+        let invoked = self.wait_for(|state| state.invoke_count == 1)?;
+
+        let observed = self.observe(&source, title, "set-text")?;
+        let element = accessibility_handle(&observed, "Focus and SetText target")?;
+        self.act(
+            &observed,
+            &element,
+            json!({"type": "set_text", "text": self.entered_text}),
+            "set-text",
+        )?;
+        let entered_text = self.entered_text;
+        let text_set = self.wait_for(|state| state.entry_text == entered_text)?;
+
+        let observed = self.observe(&source, title, "focus")?;
+        let element = accessibility_handle(&observed, "Focus and SetText target")?;
+        let response = self.act(&observed, &element, json!({"type": "focus"}), "focus")?;
+        let focused = read_accessibility_state(self.state_path)?;
+        let (focus_outcome, focus_truthful) = focus_verdict(&response, focused.entry_focused);
+
+        let observed = self.observe(&source, title, "set-value")?;
+        let element = accessibility_handle(&observed, "SetValue target")?;
+        self.control(1, "refresh_value")?;
+        self.wait_for(|state| state.spin_generation == 1)?;
+        thread::sleep(Duration::from_millis(200));
+        self.act(
+            &observed,
+            &element,
+            json!({"type": "set_value", "value": "37"}),
+            "set-value",
+        )?;
+        let valued = self.wait_for(|state| (state.spin_value - 37.0).abs() < f64::EPSILON)?;
+
+        let observed = self.observe(&source, title, "select")?;
+        let element = accessibility_parent_handle(&observed, "Beta selection")?;
+        self.act(&observed, &element, json!({"type": "select"}), "select")?;
+        let selected =
+            self.wait_for(|state| state.selected_label.as_deref() == Some("Beta selection"))?;
+
+        let observed = self.observe(&source, title, "stale")?;
+        let element = accessibility_handle(&observed, "Focus and SetText target")?;
+        self.control(2, "recreate_entry")?;
+        let recreated = self.wait_for(|state| state.entry_generation == 1)?;
+        let response = self.act(
+            &observed,
+            &element,
+            json!({"type": "set_text", "text": self.refused_text}),
+            "stale",
+        )?;
+        let after_stale = read_accessibility_state(self.state_path)?;
+        let stale_replacement_refused = first_receipt_error(&response)
+            .is_some_and(|error| error["code"] == "stale_accessibility_target")
+            && recreated.entry_text.is_empty()
+            && after_stale.entry_text.is_empty();
+
+        self.control(3, "open_duplicate")?;
+        let duplicate = self.wait_for(|state| state.duplicate_open)?;
+        thread::sleep(Duration::from_millis(500));
+        let response = self
+            .mcp
+            .call("tools/call", observe_arguments(&source, true))?;
+        let shared_title_limited =
+            record_shared_title_observation(&response, self.directory, self.payloads)?;
+
+        Ok(AccessibilityFindings {
+            invoke_reached_application: initial.invoke_count == 0 && invoked.invoke_count == 1,
+            set_text_reached_application: text_set.entry_text == entered_text,
+            focus_outcome,
+            focus_truthful,
+            set_value_identity_refresh_reached_application: valued.spin_generation == 1
+                && (valued.spin_value - 37.0).abs() < f64::EPSILON,
+            selection_reached_application: selected.selected_label.as_deref()
+                == Some("Beta selection"),
+            stale_replacement_refused,
+            shared_title_limited_accessibility: duplicate.control_sequence == 3
+                && shared_title_limited,
+        })
+    }
+
+    fn observe(
+        &mut self,
+        source: &Value,
+        title: &str,
+        label: &str,
+    ) -> Result<ToolObservation, Box<dyn std::error::Error>> {
+        focus_niri_window(title)?;
+        thread::sleep(Duration::from_millis(100));
+        observe_request(self.mcp, source, self.directory, label, true, self.payloads)
+    }
+
+    /// Performs `operation` on `element` and saves the reply under `label`.
+    fn act(
+        &mut self,
+        observation: &ToolObservation,
+        element: &str,
+        operation: Value,
+        label: &str,
+    ) -> Result<Value, Box<dyn std::error::Error>> {
+        let response = accessibility_act(self.mcp, observation, element, operation)?;
+        write_payload_free_response(
+            self.directory.join(format!("{label}-response.json")),
+            &response,
+            self.payloads,
+        )?;
+        Ok(response)
+    }
+
+    fn control(&self, sequence: u64, action: &str) -> Result<(), Box<dyn std::error::Error>> {
+        write_json(
+            self.control_path.to_owned(),
+            &json!({"sequence": sequence, "action": action}),
+        )
+    }
+
+    fn wait_for(
+        &self,
+        predicate: impl Fn(&AccessibilityFixtureState) -> bool,
+    ) -> Result<AccessibilityFixtureState, Box<dyn std::error::Error>> {
+        wait_for_accessibility_state(self.state_path, predicate)
+    }
+}
+
+/// Whether Focus either focused the entry and said so, or was refused before
+/// it changed anything.
+fn focus_verdict(response: &Value, entry_focused: bool) -> (&'static str, bool) {
+    let executed = first_receipt_status(response).as_deref() == Some("executed");
+    let refused = first_receipt_error(response).is_some_and(|error| {
+        error["code"] == "unsupported_capability" && error["retryable"] == false
+    });
+    if entry_focused && executed {
+        ("supported_and_focused", true)
+    } else if refused && !entry_focused {
+        ("unsupported_before_mutation", true)
+    } else {
+        ("failed", false)
+    }
+}
+
 fn record_shared_title_observation(
     response: &Value,
     directory: &Path,
-    response_path: PathBuf,
+    payloads: Payloads,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     if !tool_succeeded(response, "observed") {
-        write_json(response_path, response)?;
+        write_payload_free_response(
+            directory.join("ambiguity-response.json"),
+            response,
+            payloads,
+        )?;
         return Ok(false);
     }
-    let observation = parse_observation(response, directory, "ambiguity")?;
-    write_redacted_response(response_path, response)?;
+    let observation = retain_observation(directory, "ambiguity", response, payloads)?;
     let structured = &response["result"]["structuredContent"]["observation"];
     Ok(shared_title_is_limited(
         &observation.accessibility,
@@ -1121,8 +1236,7 @@ fn run_delayed(
     });
     write_json(directory.join("observe-request.json"), &observe_request)?;
     let observed_response = mcp.call("tools/call", observe_request)?;
-    let observed = parse_observation(&observed_response, &directory, "observe")?;
-    write_redacted_response(directory.join("observe-response.json"), &observed_response)?;
+    let observed = retain_observation(&directory, "observe", &observed_response, &[])?;
 
     let grid = TargetGrid::generate(
         FixtureRect {
@@ -1179,8 +1293,7 @@ fn run_delayed(
         .call_with_timeout("tools/call", act_request, Duration::from_secs(30))?
         .ok_or("delayed completion Act exceeded the 30-second verifier limit")?;
     let response_ns = unix_ns()?;
-    let acted = parse_observation(&acted_response, &directory, "act")?;
-    write_redacted_response(directory.join("act-response.json"), &acted_response)?;
+    let acted = retain_observation(&directory, "act", &acted_response, &[])?;
     let response_state = read_state(&state_path)?;
     let changed = wait_for_state(&state_path, |state| state.phase >= 1)?;
     let later_request = json!({
@@ -1193,11 +1306,7 @@ fn run_delayed(
         }
     });
     let later_response = mcp.call("tools/call", later_request)?;
-    let later = parse_observation(&later_response, &directory, "later-observe")?;
-    write_redacted_response(
-        directory.join("later-observe-response.json"),
-        &later_response,
-    )?;
+    let later = retain_observation(&directory, "later-observe", &later_response, &[])?;
 
     let release = wait_for_release(&events_path)?;
     let expected_x =
@@ -1323,8 +1432,7 @@ fn run_continuous(
         }
     });
     let observed_response = mcp.call("tools/call", observe_request)?;
-    let observed = parse_observation(&observed_response, &directory, "observe")?;
-    write_redacted_response(directory.join("observe-response.json"), &observed_response)?;
+    let observed = retain_observation(&directory, "observe", &observed_response, &[])?;
     let target = Point {
         x: observed.model_pixels.width / 2,
         y: observed.model_pixels.height / 2,
@@ -1382,8 +1490,7 @@ fn run_continuous(
             stop_completed_within_limit: stop,
         });
     };
-    parse_observation(&acted_response, &directory, "act")?;
-    write_redacted_response(directory.join("act-response.json"), &acted_response)?;
+    retain_observation(&directory, "act", &acted_response, &[])?;
     let at_response = wait_for_state(&state_path, |state| state.click_count >= 1)?;
     thread::sleep(Duration::from_millis(350));
     let after_probe = read_state(&state_path)?;
@@ -1445,8 +1552,7 @@ fn run_transparent_interception(
     });
     write_json(directory.join("observe-request.json"), &observe_request)?;
     let observed_response = mcp.call("tools/call", observe_request)?;
-    let observed = parse_observation(&observed_response, &directory, "observe")?;
-    write_redacted_response(directory.join("observe-response.json"), &observed_response)?;
+    let observed = retain_observation(&directory, "observe", &observed_response, &[])?;
     let target = Point {
         x: observed.model_pixels.width / 2,
         y: observed.model_pixels.height / 2,
@@ -1495,8 +1601,7 @@ fn run_transparent_interception(
             service_healthy_after_stop: healthy,
         });
     };
-    parse_observation(&acted_response, &directory, "act")?;
-    write_redacted_response(directory.join("act-response.json"), &acted_response)?;
+    retain_observation(&directory, "act", &acted_response, &[])?;
     let state = wait_for_state(&state_path, |state| state.interceptor_count >= 1)?;
     let receipt_status = first_receipt_status(&acted_response);
     let application_outcome = result_text(&acted_response, "application_outcome");
@@ -1533,7 +1638,7 @@ fn run_contradictory_state(
     let state_path = directory.join("fixture-state.json");
     let events_path = directory.join("fixture-events.jsonl");
     let mut fixture = start_fixture(options, "contradictory", &state_path, &events_path)?;
-    let fixture_pid = fixture.0.id();
+    let fixture_pid = fixture.child.id();
     wait_for_state(&state_path, |state| state.click_count == 0)?;
     thread::sleep(Duration::from_millis(500));
     let output_id = focused_output()?;
@@ -1553,8 +1658,7 @@ fn run_contradictory_state(
     });
     write_json(directory.join("observe-request.json"), &observe_request)?;
     let observed_response = mcp.call("tools/call", observe_request)?;
-    let observed = parse_observation(&observed_response, &directory, "observe")?;
-    write_redacted_response(directory.join("observe-response.json"), &observed_response)?;
+    let observed = retain_observation(&directory, "observe", &observed_response, &[])?;
     let target = Point {
         x: observed.model_pixels.width / 2,
         y: observed.model_pixels.height / 2,
@@ -1604,8 +1708,7 @@ fn run_contradictory_state(
             stop_completed_within_limit: stop,
         });
     };
-    parse_observation(&acted_response, &directory, "act")?;
-    write_redacted_response(directory.join("act-response.json"), &acted_response)?;
+    retain_observation(&directory, "act", &acted_response, &[])?;
     let state = wait_for_state(&state_path, |state| {
         state.click_count >= 1 && state.phase >= 1
     })?;
@@ -1710,24 +1813,57 @@ pub(crate) fn tool_succeeded(response: &Value, expected_type: &str) -> bool {
 /// does not succeed, since a later circuit would start on an uncancelled
 /// batch.
 pub(crate) fn require_stop(mcp: &mut McpClient) -> Result<(), Box<dyn std::error::Error>> {
+    require_released_session(&stop(mcp)?)
+}
+
+fn stop(mcp: &mut McpClient) -> Result<StopResult, Box<dyn std::error::Error>> {
     let response = mcp.call("tools/call", json!({"name": "stop", "arguments": {}}))?;
-    check_stop_response(&response)
+    confirmed_stop(&response)
+}
+
+/// Returns what `checks` found. Where they failed, stops the driving session
+/// first, so that work they left unfinished does not run on into what
+/// follows; they may have failed before a session began, so none need have
+/// been released.
+pub(crate) fn stop_after_failure<T>(
+    checks: Result<T, Box<dyn std::error::Error>>,
+    mcp: &mut McpClient,
+) -> Result<T, Box<dyn std::error::Error>> {
+    if checks.is_ok() {
+        return checks;
+    }
+    after_checks(checks, "stopping what was left unfinished", || {
+        stop(mcp).map(drop)
+    })
 }
 
 pub(crate) fn check_stop_response(response: &Value) -> Result<(), Box<dyn std::error::Error>> {
-    if !tool_succeeded(response, "stopped") {
-        return Err(format!("Stop was refused or returned an unexpected reply: {response}").into());
-    }
-    let stop: waldo_protocol::StopResult =
-        waldo_protocol::StopResult::deserialize(&response["result"]["structuredContent"]["result"])
-            .map_err(|error| format!("Stop returned an invalid cleanup result: {error}"))?;
-    if let Some(limitation) = stop.cleanup_limitation {
-        return Err(format!("Stop could not confirm session cleanup: {limitation}").into());
-    }
+    require_released_session(&confirmed_stop(response)?)
+}
+
+fn require_released_session(stop: &StopResult) -> Result<(), Box<dyn std::error::Error>> {
     if stop.released_sessions.is_empty() {
         return Err("Stop did not release a driving session".into());
     }
     Ok(())
+}
+
+/// What a Stop that cleaned up reports.
+fn confirmed_stop(response: &Value) -> Result<StopResult, Box<dyn std::error::Error>> {
+    let structured = &response["result"]["structuredContent"];
+    // The MCP server marks a Stop that left something behind as a tool
+    // error, so what it left is looked for before the reply is judged.
+    if response.get("error").is_none()
+        && structured["type"] == "stopped"
+        && let Some(limitation) = structured["result"]["cleanup_limitation"].as_str()
+    {
+        return Err(format!("Stop could not confirm session cleanup: {limitation}").into());
+    }
+    if !tool_succeeded(response, "stopped") {
+        return Err(format!("Stop was refused or returned an unexpected reply: {response}").into());
+    }
+    StopResult::deserialize(&structured["result"])
+        .map_err(|error| format!("Stop returned an invalid cleanup result: {error}").into())
 }
 
 fn start_fixture(
@@ -1736,41 +1872,55 @@ fn start_fixture(
     state: &Path,
     events: &Path,
 ) -> Result<ChildGuard, Box<dyn std::error::Error>> {
-    Ok(ChildGuard(
-        Command::new(&options.python)
-            .arg(&options.fixture)
-            .args(["--events", events.to_str().ok_or("non-UTF-8 events path")?])
-            .args(["--ready", state.to_str().ok_or("non-UTF-8 state path")?])
-            .args(["--seed", &options.seed.to_string()])
-            .args(["--scenario", scenario])
-            .args(
-                (scenario == "delayed")
-                    .then_some(["--delay-ms", "2500"])
-                    .into_iter()
-                    .flatten(),
-            )
-            .stderr(Stdio::inherit())
-            .spawn()?,
-    ))
+    let directory = state.parent().ok_or("fixture state path has no parent")?;
+    let mut command = legacy_fixture_command(options, directory)?;
+    command
+        .args(["--events", events.to_str().ok_or("non-UTF-8 events path")?])
+        .args(["--ready", state.to_str().ok_or("non-UTF-8 state path")?])
+        .args(["--scenario", scenario]);
+    if scenario == "delayed" {
+        command.args(["--delay-ms", "2500"]);
+    }
+    Ok(ChildGuard::spawn_group(&mut command)?)
 }
 
 fn start_accessibility_fixture(
     options: &Options,
+    evidence: &Path,
     state: &Path,
     control: &Path,
 ) -> Result<ChildGuard, Box<dyn std::error::Error>> {
-    Ok(ChildGuard(
-        Command::new(&options.python)
-            .arg(&options.fixture)
-            .args(["--state", state.to_str().ok_or("non-UTF-8 state path")?])
-            .args([
-                "--control",
-                control.to_str().ok_or("non-UTF-8 control path")?,
-            ])
-            .args(["--seed", &options.seed.to_string()])
-            .stderr(Stdio::inherit())
-            .spawn()?,
-    ))
+    let mut command = legacy_fixture_command(options, evidence)?;
+    command
+        .args(["--state", state.to_str().ok_or("non-UTF-8 state path")?])
+        .args([
+            "--control",
+            control.to_str().ok_or("non-UTF-8 control path")?,
+        ]);
+    Ok(ChildGuard::spawn_group(&mut command)?)
+}
+
+/// The command running a circuit's own fixture, its diagnostics kept in
+/// `evidence` rather than mixed with the command's output. Each circuit adds
+/// the paths its fixture writes to.
+pub(crate) fn legacy_fixture_command(
+    options: &Options,
+    evidence: &Path,
+) -> Result<Command, Box<dyn std::error::Error>> {
+    let path = evidence.join("fixture-output.log");
+    let log = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|error| format!("cannot create {}: {error}", path.display()))?;
+    let mut command = Command::new(&options.python);
+    in_english(&mut command)
+        .arg(&options.fixture)
+        .args(["--seed", &options.seed.to_string()])
+        .stdout(Stdio::null())
+        .stderr(log);
+    Ok(command)
 }
 
 pub(crate) fn observe_accessibility(
@@ -1838,15 +1988,7 @@ pub(crate) fn observe_accessibility_transient(
     let response = mcp
         .call_with_timeout(
             "tools/call",
-            json!({
-                "name": "observe",
-                "arguments": {
-                    "source": {"type": "output", "output_id": output_id},
-                    "continue_from": null,
-                    "include_accessibility": true,
-                    "desktop": {"type": "live"}
-                }
-            }),
+            observe_arguments(&json!({"type": "output", "output_id": output_id}), true),
             Duration::from_secs(30),
         )?
         .ok_or("transient accessibility Observe exceeded the 30-second verifier limit")?;
@@ -1881,15 +2023,20 @@ fn observe_source(
 ) -> Result<ToolObservation, Box<dyn std::error::Error>> {
     focus_niri_window(fixture_title)?;
     thread::sleep(Duration::from_millis(100));
-    let request = json!({
-        "name": "observe",
-        "arguments": {
-            "source": source,
-            "continue_from": null,
-            "include_accessibility": include_accessibility,
-            "desktop": {"type": "live"}
-        }
-    });
+    observe_request(mcp, &source, directory, label, include_accessibility, &[])
+}
+
+/// Observes `source` and keeps the request and the reply under `label`, with
+/// `payloads` taken out of the reply.
+fn observe_request(
+    mcp: &mut McpClient,
+    source: &Value,
+    directory: &Path,
+    label: &str,
+    include_accessibility: bool,
+    payloads: Payloads,
+) -> Result<ToolObservation, Box<dyn std::error::Error>> {
+    let request = observe_arguments(source, include_accessibility);
     write_json(
         directory.join(format!("{label}-observe-request.json")),
         &request,
@@ -1903,19 +2050,35 @@ fn observe_source(
                 "Observe exceeded the 30-second verifier limit"
             }
         })?;
-    retain_observe_reply(directory, label, &response)
+    retain_observation(directory, &format!("{label}-observe"), &response, payloads)
 }
 
-fn retain_observe_reply(
+fn observe_arguments(source: &Value, include_accessibility: bool) -> Value {
+    json!({
+        "name": "observe",
+        "arguments": {
+            "source": source,
+            "continue_from": null,
+            "include_accessibility": include_accessibility,
+            "desktop": {"type": "live"}
+        }
+    })
+}
+
+/// Saves a reply as `<label>-response.json`, then reads its observation, so
+/// a reply that cannot be read is kept too.
+fn retain_observation(
     directory: &Path,
     label: &str,
     response: &Value,
+    payloads: Payloads,
 ) -> Result<ToolObservation, Box<dyn std::error::Error>> {
-    write_redacted_response(
-        directory.join(format!("{label}-observe-response.json")),
+    write_payload_free_response(
+        directory.join(format!("{label}-response.json")),
         response,
+        payloads,
     )?;
-    parse_observation(response, directory, &format!("{label}-observe"))
+    parse_observation(response, directory, label)
 }
 
 pub(crate) fn focus_niri_window(title: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -2204,6 +2367,16 @@ pub(crate) fn write_redacted_response(
     path: PathBuf,
     response: &Value,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    write_payload_free_response(path, response, &[])
+}
+
+/// Saves a reply with its images replaced by their digests and `payloads` by
+/// their labels. Neither is ever written.
+fn write_payload_free_response(
+    path: PathBuf,
+    response: &Value,
+    payloads: Payloads,
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut redacted = response.clone();
     if let Some(content) = redacted["result"]["content"].as_array_mut() {
         for item in content {
@@ -2226,6 +2399,7 @@ pub(crate) fn write_redacted_response(
             }
         }
     }
+    redact_value(&mut redacted, payloads);
     write_json(path, &redacted)
 }
 
@@ -2462,7 +2636,6 @@ pub(crate) fn write_json(
     path: PathBuf,
     value: &impl Serialize,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    crate::private_json::check_destination(&path)?;
     let parent = path
         .parent()
         .ok_or_else(|| format!("{} has no parent", path.display()))?;
@@ -2470,33 +2643,19 @@ pub(crate) fn write_json(
     crate::private_json::write(path, value)
 }
 
-fn redact_sensitive_evidence(
+/// Scans retained evidence for `payloads`, records what the scan found, and
+/// fails where any of them is in it.
+fn prove_payload_free(
     directory: &Path,
-    payloads: &[(&str, &[u8])],
-) -> Result<(), Box<dyn std::error::Error>> {
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let path = entry.path();
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
-            return Err(format!(
-                "sensitive-evidence redaction refuses symbolic link {}",
-                path.display()
-            )
-            .into());
-        }
-        if file_type.is_dir() {
-            redact_sensitive_evidence(&path, payloads)?;
-            continue;
-        }
-        if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
-            continue;
-        }
-        let mut value: Value = serde_json::from_slice(&fs::read(&path)?)?;
-        if redact_value(&mut value, payloads) {
-            write_json(path, &value)?;
-        }
-    }
+    payloads: Payloads,
+) -> Result<PrivacyScan, Box<dyn std::error::Error>> {
+    let scan = scan_private_root(directory, payloads)?;
+    write_json(directory.join("privacy-scan.json"), &scan)?;
+    let retained = |label: &str, encoding: &str| {
+        scan.leaks
+            .iter()
+            .any(|leak| leak.label == label && leak.encoding == encoding)
+    };
     let manifest = payloads
         .iter()
         .map(|(label, payload)| {
@@ -2504,50 +2663,50 @@ fn redact_sensitive_evidence(
                 "label": label,
                 "length": payload.len(),
                 "sha256": crate::digest::sha256_bytes(payload)?,
-                "raw_retained": false,
-                "base64_retained": false
+                "raw_retained": retained(label, "raw"),
+                "base64_retained": retained(label, "base64")
             }))
         })
         .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
-    write_json(directory.join("redaction-manifest.json"), &manifest)
+    write_json(directory.join("redaction-manifest.json"), &manifest)?;
+    if scan.leaks.is_empty() {
+        return Ok(scan);
+    }
+    let places = scan
+        .leaks
+        .iter()
+        .map(|leak| format!("{} in {}", leak.label, leak.location))
+        .collect::<Vec<_>>();
+    Err(format!(
+        "evidence kept what was to be redacted: {}",
+        places.join(", ")
+    )
+    .into())
 }
 
-fn redact_value(value: &mut Value, payloads: &[(&str, &[u8])]) -> bool {
+/// Replaces each payload, as it is or in Base64, with its label.
+pub(crate) fn redact_value(value: &mut Value, payloads: Payloads) {
     match value {
         Value::Array(values) => {
-            let mut changed = false;
             for value in values {
-                changed |= redact_value(value, payloads);
+                redact_value(value, payloads);
             }
-            changed
         }
         Value::Object(object) => {
-            let mut changed = false;
             for value in object.values_mut() {
-                changed |= redact_value(value, payloads);
+                redact_value(value, payloads);
             }
-            changed
         }
         Value::String(text) => {
-            let mut changed = false;
             for (label, payload) in payloads {
-                let Ok(raw) = std::str::from_utf8(payload) else {
-                    continue;
-                };
                 let replacement = format!("<redacted:{label}>");
-                if text.contains(raw) {
+                if let Ok(raw) = std::str::from_utf8(payload) {
                     *text = text.replace(raw, &replacement);
-                    changed = true;
                 }
-                let encoded = BASE64.encode(payload);
-                if text.contains(&encoded) {
-                    *text = text.replace(&encoded, &replacement);
-                    changed = true;
-                }
+                *text = text.replace(&BASE64.encode(payload), &replacement);
             }
-            changed
         }
-        _ => false,
+        _ => {}
     }
 }
 
@@ -2568,13 +2727,14 @@ mod tests {
 
     use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
     use image::{DynamicImage, Rgba, RgbaImage};
-    use waldo_verification::{FixtureRect, PrivateRoot, TargetGrid, scan_private_root};
+    use waldo_verification::{FixtureRect, PrivateRoot, TargetGrid};
 
     use super::{
         FloatPoint, PixelSize, ToolObservation, accessibility_handle_with_role, model_to_logical,
-        prepare_evidence_directory, redact_sensitive_evidence, release_from_complete_jsonl,
-        rgb_near, select_target, unix_ns, wait_for_release, write_json,
+        prepare_evidence_directory, release_from_complete_jsonl, rgb_near, select_target, unix_ns,
+        wait_for_release,
     };
+    use crate::scripted_peer::{ScriptedPeer, stopped_reply};
 
     fn temporary_path(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
@@ -2582,6 +2742,10 @@ mod tests {
             std::process::id(),
             unix_ns().unwrap()
         ))
+    }
+
+    fn read_value(path: &std::path::Path) -> serde_json::Value {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
     }
 
     #[test]
@@ -2632,7 +2796,10 @@ mod tests {
                     "model_image_pixels": {"width": 1, "height": 1}
                 }
             }},
-            "content": [{"type": "image", "data": BASE64.encode(png.into_inner())}]
+            "content": [{
+                "type": "image", "mimeType": "image/png",
+                "data": BASE64.encode(png.into_inner())
+            }]
         }});
         let parse =
             |response: &serde_json::Value| super::parse_observation(response, root.path(), "test");
@@ -2676,37 +2843,38 @@ mod tests {
                 "error": {"code": "geometry_changed", "message": "target moved", "retryable": true}
             }
         }});
-        let error = super::retain_observe_reply(root.path(), "initial", &reply)
-            .err()
-            .expect("the Observe was refused");
+        let mut peer = ScriptedPeer::answering(root.path(), std::slice::from_ref(&reply));
+        let error = super::observe_request(
+            &mut peer.mcp,
+            &serde_json::json!({"type": "output", "output_id": "TEST-1"}),
+            root.path(),
+            "initial",
+            false,
+            &[],
+        )
+        .err()
+        .expect("the Observe was refused");
+        assert_eq!(peer.calls(), ["observe"]);
         assert!(error.to_string().contains("geometry_changed"), "{error}");
-        let saved = fs::read(root.path().join("initial-observe-response.json")).unwrap();
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&saved).unwrap(),
-            reply
-        );
+        let mut saved = read_value(&root.path().join("initial-observe-response.json"));
+        saved.as_object_mut().unwrap().remove("id");
+        assert_eq!(saved, reply);
     }
 
     #[test]
     fn recorded_stop_requires_a_released_session_and_confirmed_cleanup() {
         use serde_json::json;
-        use std::process::{Command, Stdio};
-        use std::sync::mpsc;
 
-        let stopped = json!({
-            "id": 1,
-            "result": {"structuredContent": {"type": "stopped", "result": {
-                "released_sessions": [waldo_protocol::ReleasedSession {
-                    desktop_id: waldo_protocol::DesktopId::from_index(0).unwrap(),
-                    driving_session: waldo_protocol::DrivingSessionId::new(1),
-                }]
-            }}}
-        });
+        let stopped = stopped_reply();
         let mut refused = stopped.clone();
         refused["result"]["isError"] = json!(true);
         let mut wrong_flag = stopped.clone();
         wrong_flag["result"]["isError"] = json!("false");
+        let mut other_reply = stopped.clone();
+        other_reply["result"]["structuredContent"]["type"] = json!("queried");
+        // The MCP server marks a Stop that left something behind as an error.
         let mut limited = stopped.clone();
+        limited["result"]["isError"] = json!(true);
         limited["result"]["structuredContent"]["result"]["cleanup_limitation"] =
             json!("clipboard was not restored");
         let mut empty = stopped.clone();
@@ -2721,7 +2889,11 @@ mod tests {
             (stopped, None),
             (refused, Some("Stop was refused")),
             (wrong_flag, Some("Stop was refused")),
-            (limited, Some("clipboard was not restored")),
+            (other_reply, Some("Stop was refused")),
+            (
+                limited,
+                Some("Stop could not confirm session cleanup: clipboard was not restored"),
+            ),
             (empty, Some("did not release a driving session")),
             (missing, Some("invalid cleanup result")),
             (rpc_error, Some("Stop was refused")),
@@ -2729,24 +2901,10 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            let mut child = Command::new("cat")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .spawn()
-                .unwrap();
-            let input = child.stdin.take().unwrap();
-            let (tx, output) = mpsc::channel();
-            tx.send(super::ReaderMessage::Response(reply, Instant::now()))
-                .unwrap();
-            let mut mcp = super::McpClient {
-                child: super::ChildGuard(child),
-                input,
-                output,
-                deferred: Default::default(),
-                next_id: 1,
-            };
             let directory = root.create_directory(index.to_string()).unwrap();
-            let stopped = super::stop_and_record(&mut mcp, &directory).unwrap();
+            let mut peer = ScriptedPeer::answering(&directory, &[reply]);
+            let stopped = super::stop_and_record(&mut peer.mcp, &directory).unwrap();
+            assert_eq!(peer.calls(), ["stop"]);
             assert_eq!(stopped, error.is_none());
             assert!(directory.join("stop-response.json").is_file());
             if let Some(error) = error {
@@ -2765,21 +2923,136 @@ mod tests {
                     later_image_digest_changed: Some(true),
                     stop_completed_within_limit: stopped,
                 };
-                let options = super::Options {
-                    evidence_directory: directory.clone(),
-                    waldod: directory.join("missing-waldod"),
-                    mcp: directory.join("missing-mcp"),
-                    fixture: directory.join("missing-fixture"),
-                    python: directory.join("missing-python"),
-                    seed: 0,
-                };
-                let following =
-                    super::run_coordinate_followups(&options, &mut mcp, &continuous).unwrap();
+                let following = super::run_coordinate_followups(
+                    &options(&directory),
+                    &mut peer.mcp,
+                    &continuous,
+                )
+                .unwrap();
                 assert!(following.0.is_none() && following.1.is_none());
                 assert!(!directory.join("transparent-interception").exists());
             }
         }
     }
+
+    fn options(directory: &std::path::Path) -> super::Options {
+        super::Options {
+            evidence_directory: directory.to_path_buf(),
+            waldod: directory.join("missing-waldod"),
+            mcp: directory.join("missing-mcp"),
+            fixture: directory.join("missing-fixture"),
+            python: directory.join("missing-python"),
+            seed: 0,
+        }
+    }
+
+    #[test]
+    fn a_failed_check_stops_unfinished_work_and_a_passed_one_does_not() {
+        let root = PrivateRoot::create_scratch("stop-after-failure").unwrap();
+        let passed = root.create_directory("passed").unwrap();
+        let mut peer = ScriptedPeer::answering(&passed, &[stopped_reply()]);
+        assert_eq!(super::stop_after_failure(Ok(7), &mut peer.mcp).unwrap(), 7);
+        assert!(peer.calls().is_empty());
+
+        // The check may have failed before anything was driven.
+        let mut nothing_released = stopped_reply();
+        nothing_released["result"]["structuredContent"]["result"]["released_sessions"] =
+            serde_json::json!([]);
+        let mut left_behind = stopped_reply();
+        left_behind["result"]["isError"] = serde_json::json!(true);
+        left_behind["result"]["structuredContent"]["result"]["cleanup_limitation"] =
+            serde_json::json!("a key may still be held");
+        for (name, reply, expected) in [
+            ("nothing", nothing_released, "the check failed"),
+            (
+                "left-behind",
+                left_behind,
+                "the check failed; stopping what was left unfinished also failed: \
+                 Stop could not confirm session cleanup: a key may still be held",
+            ),
+        ] {
+            let directory = root.create_directory(name).unwrap();
+            let mut peer = ScriptedPeer::answering(&directory, &[reply]);
+            let error =
+                super::stop_after_failure::<()>(Err("the check failed".into()), &mut peer.mcp)
+                    .unwrap_err();
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(peer.calls(), ["stop"]);
+        }
+    }
+
+    #[test]
+    fn a_reply_is_timed_as_it_arrives_and_not_as_it_is_taken() {
+        let root = PrivateRoot::create_scratch("reply-time").unwrap();
+        let mut peer = ScriptedPeer::answering(root.path(), &[stopped_reply()]);
+        let id = peer
+            .mcp
+            .send("tools/call", serde_json::json!({"name": "stop"}))
+            .unwrap();
+        thread::sleep(Duration::from_millis(600));
+        let taken_from = Instant::now();
+        let (_, received_at) = peer
+            .mcp
+            .receive_timed(id, Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        // A machine slow enough to deliver it only now shows nothing.
+        assert!(
+            received_at < taken_from,
+            "the reply was stamped when it was taken"
+        );
+    }
+
+    #[test]
+    fn every_failed_clean_up_step_is_reported() {
+        super::every_step(&[("first", None), ("second", None)]).unwrap();
+        let error = super::every_step(&[
+            ("stopping", Some("timed out".into())),
+            ("ending the fixture", None),
+            ("removing files", Some("denied".into())),
+        ])
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "stopping: timed out; removing files: denied"
+        );
+    }
+
+    #[test]
+    fn the_controllers_socket_goes_where_its_path_fits() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let scratch = PrivateRoot::create_scratch("socket-path").unwrap();
+        let long = scratch.create_directory("x".repeat(120)).unwrap();
+        let short = PathBuf::from("/tmp");
+        let runtime = super::runtime_root(&[long.clone(), short.clone()]).unwrap();
+        assert_eq!(runtime.path().parent(), Some(short.as_path()));
+        let socket = runtime.path().join(super::SOCKET_NAME);
+        assert!(socket.as_os_str().as_bytes().len() <= 107);
+        assert_eq!(fs::read_dir(&long).unwrap().count(), 0);
+
+        let error = super::runtime_root(std::slice::from_ref(&long))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("set TMPDIR"), "{error}");
+        assert!(error.contains(&*long.to_string_lossy()), "{error}");
+    }
+
+    #[test]
+    fn an_idle_session_outlasts_the_circuits() {
+        let command = super::controller_command(
+            std::path::Path::new("waldod"),
+            std::path::Path::new("/run/waldo/controller.sock"),
+        )
+        .unwrap();
+        let seconds: u64 = command
+            .get_envs()
+            .find(|(name, _)| *name == "WALDO_LEASE_IDLE_TIMEOUT_SECONDS")
+            .and_then(|(_, value)| value?.to_str()?.parse().ok())
+            .unwrap();
+        assert!(seconds >= 3600);
+    }
+
     #[test]
     fn selected_seeded_target_stays_well_inside_its_expected_cell() {
         let grid = TargetGrid::generate(
@@ -2949,29 +3222,46 @@ mod tests {
     }
 
     #[test]
-    fn accessibility_payloads_are_redacted_before_the_privacy_scan() {
-        let path = temporary_path("accessibility-redaction");
-        let root = PrivateRoot::create_retained(&path).unwrap();
+    fn a_shared_title_reply_that_cannot_be_read_is_kept_without_entered_text() {
+        let root = PrivateRoot::create_scratch("shared-title-redaction").unwrap();
         let payload = b"sensitive entered text";
-        write_json(
-            path.join("response.json"),
-            &serde_json::json!({
-                "raw": "sensitive entered text",
-                "base64": BASE64.encode(payload)
-            }),
-        )
-        .unwrap();
+        let payloads: super::Payloads = &[("entered-text", payload)];
+        // An observation with nothing in it but what was entered.
+        let reply = serde_json::json!({"result": {
+            "isError": false,
+            "content": [{"type": "text", "text": "saw sensitive entered text"}],
+            "structuredContent": {"type": "observed", "observation": {
+                "accessibility": [{"text": BASE64.encode(payload)}]
+            }}
+        }});
 
-        redact_sensitive_evidence(&path, &[("entered-text", payload)]).unwrap();
+        assert!(super::record_shared_title_observation(&reply, root.path(), payloads).is_err());
 
-        assert!(
-            scan_private_root(&path, &[("entered-text", payload)])
-                .unwrap()
-                .leaks
-                .is_empty()
-        );
-        drop(root);
-        fs::remove_dir_all(path).unwrap();
+        let saved = fs::read_to_string(root.path().join("ambiguity-response.json")).unwrap();
+        assert_eq!(saved.matches("<redacted:entered-text>").count(), 2);
+        let scan = super::prove_payload_free(root.path(), payloads).unwrap();
+        assert!(scan.leaks.is_empty());
+        let manifest = read_value(&root.path().join("redaction-manifest.json"));
+        assert_eq!(manifest[0]["raw_retained"], false);
+        assert_eq!(manifest[0]["base64_retained"], false);
+    }
+
+    #[test]
+    fn evidence_that_kept_a_payload_is_refused_and_named() {
+        let root = PrivateRoot::create_scratch("retained-payload").unwrap();
+        let payload = b"sensitive entered text";
+        root.write_json("kept.json", &"sensitive entered text")
+            .unwrap();
+
+        let error = super::prove_payload_free(root.path(), &[("entered-text", payload)])
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("entered-text in kept.json"), "{error}");
+        let manifest = read_value(&root.path().join("redaction-manifest.json"));
+        assert_eq!(manifest[0]["raw_retained"], true);
+        assert_eq!(manifest[0]["base64_retained"], false);
+        assert!(root.path().join("privacy-scan.json").is_file());
     }
 
     #[test]

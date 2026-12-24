@@ -1,7 +1,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -11,7 +11,8 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::{
-    outside_in::ChildGuard,
+    outside_in::after_checks,
+    owned_process::{ChildGuard, process_stat},
     toolkit_fixtures::{FixtureSpec, SPECS},
 };
 use waldo_verification::{
@@ -23,8 +24,10 @@ use waldo_verification::{
 };
 
 const FIXTURE_RELEASE: &str = "interaction-fixtures-v1";
-const CAMPAIGN_BLOCKER: &str =
+const CAMPAIGN_NOT_RUN: &str =
     "fixture admission is complete, but the final action campaign has not run";
+const CAMPAIGN_RECORDS_ACTIONS: &str = "this record covers fixture admission only; coverage.json \
+                                        in the campaign's evidence says which actions ran";
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -34,6 +37,19 @@ pub struct Options {
     pub electron: PathBuf,
     pub seed: u64,
     pub probe_only: bool,
+    /// The final campaign runs this preflight and then the actions itself.
+    pub within_campaign: bool,
+}
+
+impl Options {
+    /// What a reader of this record alone would still be missing.
+    fn finalisation_blocker(&self) -> &'static str {
+        if self.within_campaign {
+            CAMPAIGN_RECORDS_ACTIONS
+        } else {
+            CAMPAIGN_NOT_RUN
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -161,7 +177,8 @@ pub fn run(options: Options) -> Result<PreflightSummary, Box<dyn std::error::Err
     };
     matrix_admission.validate()?;
     evidence.write_json("matrix-admission.json", &matrix_admission)?;
-    let scenario_readiness = scenario_readiness(&toolkits, topology.is_ok())?;
+    let scenario_readiness =
+        scenario_readiness(&toolkits, topology.is_ok(), options.finalisation_blocker())?;
     evidence.write_json("scenario-readiness.json", &scenario_readiness)?;
 
     let privacy_marker = format!("waldo-private-marker-{:016x}", options.seed);
@@ -188,7 +205,7 @@ pub fn run(options: Options) -> Result<PreflightSummary, Box<dyn std::error::Err
         toolkits,
         scratch_removed,
         privacy_scan,
-        finalisation_blockers: vec![CAMPAIGN_BLOCKER.to_owned()],
+        finalisation_blockers: vec![options.finalisation_blocker().to_owned()],
     };
     evidence.write_json("summary.json", &summary)?;
     Ok(summary)
@@ -277,7 +294,7 @@ fn preflight_fixture(
     result.graphical_launch_attempted = true;
     let log = evidence.create_file(format!("{evidence_prefix}/fixture-output.log"))?;
     let mut child = match launch_fixture(options, spec, &state, &events, &control, log) {
-        Ok(child) => ChildGuard(child),
+        Ok(child) => child,
         Err(error) => {
             result.limitation = Some(format!("fixture launch failed: {error}"));
             evidence.write_json(format!("{evidence_prefix}/result.json"), &result)?;
@@ -307,7 +324,7 @@ fn preflight_fixture(
                             result.compositor_window_seen = client.is_some();
                             result.window_owned_by_fixture = client
                                 .flatten()
-                                .and_then(|pid| process_descends_from(pid, child.0.id()));
+                                .and_then(|pid| process_descends_from(pid, child.child.id()));
                         }
                         Err(error) => {
                             result.limitation = Some(format!("Niri window probe failed: {error}"));
@@ -339,17 +356,11 @@ fn preflight_fixture(
         record_limitation(&mut result, format!("fixture inspection failed: {error}"));
     }
 
-    let cleanup = scratch
+    let asked = scratch
         .write_json(&control_relative, &json!({"sequence": 1, "action": "quit"}))
-        .map_err(|error| -> Box<dyn std::error::Error> { error.into() });
-    let cleanup = match cleanup {
-        Ok(_) => finish_fixture(&mut child, Duration::from_secs(3)).map_err(Into::into),
-        Err(error) => {
-            crate::outside_in::after_checks(Err(error), "terminating the preflight fixture", || {
-                child.terminate_checked().map_err(Into::into)
-            })
-        }
-    };
+        .map(drop)
+        .map_err(Into::into);
+    let cleanup = quit_fixture(&mut child, asked);
     result.cleanup_complete = cleanup.is_ok();
     match cleanup {
         Ok(Some(problem)) => record_limitation(&mut result, problem),
@@ -424,10 +435,28 @@ fn preflight_fixture(
     Ok(result)
 }
 
+/// Waits for a fixture asked to quit, and ends one that could not be asked.
+/// Returns what was wrong with how it went, or why it may still be there.
+fn quit_fixture(
+    child: &mut ChildGuard,
+    asked: Result<(), Box<dyn std::error::Error>>,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    if asked.is_ok() {
+        return Ok(finish_fixture(child, Duration::from_secs(3))?);
+    }
+    after_checks(
+        asked.map(|()| None),
+        "terminating the preflight fixture",
+        || Ok(child.terminate_checked()?),
+    )
+}
+
 fn finish_fixture(child: &mut ChildGuard, grace: Duration) -> std::io::Result<Option<String>> {
     let deadline = Instant::now() + grace;
     loop {
-        if let Some(status) = child.0.try_wait()? {
+        if let Some(status) = child.child.try_wait()? {
+            // Anything the fixture started goes with it.
+            child.terminate_checked()?;
             return Ok(
                 (!status.success()).then(|| format!("fixture exited unsuccessfully: {status}"))
             );
@@ -495,20 +524,21 @@ fn launch_fixture(
     events: &Path,
     control: &Path,
     log: std::fs::File,
-) -> Result<Child, std::io::Error> {
-    spec.command(
-        &options.fixture_directory,
-        &options.python,
-        &options.electron,
-        options.seed,
+) -> Result<ChildGuard, std::io::Error> {
+    ChildGuard::spawn_group(
+        spec.command(
+            &options.fixture_directory,
+            &options.python,
+            &options.electron,
+            options.seed,
+        )
+        .args(["--state", state.to_string_lossy().as_ref()])
+        .args(["--events", events.to_string_lossy().as_ref()])
+        .args(["--control", control.to_string_lossy().as_ref()])
+        // The fixture's diagnostics are kept with its result, not printed
+        // among the verifier's own output.
+        .stderr(log),
     )
-    .args(["--state", state.to_string_lossy().as_ref()])
-    .args(["--events", events.to_string_lossy().as_ref()])
-    .args(["--control", control.to_string_lossy().as_ref()])
-    // The fixture's diagnostics are kept with its result, not printed
-    // among the verifier's own output.
-    .stderr(log)
-    .spawn()
 }
 
 fn wait_for_state(path: &Path, timeout: Duration) -> Result<FixtureState, String> {
@@ -572,24 +602,12 @@ fn process_descends_from(pid: i32, ancestor: u32) -> Option<bool> {
         if u32::try_from(current) == Ok(ancestor) {
             return Some(true);
         }
-        match parent_process(current)? {
+        match process_stat(current)?.parent {
             parent if parent > 1 => current = parent,
             _ => return Some(false),
         }
     }
     None
-}
-
-fn parent_process(pid: i32) -> Option<i32> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // The command name in parentheses may hold spaces; the state and parent
-    // follow its closing parenthesis.
-    stat.rsplit_once(')')?
-        .1
-        .split_whitespace()
-        .nth(1)?
-        .parse()
-        .ok()
 }
 
 /// Runs an X11 query tool, failing when it cannot run or reports failure.
@@ -787,6 +805,7 @@ fn matrix_cells(
 fn scenario_readiness(
     toolkits: &[ToolkitPreflight],
     topology_available: bool,
+    blocker: &str,
 ) -> Result<ScenarioReadinessRecord, Box<dyn std::error::Error>> {
     let available = toolkits
         .iter()
@@ -802,7 +821,7 @@ fn scenario_readiness(
     ]
     .into_iter()
     .all(|toolkit| available.contains(&toolkit));
-    let common_blockers = vec![CAMPAIGN_BLOCKER.to_owned()];
+    let common_blockers = vec![blocker.to_owned()];
 
     let scenarios = vec![
         scenario(
@@ -1193,20 +1212,51 @@ mod tests {
             (0, None),
             (7, Some("fixture exited unsuccessfully: exit status: 7")),
         ] {
-            let mut child = ChildGuard(
-                Command::new("sh")
-                    .args(["-c", &format!("exit {code}")])
-                    .spawn()
-                    .unwrap(),
-            );
-            child.0.wait().unwrap();
+            let mut child =
+                ChildGuard::spawn_group(Command::new("sh").args(["-c", &format!("exit {code}")]))
+                    .unwrap();
+            child.child.wait().unwrap();
             let problem = finish_fixture(&mut child, Duration::ZERO).unwrap();
             assert_eq!(problem.as_deref(), expected);
         }
-        let mut child = ChildGuard(Command::new("sleep").arg("30").spawn().unwrap());
+        let mut child = ChildGuard::spawn_group(Command::new("sleep").arg("30")).unwrap();
         let problem = finish_fixture(&mut child, Duration::ZERO).unwrap().unwrap();
         assert!(problem.contains("was terminated"));
-        assert!(child.0.try_wait().unwrap().is_some());
+        assert!(child.child.try_wait().unwrap().is_some());
+    }
+
+    #[test]
+    fn a_fixture_that_cannot_be_asked_to_quit_is_ended_before_its_guard_goes() {
+        let mut child = ChildGuard::spawn_group(Command::new("sleep").arg("30")).unwrap();
+        let error = quit_fixture(&mut child, Err("the control file was refused".into()))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "the control file was refused");
+        let pid = i32::try_from(child.child.id()).unwrap();
+        assert!(process_stat(pid).is_none(), "the fixture was not reaped");
+    }
+
+    #[test]
+    fn only_a_preflight_run_alone_says_the_campaign_has_not_run() {
+        let mut options = Options {
+            evidence_directory: PathBuf::new(),
+            fixture_directory: PathBuf::new(),
+            python: PathBuf::new(),
+            electron: PathBuf::new(),
+            seed: 0,
+            probe_only: false,
+            within_campaign: false,
+        };
+        for (within_campaign, says_not_run) in [(false, true), (true, false)] {
+            options.within_campaign = within_campaign;
+            let record = scenario_readiness(&[], false, options.finalisation_blocker()).unwrap();
+            for scenario in record.scenarios {
+                let [blocker] = scenario.binding_dependent_finalisation.as_slice() else {
+                    panic!("each scenario has one blocker");
+                };
+                assert_eq!(blocker.contains("has not run"), says_not_run, "{blocker}");
+            }
+        }
     }
 
     #[test]
@@ -1238,6 +1288,7 @@ mod tests {
             electron: electron.clone(),
             seed: 0,
             probe_only: false,
+            within_campaign: false,
         };
         let preflight = preflight_fixture(&options, &evidence, &root, spec).unwrap();
         let reason = preflight.limitation.as_deref().unwrap();
