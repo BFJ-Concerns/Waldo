@@ -412,11 +412,12 @@ class CodexCli(JsonAgent):
         self._thread = self._request("thread/start", thread)["thread"]["id"]
 
     def _install_plugin(self):
+        """Install the plugin, whatever an earlier run left of doing so."""
         marketplace = self.home / ".agents/plugins/marketplace.json"
-        if marketplace.exists():
-            return
-        marketplace.parent.mkdir(parents=True)
-        (marketplace.parent / "waldo-under-test").symlink_to(PLUGIN)
+        marketplace.parent.mkdir(parents=True, exist_ok=True)
+        plugin = marketplace.parent / "waldo-under-test"
+        if not plugin.is_symlink():
+            plugin.symlink_to(PLUGIN)
         marketplace.write_text(json.dumps({
             "name": "waldo-shakedown", "interface": {"displayName": "Waldo under test"},
             "plugins": [{
@@ -424,11 +425,7 @@ class CodexCli(JsonAgent):
                 "source": {"source": "local", "path": "./.agents/plugins/waldo-under-test"},
                 "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"},
                 "category": "Productivity"}]}))
-        try:
-            self.run_setup("codex", "plugin", "add", "waldo@waldo-shakedown")
-        except RuntimeError:
-            marketplace.unlink()
-            raise
+        self.run_setup("codex", "plugin", "add", "waldo@waldo-shakedown")
 
     def _request(self, method, params):
         self._last_id += 1

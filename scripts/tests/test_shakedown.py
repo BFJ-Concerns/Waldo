@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -219,6 +220,19 @@ class AnswerAgentTest(unittest.TestCase):
         left = next(line for line in record if line["event"] == "left_running")["processes"]
         self.assertEqual([process["command"] for process in left], ["sleep 300"])
         self.assertFalse(Path(f"/proc/{left[0]['pid']}").exists())
+
+    def test_a_failed_codex_plugin_install_can_be_tried_again(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="wa")))
+        codex = answer_agent.CodexCli.__new__(answer_agent.CodexCli)
+        codex.home = home
+        with mock.patch.object(codex, "run_setup", side_effect=RuntimeError("no network")):
+            self.assertRaises(RuntimeError, codex._install_plugin)
+        with mock.patch.object(codex, "run_setup") as run_setup:
+            codex._install_plugin()
+        run_setup.assert_called_once_with("codex", "plugin", "add", "waldo@waldo-shakedown")
+        listed = json.loads((home / ".agents/plugins/marketplace.json").read_text())["plugins"]
+        plugin = home / listed[0]["source"]["path"]
+        self.assertEqual(plugin.resolve(), answer_agent.PLUGIN.resolve())
 
     def test_the_antigravity_screen_tells_waldos_question_from_the_programs_own(self):
         choices = "> 1. Yes, proceed\n  4. No, cancel\n\nesc to cancel      auto"
