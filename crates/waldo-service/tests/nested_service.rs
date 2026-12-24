@@ -2,7 +2,9 @@
 //! for the daemon's ambient desktop.
 
 use std::{
-    env, fs,
+    env,
+    ffi::OsStr,
+    fs,
     io::Write,
     os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
@@ -1422,15 +1424,21 @@ const HUNG_APPLICATION_DEADLINE: Duration = Duration::from_secs(60);
 /// Opens a window of two labelled fields that keeps what they hold in
 /// `record`.
 fn launch_text_entry(ambient: &PrivateDesktop, record: &Path) -> Process {
+    launch_gtk(ambient, "text_entry.py", &[record.as_os_str()])
+}
+
+/// Opens the GTK 4 window that `fixture` draws, given `arguments`.
+fn launch_gtk(ambient: &PrivateDesktop, fixture: &str, arguments: &[&OsStr]) -> Process {
     let environment = ambient.launch_environment();
     let mut command = Command::new("python3");
     command
         .arg(
-            Path::new("tests/fixtures/text_entry.py")
+            Path::new("tests/fixtures")
+                .join(fixture)
                 .canonicalize()
                 .unwrap(),
         )
-        .arg(record);
+        .args(arguments);
     for name in environment.unset {
         command.env_remove(name);
     }
@@ -2600,6 +2608,64 @@ fn installed(programs: &[&'static str]) -> &'static str {
         .copied()
         .find(|program| env::split_paths(&path).any(|directory| directory.join(program).is_file()))
         .unwrap_or_else(|| panic!("none of {programs:?} is on PATH"))
+}
+
+#[tokio::test]
+#[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
+async fn a_list_takes_a_choice_and_a_drop_down_that_would_only_highlight_it_refuses() {
+    let root = TestDirectory::new("wdchoices");
+    let ambient =
+        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+    let socket = root.0.join("controller.sock");
+    let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
+    let mut client = connect_daemon(&socket, "choices").await;
+    let _window = launch_gtk(&ambient, "choices.py", &[]);
+    let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
+
+    // GTK leaves a row unnamed, so the last of its list is taken, and only an
+    // open drop-down's rows can be scrolled to.
+    async fn last(
+        client: &mut ControllerClient,
+        desktop: &QueryResult,
+        found: impl Fn(&AccessibilityNode) -> bool,
+    ) -> (Observation, AccessibilityNode) {
+        let deadline = Instant::now() + FIXTURE_DEADLINE;
+        loop {
+            let frame = observe_elements(client, desktop, None).await;
+            if let Some(node) = frame.accessibility.iter().rfind(|node| found(node)) {
+                let node = node.clone();
+                return (frame, node);
+            }
+            assert!(Instant::now() < deadline, "{:?}", frame.accessibility);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    let act_on = |node: AccessibilityNode, operation| Action::Accessibility {
+        element: node.handle,
+        operation,
+    };
+    let select = || waldo_protocol::AccessibilityOperation::Select {};
+    let scrolls = |node: &AccessibilityNode| {
+        node.role == "list item" && node.actions.iter().any(|name| name == "listitem.scroll-to")
+    };
+
+    let (frame, banana) = last(&mut client, &desktop, |node| node.role == "list item").await;
+    act(&mut client, &frame, vec![act_on(banana, select())]).await;
+    let (frame, small) = last(&mut client, &desktop, |node| {
+        node.role == "toggle button" && node.name.as_deref() == Some("Small")
+    })
+    .await;
+    let open = waldo_protocol::AccessibilityOperation::Invoke {
+        action: small.actions[0].clone(),
+    };
+    act(&mut client, &frame, vec![act_on(small, open)]).await;
+    let (frame, medium) = last(&mut client, &desktop, scrolls).await;
+    let error = refused(&mut client, &frame, act_on(medium, select())).await;
+    assert_eq!(error.code, ErrorCode::UnsupportedCapability, "{error:?}");
+
+    let current = query(&mut client, Some(DesktopSelector::Live {})).await;
+    let titles: Vec<_> = current.windows.iter().map(|w| w.title.as_deref()).collect();
+    assert_eq!(titles, [Some("Waldo choices: Banana, Small")]);
 }
 
 /// A browser showing `order.html` beside a window that has focus, and what

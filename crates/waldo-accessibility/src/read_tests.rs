@@ -47,6 +47,9 @@ enum Reply {
     /// A reference to the peer's own object, as `Get` answers for a
     /// property that holds one.
     ItselfAsProperty,
+    /// The reference to nothing that `Get` answers for the parent of an
+    /// element that has none.
+    NoParent,
     /// A string property value, as `Get` answers.
     Property(&'static str),
     /// An empty set of attributes, as `GetAttributes` answers.
@@ -132,6 +135,14 @@ fn with_script<R: Into<Reply> + Send>(script: Vec<(&str, &str, R)>, read: impl F
                     Reply::Itself => connection.reply(&header, &itself()).unwrap(),
                     Reply::ItselfAsProperty => connection
                         .reply(&header, &zbus::zvariant::Value::from(itself()))
+                        .unwrap(),
+                    Reply::NoParent => connection
+                        .reply(
+                            &header,
+                            &zbus::zvariant::Value::from(ObjectRefOwned::from(
+                                atspi_common::ObjectRef::Null,
+                            )),
+                        )
                         .unwrap(),
                     Reply::Property(value) => connection
                         .reply(&header, &zbus::zvariant::Value::from(value))
@@ -592,14 +603,19 @@ fn option_script(states: StateSet) -> Script {
     ]
 }
 
-/// The reads that learn a browser's names for an option's actions, which it
-/// leaves out where it gives them all at once.
+/// The reads that learn a browser's names for an option's actions. Where it
+/// gives them all at once, it leaves a name out or gives the action's keyboard
+/// shortcut in its place. An action that has both is asked for nothing more.
 fn select_action_reads() -> Script {
     vec![
         (
             ACTION,
             "GetActions",
-            Reply::Actions(&[("", "", ""), (";;", ";;", ";;"), ("menu", "", "")]),
+            Reply::Actions(&[
+                ("", "", ""),
+                ("<Alt>s;", "<Alt>s;", "<Alt>s;"),
+                ("menu", "Opens the menu", ";;"),
+            ]),
         ),
         (ACTION, "GetName", Reply::Text("showContextMenu")),
         (ACTION, "GetName", Reply::Text("select")),
@@ -635,6 +651,8 @@ fn reads_before_the_change() -> Vec<(AccessibilityOperation, Script)> {
     select_reads.extend([
         (ACCESSIBLE, "GetState", Reply::States(StateSet::empty())),
         (PROPERTIES, "Get", Reply::ItselfAsProperty),
+        (ACCESSIBLE, "GetRoleName", Reply::Text("list")),
+        (PROPERTIES, "Get", Reply::NoParent),
         (ACCESSIBLE, "GetIndexInParent", Reply::Int(0)),
         (
             ACCESSIBLE,
@@ -823,9 +841,11 @@ fn an_option_is_chosen_by_its_own_action_and_waited_for() {
 
 #[test]
 fn an_option_already_chosen_is_left_alone() {
-    // The peer fails the test at any call after its state is read.
+    // The peer fails the test at any call after its actions are read.
     let selected = StateSet::new(atspi_common::State::Selected);
-    with_script(option_script(selected), |connection| {
+    let mut script = option_script(selected);
+    script.extend(select_action_reads());
+    with_script(script, |connection| {
         select(connection, &token()).unwrap();
     });
 }
@@ -868,6 +888,43 @@ fn an_element_selected_through_its_parent_is_waited_for() {
     with_script(script, |connection| {
         select(connection, &token()).unwrap();
     });
+}
+
+#[test]
+fn an_option_that_would_only_be_highlighted_is_refused_and_nothing_sent() {
+    // What holds the option in Qt, in GTK 4 and in GTK 3, from its parent up.
+    let held: [&[&str]; 3] = [
+        &["list", "combo box"],
+        &[
+            "list",
+            "generic",
+            "generic",
+            "generic",
+            "list box",
+            "combo box",
+        ],
+        &["menu"],
+    ];
+    let selected = StateSet::new(atspi_common::State::Selected);
+    for above in held {
+        for states in [StateSet::empty(), selected] {
+            let mut script = option_script(states);
+            script.push((
+                ACTION,
+                "GetActions",
+                Reply::Actions(&[("Toggle", "Toggles the state", "")]),
+            ));
+            for role in above {
+                script.push((PROPERTIES, "Get", Reply::ItselfAsProperty));
+                script.push((ACCESSIBLE, "GetRoleName", Reply::Text(role)));
+            }
+            with_script(script, |connection| {
+                let error = select(connection, &token()).unwrap_err();
+                assert!(matches!(error, ActionExecutionFailure::NotExecuted { .. }));
+                assert_eq!(error.error().code, ErrorCode::UnsupportedCapability);
+            });
+        }
+    }
 }
 
 #[test]
@@ -934,6 +991,8 @@ fn a_click_chooses_an_option_in_firefox_alone() {
     let other = clicked(vec![
         (PROPERTIES, "Get", Reply::Property("gtk")),
         (PROPERTIES, "Get", Reply::ItselfAsProperty),
+        (ACCESSIBLE, "GetRoleName", Reply::Text("list")),
+        (PROPERTIES, "Get", Reply::NoParent),
         (ACCESSIBLE, "GetIndexInParent", Reply::Int(0)),
         (ACCESSIBLE, "GetInterfaces", Reply::Names(&[ACCESSIBLE])),
     ]);

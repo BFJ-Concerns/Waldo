@@ -10,7 +10,8 @@ function tell(what) {
   document.title = "Waldo order: " + told.join(", ");
 }
 </script>
-<button onclick="tell('placed')">Place order</button>
+<!-- Firefox gives an action's shortcut where its name belongs. -->
+<button accesskey="p" onclick="tell('placed')">Place order</button>
 <label>Name <input oninput="tell('name ' + this.value)"></label>
 <label>Size
   <select onchange="tell('size ' + this.value)">

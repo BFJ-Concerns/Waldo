@@ -638,6 +638,8 @@ test_private_desktops() {
         "$gtk_runtime" -p waldo-service --test nested_service
     test_with_prerequisites an_element_action_reaches_a_window_beside_the_focused_one_and_leaves_focus_alone \
         "$gtk_runtime" -p waldo-service --test nested_service
+    test_with_prerequisites a_list_takes_a_choice_and_a_drop_down_that_would_only_highlight_it_refuses \
+        "$gtk_runtime" -p waldo-service --test nested_service
     test_with_prerequisites a_chromium_page_is_read_and_worked_beside_the_focused_window \
         "${gtk_runtime:-$(missing_chromium)}" -p waldo-service --test nested_service
     test_with_prerequisites a_firefox_page_is_read_and_worked_beside_the_focused_window \

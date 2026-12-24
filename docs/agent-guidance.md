@@ -361,6 +361,12 @@ needs to know this:
   `unsupported_capability` for a field in the page of a Chromium browser or an
   Electron application, so there the agent focuses the window and the field
   and enters the text with a text action.
+- **Drop-downs outside a browser.** `select` on an option of a drop-down or an
+  item of a menu in a Qt or GTK application is refused with
+  `unsupported_capability`, since the application would only highlight it. The
+  agent invokes the option's own `Click` action where it lists one, as in
+  GTK 3. Otherwise it focuses the window, opens the drop-down and chooses with
+  the keyboard or the pointer, and checks the value the drop-down then shows.
 - **Element predicates.** `element_exists` and `element_state` are measured
   on accessibility evidence. In `verification` that is the batch's
   resulting observation, taken after the actions the way the cited one was,
@@ -582,9 +588,10 @@ and each needs its own observation with `include_accessibility`:
 An element of a named window that the observed output no longer shows is
 refused with `target_lost`, and one of a named window that has closed, with
 either code. A selection whose element has no parent, gives no index in its
-parent, or has a parent without selection support is refused with
-`unsupported_capability`. A new handle does not change that, so the agent uses
-the pointer or keyboard.
+parent, has a parent without selection support, or is in a drop-down or menu
+that would only highlight it is refused with `unsupported_capability`. A new
+handle does not change that, so the agent uses the element's own `Click` action
+where it lists one, and otherwise the pointer or keyboard.
 
 A limitation is a sentence saying why something is unavailable, partial or not
 put back:

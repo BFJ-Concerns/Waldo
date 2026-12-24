@@ -123,6 +123,10 @@ pub const HIDDEN_LEFT_OUT_LIMITATION: &str = "the window has more elements than 
 /// cut-short list.
 pub const SHOWING_LEFT_OUT_LIMITATION: &str = "the window has more elements than are listed, and some that are showing were left out; those that can be acted on were kept before those that only hold text";
 
+/// The path of a reference to nothing, such as the parent of a topmost
+/// element.
+const NO_OBJECT: &str = "/org/a11y/atspi/null";
+
 /// Tells the agent why an element's text cannot be set by its handle, and what
 /// enters text there instead.
 const UNEDITABLE_FIELD: &str = "the element's application takes no text for it through accessibility, as Chromium browsers and Electron do not for the fields of a page; nothing was sent. A text action enters text there, and needs the field focused in the window that has focus";
@@ -1821,8 +1825,9 @@ fn read_node(bus: &Bus<'_>, key: &ObjectKey) -> Result<RawNode, ReadError> {
 
 /// The names of an element's actions, each at the index that invokes it, and
 /// empty where the application gives none. `GetActions` answers for them all
-/// at once, but Chromium leaves the names in it blank and Firefox puts `;;`
-/// there, and both give them one at a time.
+/// at once, but Chromium leaves the names in it blank, and Firefox puts the
+/// action's keyboard shortcut there, `;;` where it has none. Both give the
+/// names one at a time.
 fn action_names(element: &Object<'_>) -> Result<Vec<String>, ReadError> {
     let actions: Vec<AtspiAction> = optional(
         element,
@@ -1834,7 +1839,7 @@ fn action_names(element: &Object<'_>) -> Result<Vec<String>, ReadError> {
         .into_iter()
         .enumerate()
         .map(|(index, action)| {
-            if !action.name.trim_matches([';', ' ']).is_empty() {
+            if !action.name.is_empty() && action.name != action.keybinding {
                 return Ok(action.name);
             }
             let name: Option<String> = optional(
@@ -1969,10 +1974,15 @@ fn proxy<'a>(
     bus.object(key.name.as_str(), key.path.as_str(), interface)
 }
 
+/// The object `reference` names, or none for the reference to nothing. That
+/// one reaches here as a path alone where it was read from a property, with
+/// or without the name of the application that sent it.
 fn object_key(reference: &ObjectRefOwned) -> Option<ObjectKey> {
-    Some(ObjectKey {
-        name: reference.name()?.as_str().to_owned(),
-        path: reference.path().as_str().to_owned(),
+    let name = reference.name()?.as_str();
+    let path = reference.path().as_str();
+    (!name.is_empty() && path != NO_OBJECT).then(|| ObjectKey {
+        name: name.to_owned(),
+        path: path.to_owned(),
     })
 }
 

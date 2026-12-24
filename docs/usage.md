@@ -813,6 +813,21 @@ with the menu it was in. It leaves an option that is already chosen as it is.
 Where neither is seen within a second it is `indeterminate`, as with a list a
 page draws itself without marking what is chosen.
 
+Outside a browser, `select` works in lists, trees and tabs. In a drop-down or a
+menu, Qt and GTK applications only highlight what is selected that way and keep
+the value they had, so Waldo refuses it with `unsupported_capability` and sends
+nothing. What chooses the option there depends on the application:
+
+- **GTK 3.** Invoking the option's own `Click` action chooses it, with the
+  drop-down open or closed. An option listed as a table cell has none, and takes
+  the keyboard or the pointer.
+- **GTK 4 and Qt.** The option takes the keyboard or the pointer, in the window
+  that has focus: open the drop-down, move to the option with the arrow keys and
+  press Enter, or click it. The `Toggle` action Qt lists on an option does not
+  choose it.
+- **A drop-down that can be typed in.** `set_text` on its text field sets the
+  value in Qt.
+
 ### Turning accessibility on for your own desktop
 
 With the switch on, an agent you have allowed onto your desktop can work in

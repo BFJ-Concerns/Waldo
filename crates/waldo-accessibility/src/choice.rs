@@ -26,6 +26,13 @@ const SELECT: &str = "select";
 /// What Firefox names it on an option of an open drop-down, and on one a page
 /// draws for itself.
 const FIREFOX_CHOICE: &str = "click";
+/// The roles of what holds options that their parent can only highlight.
+const HIGHLIGHTING: [&str; 3] = ["combo box", "menu", "popup menu"];
+/// How far above an option its drop-down is looked for. GTK 4 puts five
+/// elements between the two.
+const HIGHLIGHTING_DEPTH: usize = 10;
+/// Refuses an option that would be highlighted and not chosen.
+const ONLY_HIGHLIGHTED: &str = "the element is in a drop-down or a menu whose application only highlights what is selected there through accessibility, and does not choose it; nothing was sent. Its own Click action chooses it where it lists one. Otherwise it takes the keyboard or the pointer, with the drop-down open in the window that has focus";
 
 /// Selects the element at `key`, whose interfaces are `interfaces`, and
 /// returns once it is seen to be selected.
@@ -34,8 +41,10 @@ const FIREFOX_CHOICE: &str = "click";
 /// it. A browser's option is chosen by its own action, as a person's click
 /// would: Firefox does not tell the page of a choice made through the parent,
 /// and Chromium refuses one in a drop-down. Any other element is chosen
-/// through its parent. `window_held` is called immediately before
-/// the change is sent.
+/// through its parent, save in a drop-down or a menu: GTK and Qt then move the
+/// highlight, show the option as selected and keep the value they had, so it is
+/// refused, whether or not it shows as selected already. `window_held` is
+/// called immediately before the change is sent.
 pub(crate) fn select(
     bus: &Bus<'_>,
     key: &ObjectKey,
@@ -45,9 +54,7 @@ pub(crate) fn select(
     cancellation: &ExecutionToken,
 ) -> Result<(), ActionExecutionFailure> {
     let states = read_before_action(read_states(accessible))?;
-    if states.contains(State::Selected) {
-        return Ok(());
-    }
+    let already = states.contains(State::Selected);
     if interfaces.contains(Interface::Action) {
         let actions = proxy(bus, key, ACTION).map_err(ActionExecutionFailure::not_executed)?;
         let names = read_before_action(action_names(&actions))?;
@@ -60,6 +67,9 @@ pub(crate) fn select(
             index = Some(click);
         }
         if let Some(index) = index {
+            if already {
+                return Ok(());
+            }
             window_held()?;
             require_true(
                 actions.call("DoAction", &(index as i32)),
@@ -70,14 +80,20 @@ pub(crate) fn select(
         }
     }
 
-    let parent: ObjectRefOwned = read_before_action(required(
-        accessible,
-        accessible.get_property("Parent"),
-        "resolve selection parent",
-    ))?;
+    let parent = read_before_action(parent_of(accessible))?;
+    if let Some(parent) = &parent
+        && read_before_action(only_highlights(bus, parent))?
+    {
+        return Err(ActionExecutionFailure::not_executed(
+            ProtocolError::unsupported_capability(ONLY_HIGHLIGHTED),
+        ));
+    }
+    if already {
+        return Ok(());
+    }
     // An element with no parent has nothing to select it, and a
     // fresh handle for it would have no parent either.
-    let Some(parent) = object_key(&parent) else {
+    let Some(parent) = parent else {
         return Err(ActionExecutionFailure::not_executed(
             ProtocolError::unsupported_capability(
                 "accessibility element has no parent that could select it",
@@ -128,6 +144,35 @@ pub(crate) fn select(
             .call("IsChildSelected", &index)
             .map_err(|error| after_dispatch("verify selected accessibility child", error))
     })
+}
+
+fn parent_of(accessible: &Object<'_>) -> Result<Option<ObjectKey>, ReadError> {
+    let parent: ObjectRefOwned = required(
+        accessible,
+        accessible.get_property("Parent"),
+        "resolve selection parent",
+    )?;
+    Ok(object_key(&parent))
+}
+
+/// Whether `parent`, or something above it, is a drop-down or a menu, where an
+/// option selected through its parent is highlighted and not chosen.
+fn only_highlights(bus: &Bus<'_>, parent: &ObjectKey) -> Result<bool, ReadError> {
+    let mut above = Some(parent.clone());
+    for _ in 0..HIGHLIGHTING_DEPTH {
+        let Some(key) = above else { break };
+        let accessible = proxy(bus, &key, ACCESSIBLE)?;
+        let role: String = required(
+            &accessible,
+            accessible.call("GetRoleName", &()),
+            "read the role of what holds the element",
+        )?;
+        if HIGHLIGHTING.contains(&role.as_str()) {
+            return Ok(true);
+        }
+        above = parent_of(&accessible)?;
+    }
+    Ok(false)
 }
 
 /// Whether an option asked to be chosen now shows as selected, or has left
