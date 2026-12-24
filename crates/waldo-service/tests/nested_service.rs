@@ -874,15 +874,15 @@ async fn text_typed_into_a_field_settles_while_its_caret_blinks() {
     let recorded = || -> serde_json::Value {
         serde_json::from_str(&fs::read_to_string(&record).unwrap_or_default()).unwrap_or_default()
     };
-    eventually("field A to hold its text", || {
-        (recorded()["a"] == "alpha").then_some(())
+    eventually("field A to show its text", || {
+        (recorded()["drawn"] == "alpha").then_some(())
     })
     .await;
     let ready = observe(&mut client, &desktop).await;
 
-    // GTK blinks the caret of the field with the focus for ten seconds
-    // after its last input, so its pixels go on changing once the text is
-    // in. The keys go in by the virtual keyboard, as a person's do.
+    // GTK blinks the caret of the field with the focus, so its pixels go on
+    // changing once the text is in. The keys go in by the virtual keyboard,
+    // as a person's do.
     let mut actions = [InputState::Pressed, InputState::Released]
         .map(|state| Action::Key {
             key: "End".into(),
@@ -894,10 +894,6 @@ async fn text_typed_into_a_field_settles_while_its_caret_blinks() {
         route: waldo_protocol::TextRoutePreference::VirtualKeyboard,
     });
     let typed = act_verified(&mut client, &ready, actions).await;
-    eventually("the typed text in field A", || {
-        (recorded()["a"] == "alpha beta").then_some(())
-    })
-    .await;
     assert_eq!(
         typed.completion_evidence.frame_state,
         waldo_protocol::ApplicationFrameState::Settled,
@@ -908,12 +904,20 @@ async fn text_typed_into_a_field_settles_while_its_caret_blinks() {
     assert_eq!(typed.verification, [true]);
     assert_eq!(typed.application_outcome, ApplicationOutcome::Completed);
 
+    // End alone changed the frame, by taking away the selection the field
+    // opened with, so on a busy machine the Act can settle before the
+    // application draws the text. What follows cites a frame that shows it.
+    eventually("field A to show the typed text", || {
+        (recorded()["drawn"] == "alpha beta").then_some(())
+    })
+    .await;
+    let shown = observe(&mut client, &desktop).await;
+
     // The caret is at the end already, so End moves nothing, and GTK only
     // starts the caret's blink again.
-    let typed_observation = typed.observation.expect("the Act observed its result");
     let nothing = act_verified(
         &mut client,
-        &typed_observation,
+        &shown,
         [InputState::Pressed, InputState::Released]
             .map(|state| Action::Key {
                 key: "End".into(),
@@ -926,9 +930,8 @@ async fn text_typed_into_a_field_settles_while_its_caret_blinks() {
     assert_eq!(nothing.verification, [false]);
     assert_eq!(nothing.application_outcome, ApplicationOutcome::Failed);
 
-    // GTK holds the caret solid for about a second after a key, then blinks
-    // it for ten. The pointer is put out of the way first, and moved within
-    // the empty corner once the caret blinks, which leaves the application
+    // The pointer is put out of the way first, and moved within the empty
+    // corner once the caret is seen to blink, which leaves the application
     // as it was: the Act's samples differ only as the caret does.
     let output = desktop.outputs[0].logical_bounds;
     let corner = |inset: f64| Action::PointerMoveAbsolute {
@@ -943,8 +946,17 @@ async fn text_typed_into_a_field_settles_while_its_caret_blinks() {
         vec![corner(8.0)],
     )
     .await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let blinking = observe(&mut client, &desktop).await;
+    let still_pointer = observe(&mut client, &desktop).await;
+    let blinking = tokio::time::timeout(FIXTURE_DEADLINE, async {
+        loop {
+            let later = observe(&mut client, &desktop).await;
+            if later.image != still_pointer.image {
+                break later;
+            }
+        }
+    })
+    .await
+    .expect("the caret blinks");
     let still = act_verified(&mut client, &blinking, vec![corner(4.0)]).await;
     assert_application_unchanged(&still);
     assert_eq!(still.verification, [false]);
@@ -954,6 +966,7 @@ async fn text_typed_into_a_field_settles_while_its_caret_blinks() {
 /// Asserts that an Act's samples saw no change to the application: GTK hides
 /// the pointer while keys go in and shows it when it moves, so the pointer's
 /// image alone may have changed.
+#[track_caller]
 fn assert_application_unchanged(result: &ActResult) {
     assert!(
         matches!(

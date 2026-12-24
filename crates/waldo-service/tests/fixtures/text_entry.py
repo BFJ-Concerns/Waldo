@@ -1,7 +1,10 @@
 """Two labelled fields and a key sink, recording what each holds or was typed.
 
 Field A has focus when the window opens. Every change rewrites the record,
-a JSON object at the path given, so a test reads where text arrived.
+a JSON object at the path given, so a test reads where text arrived. "drawn"
+is the text of field A in the last frame handed to the compositor, which can
+trail "a" for as long as the machine is busy. The caret of the field with
+the focus blinks for ten minutes after the last input.
 """
 
 import json
@@ -12,11 +15,11 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
-from gi.repository import Gdk, Gio, Gtk
+from gi.repository import Gdk, Gio, GLib, Gtk
 
 
 record = Path(sys.argv[1])
-state = {"a": "alpha", "b": "", "activated": "", "typed": ""}
+state = {"a": "alpha", "b": "", "activated": "", "typed": "", "drawn": ""}
 
 
 def save():
@@ -28,7 +31,16 @@ def labelled(widget, label):
     return widget
 
 
+def record_drawn(text):
+    state["drawn"] = text
+    save()
+    return GLib.SOURCE_REMOVE
+
+
 def activate(app):
+    # The default is ten seconds, which a slow test outlasts. GTK counts the
+    # time in microseconds in 32 bits, so an hour overflows it.
+    Gtk.Settings.get_default().set_property("gtk-cursor-blink-timeout", 600)
     window = Gtk.ApplicationWindow(application=app, title="Waldo text entry probe")
     window.set_default_size(420, 320)
     column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=24)
@@ -76,6 +88,14 @@ def activate(app):
         column.append(widget)
     window.set_child(column)
     window.present()
+
+    def painted(_clock):
+        text = first.get_text()
+        if text != state["drawn"]:
+            # Once idle, the main loop has sent the painted frame.
+            GLib.idle_add(record_drawn, text, priority=GLib.PRIORITY_LOW)
+
+    window.get_frame_clock().connect("after-paint", painted)
     first.grab_focus()
     save()
 
