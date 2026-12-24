@@ -72,8 +72,9 @@ and plan from the new observation.
 
 ## The program's home directory
 
-The home `SKILL.md` describes is one directory for the whole desktop: empty
-when the desktop starts and shared by every program launched into it.
+The home `SKILL.md` describes is one directory for the whole desktop: with
+nothing of the operator's when the desktop starts, and shared by every
+program launched into it.
 `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME` and `XDG_STATE_HOME`
 are removed from the program's environment, so its settings, data, cache
 and state lie under that home too. Its working directory is still your
@@ -96,8 +97,9 @@ path. In applying the rules `SKILL.md` gives:
   `XDG_RUNTIME_DIR` to a directory of the desktop's own, where the program
   finds none of the sockets the operator's session keeps in its own, and
   removes `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME` and
-  `XDG_STATE_HOME`. Every other variable your shell exports reaches the
-  program unchanged. One naming the application's own profile or
+  `XDG_STATE_HOME`. It also sets and removes a few that decide how a program
+  draws. Every other variable your shell exports reaches the program
+  unchanged. One naming the application's own profile or
   configuration therefore points it at the operator's. Where the task needs
   the operator's settings or logins, that, or an option on its command line,
   is a way to give them, except to an application that keeps one instance

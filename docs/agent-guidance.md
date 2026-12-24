@@ -70,18 +70,19 @@ agent needs it.
   application a profile directory created for the task, so the launch does not
   land in the operator's running instance.
 - **The home of a launched program.** A program launched onto a private
-  desktop has a `HOME` made for that desktop: empty when the desktop
-  starts, and removed with everything in it when the desktop ends. The
-  agent reaches the operator's files by their full paths, saves anything
-  that must outlast the desktop outside that home, and expects each
-  application to start with none of the operator's settings or logins
-  where it looks for them under `HOME` or the XDG directories. Only the
-  variables [Launching onto a private desktop](usage.md#launching-onto-a-private-desktop)
-  lists are changed: a launch command that names the operator's own
-  profile or settings directory, or a variable inherited from the agent's
-  shell that names one, still leads the application to it, and an instance
-  of the operator's already using that profile may then take the launch
-  and open nothing on the private desktop, as the item above describes.
+  desktop has a `HOME` made for that desktop: it holds nothing of the
+  operator's when the desktop starts, and is removed with everything in it
+  when the desktop ends. The agent reaches the operator's files by their full
+  paths, saves anything that must outlast the desktop outside that home, and
+  expects each application to start with none of the operator's settings or
+  logins where it looks for them under `HOME` or the XDG directories. Only the
+  variables [Launching onto a private
+  desktop](usage.md#launching-onto-a-private-desktop) lists are changed: a
+  launch command that names the operator's own profile or settings directory,
+  or a variable inherited from the agent's shell that names one, still leads
+  the application to it, and an instance of the operator's already using that
+  profile may then take the launch and open nothing on the private desktop, as
+  the item above describes.
 - **The windows of a launched program.** A window's `pid` in Query is the
   process Niri reports for the window, which need not be the process the
   agent launched; Waldo passes on Niri's value unchanged. So the agent

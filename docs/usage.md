@@ -491,10 +491,27 @@ runs in the desktop's environment:
 - `HOME` is a home directory created for the desktop and removed when it
   ends, and `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME` and
   `XDG_STATE_HOME` are removed, so applications start with fresh profiles.
+  `CHROME_CONFIG_HOME` and `CHROME_USER_DATA_DIR` are removed for the same
+  reason.
+- `XDG_SESSION_TYPE` is `wayland`, and programs that use OpenGL are told to
+  draw in software, as the private desktop itself does, whatever graphics
+  card the computer has. `LIBGL_ALWAYS_SOFTWARE`, `GBM_ALWAYS_SOFTWARE` and
+  `__EGL_VENDOR_LIBRARY_FILENAMES` are set for this. `GBM_BACKEND`,
+  `GALLIUM_DRIVER`, `MESA_LOADER_DRIVER_OVERRIDE` and
+  `__GLX_VENDOR_LIBRARY_NAME` are removed.
 - The variables that would lead the program to the live desktop are
   removed: `WAYLAND_SOCKET`, `XAUTHORITY`, `AT_SPI_BUS_ADDRESS`,
   `DBUS_STARTER_ADDRESS`, `DBUS_STARTER_BUS_TYPE`, `SESSION_MANAGER`,
-  `DESKTOP_STARTUP_ID` and `XDG_ACTIVATION_TOKEN`.
+  `DESKTOP_STARTUP_ID` and `XDG_ACTIVATION_TOKEN`. So are
+  `GNOME_KEYRING_CONTROL` and `GNOME_KEYRING_PID`, which lead to your own
+  keyring.
+
+A browser or an Electron application opens on its page by its usual command.
+Where GNOME Keyring is installed, a program that saves a password finds an
+empty keyring there that opens without asking and is deleted with the desktop.
+Otherwise it finds none. It never reaches yours. Google Chrome shows its terms
+of service before its first page unless you have already been through them in
+your own Chrome, so an agent may ask you about them if you never have.
 
 Only the environment changes: the program sees the same files as the shell
 that launched it. An application that keeps one instance per profile, as

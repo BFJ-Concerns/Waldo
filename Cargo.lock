@@ -1335,6 +1335,7 @@ name = "waldo-private-desktop"
 version = "0.1.0"
 dependencies = [
  "nix",
+ "serde_json",
  "waldo-endpoints",
  "waldo-niri",
  "waldo-protocol",
