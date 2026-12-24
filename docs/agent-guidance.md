@@ -450,7 +450,7 @@ needs to know this:
   describes the source the result's observation shows: the cited
   observation's source, or the one the batch's last `capture` action named.
   Where a batch holds an action that can change the screen, and ran to its end
-  or stopped at a `wait` that timed out, Waldo then watches that source for
+  or stopped with `wait_failed`, Waldo then watches that source for
   about a second, and longer where captures are slow, comparing each frame
   with the one before.
   - `settled`: the application's pixels changed and then held still. The agent
@@ -473,9 +473,9 @@ needs to know this:
   that the batch changed anything.
 - **When no frames were compared.** Where `frames_compared` is 0, `unchanged`
   says nothing about the screen. That is so after a batch of only waits,
-  clipboard actions and captures, after one that an action other than a
-  timed-out `wait` stopped, and where the first capture failed. The agent goes
-  by the image, where there is one, and observes where there is none.
+  clipboard actions and captures, after one that stopped with any code but
+  `wait_failed`, and where the first capture failed. The agent goes by the
+  image, where there is one, and observes where there is none.
 - **When a `capture` changed the source.** The cited observation shows another
   source, so the comparison starts from the first frame taken after the batch.
   `unchanged` then means only that the source held still while Waldo watched
@@ -673,9 +673,10 @@ put back:
   text, the text is refused with `wait_failed` and none of it is entered:
   the agent looks at the returned picture and sends the text as the first
   action of the next batch. An input with nothing to change is refused the
-  same way, so the agent leaves out a `ctrl+a` in an empty field, or puts a
-  wait for the field's `focused` state after it. It uses that wait too
-  before text for a canvas or anything else that is no text field. The
+  same way, so the agent leaves out a `ctrl+a` in an empty field, and a click
+  in an empty field that already has the focus, or puts a wait for the
+  field's `focused` state after it. It uses that wait too before text for a
+  canvas or anything else that is no text field. The
   `accessibility` route is refused after other input, since it could
   overtake it.
 - **Text after input that opens a window.** Text after a click or a key that
@@ -734,7 +735,8 @@ put back:
   the three it takes. `virtual_keyboard` named in the action looks for no
   field and types into whatever has focus within that window, and
   `automatic` types with only the window checked where it found no field,
-  as in a terminal. A paste checks the field and the window before it
+  as in a terminal, and where the text follows other input in its batch. A
+  paste checks the field and the window before it
   replaces the clipboard. Once its text is on offer, Waldo reads the
   caret and selection, probes ownership of the offer, and checks the
   field and window before and after the final layout and keymap read.
