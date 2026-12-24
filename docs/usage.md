@@ -158,7 +158,7 @@ whatever gave it:
 | Answer | What follows |
 | --- | --- |
 | Accepted | A yes for this once, or for good where the optional "always" is set. The request is served |
-| Declined | The request is refused, and so is every later one in this session, without another question, until the agent records something new with `permission` |
+| Declined | The request is refused, and so is every later one in this session, without another question, until the agent records something new with `permission` or the person gives a yes for good, here or in another session |
 | Cancelled | The request is refused. The next one puts the question again |
 
 Under MCP 2026-07-28 the question comes as an `input_required` result, and the

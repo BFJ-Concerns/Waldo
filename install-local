@@ -564,7 +564,7 @@ same_skills() {
 # whose tool_use_result carries the content blocks and structured content.
 # $2 names the plugin source the turn must have loaded: waldo@<marketplace>
 # for a registered plugin, waldo@inline for a --plugin-dir load. $3 is the
-# live desktop ID. The optional $4 is the candidate root whose version and
+# proof desktop ID. The optional $4 is the candidate root whose version and
 # bytes must match the reported path.
 summarise_claude_turn() {
     local transcript="$1" plugin_source="$2" proof_id="$3" candidate="${4:-$plugin_home}" summary
@@ -1005,7 +1005,8 @@ the Waldo plugin in every supported agent on PATH (Claude Code as claude, the
 Codex CLI as codex, the Antigravity CLI as agy) and proves each in one real
 turn that sends that agent's service a screenshot of an empty private desktop.
 No agent looks at your own desktop. The installation fails if any of those
-proofs fails.
+proofs fails. On a machine that cannot run private desktops it installs without
+the proofs and says so.
 
 It takes no arguments. Settings are environment variables, listed in
 docs/configuration.md under "Installer settings"; WALDO_INSTALL_ROOT

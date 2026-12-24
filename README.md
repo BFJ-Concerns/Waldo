@@ -118,7 +118,8 @@ plugin in each supported agent on your `PATH`. It then proves each agent with
 one real headless turn that looks at an empty private desktop started for the
 purpose, and the installation fails if any agent's proof fails. Each turn
 sends a picture of that empty desktop to the agent's service (Anthropic,
-OpenAI or Google). Nothing of yours is in it.
+OpenAI or Google). Nothing of yours is in it. On a machine that cannot run
+private desktops, the installer skips the proofs and says so.
 
 Run `./install-local` again to upgrade after pulling new changes. It takes
 no arguments; `./install-local --help` prints how it is used and changes
@@ -159,7 +160,8 @@ open.
 You are also asked before an agent uses your saved passwords or the accounts
 you are signed in to, on its private desktop as on yours. Tell it to use one
 in the first place, as in "sign in to the wiki with my saved password", and it
-takes that as a yes for that one, this once.
+takes that as a yes for that one, this once. An agent you have allowed to use
+your desktop can use whatever is already signed in there without asking again.
 
 Waldo goes by what the app answers. The Codex CLI and the Antigravity CLI
 answer yes for you when you run them with approvals bypassed, so there an
