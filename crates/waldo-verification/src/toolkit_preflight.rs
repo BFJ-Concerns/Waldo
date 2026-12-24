@@ -18,9 +18,8 @@ use crate::{
 use waldo_verification::{
     AdmissionOutcome, CONFORMANCE_SCHEMA_VERSION, DisplayRoute, EvidenceMaturity,
     FixtureDescriptor, FixtureState, FixtureToolkit, MatrixAdmissionRecord, MatrixCellAdmission,
-    PrimitiveOutcome, PrivacyScan, PrivateRoot, ScenarioPrimitiveReadiness,
-    ScenarioReadinessRecord, TopologySnapshot, TopologyTransform, capture_niri_topology,
-    complete_fixture_events,
+    PrimitiveOutcome, PrivateRoot, ScenarioPrimitiveReadiness, ScenarioReadinessRecord,
+    TopologySnapshot, TopologyTransform, capture_niri_topology, complete_fixture_events,
 };
 
 const FIXTURE_RELEASE: &str = "interaction-fixtures-v1";
@@ -62,7 +61,6 @@ pub struct PreflightSummary {
     pub scenario_readiness: ScenarioReadinessRecord,
     pub toolkits: Vec<ToolkitPreflight>,
     pub scratch_removed: bool,
-    pub privacy_scan: PrivacyScan,
     pub finalisation_blockers: Vec<String>,
 }
 
@@ -181,19 +179,6 @@ pub fn run(options: Options) -> Result<PreflightSummary, Box<dyn std::error::Err
         scenario_readiness(&toolkits, topology.is_ok(), options.finalisation_blocker())?;
     evidence.write_json("scenario-readiness.json", &scenario_readiness)?;
 
-    let privacy_marker = format!("waldo-private-marker-{:016x}", options.seed);
-    evidence.write_json(
-        "privacy-challenge.json",
-        &json!({
-            "label": "generated-marker",
-            "length": privacy_marker.len(),
-            "sha256": crate::digest::sha256_bytes(privacy_marker.as_bytes())?,
-        }),
-    )?;
-    let privacy_scan =
-        evidence.scan_for_payloads(&[("generated-marker", privacy_marker.as_bytes())])?;
-    evidence.write_json("privacy-scan.json", &privacy_scan)?;
-
     scratch.remove()?;
     let scratch_removed = !scratch_path.exists();
     let summary = PreflightSummary {
@@ -204,7 +189,6 @@ pub fn run(options: Options) -> Result<PreflightSummary, Box<dyn std::error::Err
         scenario_readiness,
         toolkits,
         scratch_removed,
-        privacy_scan,
         finalisation_blockers: vec![options.finalisation_blocker().to_owned()],
     };
     evidence.write_json("summary.json", &summary)?;
