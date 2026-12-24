@@ -164,14 +164,23 @@ whatever gave it:
 Under MCP 2026-07-28 the question comes as an `input_required` result, and the
 client makes the call again with the answer and the result's `requestState`.
 Without that value the call counts as a new one, and the question is put
-again. Under the earlier revisions the server sends an `elicitation/create`
-request while the call waits. Under any of them:
+again. A value serves once. An `act` that brings one already used, or one the
+server does not hold, as after a restart, is answered `cancelled`, not
+retryable, and none of its actions runs. Any other call that does is served as
+a new one, and nothing it says of the person's answers is recorded. Under the
+earlier revisions the server sends an `elicitation/create` request while the
+call waits.
 
-- An answer is kept as soon as it arrives, even where the call that asked for
-  it is cancelled.
-- A `stop` sent while the person is being asked withdraws the `act` that
-  asked. Accepting afterwards allows what the agent does next, and does not
-  run that `act`.
+Under all of them an answer is kept as soon as it arrives, whatever becomes of
+the call it was for, and a `stop` sent while the person is being asked
+withdraws the `act` that asked. An answer given after that differs:
+
+- Under 2026-07-28 it still counts. Accepting allows what the agent does next,
+  and does not run the withdrawn `act`.
+- Under the earlier revisions the question goes with the call. When the `act`
+  is withdrawn, or the call is cancelled, the server withdraws the question
+  with `notifications/cancelled` and drops any reply that comes later, so the
+  next request that needs a yes puts the question again.
 
 The question never has a required field. Clients differ in what they do with
 it, as tried with Claude Code 2.1.358, Codex CLI 0.180.0 and Antigravity CLI
@@ -206,7 +215,7 @@ The agent records an answer given in conversation with `permission`:
 
 | Value | Means |
 | --- | --- |
-| `once` | A yes that holds until this `waldo-mcp` process ends. The client decides when that is: many keep the process until the person quits the app, through more than one session. Where a yes for good already stands, it changes nothing |
+| `once` | A yes that holds until this `waldo-mcp` process ends. The client decides when that is: many keep the process until the person quits the app, through more than one session. It is not carried over: once the process has ended, the person is asked again, in a resumed conversation too. Where a yes for good already stands, it changes nothing |
 | `always` | A yes for good, for every agent that uses this configuration home |
 | `ask` | Any yes is taken back, and the person is asked first |
 

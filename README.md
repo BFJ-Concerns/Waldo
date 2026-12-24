@@ -141,12 +141,13 @@ launches the application there, observes it, acts in grounded batches, and
 calls Stop when it has finished. The private desktop is the default. Your
 agent's usual permission prompts apply to Waldo's tools.
 
-A browser on the private desktop is signed out of everything. A job that
+A browser on the private desktop starts signed out of everything. If you allow
+a sign-in there, it lasts until that desktop ends, two hours after it was last
+used, so a later job on the same desktop finds it still signed in. A job that
 needs your logins, such as finding an order in your webmail, is done in your
-own browser, on your own desktop, in front of you. The agent
-[asks you first](#giving-permission), and while it works it uses your pointer
-and takes your keyboard focus, so choose a moment when you can leave the
-computer to it.
+own browser, on your own desktop, in front of you. The agent [asks you
+first](#giving-permission), and while it works it uses your pointer and takes
+your keyboard focus, so choose a moment when you can leave the computer to it.
 
 ### Giving permission
 
@@ -158,7 +159,8 @@ open.
 
 - Accept, and it holds until you quit the app the agent runs in, or take it
   back by telling the agent so. That can be longer than the session you gave
-  it in.
+  it in. After you quit, an agent asks again, even in a conversation you
+  resume. You may be asked again sooner if Waldo restarts within the app.
 - Say always, and no agent that uses Waldo on this computer asks again. Your
   screen may then be sent to the service of whichever agent you use, without
   a question first. Claude Code offers this in the question. In the Codex CLI
