@@ -430,6 +430,11 @@ class DisposableDesktopTest(unittest.TestCase):
 
         reached = as_agent("waldo", "--desktop", "live", "query")
         self.assertEqual(reached.returncode, 0, reached.stderr)
+        # The controller behind the recorder answers here, and not to the agent.
+        around = [self.binaries / "waldo", "--socket", self.root / "journey/controller.sock",
+                  "--desktop", "live", "query"]
+        self.assertEqual(subprocess.run(around, capture_output=True, timeout=60).returncode, 0)
+        self.assertNotEqual(as_agent(*around).returncode, 0)
         runtime = f"/run/user/{os.getuid()}"
         hidden = as_agent("sh", "-c", f'ls -A "{runtime}" "{self.root}/host"; env')
         for name in ("WAYLAND_DISPLAY", "NIRI_SOCKET", "DISPLAY=", "bus", ".sock:"):

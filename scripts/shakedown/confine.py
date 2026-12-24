@@ -14,8 +14,9 @@ starts are therefore kept from:
   - other programs' environments and memory, and signals to them
   - the user's browser profiles, keyrings, keys and Waldo settings. The rest of
     their home can be read and not changed, save each --writable file
-  - the disposable live desktop's own sockets, under DIR/host, so that what is
-    done there goes through Waldo and is in its record
+  - the disposable live desktop's own sockets, under DIR/host, and the socket
+    of the controller behind the recorder, so that what is done there goes
+    through Waldo and is in its record
 
 It is no defence against a program that sets out to get past it: the network is
 open, and so is the rest of the file system. Needs bubblewrap (`bwrap`) and a
@@ -94,7 +95,8 @@ def mounts(root, writable):
         for display in displays.iterdir():
             arguments += ["--ro-bind", "/dev/null", display]
     # After what may hold it.
-    arguments += ["--bind", root, root, "--tmpfs", root / "host"]
+    arguments += ["--bind", root, root, "--tmpfs", root / "host",
+                  "--ro-bind", "/dev/null", root / "journey" / "controller.sock"]
     for path in writable:
         path = path.resolve()
         arguments += ["--bind", path, path]
