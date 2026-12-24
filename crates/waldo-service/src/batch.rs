@@ -1,6 +1,9 @@
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, RecvTimeoutError},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -25,6 +28,8 @@ use crate::{
 };
 
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// How often a question put to Niri looks for a Stop while it waits.
+const CANCELLATION_POLL: Duration = Duration::from_millis(20);
 
 /// Adds controller-owned wait and capture semantics to the desktop actuators.
 pub(crate) struct BatchActionExecutor {
@@ -247,11 +252,12 @@ impl BatchActionExecutor {
     /// Checks that an element of `window` may still be acted on, just before
     /// the change is sent. A window the observation named needs only to be
     /// on screen still; any other has to have kept the focus it was observed
-    /// with.
+    /// with. A Stop ends the check without waiting for Niri's answer.
     fn element_window_held(
         &self,
         operation: &AccessibilityOperation,
         window: &WindowId,
+        cancellation: &ExecutionToken,
     ) -> Result<(), ActionExecutionFailure> {
         let unread = |error: InspectionError| {
             ActionExecutionFailure::not_executed(ProtocolError::backend_failure(
@@ -262,14 +268,18 @@ impl BatchActionExecutor {
         if matches!(operation, AccessibilityOperation::Focus {})
             || self.grounding.accessibility_window.as_ref() != Some(window)
         {
-            if self.inspector.focused_window().map_err(unread)?.as_ref() == Some(window) {
+            let inspector = Arc::clone(&self.inspector);
+            let focused = unless_cancelled(cancellation, move || inspector.focused_window())?;
+            if focused.map_err(unread)?.as_ref() == Some(window) {
                 return Ok(());
             }
             return Err(ActionExecutionFailure::not_executed(
                 ProtocolError::focus_changed("focus moved to another window before input dispatch"),
             ));
         }
-        let snapshot = self.inspector.inspect(true).map_err(unread)?;
+        let inspector = Arc::clone(&self.inspector);
+        let snapshot =
+            unless_cancelled(cancellation, move || inspector.inspect(true))?.map_err(unread)?;
         let shown = snapshot
             .windows
             .iter()
@@ -361,7 +371,7 @@ impl ActionExecutor for BatchActionExecutor {
                     self.desktop.execute_on_element(
                         action,
                         &self.element_windows(operation),
-                        &|window| self.element_window_held(operation, window),
+                        &|window| self.element_window_held(operation, window, cancellation),
                         cancellation,
                     )?
                 } else if matches!(
@@ -385,6 +395,36 @@ impl ActionExecutor for BatchActionExecutor {
                 self.record_pointer_position(action)?;
                 self.record_grounding_invalidation(action)?;
                 Ok(execution)
+            }
+        }
+    }
+}
+
+/// What `ask` answers, or a refusal as soon as `cancellation` is cancelled:
+/// the question is then left to end by itself, its answer unused.
+fn unless_cancelled<T: Send + 'static>(
+    cancellation: &ExecutionToken,
+    ask: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ActionExecutionFailure> {
+    let (answer, answered) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = answer.send(ask());
+    });
+    loop {
+        match answered.recv_timeout(CANCELLATION_POLL) {
+            Ok(answer) => return Ok(answer),
+            Err(RecvTimeoutError::Timeout) if cancellation.is_cancelled() => {
+                return Err(ActionExecutionFailure::not_executed(
+                    ProtocolError::cancelled(
+                        "the action batch was cancelled while Niri was asked about the element's window; nothing was sent",
+                    ),
+                ));
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(ActionExecutionFailure::not_executed(
+                    ProtocolError::internal("the check of the element's window ended early"),
+                ));
             }
         }
     }
@@ -705,6 +745,68 @@ mod tests {
             act_on_element("18", Some("18"), focus(), side_by_side()),
             Some(ErrorCode::StaleAccessibilityTarget)
         );
+    }
+
+    #[test]
+    fn a_stop_does_not_wait_for_niri_to_say_whether_the_window_is_held() {
+        /// Answers the check before dispatch, and not the one about the
+        /// element's window until the test lets it.
+        struct Unanswering {
+            inspections: AtomicUsize,
+            asked: ExecutionToken,
+            released: Mutex<mpsc::Receiver<()>>,
+        }
+        impl SessionInspector for Unanswering {
+            fn inspect(&self, _: bool) -> Result<NiriSnapshot, InspectionError> {
+                if self.inspections.fetch_add(1, Ordering::SeqCst) > 0 {
+                    self.asked.cancel();
+                    // Far longer than a Stop may take, and not for ever, so
+                    // that a check that waits for this fails the test.
+                    let released = self.released.lock().unwrap();
+                    let _ = released.recv_timeout(Duration::from_secs(20));
+                }
+                Ok(side_by_side())
+            }
+        }
+
+        // The focused window's check and the named window's.
+        for (window, named) in [("17", None), ("18", Some("18"))] {
+            let cancellation = test_token();
+            let (release, released) = mpsc::channel();
+            let desktop = Arc::new(ElementIn {
+                window: WindowId(window.into()),
+                sent: AtomicUsize::new(0),
+            });
+            let mut recorded = grounding();
+            recorded.accessibility_window = named.map(|id: &str| WindowId(id.into()));
+            let executor = BatchActionExecutor::new(
+                desktop.clone(),
+                Arc::new(Unanswering {
+                    inspections: AtomicUsize::new(0),
+                    asked: cancellation.clone(),
+                    released: Mutex::new(released),
+                }),
+                Arc::new(UnavailableCapturer),
+                None,
+                recorded,
+                BTreeMap::new(),
+            );
+            let action = Action::Accessibility {
+                element: waldo_protocol::ElementHandle("element-1".into()),
+                operation: press(),
+            };
+            // Niri has still not answered when this returns.
+            let started = Instant::now();
+            let failure = executor.execute(&action, &cancellation).unwrap_err();
+            assert!(started.elapsed() < Duration::from_secs(20));
+            assert!(matches!(
+                failure,
+                ActionExecutionFailure::NotExecuted { .. }
+            ));
+            assert_eq!(failure.error().code, ErrorCode::Cancelled);
+            assert_eq!(desktop.sent.load(Ordering::Relaxed), 0);
+            drop(release);
+        }
     }
 
     #[test]

@@ -366,7 +366,19 @@ impl AccessibilityBackend {
             .observed_for_action(element, windows, operation)
             .map_err(ActionExecutionFailure::not_executed)?;
         let window = observed.window.clone();
-        let window_held = || window_held(&window);
+        // A Stop that comes while Niri is asked is the reason nothing was
+        // sent, whatever Niri then answers.
+        let window_held = || {
+            let held = window_held(&window);
+            if cancellation.is_cancelled() {
+                return Err(ActionExecutionFailure::not_executed(
+                    ProtocolError::cancelled(
+                        "the action batch was cancelled while the element's window was checked; nothing was sent",
+                    ),
+                ));
+            }
+            held
+        };
         let connection = state.connection.clone();
         drop(state);
         let cancelled = || cancellation.is_cancelled();
@@ -395,6 +407,10 @@ impl AccessibilityBackend {
                 require_interface(&interfaces, Interface::Action, "actions")?;
                 let proxy =
                     proxy(&bus, &key, ACTION).map_err(ActionExecutionFailure::not_executed)?;
+                // The application is told the action by its place in this
+                // list, which it may change at any time, so the list is the
+                // last thing read before the call.
+                window_held()?;
                 let actions: Vec<AtspiAction> = read_before_action(required(
                     &proxy,
                     proxy.call("GetActions", &()),
@@ -408,7 +424,6 @@ impl AccessibilityBackend {
                             format!("element has no accessibility action named {action:?}"),
                         ))
                     })?;
-                window_held()?;
                 require_true(
                     proxy.call("DoAction", &(index as i32)),
                     "invoke accessibility action",
@@ -503,6 +518,12 @@ impl AccessibilityBackend {
                     "read selection parent interfaces",
                 ))?;
                 require_interface(&parent_interfaces, Interface::Selection, "selection")?;
+                let selection = proxy(&bus, &parent, SELECTION)
+                    .map_err(ActionExecutionFailure::not_executed)?;
+                // The parent is told the child by its index, which another
+                // child has once one before it is added or removed, so which
+                // child has it is the last thing read before the call.
+                window_held()?;
                 let indexed_child: ObjectRefOwned = read_before_action(required(
                     &parent_accessible,
                     parent_accessible.call("GetChildAtIndex", &index),
@@ -513,9 +534,6 @@ impl AccessibilityBackend {
                         "accessibility selection parent no longer contains the observed child",
                     )));
                 }
-                let selection = proxy(&bus, &parent, SELECTION)
-                    .map_err(ActionExecutionFailure::not_executed)?;
-                window_held()?;
                 require_true(
                     selection.call("SelectChild", &index),
                     "select accessibility element",
@@ -530,6 +548,23 @@ impl AccessibilityBackend {
                         ProtocolError {
                             code: ErrorCode::VerificationFailed,
                             message: "AT-SPI accepted selection without selecting the child".into(),
+                            retryable: false,
+                        },
+                    ));
+                }
+                // Children that moved between the read above and the
+                // selection leave another child at the index selected.
+                let indexed_child: ObjectRefOwned = parent_accessible
+                    .call("GetChildAtIndex", &index)
+                    .map_err(|error| {
+                        after_dispatch("confirm which accessibility child was selected", error)
+                    })?;
+                if object_key(&indexed_child).as_ref() != Some(&key) {
+                    return Err(ActionExecutionFailure::indeterminate(
+                        ActionRoute::Accessibility,
+                        ProtocolError {
+                            code: ErrorCode::VerificationFailed,
+                            message: "the elements beside the selected one changed while it was selected, so another may have been selected in its place".into(),
                             retryable: false,
                         },
                     ));
@@ -711,8 +746,9 @@ impl ActionExecutor for AccessibilityBackend {
     ///
     /// The element's identity, role, interfaces and state are read before
     /// the change is sent, and an application may take a while to answer
-    /// them. `window_held` is called once those reads are done, immediately
-    /// before the change is sent.
+    /// them. `window_held` is called once those reads are done. Only one read
+    /// can follow it before the change is sent, where the change names an
+    /// action or a child by its place in a list: which one has that place.
     fn execute_on_element(
         &self,
         action: &Action,
@@ -853,6 +889,7 @@ fn take_snapshot(
             ControlFlow::Continue(())
         },
     )?;
+    check()?;
     if !complete {
         limitations.push(INCOMPLETE_TREE_LIMITATION.to_owned());
     }
@@ -2006,9 +2043,12 @@ fn proxy<'a>(
     bus.object(key.name.as_str(), key.path.as_str(), interface)
 }
 
+/// The object a reference names; `None` for AT-SPI's reference to no object.
+/// One read as a property keeps the empty name it was sent with.
 fn object_key(reference: &ObjectRefOwned) -> Option<ObjectKey> {
-    Some(ObjectKey {
-        name: reference.name()?.as_str().to_owned(),
+    let name = reference.name()?.as_str();
+    (!name.is_empty()).then(|| ObjectKey {
+        name: name.to_owned(),
         path: reference.path().as_str().to_owned(),
     })
 }
@@ -2918,6 +2958,18 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(desktop.x11_lookups.get(), 0);
+
+        // A Stop at the last read leaves no snapshot either: the root, both
+        // windows and the observed one's button.
+        desktop.reads.set(0);
+        let mut registry = HandleRegistry::new();
+        let stopped = take_snapshot(&desktop, &mut registry, &window, &[], SCREEN, &|| {
+            desktop.reads.get() >= 4
+        })
+        .unwrap_err();
+        assert_eq!(stopped.code, waldo_protocol::ErrorCode::Cancelled);
+        assert_eq!(desktop.reads.get(), 4);
+        assert!(registry.handles.is_empty());
     }
 
     /// A focus search looks for a Stop at every step: before and after each

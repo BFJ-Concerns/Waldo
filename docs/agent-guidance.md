@@ -393,7 +393,10 @@ agent needs it.
   the element. A selection whose element has no parent, or gives no index
   in its parent, yields `unsupported_capability`, as does a parent without
   selection support; a fresh handle does not change either, so the agent
-  uses the pointer or keyboard instead. The stale target code also covers
+  uses the pointer or keyboard instead. A selection during which the
+  element moved among those beside it is `indeterminate`, with
+  `verification_failed`, since another may have been selected in its place.
+  The stale target code also covers
   an element whose window neither had focus in the observation the batch
   cites nor was named in its `accessibility_window`, and a `focus`
   operation on an element of a window that did not have focus. In those
