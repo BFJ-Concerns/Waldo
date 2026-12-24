@@ -164,3 +164,13 @@ It passes only where the command exits 0.
 [Conformance fixtures on a headless builder](headless-conformance.md) gives
 what the command needs, how to read the verdict it prints, how to run the same
 checks without a container, and the separate check of a transformed output.
+
+## Permission and presence
+
+The tools in `scripts/shakedown` run each supported agent on a disposable
+desktop with a scripted person. They show whether it had permission before it
+used that person's things, and whether it got in the way of their work.
+[Proving permission and presence](proving-permission.md) says how to run each.
+Their own tests are part of the Python suite and run no agent. The tests that
+stand a desktop up need the built binaries and what the private desktop tests
+need, and the test of an agent's confinement also needs bubblewrap.

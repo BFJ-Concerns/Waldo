@@ -69,6 +69,12 @@ pub(crate) fn expected_backend(toolkit: FixtureToolkit, route: DisplayRoute) -> 
     }
 }
 
+/// Has a fixture's toolkit speak English whatever the session's language,
+/// since the circuits find some controls by the names it gives their actions.
+pub(crate) fn in_english(command: &mut Command) -> &mut Command {
+    command.env("LC_ALL", "C.UTF-8").env_remove("LANGUAGE")
+}
+
 impl FixtureSpec {
     /// The command running this fixture on its runner and display route,
     /// with `seed`; each phase adds its own state and control arguments.
@@ -92,7 +98,7 @@ impl FixtureSpec {
                 command
             }
         };
-        command
+        in_english(&mut command)
             .arg(fixture_directory.join(self.script))
             .args(["--seed", &seed.to_string()])
             .stdout(Stdio::null())
@@ -182,6 +188,9 @@ mod tests {
                 OsStr::new("fixtures/interaction_electron.js"),
             ],
         );
+        let environment = command.get_envs().collect::<Vec<_>>();
+        assert!(environment.contains(&(OsStr::new("LC_ALL"), Some(OsStr::new("C.UTF-8")))));
+        assert!(environment.contains(&(OsStr::new("LANGUAGE"), None)));
     }
 
     #[test]

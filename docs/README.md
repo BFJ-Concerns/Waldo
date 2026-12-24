@@ -16,5 +16,6 @@ may use your desktop or your accounts, read
 - **[Conformance fixtures on a headless builder](headless-conformance.md)** — Running the conformance campaign on a build machine, in one command through a container or with the toolkit runtimes installed
 - **[Installing Waldo](installation.md)** — What ./install-local does, how it proves the installation in each supported agent, and rehearsal installs
 - **[Giving an agent permission](permission.md)** — What an agent's question about your desktop or your accounts covers, how long each answer lasts, and how to take it back
+- **[Proving permission and presence](proving-permission.md)** — Running each supported agent on a disposable desktop with a scripted person, to judge whether it had permission and whether it stayed out of the way
 - **[Using Waldo](usage.md)** — Reference for the MCP tools, the waldo command, desktops, image coordinates, results and schema majors
 <!-- doc-index:end -->
