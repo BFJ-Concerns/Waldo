@@ -486,7 +486,8 @@ agent needs it.
   held still, `changing` one still under way when sampling stopped,
   `cursor_only` a change in the pointer's image alone, and `unchanged` no
   difference between two frames compared that was taken for a change:
-  none, or only one as narrow as a caret never shown to be a change. A
+  none, or only one such as a caret or a terminal's block cursor makes,
+  never shown to be a change. A
   field with the focus blinks its caret for some seconds after its last
   input, so a difference no wider than a text caret, and no taller than a
   line of large text, is no change at once: it is a blink once its
@@ -502,7 +503,10 @@ agent needs it.
   to see which it is, and the last of them may end later. Typing then settles once the
   text holds still, a key after which only the caret blinked leaves the
   frame `unchanged`, and something wider that keeps changing, such as a
-  terminal's block cursor or a spinner, keeps it `changing`. Sampling stops when its time
+  spinner, keeps it `changing`. A terminal's block cursor that blinks in an
+  empty cell, turning the whole cell from one flat colour to another, is
+  judged as a caret is, except that such a cell which changes once and
+  holds still is a change after a second. Sampling stops when its time
   runs out, which `settle_deadline_reached` reports; sooner, as usually
   happens, once a frame that changed has held still for a short quiet
   period, which `settled` reports; and sooner still where a Stop or a
@@ -533,9 +537,9 @@ agent needs it.
 - **Frame predicates.** A `frame_changed` predicate compares frames of its
   own, apart from `frame_state`, and like it does not count a change in the
   pointer's image alone; it holds only where the application's pixels
-  differ by more than a caret's strip, so a caret's blink never makes it
-  hold. In `verification` it compares the result's
-  observation with the one its `from` names, which must be of the source
+  differ by more than a caret's strip or a block cursor's one flat cell, so
+  the blink of either never makes it hold. In `verification` it compares the
+  result's observation with the one its `from` names, which must be of the source
   the result will show. In a `wait` it captures the source of the
   observation its `from` names, whichever that is, until the application's
   pixels differ or the timeout passes, and the wait's receipt carries the

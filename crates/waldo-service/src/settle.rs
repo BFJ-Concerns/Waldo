@@ -16,7 +16,8 @@
 //! never stops changing.
 //!
 //! Where a frame's application pixels differ from the one before it only as
-//! narrowly as a text caret, [`crate::caret`] says whether that is a change:
+//! narrowly as a text caret, or as a terminal's block cursor does,
+//! [`crate::caret`] says whether that is a change:
 //! a field with the focus settles once its text has stopped changing, one
 //! where only the caret blinked is unchanged, and a frame does not settle
 //! while a narrow difference is still undecided. The window is held open

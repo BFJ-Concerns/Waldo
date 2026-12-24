@@ -85,8 +85,8 @@ stopped (*A batch that an action stopped*).
   and sooner where a Stop or a capture that failed ends it.
 - `cursor_only`: only the pointer's own image changed.
 - `unchanged`: no difference between frames was taken for a change: none
-  differed from the one it was compared with, or only as narrowly as a
-  caret and never shown to be a change.
+  differed from the one it was compared with, or only as a caret or a
+  terminal's block cursor does and never shown to be a change.
 
 A text caret's blink is not counted as a change. A field with the focus
 blinks its caret for some seconds after its last input, so a difference
@@ -102,9 +102,14 @@ starting captures until a second and one capture after the first such
 difference, or up to five captures after it where frames come that far apart and go
 on differing, to see which it is, and the last of them may end later. A batch that types into a
 field is therefore `settled` once the text holds still, and one after
-which only the caret blinked is `unchanged`. Anything wider that goes on
-changing still counts: a terminal's block cursor that blinks, a spinner or
-a clock keeps the frame `changing`, and the outcome `inconclusive`. A thin
+which only the caret blinked is `unchanged`. A terminal's block cursor
+that blinks in an empty cell, turning the whole cell from one flat colour
+to another, is judged in the same way, but one such cell that changes and
+then holds still is a change once a second has passed. Anything else wider
+that goes on changing still counts: a spinner, a clock or a block cursor
+blinking over a character keeps the frame `changing`, and the outcome
+`inconclusive`, unless it holds each look for long enough to be `settled`
+between two changes. A thin
 element that changes once and then holds still is never shown to be either
 and keeps the frame from `settled`; one that pulses in place is taken for a
 blink.
@@ -177,7 +182,8 @@ and plan the next batch from that observation.
 A `frame_changed` predicate makes a comparison of its own, apart from the
 one behind `frame_state`. Like that one, it does not count a change in the
 pointer's image alone, and it holds only where the application's pixels
-differ by more than a caret's strip, so a caret's blink never makes it hold.
+differ by more than a caret's strip or a block cursor's one flat cell, so
+the blink of either never makes it hold.
 
 - **In `verification`** it compares the result's observation with the
   observation its `from` names, which must be one of the source the result

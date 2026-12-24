@@ -3141,6 +3141,98 @@ async fn a_wait_for_a_frame_change_ends_when_text_follows_the_blinks() {
     assert_eq!(*shown.get_pixel(61, 24), INK, "the wait ended on a blink");
 }
 
+/// A terminal showing `lines` of output, with a block cursor in the empty
+/// cell after its prompt where `cursor` is set.
+fn terminal(lines: u32, cursor: bool) -> image::RgbaImage {
+    let mut frame = image::RgbaImage::from_pixel(240, 100, INK);
+    for line in 0..=lines {
+        for x in 2..8 {
+            frame.put_pixel(x, 20 * line + 10, PAPER);
+        }
+    }
+    if cursor {
+        for x in 18..27 {
+            for y in 20 * lines..20 * (lines + 1) {
+                frame.put_pixel(x, y, PAPER);
+            }
+        }
+    }
+    frame
+}
+
+/// Frames of a terminal at its prompt, whose cursor alone changes, holding
+/// each look for `held` frames.
+fn only_the_block_cursor_blinking(
+    lines: u32,
+    held: usize,
+) -> impl Iterator<Item = image::RgbaImage> {
+    (0..80).map(move |frame| terminal(lines, frame / held % 2 == 1))
+}
+
+#[tokio::test]
+async fn a_key_after_which_only_a_block_cursor_blinks_changes_nothing_shown() {
+    let result = act_on_scripted_frames_with(
+        ScriptedFrameCapturer::images(only_the_block_cursor_blinking(0, 8).collect()),
+        1.0,
+        key_a,
+        frame_changed,
+    )
+    .await;
+
+    // Each look holds for about half a second, as kitty's and Alacritty's do,
+    // which is longer than a changed frame must to be settled. The
+    // script moves the pointer at every frame, which is all that did change.
+    assert_eq!(
+        result.completion_evidence.frame_state,
+        ApplicationFrameState::CursorOnly,
+        "{:?}",
+        result.completion_evidence
+    );
+    assert_eq!(result.verification, [false]);
+    assert_ne!(result.application_outcome, ApplicationOutcome::Completed);
+}
+
+#[tokio::test]
+async fn a_command_run_in_a_terminal_settles_while_its_block_cursor_blinks() {
+    // Each look holds for less than a changed frame must to be settled, so
+    // the frames never hold still for long enough.
+    let frames = std::iter::once(terminal(0, true))
+        .chain(only_the_block_cursor_blinking(2, 2))
+        .collect();
+    let result = act_on_scripted_frames_with(
+        ScriptedFrameCapturer::images(frames),
+        1.0,
+        key_a,
+        frame_changed,
+    )
+    .await;
+
+    assert_eq!(
+        result.completion_evidence.frame_state,
+        ApplicationFrameState::Settled,
+        "{:?}",
+        result.completion_evidence
+    );
+    assert_eq!(result.application_outcome, ApplicationOutcome::Completed);
+}
+
+#[tokio::test]
+async fn a_flat_cell_drawn_once_settles() {
+    let result = act_on_scripted_frames(ScriptedFrameCapturer::images(vec![
+        terminal(0, false),
+        terminal(0, true),
+    ]))
+    .await;
+
+    assert_eq!(
+        result.completion_evidence.frame_state,
+        ApplicationFrameState::Settled,
+        "{:?}",
+        result.completion_evidence
+    );
+    assert!(!result.completion_evidence.settle_deadline_reached);
+}
+
 #[tokio::test]
 async fn a_wait_for_a_frame_change_is_not_met_by_a_caret_blink() {
     let result = act_on_scripted_frames_with(
