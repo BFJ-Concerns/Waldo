@@ -105,7 +105,11 @@ field is therefore `settled` once the text holds still, and one after
 which only the caret blinked is `unchanged`. A terminal's block cursor
 that blinks in an empty cell, turning the whole cell from one flat colour
 to another, is judged in the same way, but one such cell that changes and
-then holds still is a change once a second has passed. Anything else wider
+then holds still is a change once a second has passed, or at once where
+frames come more than 400 ms apart. Where the first frame compared does not
+show the cursor and a later one does, it may have blinked there or have come
+there, as it does when a space is typed: the frame is `changing`, and the
+outcome `inconclusive`. Anything else wider
 that goes on changing still counts: a spinner, a clock or a block cursor
 blinking over a character keeps the frame `changing`, and the outcome
 `inconclusive`, unless it holds each look for long enough to be `settled`
@@ -184,8 +188,10 @@ and plan the next batch from that observation.
 A `frame_changed` predicate makes a comparison of its own, apart from the
 one behind `frame_state`. Like that one, it does not count a change in the
 pointer's image alone, and it holds only where the application's pixels
-differ by more than a caret's strip or a block cursor's one flat cell, so
-the blink of either never makes it hold.
+differ by more than a caret's strip, so a caret's blink never makes it hold.
+Where they differ only in one flat cell, as a block cursor makes them,
+Waldo goes on capturing the source for up to a second, and the predicate
+does not hold where that cell turns back.
 
 - **In `verification`** it compares the result's observation with the
   observation its `from` names, which must be one of the source the result

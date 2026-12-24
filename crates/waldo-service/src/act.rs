@@ -224,7 +224,7 @@ pub(crate) async fn act(
         );
     let PostActionObservation {
         captured,
-        frame_state,
+        mut frame_state,
         frames_compared,
         settle_deadline_reached,
         mut completion_error,
@@ -250,7 +250,12 @@ pub(crate) async fn act(
             .evaluate(captured, &desktop, &cancellation)
             .await
         {
-            Ok(results) => verification_results = results,
+            Ok(measured) => {
+                verification_results = measured.results;
+                if measured.unplaced_blink {
+                    frame_state = ApplicationFrameState::Changing;
+                }
+            }
             // The Stop that interrupted it is reported as the batch's own.
             Err(error) if error.code == ErrorCode::Cancelled => {}
             Err(error) => {

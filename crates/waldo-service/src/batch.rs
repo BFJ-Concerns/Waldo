@@ -19,7 +19,7 @@ use waldo_protocol::{
 use waldo_screencopy::ScreenCapturer;
 
 use crate::{
-    caret::changed_beyond_caret,
+    caret::{Watched, changed_beyond_caret},
     observe::capture_frame,
     verification::{frame_change_pixels, process_exited, window_exists, window_focused},
 };
@@ -116,20 +116,28 @@ impl BatchActionExecutor {
                             .into(),
                         retryable: true,
                     })?;
-                let frame = capture_frame(
-                    &grounding.source,
-                    self.inspector.as_ref(),
-                    self.capturer.as_ref(),
-                    false,
-                    Some(cancellation),
-                )?;
+                let capture = || {
+                    capture_frame(
+                        &grounding.source,
+                        self.inspector.as_ref(),
+                        self.capturer.as_ref(),
+                        false,
+                        Some(cancellation),
+                    )
+                };
+                let frame = capture()?;
                 if frame.application_frame_fingerprint == grounding.application_frame_fingerprint {
                     return Ok(false);
                 }
                 let earlier = frame_change_pixels(grounding, *from)?.png();
-                changed_beyond_caret(&earlier, &frame.application_png, frame.output.scale, || {
-                    cancellation.is_cancelled()
-                })
+                changed_beyond_caret(
+                    &earlier,
+                    &frame.application_png,
+                    frame.output.scale,
+                    || cancellation.is_cancelled(),
+                    || capture().map(|frame| frame.application_png),
+                )?
+                .map(|watched| watched == Watched::Change)
                 .ok_or_else(|| ProtocolError::cancelled("a Stop interrupted the frame comparison"))
             }
             Predicate::WindowExists { window_id } => {

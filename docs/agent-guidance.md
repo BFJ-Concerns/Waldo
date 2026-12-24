@@ -506,7 +506,10 @@ agent needs it.
   spinner, keeps it `changing`. A terminal's block cursor that blinks in an
   empty cell, turning the whole cell from one flat colour to another, is
   judged as a caret is, except that such a cell which changes once and
-  holds still is a change after a second. Sampling stops when its time
+  holds still is a change after a second, or at once where frames come more
+  than 400 ms apart. Where the first frame compared does not show the cursor
+  and a later one does, it may have blinked there or have come there with a
+  typed space, and the frame is `changing`. Sampling stops when its time
   runs out, which `settle_deadline_reached` reports; sooner, as usually
   happens, once a frame that changed has held still for a short quiet
   period, which `settled` reports; and sooner still where a Stop or a
@@ -537,8 +540,10 @@ agent needs it.
 - **Frame predicates.** A `frame_changed` predicate compares frames of its
   own, apart from `frame_state`, and like it does not count a change in the
   pointer's image alone; it holds only where the application's pixels
-  differ by more than a caret's strip or a block cursor's one flat cell, so
-  the blink of either never makes it hold. In `verification` it compares the
+  differ by more than a caret's strip, so a caret's blink never makes it
+  hold. Where they differ only in one flat cell, as a block cursor makes
+  them, the source is captured for up to a second more, and the predicate
+  does not hold where that cell turns back. In `verification` it compares the
   result's observation with the one its `from` names, which must be of the source
   the result will show. In a `wait` it captures the source of the
   observation its `from` names, whichever that is, until the application's

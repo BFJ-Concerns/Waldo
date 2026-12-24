@@ -19,7 +19,8 @@
 //! narrowly as a text caret, or as a terminal's block cursor does,
 //! [`crate::caret`] says whether that is a change:
 //! a field with the focus settles once its text has stopped changing, one
-//! where only the caret blinked is unchanged, and a frame does not settle
+//! where only the caret blinked is unchanged, one where a block cursor blinks
+//! in a cell first seen empty is changing, and a frame does not settle
 //! while a narrow difference is still undecided. The window is held open
 //! for one begun inside it until a caret would have turned back, and one
 //! capture more. Where captures are too far apart to follow a caret, and the
@@ -142,6 +143,11 @@ impl FrameSettling {
         // The window has closed where the next capture would start after it.
         if self.frames_compared > 0 && now + SETTLE_POLL_INTERVAL >= self.deadline() {
             self.deadline_reached = true;
+            // A cursor blinks where the frame before shows none, and may have
+            // come there: that is neither no change nor a settled one.
+            if self.first_change.is_none() && self.caret.block_appeared() {
+                self.frame_state = ApplicationFrameState::Changing;
+            }
             return Next::Stop;
         }
         Next::Capture
