@@ -2992,7 +2992,7 @@ async fn a_no_or_no_answer_in_the_app_leaves_the_live_desktop_alone() {
     let refused = client.next().await["result"].clone();
     assert!(needs_permission(&refused));
     let message = &refused["structuredContent"]["error"]["message"];
-    assert!(message.as_str().unwrap().contains("said no"));
+    assert!(message.as_str().unwrap().contains("answered no"));
     client.call(4, "observe", observe_live()).await;
     assert!(needs_permission(&client.next().await["result"]));
     client
@@ -3317,7 +3317,7 @@ async fn under_2026_07_28_the_question_comes_as_the_result_and_the_call_made_aga
         .await;
     for (id, action, words) in [
         (3, "cancel", "without an answer"),
-        (4, "decline", "said no"),
+        (4, "decline", "answered no"),
     ] {
         let reply = json!({"live_desktop": {"action": action}});
         let refused = client

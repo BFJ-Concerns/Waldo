@@ -48,15 +48,16 @@ use crate::{
     tools::ToolResult,
 };
 
-/// What the operator has said, and for how long it holds.
+/// What the operator has said to you in the conversation, and for how long it
+/// holds. Being asked to do something is no such answer.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Answer {
     /// No yes stands. Send it when the operator takes a yes back, as by
-    /// telling you to stop.
+    /// telling you to stop. It counts at once.
     Ask,
-    /// Yes, until this server process ends, often when the operator quits the
-    /// app. Also for a yes that does not say how long.
+    /// Yes, until this server process ends, usually when the operator quits
+    /// the app you run in. Also for a yes that does not say how long.
     Once,
     /// Yes, for every agent using Waldo on this computer, until the operator
     /// takes it back.
@@ -64,22 +65,25 @@ pub(crate) enum Answer {
 }
 
 /// What the task needs permission for, and what the operator has told you in
-/// the conversation. An answer left out changes nothing; with every field left
-/// out the call only reports what stands.
+/// the conversation about permission. Where their app can ask, a yes sent here
+/// has it ask them to confirm, and counts once they do. An answer left out
+/// changes nothing; with every field left out the call only reports what
+/// stands.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PermissionRequest {
     /// The operator's answer on their live desktop: looking at it, working on
-    /// it and launching programs onto it, with everything open there.
+    /// it and launching programs onto it, with everything open there. To have
+    /// them asked, name it in `needed` and leave this out.
     pub live_desktop: Option<Answer>,
     /// The operator's answer on all their accounts: using any of their saved
     /// passwords, application profiles or logins, or signing in as them, on
-    /// any desktop. A yes to one they or you named is not recorded.
+    /// any desktop. A yes to one they or you named is not reported.
     pub accounts: Option<Answer>,
     /// What you are about to use. Where no yes stands for some of it, the
     /// operator's app puts one question to them for all of that, and `outcome`
     /// in the result says what came of it. Answers sent in the same call are
-    /// recorded first.
+    /// dealt with first.
     #[serde(default)]
     pub needed: Vec<Needed>,
 }
