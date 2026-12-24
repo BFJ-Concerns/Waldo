@@ -52,18 +52,6 @@ impl NiriSnapshot {
         }
     }
 
-    /// How many of the snapshot's windows are served by the process that
-    /// serves `window`, `window` included; none where Niri does not report
-    /// its process.
-    pub fn windows_of_process(&self, window: &WindowState) -> usize {
-        window.pid.map_or(0, |pid| {
-            self.windows
-                .iter()
-                .filter(|other| other.pid == Some(pid))
-                .count()
-        })
-    }
-
     /// Whether `window` is on the workspace `output` shows now. Niri does
     /// not report where a tiled window is within its workspace's view, so
     /// one scrolled out of that view, or covered by another window, still
@@ -563,20 +551,6 @@ mod snapshot_tests {
             workspace_id: None,
             output_id: None,
         }
-    }
-
-    #[test]
-    fn the_windows_of_a_process_are_those_its_process_serves() {
-        let mut snapshot = NiriSnapshot::unavailable("test");
-        snapshot.windows = vec![
-            window("1", Some(42)),
-            window("2", Some(43)),
-            window("3", Some(42)),
-            window("4", None),
-        ];
-        assert_eq!(snapshot.windows_of_process(&snapshot.windows[0]), 2);
-        assert_eq!(snapshot.windows_of_process(&snapshot.windows[1]), 1);
-        assert_eq!(snapshot.windows_of_process(&snapshot.windows[3]), 0);
     }
 
     #[test]

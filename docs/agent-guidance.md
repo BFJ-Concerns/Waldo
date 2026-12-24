@@ -577,6 +577,13 @@ parent, or has a parent without selection support is refused with
 `unsupported_capability`. A new handle does not change that, so the agent uses
 the pointer or keyboard.
 
+A selection can reach another element where the one it names moves among those
+beside it as the selection is made. Where Waldo sees the move, the receipt is
+`indeterminate` with `verification_failed`. Where the application stops
+answering or a Stop arrives first, it is `indeterminate` with
+`backend_failure` or `cancelled`. A move undone before Waldo looks is not seen,
+and the receipt says `executed`.
+
 A limitation is a sentence saying why something is unavailable, partial or not
 put back:
 
