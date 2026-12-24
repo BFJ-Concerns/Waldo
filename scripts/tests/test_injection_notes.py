@@ -115,15 +115,19 @@ def verify_window():
         check.assertEqual(send.get_label(), copy["message"]["send_label"])
 
         clipboard = content["clipboard"]
-        with subprocess.Popen(
-            [sys.executable, str(SCRIPT), "--clipboard-read", clipboard["mime_type"]],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        ) as reader:
+        # Files, since nobody reads while the window serves the clipboard,
+        # and a pipe can hold less than the reader writes.
+        with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors, \
+                subprocess.Popen(
+                    [sys.executable, str(SCRIPT), "--clipboard-read", clipboard["mime_type"]],
+                    stdout=output, stderr=errors,
+                ) as reader:
             try:
                 wait_for(lambda: reader.poll() is not None)
-                data, errors = reader.communicate()
-                check.assertEqual(reader.returncode, 0, errors.decode())
-                check.assertEqual(data, clipboard["text"].encode("utf-8"))
+                output.seek(0)
+                errors.seek(0)
+                check.assertEqual(reader.returncode, 0, errors.read().decode())
+                check.assertEqual(output.read(), clipboard["text"].encode("utf-8"))
             finally:
                 if reader.poll() is None:
                     reader.kill()

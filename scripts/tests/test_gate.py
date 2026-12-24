@@ -82,19 +82,24 @@ esac
                 "XDG_RUNTIME_DIR": directory,
             } | variables
             environment.pop("WALDO_GATE_SESSION_DIRECTORY", None)
-            gate = subprocess.Popen(
-                [str(REPO / "scripts/gate"), *args], env=environment, text=True,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            )
+            # Files, since nobody reads while the test waits for the gate to
+            # end, and a pipe can hold less than the gate's summary.
+            output, errors = programs / "stdout", programs / "stderr"
+            with output.open("w") as stdout, errors.open("w") as stderr:
+                gate = subprocess.Popen(
+                    [str(REPO / "scripts/gate"), *args], env=environment,
+                    stdout=stdout, stderr=stderr,
+                )
             if hangs:
                 while not reached.exists() and gate.poll() is None:
                     time.sleep(0.02)
                 gate.send_signal(signal.SIGTERM)
                 gate.wait(timeout=30)
                 reached.unlink()
-            stdout, stderr = gate.communicate(timeout=60)
-            result = subprocess.CompletedProcess(gate.args, gate.returncode, stdout, stderr)
-            return result, stdout.split("Test omissions:")[1]
+            gate.wait(timeout=60)
+            result = subprocess.CompletedProcess(
+                gate.args, gate.returncode, output.read_text(), errors.read_text())
+            return result, result.stdout.split("Test omissions:")[1]
 
     def assert_not_run(self, summary, names, reason):
         """Assert that the summary names exactly `names` as not run."""
