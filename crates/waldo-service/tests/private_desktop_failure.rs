@@ -31,6 +31,9 @@ use waldo_screencopy::Screencopy;
 use waldo_service::{ControllerService, DesktopBackends, PrivateDesktopHost, StoodUpDesktop};
 use waldo_socket::ControllerClient;
 
+#[path = "common/retrying.rs"]
+mod retrying;
+use retrying::request_retrying;
 #[path = "common/x11_files.rs"]
 mod x11_files;
 use x11_files::X11File;
@@ -106,18 +109,18 @@ impl PrivateDesktopHost for RealDesktops {
     }
 }
 
+fn private_query() -> ClientMessage {
+    ClientMessage::Query {
+        request_id: RequestId::new(2),
+        request: QueryRequest {
+            include_windows: true,
+            desktop: Some(DesktopSelector::Private {}),
+        },
+    }
+}
+
 async fn query_private(client: &mut ControllerClient) -> Result<Box<QueryResult>, ProtocolError> {
-    let response = client
-        .request(&ClientMessage::Query {
-            request_id: RequestId::new(2),
-            request: QueryRequest {
-                include_windows: true,
-                desktop: Some(DesktopSelector::Private {}),
-            },
-        })
-        .await
-        .unwrap();
-    match response {
+    match client.request(&private_query()).await.unwrap() {
         ServerMessage::Queried { result, .. } => Ok(result),
         ServerMessage::Error { error, .. } => Err(error),
         other => panic!("unexpected query response: {other:?}"),
@@ -197,10 +200,16 @@ async fn a_desktop_whose_compositor_died_is_closed_and_its_owner_given_a_new_one
         .await
         .unwrap();
 
-    let desktop = query_private(&mut owner).await.unwrap();
+    let ServerMessage::Queried {
+        result: desktop, ..
+    } = request_retrying(&mut owner, &private_query()).await
+    else {
+        panic!("the private desktop did not answer");
+    };
     let first = desktop.desktop_id;
-    let observation = owner
-        .request(&ClientMessage::Observe {
+    let observation = request_retrying(
+        &mut owner,
+        &ClientMessage::Observe {
             request_id: RequestId::new(5),
             request: ObserveRequest {
                 source: SourceSelector::Output {
@@ -210,9 +219,9 @@ async fn a_desktop_whose_compositor_died_is_closed_and_its_owner_given_a_new_one
                 include_accessibility: false,
                 desktop: Some(DesktopSelector::Private {}),
             },
-        })
-        .await
-        .unwrap();
+        },
+    )
+    .await;
     let ServerMessage::Observed { observation, .. } = observation else {
         panic!("private observation failed: {observation:?}");
     };

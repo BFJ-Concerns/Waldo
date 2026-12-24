@@ -1,10 +1,11 @@
 """Two labelled fields and a key sink, recording what each holds or was typed.
 
 Field A has focus when the window opens. Every change rewrites the record,
-a JSON object at the path given, so a test reads where text arrived. "drawn"
-is the text of field A in the last frame handed to the compositor, which can
-trail "a" for as long as the machine is busy. The caret of the field with
-the focus blinks for ten minutes after the last input.
+a JSON object at the path given, so a test reads where text arrived. A frame
+on the screen can trail the record for as long as the machine is busy, so the
+key sink is filled with blue and with red at ten times the length of field A's
+text, drawn in the same frame as that text. The caret of the field with the
+focus blinks for ten minutes after the last input.
 """
 
 import json
@@ -15,11 +16,11 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
-from gi.repository import Gdk, Gio, GLib, Gtk
+from gi.repository import Gdk, Gio, Gtk
 
 
 record = Path(sys.argv[1])
-state = {"a": "alpha", "b": "", "activated": "", "typed": "", "drawn": ""}
+state = {"a": "alpha", "b": "", "activated": "", "typed": ""}
 
 
 def save():
@@ -29,12 +30,6 @@ def save():
 def labelled(widget, label):
     widget.update_property([Gtk.AccessibleProperty.LABEL], [label])
     return widget
-
-
-def record_drawn(text):
-    state["drawn"] = text
-    save()
-    return GLib.SOURCE_REMOVE
 
 
 def activate(app):
@@ -50,10 +45,25 @@ def activate(app):
 
     first = labelled(Gtk.Entry(text=state["a"]), "Waldo field A")
     second = labelled(Gtk.Entry(), "Waldo field B")
+    sink = labelled(Gtk.DrawingArea(), "Waldo key sink")
+    sink.set_content_height(60)
+
+    sink.set_name("sink")
+    style = Gtk.CssProvider()
+    Gtk.StyleContext.add_provider_for_display(
+        window.get_display(), style, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+    )
+
+    def fill_sink():
+        red = min(10 * len(first.get_text()), 255)
+        style.load_from_data(f"#sink {{ background: rgb({red}, 0, 200); }}".encode())
+
+    fill_sink()
     for key, entry in (("a", first), ("b", second)):
 
         def changed(entry, key=key):
             state[key] = entry.get_text()
+            fill_sink()
             save()
 
         entry.connect("changed", changed)
@@ -64,8 +74,6 @@ def activate(app):
 
     second.connect("activate", activated)
 
-    sink = labelled(Gtk.DrawingArea(), "Waldo key sink")
-    sink.set_content_height(60)
     sink.set_focusable(True)
     click = Gtk.GestureClick()
     click.connect("pressed", lambda *_: sink.grab_focus())
@@ -88,14 +96,6 @@ def activate(app):
         column.append(widget)
     window.set_child(column)
     window.present()
-
-    def painted(_clock):
-        text = first.get_text()
-        if text != state["drawn"]:
-            # Once idle, the main loop has sent the painted frame.
-            GLib.idle_add(record_drawn, text, priority=GLib.PRIORITY_LOW)
-
-    window.get_frame_clock().connect("after-paint", painted)
     first.grab_focus()
     save()
 

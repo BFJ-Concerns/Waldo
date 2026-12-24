@@ -23,6 +23,9 @@ use waldo_protocol::{
 };
 use waldo_socket::{ControllerClient, read_message, write_message};
 
+#[path = "common/retrying.rs"]
+mod retrying;
+use retrying::request_retrying;
 #[path = "common/x11_files.rs"]
 mod x11_files;
 use x11_files::X11File;
@@ -85,31 +88,32 @@ async fn request(client: &mut ControllerClient, message: ClientMessage) -> Serve
         .unwrap()
 }
 
-/// Queries `desktop`, asking again while the refusal says a retry can help: a
-/// compositor that has only just started can miss a deadline on a busy machine.
+/// [`request_retrying`], held to the deadlines of a request and a fixture.
+async fn request_patiently(client: &mut ControllerClient, message: ClientMessage) -> ServerMessage {
+    tokio::time::timeout(
+        FIXTURE_DEADLINE + REQUEST_DEADLINE,
+        request_retrying(client, &message),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("timed out: {message:?}"))
+}
+
 async fn query(client: &mut ControllerClient, desktop: Option<DesktopSelector>) -> QueryResult {
-    let deadline = Instant::now() + FIXTURE_DEADLINE;
-    loop {
-        let reply = request(
-            client,
-            ClientMessage::Query {
-                request_id: RequestId::new(2),
-                request: QueryRequest {
-                    include_windows: true,
-                    desktop,
-                },
+    let reply = request_patiently(
+        client,
+        ClientMessage::Query {
+            request_id: RequestId::new(2),
+            request: QueryRequest {
+                include_windows: true,
+                desktop,
             },
-        )
-        .await;
-        match reply {
-            ServerMessage::Queried { result, .. } => return *result,
-            ServerMessage::Error { error, .. } if error.retryable && Instant::now() < deadline => {
-                eprintln!("Query refused, asking again: {error:?}");
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            reply => panic!("Query failed: {reply:?}"),
-        }
-    }
+        },
+    )
+    .await;
+    let ServerMessage::Queried { result, .. } = reply else {
+        panic!("Query failed: {reply:?}");
+    };
+    *result
 }
 
 async fn end_desktop(client: &mut ControllerClient, desktop_id: DesktopId) {
@@ -129,7 +133,7 @@ async fn end_desktop(client: &mut ControllerClient, desktop_id: DesktopId) {
 }
 
 async fn observe(client: &mut ControllerClient, desktop: &QueryResult) -> Observation {
-    let reply = request(
+    let reply = request_patiently(
         client,
         ClientMessage::Observe {
             request_id: RequestId::new(3),
@@ -159,7 +163,7 @@ async fn act(
     actions: Vec<Action>,
 ) -> ActResult {
     let action_count = actions.len();
-    let reply = request(
+    let reply = request_patiently(
         client,
         ClientMessage::Act {
             request_id: RequestId::new(4),
@@ -856,8 +860,14 @@ async fn paste_keeps_serving_after_a_clipboard_watcher_reads_it() {
 #[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
 async fn text_typed_into_a_field_settles_while_its_caret_blinks() {
     let root = TestDirectory::new("wdcaret");
-    let ambient =
-        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+    // A small output is quick to render and capture without a GPU. A caret can
+    // only be told from a change where several frames see each of its blinks.
+    let ambient = PrivateDesktop::start(&DesktopSpec {
+        output_width: 640,
+        output_height: 480,
+        ..DesktopSpec::in_directory(root.0.join("ambient"))
+    })
+    .unwrap();
     let socket = root.0.join("controller.sock");
     let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
     let mut client = connect_daemon(&socket, "caret-blink").await;
@@ -880,14 +890,7 @@ async fn text_typed_into_a_field_settles_while_its_caret_blinks() {
     let mut app = Process(command.spawn().unwrap());
     let probe = test_probe(&root, "Waldo text entry probe");
     wait_for_window(&mut client, &desktop, &probe, &mut app).await;
-    let recorded = || -> serde_json::Value {
-        serde_json::from_str(&fs::read_to_string(&record).unwrap_or_default()).unwrap_or_default()
-    };
-    eventually("field A to show its text", || {
-        (recorded()["drawn"] == "alpha").then_some(())
-    })
-    .await;
-    let ready = observe(&mut client, &desktop).await;
+    let ready = observe_text_of_length(&mut client, &desktop, "alpha".len()).await;
 
     // GTK blinks the caret of the field with the focus, so its pixels go on
     // changing once the text is in. The keys go in by the virtual keyboard,
@@ -916,11 +919,7 @@ async fn text_typed_into_a_field_settles_while_its_caret_blinks() {
     // End alone changed the frame, by taking away the selection the field
     // opened with, so on a busy machine the Act can settle before the
     // application draws the text. What follows cites a frame that shows it.
-    eventually("field A to show the typed text", || {
-        (recorded()["drawn"] == "alpha beta").then_some(())
-    })
-    .await;
-    let shown = observe(&mut client, &desktop).await;
+    let shown = observe_text_of_length(&mut client, &desktop, "alpha beta".len()).await;
 
     // The caret is at the end already, so End moves nothing, and GTK only
     // starts the caret's blink again.
@@ -972,6 +971,31 @@ async fn text_typed_into_a_field_settles_while_its_caret_blinks() {
     assert_eq!(still.application_outcome, ApplicationOutcome::Failed);
 }
 
+/// Observes until the frame itself shows field A of the text entry fixture
+/// holding text of `length`, by the colour the fixture fills its key sink with.
+async fn observe_text_of_length(
+    client: &mut ControllerClient,
+    desktop: &QueryResult,
+    length: usize,
+) -> Observation {
+    let fill = Rgb([10 * length as u8, 0, 200]);
+    tokio::time::timeout(FIXTURE_DEADLINE, async {
+        loop {
+            let frame = observe(client, desktop).await;
+            let png = STANDARD.decode(&frame.image.data_base64).unwrap();
+            let image = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+                .unwrap()
+                .into_rgb8();
+            // The sink is far larger than this, and no other part is its colour.
+            if image.pixels().filter(|pixel| **pixel == fill).count() > 1_000 {
+                break frame;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("field A never showed text of length {length}"))
+}
+
 /// Asserts that an Act's samples saw no change to the application: GTK hides
 /// the pointer while keys go in and shows it when it moves, so the pointer's
 /// image alone may have changed.
@@ -996,7 +1020,7 @@ async fn act_verified(
     actions: Vec<Action>,
 ) -> ActResult {
     let action_count = actions.len();
-    let reply = request(
+    let reply = request_patiently(
         client,
         ClientMessage::Act {
             request_id: RequestId::new(4),
