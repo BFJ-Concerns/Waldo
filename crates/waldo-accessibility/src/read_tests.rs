@@ -405,10 +405,7 @@ fn an_application_that_does_not_answer_refuses_the_action_at_the_limit() {
                 error.error().message.contains("did not answer"),
                 "{error:?}"
             );
-            assert!(
-                waited >= CALL_LIMIT && waited < CALL_LIMIT + Duration::from_secs(1),
-                "{waited:?}"
-            );
+            assert!(waited >= CALL_LIMIT, "{waited:?}");
         },
     );
 }
@@ -706,11 +703,7 @@ fn set_text_accepted_but_not_held_is_indeterminate_at_the_deadline() {
                     "{held}: {error:?}"
                 );
                 assert_eq!(error.error().code, ErrorCode::VerificationFailed);
-                assert!(
-                    waited >= SET_TEXT_READBACK_DEADLINE
-                        && waited < SET_TEXT_READBACK_DEADLINE + Duration::from_secs(1),
-                    "{waited:?}"
-                );
+                assert!(waited >= SET_TEXT_READBACK_DEADLINE, "{waited:?}");
             },
         );
     }

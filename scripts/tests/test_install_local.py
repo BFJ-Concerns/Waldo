@@ -264,7 +264,7 @@ class InstallerTests(unittest.TestCase):
             raise RuntimeError("installer lacks safe sourcing; use mutation fallback")
         result = subprocess.run(
             [BASH, "-c", f"source {shlex.quote(str(REPO / 'install-local'))}\n{script}"],
-            env=self.env | environment, text=True, capture_output=True, timeout=15)
+            env=self.env | environment, text=True, capture_output=True, timeout=60)
         return result
 
     def successful_steps(self, script, **environment):
@@ -409,7 +409,7 @@ class InstallerTests(unittest.TestCase):
             invocation["CODEX_HOME"] = str(root / "operator-codex")
             Path(invocation["CODEX_HOME"]).mkdir()
         result = subprocess.run([BASH, str(REPO / "install-local"), *arguments], text=True,
-                                capture_output=True, timeout=30, env=invocation | (settings or {}))
+                                capture_output=True, timeout=60, env=invocation | (settings or {}))
         if not profile_file.is_file():
             return result, None, install_root
         profile = json.loads(profile_file.read_text())
@@ -1442,7 +1442,7 @@ class InstallerTests(unittest.TestCase):
                     controller = subprocess.Popen([str(binaries["waldod"])], env=environment,
                                                   stdout=log, stderr=log)
                     try:
-                        deadline = time.monotonic() + 5
+                        deadline = time.monotonic() + 30
                         while not socket.exists() and controller.poll() is None and time.monotonic() < deadline:
                             time.sleep(0.01)
                         self.assertTrue(socket.is_socket(), "real controller did not bind the test socket")
@@ -1456,7 +1456,7 @@ class InstallerTests(unittest.TestCase):
                         self.assertFalse((Path(self.env["XDG_RUNTIME_DIR"]) / "waldo/controller.sock").exists())
                     finally:
                         controller.terminate()
-                        controller.wait(timeout=5)
+                        controller.wait(timeout=30)
                 self.assertFalse(socket.exists(), "real controller left its socket behind")
 
     def test_backend_error_reply_is_not_readiness(self):
@@ -1469,7 +1469,7 @@ class InstallerTests(unittest.TestCase):
             controller = subprocess.Popen([str(binaries["waldod"])], env=environment,
                                           stdout=log, stderr=log)
             try:
-                deadline = time.monotonic() + 5
+                deadline = time.monotonic() + 30
                 while not socket.exists() and controller.poll() is None and time.monotonic() < deadline:
                     time.sleep(0.01)
                 self.assertTrue(socket.is_socket(), "real controller did not bind the test socket")
@@ -1481,7 +1481,7 @@ class InstallerTests(unittest.TestCase):
                 self.assertEqual(json.loads(query.read_text())["type"], "error")
             finally:
                 controller.terminate()
-                controller.wait(timeout=5)
+                controller.wait(timeout=30)
         self.assertFalse(socket.exists(), "real controller left its socket behind")
 
 

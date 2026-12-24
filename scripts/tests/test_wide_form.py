@@ -13,7 +13,7 @@ class WideFormTest(unittest.TestCase):
     def test_reviews_can_only_be_submitted_while_wide(self):
         require_fixture_window(self)
         result = run_in_window(
-            Path(__file__).resolve(), "--gtk-check", accessibility="none", timeout=20)
+            Path(__file__).resolve(), "--gtk-check", accessibility="none", timeout=90)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
@@ -36,7 +36,7 @@ def gtk_check():
 
     def at_width(expected):
         context = GLib.MainContext.default()
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + 30
         while window.width != expected and time.monotonic() < deadline:
             context.iteration(False)
             time.sleep(0.005)

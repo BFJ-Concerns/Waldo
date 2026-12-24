@@ -14,7 +14,7 @@ def require_fixture_window(test):
     else:
         probe = subprocess.run(
             [sys.executable, "-c", "import gi; gi.require_version('Gtk', '4.0')"],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, text=True, timeout=60,
         )
         if probe.returncode == 0:
             return
@@ -45,14 +45,14 @@ def virtual_display():
             os.close(writer)
         try:
             # The number ends in a newline; a server that exits closes the pipe.
-            ready = select.select([number], [], [], 20)[0]
+            ready = select.select([number], [], [], 30)[0]
             display = number.readline().strip() if ready else ""
             if not display:
-                raise RuntimeError("Xvfb did not name its display within 20 seconds")
+                raise RuntimeError("Xvfb did not name its display within 30 seconds")
             yield f":{display}"
         finally:
             server.terminate()
-            server.wait(timeout=10)
+            server.wait(timeout=30)
 
 
 def run_in_window(script, *arguments, accessibility, timeout):

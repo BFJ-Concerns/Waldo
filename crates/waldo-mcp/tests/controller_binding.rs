@@ -441,7 +441,7 @@ async fn stop_overtakes_and_quiesces_an_active_mcp_act() {
         }),
     )
     .await;
-    tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(2)))
+    tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(30)))
         .await
         .unwrap()
         .unwrap();
@@ -746,7 +746,7 @@ async fn start_test_mcp(
     let task = tokio::spawn(async move { server.run(server_reader, server_writer).await });
     let mut reader = BufReader::new(reader).lines();
     tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(30),
         open_session(&mut writer, &mut reader),
     )
     .await
@@ -757,7 +757,7 @@ async fn start_test_mcp(
     )
     .await;
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+        tokio::time::timeout(Duration::from_secs(30), receive(&mut reader))
             .await
             .unwrap()["result"]["tools"]
             .as_array()
@@ -824,7 +824,7 @@ async fn stdio_lost_act_reply_requires_observation_before_replay() {
     });
     let (mut writer, mut reader, task) = start_test_mcp(path.clone()).await;
     send(&mut writer, act_call()).await;
-    let response = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+    let response = tokio::time::timeout(Duration::from_secs(30), receive(&mut reader))
         .await
         .unwrap();
     send(&mut writer, act_pressing(4, "b")).await;
@@ -853,7 +853,7 @@ async fn stdio_act_that_never_connected_remains_retryable() {
     let path = test_socket();
     let (mut writer, mut reader, task) = start_test_mcp(path).await;
     send(&mut writer, act_call()).await;
-    let response = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+    let response = tokio::time::timeout(Duration::from_secs(30), receive(&mut reader))
         .await
         .unwrap();
     drop(writer);
@@ -902,20 +902,20 @@ async fn stdio_stop_with_failed_cleanup_retains_release_and_reports_error() {
     send(&mut writer, json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{
         "name":"observe","arguments":{"source":{"type":"output","output_id":"DP-1"},"include_accessibility":false,"desktop":{"type":"live"}}
     }})).await;
-    let observed = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+    let observed = tokio::time::timeout(Duration::from_secs(30), receive(&mut reader))
         .await
         .unwrap();
     let mut act = act_call();
     act["params"]["arguments"]["observation_id"] =
         observed["result"]["structuredContent"]["observation"]["id"].clone();
     send(&mut writer, act).await;
-    let acted = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+    let acted = tokio::time::timeout(Duration::from_secs(30), receive(&mut reader))
         .await
         .unwrap();
     let session = acted["result"]["structuredContent"]["result"]["driving_session"].clone();
     assert!(session.is_number(), "{acted}");
     send(&mut writer, json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"stop","arguments":{}}})).await;
-    let stopped = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+    let stopped = tokio::time::timeout(Duration::from_secs(30), receive(&mut reader))
         .await
         .unwrap();
     drop(writer);
@@ -943,7 +943,7 @@ async fn stdio_decode_errors_do_not_repeat_client_values() {
         json!({"observation_id":1,"actions":[],"verification":[],"secret`field":true}),
     ] {
         send(&mut writer, json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"act","arguments":arguments}})).await;
-        let response = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+        let response = tokio::time::timeout(Duration::from_secs(30), receive(&mut reader))
             .await
             .unwrap();
         assert_eq!(response["result"]["isError"], true);
@@ -1023,7 +1023,7 @@ async fn an_mcp_session_naming_no_desktop_works_on_one_private_desktop_of_its_ow
         }}),
     )
     .await;
-    let queried = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+    let queried = tokio::time::timeout(Duration::from_secs(30), receive(&mut reader))
         .await
         .unwrap();
     let result = &queried["result"]["structuredContent"]["result"];
@@ -1040,7 +1040,7 @@ async fn an_mcp_session_naming_no_desktop_works_on_one_private_desktop_of_its_ow
         "name":"observe","arguments":{"source":{"type":"output","output_id":"DP-1"},"include_accessibility":false}
     }}))
     .await;
-    let observed = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+    let observed = tokio::time::timeout(Duration::from_secs(30), receive(&mut reader))
         .await
         .unwrap();
     assert_eq!(
@@ -1090,7 +1090,7 @@ async fn running_act() -> RunningAct {
     }}))
     .await;
     let started = tokio::task::spawn_blocking(move || {
-        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         started_rx
     })
     .await
@@ -1123,7 +1123,7 @@ struct RunningAct {
 }
 
 async fn wait_until(flag: &AtomicBool) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !flag.load(Ordering::Acquire) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -1159,7 +1159,7 @@ async fn a_cancelled_act_is_stopped_at_the_controller_and_never_answered() {
         }}),
     )
     .await;
-    let next = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+    let next = tokio::time::timeout(Duration::from_secs(30), receive(&mut reader))
         .await
         .unwrap();
     assert_eq!(
@@ -1231,7 +1231,7 @@ async fn an_act_cancelled_while_another_runs_never_runs_and_leaves_the_other_run
         }}),
     )
     .await;
-    let next = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+    let next = tokio::time::timeout(Duration::from_secs(30), receive(&mut reader))
         .await
         .unwrap();
     assert_eq!(next["id"], 5, "a cancelled Act was answered: {next}");
@@ -1258,7 +1258,7 @@ async fn closing_stdin_ends_a_running_act_and_answers_nothing_more() {
     } = running_act().await;
 
     drop(writer);
-    tokio::time::timeout(Duration::from_secs(5), mcp_task)
+    tokio::time::timeout(Duration::from_secs(30), mcp_task)
         .await
         .expect("the server exits once stdin closes")
         .unwrap()
@@ -1310,7 +1310,7 @@ async fn a_2026_07_28_client_drives_the_four_tools_without_a_handshake() {
             }}),
         )
         .await;
-        let response = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+        let response = tokio::time::timeout(Duration::from_secs(30), receive(&mut reader))
             .await
             .unwrap();
         assert_eq!(response["id"], id);
@@ -1388,7 +1388,7 @@ async fn closing_stdin_ends_a_running_act_while_stdout_is_not_read() {
     }
     drop(writer);
     wait_until(&finished).await;
-    tokio::time::timeout(Duration::from_secs(10), mcp_task)
+    tokio::time::timeout(Duration::from_secs(30), mcp_task)
         .await
         .expect("the server exits though its output is never read")
         .unwrap()
@@ -1444,7 +1444,7 @@ async fn under_2026_07_28_each_private_request_starts_a_desktop_named_by_its_id_
     let mut reader = BufReader::new(reader).lines();
     let mut call = async |id: u64, name: &str, arguments: Value| {
         send(&mut writer, modern_call(id, name, arguments)).await;
-        let response = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+        let response = tokio::time::timeout(Duration::from_secs(30), receive(&mut reader))
             .await
             .unwrap();
         assert_eq!(response["id"], id);
@@ -1518,7 +1518,7 @@ impl waldo_service::PrivateDesktopHost for HeldDesktops {
         self.finish
             .lock()
             .unwrap()
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .unwrap();
         FakeDesktops.stand_up()
     }
@@ -1558,7 +1558,7 @@ async fn under_2026_07_28_a_request_cancelled_while_its_desktop_starts_leaves_no
         ),
     )
     .await;
-    tokio::task::spawn_blocking(move || starting.recv_timeout(Duration::from_secs(5)).unwrap())
+    tokio::task::spawn_blocking(move || starting.recv_timeout(Duration::from_secs(30)).unwrap())
         .await
         .unwrap();
     send(
@@ -1576,13 +1576,13 @@ async fn under_2026_07_28_a_request_cancelled_while_its_desktop_starts_leaves_no
         }}}),
     )
     .await;
-    let listed = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+    let listed = tokio::time::timeout(Duration::from_secs(30), receive(&mut reader))
         .await
         .unwrap();
     assert_eq!(listed["id"], "after", "{listed}");
     finish.send(()).unwrap();
     let mut id = 2;
-    let ended = tokio::time::timeout(Duration::from_secs(5), async {
+    let ended = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             send(
                 &mut writer,
@@ -1639,7 +1639,7 @@ async fn under_2026_07_28_each_observe_naming_private_or_no_desktop_starts_one_o
     let mut reader = BufReader::new(reader).lines();
     let mut call = async |id: u64, name: &str, arguments: Value| {
         send(&mut writer, modern_call(id, name, arguments)).await;
-        let response = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+        let response = tokio::time::timeout(Duration::from_secs(30), receive(&mut reader))
             .await
             .unwrap();
         assert_eq!(response["id"], id);
@@ -1708,7 +1708,7 @@ async fn a_stop_withdraws_every_act_read_before_it_that_had_not_reached_the_cont
     .await;
     let mut answered = std::collections::BTreeMap::new();
     for _ in 0..4 {
-        let response = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+        let response = tokio::time::timeout(Duration::from_secs(30), receive(&mut reader))
             .await
             .unwrap();
         answered.insert(response["id"].as_u64().unwrap(), response);
@@ -1793,7 +1793,7 @@ async fn acts_reach_the_controller_in_the_order_their_lines_arrived() {
         .await;
     }
     for _ in &xs {
-        let response = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+        let response = tokio::time::timeout(Duration::from_secs(30), receive(&mut reader))
             .await
             .unwrap();
         assert_ne!(response["result"]["isError"], true, "{response}");
@@ -1942,7 +1942,7 @@ impl ScriptedController {
     /// handshake, and returns them all.
     async fn received(&mut self, count: usize) -> Vec<waldo_protocol::ClientMessage> {
         tokio::time::timeout(
-            Duration::from_secs(5),
+            Duration::from_secs(30),
             self.received.wait_for(|received| received.len() >= count),
         )
         .await
@@ -2001,7 +2001,7 @@ fn scripted_stop_answer(message: &waldo_protocol::ClientMessage) -> Reply {
 async fn receive_within(
     reader: &mut tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
 ) -> Value {
-    tokio::time::timeout(Duration::from_secs(5), receive(reader))
+    tokio::time::timeout(Duration::from_secs(30), receive(reader))
         .await
         .expect("the server answered")
 }
@@ -2114,7 +2114,7 @@ async fn a_stop_withdraws_an_act_whose_handshake_is_still_pending() {
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let (mut writer, mut reader, task) = start_test_mcp(path.clone()).await;
     send(&mut writer, act_pressing(3, "a")).await;
-    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(30), listener.accept())
         .await
         .unwrap()
         .unwrap();

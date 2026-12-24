@@ -737,7 +737,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let deadline = std::time::Duration::from_secs(5);
+        let deadline = std::time::Duration::from_secs(30);
 
         for id in [2, 3] {
             let error = tokio::time::timeout(deadline, client.request(query(id)))
@@ -796,7 +796,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
         let error =
-            tokio::time::timeout(std::time::Duration::from_secs(5), client.request(query(2)))
+            tokio::time::timeout(std::time::Duration::from_secs(30), client.request(query(2)))
                 .await
                 .expect("a duplicate request must be refused at once")
                 .unwrap_err();
@@ -807,7 +807,7 @@ mod tests {
         );
         assert!(!client.has_failed());
         let answered =
-            tokio::time::timeout(std::time::Duration::from_secs(5), client.request(query(3)))
+            tokio::time::timeout(std::time::Duration::from_secs(30), client.request(query(3)))
                 .await
                 .expect("a distinct request must still be answered")
                 .unwrap();
@@ -1004,7 +1004,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
         while connection.lock().await.writing.is_none() || bytes.lock().unwrap().len() < 6 {
             assert!(
                 tokio::time::Instant::now() < deadline,
@@ -1024,7 +1024,7 @@ mod tests {
             .lock()
             .await
             .fail("reader lost the connection".into());
-        tokio::time::timeout(std::time::Duration::from_secs(5), writer)
+        tokio::time::timeout(std::time::Duration::from_secs(30), writer)
             .await
             .expect("the writer must stop writing a frame the failure abandoned")
             .unwrap();

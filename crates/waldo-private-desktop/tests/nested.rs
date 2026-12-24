@@ -152,7 +152,7 @@ fn desktop_command(desktop: &PrivateDesktop, program: &str) -> Command {
 fn bus(address: &str) -> Connection {
     BusBuilder::address(address)
         .unwrap()
-        .method_timeout(Duration::from_secs(2))
+        .method_timeout(Duration::from_secs(30))
         .build()
         .unwrap()
 }

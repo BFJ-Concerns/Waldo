@@ -251,7 +251,7 @@ async fn a_desktop_whose_compositor_died_is_closed_and_its_owner_given_a_new_one
     // as ended, and the refusal says to try again. A request that reaches
     // the desktop before its compositor's exit has been seen fails at the
     // backend, also retryable.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let refused = loop {
         assert!(Instant::now() < deadline, "the dead compositor went unseen");
         match query_private(&mut owner).await {

@@ -1744,7 +1744,7 @@ mod tests {
         // The probe's window is the only one its process opens.
         let process_windows = 1;
         let window = {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(30);
             loop {
                 let snapshot = inspector.inspect(true).unwrap();
                 if let Some(window) = snapshot.windows.into_iter().find(|w| {
@@ -1777,7 +1777,7 @@ mod tests {
                         &cancellation,
                     )
                     .unwrap();
-                let deadline = Instant::now() + Duration::from_secs(2);
+                let deadline = Instant::now() + Duration::from_secs(30);
                 while accessibility
                     .element_state(original, "focused", &cancellation)
                     .unwrap()
@@ -1829,7 +1829,7 @@ mod tests {
                         cancellation,
                     )
                     .unwrap();
-                let deadline = Instant::now() + Duration::from_secs(2);
+                let deadline = Instant::now() + Duration::from_secs(30);
                 while accessibility
                     .element_state(&second, "focused", cancellation)
                     .unwrap()
@@ -1903,7 +1903,7 @@ mod tests {
         assert_eq!(fields["b"], "");
         assert_eq!(fields["typed"], "");
         assert_eq!(desktop.end(), None);
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while application.0.try_wait().unwrap().is_none() {
             assert!(
                 Instant::now() < deadline,

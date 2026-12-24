@@ -236,7 +236,7 @@ exit "$PYTHON_STATUS"
                 environment["WALDO_GATE_PYTHON"] = sys.executable
             return subprocess.run(
                 [str(gate), "--session-tests", *args],
-                env=environment, capture_output=True, text=True, timeout=10,
+                env=environment, capture_output=True, text=True, timeout=60,
             )
 
     def test_all_reports_session_start_failure_and_runs_python(self):
