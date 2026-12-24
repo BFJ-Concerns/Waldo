@@ -228,6 +228,7 @@ impl AccessibilityBackend {
             window,
             process_windows,
             observed_region,
+            &cancelled,
         )
     }
 
@@ -789,14 +790,27 @@ impl AccessibilitySource for BusSource<'_> {
 
 /// The snapshot of `window`, whose process has `process_windows` windows,
 /// read from `source`, issuing handles from `registry`.
+///
+/// The snapshot ends with a cancellation error once `cancelled` says so. A
+/// read the cancellation gave up looks like any other failed read, which the
+/// search for the window passes over, so the search asks after each read.
 fn take_snapshot(
     source: &dyn AccessibilitySource,
     registry: &mut HandleRegistry,
     window: &WindowState,
     process_windows: usize,
     observed_region: LogicalRect,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<AccessibilitySnapshot, ProtocolError> {
-    let (root, root_node) = match find_window_tree(source, window, process_windows, &|| Ok(()))? {
+    let check = || {
+        if cancelled() {
+            return Err(ProtocolError::cancelled(
+                "the action batch was cancelled during the accessibility snapshot",
+            ));
+        }
+        Ok(())
+    };
+    let (root, root_node) = match find_window_tree(source, window, process_windows, &check)? {
         Ok(found) => found,
         Err(not_found) => {
             return Ok(AccessibilitySnapshot {
@@ -828,7 +842,10 @@ fn take_snapshot(
         root,
         root_node,
         MAX_NODES,
-        |key| source.read(key).or_gone(),
+        |key| {
+            check()?;
+            source.read(key).or_gone()
+        },
         |raw| &raw.children,
         |key, raw, is_root| {
             visited.push((key, raw, is_root));
@@ -2600,6 +2617,7 @@ mod tests {
             window,
             process_windows,
             SCREEN,
+            &|| false,
         )
         .expect("only the bus failing fails a snapshot")
     }
@@ -2607,8 +2625,15 @@ mod tests {
     /// The object path of the window a snapshot took as the observed one.
     fn taken_window(desktop: &FakeDesktop, window: &WindowState) -> String {
         let mut registry = HandleRegistry::new();
-        let snapshot =
-            take_snapshot(desktop, &mut registry, window, PROCESS_WINDOWS, SCREEN).unwrap();
+        let snapshot = take_snapshot(
+            desktop,
+            &mut registry,
+            window,
+            PROCESS_WINDOWS,
+            SCREEN,
+            &|| false,
+        )
+        .unwrap();
         assert_eq!(snapshot.coverage, TreeCoverage::Whole);
         registry.handles[&snapshot.nodes[0].handle].key.path.clone()
     }
@@ -2682,8 +2707,15 @@ mod tests {
         );
         // The handle an observation issued for the same element is the one
         // text entry finds, so the two never name it differently.
-        let snapshot =
-            take_snapshot(&desktop, &mut registry, &window, PROCESS_WINDOWS, SCREEN).unwrap();
+        let snapshot = take_snapshot(
+            &desktop,
+            &mut registry,
+            &window,
+            PROCESS_WINDOWS,
+            SCREEN,
+            &|| false,
+        )
+        .unwrap();
         assert_eq!(snapshot.focused, Some(handle));
 
         let elsewhere = observed(8, Some("Editor"), Some(bounds));
@@ -2760,6 +2792,61 @@ mod tests {
         assert_eq!(desktop.process_lookups.get(), 1);
         assert_eq!(desktop.focus_reads.get(), 0);
         assert!(registry.handles.is_empty());
+    }
+
+    /// A read a Stop gave up fails like any other, and a search for the
+    /// window passes over a failed read. The Stop has to end the snapshot
+    /// there: neither the reads left nor the X server is asked after it.
+    #[test]
+    fn a_stop_during_window_lookup_ends_the_snapshot() {
+        let bounds = rect(0.0, 0.0, 300.0, 200.0);
+        let object = |path: &str| ObjectKey {
+            name: ":1.1".into(),
+            path: path.into(),
+        };
+        let mut desktop = FakeDesktop::new();
+        desktop.application(":1.1", Some(7), &[("Editor", bounds), ("Other", bounds)]);
+        let window = observed(7, Some("Editor"), Some(bounds));
+
+        // The first read is the application's root and the second its first
+        // window; each in turn is the read the Stop gives up.
+        for (given_up, reads) in [(object("/root"), 1), (object("/window/0"), 2)] {
+            let node = desktop
+                .objects
+                .insert(given_up.clone(), None)
+                .expect("the fake desktop holds the object");
+            desktop.reads.set(0);
+            let mut registry = HandleRegistry::new();
+            let stopped = take_snapshot(
+                &desktop,
+                &mut registry,
+                &window,
+                PROCESS_WINDOWS,
+                SCREEN,
+                &|| desktop.reads.get() >= reads,
+            )
+            .unwrap_err();
+            assert_eq!(stopped.code, waldo_protocol::ErrorCode::Cancelled);
+            assert_eq!(desktop.reads.get(), reads, "{given_up:?}");
+            assert!(registry.handles.is_empty());
+            desktop.objects.insert(given_up, node);
+        }
+
+        // A Stop while the applications' processes are asked for ends the
+        // snapshot before any object is read.
+        desktop.reads.set(0);
+        desktop.process_lookups.set(0);
+        let stopped = take_snapshot(
+            &desktop,
+            &mut HandleRegistry::new(),
+            &window,
+            PROCESS_WINDOWS,
+            SCREEN,
+            &|| desktop.process_lookups.get() > 0,
+        )
+        .unwrap_err();
+        assert_eq!(stopped.code, waldo_protocol::ErrorCode::Cancelled);
+        assert_eq!(desktop.reads.get(), 0);
     }
 
     #[test]
