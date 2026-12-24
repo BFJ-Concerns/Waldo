@@ -20,9 +20,9 @@ CLI's to Google.
 
 The installer:
 
-1. checks that at least one supported agent is on `PATH` — `claude`
-   (Claude Code), `codex` (the Codex CLI) or `agy` (the Antigravity CLI) —
-   and that each present agent's marketplace manifest, where it has one, is
+1. looks on `PATH` for the supported agents — `claude`
+   (Claude Code), `codex` (the Codex CLI) and `agy` (the Antigravity CLI) —
+   and checks that each present agent's marketplace manifest, where it has one, is
    a readable JSON manifest with a valid name. New and existing marketplace
    names must consist of one or more ASCII letters, digits, underscores or
    hyphens;
@@ -38,7 +38,12 @@ The installer:
 
 Every agent on `PATH` is installed and proved, even after another has
 failed, and the installation fails if any of them fails, naming each one
-and what went wrong.
+and what went wrong. With none on `PATH`, the installer
+[proves the MCP server itself](#without-a-supported-agent) in step 5.
+
+A canonical installation ends by printing how to
+[connect any other agent](../README.md#connecting-another-agent) that speaks
+MCP, whether or not a supported one is present.
 
 A successful installation records every supported agent under
 `installation.agents` in the environment file: an agent that is not on
@@ -48,8 +53,8 @@ source revision and working-tree status to have been obtained. Once
 building has begun, a failure at any later step, a failed proof or a failed
 metadata probe included, replaces the file with one that records the
 installation as unavailable and names the step that failed; that file holds
-no agent records. A refusal before building — an argument, no supported
-agent on `PATH`, no Niri session, an unsuitable setting or an unreadable
+no agent records. A refusal before building — an argument, a missing
+command, no Niri session, an unsuitable setting or an unreadable
 marketplace manifest — leaves the file as it was.
 
 ## The proof turn
@@ -84,6 +89,33 @@ on exit.
 Run `./install-local` again to upgrade after pulling new changes.
 Marketplace updates preserve other plugins' entries and replace the manifest
 atomically.
+
+## Without a supported agent
+
+Where none of the three is on `PATH`, the installer connects to `waldo-mcp`
+as an MCP client. It starts the server with the command and environment
+variables it then prints for your own agent, and passes nothing else but
+`HOME` and `PATH`. So the check covers the connection you are about to set
+up, up to your agent itself. It sends nothing to anyone.
+
+The installer starts an empty private desktop, has the server Query it and
+Observe one of its outputs, and ends it. The installation fails unless the
+server returns a picture of that desktop.
+
+Where the machine lacks something a private desktop needs, such as Xvfb, the
+installer takes no picture. It has the server answer a Stop, which shows that
+the server reaches the controller, and names what is missing. Where the
+controller says it can run a private desktop and it does not start, the
+installation fails with the controller's reason.
+
+The environment file then has `plugin_loaded` and `mcp_image_delivery` false,
+since no agent has loaded the plugin or been given a picture. It holds the
+result of the check under `installation.server_proof`, with what was missing
+in `limitation`. It marks the live desktop's screencopy as unexercised.
+Where a supported agent was proved, `server_proof` is null.
+
+No check shows that your agent passes a tool's pictures to its model. The
+request the installer suggests for your first session does.
 
 ## Supported agents
 

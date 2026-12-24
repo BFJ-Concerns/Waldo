@@ -12,6 +12,9 @@ screenshots of outputs and windows, read an application's accessibility
 tree, and drive the pointer, keyboard, clipboard, windows and workspaces —
 then check what actually happened before it carries on.
 
+Any other agent that can use MCP servers can work with Waldo too:
+[Connecting another agent](#connecting-another-agent) says how.
+
 ![Claude Code asks Waldo to rename a folder in the Files app, then confirms the new name on screen and on disk](docs/images/demo.gif)
 
 > [!WARNING]
@@ -88,11 +91,13 @@ another drives the live one.
   systemd user manager (`systemctl --user` must work), which runs `waldod`.
 - A Rust toolchain with Cargo (Rust 1.88 or later) and the libxkbcommon
   development headers.
-- At least one supported agent on `PATH`:
-  [Claude Code](https://docs.anthropic.com/en/docs/claude-code) as
-  `claude`, the OpenAI Codex CLI as `codex`, or the Antigravity CLI
-  as `agy`. Sign in to every supported agent on `PATH` before installing.
-  The installer installs and proves Waldo in each one.
+- An agent that can start a local (stdio) MCP server, with a model that can
+  read pictures. The installer sets three up for you where it finds them on
+  `PATH`: [Claude Code](https://docs.anthropic.com/en/docs/claude-code) as
+  `claude`, the OpenAI Codex CLI as `codex`, and the Antigravity CLI
+  as `agy`. Sign in to each of those on `PATH` before installing, because
+  the installer proves Waldo in each one. You connect any other agent
+  yourself, once Waldo is installed.
 - Git, jq, realpath, rsync, sha256sum, systemctl and GNU timeout on `PATH`.
 - For private desktops: Xvfb, dbus-daemon with the AT-SPI bus service,
   `systemd-run` and `busctl`. Without them Waldo still serves your live
@@ -119,11 +124,77 @@ if any agent's proof fails. Each turn sends a screenshot of one of your
 outputs to that agent's service (Anthropic, OpenAI or Google), so clear
 anything sensitive from the screen first.
 
+With none of the three on `PATH`, the installer checks Waldo's MCP server
+itself instead and sends nothing to anyone. It ends by printing what to give
+your own agent.
+
 Run `./install-local` again to upgrade after pulling new changes. It takes
 no arguments; `./install-local --help` prints how it is used and changes
 nothing. [Installing Waldo](docs/installation.md) describes every step,
 rehearsal installs into a disposable directory, and how each agent is
 installed.
+
+### Connecting another agent
+
+The installer ends by printing these steps with your own paths filled in.
+
+1. Add Waldo to your agent's MCP servers. Many agents keep them in a JSON
+   file and take what the installer printed as it stands. It looks like this:
+
+   ```json
+   {
+     "mcpServers": {
+       "waldo": {
+         "command": "/home/you/.cargo/bin/waldo-mcp",
+         "env": {
+           "XDG_RUNTIME_DIR": "/run/user/1000",
+           "XDG_CONFIG_HOME": "/home/you/.config"
+         }
+       }
+     }
+   }
+   ```
+
+   If the file already lists other servers, add the `waldo` entry beside
+   them. If your agent has a form or another file format, give it the same
+   details: a local (stdio) server, that command, no arguments and those
+   environment variables. Keep the variables even if they look unnecessary.
+   Some agents pass almost none of their own environment to a server, and
+   Waldo then can't start.
+2. If your agent loads skills, link Waldo's into the directory it loads them
+   from. A link keeps the skill up to date when you upgrade:
+
+   ```sh
+   ln -s ~/.local/share/waldo/plugins/waldo/skills/desktop-control YOUR_AGENTS_SKILLS_DIRECTORY/
+   ```
+
+   If it doesn't load skills, Waldo tells the agent where to read the same
+   guidance from the MCP server.
+3. Make sure `~/.cargo/bin` is on the `PATH` your agent runs with. It opens
+   applications by running the `waldo` command there, so it also needs to be
+   able to run shell commands.
+4. Start a new session in your agent and ask:
+
+   ```text
+   Use Waldo to open a calculator on a private desktop, work out 17 × 23 with its buttons, and tell me what it shows.
+   ```
+
+   The pictures Waldo takes go to the service your agent uses.
+
+If it doesn't work:
+
+- **The agent has no Waldo tools.** Check that the command is the full path
+  the installer printed and that the environment variables are there, then
+  restart the agent. Waldo's server stops at once if it can't tell where its
+  controller is.
+- **Every Waldo tool fails.** Check that `systemctl --user status waldod`
+  says the controller is running. If it isn't, start it with
+  `systemctl --user start waldod`.
+- **The agent says it can't see a picture.** Some agents don't pass a tool's
+  pictures on to the model. Waldo needs one that does.
+
+After an upgrade, start a new session in your agent. The settings stay the
+same unless you installed with different ones.
 
 ## Usage
 
@@ -219,7 +290,8 @@ installer's.
 
 - Niri is the only supported compositor.
   The installer installs and proves the plugin in each supported agent on
-  `PATH`, and any agent's failure fails the installation.
+  `PATH`, and any agent's failure fails the installation. It can't check
+  any other agent, which you connect and try yourself.
 - On each desktop Waldo drives the foreground, with one driver at a time.
   Its pointer and keyboard input, a paste's chord included, go to the
   application in the foreground, and on your live desktop that foreground
