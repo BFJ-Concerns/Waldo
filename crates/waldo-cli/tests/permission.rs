@@ -32,9 +32,9 @@ fn a_person_sees_gives_and_takes_back_what_agents_may_use() {
     let config_home =
         std::env::temp_dir().join(format!("waldo-cli-permission-{}", std::process::id()));
     let kept = config_home.join("waldo/permissions/live-desktop");
-    let asked = "Agents ask before they look at and work on your desktop.";
-    let allowed = "Agents may look at and work on your desktop without asking you.";
-    let accounts = "Agents ask before they use your saved passwords";
+    let asked = "Agents need your yes before they look at and work on your desktop, windows you are signed in to included.";
+    let allowed = "Without asking, agents may look at and work on your desktop, windows you are signed in to included.";
+    let accounts = "Agents need your yes before they use your saved passwords";
 
     let at_first = says(&config_home, &[]);
     assert!(at_first.contains(asked), "{at_first}");
@@ -101,6 +101,6 @@ fn a_permission_that_could_not_be_written_is_not_given() {
 
     assert_eq!(fs::read_dir(&permissions).unwrap().count(), 0);
     let now = says(&config_home, &[]);
-    assert!(now.contains("Agents ask before they look at"), "{now}");
+    assert!(now.contains("need your yes before they look at"), "{now}");
     fs::remove_dir_all(config_home).unwrap();
 }

@@ -73,7 +73,9 @@ Use Waldo to open a calculator on a private desktop, work out 17 × 23 with its 
 ```
 
 If the installer said this machine cannot run private desktops, ask this
-instead. The agent asks for [your permission](permission.md) first:
+instead. Asking it is itself [your permission](permission.md#saying-yes-in-the-request),
+so the agent looks at your desktop, with everything open there, without asking
+you first. That yes lasts until you quit the app or tell the agent to stop:
 
 ```text
 Use Waldo to look at my own desktop, and tell me what is open there.

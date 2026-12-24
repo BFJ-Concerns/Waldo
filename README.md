@@ -110,9 +110,10 @@ tools.
 
 Some work can only be done on your own desktop, such as finishing a document
 you have open there. The agent asks you before it looks at your desktop or
-does anything on it, unless your request already put the work there. It also
-asks before it uses your saved passwords or the accounts you are signed in to.
-A yes lasts until you quit the app the agent runs in or tell the agent to
+does anything on it, unless your request already put the work there. A yes
+covers everything open there, including windows where you are signed in to an
+account. The agent asks separately before it uses a saved password or signs in
+to anything else as you. A yes lasts until you quit the app the agent runs in or tell the agent to
 stop, or you can allow it for good.
 [Giving an agent permission](docs/permission.md) says what each answer covers
 and how to take it back.
@@ -163,8 +164,9 @@ installer's.
 - The pictures, on-screen text and clipboard contents Waldo gives the agent go
   to the service that runs its model. Waldo hides nothing in them: anything
   visible in what the agent looks at can be sent.
-- Permission keeps an agent that follows its instructions off your desktop and
-  out of your accounts until you say yes. It is not a defence against an agent
+- Permission keeps an agent that follows its instructions off your desktop
+  until you say yes, and from signing in as you or using your passwords until
+  you say yes to that. It is not a defence against an agent
   that sets out to get round it.
 - A private desktop is not a sandbox. Programs there can read and change the
   same files as the agent that started them.

@@ -25,8 +25,9 @@ private desktop as on yours. It lets the agent sign in as you, have a password
 manager fill in a login, or start a program with your own profile.
 
 The two are separate. An agent allowed to use your desktop can use what is
-already open and signed in there. It asks again before it signs in to anything
-else or uses a saved password. Where a task needs both, one question covers
+already open and signed in there, even if you say no to your passwords and
+accounts. It asks again before it signs in to anything else or uses a saved
+password. Where a task needs both, one question covers
 both.
 
 ## What each answer does
@@ -35,13 +36,15 @@ both.
 | --- | --- |
 | Yes | Holds until you quit the app the agent runs in, or tell the agent to stop. |
 | Always | Every agent that uses Waldo on this computer goes ahead without asking, until you [take it back](#see-or-take-back-what-you-allowed). |
-| No | You are not asked again until you quit the app. If you change your mind sooner, tell the agent. |
+| No | You are not asked again while Waldo's server keeps running, which is usually until you quit the app. If you change your mind sooner, tell the agent. |
 | Closing the question | Counts as a no for now. The question comes back if the agent tries again. |
 
 A yes can outlast the conversation you gave it in, because many apps keep
 Waldo running from one conversation to the next. Once you have quit the app an
-agent asks again, even in a conversation you resume. It can ask sooner if the
-app restarts Waldo.
+agent asks again, even in a conversation you resume.
+
+An app can also restart Waldo's server while it stays open. That ends a yes
+and a no alike, so an agent can ask you again sooner than you expect.
 
 With always, your screen may be sent to the service of whichever agent you
 use, with no question first.
@@ -70,6 +73,10 @@ yes to your desktop, and it lasts as long as any other yes.
 
 If you tell it to use a particular login, as in "sign in to the wiki with my
 saved password", it takes that as a yes for that login, this once.
+
+The same goes for a yes in the conversation. If the agent asks there to use one
+login that it names, your yes is for that login alone, and it asks again before
+it uses another.
 
 ## See or take back what you allowed
 

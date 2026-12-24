@@ -45,7 +45,7 @@ impl Permission {
                 "While this file exists, agents using Waldo may look at and work on your\ndesktop without asking you. Delete it, or run\n`waldo permission live-desktop ask`, to be asked again.\n"
             }
             Self::Accounts => {
-                "While this file exists, agents using Waldo may use your saved passwords and\nthe accounts you are signed in to without asking you. Delete it, or run\n`waldo permission accounts ask`, to be asked again.\n"
+                "While this file exists, agents using Waldo may use your saved passwords and\nsign in to your accounts, on any desktop, without asking you. Delete it, or run\n`waldo permission accounts ask`, to be asked again.\n"
             }
         }
     }
