@@ -638,9 +638,9 @@ same one again can repeat it. Observe, and send only what is still to do.
 | `permission_needed` | The request is about the live desktop and the person has not said yes ([Permission](#permission)) |
 | `unknown_desktop` | The controller serves no desktop by that identifier, as once a private desktop has ended |
 | `stale_observation` | Waldo does not hold an observation the request names, for this connection on that desktop, or no longer keeps the pixels a comparison needs |
-| `focus_changed` | The focused window is not the one the cited observation recorded, or focus left the field text was going to. From an `observe`, the window named as its source does not have focus |
+| `focus_changed` | The focused window is not the one the cited observation recorded, input earlier in the batch gave another window the focus, or focus left the field text was going to. From an `observe`, the window named as its source is shown and does not have focus |
 | `geometry_changed` | The observed window or its output has moved, changed size or been transformed since |
-| `target_lost` | A window, workspace or output the request needs has gone, a window to be observed is on no workspace an output shows, or, for an action on an element, the window the observation named in `accessibility_window` is no longer on the workspace the output shows |
+| `target_lost` | A window, workspace or output the request needs has gone, a window to be observed is on a workspace its output does not show, or, for an action on an element, the window the observation named in `accessibility_window` is no longer on the workspace the output shows |
 | `stale_accessibility_target` | The element is no longer as the observation had it, or is in a window the batch may not act on ([Reading a window beside the focused one](#reading-a-window-beside-the-focused-one)) |
 | `lease_held` | Another connection drives the desktop, a lease on it is still being released, or a batch of the caller's own is still running |
 | `not_lease_owner` | A handover came from a connection that does not hold the lease, or a clipboard guard belongs to another driving session |

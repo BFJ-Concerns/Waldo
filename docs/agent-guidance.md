@@ -549,11 +549,12 @@ the agent:
 An Observe can be refused too, and the same Observe is refused again until its
 cause changes:
 
-- **`focus_changed`**: the window named as its `source` does not have focus.
-  The agent observes the output instead, or focuses the window first.
-- **`target_lost`**: that window has closed or is on no workspace an output
-  shows, or the output named has gone. The agent finds out with Query what is
-  there, and focuses the window if it is still open.
+- **`focus_changed`**: the window named as its `source` is shown but does not
+  have focus. The agent observes the output instead, or focuses the window
+  first.
+- **`target_lost`**: that window has closed or is on a workspace its output
+  does not show, or the output named has gone. The agent finds out with Query
+  what is there, and focuses the window if it is still open.
 - **`stale_observation`**: Waldo no longer holds the observation named in
   `continue_from`. The agent leaves that out.
 
