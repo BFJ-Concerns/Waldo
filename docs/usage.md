@@ -735,11 +735,18 @@ may still move focus itself, as by opening a window in answer.
 
 ## Accessibility limitations
 
-Waldo reads the elements an application publishes on its accessibility bus,
-up to 256 of them, with up to 512 characters of a text. It does not turn
-accessibility on in an application that leaves it off. Where an application
+Waldo reads the elements an application publishes on its accessibility bus
+and lists up to 256 of them, with up to 512 characters of a text. Those the
+application marks as showing are read before hidden ones, such as background
+tabs and closed menus. Where more than 256 are showing, those that can be
+acted on are kept before those that only hold text. Where an application
 publishes nothing, no elements are listed, and an agent works in its window
 from the picture, with pointer and keyboard.
+
+Many applications publish their elements only while accessibility is turned on
+for the desktop they run on:
+[Browsers and other applications that wait to be asked](#browsers-and-other-applications-that-wait-to-be-asked)
+says which.
 
 Where an observation asked for accessibility state and it is missing or
 partial, `accessibility_limitation` says why.
@@ -767,15 +774,87 @@ where:
 
 The elements were read but are partial where:
 
-- the tree was too large to read whole and was cut short, so an element
-  missing from the list is not thereby absent;
+- the window has more elements than are listed, so an element missing from
+  the list is not thereby absent; the limitation says whether any that are
+  showing were left out;
+- a Chromium window's page listed no elements within a second, because it is
+  empty or because the browser had not finished listing it;
 - the application's coordinates could not be anchored to the window's
   place on the screen, so the elements below the window carry no `bounds`
   while their other fields still hold; the window's own element still
   carries the window's bounds where Niri reports them within the observed
   area.
 
-Where both apply, the limitation gives each, separated by a semicolon.
+Where several apply, the limitation gives each, separated by a semicolon.
+
+## Browsers and other applications that wait to be asked
+
+Firefox, Chromium browsers such as Chrome and Brave, Electron applications and
+Qt applications publish their elements only while the desktop's accessibility
+switch is on. Applications built on GTK 4 publish theirs either way.
+
+A private desktop has a switch of its own, which Waldo turns on before
+anything is launched there. On your own desktop Waldo leaves the switch as it
+finds it, and reads whatever is published.
+
+In a browser's page an agent can press buttons and links, tick boxes and
+choose options, tabs, tree items and rows while another window has focus. These differ between browsers:
+
+- **Text.** `set_text` fills a field in a Firefox page. Chromium browsers and
+  Electron take no text for a page's fields that way, so it is refused with
+  `unsupported_capability`, and typing there needs the window in front.
+- **Drop-down lists.** Chromium lists the options of a closed one. Firefox
+  lists them once it is open, and then those in view.
+- **Lists that take several choices.** `select` adds to the choice in Chromium
+  and replaces it in Firefox.
+
+`select` is `executed` once the option shows as chosen, or has left the screen
+with the menu it was in. It leaves an option that is already chosen as it is.
+Where neither is seen within a second it is `indeterminate`, as with a list a
+page draws itself without marking what is chosen.
+
+In a browser or an Electron application, `select` does what a click on the
+element would, so a page that opens a row when it is clicked opens it. An
+element the browser does not list as one that can be selected, such as a button,
+is refused with `unsupported_capability` and nothing is sent.
+
+Outside a browser, `select` works in lists, trees and tabs. In a drop-down or a
+menu, Qt and GTK applications only highlight what is selected that way and keep
+the value they had, so Waldo refuses it with `unsupported_capability` and sends
+nothing. What chooses the option there depends on the application:
+
+- **GTK 3.** Invoking the option's own `Click` action chooses it, with the
+  drop-down open or closed. An option listed as a table cell has none, and takes
+  the keyboard or the pointer.
+- **GTK 4 and Qt.** The option takes the keyboard or the pointer, in the window
+  that has focus: open the drop-down, move to the option with the arrow keys and
+  press Enter, or click it. The `Toggle` action Qt lists on an option does not
+  choose it.
+- **A drop-down that can be typed in.** `set_text` on its text field sets the
+  value in Qt.
+
+### Turning accessibility on for your own desktop
+
+With the switch on, an agent you have allowed onto your desktop can work in
+your browser without taking your pointer or keyboard, save where it has to
+type into a Chromium page.
+
+```sh
+busctl --user set-property org.a11y.Bus /org/a11y/bus org.a11y.Status IsEnabled b true
+```
+
+- **What notices.** Firefox and Qt applications that are already open publish
+  their elements at once. Chrome, Brave, other Chromium browsers and Electron
+  applications look at the switch only as they start, so quit and reopen them.
+- **What it costs.** Browsers do more work on every page, which shows on very
+  large ones: in one rough test, a page of 6,000 rows took Firefox about twice
+  as long to rebuild, and Chrome several times as long to update.
+- **How long it lasts.** It is saved with your desktop's settings, as
+  `toolkit-accessibility`, so it can stay on after you log out.
+
+To turn it off, run the same command with `false` in place of `true`, then
+restart the applications that were publishing. Changing the saved setting with
+`gsettings` instead leaves the switch on until your session ends.
 
 ## An application that has stopped answering
 

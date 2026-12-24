@@ -384,6 +384,17 @@ missing_programs() {
     fi
 }
 
+# The browser test takes the first of these it finds.
+missing_chromium() {
+    local program
+    for program in google-chrome-stable google-chrome chromium chromium-browser brave; do
+        if type -P "$program" >/dev/null; then
+            return
+        fi
+    done
+    printf 'no Chromium browser on PATH'
+}
+
 # Print what is missing. A failed probe is a gate error.
 private_desktop_manager_prerequisites() {
     local names missing tries deadline=$((SECONDS + 10))
@@ -663,6 +674,12 @@ test_private_desktops() {
         "$gtk_runtime" -p waldo-service --test nested_service
     test_with_prerequisites an_element_action_reaches_a_window_beside_the_focused_one_and_leaves_focus_alone \
         "$gtk_runtime" -p waldo-service --test nested_service
+    test_with_prerequisites a_list_takes_a_choice_and_a_drop_down_that_would_only_highlight_it_refuses \
+        "$gtk_runtime" -p waldo-service --test nested_service
+    test_with_prerequisites a_chromium_page_is_read_and_worked_beside_the_focused_window \
+        "${gtk_runtime:-$(missing_chromium)}" -p waldo-service --test nested_service
+    test_with_prerequisites a_firefox_page_is_read_and_worked_beside_the_focused_window \
+        "${gtk_runtime:-$(missing_programs firefox)}" -p waldo-service --test nested_service
     test_with_prerequisites a_qt_applications_elements_are_named_and_worked_in_the_window_they_were_read_in \
         "${runtime:-$qt}" -p waldo-service --test nested_service
     test_with_prerequisites qt_windows_of_one_title_are_given_their_own_elements_or_none \
