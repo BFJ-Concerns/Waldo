@@ -7,7 +7,7 @@
 
 use std::{
     fs,
-    os::unix::fs::DirBuilderExt,
+    os::unix::{fs::DirBuilderExt, net::UnixListener},
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -127,6 +127,23 @@ async fn query_private(client: &mut ControllerClient) -> Result<Box<QueryResult>
     }
 }
 
+/// [`query_private`], asked again while the backend is slow to answer.
+async fn answered_private(client: &mut ControllerClient) -> Box<QueryResult> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match query_private(client).await {
+            Ok(result) => return result,
+            Err(error) => assert!(
+                error.code == ErrorCode::BackendFailure
+                    && error.retryable
+                    && Instant::now() < deadline,
+                "{error:?}"
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 async fn private_desktops(client: &mut ControllerClient) -> Vec<DesktopState> {
     match client
         .request(&ClientMessage::ListDesktops {
@@ -137,6 +154,43 @@ async fn private_desktops(client: &mut ControllerClient) -> Vec<DesktopState> {
     {
         ServerMessage::Desktops { desktops, .. } => desktops,
         other => panic!("unexpected list response: {other:?}"),
+    }
+}
+
+/// An X server that took a dead desktop's display before the desktop was
+/// closed, as an Xvfb choosing its own display does: it goes by the socket,
+/// whatever the lock says, and leaves the lock alone.
+struct OtherServer {
+    socket: X11File,
+    lock: PathBuf,
+    _listener: UnixListener,
+}
+
+impl OtherServer {
+    /// Nothing where the desktop had no X11 display, or where a real server
+    /// was quicker to take it.
+    fn take_display(files: &[X11File]) -> Option<Self> {
+        let [socket, lock] = files else {
+            return None;
+        };
+        if !socket.remains() {
+            return None;
+        }
+        fs::remove_file(&socket.path).unwrap();
+        let listener = UnixListener::bind(&socket.path).ok()?;
+        Some(Self {
+            socket: X11File::at(socket.path.clone()),
+            lock: lock.path.clone(),
+            _listener: listener,
+        })
+    }
+}
+
+impl Drop for OtherServer {
+    fn drop(&mut self) {
+        if self.socket.remains() {
+            let _ = fs::remove_file(&self.socket.path);
+        }
     }
 }
 
@@ -240,12 +294,13 @@ async fn a_desktop_whose_compositor_died_is_closed_and_its_owner_given_a_new_one
         panic!("Act did not take a lease: {acted:?}");
     };
     assert_eq!(
-        query_private(&mut owner).await.unwrap().driving_session,
+        answered_private(&mut owner).await.driving_session,
         Some(result.driving_session)
     );
 
     let record = Arc::clone(&host.started.lock().unwrap()[0]);
     kill_compositor(&record.directory);
+    let other_server = OtherServer::take_display(&record.x11_files);
 
     // Until the controller has closed it, the owner's desktop is refused
     // as ended, and the refusal says to try again. A request that reaches
@@ -288,9 +343,20 @@ async fn a_desktop_whose_compositor_died_is_closed_and_its_owner_given_a_new_one
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
+    // The dead desktop's lock is gone, and the server that took its display
+    // since keeps its socket. Only an X server that found the lock gone
+    // could have replaced that socket, and it leaves a lock of its own.
+    if let Some(other) = other_server {
+        assert!(
+            other.socket.remains() || other.lock.exists(),
+            "removed another server's {}",
+            other.socket.path.display()
+        );
+    }
+
     // The owner's next request is given a new, empty desktop of its own.
     assert_eq!(record.releases.load(Ordering::SeqCst), 1);
-    let replacement = query_private(&mut owner).await.unwrap();
+    let replacement = answered_private(&mut owner).await;
     assert!(replacement.driving_session.is_none());
     assert!(replacement.windows.is_empty());
     assert!(
