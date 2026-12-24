@@ -42,12 +42,14 @@ agent needs it.
   `{"live_desktop":"always"}`, and does not ask again while it stands.
   Until then a request about the live desktop is refused with
   `permission_needed`, a Query included. That refusal means that nothing
-  has been recorded: the operator may have said yes to an earlier session,
-  or to this one before its server restarted, and an agent that has a yes
-  in this conversation records it again without asking. Told no, or with
-  nobody to answer, the agent leaves the live desktop alone and says what
-  it could not do. Where the operator takes a yes back, the agent records
-  `ask`.
+  has been recorded, which is not always that nobody has said yes. A yes
+  for this once is lost when the server restarts, so an agent that had one
+  earlier in this conversation records it again without asking. A yes for
+  good survives a restart, so one that no longer stands has been taken back,
+  with `waldo permission` or through another agent, and the agent asks
+  afresh. Told no, or with nobody to answer, the agent leaves the live
+  desktop alone and says what it could not do. Where the operator takes a
+  yes back, the agent records `ask`.
 - **Permission for passwords and accounts.** The agent also asks before it
   uses the operator's saved passwords or an account they are signed in to,
   on a private desktop as on the live one: launching an application at the
