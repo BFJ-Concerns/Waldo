@@ -85,22 +85,31 @@ async fn request(client: &mut ControllerClient, message: ClientMessage) -> Serve
         .unwrap()
 }
 
+/// Queries `desktop`, asking again while the refusal says a retry can help: a
+/// compositor that has only just started can miss a deadline on a busy machine.
 async fn query(client: &mut ControllerClient, desktop: Option<DesktopSelector>) -> QueryResult {
-    let reply = request(
-        client,
-        ClientMessage::Query {
-            request_id: RequestId::new(2),
-            request: QueryRequest {
-                include_windows: true,
-                desktop,
+    let deadline = Instant::now() + FIXTURE_DEADLINE;
+    loop {
+        let reply = request(
+            client,
+            ClientMessage::Query {
+                request_id: RequestId::new(2),
+                request: QueryRequest {
+                    include_windows: true,
+                    desktop,
+                },
             },
-        },
-    )
-    .await;
-    let ServerMessage::Queried { result, .. } = reply else {
-        panic!("Query failed: {reply:?}");
-    };
-    *result
+        )
+        .await;
+        match reply {
+            ServerMessage::Queried { result, .. } => return *result,
+            ServerMessage::Error { error, .. } if error.retryable && Instant::now() < deadline => {
+                eprintln!("Query refused, asking again: {error:?}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            reply => panic!("Query failed: {reply:?}"),
+        }
+    }
 }
 
 async fn end_desktop(client: &mut ControllerClient, desktop_id: DesktopId) {
