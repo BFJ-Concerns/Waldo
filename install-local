@@ -212,7 +212,7 @@ check_codex_marketplace_location() {
 # installed manifests can pass them to its MCP server.
 runtime_settings=(WALDO_SOCKET_PATH WALDO_LEASE_IDLE_TIMEOUT_SECONDS
     WALDO_CLIPBOARD_PASTE_CHORD WALDO_MODEL_IMAGE_MAX_EDGE
-    WALDO_MODEL_IMAGE_FORMAT)
+    WALDO_MODEL_IMAGE_FORMAT WALDO_MODEL_IMAGE_MAX_BYTES)
 # GNU timeout signals the proof's process group, including its MCP server.
 proof_deadline=300
 run_proof() {
@@ -333,7 +333,7 @@ install_plugin_copy() {
         manifest_tmp="$(mktemp)"
         jq --arg command "$mcp_bin" --argjson env "$server_env" \
             '.mcpServers.waldo.command = $command
-            | if $env == {} then . else .mcpServers.waldo.env = $env end' \
+            | if $env == {} then . else .mcpServers.waldo.env += $env end' \
             "$plugin_home/$manifest" >"$manifest_tmp"
         install -m 0644 "$manifest_tmp" "$plugin_home/$manifest"
         rm -f -- "$manifest_tmp"

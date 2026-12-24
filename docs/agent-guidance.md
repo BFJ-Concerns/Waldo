@@ -193,7 +193,14 @@ agent needs it.
 - **Coordinate conversion.** The linear image-to-logical formula in
   [Image coordinates and results](usage.md#image-coordinates-and-results), with
   no undeclared display or preview scale and no second rotation or reflection
-  on transformed outputs.
+  on transformed outputs. Where a picture came in parts, a point in one part
+  maps into that part's own `logical_bounds` by its `image_pixels`, and the
+  whole picture's `model_image_pixels` plays no part.
+- **Pictures in parts.** On a client that shows its model only small
+  pictures, one observation's picture can arrive as several, each after a
+  line giving its number and where it lies. Together they are that one
+  observation: the agent reads them all, and a batch planned from any of
+  them cites it. An element cut by an edge continues in the part beside it.
 - **Looking closer.** The agent observes a whole output to find things and
   see the general layout, and a region of it to read detail or while the
   work stays in one part of the screen. Where something is too small or

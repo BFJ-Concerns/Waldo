@@ -336,9 +336,19 @@ over 16,383 pixels, which WebP cannot hold, is sent as a PNG.
 Small text is lost first when a picture is scaled down, by
 `WALDO_MODEL_IMAGE_MAX_EDGE` or by the client. An Observe of a region
 returns that part of the screen as a picture of its own, unscaled where it
-fits the limit. Some clients also treat large pictures differently: the
-Antigravity CLI shows its model a picture of 10,240 bytes or fewer in the
-call that took it, and saves a larger one to a file the model has to open.
+fits the limit.
+
+Some clients show their model only a small picture: the Antigravity CLI
+shows one of 10,240 bytes or fewer in the call that took it, and saves a
+larger one to a file the model has to open. Its plugin therefore sets
+`WALDO_MODEL_IMAGE_MAX_BYTES`, and MCP cuts a larger picture, at its full
+resolution, into up to nine parts within that size. The result then carries
+one image content block for each part, each after a line of text such as
+`Part 2 of 4: {"image_pixels":{…},"logical_bounds":{…}}`, and the observation's
+`image.parts` lists the same in order. An image point in a part maps into that
+part's `logical_bounds` by the formula above, with the part's `image_pixels`
+in place of `model_image_pixels`, which still describes the whole picture. A
+picture that would need more than nine parts is sent whole.
 
 Geometry-dependent actions cite the observation used for their coordinates,
 and `continue_from` must name an observation of exactly the same source.

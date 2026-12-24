@@ -23,7 +23,7 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     fmt, fs, io,
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroUsize},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -71,6 +71,13 @@ pub const MODEL_IMAGE_FORMAT: SettingSpec = SettingSpec {
     default: Some("webp"),
 };
 
+/// Bytes above which an image delivered through MCP is cut into parts, for a
+/// client that shows its model no larger picture. Unset, none is cut.
+pub const MODEL_IMAGE_MAX_BYTES: SettingSpec = SettingSpec {
+    name: "WALDO_MODEL_IMAGE_MAX_BYTES",
+    default: None,
+};
+
 /// The formats MCP images can be delivered in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelImageFormat {
@@ -89,6 +96,7 @@ pub const ALL: &[SettingSpec] = &[
     CLIPBOARD_PASTE_CHORD,
     MODEL_IMAGE_MAX_EDGE,
     MODEL_IMAGE_FORMAT,
+    MODEL_IMAGE_MAX_BYTES,
 ];
 
 /// Where a resolved value came from, for error messages.
@@ -360,6 +368,22 @@ impl Settings {
         }
     }
 
+    /// The most bytes one delivered MCP image may take, if there is a limit.
+    pub fn model_image_max_bytes(&self) -> Result<Option<NonZeroUsize>, SettingsError> {
+        let Some((value, source)) = self.text(MODEL_IMAGE_MAX_BYTES)? else {
+            return Ok(None);
+        };
+        value
+            .parse()
+            .map(Some)
+            .map_err(|_| SettingsError::InvalidValue {
+                name: MODEL_IMAGE_MAX_BYTES.name,
+                source: source.clone(),
+                value: value.to_owned(),
+                reason: "expected a positive whole number of bytes".into(),
+            })
+    }
+
     /// The driving lease's idle timeout: at least one second, never disabled.
     pub fn lease_idle_timeout(&self) -> Result<Duration, SettingsError> {
         let (value, source) = match self.text(LEASE_IDLE_TIMEOUT_SECONDS)? {
@@ -419,6 +443,8 @@ fn declared(name: &str) -> Option<SettingSpec> {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
+
     use std::{
         ffi::{OsStr, OsString},
         os::unix::ffi::OsStrExt,
@@ -603,6 +629,27 @@ mod tests {
                 resolve(None, &[("WALDO_MODEL_IMAGE_FORMAT", value)]).unwrap_err(),
                 SettingsError::InvalidValue {
                     name: "WALDO_MODEL_IMAGE_FORMAT",
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn model_image_bytes_are_unlimited_unless_a_positive_number_is_set() {
+        let resolve = |environment: &[(&str, &str)]| {
+            settings(None, environment).unwrap().model_image_max_bytes()
+        };
+        assert_eq!(resolve(&[]).unwrap(), None);
+        assert_eq!(
+            resolve(&[("WALDO_MODEL_IMAGE_MAX_BYTES", "10240")]).unwrap(),
+            NonZeroUsize::new(10_240)
+        );
+        for value in ["", "0", "-1", "10k"] {
+            assert!(matches!(
+                resolve(&[("WALDO_MODEL_IMAGE_MAX_BYTES", value)]).unwrap_err(),
+                SettingsError::InvalidValue {
+                    name: "WALDO_MODEL_IMAGE_MAX_BYTES",
                     ..
                 }
             ));

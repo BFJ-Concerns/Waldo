@@ -37,6 +37,7 @@
 mod error;
 mod guidance;
 mod jsonrpc;
+mod parts;
 mod resources;
 mod result;
 mod revision;

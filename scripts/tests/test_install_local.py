@@ -911,7 +911,11 @@ class InstallerTests(unittest.TestCase):
         for name in (".mcp.json", ".mcp.claude.json", "mcp_config.json"):
             with self.subTest(manifest=name):
                 server = json.loads((plugin_home / name).read_text())["mcpServers"]["waldo"]
-                self.assertEqual(server["env"], {"XDG_CONFIG_HOME": str(Path(self.env["HOME"]) / ".config")})
+                source = json.loads((REPO / "plugins/waldo" / name).read_text())["mcpServers"]["waldo"]
+                self.assertEqual(server["env"], source.get("env", {}) | {
+                    "XDG_CONFIG_HOME": str(Path(self.env["HOME"]) / ".config")})
+        # The Antigravity CLI shows its model no larger picture in the call.
+        self.assertEqual(server["env"]["WALDO_MODEL_IMAGE_MAX_BYTES"], "10240")
 
     def test_plugin_copy_names_the_resolved_binary_in_every_mcp_manifest(self):
         sources = {name: (REPO / "plugins/waldo" / name).read_bytes()
@@ -931,7 +935,8 @@ class InstallerTests(unittest.TestCase):
                 expected = json.loads(original)
                 expected["mcpServers"]["waldo"]["command"] = str(destination / "bin/waldo-mcp")
                 # The overrides the service receives travel with the server.
-                expected["mcpServers"]["waldo"]["env"] = {
+                # What a manifest sets for its own client stays beside them.
+                expected["mcpServers"]["waldo"]["env"] = expected["mcpServers"]["waldo"].get("env", {}) | {
                     "WALDO_SOCKET_PATH": socket, "XDG_CONFIG_HOME": str(install_root / "home/.config"),
                     "WALDO_MODEL_IMAGE_MAX_EDGE": "800", "WALDO_MODEL_IMAGE_FORMAT": "png"}
                 self.assertEqual(installed, expected)
@@ -1150,6 +1155,16 @@ class InstallerTests(unittest.TestCase):
                 self.assertTrue(proves, summary)
                 self.assertEqual(summary, {"observe_calls": 1, "image_paths": [str(media)], "mutating_calls": 0,
                                            "completion_markers": 1, "saved_images": 1})
+
+    def test_agy_turn_proof_accepts_a_picture_delivered_in_parts(self):
+        first, second = self.saved_media("media_0.webp"), self.saved_media("media_1.webp")
+        output = "\n".join((json.dumps(observation(True)), 'Part 1 of 2: {"image_pixels":{}}',
+                            f"[Resource offloaded to file://{first}]", 'Part 2 of 2: {"image_pixels":{}}',
+                            f"[Resource offloaded to file://{second}]"))
+        summary, proves = self.agy_summary([agy_tool_step(3, "observe", output),
+                                            agy_result("MCP_IMAGE_PROOF_OK")])
+        self.assertTrue(proves, summary)
+        self.assertEqual(summary["saved_images"], 1)
 
     def test_agy_turn_proof_refuses_a_turn_without_a_live_desktop_image(self):
         # As for Claude Code, the model's words are never the proof.

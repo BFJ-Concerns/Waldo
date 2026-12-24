@@ -34,6 +34,7 @@ launched. Restart `waldod` after changing a value it reads.
 | `WALDO_CLIPBOARD_PASTE_CHORD` | `ctrl+v` | Clipboard-paste key names separated by `+`; whitespace around each name is trimmed and empty names are refused at start-up. Key names use the virtual keyboard vocabulary and are checked against the active layout at paste time; an unavailable key fails without a default-chord fallback. |
 | `WALDO_MODEL_IMAGE_MAX_EDGE` | `2048` | Maximum longest edge in pixels for MCP images. A positive whole number; smaller images are delivered unscaled. Restart the MCP process after changing it. |
 | `WALDO_MODEL_IMAGE_FORMAT` | `webp` | Format of MCP images: `webp`, or `png` for a client or model that cannot read WebP. PNGs are several times larger. Restart the MCP process after changing it. |
+| `WALDO_MODEL_IMAGE_MAX_BYTES` | unset | Bytes above which an MCP picture is cut into up to nine parts, each within this size, for a client that shows its model no larger picture. A positive whole number; unset, pictures are never cut. The Antigravity CLI plugin sets it to `10240` in the server's environment, which wins over the settings file. Restart the MCP process after changing it. |
 
 ## Keyboard layout
 
