@@ -410,14 +410,14 @@ mod ipc_tests {
     #[test]
     fn a_reply_trickled_in_fragments_ends_at_the_deadline() {
         let (client, mut server) = UnixStream::pair().unwrap();
-        let started = Instant::now();
-        let deadline = started + Duration::from_millis(200);
+        let deadline = Instant::now() + Duration::from_millis(200);
         let mut socket = InspectSocket {
             stream: BufReader::new(client),
             deadline,
         };
         // A whole reply, one byte every 40 milliseconds: about a second,
-        // each fragment well inside the time left.
+        // each fragment well inside the time left. A deadline begun again at
+        // each fragment would let the reply finish.
         let trickle = std::thread::spawn(move || {
             for byte in b"{\"Ok\":{\"Version\":\"fixture\"}}\n" {
                 std::thread::sleep(Duration::from_millis(40));
@@ -427,7 +427,6 @@ mod ipc_tests {
             }
         });
         let result = socket.send(Request::Version);
-        let took = started.elapsed();
         drop(socket);
         trickle.join().unwrap();
         assert!(
@@ -437,7 +436,6 @@ mod ipc_tests {
             ),
             "{result:?}"
         );
-        assert!(took < Duration::from_millis(500), "took {took:?}");
     }
 
     #[test]

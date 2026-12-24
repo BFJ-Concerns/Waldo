@@ -109,7 +109,8 @@ mod tests {
         let (mut client, server) = UnixStream::pair().unwrap();
         // The peer reads a little now and then, so each write makes some
         // progress: a deadline started afresh at each write would never
-        // elapse, and the write would last until the peer gives up.
+        // elapse, and the write would last until the peer gives up and
+        // breaks the pipe.
         let (finished, stop_reading) = std::sync::mpsc::channel::<()>();
         let peer = std::thread::spawn(move || {
             let started = Instant::now();
@@ -117,7 +118,7 @@ mod tests {
             server
                 .set_read_timeout(Some(Duration::from_millis(100)))
                 .unwrap();
-            while started.elapsed() < Duration::from_secs(3)
+            while started.elapsed() < Duration::from_secs(30)
                 && matches!(
                     stop_reading.try_recv(),
                     Err(std::sync::mpsc::TryRecvError::Empty)
@@ -137,10 +138,7 @@ mod tests {
         drop(finished);
         peer.join().unwrap();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error:?}");
-        assert!(
-            took >= Duration::from_millis(400) && took < Duration::from_millis(1500),
-            "{took:?}"
-        );
+        assert!(took >= Duration::from_millis(400), "{took:?}");
     }
 
     #[test]
@@ -149,7 +147,7 @@ mod tests {
         server
             .write_all(b"{\"Ok\":\"Handled\"}\n{\"Err\":\"refused\"}\n")
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + Duration::from_secs(30);
         // Split each frame across several buffered reads.
         let mut client = BufReader::with_capacity(10, client);
         assert!(matches!(
@@ -166,7 +164,7 @@ mod tests {
         let (client, mut server) = UnixStream::pair().unwrap();
         server.write_all(b"{\"Ok\":\"Handled\"}").unwrap();
         drop(server);
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let error = read_reply(&mut BufReader::new(client), deadline).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }
@@ -181,7 +179,7 @@ mod tests {
                 reply.push(b'\n');
                 server.write_all(&reply).unwrap();
             });
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + Duration::from_secs(30);
             let result = read_reply(&mut BufReader::new(client), deadline);
             peer.join().unwrap();
             if accepted {

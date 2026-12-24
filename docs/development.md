@@ -25,21 +25,31 @@ This needs Rust 1.88 or later and the libxkbcommon development headers.
 - Clippy with warnings denied
 - `systemd-analyze --user verify` on the service file
 - `cargo test --workspace`
+- the Qt fixture test, where Python 3 has PySide6
 - private desktop tests with available prerequisites
 - live-session tests on Niri
 - the Python tests under `scripts/tests`
+- a check that every test Cargo ignored was run, omitted for a missing
+  prerequisite or is listed as opt-in
 
-It stops at the first failure. `scripts/gate --all` continues through
-every stage after a failure and names the stages that failed, and
+It stops at the first stage that fails. `scripts/gate --all` continues
+through every stage after a failure and names the stages that failed, and
 `scripts/gate --check` runs every stage except the tests. Individual
 ignored test invocations have five minutes, including any compilation.
 The Python suite has ten minutes and the disposable session stage has
 twenty minutes.
 
-The final test summary lists prerequisite omissions and Python skips,
-including those recorded in the disposable session. Tests in a stage
-that could not start are covered by the stage failure. Live clipboard
-tests are opt-in and appear separately in the summary.
+The final test summary names each test left out and why: a missing
+prerequisite, a Python skip, or a stage, a failed check or an interruption
+that ended the run before it. The workspace suite and the Python suite are
+each named as a whole where they never started. The summary includes what
+the disposable session left out. The live clipboard tests are opt-in and
+are named separately.
+
+`#[ignore]` a Rust test that needs something the machine may lack, and add
+it to `scripts/gate` with a check for what it needs, or to the script's
+opt-in list. A full run fails, naming the test, where neither was done. A
+test that finds its prerequisite missing and returns is counted as passed.
 
 On a machine without a Niri session, run `scripts/gate --all` from the
 repository root. The gate starts a disposable Niri on Xvfb with its own
@@ -57,8 +67,9 @@ The Python suite runs with `python3`, or the interpreter
 `WALDO_GATE_PYTHON` names, and names each skipped fixture window test and
 its missing prerequisite. Set `WALDO_GATE_REQUIRE_FIXTURE_WINDOWS=1` and
 `WALDO_GATE_REQUIRE_PRIVATE_DESKTOPS=1` to make missing fixture window or
-private desktop prerequisites fail the gate. The hosted gate sets both
-flags, so missing prerequisites for those tests fail CI.
+private desktop prerequisites fail the gate. The first covers PySide6 for
+the Qt fixture test too. The hosted gate sets both flags, so missing
+prerequisites for those tests fail CI.
 
 ## Tests that need a live desktop
 

@@ -419,10 +419,14 @@ agent needs it.
   input, so a difference no wider than a text caret, and no taller than a
   line of large text, is no change at once: it is a blink once its
   pixels have turned back the way they came, and a change where they still
-  go one way a second after the first such difference, as a growing fill,
+  go one way a second after the first such difference, and at least six
+  differences have gone so if any two frames since came more than 250 ms
+  apart, as a growing fill,
   text drawn a sliver at a time or a thin line whose colour keeps moving
   do; until then the frame is not `settled`, and Act goes on starting
-  captures until a second and one capture after the first such difference
+  captures until a second and one capture after the first such difference,
+  or up to five captures after it where frames come that far apart and go
+  on differing,
   to see which it is, and the last of them may end later. Typing then settles once the
   text holds still, a key after which only the caret blinked leaves the
   frame `unchanged`, and something wider that keeps changing, such as a
