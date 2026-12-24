@@ -660,9 +660,11 @@ prove_server() {
     return 1
 }
 
-# What a person does in an agent the installer does not set up itself.
+# What a person does in an agent the installer does not set up itself. The
+# agent runs the waldo command from its own shell, which has nothing the
+# server alone was given.
 print_connection() {
-    local settings trial
+    local settings trial step=2
     settings="$(connection_settings)" || return 1
     if [[ -z "$proof_desktop_missing" ]]; then
         trial="Use Waldo to open a calculator on a private desktop, work out 17 × 23 with its buttons, and tell me what it shows."
@@ -675,12 +677,13 @@ print_connection() {
     printf '   with that command, no arguments and those environment variables.\n'
     printf '2. If it loads skills, link this directory into its skills directory:\n     %s\n' \
         "$plugin_home/skills/desktop-control"
-    if [[ "$(command -v waldo || true)" -ef "$waldo_bin" ]]; then
-        printf '3. Start a new session in it, and ask:\n     %s\n' "$trial"
-    else
-        printf '3. Put %s on the PATH your agent runs with. It opens\n   applications with the waldo command there.\n' "$bin_dir"
-        printf '4. Start a new session in it, and ask:\n     %s\n' "$trial"
+    if [[ ! "$(command -v waldo || true)" -ef "$waldo_bin" ]]; then
+        printf '%s. Put %s on the PATH your agent runs with. It opens\n   applications with the waldo command there.\n' "$((++step))" "$bin_dir"
     fi
+    if [[ -v WALDO_SOCKET_PATH ]]; then
+        printf '%s. Start your agent with this in its environment too, for the waldo command:\n     WALDO_SOCKET_PATH=%q\n' "$((++step))" "$WALDO_SOCKET_PATH"
+    fi
+    printf '%s. Start a new session in it, and ask:\n     %s\n' "$((++step))" "$trial"
     printf '\nThe pictures Waldo takes go to the service your agent uses.\n'
     printf '"Connecting another agent" in README.md says what to do if it does not work.\n'
 }

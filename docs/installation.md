@@ -84,8 +84,8 @@ installer reports its exit status.
 The profile records the live desktop's outputs and keyboard layout as
 environment facts, from the installer's own `waldo query`, which takes no
 picture. It marks as available the Niri IPC capability that query exercises
-and, where the proofs ran, the private desktop they ran on. Other capabilities that Query reports as available on the live desktop are
-marked as unexercised. Capabilities that Query reports as unavailable keep
+and, where the proofs ran, the private desktop they ran on. Other
+capabilities that Query reports as available on the live desktop are marked as unexercised. Capabilities that Query reports as unavailable keep
 the limitation Query returned. Use Query to see what the controller
 currently offers.
 
@@ -109,9 +109,9 @@ variables it then prints for your own agent, and passes nothing else but
 `HOME` and `PATH`. So the check covers the connection you are about to set
 up, up to your agent itself. It sends nothing to anyone.
 
-The installer starts an empty private desktop, has the server Query it and
-Observe one of its outputs, and ends it. The installation fails unless the
-server returns a picture of that desktop.
+The installer has the server Query the empty private desktop it started for
+the purpose and Observe that desktop's output. The installation fails unless
+the server returns a picture of that desktop.
 
 Where the machine lacks something a private desktop needs, such as Xvfb, the
 installer takes no picture. It has the server answer a Stop, which shows that
@@ -121,9 +121,9 @@ installation fails with the controller's reason.
 
 The environment file then has `plugin_loaded` and `mcp_image_delivery` false,
 since no agent has loaded the plugin or been given a picture. It holds the
-result of the check under `installation.server_proof`, with what was missing
-in `limitation`. It marks the live desktop's screencopy as unexercised.
-Where a supported agent was proved, `server_proof` is null.
+result of the check under `installation.server_proof`, and what was missing,
+if anything, in `proof_limitation`. Where a supported agent is present,
+`server_proof` is null.
 
 No check shows that your agent passes a tool's pictures to its model. The
 request the installer suggests for your first session does.

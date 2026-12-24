@@ -62,7 +62,8 @@ stage but the tests and starts no session, `--private-desktops` and
 Run `./install-local` only when a change is ready to replace your live
 installation (a rehearsal with `WALDO_INSTALL_ROOT` leaves it alone): it
 builds and installs the binaries, enables the user service, installs the
-plugin, proves plugin loading and image delivery on a private desktop, and
+plugin, proves plugin loading and image delivery on a private desktop (with
+no supported agent on `PATH`, it checks `waldo-mcp` there itself), and
 records the live environment it found — outputs, scale, transforms, keyboard
 layout, capabilities — as the installation's profile. It needs the active
 Niri session. `plugins/waldo/` is the plugin source; never patch the installed

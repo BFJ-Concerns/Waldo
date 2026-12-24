@@ -855,7 +855,18 @@ class InstallerTests(unittest.TestCase):
         skill = plugin / "skills/desktop-control"
         self.assertTrue((skill / "SKILL.md").is_file())
         self.assertIn(str(skill), printed)
-        self.assertIn(f"Put {cargo / 'bin'} on the PATH", printed)
+        self.assertIn(f"3. Put {cargo / 'bin'} on the PATH", printed)
+        # The agent's own shell runs the waldo command, and lacks what only
+        # the server was given.
+        self.assertIn(f"     WALDO_SOCKET_PATH={server['env']['WALDO_SOCKET_PATH']}\n5. Start a new session", printed)
+
+    def test_the_connection_steps_leave_out_what_the_agent_already_has(self):
+        printed = self.successful_steps(
+            'resolve_installation\nproof_desktop_missing=""\ninstall -D /dev/null "$waldo_bin"\n'
+            'chmod +x "$waldo_bin"\nPATH="$bin_dir:$PATH"\nprint_connection')
+        self.assertNotIn("on the PATH", printed)
+        self.assertNotIn("WALDO_SOCKET_PATH", printed)
+        self.assertIn("3. Start a new session", printed)
 
     def test_the_connection_is_printed_beside_a_proved_agent(self):
         result, profile, _ = self.rehearsal_entry(agents=("codex",), canonical=True)

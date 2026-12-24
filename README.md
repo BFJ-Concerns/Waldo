@@ -163,8 +163,18 @@ The installer ends by printing these steps with your own paths filled in.
    environment variables. Keep the variables even if they look unnecessary.
    Some agents pass almost none of their own environment to a server, and
    Waldo then can't start.
+
+   In [opencode](https://opencode.ai), for example, one command does it:
+
+   ```sh
+   opencode mcp add waldo --global \
+     --env XDG_RUNTIME_DIR=/run/user/1000 --env XDG_CONFIG_HOME=/home/you/.config \
+     -- /home/you/.cargo/bin/waldo-mcp
+   ```
+
 2. If your agent loads skills, link Waldo's into the directory it loads them
-   from. A link keeps the skill up to date when you upgrade:
+   from, such as `~/.config/opencode/skills`. A link keeps the skill up to
+   date when you upgrade:
 
    ```sh
    ln -s ~/.local/share/waldo/plugins/waldo/skills/desktop-control YOUR_AGENTS_SKILLS_DIRECTORY/
@@ -174,7 +184,9 @@ The installer ends by printing these steps with your own paths filled in.
    guidance from the MCP server.
 3. Make sure `~/.cargo/bin` is on the `PATH` your agent runs with. It opens
    applications by running the `waldo` command there, so it also needs to be
-   able to run shell commands.
+   able to run shell commands. If you installed with `WALDO_SOCKET_PATH` set,
+   start your agent with it set too, so that the command finds your
+   controller.
 4. Start a new session in your agent and ask:
 
    ```text
@@ -200,8 +212,9 @@ same unless you installed with different ones.
 
 ## Usage
 
-Start Claude Code, the Codex CLI or the Antigravity CLI and ask for
-something that needs a desktop application, for example:
+Start Claude Code, the Codex CLI, the Antigravity CLI or the agent you
+connected, and ask for something that needs a desktop application, for
+example:
 
 ```text
 Open a calculator, work out 17 × 23 with its buttons, and tell me what it shows.
