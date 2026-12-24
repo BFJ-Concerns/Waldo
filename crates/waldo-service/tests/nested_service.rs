@@ -2797,6 +2797,21 @@ impl OrderPage {
     }
 }
 
+/// Chooses a tab, a tree item and a row that a page draws itself, after the
+/// page has been told `told`.
+async fn choose_what_the_page_draws(page: &mut OrderPage, told: &str) {
+    let mut told = told.to_owned();
+    for (role, name, heard) in [
+        ("page tab", "Delivery", "tab Delivery"),
+        ("tree item", "Archive", "treeitem Archive"),
+        ("table row", "Courier", "row Courier"),
+    ] {
+        told = format!("{told}, {heard}");
+        let select = waldo_protocol::AccessibilityOperation::Select {};
+        page.work(role, name, select, &told).await;
+    }
+}
+
 fn press() -> waldo_protocol::AccessibilityOperation {
     waldo_protocol::AccessibilityOperation::Invoke {
         action: "press".into(),
@@ -2849,6 +2864,8 @@ async fn a_chromium_page_is_read_and_worked_beside_the_focused_window() {
     )
     .await;
 
+    choose_what_the_page_draws(&mut page, "placed, fruit Banana, size Medium").await;
+
     let (frame, field) = page.element("entry", "Name").await;
     let error = refused(&mut page.client, &frame, set_text(&field.handle, "Ada")).await;
     assert_eq!(error.code, ErrorCode::UnsupportedCapability, "{error:?}");
@@ -2883,4 +2900,5 @@ async fn a_firefox_page_is_read_and_worked_beside_the_focused_window() {
         "placed, fruit Banana, name Ada",
     )
     .await;
+    choose_what_the_page_draws(&mut page, "placed, fruit Banana, name Ada").await;
 }

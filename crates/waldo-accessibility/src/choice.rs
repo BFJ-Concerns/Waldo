@@ -11,7 +11,8 @@ use waldo_controller::ExecutionToken;
 use waldo_protocol::{ActionRoute, ErrorCode, ProtocolError};
 
 use crate::{
-    ACCESSIBLE, ACTION, GECKO, ObjectKey, ReadError, SELECTION, action_names, after_dispatch,
+    ACCESSIBLE, ACTION, CHROMIUM, GECKO, ObjectKey, ReadError, SELECTION, action_names,
+    after_dispatch,
     bus::{Bus, Object},
     confirm_resolved, object_key, proxy, read_before_action, read_states, require_interface,
     require_true, required, stale_target, toolkit,
@@ -23,9 +24,24 @@ const SELECTION_DEADLINE: Duration = Duration::from_secs(1);
 const SELECTION_POLL: Duration = Duration::from_millis(20);
 /// What browsers name the action that chooses an option.
 const SELECT: &str = "select";
-/// What Firefox names it on an option of an open drop-down, and on one a page
-/// draws for itself.
-const FIREFOX_CHOICE: &str = "click";
+/// What browsers name the action that does what a click on an element does,
+/// where they do not name it `select`. The name follows how the page listens
+/// for the click and what the element is, and an element lists one of them.
+const CLICKS: [&str; 6] = [
+    "click",
+    "press",
+    "switch",
+    "activate",
+    "clickAncestor",
+    "doDefault",
+];
+/// The roles of an option that a menu or a list can take off the screen as it
+/// is chosen. A tab or a row that leaves may have been closed or opened instead.
+const OPTIONS: [&str; 2] = ["list item", MENU_ITEM];
+const MENU_ITEM: &str = "menu item";
+const TAB: &str = "page tab";
+/// Refuses what a browser does not list as something to choose.
+const NOT_SELECTABLE: &str = "the browser does not list the element as one that can be selected; nothing was sent. An action the element lists may do what is wanted";
 /// The roles of what holds options that their parent can only highlight.
 const HIGHLIGHTING: [&str; 3] = ["combo box", "menu", "popup menu"];
 /// How far above an option its drop-down is looked for. GTK 4 puts five
@@ -38,11 +54,12 @@ const ONLY_HIGHLIGHTED: &str = "the element is in a drop-down or a menu whose ap
 /// returns once it is seen to be selected.
 ///
 /// An element already selected is left as it is, since asking again can clear
-/// it. A browser's option is chosen by its own action, as a person's click
-/// would: Firefox does not tell the page of a choice made through the parent,
-/// and Chromium refuses one in a drop-down. Any other element is chosen
-/// through its parent, save in a drop-down or a menu: GTK and Qt then move the
-/// highlight, show the option as selected and keep the value they had, so it is
+/// it. In a browser an option, a tab, a tree item or a row is chosen by its own
+/// action, as a person's click would: Firefox does not tell the page of a
+/// choice made through the parent, and Chromium refuses one. Any other element
+/// is chosen through its parent, save in a drop-down or a menu: GTK and Qt then
+/// move the highlight, show the option as selected and keep the value they had,
+/// so it is
 /// refused, whether or not it shows as selected already. `window_held` is
 /// called immediately before the change is sent.
 pub(crate) fn select(
@@ -55,29 +72,46 @@ pub(crate) fn select(
 ) -> Result<(), ActionExecutionFailure> {
     let states = read_before_action(read_states(accessible))?;
     let already = states.contains(State::Selected);
-    if interfaces.contains(Interface::Action) {
-        let actions = proxy(bus, key, ACTION).map_err(ActionExecutionFailure::not_executed)?;
-        let names = read_before_action(action_names(&actions))?;
-        let named = |wanted: &str| names.iter().position(|name| name == wanted);
-        let mut index = named(SELECT);
-        if index.is_none()
-            && let Some(click) = named(FIREFOX_CHOICE)
-            && read_before_action(toolkit(bus, key))?.as_deref() == Some(GECKO)
-        {
-            index = Some(click);
+    let actions = proxy(bus, key, ACTION).map_err(ActionExecutionFailure::not_executed)?;
+    let names = if interfaces.contains(Interface::Action) {
+        read_before_action(action_names(&actions))?
+    } else {
+        Vec::new()
+    };
+    let named = |wanted: &str| names.iter().position(|name| name == wanted);
+    let mut choice = named(SELECT);
+    let mut can_leave = true;
+    if choice.is_none()
+        && let Some(CHROMIUM | GECKO) = read_before_action(toolkit(bus, key))?.as_deref()
+    {
+        if already {
+            return Ok(());
         }
-        if let Some(index) = index {
-            if already {
-                return Ok(());
-            }
-            window_held()?;
-            require_true(
-                actions.call("DoAction", &(index as i32)),
-                "select accessibility element",
-            )?;
-            let was_showing = states.contains(State::Showing);
-            return confirm_selected(cancellation, || chosen(accessible, was_showing));
+        let role = read_before_action(role_of(accessible))?;
+        // Chrome does not mark the tabs of its own window as selectable, nor
+        // Firefox the items of a menu that a page draws.
+        let selectable = states.contains(State::Selectable)
+            || role == MENU_ITEM
+            || role == TAB && states.contains(State::Enabled);
+        choice = CLICKS.into_iter().find_map(named).filter(|_| selectable);
+        if choice.is_none() {
+            return Err(ActionExecutionFailure::not_executed(
+                ProtocolError::unsupported_capability(NOT_SELECTABLE),
+            ));
         }
+        can_leave = OPTIONS.contains(&role.as_str());
+    }
+    if let Some(index) = choice {
+        if already {
+            return Ok(());
+        }
+        window_held()?;
+        require_true(
+            actions.call("DoAction", &(index as i32)),
+            "select accessibility element",
+        )?;
+        let can_leave = can_leave && states.contains(State::Showing);
+        return confirm_selected(cancellation, || chosen(accessible, can_leave));
     }
 
     let parent = read_before_action(parent_of(accessible))?;
@@ -155,6 +189,14 @@ fn parent_of(accessible: &Object<'_>) -> Result<Option<ObjectKey>, ReadError> {
     Ok(object_key(&parent))
 }
 
+fn role_of(accessible: &Object<'_>) -> Result<String, ReadError> {
+    required(
+        accessible,
+        accessible.call("GetRoleName", &()),
+        "read the role of the element or of what holds it",
+    )
+}
+
 /// Whether `parent`, or something above it, is a drop-down or a menu, where an
 /// option selected through its parent is highlighted and not chosen.
 fn only_highlights(bus: &Bus<'_>, parent: &ObjectKey) -> Result<bool, ReadError> {
@@ -162,11 +204,7 @@ fn only_highlights(bus: &Bus<'_>, parent: &ObjectKey) -> Result<bool, ReadError>
     for _ in 0..HIGHLIGHTING_DEPTH {
         let Some(key) = above else { break };
         let accessible = proxy(bus, &key, ACCESSIBLE)?;
-        let role: String = required(
-            &accessible,
-            accessible.call("GetRoleName", &()),
-            "read the role of what holds the element",
-        )?;
+        let role = role_of(&accessible)?;
         if HIGHLIGHTING.contains(&role.as_str()) {
             return Ok(true);
         }
@@ -177,14 +215,15 @@ fn only_highlights(bus: &Bus<'_>, parent: &ObjectKey) -> Result<bool, ReadError>
 
 /// Whether an option asked to be chosen now shows as selected, or has left
 /// the screen that showed it, as an option does when its choice closes the
-/// menu it was in. Firefox goes on answering for such an option, as defunct.
-fn chosen(accessible: &Object<'_>, was_showing: bool) -> Result<bool, ActionExecutionFailure> {
+/// menu it was in. `can_leave` says that it was on the screen and that leaving
+/// is a sign of that. Firefox goes on answering for such an option, as defunct.
+fn chosen(accessible: &Object<'_>, can_leave: bool) -> Result<bool, ActionExecutionFailure> {
     match read_states(accessible) {
         Ok(states) => {
             let left = !states.contains(State::Showing) || states.contains(State::Defunct);
-            Ok(states.contains(State::Selected) || was_showing && left)
+            Ok(states.contains(State::Selected) || can_leave && left)
         }
-        Err(ReadError::Gone) if was_showing => Ok(true),
+        Err(ReadError::Gone) if can_leave => Ok(true),
         read => confirm_resolved(read).map(|_| false).map_err(|error| {
             ActionExecutionFailure::indeterminate(ActionRoute::Accessibility, error)
         }),

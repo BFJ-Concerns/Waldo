@@ -650,6 +650,7 @@ fn reads_before_the_change() -> Vec<(AccessibilityOperation, Script)> {
     let mut select_reads = confirmed(&[ACCESSIBLE, SELECTION]);
     select_reads.extend([
         (ACCESSIBLE, "GetState", Reply::States(StateSet::empty())),
+        (PROPERTIES, "Get", Reply::Property("gtk")),
         (PROPERTIES, "Get", Reply::ItselfAsProperty),
         (ACCESSIBLE, "GetRoleName", Reply::Text("list")),
         (PROPERTIES, "Get", Reply::NoParent),
@@ -914,6 +915,7 @@ fn an_option_that_would_only_be_highlighted_is_refused_and_nothing_sent() {
                 "GetActions",
                 Reply::Actions(&[("Toggle", "Toggles the state", "")]),
             ));
+            script.push((PROPERTIES, "Get", Reply::Property("Qt")));
             for role in above {
                 script.push((PROPERTIES, "Get", Reply::ItselfAsProperty));
                 script.push((ACCESSIBLE, "GetRoleName", Reply::Text(role)));
@@ -965,38 +967,116 @@ fn chromium_alone_is_asked_for_its_page() {
     );
 }
 
+/// The reads that find an element in `states`, whose one action a browser
+/// names `action`, in an application of `toolkit`.
+fn clickable_script(
+    states: StateSet,
+    action: &'static [(&'static str, &'static str, &'static str)],
+    toolkit: &'static str,
+) -> Script {
+    let mut script = option_script(states);
+    script.push((ACTION, "GetActions", Reply::Actions(action)));
+    script.push((PROPERTIES, "Get", Reply::Property(toolkit)));
+    script
+}
+
 #[test]
-fn a_click_chooses_an_option_in_firefox_alone() {
-    let clicked = |rest: Script| {
-        let mut script = option_script(StateSet::empty());
-        script.push((ACTION, "GetActions", Reply::Actions(&[("click", "", "")])));
-        script.extend(rest);
-        script
-    };
-    let firefox = clicked(vec![
-        (PROPERTIES, "Get", Reply::Property("Gecko")),
+fn a_browser_chooses_what_it_lists_as_selectable_by_its_click() {
+    use atspi_common::State;
+    let selectable = StateSet::new(State::Selectable);
+    let chosen: [(&'static str, &'static [_], StateSet, _); 5] = [
+        ("Gecko", &[("press", "", ";;")], selectable, "page tab"),
+        ("Gecko", &[("activate", "", ";;")], selectable, "tree item"),
+        (
+            "Chromium",
+            &[("clickAncestor", "", ";;")],
+            selectable,
+            "table row",
+        ),
+        // An item of a menu the page draws.
+        (
+            "Gecko",
+            &[("click", "", ";;")],
+            StateSet::empty(),
+            "menu item",
+        ),
+        // A tab of the browser's own window.
+        (
+            "Chromium",
+            &[("doDefault", "", ";;")],
+            StateSet::new(State::Enabled),
+            "page tab",
+        ),
+    ];
+    for (toolkit, action, states, role) in chosen {
+        let mut script = clickable_script(states, action, toolkit);
+        script.extend([
+            (ACCESSIBLE, "GetRoleName", Reply::Text(role)),
+            (ACTION, "DoAction", Reply::Bool(true)),
+            (
+                ACCESSIBLE,
+                "GetState",
+                Reply::States(StateSet::new(State::Selected)),
+            ),
+        ]);
+        with_script(script, |connection| {
+            select(connection, &token()).unwrap();
+        });
+    }
+
+    // One already chosen is not clicked again, which could clear it.
+    let selected = StateSet::new(State::Selectable | State::Selected);
+    let script = clickable_script(selected, &[("click", "", ";;")], "Chromium");
+    with_script(script, |connection| {
+        select(connection, &token()).unwrap();
+    });
+}
+
+#[test]
+fn a_browser_is_not_asked_to_choose_what_it_does_not_list_as_selectable() {
+    let mut script = clickable_script(StateSet::empty(), &[("press", "", ";;")], "Gecko");
+    script.push((ACCESSIBLE, "GetRoleName", Reply::Text("button")));
+    with_script(script, |connection| {
+        let error = select(connection, &token()).unwrap_err();
+        assert!(matches!(error, ActionExecutionFailure::NotExecuted { .. }));
+        assert_eq!(error.error().code, ErrorCode::UnsupportedCapability);
+    });
+}
+
+#[test]
+fn a_row_that_leaves_the_screen_when_clicked_was_not_seen_chosen() {
+    use atspi_common::State;
+    let states = StateSet::new(State::Selectable | State::Showing);
+    let mut script = clickable_script(states, &[("click", "", ";;")], "Chromium");
+    script.extend([
+        (ACCESSIBLE, "GetRoleName", Reply::Text("table row")),
         (ACTION, "DoAction", Reply::Bool(true)),
         (
             ACCESSIBLE,
             "GetState",
-            Reply::States(StateSet::new(atspi_common::State::Selected)),
+            Reply::Error(fdo::Error::UnknownObject("opened".into())),
         ),
     ]);
-    with_script(firefox, |connection| {
-        select(connection, &token()).unwrap();
+    with_script(script, |connection| {
+        let error = select(connection, &token()).unwrap_err();
+        assert!(matches!(
+            error,
+            ActionExecutionFailure::Indeterminate { .. }
+        ));
     });
+}
 
-    // Elsewhere the element's parent is what selects it, and here it has no
-    // way to.
-    let other = clicked(vec![
-        (PROPERTIES, "Get", Reply::Property("gtk")),
+#[test]
+fn a_click_is_not_taken_for_a_choice_outside_a_browser() {
+    let mut script = clickable_script(StateSet::empty(), &[("click", "", "")], "gtk");
+    script.extend([
         (PROPERTIES, "Get", Reply::ItselfAsProperty),
         (ACCESSIBLE, "GetRoleName", Reply::Text("list")),
         (PROPERTIES, "Get", Reply::NoParent),
         (ACCESSIBLE, "GetIndexInParent", Reply::Int(0)),
         (ACCESSIBLE, "GetInterfaces", Reply::Names(&[ACCESSIBLE])),
     ]);
-    with_script(other, |connection| {
+    with_script(script, |connection| {
         let error = select(connection, &token()).unwrap_err();
         assert!(matches!(error, ActionExecutionFailure::NotExecuted { .. }));
         assert_eq!(error.error().code, ErrorCode::UnsupportedCapability);

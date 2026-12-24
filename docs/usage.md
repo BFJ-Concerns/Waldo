@@ -798,7 +798,7 @@ anything is launched there. On your own desktop Waldo leaves the switch as it
 finds it, and reads whatever is published.
 
 In a browser's page an agent can press buttons and links, tick boxes and
-choose options while another window has focus. These differ between browsers:
+choose options, tabs, tree items and rows while another window has focus. These differ between browsers:
 
 - **Text.** `set_text` fills a field in a Firefox page. Chromium browsers and
   Electron take no text for a page's fields that way, so it is refused with
@@ -812,6 +812,11 @@ choose options while another window has focus. These differ between browsers:
 with the menu it was in. It leaves an option that is already chosen as it is.
 Where neither is seen within a second it is `indeterminate`, as with a list a
 page draws itself without marking what is chosen.
+
+In a browser or an Electron application, `select` does what a click on the
+element would, so a page that opens a row when it is clicked opens it. An
+element the browser does not list as one that can be selected, such as a button,
+is refused with `unsupported_capability` and nothing is sent.
 
 Outside a browser, `select` works in lists, trees and tabs. In a drop-down or a
 menu, Qt and GTK applications only highlight what is selected that way and keep

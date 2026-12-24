@@ -23,3 +23,24 @@ function tell(what) {
     <option>Apple<option>Banana<option>Cherry
   </select>
 </label>
+<!-- Tabs, a tree and rows the page draws itself. The tabs' list listens for
+     them, and the others listen for themselves. -->
+<div role="tablist" onclick="choose(event.target)">
+  <div role="tab" aria-selected="true">Basket</div>
+  <div role="tab" aria-selected="false">Delivery</div>
+</div>
+<div role="tree">
+  <div role="treeitem" aria-selected="false" onclick="choose(this)">Archive</div>
+</div>
+<div role="grid">
+  <div role="row" aria-label="Courier" aria-selected="false" onclick="choose(this)">
+    <div role="gridcell">By hand</div>
+  </div>
+</div>
+<script>
+function choose(element) {
+  for (const other of element.parentElement.children)
+    other.setAttribute("aria-selected", other === element);
+  tell(element.role + " " + (element.ariaLabel ?? element.textContent));
+}
+</script>

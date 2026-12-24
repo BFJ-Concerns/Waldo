@@ -352,9 +352,12 @@ needs to know this:
   the pointer only where the elements cannot do the job or could not be read,
   where something has to be brought into view, or where the task needs keys,
   typed text, a paste, pointer input or the accessibility `focus` operation.
-- **Pages in a browser.** The agent chooses an option with `select` and not
-  by invoking the option's own action, which on an option already chosen can
-  clear it. An option of a drop-down is the one element the agent may act on
+- **Pages in a browser.** The agent chooses an option, a tab, a tree item or a
+  row with `select` and not by invoking its own action, which on one already
+  chosen can clear it. `select` does what a click there would, so it can also
+  open a row. An element the browser does not list as one that can be selected
+  is refused with `unsupported_capability`, and takes an action it lists. An
+  option of a drop-down is the one element the agent may act on
   without seeing it in the frame, where the drop-down itself is in view. An
   option missing from the list may be in a drop-down that has to be opened
   first, with an observation after it. `set_text` is refused with
@@ -588,10 +591,11 @@ and each needs its own observation with `include_accessibility`:
 An element of a named window that the observed output no longer shows is
 refused with `target_lost`, and one of a named window that has closed, with
 either code. A selection whose element has no parent, gives no index in its
-parent, has a parent without selection support, or is in a drop-down or menu
-that would only highlight it is refused with `unsupported_capability`. A new
-handle does not change that, so the agent uses the element's own `Click` action
-where it lists one, and otherwise the pointer or keyboard.
+parent, has a parent without selection support, is in a drop-down or menu that
+would only highlight it, or is not listed as selectable by its browser is refused
+with `unsupported_capability`. A new handle does not change that, so the agent
+uses the element's own `Click` action, or in a browser whichever action it lists,
+and otherwise the pointer or keyboard.
 
 A limitation is a sentence saying why something is unavailable, partial or not
 put back:
