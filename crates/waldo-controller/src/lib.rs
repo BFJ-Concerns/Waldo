@@ -206,6 +206,9 @@ struct DesktopSlot {
     /// What cleanup has left undone so far, carried while a refused
     /// handover keeps the same lease in place.
     unresolved: UnresolvedCleanup,
+    /// What lapsed leases left undone, each report once, until a later
+    /// driver of the desktop is told of it.
+    left_by_lapse: Vec<String>,
     /// The desktop's own end has begun: it takes no new lease, batch or
     /// observation, and is closed once its lease has ended.
     closing: bool,
@@ -222,6 +225,7 @@ impl DesktopSlot {
             ending: None,
             cleanup_outcome: None,
             unresolved: UnresolvedCleanup::default(),
+            left_by_lapse: Vec::new(),
             closing: false,
         }
     }
@@ -1006,6 +1010,31 @@ impl Controller {
             cleanup.publish_outcome();
             slot.release();
         }
+    }
+
+    /// Ends, like [`Controller::end_lease`], a lease that lapsed: it sat
+    /// idle too long or its connection closed, so no reply carries what its
+    /// cleanup left undone. The desktop keeps that for its next driver, who
+    /// meets what was left behind; see [`Controller::take_lapse_report`].
+    pub fn end_lapsed_lease(&mut self, cleanup: SessionCleanup) {
+        if let Some(slot) = self.desktops.get_mut(&cleanup.desktop)
+            && slot.ending == Some(cleanup.session.id)
+            && let Some(limitation) = cleanup.unresolved.limitation()
+            && !slot.left_by_lapse.contains(&limitation)
+        {
+            slot.left_by_lapse.push(limitation);
+        }
+        self.end_lease(cleanup);
+    }
+
+    /// What lapsed leases on this desktop left undone, given out once.
+    ///
+    /// It is for the result of a batch, and not for a Query's: only a driver
+    /// meets a key still held or a clipboard not put back, and a Query from
+    /// a connection that never drives would use the report up.
+    pub fn take_lapse_report(&mut self, desktop: DesktopId) -> Option<String> {
+        let reports = std::mem::take(&mut self.desktops.get_mut(&desktop)?.left_by_lapse);
+        (!reports.is_empty()).then(|| reports.join("; "))
     }
 
     /// Ends a session cleanup that will not be followed by the end of the
@@ -2192,6 +2221,46 @@ mod tests {
         let mut next = controller.begin_session_cleanup(live, owner).unwrap();
         assert_eq!(next.record_attempt(BackendCleanup::default()), None);
         controller.end_lease(next);
+    }
+
+    #[test]
+    fn what_a_lapsed_lease_left_is_told_once_and_on_its_own_desktop() {
+        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let live = controller.live_desktop();
+        let owner = controller.connect();
+        let private = controller.open_private_desktop(owner).unwrap();
+        let end = |controller: &mut Controller, left: Option<&str>, lapsed: bool| {
+            controller
+                .acquire_driving_lease(live, owner, Duration::ZERO)
+                .unwrap();
+            let mut cleanup = controller.begin_session_cleanup(live, owner).unwrap();
+            cleanup.record_attempt(BackendCleanup {
+                other: left.map(str::to_owned),
+                ..BackendCleanup::default()
+            });
+            if lapsed {
+                controller.end_lapsed_lease(cleanup);
+            } else {
+                controller.end_lease(cleanup);
+            }
+        };
+
+        // A lease whose ending somebody was told of leaves nothing to tell.
+        end(&mut controller, Some("told in a reply"), false);
+        assert_eq!(controller.take_lapse_report(live), None);
+
+        // Reports wait for a driver through leases that end before one of
+        // their batches answers, and the same words are kept once.
+        end(&mut controller, Some("a key may be held"), true);
+        end(&mut controller, Some("a key may be held"), true);
+        end(&mut controller, Some("the clipboard was lost"), true);
+        end(&mut controller, None, true);
+        assert_eq!(controller.take_lapse_report(private), None);
+        assert_eq!(
+            controller.take_lapse_report(live).as_deref(),
+            Some("a key may be held; the clipboard was lost")
+        );
+        assert_eq!(controller.take_lapse_report(live), None);
     }
 
     #[test]

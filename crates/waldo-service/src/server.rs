@@ -122,7 +122,27 @@ impl ServiceState {
     /// one to meet. A caller that finds the ending already
     /// under way waits for it instead, and takes it over if it is abandoned
     /// with the lease kept.
-    pub async fn end_lease(&self, mut ending: LeaseEnding) -> Option<String> {
+    pub async fn end_lease(&self, ending: LeaseEnding) -> Option<String> {
+        self.carry_ending(ending, Controller::end_lease).await
+    }
+
+    /// Ends a lease that lapsed, as [`Self::end_lease`] does. Nobody waits
+    /// for a reply, so what the cleanup left undone goes to the service log
+    /// and to the desktop's next driver.
+    async fn end_lapsed_lease(&self, boundary: &str, ending: LeaseEnding) {
+        report_unfinished_cleanup(
+            boundary,
+            self.carry_ending(ending, Controller::end_lapsed_lease)
+                .await,
+        );
+    }
+
+    /// Carries `ending` to its end, consuming its grant with `end`.
+    async fn carry_ending(
+        &self,
+        mut ending: LeaseEnding,
+        end: fn(&mut Controller, SessionCleanup),
+    ) -> Option<String> {
         loop {
             let (desktop, session, outcome) = match ending {
                 LeaseEnding::Granted(mut cleanup) => {
@@ -144,7 +164,7 @@ impl ServiceState {
                     let limitation = cleanup.record_attempt(attempt);
                     {
                         let mut controller = self.controller.lock().await;
-                        controller.end_lease(cleanup);
+                        end(&mut controller, cleanup);
                         if let Some(desktop) = &desktop {
                             desktop.forget_ended_lease();
                         }
@@ -216,10 +236,8 @@ impl ServiceState {
             let Some(cleanup) = expired else {
                 return;
             };
-            report_unfinished_cleanup(
-                "expired driving lease",
-                self.end_lease(LeaseEnding::Granted(cleanup)).await,
-            );
+            self.end_lapsed_lease("expired driving lease", LeaseEnding::Granted(cleanup))
+                .await;
         }
     }
 }
@@ -417,8 +435,9 @@ impl ControllerService {
     }
 }
 
-/// Cleanup with no client left to answer goes to the service log, so a
-/// clipboard the operator must restore by hand is never lost silently.
+/// Cleanup with no client left to answer goes to the service log, so the
+/// operator can learn of a clipboard that was lost even where no later
+/// driver comes to be told.
 fn report_unfinished_cleanup(boundary: &str, limitation: Option<String>) {
     if let Some(limitation) = limitation {
         eprintln!("Waldo controller cleanup after {boundary} left state unrestored: {limitation}");
@@ -854,7 +873,7 @@ async fn quiesce_connection(
     // An unexpected request-task panic must not leave the exclusion marker set.
     state.finish_execution(connection_id).await;
     for ending in endings {
-        report_unfinished_cleanup("disconnected driver", state.end_lease(ending).await);
+        state.end_lapsed_lease("disconnected driver", ending).await;
     }
 }
 

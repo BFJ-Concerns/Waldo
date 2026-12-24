@@ -583,7 +583,11 @@ adds it to its error's message. A lease that lapses, whose connection
 closes, whose private desktop ends without `waldo end-desktop`, or that
 the controller's shutdown ends has no reply to carry the report, and the
 controller writes it to its log instead
-(`journalctl --user -u waldod`).
+(`journalctl --user -u waldod`). Where the lease lapsed or its connection
+closed and the desktop is still served, the next `act` on that desktop to
+return a result carries the report too, once, as
+`previous_lease_limitation`, whoever sends it. That batch did not fail for
+it: the field sets neither `isError` nor a failing exit status.
 
 Readback needs an editable field that is not a password
 field, with a readable selection or caret, and checks values up to 512

@@ -285,6 +285,12 @@ pub struct ActResult {
     /// Application-state conclusion; never inferred from an executed receipt alone.
     pub application_outcome: ApplicationOutcome,
     pub completion_evidence: CompletionEvidence,
+    /// What an earlier driving lease on this desktop left unrestored when it
+    /// lapsed or its connection closed, with no reply to say so. It is no
+    /// failure of this batch. Told once, in the first result after it;
+    /// absent when there is nothing to tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_lease_limitation: Option<String>,
 }
 
 /// Read-only controller and desktop state.
