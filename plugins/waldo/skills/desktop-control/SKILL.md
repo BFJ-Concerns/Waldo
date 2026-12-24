@@ -109,6 +109,11 @@ desktop ended before anything showed whether it took effect.
    starts empty.
 3. Observe the relevant output:
    `{"source":{"type":"output","output_id":"DP-1"},"include_accessibility":true,"desktop":{"type":"existing","desktop_id":"rampant-badger"}}`.
+   Where something in a picture is too small or unclear to read with
+   certainty, or your client saved the picture to a file instead of showing
+   it, Observe a region around the part that matters rather than guess or
+   repeat the whole output, and cite that region's observation while the
+   work stays there.
    Read `references/observation-sources.md` before observing a region of an
    output or a single window, or continuing from an earlier observation.
    Accessibility element handles exist only in an observation taken with
