@@ -1,7 +1,7 @@
 //! What agents may use of the person's own without asking each time.
 //!
 //! An agent asks before it looks at or works on the person's live desktop,
-//! and before it uses their passwords or the accounts they are signed in to.
+//! and before it uses their passwords or signs in as them.
 //! A person who answers "always" is not asked again, and that answer is kept
 //! here: one file for each thing permitted, in
 //! `${XDG_CONFIG_HOME:-$HOME/.config}/waldo/permissions`. The file being there
@@ -26,7 +26,8 @@ pub enum Permission {
     /// Looking at and working on the live desktop, everything open there
     /// included.
     LiveDesktop,
-    /// Saved passwords, and the accounts the person is signed in to.
+    /// Using the person's saved passwords and profiles, and signing in as
+    /// them. What is signed in on the live desktop comes under that.
     Accounts,
 }
 
@@ -45,7 +46,7 @@ impl Permission {
                 "While this file exists, agents using Waldo may look at and work on your\ndesktop without asking you. Delete it, or run\n`waldo permission live-desktop ask`, to be asked again.\n"
             }
             Self::Accounts => {
-                "While this file exists, agents using Waldo may use your saved passwords and\nsign in to your accounts, on any desktop, without asking you. Delete it, or run\n`waldo permission accounts ask`, to be asked again.\n"
+                "While this file exists, agents using Waldo may use your saved passwords, sign\nin to anything as you and open programs with your own profile, on any desktop,\nwithout asking you. Delete it, or run\n`waldo permission accounts ask`, to be asked again.\n"
             }
         }
     }

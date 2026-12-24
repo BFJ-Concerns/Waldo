@@ -123,10 +123,10 @@ impl Question {
                 "Let the agent use your desktop? It can then see everything open there, windows you are signed in to included, and work in it with your pointer, keyboard and clipboard. Accepting allows this until you quit the app the agent runs in, or tell the agent to stop."
             }
             [Permission::Accounts] => {
-                "Let the agent use your saved passwords and the accounts you are signed in to? Accepting allows this until you quit the app the agent runs in, or tell the agent to stop."
+                "Let the agent use your saved passwords, sign in to anything as you and open programs with your own profile? This is apart from your desktop: if you allow that, the agent can use what is already signed in there, whatever you answer here. Accepting allows this until you quit the app the agent runs in, or tell the agent to stop."
             }
             _ => {
-                "Let the agent use your desktop, your saved passwords and the accounts you are signed in to? It can then see everything open on your desktop, work there with your pointer, keyboard and clipboard, and sign in as you. Accepting allows this until you quit the app the agent runs in, or tell the agent to stop."
+                "Let the agent use your desktop and your saved passwords, and sign in to anything as you? It can then see everything open on your desktop, windows you are signed in to included, work there with your pointer, keyboard and clipboard, and open programs with your own profile. Accepting allows this until you quit the app the agent runs in, or tell the agent to stop."
             }
         }
     }
@@ -154,7 +154,7 @@ impl Question {
                         "waldo permission live-desktop ask",
                     ),
                     Permission::Accounts => (
-                        "Always allow your passwords and accounts",
+                        "Always allow your passwords and signing in as you",
                         "waldo permission accounts ask",
                     ),
                 };
@@ -459,6 +459,29 @@ mod tests {
                 json!({"type": "object", "properties": {}})
             );
             assert!(bare["message"].as_str().unwrap().contains("always"));
+        }
+    }
+
+    /// A person who allows the desktop has allowed what is signed in there,
+    /// so no question may leave them thinking that a no keeps an agent out.
+    #[test]
+    fn every_question_says_who_may_use_what_is_already_signed_in() {
+        for (about, says) in [
+            (
+                &[LiveDesktop][..],
+                "everything open there, windows you are signed in to included",
+            ),
+            (
+                &[Accounts],
+                "can use what is already signed in there, whatever you answer here",
+            ),
+            (
+                &[LiveDesktop, Accounts],
+                "everything open on your desktop, windows you are signed in to included",
+            ),
+        ] {
+            let message = Question::about(about).message();
+            assert!(message.contains(says), "{message}");
         }
     }
 

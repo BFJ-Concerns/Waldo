@@ -7,11 +7,14 @@ description: What an agent's question about your desktop or your accounts covers
 An agent that uses Waldo works on a private desktop of its own, and needs no
 permission for that. It asks you before it uses either of two things of yours:
 
-- **your desktop**, with everything open on it, or
-- **your saved passwords and the accounts you are signed in to**.
+- **your desktop**, with everything open on it, windows you are signed in to
+  included, or
+- **your saved passwords and signing in as you**, which includes opening a
+  program with your own profile.
 
 You can say no to either. The agent leaves that alone, does what it can
-without it, and tells you what it could not do.
+without it, and tells you what it could not do. To keep it out of the accounts
+already signed in on your desktop, say no to your desktop.
 
 ## What a yes covers
 
@@ -27,8 +30,7 @@ manager fill in a login, or start a program with your own profile.
 The two are separate. An agent allowed to use your desktop can use what is
 already open and signed in there, even if you say no to your passwords and
 accounts. It asks again before it signs in to anything else or uses a saved
-password. Where a task needs both, one question covers
-both.
+password. Where a task needs both, one question covers both.
 
 ## What each answer does
 
@@ -103,9 +105,9 @@ installed it elsewhere.
 
 ## What Waldo can and cannot hold an agent to
 
-For your desktop, Waldo refuses the agent's requests until there is a yes. For
-passwords and accounts it cannot tell when an agent uses one, so it relies on
-the agent to ask.
+For your desktop, Waldo refuses the agent's requests until there is a yes. It
+cannot tell when an agent uses a saved password or signs in as you, so there it
+relies on the agent to ask.
 
 Neither is a defence against an agent that sets out to get round it. The
 `waldo` command, for one, asks nobody: it is there for you, and an agent that

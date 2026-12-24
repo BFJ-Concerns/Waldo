@@ -16,7 +16,8 @@ pub enum Subject {
     /// Looking at and working on your desktop, with everything open there,
     /// windows you are signed in to included
     LiveDesktop,
-    /// Using your saved passwords, and signing in to your accounts
+    /// Using your saved passwords, signing in to anything as you and opening
+    /// programs with your own profile
     Accounts,
 }
 

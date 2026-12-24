@@ -1075,7 +1075,7 @@ class InstallerTests(unittest.TestCase):
         self.assertTrue(drop_in.exists())
         for said in (config / "waldo/settings", drop_in.parent, marketplace, beside):
             self.assertIn(str(said), removed.stdout)
-        self.assertIn("permission for agents to use your desktop without asking", removed.stdout)
+        self.assertIn("permission for agents to use your desktop, windows you are signed in to included, without asking", removed.stdout)
         self.assertFalse((home / ".cargo/bin/waldo").exists())
         # The marketplace still holds a plugin of theirs, so it stays registered.
         held = json.loads((home / ".claude-fixture.json").read_text())

@@ -201,8 +201,8 @@ needs to know this:
   that, and where they take a yes back, as by telling it to stop, it records
   `ask`: until it does, the yes stands.
 - **Permission for passwords and accounts.** The agent also has permission
-  before it uses the operator's saved passwords or an account they are signed
-  in to, on a private desktop as on the live one: launching an application at
+  before it uses the operator's saved passwords, profiles or logins, on a
+  private desktop as on the live one: launching an application at
   the operator's own profile, letting a password manager fill in a login, or
   signing in as them. Waldo cannot tell when an agent does this and refuses
   nothing, so the agent calls `permission` with `{"needed":["accounts"]}` first

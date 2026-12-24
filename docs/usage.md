@@ -330,9 +330,10 @@ The agent records an answer given in conversation with `permission`:
 | `always` | A yes for good, for every agent that uses this configuration home |
 | `ask` | Any yes is taken back, and the person is asked first |
 
-`accounts` takes the same values, for the person's saved passwords and the
-accounts they are signed in to, on any desktop. Waldo cannot tell when an
-agent uses one of those, so it refuses nothing on that account and relies on
+`accounts` takes the same values, for using the person's saved passwords,
+signing in as them and opening a program with their own profile, on any
+desktop. What is already signed in on their live desktop comes under
+`live_desktop`. Waldo cannot tell when an agent does one of those, so it refuses nothing on that account and relies on
 the agent to say when it needs them. A call that names neither changes nothing.
 
 `needed` lists what the agent's task needs, `live_desktop`, `accounts` or both.
