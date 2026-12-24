@@ -520,7 +520,7 @@ mod tests {
 
         // A healthy server can complete setup and still be out of time for
         // the search. A fresh deadline at the first query would find Notes.
-        let short_budget = std::time::Duration::from_millis(500);
+        let short_budget = std::time::Duration::from_secs(2);
         let (expired, screen) = super::deadline::connect(&server.display, short_budget).unwrap();
         std::thread::sleep(short_budget);
         assert!(owner_on_server(&expired, screen, bridge, "Notes", None, |_| {}).is_err());

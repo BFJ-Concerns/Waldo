@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use waldo_niri::NiriInspector;
+use waldo_niri::{NiriInspector, NiriSnapshot};
 use waldo_private_desktop::{DesktopSpec, PrivateDesktop};
 use zbus::{
     blocking::{Connection, Proxy, connection::Builder as BusBuilder},
@@ -34,9 +34,7 @@ fn independent_desktops_have_a_seat_output_and_buses_and_end_their_applications(
     let mut buses = std::collections::BTreeSet::new();
     let mut accessibility_buses = std::collections::BTreeSet::new();
     for desktop in [&first, &second, &third] {
-        let snapshot = NiriInspector::new(desktop.endpoints().clone())
-            .inspect(true)
-            .unwrap();
+        let snapshot = inspect(desktop);
         assert_eq!(snapshot.outputs.len(), 1);
         let output = &snapshot.outputs[0];
         assert_eq!(
@@ -64,24 +62,18 @@ fn independent_desktops_have_a_seat_output_and_buses_and_end_their_applications(
     let mut gtk = launch_gtk(&first);
     let inspector = NiriInspector::new(first.endpoints().clone());
     wait_until("GTK window to appear", || {
-        inspector
-            .inspect(true)
-            .unwrap()
-            .windows
-            .iter()
-            .any(|window| window.title.as_deref() == Some("Waldo private desktop fixture"))
+        try_inspect(&inspector).is_some_and(|snapshot| {
+            snapshot
+                .windows
+                .iter()
+                .any(|window| window.title.as_deref() == Some("Waldo private desktop fixture"))
+        })
     });
     let accessibility = bus(&accessibility_address(&first));
     wait_until("GTK application to register with AT-SPI", || {
         !accessible_applications(&accessibility).is_empty()
     });
-    assert!(
-        NiriInspector::new(second.endpoints().clone())
-            .inspect(true)
-            .unwrap()
-            .windows
-            .is_empty()
-    );
+    assert!(inspect(&second).windows.is_empty());
 
     let (mut application, descendant) = launch_application(&first);
     let (mut outside, outside_descendant) = launch_application(&second);
@@ -152,7 +144,7 @@ fn desktop_command(desktop: &PrivateDesktop, program: &str) -> Command {
 fn bus(address: &str) -> Connection {
     BusBuilder::address(address)
         .unwrap()
-        .method_timeout(Duration::from_secs(2))
+        .method_timeout(Duration::from_secs(30))
         .build()
         .unwrap()
 }
@@ -236,6 +228,24 @@ fn process_has_ended(pid: u32) -> bool {
             .is_some_and(|(_, fields)| fields.starts_with('Z')),
         Err(error) => error.kind() == std::io::ErrorKind::NotFound,
     }
+}
+
+/// One inspection, or nothing where a busy compositor missed its deadline.
+fn try_inspect(inspector: &NiriInspector) -> Option<NiriSnapshot> {
+    inspector
+        .inspect(true)
+        .inspect_err(|error| eprintln!("no inspection yet: {error}"))
+        .ok()
+}
+
+fn inspect(desktop: &PrivateDesktop) -> NiriSnapshot {
+    let inspector = NiriInspector::new(desktop.endpoints().clone());
+    let mut snapshot = None;
+    wait_until("the desktop to answer an inspection", || {
+        snapshot = try_inspect(&inspector);
+        snapshot.is_some()
+    });
+    snapshot.unwrap()
 }
 
 fn wait_until(description: &str, mut predicate: impl FnMut() -> bool) {

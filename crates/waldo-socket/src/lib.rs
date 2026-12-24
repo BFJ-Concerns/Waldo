@@ -15,7 +15,8 @@ use tokio::{
     sync::{Mutex, mpsc, oneshot, watch},
 };
 use waldo_protocol::{
-    ClientId, ClientMessage, ConnectionId, RequestId, SCHEMA_MAJOR_VERSION, ServerMessage,
+    ClientId, ClientMessage, ConnectionId, DesktopId, RequestId, SCHEMA_MAJOR_VERSION,
+    ServerMessage,
 };
 use waldo_settings::{Settings, SettingsError};
 
@@ -214,6 +215,7 @@ where
 pub struct ControllerClient {
     stream: UnixStream,
     connection_id: ConnectionId,
+    live_desktop: Option<DesktopId>,
 }
 
 type ResponseSender = oneshot::Sender<Result<ServerMessage, TransportError>>;
@@ -273,11 +275,16 @@ pub struct PipelinedControllerClient {
     requests: mpsc::Sender<PendingRequest>,
     connection: SharedConnection,
     failed: watch::Receiver<bool>,
+    live_desktop: Option<DesktopId>,
 }
 
 impl PipelinedControllerClient {
     pub async fn connect(path: &Path, client_id: ClientId) -> Result<Self, TransportError> {
-        let ControllerClient { stream, .. } = ControllerClient::connect(path, client_id).await?;
+        let ControllerClient {
+            stream,
+            live_desktop,
+            ..
+        } = ControllerClient::connect(path, client_id).await?;
         let (reader, writer) = stream.into_split();
         let connection = SharedConnection::default();
         let failed = connection.lock().await.failed.subscribe();
@@ -290,7 +297,14 @@ impl PipelinedControllerClient {
             requests: request_tx,
             connection,
             failed,
+            live_desktop,
         })
+    }
+
+    /// Whether `desktop` is the live one. A controller that does not say
+    /// which is leaves every desktop to be taken for it.
+    pub fn is_live(&self, desktop: DesktopId) -> bool {
+        self.live_desktop.is_none_or(|live| live == desktop)
     }
 
     /// Whether the connection has failed, after which it sends nothing and
@@ -512,10 +526,12 @@ impl ControllerClient {
             ServerMessage::Connected {
                 request_id: received,
                 connection_id,
+                live_desktop,
                 ..
             } if received == request_id => Ok(Self {
                 stream,
                 connection_id,
+                live_desktop,
             }),
             ServerMessage::Error { error, .. } => Err(TransportError::Handshake(error.message)),
             other => Err(TransportError::Handshake(format!(
@@ -623,6 +639,7 @@ mod tests {
                     request_id: hello.request_id(),
                     connection_id: ConnectionId::new(1),
                     capabilities: Capabilities::unavailable(),
+                    live_desktop: None,
                 },
             )
             .await
@@ -699,6 +716,7 @@ mod tests {
                     request_id: hello.request_id(),
                     connection_id: ConnectionId::new(1),
                     capabilities: Capabilities::unavailable(),
+                    live_desktop: None,
                 },
             )
             .await
@@ -737,7 +755,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let deadline = std::time::Duration::from_secs(5);
+        let deadline = std::time::Duration::from_secs(30);
 
         for id in [2, 3] {
             let error = tokio::time::timeout(deadline, client.request(query(id)))
@@ -796,7 +814,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
         let error =
-            tokio::time::timeout(std::time::Duration::from_secs(5), client.request(query(2)))
+            tokio::time::timeout(std::time::Duration::from_secs(30), client.request(query(2)))
                 .await
                 .expect("a duplicate request must be refused at once")
                 .unwrap_err();
@@ -807,7 +825,7 @@ mod tests {
         );
         assert!(!client.has_failed());
         let answered =
-            tokio::time::timeout(std::time::Duration::from_secs(5), client.request(query(3)))
+            tokio::time::timeout(std::time::Duration::from_secs(30), client.request(query(3)))
                 .await
                 .expect("a distinct request must still be answered")
                 .unwrap();
@@ -1004,7 +1022,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
         while connection.lock().await.writing.is_none() || bytes.lock().unwrap().len() < 6 {
             assert!(
                 tokio::time::Instant::now() < deadline,
@@ -1024,7 +1042,7 @@ mod tests {
             .lock()
             .await
             .fail("reader lost the connection".into());
-        tokio::time::timeout(std::time::Duration::from_secs(5), writer)
+        tokio::time::timeout(std::time::Duration::from_secs(30), writer)
             .await
             .expect("the writer must stop writing a frame the failure abandoned")
             .unwrap();

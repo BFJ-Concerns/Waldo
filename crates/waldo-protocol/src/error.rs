@@ -11,6 +11,10 @@ pub enum ErrorCode {
     UnknownConnection,
     /// The request names a desktop the controller does not serve.
     UnknownDesktop,
+    /// The request is about the person's live desktop, and nobody has said
+    /// that the person permits it. The MCP server refuses an agent's request
+    /// with it; the controller never sends it.
+    PermissionNeeded,
     LeaseHeld,
     NotLeaseOwner,
     StaleObservation,

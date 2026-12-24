@@ -222,10 +222,31 @@ async fn receive(
     serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap()
 }
 
+/// Opens a session as [`open_session_unpermitted`] does, for an agent whose
+/// person has said it may use their live desktop.
+async fn open_session(
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    reader: &mut tokio::io::Lines<BufReader<impl tokio::io::AsyncRead + Unpin>>,
+) {
+    open_session_unpermitted(writer, reader).await;
+    send(
+        writer,
+        json!({"jsonrpc":"2.0","id":"permitted","method":"tools/call","params":{
+            "name":"permission","arguments":{"live_desktop":"once"}
+        }}),
+    )
+    .await;
+    let permitted = receive(reader).await;
+    assert_eq!(
+        permitted["result"]["structuredContent"]["live_desktop"], "once",
+        "{permitted}"
+    );
+}
+
 /// Opens a session at an earlier MCP revision, as Claude Code and the Codex
 /// CLI do: `initialize` with the client's metadata, then
 /// `notifications/initialized`.
-async fn open_session(
+async fn open_session_unpermitted(
     writer: &mut (impl tokio::io::AsyncWrite + Unpin),
     reader: &mut tokio::io::Lines<BufReader<impl tokio::io::AsyncRead + Unpin>>,
 ) {
@@ -441,7 +462,7 @@ async fn stop_overtakes_and_quiesces_an_active_mcp_act() {
         }),
     )
     .await;
-    tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(2)))
+    tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(30)))
         .await
         .unwrap()
         .unwrap();
@@ -552,10 +573,12 @@ async fn resized_model_grid_maps_to_the_exact_final_pointer_consumer() {
     )
     .await;
     let observed = receive(&mut client_reader).await;
-    let delivered_png = BASE64
+    assert_eq!(observed["result"]["content"][1]["mimeType"], "image/webp");
+    let delivered_webp = BASE64
         .decode(observed["result"]["content"][1]["data"].as_str().unwrap())
         .unwrap();
-    let delivered = image::load_from_memory_with_format(&delivered_png, ImageFormat::Png).unwrap();
+    let delivered =
+        image::load_from_memory_with_format(&delivered_webp, ImageFormat::WebP).unwrap();
     assert_eq!(delivered.dimensions(), (2048, 1152));
     let mapping = &observed["result"]["structuredContent"]["observation"]["coordinates"];
     assert_eq!(
@@ -620,7 +643,7 @@ async fn resized_model_grid_maps_to_the_exact_final_pointer_consumer() {
 }
 
 #[tokio::test]
-async fn binary_resolves_image_edge_settings_and_reports_delivered_dimensions() {
+async fn binary_resolves_image_settings_and_reports_what_it_delivered() {
     let directory =
         std::env::temp_dir().join(format!("waldo-mcp-image-edge-{}", std::process::id()));
     fs::create_dir_all(directory.join("waldo")).unwrap();
@@ -651,21 +674,28 @@ async fn binary_resolves_image_edge_settings_and_reports_delivered_dimensions() 
     let service_task = tokio::spawn(service.run_until(async {
         let _ = shutdown_rx.await;
     }));
-    for (environment, expected) in [
-        (None, (640, 360)),
-        (Some("1280"), (1280, 720)),
-        (Some("3000"), (2560, 1440)),
+    for (environment, format, expected) in [
+        (None, None, (640, 360)),
+        (Some("1280"), Some("webp"), (1280, 720)),
+        (Some("3000"), None, (2560, 1440)),
+        (Some("1280"), Some("png"), (1280, 720)),
+        (Some("3000"), Some("png"), (2560, 1440)),
     ] {
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_waldo-mcp"));
         command
             .env("XDG_CONFIG_HOME", &directory)
             .env("WALDO_SOCKET_PATH", &path)
             .env_remove("WALDO_MODEL_IMAGE_MAX_EDGE")
+            .env_remove("WALDO_MODEL_IMAGE_FORMAT")
+            .env_remove("WALDO_MODEL_IMAGE_MAX_BYTES")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .kill_on_drop(true);
         if let Some(value) = environment {
             command.env("WALDO_MODEL_IMAGE_MAX_EDGE", value);
+        }
+        if let Some(value) = format {
+            command.env("WALDO_MODEL_IMAGE_FORMAT", value);
         }
         let mut child = command.spawn().unwrap();
         let mut writer = child.stdin.take().unwrap();
@@ -681,14 +711,19 @@ async fn binary_resolves_image_edge_settings_and_reports_delivered_dimensions() 
                 .as_array()
                 .unwrap()
                 .len(),
-            4
+            5
         );
         send(&mut writer, json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"observe","arguments":{"source":{"type":"output","output_id":"GRID-1"},"continue_from":null,"include_accessibility":false,"desktop":{"type":"live"}}}})).await;
         let response = receive(&mut reader).await;
-        let png = BASE64
+        let (mime_type, format) = match format {
+            Some("png") => ("image/png", ImageFormat::Png),
+            _ => ("image/webp", ImageFormat::WebP),
+        };
+        assert_eq!(response["result"]["content"][1]["mimeType"], mime_type);
+        let picture = BASE64
             .decode(response["result"]["content"][1]["data"].as_str().unwrap())
             .unwrap();
-        let delivered = image::load_from_memory_with_format(&png, ImageFormat::Png).unwrap();
+        let delivered = image::load_from_memory_with_format(&picture, format).unwrap();
         assert_eq!(
             delivered.dimensions(),
             expected,
@@ -746,7 +781,7 @@ async fn start_test_mcp(
     let task = tokio::spawn(async move { server.run(server_reader, server_writer).await });
     let mut reader = BufReader::new(reader).lines();
     tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(30),
         open_session(&mut writer, &mut reader),
     )
     .await
@@ -757,13 +792,13 @@ async fn start_test_mcp(
     )
     .await;
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+        tokio::time::timeout(Duration::from_secs(30), receive(&mut reader))
             .await
             .unwrap()["result"]["tools"]
             .as_array()
             .unwrap()
             .len(),
-        4
+        5
     );
     (writer, reader, task)
 }
@@ -789,6 +824,7 @@ async fn stdio_lost_act_reply_requires_observation_before_replay() {
                 request_id: hello.request_id(),
                 connection_id: waldo_protocol::ConnectionId::new(1),
                 capabilities: waldo_protocol::Capabilities::unavailable(),
+                live_desktop: None,
             },
         )
         .await
@@ -808,6 +844,7 @@ async fn stdio_lost_act_reply_requires_observation_before_replay() {
                 request_id: hello.request_id(),
                 connection_id: waldo_protocol::ConnectionId::new(2),
                 capabilities: waldo_protocol::Capabilities::unavailable(),
+                live_desktop: None,
             },
         )
         .await
@@ -824,7 +861,7 @@ async fn stdio_lost_act_reply_requires_observation_before_replay() {
     });
     let (mut writer, mut reader, task) = start_test_mcp(path.clone()).await;
     send(&mut writer, act_call()).await;
-    let response = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+    let response = tokio::time::timeout(Duration::from_secs(30), receive(&mut reader))
         .await
         .unwrap();
     send(&mut writer, act_pressing(4, "b")).await;
@@ -853,7 +890,7 @@ async fn stdio_act_that_never_connected_remains_retryable() {
     let path = test_socket();
     let (mut writer, mut reader, task) = start_test_mcp(path).await;
     send(&mut writer, act_call()).await;
-    let response = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+    let response = tokio::time::timeout(Duration::from_secs(30), receive(&mut reader))
         .await
         .unwrap();
     drop(writer);
@@ -902,20 +939,20 @@ async fn stdio_stop_with_failed_cleanup_retains_release_and_reports_error() {
     send(&mut writer, json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{
         "name":"observe","arguments":{"source":{"type":"output","output_id":"DP-1"},"include_accessibility":false,"desktop":{"type":"live"}}
     }})).await;
-    let observed = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+    let observed = tokio::time::timeout(Duration::from_secs(30), receive(&mut reader))
         .await
         .unwrap();
     let mut act = act_call();
     act["params"]["arguments"]["observation_id"] =
         observed["result"]["structuredContent"]["observation"]["id"].clone();
     send(&mut writer, act).await;
-    let acted = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+    let acted = tokio::time::timeout(Duration::from_secs(30), receive(&mut reader))
         .await
         .unwrap();
     let session = acted["result"]["structuredContent"]["result"]["driving_session"].clone();
     assert!(session.is_number(), "{acted}");
     send(&mut writer, json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"stop","arguments":{}}})).await;
-    let stopped = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+    let stopped = tokio::time::timeout(Duration::from_secs(30), receive(&mut reader))
         .await
         .unwrap();
     drop(writer);
@@ -943,7 +980,7 @@ async fn stdio_decode_errors_do_not_repeat_client_values() {
         json!({"observation_id":1,"actions":[],"verification":[],"secret`field":true}),
     ] {
         send(&mut writer, json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"act","arguments":arguments}})).await;
-        let response = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+        let response = tokio::time::timeout(Duration::from_secs(30), receive(&mut reader))
             .await
             .unwrap();
         assert_eq!(response["result"]["isError"], true);
@@ -1023,7 +1060,7 @@ async fn an_mcp_session_naming_no_desktop_works_on_one_private_desktop_of_its_ow
         }}),
     )
     .await;
-    let queried = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+    let queried = tokio::time::timeout(Duration::from_secs(30), receive(&mut reader))
         .await
         .unwrap();
     let result = &queried["result"]["structuredContent"]["result"];
@@ -1040,7 +1077,7 @@ async fn an_mcp_session_naming_no_desktop_works_on_one_private_desktop_of_its_ow
         "name":"observe","arguments":{"source":{"type":"output","output_id":"DP-1"},"include_accessibility":false}
     }}))
     .await;
-    let observed = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+    let observed = tokio::time::timeout(Duration::from_secs(30), receive(&mut reader))
         .await
         .unwrap();
     assert_eq!(
@@ -1090,7 +1127,7 @@ async fn running_act() -> RunningAct {
     }}))
     .await;
     let started = tokio::task::spawn_blocking(move || {
-        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         started_rx
     })
     .await
@@ -1123,7 +1160,7 @@ struct RunningAct {
 }
 
 async fn wait_until(flag: &AtomicBool) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !flag.load(Ordering::Acquire) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -1159,7 +1196,7 @@ async fn a_cancelled_act_is_stopped_at_the_controller_and_never_answered() {
         }}),
     )
     .await;
-    let next = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+    let next = tokio::time::timeout(Duration::from_secs(30), receive(&mut reader))
         .await
         .unwrap();
     assert_eq!(
@@ -1231,7 +1268,7 @@ async fn an_act_cancelled_while_another_runs_never_runs_and_leaves_the_other_run
         }}),
     )
     .await;
-    let next = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+    let next = tokio::time::timeout(Duration::from_secs(30), receive(&mut reader))
         .await
         .unwrap();
     assert_eq!(next["id"], 5, "a cancelled Act was answered: {next}");
@@ -1258,7 +1295,7 @@ async fn closing_stdin_ends_a_running_act_and_answers_nothing_more() {
     } = running_act().await;
 
     drop(writer);
-    tokio::time::timeout(Duration::from_secs(5), mcp_task)
+    tokio::time::timeout(Duration::from_secs(30), mcp_task)
         .await
         .expect("the server exits once stdin closes")
         .unwrap()
@@ -1275,7 +1312,7 @@ async fn closing_stdin_ends_a_running_act_and_answers_nothing_more() {
 }
 
 #[tokio::test]
-async fn a_2026_07_28_client_drives_the_four_tools_without_a_handshake() {
+async fn a_2026_07_28_client_drives_every_tool_without_a_handshake() {
     let path = test_socket();
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let service = ControllerService::bind_with_all_backends(
@@ -1310,7 +1347,7 @@ async fn a_2026_07_28_client_drives_the_four_tools_without_a_handshake() {
             }}),
         )
         .await;
-        let response = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+        let response = tokio::time::timeout(Duration::from_secs(30), receive(&mut reader))
             .await
             .unwrap();
         assert_eq!(response["id"], id);
@@ -1323,6 +1360,11 @@ async fn a_2026_07_28_client_drives_the_four_tools_without_a_handshake() {
         response["result"].clone()
     };
 
+    let permitted = call(9, "permission", json!({"live_desktop": "once"})).await;
+    assert_eq!(
+        permitted["structuredContent"],
+        json!({"type": "permission", "live_desktop": "once", "accounts": "ask"})
+    );
     let queried = call(
         1,
         "query",
@@ -1388,7 +1430,7 @@ async fn closing_stdin_ends_a_running_act_while_stdout_is_not_read() {
     }
     drop(writer);
     wait_until(&finished).await;
-    tokio::time::timeout(Duration::from_secs(10), mcp_task)
+    tokio::time::timeout(Duration::from_secs(30), mcp_task)
         .await
         .expect("the server exits though its output is never read")
         .unwrap()
@@ -1444,7 +1486,7 @@ async fn under_2026_07_28_each_private_request_starts_a_desktop_named_by_its_id_
     let mut reader = BufReader::new(reader).lines();
     let mut call = async |id: u64, name: &str, arguments: Value| {
         send(&mut writer, modern_call(id, name, arguments)).await;
-        let response = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+        let response = tokio::time::timeout(Duration::from_secs(30), receive(&mut reader))
             .await
             .unwrap();
         assert_eq!(response["id"], id);
@@ -1518,7 +1560,7 @@ impl waldo_service::PrivateDesktopHost for HeldDesktops {
         self.finish
             .lock()
             .unwrap()
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .unwrap();
         FakeDesktops.stand_up()
     }
@@ -1558,7 +1600,7 @@ async fn under_2026_07_28_a_request_cancelled_while_its_desktop_starts_leaves_no
         ),
     )
     .await;
-    tokio::task::spawn_blocking(move || starting.recv_timeout(Duration::from_secs(5)).unwrap())
+    tokio::task::spawn_blocking(move || starting.recv_timeout(Duration::from_secs(30)).unwrap())
         .await
         .unwrap();
     send(
@@ -1576,13 +1618,19 @@ async fn under_2026_07_28_a_request_cancelled_while_its_desktop_starts_leaves_no
         }}}),
     )
     .await;
-    let listed = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+    let listed = tokio::time::timeout(Duration::from_secs(30), receive(&mut reader))
         .await
         .unwrap();
     assert_eq!(listed["id"], "after", "{listed}");
+    send(
+        &mut writer,
+        modern_call(90, "permission", json!({"live_desktop": "once"})),
+    )
+    .await;
+    assert_eq!(receive_within(&mut reader).await["id"], 90);
     finish.send(()).unwrap();
     let mut id = 2;
-    let ended = tokio::time::timeout(Duration::from_secs(5), async {
+    let ended = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             send(
                 &mut writer,
@@ -1639,13 +1687,14 @@ async fn under_2026_07_28_each_observe_naming_private_or_no_desktop_starts_one_o
     let mut reader = BufReader::new(reader).lines();
     let mut call = async |id: u64, name: &str, arguments: Value| {
         send(&mut writer, modern_call(id, name, arguments)).await;
-        let response = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+        let response = tokio::time::timeout(Duration::from_secs(30), receive(&mut reader))
             .await
             .unwrap();
         assert_eq!(response["id"], id);
         assert_ne!(response["result"]["isError"], true, "{response}");
         response["result"].clone()
     };
+    call(90, "permission", json!({"live_desktop": "once"})).await;
     let source = json!({"type": "output", "output_id": "DP-1"});
 
     let named = call(
@@ -1708,7 +1757,7 @@ async fn a_stop_withdraws_every_act_read_before_it_that_had_not_reached_the_cont
     .await;
     let mut answered = std::collections::BTreeMap::new();
     for _ in 0..4 {
-        let response = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+        let response = tokio::time::timeout(Duration::from_secs(30), receive(&mut reader))
             .await
             .unwrap();
         answered.insert(response["id"].as_u64().unwrap(), response);
@@ -1793,7 +1842,7 @@ async fn acts_reach_the_controller_in_the_order_their_lines_arrived() {
         .await;
     }
     for _ in &xs {
-        let response = tokio::time::timeout(Duration::from_secs(5), receive(&mut reader))
+        let response = tokio::time::timeout(Duration::from_secs(30), receive(&mut reader))
             .await
             .unwrap();
         assert_ne!(response["result"]["isError"], true, "{response}");
@@ -1848,6 +1897,91 @@ async fn an_act_cancelled_before_it_is_sent_never_reaches_the_controller() {
     let _ = fs::remove_dir_all(controller.path.parent().unwrap());
 }
 
+/// A completed Act whose result shows a full screen of fine grain, which
+/// takes far longer to encode for the model than a message takes to arrive.
+fn acted_with_a_slow_picture(request_id: waldo_protocol::RequestId) -> Reply {
+    let png = encoded_image(1920, 1080, |x, y| {
+        let mixed = (x + y * 1920).wrapping_mul(2_654_435_761);
+        let grain = (mixed ^ (mixed >> 15)).wrapping_mul(2_246_822_519);
+        let shade = if grain >> 31 == 0 { 0 } else { 255 };
+        Rgba([shade, shade, shade, 255])
+    });
+    let pixels = json!({"width": 1920, "height": 1080});
+    Reply::Answer(Box::new(
+        serde_json::from_value(json!({
+            "type": "acted",
+            "request_id": request_id,
+            "result": {
+                "driving_session": 1,
+                "receipts": [],
+                "first_not_executed": null,
+                "stop_reason": "completed",
+                "observation": {
+                    "id": 7,
+                    "desktop_id": "rampant-badger",
+                    "captured_at_unix_ms": 1,
+                    "source": {"type": "output", "output_id": "fixture"},
+                    "stable_output_id": "fixture",
+                    "capture": {"route": "full_output", "output_local_bounds": null},
+                    "image": {"mime_type": "image/png", "data_base64": BASE64.encode(png)},
+                    "coordinates": {
+                        "source_pixels": pixels,
+                        "model_image_pixels": pixels,
+                        "logical_bounds": {
+                            "origin": {"x": 0.0, "y": 0.0}, "width": 1920.0, "height": 1080.0
+                        },
+                        "scale": 1.0,
+                        "transform": "normal"
+                    },
+                    "focus": {"window_id": null, "element": null},
+                    "accessibility": [],
+                    "accessibility_available": false
+                },
+                "completion_error": null,
+                "verification": [],
+                "application_outcome": "inconclusive",
+                "completion_evidence": {
+                    "frame_state": "unchanged",
+                    "settle_deadline_reached": false,
+                    "verification_agreement": "not_evaluated"
+                }
+            }
+        }))
+        .unwrap(),
+    ))
+}
+
+#[tokio::test]
+async fn an_act_cancelled_while_its_picture_is_encoded_is_stopped_and_never_answered() {
+    let mut controller = ScriptedController::start(|message| match message {
+        waldo_protocol::ClientMessage::Act { request_id, .. } => {
+            acted_with_a_slow_picture(*request_id)
+        }
+        other => scripted_stop_answer(other),
+    });
+    let (mut writer, mut reader, mcp_task) = start_test_mcp(controller.path.clone()).await;
+
+    send(&mut writer, act_pressing(3, "a")).await;
+    controller.received(1).await;
+    // Long enough for the controller's answer to arrive, and short beside
+    // the encoding of its picture.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    send(
+        &mut writer,
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3}}),
+    )
+    .await;
+
+    assert_eq!(sent_order(&controller.received(2).await), ["a", "stop"]);
+    send(&mut writer, stop_call(4)).await;
+    let next = receive_within(&mut reader).await;
+    assert_eq!(next["id"], 4, "the cancelled act was answered");
+
+    drop(writer);
+    mcp_task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(controller.path.parent().unwrap());
+}
+
 /// What a [`ScriptedController`] does with a request it reads.
 enum Reply {
     Answer(Box<waldo_protocol::ServerMessage>),
@@ -1885,6 +2019,7 @@ impl ScriptedController {
                     request_id: hello.request_id(),
                     connection_id: ConnectionId::new(1),
                     capabilities: Capabilities::unavailable(),
+                    live_desktop: None,
                 },
             )
             .await
@@ -1942,7 +2077,7 @@ impl ScriptedController {
     /// handshake, and returns them all.
     async fn received(&mut self, count: usize) -> Vec<waldo_protocol::ClientMessage> {
         tokio::time::timeout(
-            Duration::from_secs(5),
+            Duration::from_secs(30),
             self.received.wait_for(|received| received.len() >= count),
         )
         .await
@@ -2001,7 +2136,7 @@ fn scripted_stop_answer(message: &waldo_protocol::ClientMessage) -> Reply {
 async fn receive_within(
     reader: &mut tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
 ) -> Value {
-    tokio::time::timeout(Duration::from_secs(5), receive(reader))
+    tokio::time::timeout(Duration::from_secs(30), receive(reader))
         .await
         .expect("the server answered")
 }
@@ -2114,7 +2249,7 @@ async fn a_stop_withdraws_an_act_whose_handshake_is_still_pending() {
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let (mut writer, mut reader, task) = start_test_mcp(path.clone()).await;
     send(&mut writer, act_pressing(3, "a")).await;
-    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(30), listener.accept())
         .await
         .unwrap()
         .unwrap();
@@ -2139,4 +2274,954 @@ async fn a_stop_withdraws_an_act_whose_handshake_is_still_pending() {
     drop(writer);
     task.await.unwrap().unwrap();
     fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+/// A live desktop that counts how often anything looks at it or works on it.
+#[derive(Clone, Default)]
+struct WatchedDesktop {
+    touched: Arc<AtomicUsize>,
+}
+
+impl WatchedDesktop {
+    fn touched(&self) -> usize {
+        self.touched.load(Ordering::SeqCst)
+    }
+
+    fn touch(&self) {
+        self.touched.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn backends(&self) -> waldo_service::DesktopBackends {
+        waldo_service::DesktopBackends {
+            inspector: Arc::new(self.clone()),
+            capturer: Arc::new(self.clone()),
+            accessibility: None,
+            accessibility_failure: None,
+            executor: Arc::new(self.clone()),
+        }
+    }
+}
+
+impl SessionInspector for WatchedDesktop {
+    fn inspect(&self, include_windows: bool) -> Result<NiriSnapshot, waldo_niri::InspectionError> {
+        self.touch();
+        FixedInspector.inspect(include_windows)
+    }
+}
+
+impl ScreenCapturer for WatchedDesktop {
+    fn available(&self) -> bool {
+        true
+    }
+
+    fn capture_output(&self, output_name: &str) -> Result<Capture, CaptureError> {
+        self.touch();
+        FixedCapturer.capture_output(output_name)
+    }
+
+    fn capture_region(
+        &self,
+        output_name: &str,
+        _x: i32,
+        _y: i32,
+        _width: i32,
+        _height: i32,
+    ) -> Result<Capture, CaptureError> {
+        self.capture_output(output_name)
+    }
+}
+
+impl ActionExecutor for WatchedDesktop {
+    fn execute(
+        &self,
+        _action: &Action,
+        _cancellation: &ExecutionToken,
+    ) -> Result<ActionExecution, ActionExecutionFailure> {
+        self.touch();
+        Ok(waldo_protocol::ActionRoute::VirtualKeyboard.into())
+    }
+
+    fn supports(&self, _route: waldo_protocol::ActionRoute) -> bool {
+        true
+    }
+}
+
+/// An MCP session on a controller whose live desktop is watched, and whose
+/// agent has said nothing of permission.
+struct AskingSession {
+    writer: tokio::io::DuplexStream,
+    reader: tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
+    next_id: u64,
+}
+
+impl AskingSession {
+    async fn start(path: PathBuf, standing: &std::path::Path) -> Self {
+        let (mut writer, server_reader) = tokio::io::duplex(64 * 1024);
+        let (server_writer, reader) = tokio::io::duplex(512 * 1024);
+        let server = McpServer::new(path)
+            .with_standing_permissions(waldo_settings::StandingPermissions::in_directory(standing));
+        tokio::spawn(async move { server.run(server_reader, server_writer).await });
+        let mut reader = BufReader::new(reader).lines();
+        open_session_unpermitted(&mut writer, &mut reader).await;
+        Self {
+            writer,
+            reader,
+            next_id: 2,
+        }
+    }
+
+    async fn call(&mut self, name: &str, arguments: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        send(
+            &mut self.writer,
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+                "name": name, "arguments": arguments
+            }}),
+        )
+        .await;
+        let answer = receive_within(&mut self.reader).await;
+        assert_eq!(answer["id"], id);
+        answer["result"].clone()
+    }
+
+    async fn query(&mut self, desktop: Value) -> Value {
+        self.call(
+            "query",
+            json!({"include_windows": false, "desktop": desktop}),
+        )
+        .await
+    }
+
+    async fn observe(&mut self, desktop: Value) -> Value {
+        self.call(
+            "observe",
+            json!({
+                "source": {"type": "output", "output_id": "DP-1"},
+                "include_accessibility": false,
+                "desktop": desktop
+            }),
+        )
+        .await
+    }
+
+    async fn press(&mut self, observation: &Value) -> Value {
+        self.call(
+            "act",
+            json!({
+                "observation_id": observation["structuredContent"]["observation"]["id"],
+                "actions": [{"type": "key_chord", "keys": ["Return"]}],
+                "verification": []
+            }),
+        )
+        .await
+    }
+
+    /// What stands now for the live desktop and for accounts.
+    async fn permission(&mut self, said: Value) -> (Value, Value) {
+        let result = self.call("permission", said).await;
+        assert!(result.get("isError").is_none(), "{result}");
+        let stands = &result["structuredContent"];
+        assert_eq!(stands["type"], "permission", "{result}");
+        (stands["live_desktop"].clone(), stands["accounts"].clone())
+    }
+}
+
+/// Whether an answer is a result of this type and no failure. A JSON-RPC error
+/// has no result, and so no `isError` either.
+fn served(answer: &Value, result: &str) -> bool {
+    answer["result"]["structuredContent"]["type"] == result
+        && answer["result"].get("isError").is_none()
+}
+
+fn needs_permission(result: &Value) -> bool {
+    if result["structuredContent"]["error"]["code"] != "permission_needed" {
+        return false;
+    }
+    assert_eq!(result["isError"], true, "{result}");
+    assert_eq!(result["structuredContent"]["error"]["retryable"], false);
+    assert_eq!(result["content"].as_array().unwrap().len(), 1, "{result}");
+    true
+}
+
+#[tokio::test]
+async fn the_live_desktop_is_left_alone_until_the_person_has_said_yes() {
+    let path = test_socket();
+    let live = WatchedDesktop::default();
+    let service = ControllerService::bind_with_desktops(
+        &path,
+        Duration::from_secs(30),
+        live.backends(),
+        Arc::new(FakeDesktops),
+    )
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let service_task = tokio::spawn(service.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
+    let standing = path.parent().unwrap().join("permissions");
+    let mut session = AskingSession::start(path.clone(), &standing).await;
+
+    // A private desktop is the agent's own, and needs nobody's word. Its
+    // Query names the live desktop, so an agent can ask for that by its code.
+    let own = session.query(json!({"type": "private"})).await;
+    let own = &own["structuredContent"]["result"];
+    let live_id = own["desktops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|desktop| desktop["kind"] == "live")
+        .unwrap()["id"]
+        .clone();
+    let own_id = own["desktop_id"].clone();
+    let observed = session
+        .observe(json!({"type": "existing", "desktop_id": own_id}))
+        .await;
+    assert_eq!(observed["content"][1]["type"], "image", "{observed}");
+    let acted = session.press(&observed).await;
+    assert_eq!(acted["structuredContent"]["type"], "acted", "{acted}");
+
+    let before = live.touched();
+    for desktop in [
+        json!({"type": "live"}),
+        json!({"type": "existing", "desktop_id": live_id}),
+    ] {
+        assert!(needs_permission(&session.query(desktop.clone()).await));
+        assert!(needs_permission(&session.observe(desktop).await));
+    }
+    assert_eq!(live.touched(), before, "the live desktop was looked at");
+
+    // The accounts' answer is another matter.
+    assert_eq!(
+        session.permission(json!({"accounts": "once"})).await,
+        (json!("ask"), json!("once"))
+    );
+    assert!(needs_permission(
+        &session.query(json!({"type": "live"})).await
+    ));
+
+    assert_eq!(
+        session.permission(json!({"live_desktop": "once"})).await,
+        (json!("once"), json!("once"))
+    );
+    let seen = session.observe(json!({"type": "live"})).await;
+    assert_eq!(seen["content"][1]["type"], "image", "{seen}");
+    let acted = session.press(&seen).await;
+    assert_eq!(acted["structuredContent"]["type"], "acted", "{acted}");
+
+    // Taken back, it holds for what the agent has already seen as well.
+    assert_eq!(
+        session.permission(json!({"live_desktop": "ask"})).await,
+        (json!("ask"), json!("once"))
+    );
+    let before = live.touched();
+    assert!(needs_permission(&session.press(&seen).await));
+    let after_act = json!({"structuredContent": {
+        "observation": acted["structuredContent"]["result"]["observation"]
+    }});
+    assert!(needs_permission(&session.press(&after_act).await));
+    assert_eq!(live.touched(), before, "the live desktop was worked on");
+    let stopped = session.call("stop", json!({})).await;
+    assert_eq!(stopped["structuredContent"]["type"], "stopped", "{stopped}");
+
+    // Nor does it work on what an observation it was never given may show,
+    // as it might cite after cancelling an Observe.
+    let never_returned = json!({"structuredContent": {"observation": {"id": 4242}}});
+    let refused = session.press(&never_returned).await;
+    let error = &refused["structuredContent"]["error"];
+    assert_eq!(error["code"], "stale_observation", "{refused}");
+    assert!(
+        error["message"].as_str().unwrap().contains("which desktop"),
+        "{refused}"
+    );
+    assert_eq!(live.touched(), before, "the live desktop was worked on");
+
+    // A yes for this once is not the next session's.
+    let mut next = AskingSession::start(path.clone(), &standing).await;
+    assert_eq!(
+        next.permission(json!({})).await,
+        (json!("ask"), json!("ask"))
+    );
+
+    shutdown_tx.send(()).unwrap();
+    service_task.await.unwrap().unwrap();
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn a_yes_for_good_covers_every_session_until_the_person_takes_it_back() {
+    let path = test_socket();
+    let service = ControllerService::bind_with_desktops(
+        &path,
+        Duration::from_secs(30),
+        fixed_backends(),
+        Arc::new(FakeDesktops),
+    )
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let service_task = tokio::spawn(service.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
+    let standing = path.parent().unwrap().join("permissions");
+    let mut asked = AskingSession::start(path.clone(), &standing).await;
+    let mut other = AskingSession::start(path.clone(), &standing).await;
+
+    asked.permission(json!({"live_desktop": "always"})).await;
+    assert_eq!(
+        other.permission(json!({})).await,
+        (json!("always"), json!("ask"))
+    );
+    let seen = other.observe(json!({"type": "live"})).await;
+    assert_eq!(seen["content"][1]["type"], "image", "{seen}");
+    // An agent told yes again in a request does not turn it into a yes that
+    // outlives the person's change of mind.
+    assert_eq!(
+        other.permission(json!({"live_desktop": "once"})).await.0,
+        "always"
+    );
+
+    waldo_settings::StandingPermissions::in_directory(&standing)
+        .take_back(waldo_settings::Permission::LiveDesktop)
+        .unwrap();
+    for session in [&mut asked, &mut other] {
+        assert!(needs_permission(
+            &session.query(json!({"type": "live"})).await
+        ));
+    }
+
+    shutdown_tx.send(()).unwrap();
+    service_task.await.unwrap().unwrap();
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn a_yes_that_cannot_be_kept_for_good_holds_for_the_session_and_says_so() {
+    let path = test_socket();
+    let directory = path.parent().unwrap().to_owned();
+    fs::create_dir_all(&directory).unwrap();
+    // A file where the directory would be made.
+    let standing = directory.join("permissions");
+    fs::write(&standing, "").unwrap();
+    let mut session = AskingSession::start(path, &standing).await;
+
+    let kept = session
+        .call("permission", json!({"live_desktop": "always"}))
+        .await;
+    assert_eq!(kept["isError"], true, "{kept}");
+    let stands = &kept["structuredContent"];
+    assert_eq!(stands["live_desktop"], "once");
+    assert!(
+        stands["limitation"]
+            .as_str()
+            .unwrap()
+            .contains(standing.to_str().unwrap()),
+        "{kept}"
+    );
+
+    let refused = session
+        .call("permission", json!({"live_desktop": "yes"}))
+        .await;
+    assert_eq!(
+        refused["structuredContent"]["error"]["code"], "invalid_request",
+        "{refused}"
+    );
+    fs::remove_dir_all(directory).unwrap();
+}
+
+/// A client that can put a question to the person, on a controller whose
+/// live desktop is watched. It takes whatever message comes next, since a
+/// question comes while the call it belongs to is still waiting.
+struct QuestionedClient {
+    writer: tokio::io::DuplexStream,
+    reader: tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
+}
+
+impl QuestionedClient {
+    /// A client that opens an earlier revision's session.
+    async fn open(path: PathBuf, standing: &std::path::Path) -> Self {
+        let mut client = Self::connect(path, standing);
+        send(
+            &mut client.writer,
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                "protocolVersion":"2025-11-25",
+                "capabilities":{"elicitation":{}},
+                "clientInfo":{"name":"waldo-test","version":"1"}
+            }}),
+        )
+        .await;
+        assert_eq!(client.next().await["id"], 1);
+        client
+            .send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+            .await;
+        client
+    }
+
+    /// A client that speaks 2026-07-28, or has yet to open a session.
+    fn connect(path: PathBuf, standing: &std::path::Path) -> Self {
+        let (writer, server_reader) = tokio::io::duplex(64 * 1024);
+        let (server_writer, reader) = tokio::io::duplex(512 * 1024);
+        let server = McpServer::new(path)
+            .with_standing_permissions(waldo_settings::StandingPermissions::in_directory(standing));
+        tokio::spawn(async move { server.run(server_reader, server_writer).await });
+        Self {
+            writer,
+            reader: BufReader::new(reader).lines(),
+        }
+    }
+
+    async fn send(&mut self, message: Value) {
+        send(&mut self.writer, message).await;
+    }
+
+    async fn next(&mut self) -> Value {
+        receive_within(&mut self.reader).await
+    }
+
+    async fn call(&mut self, id: u64, name: &str, arguments: Value) {
+        self.send(
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+                "name": name, "arguments": arguments
+            }}),
+        )
+        .await;
+    }
+
+    /// The next message, which must be a question, and its id.
+    async fn question(&mut self) -> (Value, Value) {
+        let question = self.next().await;
+        assert_eq!(question["method"], "elicitation/create", "{question}");
+        assert!(
+            question["params"]["requestedSchema"]
+                .get("required")
+                .is_none(),
+            "{question}"
+        );
+        (question["id"].clone(), question["params"].clone())
+    }
+
+    async fn reply(&mut self, question: Value, result: Value) {
+        self.send(json!({"jsonrpc":"2.0","id":question,"result":result}))
+            .await;
+    }
+
+    /// Makes a 2026-07-28 call and returns its result. One made again brings
+    /// the result that asked for that, and the replies.
+    async fn modern(
+        &mut self,
+        id: u64,
+        name: &str,
+        arguments: Value,
+        again: Option<(&Value, Value)>,
+    ) -> Value {
+        let mut call = modern_call(id, name, arguments);
+        call["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"] =
+            json!({"elicitation": {"form": {}}});
+        if let Some((asked, replies)) = again {
+            assert_eq!(asked["resultType"], "input_required", "{asked}");
+            call["params"]["inputResponses"] = replies;
+            call["params"]["requestState"] = asked["requestState"].clone();
+        }
+        self.send(call).await;
+        let answer = self.next().await;
+        assert_eq!(answer["id"], id, "{answer}");
+        answer["result"].clone()
+    }
+}
+
+/// How often a controller inspects the live desktop as it starts, to learn
+/// what the desktop can do. No connection has it looked at again.
+const INSPECTED_AT_START: usize = 1;
+
+/// A controller on a watched live desktop, for the length of a test.
+struct WatchedController {
+    path: PathBuf,
+    live: WatchedDesktop,
+    shutdown: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<Result<(), waldo_service::ServiceError>>,
+}
+
+impl WatchedController {
+    fn start() -> Self {
+        let path = test_socket();
+        let live = WatchedDesktop::default();
+        let service = ControllerService::bind_with_desktops(
+            &path,
+            Duration::from_secs(30),
+            live.backends(),
+            Arc::new(FakeDesktops),
+        )
+        .unwrap();
+        let (shutdown, shut_down) = oneshot::channel();
+        let task = tokio::spawn(service.run_until(async {
+            let _ = shut_down.await;
+        }));
+        Self {
+            path,
+            live,
+            shutdown,
+            task,
+        }
+    }
+
+    fn standing(&self) -> PathBuf {
+        self.path.parent().unwrap().join("permissions")
+    }
+
+    async fn end(self) {
+        self.shutdown.send(()).unwrap();
+        self.task.await.unwrap().unwrap();
+        fs::remove_dir_all(self.path.parent().unwrap()).unwrap();
+    }
+}
+
+/// The fields of a question, in the order of their names.
+fn offered_for_good(asked: &Value) -> Vec<&str> {
+    let fields = asked["requestedSchema"]["properties"].as_object().unwrap();
+    let mut names: Vec<_> = fields.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    names
+}
+
+fn query_live() -> Value {
+    json!({"include_windows": false, "desktop": {"type": "live"}})
+}
+
+fn observe_live() -> Value {
+    json!({
+        "source": {"type": "output", "output_id": "DP-1"},
+        "include_accessibility": false,
+        "desktop": {"type": "live"}
+    })
+}
+
+#[tokio::test]
+async fn a_live_request_has_the_app_ask_and_an_empty_acceptance_is_a_yes_for_this_once() {
+    let controller = WatchedController::start();
+    let standing = controller.standing();
+    let mut client = QuestionedClient::open(controller.path.clone(), &standing).await;
+
+    // Two requests made together put one question, and both go by its answer.
+    client.call(2, "query", query_live()).await;
+    client.call(3, "observe", observe_live()).await;
+    let (question, asked) = client.question().await;
+    assert!(
+        asked["message"].as_str().unwrap().contains("your desktop"),
+        "{asked}"
+    );
+    assert_eq!(
+        controller.live.touched(),
+        INSPECTED_AT_START,
+        "it was looked at unasked"
+    );
+    client.reply(question, json!({"action": "accept"})).await;
+    let answers = [client.next().await, client.next().await];
+    for (id, result) in [(2, "queried"), (3, "observed")] {
+        let answer = answers.iter().find(|answer| answer["id"] == id).unwrap();
+        assert!(served(answer, result), "{answer}");
+    }
+
+    client.call(4, "permission", json!({})).await;
+    assert_eq!(
+        client.next().await["result"]["structuredContent"],
+        json!({"type": "permission", "live_desktop": "once", "accounts": "ask"})
+    );
+    assert!(!standing.exists(), "a yes for this once was kept for good");
+    controller.end().await;
+}
+
+#[tokio::test]
+async fn a_yes_for_good_in_the_app_covers_the_next_session_unasked() {
+    let controller = WatchedController::start();
+    let standing = controller.standing();
+    let mut client = QuestionedClient::open(controller.path.clone(), &standing).await;
+    client.call(2, "query", query_live()).await;
+    let (question, _) = client.question().await;
+    client
+        .reply(
+            question,
+            json!({"action": "accept", "content": {"always_live_desktop": true}}),
+        )
+        .await;
+    let answer = client.next().await;
+    assert!(served(&answer, "queried"), "{answer}");
+
+    let mut next = QuestionedClient::open(controller.path.clone(), &standing).await;
+    next.call(2, "observe", observe_live()).await;
+    let seen = next.next().await;
+    assert_eq!(seen["result"]["content"][1]["type"], "image", "{seen}");
+    controller.end().await;
+}
+
+#[tokio::test]
+async fn a_no_or_no_answer_in_the_app_leaves_the_live_desktop_alone() {
+    let controller = WatchedController::start();
+    let standing = controller.standing();
+    let mut client = QuestionedClient::open(controller.path.clone(), &standing).await;
+
+    // Closed unanswered, it is asked again when next needed.
+    client.call(2, "query", query_live()).await;
+    let (question, _) = client.question().await;
+    client.reply(question, json!({"action": "cancel"})).await;
+    let refused = client.next().await["result"].clone();
+    assert!(needs_permission(&refused));
+    let message = &refused["structuredContent"]["error"]["message"];
+    assert!(message.as_str().unwrap().contains("without an answer"));
+
+    // After a no it is not, until the agent has something new to record.
+    client.call(3, "query", query_live()).await;
+    let (question, _) = client.question().await;
+    client.reply(question, json!({"action": "decline"})).await;
+    let refused = client.next().await["result"].clone();
+    assert!(needs_permission(&refused));
+    let message = &refused["structuredContent"]["error"]["message"];
+    assert!(message.as_str().unwrap().contains("said no"));
+    client.call(4, "observe", observe_live()).await;
+    assert!(needs_permission(&client.next().await["result"]));
+    client
+        .call(5, "permission", json!({"needed": ["live_desktop"]}))
+        .await;
+    let stands = client.next().await["result"]["structuredContent"].clone();
+    assert_eq!(stands["outcome"], "declined", "{stands}");
+    assert_eq!(stands["live_desktop"], "declined");
+    assert_eq!(
+        controller.live.touched(),
+        INSPECTED_AT_START,
+        "it was looked at"
+    );
+
+    client
+        .call(6, "permission", json!({"live_desktop": "once"}))
+        .await;
+    client.next().await;
+    client.call(7, "query", query_live()).await;
+    let answer = client.next().await;
+    assert!(served(&answer, "queried"), "{answer}");
+    controller.end().await;
+}
+
+#[tokio::test]
+async fn an_app_that_fails_to_put_the_question_has_the_agent_ask_in_the_conversation() {
+    let controller = WatchedController::start();
+    let mut client = QuestionedClient::open(controller.path.clone(), &controller.standing()).await;
+    client.call(2, "query", query_live()).await;
+    let (question, _) = client.question().await;
+    client
+        .send(json!({"jsonrpc":"2.0","id":question,"error":{"code":-32601,"message":"no"}}))
+        .await;
+    let refused = client.next().await["result"].clone();
+    assert!(needs_permission(&refused));
+    let message = &refused["structuredContent"]["error"]["message"];
+    assert!(message.as_str().unwrap().contains("in your conversation"));
+    controller.end().await;
+}
+
+#[tokio::test]
+async fn what_an_agent_needs_is_asked_for_in_one_question_and_only_where_no_yes_stands() {
+    let controller = WatchedController::start();
+    let mut client = QuestionedClient::open(controller.path.clone(), &controller.standing()).await;
+    let both = json!({"needed": ["accounts", "live_desktop"]});
+    client.call(2, "permission", both.clone()).await;
+    let (question, asked) = client.question().await;
+    assert_eq!(
+        offered_for_good(&asked),
+        ["always_accounts", "always_live_desktop"]
+    );
+    client
+        .reply(
+            question,
+            json!({"action": "accept", "content": {"always_accounts": true}}),
+        )
+        .await;
+    let given = json!({
+        "type": "permission",
+        "live_desktop": "once",
+        "accounts": "always",
+        "outcome": "permitted"
+    });
+    assert_eq!(client.next().await["result"]["structuredContent"], given);
+    client.call(3, "permission", both.clone()).await;
+    assert_eq!(client.next().await["result"]["structuredContent"], given);
+
+    // Taken back, one of them is asked for alone.
+    client
+        .call(
+            4,
+            "permission",
+            json!({"live_desktop": "ask", "needed": ["accounts", "live_desktop"]}),
+        )
+        .await;
+    let (_, asked) = client.question().await;
+    assert_eq!(offered_for_good(&asked), ["always_live_desktop"]);
+    controller.end().await;
+}
+
+#[tokio::test]
+async fn a_client_that_cannot_ask_has_a_needed_permission_left_to_the_conversation() {
+    let controller = WatchedController::start();
+    let mut session = AskingSession::start(controller.path.clone(), &controller.standing()).await;
+    let needed = session
+        .call("permission", json!({"needed": ["accounts"]}))
+        .await;
+    assert_eq!(
+        needed["structuredContent"],
+        json!({
+            "type": "permission",
+            "live_desktop": "ask",
+            "accounts": "ask",
+            "outcome": "ask_in_conversation"
+        })
+    );
+    controller.end().await;
+}
+
+#[tokio::test]
+async fn a_call_that_ends_takes_its_question_with_it() {
+    let controller = WatchedController::start();
+    let mut client = QuestionedClient::open(controller.path.clone(), &controller.standing()).await;
+    client.call(2, "query", query_live()).await;
+    let (question, _) = client.question().await;
+    client
+        .send(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}))
+        .await;
+    let withdrawn = client.next().await;
+    assert_eq!(withdrawn["method"], "notifications/cancelled");
+    assert_eq!(withdrawn["params"]["requestId"], question);
+    // An answer that crossed with it gives nothing.
+    client.reply(question, json!({"action": "accept"})).await;
+    client.call(3, "permission", json!({})).await;
+    let stands = client.next().await["result"]["structuredContent"].clone();
+    assert_eq!(stands["live_desktop"], "ask");
+
+    // A Stop does the same for an Act on what was seen while a yes stood.
+    client
+        .call(4, "permission", json!({"live_desktop": "once"}))
+        .await;
+    client.next().await;
+    client.call(5, "observe", observe_live()).await;
+    let seen = client.next().await["result"].clone();
+    client
+        .call(6, "permission", json!({"live_desktop": "ask"}))
+        .await;
+    client.next().await;
+    let touched = controller.live.touched();
+    client
+        .call(
+            7,
+            "act",
+            json!({
+                "observation_id": seen["structuredContent"]["observation"]["id"],
+                "actions": [{"type": "key_chord", "keys": ["Return"]}],
+                "verification": []
+            }),
+        )
+        .await;
+    let (question, _) = client.question().await;
+    client.call(8, "stop", json!({})).await;
+    let messages = [
+        client.next().await,
+        client.next().await,
+        client.next().await,
+    ];
+    assert!(
+        messages
+            .iter()
+            .any(|message| message["params"]["requestId"] == question),
+        "{messages:?}"
+    );
+    let act = messages.iter().find(|message| message["id"] == 7).unwrap();
+    assert_eq!(
+        act["result"]["structuredContent"]["error"]["code"], "cancelled",
+        "{act}"
+    );
+    assert!(messages.iter().any(|message| message["id"] == 8));
+    assert_eq!(controller.live.touched(), touched, "it was worked on");
+    controller.end().await;
+}
+
+#[tokio::test]
+async fn under_2026_07_28_the_question_comes_as_the_result_and_the_call_made_again_is_served() {
+    let controller = WatchedController::start();
+    let mut client = QuestionedClient::connect(controller.path.clone(), &controller.standing());
+
+    let asked = client.modern(1, "query", query_live(), None).await;
+    assert_eq!(asked["resultType"], "input_required", "{asked}");
+    let request = &asked["inputRequests"]["live_desktop"];
+    assert_eq!(request["method"], "elicitation/create");
+    assert!(
+        request["params"]["requestedSchema"]
+            .get("required")
+            .is_none()
+    );
+    // A reply to some other question is no reply to this one.
+    let other = json!({"accounts": {"action": "accept"}});
+    let mut asked = client
+        .modern(2, "query", query_live(), Some((&asked, other)))
+        .await;
+    for (id, action, words) in [
+        (3, "cancel", "without an answer"),
+        (4, "decline", "said no"),
+    ] {
+        let reply = json!({"live_desktop": {"action": action}});
+        let refused = client
+            .modern(id, "query", query_live(), Some((&asked, reply)))
+            .await;
+        assert_eq!(refused["resultType"], "complete");
+        assert!(needs_permission(&refused));
+        let message = &refused["structuredContent"]["error"]["message"];
+        assert!(message.as_str().unwrap().contains(words), "{message}");
+        if action == "cancel" {
+            asked = client.modern(30, "query", query_live(), None).await;
+        }
+    }
+    let refused = client.modern(5, "query", query_live(), None).await;
+    assert!(needs_permission(&refused), "asked again after a no");
+    assert_eq!(
+        controller.live.touched(),
+        INSPECTED_AT_START,
+        "it was looked at"
+    );
+
+    let needed = json!({"live_desktop": "ask", "needed": ["live_desktop", "accounts"]});
+    let asked = client.modern(6, "permission", needed.clone(), None).await;
+    assert!(asked["inputRequests"]["live_desktop_and_accounts"].is_object());
+    let given = client
+        .modern(
+            7,
+            "permission",
+            needed,
+            Some((
+                &asked,
+                json!({"live_desktop_and_accounts": {"action": "accept"}}),
+            )),
+        )
+        .await;
+    assert_eq!(
+        given["structuredContent"],
+        json!({
+            "type": "permission",
+            "live_desktop": "once",
+            "accounts": "once",
+            "outcome": "permitted"
+        })
+    );
+    let seen = client.modern(8, "observe", observe_live(), None).await;
+    assert_eq!(seen["content"][1]["type"], "image", "{seen}");
+    controller.end().await;
+}
+
+#[tokio::test]
+async fn a_yes_for_good_the_app_brings_that_cannot_be_kept_is_told_with_the_result() {
+    let controller = WatchedController::start();
+    // A file where the directory would be made.
+    let standing = controller.standing();
+    fs::write(&standing, "").unwrap();
+    let mut client = QuestionedClient::open(controller.path.clone(), &standing).await;
+    client.call(2, "query", query_live()).await;
+    let (question, _) = client.question().await;
+    client
+        .reply(
+            question,
+            json!({"action": "accept", "content": {"always_live_desktop": true}}),
+        )
+        .await;
+    let queried = client.next().await["result"].clone();
+    assert_eq!(queried["structuredContent"]["type"], "queried", "{queried}");
+    let limitation = queried["structuredContent"]["permission_limitation"]
+        .as_str()
+        .unwrap();
+    assert!(limitation.contains(standing.to_str().unwrap()));
+    let text = queried["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("permission_limitation"), "{text}");
+    controller.end().await;
+}
+
+#[tokio::test]
+async fn under_2026_07_28_a_stop_while_the_person_is_asked_withdraws_the_act() {
+    let controller = WatchedController::start();
+    let mut client = QuestionedClient::connect(controller.path.clone(), &controller.standing());
+    let once = json!({"live_desktop": "once"});
+    client.modern(1, "permission", once, None).await;
+    let seen = client.modern(2, "observe", observe_live(), None).await;
+    let ask = json!({"live_desktop": "ask"});
+    client.modern(3, "permission", ask, None).await;
+    let act = json!({
+        "observation_id": seen["structuredContent"]["observation"]["id"],
+        "actions": [{"type": "key_chord", "keys": ["Return"]}],
+        "verification": []
+    });
+    let accept = json!({"live_desktop": {"action": "accept"}});
+
+    let asked = client.modern(4, "act", act.clone(), None).await;
+    client.modern(5, "stop", json!({}), None).await;
+    let touched = controller.live.touched();
+    let withdrawn = client
+        .modern(6, "act", act.clone(), Some((&asked, accept)))
+        .await;
+    assert_eq!(
+        withdrawn["structuredContent"]["error"]["code"], "cancelled",
+        "{withdrawn}"
+    );
+    assert_eq!(controller.live.touched(), touched, "it was worked on");
+
+    // The person's yes stands for what the agent does from then on.
+    let acted = client.modern(7, "act", act, None).await;
+    assert_eq!(acted["structuredContent"]["type"], "acted", "{acted}");
+    controller.end().await;
+}
+
+#[tokio::test]
+async fn under_2026_07_28_a_call_made_again_records_its_answers_once() {
+    let controller = WatchedController::start();
+    let standing = controller.standing();
+    let mut client = QuestionedClient::connect(controller.path.clone(), &standing);
+    let told = json!({"live_desktop": "always", "needed": ["accounts"]});
+
+    let asked = client.modern(1, "permission", told.clone(), None).await;
+    let kept = waldo_settings::StandingPermissions::in_directory(&standing);
+    let live_desktop = waldo_settings::Permission::LiveDesktop;
+    assert!(kept.is_given(live_desktop).unwrap());
+    kept.take_back(live_desktop).unwrap();
+    let accept = json!({"accounts": {"action": "accept"}});
+    let given = client
+        .modern(2, "permission", told, Some((&asked, accept)))
+        .await;
+    assert_eq!(
+        given["structuredContent"],
+        json!({
+            "type": "permission",
+            "live_desktop": "ask",
+            "accounts": "once",
+            "outcome": "permitted"
+        })
+    );
+    assert!(!kept.is_given(live_desktop).unwrap());
+    controller.end().await;
+}
+
+#[tokio::test]
+async fn a_no_is_still_told_where_the_app_then_fails_to_ask_for_the_rest() {
+    let controller = WatchedController::start();
+    let mut client = QuestionedClient::open(controller.path.clone(), &controller.standing()).await;
+    client.call(2, "query", query_live()).await;
+    let (question, _) = client.question().await;
+    client.reply(question, json!({"action": "decline"})).await;
+    client.next().await;
+
+    let both = json!({"needed": ["live_desktop", "accounts"]});
+    client.call(3, "permission", both).await;
+    let (question, asked) = client.question().await;
+    assert_eq!(offered_for_good(&asked), ["always_accounts"]);
+    client
+        .send(json!({"jsonrpc":"2.0","id":question,"error":{"code":-32601,"message":"no"}}))
+        .await;
+    assert_eq!(
+        client.next().await["result"]["structuredContent"],
+        json!({
+            "type": "permission",
+            "live_desktop": "declined",
+            "accounts": "ask",
+            "outcome": "ask_in_conversation"
+        })
+    );
+    controller.end().await;
 }

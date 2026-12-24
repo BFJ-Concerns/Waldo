@@ -42,16 +42,17 @@ fn a_removed_gtk_element_is_stale_with_a_french_dbus_reply() {
     let bus = Bus::uncancelled(&connection);
     let pid = fixture.0.id();
     let (application, button) = fixture.until("register its button", || {
+        // A read the application is slow to answer is asked again.
         let application = registry_children(&bus)
-            .unwrap()
+            .ok()?
             .iter()
             .filter_map(object_key)
-            .find(|key| peer_pid(&bus, &key.name).unwrap() == Some(pid))?;
+            .find(|key| matches!(peer_pid(&bus, &key.name), Ok(Some(peer)) if peer == pid))?;
         let objects = |key: &ObjectKey| {
             proxy(&bus, key, ACCESSIBLE)
                 .unwrap()
                 .call::<_, _, Vec<ObjectRefOwned>>("GetChildren", &())
-                .unwrap()
+                .unwrap_or_default()
                 .iter()
                 .filter_map(object_key)
                 .collect::<Vec<_>>()
@@ -80,7 +81,10 @@ fn a_removed_gtk_element_is_stale_with_a_french_dbus_reply() {
 
     fixture.remove_button();
     let error = fixture.until("unregister its button", || {
-        accessible.call::<_, _, String>("GetRoleName", &()).err()
+        accessible
+            .call::<_, _, String>("GetRoleName", &())
+            .err()
+            .filter(|error| matches!(error, zbus::Error::MethodError(..)))
     });
     assert_eq!(
         dbus_error_name(&error).as_deref(),

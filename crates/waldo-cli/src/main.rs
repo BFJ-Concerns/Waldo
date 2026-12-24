@@ -18,6 +18,10 @@ async fn main() -> ExitCode {
 /// Prints the whole result, then reports whether it records success.
 async fn run() -> Result<bool, Box<dyn std::error::Error>> {
     let value = execute(Arguments::parse()).await?;
+    if let serde_json::Value::String(sentences) = &value {
+        print!("{sentences}");
+        return Ok(true);
+    }
     serde_json::to_writer_pretty(std::io::stdout(), &value)?;
     println!();
     Ok(!reports_failure(&value))
