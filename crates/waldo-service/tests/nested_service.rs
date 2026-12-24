@@ -3224,15 +3224,10 @@ async fn a_chromium_page_is_read_and_worked_beside_the_focused_window() {
         "chromium",
         "chromium-browser",
         "brave",
+        "brave-browser",
     ]));
     browser
-        .args([
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-gpu",
-            "--password-store=basic",
-            "--ozone-platform=wayland",
-        ])
+        .args(["--no-first-run", "--no-default-browser-check"])
         .arg(format!(
             "--user-data-dir={}",
             root.0.join("profile").display()
