@@ -541,6 +541,25 @@ mod tests {
         assert!(completed.get("isError").is_none());
     }
 
+    /// What an earlier lease left undone reaches the agent, and does not mark
+    /// the batch that is told of it as failed.
+    #[test]
+    fn what_an_earlier_lease_left_is_carried_and_is_no_tool_error() {
+        let mut response = acted("completed", json!(null));
+        let waldo_protocol::ServerMessage::Acted { result, .. } = &mut response else {
+            unreachable!("the response is an Act's");
+        };
+        result.previous_lease_limitation = Some("clipboard restoration failed".into());
+
+        let told = super::tool_response(response, presentation(64));
+
+        assert!(told.get("isError").is_none());
+        assert_eq!(
+            told["structuredContent"]["result"]["previous_lease_limitation"],
+            "clipboard restoration failed"
+        );
+    }
+
     #[test]
     fn a_stop_whose_cleanup_left_state_unrestored_is_a_tool_error() {
         let edge = presentation(64);

@@ -811,6 +811,19 @@ mod tests {
         ));
     }
 
+    /// What an earlier lease left undone is news for the batch that is told
+    /// of it, and no failure of its own.
+    #[test]
+    fn what_an_earlier_lease_left_does_not_fail_the_batch_that_is_told() {
+        assert!(!super::reports_failure(&serde_json::json!({
+            "type": "acted",
+            "result": {
+                "stop_reason": "completed",
+                "previous_lease_limitation": "clipboard restoration failed"
+            }
+        })));
+    }
+
     #[test]
     fn unfinished_cleanup_fails_direct_and_composed_requests() {
         use serde_json::json;
