@@ -14,7 +14,9 @@
 //! narrow difference is a blink once every pixel it changes has turned back,
 //! each channel of it that has moved having moved back the way it came,
 //! at least once since the last wider difference, and stays within the
-//! values it has taken since. A narrow difference whose pixels have still
+//! values it has taken since. The move that first turns a pixel back may
+//! go past them: a caret first seen part way through a fade, then drawn
+//! solid by a key, fades out past where it was first seen. A narrow difference whose pixels have still
 //! not turned back once [`CARET_TURN`] has passed since the first such
 //! difference is a change, and so is each later one that moves a pixel of
 //! that change again; a change leaves nothing undecided, so it settles once
@@ -223,8 +225,9 @@ impl CaretBlinks {
     }
 
     /// Records the pixel's move and says whether it is a caret's, one that
-    /// has turned back to a value within those it has taken, and whether
-    /// the pixel was already part of a change.
+    /// turns back for the first time or that has turned back and moves
+    /// within the values it has taken, and whether the pixel was already
+    /// part of a change.
     fn blinks(&mut self, pixel: ChangedPixel) -> (bool, bool) {
         let history = self.pixels.entry(pixel.at).or_insert(PixelHistory {
             least: pixel.before,
@@ -236,6 +239,7 @@ impl CaretBlinks {
         let within = (0..4).all(|channel| {
             (history.least[channel]..=history.greatest[channel]).contains(&pixel.after[channel])
         });
+        let had_turned = history.turned();
         for channel in 0..4 {
             let direction = pixel.after[channel].cmp(&pixel.before[channel]);
             if direction == Ordering::Equal {
@@ -251,7 +255,8 @@ impl CaretBlinks {
             history.least[channel] = history.least[channel].min(pixel.after[channel]);
             history.greatest[channel] = history.greatest[channel].max(pixel.after[channel]);
         }
-        (history.turned() && within, history.changed)
+        let first_turn = !had_turned && !history.changed;
+        (history.turned() && (within || first_turn), history.changed)
     }
 }
 
@@ -581,6 +586,42 @@ mod tests {
             image.put_pixel(100, y, Rgba([shade, shade, shade, 255]));
         }
         image
+    }
+
+    #[test]
+    fn a_caret_first_seen_mid_fade_is_a_blink_when_it_turns_past_where_it_was() {
+        // Seen part way through a fade, the caret is drawn solid by a key and
+        // held so for longer than a caret takes to turn, then fades out past
+        // the shade it was first seen in and in again.
+        let started = Instant::now();
+        let mut blinks = CaretBlinks::default();
+        let mut step = |from: u8, to: u8, at| {
+            blinks.classify(
+                measure(&line_of_shade(from), &line_of_shade(to), 1.0),
+                started + at,
+            )
+        };
+
+        assert_eq!(step(100, 20, Duration::ZERO), Undecided);
+        let fades = CARET_TURN + STEP;
+        assert_eq!(step(20, 150, fades), NoChange);
+        // Going further than it has yet, it has a second to turn again.
+        assert_eq!(step(150, 250, fades + STEP), Undecided);
+        assert_eq!(step(250, 150, fades + CARET_TURN), NoChange);
+        assert_eq!(blinks.undecided_since(), None);
+    }
+
+    #[test]
+    fn a_line_that_turns_once_and_then_keeps_moving_one_way_is_a_change() {
+        let frames: Vec<_> = [100, 90]
+            .into_iter()
+            .chain((0..40).map(|step| 95 + 2 * step))
+            .map(line_of_shade)
+            .collect();
+
+        let verdicts = verdicts(&frames);
+        assert_eq!(verdicts[0], Undecided);
+        assert!(verdicts.contains(&Change), "{verdicts:?}");
     }
 
     fn change_follows(verdicts: &[Verdict]) {
