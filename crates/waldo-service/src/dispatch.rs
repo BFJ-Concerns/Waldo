@@ -11,16 +11,32 @@ use crate::{
     server::{ServiceState, enable_capture_capability},
 };
 
+/// A request's answer, as it is to be written.
+pub(crate) struct Reply {
+    pub message: ServerMessage,
+    /// What the message says each desktop's clean-up left undone, for telling
+    /// it elsewhere where the message cannot be written.
+    pub unrestored: Vec<(DesktopId, String)>,
+}
+
+impl From<ServerMessage> for Reply {
+    fn from(message: ServerMessage) -> Self {
+        Self {
+            message,
+            unrestored: Vec::new(),
+        }
+    }
+}
+
 /// Serves one request. `peer_process` is the kernel-reported process of the
 /// connection's client, which a launch records as the launched program.
-pub(crate) async fn dispatch(
+pub(crate) async fn answer(
     message: ClientMessage,
     state: &ServiceState,
     connection_id: ConnectionId,
     peer_process: u32,
     act_ready: Option<tokio::sync::oneshot::Sender<()>>,
-) -> ServerMessage {
-    let request_id = message.request_id();
+) -> Reply {
     if !matches!(message, ClientMessage::ListDesktops { .. }) {
         {
             let mut controller = state.controller.lock().await;
@@ -30,6 +46,40 @@ pub(crate) async fn dispatch(
         }
         state.cleanup_expired_lease().await;
     }
+    if let ClientMessage::Stop { request_id, .. } = message {
+        return stop(request_id, state, connection_id).await;
+    }
+    let message = dispatch(message, state, connection_id, peer_process, act_ready).await;
+    let unrestored = match &message {
+        ServerMessage::HandedOver { result, .. } => {
+            let states = state.controller.lock().await.desktop_states();
+            states
+                .iter()
+                .find(|desktop| desktop.driving_session == Some(result.driving_session))
+                .map(|desktop| desktop.id)
+                .zip(result.cleanup_limitation.clone())
+        }
+        ServerMessage::DesktopEnded { result, .. } => result
+            .cleanup_limitation
+            .clone()
+            .map(|limitation| (result.desktop_id, limitation)),
+        _ => None,
+    };
+    Reply {
+        unrestored: unrestored.into_iter().collect(),
+        ..Reply::from(message)
+    }
+}
+
+/// Serves any request but a Stop, which [`answer`] serves itself.
+async fn dispatch(
+    message: ClientMessage,
+    state: &ServiceState,
+    connection_id: ConnectionId,
+    peer_process: u32,
+    act_ready: Option<tokio::sync::oneshot::Sender<()>>,
+) -> ServerMessage {
+    let request_id = message.request_id();
     match message {
         ClientMessage::Hello { .. } => ServerMessage::Error {
             request_id: Some(request_id),
@@ -100,7 +150,7 @@ pub(crate) async fn dispatch(
                 }),
             }
         }
-        ClientMessage::Stop { .. } => stop(request_id, state, connection_id).await,
+        ClientMessage::Stop { .. } => unreachable!("a Stop is served by itself"),
         ClientMessage::Handover { request, .. } => {
             let desktop = match request.desktop {
                 Some(selector) => state.select_desktop(Some(selector), connection_id).await,
@@ -270,11 +320,7 @@ fn inspection_error(request_id: RequestId, message: String) -> ServerMessage {
     }
 }
 
-async fn stop(
-    request_id: RequestId,
-    state: &ServiceState,
-    connection_id: ConnectionId,
-) -> ServerMessage {
+async fn stop(request_id: RequestId, state: &ServiceState, connection_id: ConnectionId) -> Reply {
     // Stop ends the caller's driving on every desktop it drives and reaches
     // no other: the controller grants cleanup for the caller's own leases,
     // and a caller that holds none is granted none, so its Stop succeeds
@@ -283,7 +329,7 @@ async fn stop(
     // every lease it names has ended.
     let endings = match state.controller.lock().await.begin_stop(connection_id) {
         Ok(endings) => endings,
-        Err(error) => return lease_error(request_id, error),
+        Err(error) => return lease_error(request_id, error).into(),
     };
     let released_sessions = endings
         .iter()
@@ -292,16 +338,27 @@ async fn stop(
             driving_session: ending.session(),
         })
         .collect();
-    let mut limitations = Vec::new();
+    let mut unrestored = Vec::new();
     for ending in endings {
-        limitations.extend(state.end_lease(ending).await);
+        let desktop = ending.desktop();
+        if let Some(limitation) = state.end_lease(ending).await {
+            unrestored.push((desktop, limitation));
+        }
     }
-    ServerMessage::Stopped {
+    let limitations: Vec<&str> = unrestored
+        .iter()
+        .map(|(_, limitation)| limitation.as_str())
+        .collect();
+    let message = ServerMessage::Stopped {
         request_id,
         result: StopResult {
             released_sessions,
             cleanup_limitation: (!limitations.is_empty()).then(|| limitations.join("; ")),
         },
+    };
+    Reply {
+        unrestored,
+        ..Reply::from(message)
     }
 }
 

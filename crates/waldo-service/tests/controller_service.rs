@@ -4774,6 +4774,105 @@ async fn a_refused_act_leaves_a_disconnected_drivers_report_for_the_next() {
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }
 
+/// Loses the clipboard at the first lease's end, once it may finish.
+struct SlowCleanupFails {
+    begun: mpsc::Sender<()>,
+    finish: Mutex<mpsc::Receiver<()>>,
+    failed: FirstCleanupFails,
+}
+
+impl ActionExecutor for SlowCleanupFails {
+    fn execute(
+        &self,
+        action: &Action,
+        cancellation: &ExecutionToken,
+    ) -> Result<ActionExecution, ActionExecutionFailure> {
+        self.failed.execute(action, cancellation)
+    }
+
+    fn release_all(&self) -> Option<String> {
+        let limitation = self.failed.release_all();
+        if limitation.is_some() {
+            self.begun.send(()).unwrap();
+            self.finish
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap();
+        }
+        limitation
+    }
+}
+
+// The clean-up holds the thread it runs on.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_stop_left_is_told_to_the_next_driver_where_its_client_has_gone() {
+    let path = test_socket();
+    let (begun_tx, begun_rx) = mpsc::channel();
+    let (finish_tx, finish_rx) = mpsc::channel();
+    let service = ControllerService::bind_with_all_backends(
+        &path,
+        Duration::from_secs(30),
+        Arc::new(FixedInspector),
+        Arc::new(FixedCapturer),
+        Arc::new(SlowCleanupFails {
+            begun: begun_tx,
+            finish: Mutex::new(finish_rx),
+            failed: FirstCleanupFails::default(),
+        }),
+    )
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(service.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
+    let mut first = ControllerClient::connect(&path, ClientId::new("first-driver").unwrap())
+        .await
+        .unwrap();
+    let mut second = ControllerClient::connect(&path, ClientId::new("second-driver").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        previous_lease_limitation(observe_and_act(&mut first, Vec::new()).await),
+        None
+    );
+
+    let stopping = tokio::spawn(async move {
+        first
+            .request(&ClientMessage::Stop {
+                request_id: RequestId::new(30),
+                request: StopRequest::default(),
+            })
+            .await
+    });
+    tokio::task::spawn_blocking(move || begun_rx.recv_timeout(Duration::from_secs(30)))
+        .await
+        .unwrap()
+        .unwrap();
+    stopping.abort();
+    assert!(stopping.await.unwrap_err().is_cancelled());
+    finish_tx.send(()).unwrap();
+
+    // Its Act is refused while the Stop still ends the first lease.
+    let told = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let acted = observe_and_act(&mut second, Vec::new()).await;
+            if matches!(acted, ServerMessage::Acted { .. }) {
+                break previous_lease_limitation(acted);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(told.as_deref(), Some(LAPSE_REPORT));
+
+    drop(second);
+    shutdown_tx.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
+
 #[tokio::test]
 async fn stop_from_a_connection_that_drives_nothing_reaches_no_backend() {
     let path = test_socket();

@@ -22,7 +22,8 @@ use waldo_controller::{
 };
 use waldo_niri::SessionInspector;
 use waldo_protocol::{
-    Capabilities, ClientMessage, ProtocolError, RequestId, SCHEMA_MAJOR_VERSION, ServerMessage,
+    Capabilities, ClientMessage, DesktopId, ProtocolError, RequestId, SCHEMA_MAJOR_VERSION,
+    ServerMessage,
 };
 use waldo_screencopy::ScreenCapturer;
 use waldo_socket::{TransportError, read_frame, write_message};
@@ -33,7 +34,7 @@ use crate::{
         Desktop, DesktopBackends, Desktops, NestedDesktops, NoPrivateDesktops,
         PRIVATE_DESKTOP_IDLE_TIMEOUT, PrivateDesktopHost,
     },
-    dispatch::dispatch,
+    dispatch::{Reply, answer},
     socket_path,
 };
 
@@ -196,6 +197,19 @@ impl ServiceState {
                 }
                 Some(granted) => granted,
             };
+        }
+    }
+
+    /// Reports what a clean-up left undone where the reply that said so could
+    /// not be written: to the service log, and to the next driver of each
+    /// desktop still served.
+    async fn report_undelivered(&self, unrestored: Vec<(DesktopId, String)>) {
+        for (desktop, limitation) in unrestored {
+            self.controller
+                .lock()
+                .await
+                .leave_lapse_report(desktop, limitation.clone());
+            report_unfinished_cleanup("a request whose client had gone", Some(limitation));
         }
     }
 
@@ -650,7 +664,7 @@ async fn serve_connection(
                 let request_writer = Arc::clone(writer);
                 let mut request_shutdown = state.shutdown.subscribe();
                 *active_act = Some(tokio::spawn(async move {
-                    let response = dispatch(
+                    let reply = answer(
                         message,
                         &request_state,
                         connection_id,
@@ -660,7 +674,7 @@ async fn serve_connection(
                     .await;
                     write_unless_shutdown(
                         &mut *request_writer.lock().await,
-                        &response,
+                        &reply.message,
                         &mut request_shutdown,
                     )
                     .await
@@ -670,10 +684,8 @@ async fn serve_connection(
                 // established its cancellation boundary or failed preflight.
                 let _ = ready_rx.await;
             } else {
-                let response = dispatch(message, state, connection_id, peer_process, None).await;
-                if !write_unless_shutdown(&mut *writer.lock().await, &response, &mut shutdown)
-                    .await?
-                {
+                let reply = answer(message, state, connection_id, peer_process, None).await;
+                if !write_reply(writer, Vec::new(), reply, state, &mut shutdown).await? {
                     return Ok(());
                 }
             }
@@ -698,20 +710,17 @@ async fn serve_connection(
                         // Stop had returned. Their answers are written only
                         // once the Stop has been served, so a client slow to
                         // read cannot hold the Stop back.
-                        let mut responses = if matches!(message, ClientMessage::Stop { .. }) {
+                        let withdrawn = if matches!(message, ClientMessage::Stop { .. }) {
                             withdraw_queued_acts(&mut queued)
                         } else {
                             Vec::new()
                         };
                         // Authority-ending operations may overtake an Act to
                         // cancel it, but cannot respond until it has quiesced.
-                        responses.push(
-                            dispatch(message, state, connection_id, peer_process, None).await,
-                        );
-                        for response in responses {
-                            if !write_unless_shutdown(&mut *writer.lock().await, &response, &mut shutdown).await? {
-                                return Ok(());
-                            }
+                        let reply =
+                            answer(message, state, connection_id, peer_process, None).await;
+                        if !write_reply(writer, withdrawn, reply, state, &mut shutdown).await? {
+                            return Ok(());
                         }
                     }
                     Ok(IncomingMessage::Valid(message)) => queued.push_back(message),
@@ -758,6 +767,32 @@ where
             Ok(false)
         }
     }
+}
+
+/// Writes a request's reply after the messages `before` it, each as
+/// [`write_unless_shutdown`] does.
+/// Where it could not be written, what it was to say of an unfinished
+/// clean-up is reported elsewhere.
+async fn write_reply(
+    writer: &Mutex<tokio::net::unix::OwnedWriteHalf>,
+    before: Vec<ServerMessage>,
+    reply: Reply,
+    state: &ServiceState,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<bool, TransportError> {
+    let Reply {
+        message,
+        unrestored,
+    } = reply;
+    let mut written = Ok(true);
+    for message in before.iter().chain(std::iter::once(&message)) {
+        written = write_unless_shutdown(&mut *writer.lock().await, message, shutdown).await;
+        if !matches!(written, Ok(true)) {
+            state.report_undelivered(unrestored).await;
+            break;
+        }
+    }
+    written
 }
 
 /// Takes every Act out of a connection's queue, leaving its other requests
@@ -892,6 +927,21 @@ fn authenticate_peer(stream: &UnixStream) -> Result<u32, ServiceError> {
     }
     u32::try_from(credentials.pid())
         .map_err(|_| ServiceError::PeerCredential("the peer has no process identifier".into()))
+}
+
+/// The message a request is answered with, for tests that serve one without a
+/// connection.
+#[cfg(test)]
+async fn dispatch(
+    message: ClientMessage,
+    state: &ServiceState,
+    connection_id: waldo_protocol::ConnectionId,
+    peer_process: u32,
+    act_ready: Option<tokio::sync::oneshot::Sender<()>>,
+) -> ServerMessage {
+    answer(message, state, connection_id, peer_process, act_ready)
+        .await
+        .message
 }
 
 #[cfg(test)]
