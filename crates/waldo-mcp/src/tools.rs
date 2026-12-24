@@ -91,7 +91,7 @@ pub(crate) fn tools() -> Vec<Value> {
         tool::<ObserveRequest>(
             "observe",
             "Observe desktop",
-            r#"Capture an output, supported visible foreground window, or region of one desktop and return its screenshot with source and delivered-image coordinate mappings. desktop names the desktop: {"type":"existing","desktop_id":"ID"} for a desktop already started, by the desktop_id its results carry, which is how to name your private desktop after the request that started it; {"type":"private"} to start a private desktop, which fails with the reason where this installation cannot run one or the desktop does not start; or {"type":"live"} for the operator's live desktop. continue_from must cite a retained observation of the same source and returns explicit continuity metadata."#,
+            r#"Capture an output, supported visible foreground window, or region of one desktop and return its screenshot with source and delivered-image coordinate mappings. desktop names the desktop: {"type":"existing","desktop_id":"ID"} for a desktop already started, by the desktop_id its results carry, which is how to name your private desktop after the request that started it; {"type":"private"} to start a private desktop, which fails with the reason where this installation cannot run one or the desktop does not start; or {"type":"live"} for the operator's live desktop, which needs their permission: until the permission tool has recorded it, a request about that desktop, by whatever name, is refused permission_needed. continue_from must cite a retained observation of the same source and returns explicit continuity metadata."#,
             true,
             false,
         ),
@@ -105,7 +105,7 @@ pub(crate) fn tools() -> Vec<Value> {
         tool::<QueryRequest>(
             "query",
             "Query desktop state",
-            r#"Inspect one desktop's outputs, workspaces, focus, capabilities, and optionally windows, and list every desktop Waldo serves, without changing anything on a desktop. desktop names the desktop as it does for observe. {"type":"private"} starts a private desktop and the result carries its desktop_id: send it once, and name that desktop as existing in every later request, because private again can start another, empty desktop. capabilities.private_desktop, which a query of the live desktop also reports, says whether this installation can run a private desktop and, when it cannot, why."#,
+            r#"Inspect one desktop's outputs, workspaces, focus, capabilities, and optionally windows, and list every desktop Waldo serves, without changing anything on a desktop. desktop names the desktop as it does for observe, and a query of the live desktop needs the operator's permission just as observing it does. {"type":"private"} starts a private desktop and the result carries its desktop_id: send it once, and name that desktop as existing in every later request, because private again can start another, empty desktop. capabilities.private_desktop says whether this installation can run a private desktop and, when it cannot, why."#,
             true,
             false,
         ),

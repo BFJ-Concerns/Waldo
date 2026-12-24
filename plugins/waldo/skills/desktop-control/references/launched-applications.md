@@ -94,12 +94,15 @@ path. In applying the rules `SKILL.md` gives:
   removes `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME` and
   `XDG_STATE_HOME`. Every other variable your shell exports reaches the
   program unchanged. One naming the application's own profile or
-  configuration therefore points it at the operator's: where the task needs
-  the operator's settings or logins, that is a way to give them; where it
-  does not, launch with the variable removed, as in `waldo launch
-  <desktop_id> -- env -u <variable> <program>`. A task that needs the
-  operator's settings or logins in the application, where neither its
-  command line nor a variable can point it at them, is one your private
+  configuration therefore points it at the operator's. Where the task needs
+  the operator's settings or logins, that, or an option on its command line,
+  is a way to give them, except to an application that keeps one instance
+  per profile. Pointing it at a profile of theirs, or at anything that holds
+  a login, uses their accounts: have permission for that first. Where the
+  task does not need them, or you have no permission, launch with the
+  variable removed, as in `waldo launch <desktop_id> -- env -u <variable>
+  <program>`. A task that needs the operator's settings or logins in an
+  application that cannot be given them this way is one your private
   desktop cannot serve, which `references/private-desktop-cannot-serve.md`
   covers.
 
