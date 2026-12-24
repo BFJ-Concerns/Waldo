@@ -478,11 +478,15 @@ needs to know this:
     checks some other way before it repeats anything.
 
   A text caret's blink does not count as a change, so typing settles once the
-  text holds still. Something wider that keeps changing, such as a terminal's
-  block cursor or a spinner, keeps the frame `changing`. Where the cited
-  observation has lost its pixels, as once eight newer ones are kept, a
-  caret's blink since then can count as a change, so `settled` does not show
-  that the batch changed anything.
+  text holds still. Nor does a terminal's block cursor blinking in an empty
+  cell, though the frame is `changing` where the first frame compared does not
+  show the cursor: it may have blinked there, or have come there with a typed
+  space. One empty cell that changes colour and stays so is a change after
+  about a second. Something wider that keeps changing, such as a spinner or a
+  block cursor blinking over a character, keeps the frame `changing`. Where
+  the cited observation has lost its pixels, as once eight newer ones are
+  kept, a caret's or a cursor's blink since then can count as a change, so
+  `settled` does not show that the batch changed anything.
 - **When no frames were compared.** Where `frames_compared` is 0, `unchanged`
   says nothing about the screen. That is so after a batch of only waits,
   clipboard actions and captures, after one that an action other than a
