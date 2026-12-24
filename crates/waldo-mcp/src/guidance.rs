@@ -50,8 +50,7 @@ pub(crate) const SERVER_INSTRUCTIONS: &str = concat!(
 /// One paragraph to a literal. It is the whole of the guidance on permission
 /// for a model that has not read the skill.
 ///
-/// Claude Code gives the model only the first 4,096 characters of a
-/// description it loads at the start of a session.
+/// The whole is kept within [`DESCRIPTION_ROOM`].
 pub(crate) const PERMISSION_TOOL: &str = concat!(
     "Have the operator asked whether you may use what is theirs, and report what they tell you about it. `live_desktop` is their live desktop: looking at it, working on it or launching a program onto it, with everything open there, signed-in windows included. `accounts` is all their saved passwords, application profiles and logins, and signing in as them, on any desktop.\n\n",
     "A query, observe or act about the live desktop needs no call here first: where no yes stands, the operator's app asks them while the request waits. Waldo cannot see what you do from the shell or with their accounts, so call this before you launch a program onto that desktop, run the `waldo` command on it or use their accounts, naming all the task needs, as in {\"needed\":[\"accounts\"]}. Before anything that will have them asked, say in the conversation what you want it for and that a yes covers their whole desktop, or all their passwords and accounts, since some apps show only the tool's name. Do not wait for a reply. Never give yourself a yes with `waldo permission`, the operator's own command.\n\n",
@@ -97,8 +96,13 @@ pub(crate) const LIVE_DESKTOP_DISMISSED: &str = concat!(
 /// to cut text of this length short.
 pub(crate) const INSTRUCTIONS_ROOM: usize = 2048;
 
-// The binary does not build with instructions longer than their room.
+/// The room a tool's description is kept within, in characters: Claude Code
+/// gives the model no more of one it loads at the start of a session.
+const DESCRIPTION_ROOM: usize = 4096;
+
+// The binary does not build with either text longer than its room.
 const _: () = assert!(char_count(SERVER_INSTRUCTIONS) <= INSTRUCTIONS_ROOM);
+const _: () = assert!(char_count(PERMISSION_TOOL) <= DESCRIPTION_ROOM);
 
 /// The characters in a UTF-8 text: every byte but a continuation byte
 /// starts one.
