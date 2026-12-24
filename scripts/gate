@@ -433,6 +433,8 @@ test_private_desktops() {
         "$gtk_runtime" -p waldo-service --test nested_service
     test_with_prerequisites an_accessibility_action_reaches_only_the_window_its_observation_had_focused \
         "$gtk_runtime" -p waldo-service --test nested_service
+    test_with_prerequisites an_element_action_reaches_a_window_beside_the_focused_one_and_leaves_focus_alone \
+        "$gtk_runtime" -p waldo-service --test nested_service
     test_with_prerequisites an_application_that_stopped_answering_holds_no_call_and_no_stop \
         "$gtk_runtime" -p waldo-service --test nested_service
     test_with_prerequisites a_clipboard_reader_that_stops_reading_holds_neither_the_paste_nor_the_stop \

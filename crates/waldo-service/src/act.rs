@@ -15,7 +15,7 @@ use crate::{
     desktop::Desktop,
     dispatch::lease_error,
     observe::{
-        CapturedObservation, SampledFrame, record_sampled_frame, sample_frame,
+        CapturedObservation, SampledFrame, Semantics, record_sampled_frame, sample_frame,
         validate_region_shape,
     },
     server::ServiceState,
@@ -402,7 +402,7 @@ async fn capture_post_action_observation(
         Some(sampled) => match record_sampled_frame(
             source,
             sampled,
-            grounding.include_accessibility,
+            Semantics::of(grounding),
             state,
             desktop,
             connection_id,

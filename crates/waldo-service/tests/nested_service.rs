@@ -16,10 +16,10 @@ use waldo_endpoints::DesktopEndpoints;
 use waldo_private_desktop::{DesktopSpec, PREREQUISITES, PrivateDesktop};
 use waldo_protocol::{
     ActRequest, ActResult, Action, ActionOutput, ApplicationOutcome, ClientId, ClientMessage,
-    DesktopId, DesktopSelector, EndDesktopRequest, ErrorCode, InputState, LogicalPoint,
-    LogicalRect, MAX_ACTION_DURATION_MS, Observation, ObserveRequest, PointerButton, Predicate,
-    QueryRequest, QueryResult, ReceiptStatus, RequestId, SCHEMA_MAJOR_VERSION, ServerMessage,
-    SourceSelector, WorkspaceOperation,
+    DesktopId, DesktopSelector, ElementHandle, EndDesktopRequest, ErrorCode, InputState,
+    LogicalPoint, LogicalRect, MAX_ACTION_DURATION_MS, Observation, ObserveRequest, PointerButton,
+    Predicate, QueryRequest, QueryResult, ReceiptStatus, RequestId, SCHEMA_MAJOR_VERSION,
+    ServerMessage, SourceSelector, WindowId, WindowOperation, WorkspaceOperation,
 };
 use waldo_socket::{ControllerClient, read_message, write_message};
 
@@ -120,6 +120,16 @@ async fn end_desktop(client: &mut ControllerClient, desktop_id: DesktopId) {
 }
 
 async fn observe(client: &mut ControllerClient, desktop: &QueryResult) -> Observation {
+    observe_elements(client, desktop, None).await
+}
+
+/// Observes the desktop's output, reading the elements of `window`, or of
+/// the focused window where none is named.
+async fn observe_elements(
+    client: &mut ControllerClient,
+    desktop: &QueryResult,
+    window: Option<&WindowId>,
+) -> Observation {
     let reply = request(
         client,
         ClientMessage::Observe {
@@ -130,6 +140,7 @@ async fn observe(client: &mut ControllerClient, desktop: &QueryResult) -> Observ
                 },
                 continue_from: None,
                 include_accessibility: true,
+                accessibility_window: window.cloned(),
                 desktop: Some(DesktopSelector::Existing {
                     desktop_id: desktop.desktop_id,
                 }),
@@ -1266,92 +1277,84 @@ impl Drop for Stopped {
 /// of the 300 seconds the accessibility bus itself waits for a reply.
 const HUNG_APPLICATION_DEADLINE: Duration = Duration::from_secs(10);
 
-#[tokio::test]
-#[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
-async fn an_accessibility_action_reaches_only_the_window_its_observation_had_focused() {
-    let root = TestDirectory::new("wdwindow");
-    let ambient =
-        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
-    let socket = root.0.join("controller.sock");
-    let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
-    let mut client = connect_daemon(&socket, "grounded-window").await;
-    let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
+/// Opens a window of two labelled fields that keeps what they hold in
+/// `record`.
+fn launch_text_entry(ambient: &PrivateDesktop, record: &Path) -> Process {
+    let environment = ambient.launch_environment();
+    let mut command = Command::new("python3");
+    command
+        .arg(
+            Path::new("tests/fixtures/text_entry.py")
+                .canonicalize()
+                .unwrap(),
+        )
+        .arg(record);
+    for name in environment.unset {
+        command.env_remove(name);
+    }
+    command.envs(environment.set).env("GTK_A11Y", "atspi");
+    Process(command.spawn().unwrap())
+}
 
-    let launch = |record: &Path| {
-        let environment = ambient.launch_environment();
-        let mut command = Command::new("python3");
-        command
-            .arg(
-                Path::new("tests/fixtures/text_entry.py")
-                    .canonicalize()
-                    .unwrap(),
-            )
-            .arg(record);
-        for name in environment.unset {
-            command.env_remove(name);
+/// What the fields of the window opened with `record` hold.
+fn recorded_fields(record: &Path) -> serde_json::Value {
+    serde_json::from_str(&fs::read_to_string(record).unwrap_or_default()).unwrap_or_default()
+}
+
+/// An observation that reads field B, the window the field is in and its
+/// handle, once it is read in a window that is not `other`. It reads the
+/// elements of the window `named`, or of the focused one.
+async fn observe_field_b(
+    client: &mut ControllerClient,
+    desktop: &QueryResult,
+    named: Option<&WindowId>,
+    other: Option<&WindowId>,
+) -> (Observation, WindowId, ElementHandle) {
+    let deadline = Instant::now() + FIXTURE_DEADLINE;
+    loop {
+        let frame = observe_elements(client, desktop, named).await;
+        let field = frame
+            .accessibility
+            .iter()
+            .find(|node| {
+                node.name.as_deref() == Some("Waldo field B")
+                    && node.window_id.is_some()
+                    && node.window_id.as_ref() != other
+            })
+            .map(|node| (node.window_id.clone().unwrap(), node.handle.clone()));
+        if let Some((window, field)) = field {
+            break (frame, window, field);
         }
-        command.envs(environment.set).env("GTK_A11Y", "atspi");
-        Process(command.spawn().unwrap())
-    };
-    let recorded = |record: &Path| -> serde_json::Value {
-        serde_json::from_str(&fs::read_to_string(record).unwrap_or_default()).unwrap_or_default()
-    };
-    // The observation's focused window, and the handle of its field B,
-    // once the focused window is not `other`.
-    let field_b_of_focused =
-        async |client: &mut ControllerClient, other: Option<&waldo_protocol::WindowId>| {
-            let deadline = Instant::now() + FIXTURE_DEADLINE;
-            loop {
-                let frame = observe(client, &desktop).await;
-                let field = frame
-                    .accessibility
-                    .iter()
-                    .find(|node| {
-                        node.name.as_deref() == Some("Waldo field B")
-                            && node.window_id.is_some()
-                            && node.window_id.as_ref() != other
-                    })
-                    .map(|node| (node.window_id.clone().unwrap(), node.handle.clone()));
-                if let Some((window, field)) = field {
-                    break (frame, window, field);
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "field B of a newly focused window was never observed: {:?}",
-                    frame.accessibility_limitation
-                );
-                tokio::time::sleep(Duration::from_millis(30)).await;
-            }
-        };
-    let set_text = |element: &waldo_protocol::ElementHandle, text: &str| Action::Accessibility {
+        assert!(
+            Instant::now() < deadline,
+            "field B was never observed in the window awaited: {:?}",
+            frame.accessibility_limitation
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+fn set_text(element: &ElementHandle, text: &str) -> Action {
+    Action::Accessibility {
         element: element.clone(),
         operation: waldo_protocol::AccessibilityOperation::SetText { text: text.into() },
-    };
+    }
+}
 
-    let first_record = root.0.join("first.json");
-    let mut first = launch(&first_record);
-    let probe = test_probe(&root, "Waldo text entry probe");
-    wait_for_window(&mut client, &desktop, &probe, &mut first).await;
-    let (_, first_window, first_field) = field_b_of_focused(&mut client, None).await;
-
-    // A second window opens and takes focus.
-    let second_record = root.0.join("second.json");
-    let mut second = launch(&second_record);
-    // An observation reads accessibility of the focused window alone.
-    let (focused_second, _, second_field) =
-        field_b_of_focused(&mut client, Some(&first_window)).await;
-    assert!(first.0.try_wait().unwrap().is_none());
-    assert!(second.0.try_wait().unwrap().is_none());
-
-    // The handle kept from the first window's observation is refused in a
-    // batch grounded on the second, and nothing reaches the first window.
+/// Sends one action that is to be refused before anything is sent, and
+/// gives the error of its receipt.
+async fn refused(
+    client: &mut ControllerClient,
+    before: &Observation,
+    action: Action,
+) -> waldo_protocol::ProtocolError {
     let reply = request(
-        &mut client,
+        client,
         ClientMessage::Act {
             request_id: RequestId::new(20),
             request: ActRequest {
-                observation_id: focused_second.id,
-                actions: vec![set_text(&first_field, "behind")],
+                observation_id: before.id,
+                actions: vec![action],
                 verification: vec![],
             },
         },
@@ -1366,7 +1369,43 @@ async fn an_accessibility_action_reaches_only_the_window_its_observation_had_foc
         (ReceiptStatus::Failed, None),
         "{receipt:?}"
     );
-    let error = receipt.error.as_ref().unwrap();
+    receipt.error.clone().unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
+async fn an_accessibility_action_reaches_only_the_window_its_observation_had_focused() {
+    let root = TestDirectory::new("wdwindow");
+    let ambient =
+        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+    let socket = root.0.join("controller.sock");
+    let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
+    let mut client = connect_daemon(&socket, "grounded-window").await;
+    let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
+
+    let first_record = root.0.join("first.json");
+    let mut first = launch_text_entry(&ambient, &first_record);
+    let probe = test_probe(&root, "Waldo text entry probe");
+    wait_for_window(&mut client, &desktop, &probe, &mut first).await;
+    let (_, first_window, first_field) = observe_field_b(&mut client, &desktop, None, None).await;
+
+    // A second window opens and takes focus.
+    let second_record = root.0.join("second.json");
+    let mut second = launch_text_entry(&ambient, &second_record);
+    // An observation that names no window reads the focused one alone.
+    let (focused_second, _, second_field) =
+        observe_field_b(&mut client, &desktop, None, Some(&first_window)).await;
+    assert!(first.0.try_wait().unwrap().is_none());
+    assert!(second.0.try_wait().unwrap().is_none());
+
+    // The handle kept from the first window's observation is refused in a
+    // batch grounded on the second, and nothing reaches the first window.
+    let error = refused(
+        &mut client,
+        &focused_second,
+        set_text(&first_field, "behind"),
+    )
+    .await;
     assert_eq!(error.code, ErrorCode::StaleAccessibilityTarget, "{error:?}");
     assert!(
         error
@@ -1383,14 +1422,158 @@ async fn an_accessibility_action_reaches_only_the_window_its_observation_had_foc
     )
     .await;
     eventually("the second window's field B to hold the text", || {
-        (recorded(&second_record)["b"] == "here").then_some(())
+        (recorded_fields(&second_record)["b"] == "here").then_some(())
     })
     .await;
     assert_eq!(
-        recorded(&first_record)["b"],
+        recorded_fields(&first_record)["b"],
         "",
         "{}",
-        recorded(&first_record)
+        recorded_fields(&first_record)
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
+async fn an_element_action_reaches_a_window_beside_the_focused_one_and_leaves_focus_alone() {
+    let root = TestDirectory::new("wdbeside");
+    let ambient =
+        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+    let socket = root.0.join("controller.sock");
+    let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
+    let mut client = connect_daemon(&socket, "beside-the-focus").await;
+    let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
+
+    let first_record = root.0.join("first.json");
+    let mut first = launch_text_entry(&ambient, &first_record);
+    let probe = test_probe(&root, "Waldo text entry probe");
+    wait_for_window(&mut client, &desktop, &probe, &mut first).await;
+    let (_, first_window, _) = observe_field_b(&mut client, &desktop, None, None).await;
+    let second_record = root.0.join("second.json");
+    let _second = launch_text_entry(&ambient, &second_record);
+    let (opened, second_window, _) =
+        observe_field_b(&mut client, &desktop, None, Some(&first_window)).await;
+
+    // Both windows fit the output side by side, and the second has focus.
+    // Focusing the first in passing scrolls it back into view.
+    let window_action = |window: &WindowId, operation| Action::Window {
+        window_id: window.clone(),
+        operation,
+    };
+    let narrow = || WindowOperation::SetSize {
+        width: 900,
+        height: 1000,
+    };
+    act(
+        &mut client,
+        &opened,
+        vec![
+            window_action(&first_window, narrow()),
+            window_action(&second_window, narrow()),
+            window_action(&first_window, WindowOperation::Focus {}),
+            window_action(&second_window, WindowOperation::Focus {}),
+        ],
+    )
+    .await;
+
+    // The named window's elements are read, and focus is told as it is.
+    let (beside, window, first_field) =
+        observe_field_b(&mut client, &desktop, Some(&first_window), None).await;
+    assert_eq!(window, first_window);
+    assert!(
+        beside
+            .accessibility
+            .iter()
+            .all(|node| node.window_id.as_ref() == Some(&first_window)),
+        "{:?}",
+        beside.accessibility
+    );
+    assert_eq!(beside.focus.window_id.as_ref(), Some(&second_window));
+    assert_eq!(beside.focus.element, None);
+
+    // An action on one reaches it in view, and focus stays where it was.
+    let reply = request(
+        &mut client,
+        ClientMessage::Act {
+            request_id: RequestId::new(21),
+            request: ActRequest {
+                observation_id: beside.id,
+                actions: vec![set_text(&first_field, "beside")],
+                verification: vec![Predicate::FrameChanged { from: beside.id }],
+            },
+        },
+    )
+    .await;
+    let ServerMessage::Acted { result, .. } = reply else {
+        panic!("Act failed: {reply:?}");
+    };
+    assert_eq!(
+        result.receipts[0].status,
+        ReceiptStatus::Executed,
+        "{result:?}"
+    );
+    assert_eq!(result.verification, [true]);
+    eventually("the first window's field B to hold the text", || {
+        (recorded_fields(&first_record)["b"] == "beside").then_some(())
+    })
+    .await;
+    assert_eq!(recorded_fields(&second_record)["b"], "");
+
+    // The closing observation reads the same window again.
+    let closing = result.observation.unwrap();
+    assert_eq!(closing.focus.window_id.as_ref(), Some(&second_window));
+    assert!(
+        closing.accessibility.iter().any(|node| {
+            node.handle == first_field && node.window_id.as_ref() == Some(&first_window)
+        }),
+        "{:?}",
+        closing.accessibility_limitation
+    );
+
+    // An element is given focus only in the window that has it.
+    let error = refused(
+        &mut client,
+        &closing,
+        Action::Accessibility {
+            element: first_field.clone(),
+            operation: waldo_protocol::AccessibilityOperation::Focus {},
+        },
+    )
+    .await;
+    assert_eq!(error.code, ErrorCode::StaleAccessibilityTarget, "{error:?}");
+
+    // Once the output no longer shows the window, it is left alone.
+    let current = query(&mut client, Some(DesktopSelector::Live {})).await;
+    assert_eq!(current.focused_window.as_ref(), Some(&second_window));
+    let hidden = current
+        .workspaces
+        .iter()
+        .find(|workspace| !workspace.active)
+        .unwrap()
+        .id;
+    act(
+        &mut client,
+        &closing,
+        vec![window_action(
+            &first_window,
+            WindowOperation::MoveToWorkspace {
+                workspace_id: hidden,
+            },
+        )],
+    )
+    .await;
+    let error = refused(&mut client, &closing, set_text(&first_field, "hidden")).await;
+    assert_eq!(error.code, ErrorCode::TargetLost, "{error:?}");
+    assert_eq!(recorded_fields(&first_record)["b"], "beside");
+    let unread = observe_elements(&mut client, &desktop, Some(&first_window)).await;
+    assert!(!unread.accessibility_available);
+    assert!(
+        unread
+            .accessibility_limitation
+            .as_deref()
+            .is_some_and(|limitation| limitation.contains("is not on the workspace")),
+        "{:?}",
+        unread.accessibility_limitation
     );
 }
 
@@ -1460,6 +1643,7 @@ async fn an_application_that_stopped_answering_holds_no_call_and_no_stop() {
             },
             continue_from: None,
             include_accessibility: true,
+            accessibility_window: None,
             desktop: Some(DesktopSelector::Existing {
                 desktop_id: desktop.desktop_id,
             }),

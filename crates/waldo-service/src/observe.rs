@@ -2,24 +2,82 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use waldo_accessibility::TreeCoverage;
 use waldo_controller::{ExecutionToken, FramePixels, ObservationGrounding};
+use waldo_niri::NiriSnapshot;
 use waldo_protocol::{
     CaptureProvenance, CaptureRoute, CoordinateMapping, ErrorCode, FocusState, ImageData,
-    LogicalPoint, LogicalRect, Observation, ObservationContinuation, ObservationId, OutputState,
-    ProtocolError, RequestId, ServerMessage, SourceSelector, WindowId,
+    LogicalPoint, LogicalRect, Observation, ObservationContinuation, ObservationId, ObserveRequest,
+    OutputId, OutputState, ProtocolError, RequestId, ServerMessage, SourceSelector, WindowId,
+    WindowState,
 };
 use waldo_screencopy::{Capture, ScreenCapturer};
 
 use crate::{desktop::Desktop, server::ServiceState};
 
+/// Whose elements an observation reads beside its frame.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Semantics<'a> {
+    /// No window's.
+    Unread,
+    /// Those of the window that has focus when the frame is taken.
+    Focused,
+    /// Those of this window, whether or not it has focus.
+    Named(&'a WindowId),
+}
+
+impl<'a> Semantics<'a> {
+    fn requested(include_accessibility: bool, window: Option<&'a WindowId>) -> Self {
+        match window {
+            _ if !include_accessibility => Self::Unread,
+            Some(window) => Self::Named(window),
+            None => Self::Focused,
+        }
+    }
+
+    /// What the observation `grounding` records read, for an observation
+    /// taken the same way.
+    pub(crate) fn of(grounding: &'a ObservationGrounding) -> Self {
+        Self::requested(
+            grounding.include_accessibility,
+            grounding.accessibility_window.as_ref(),
+        )
+    }
+
+    fn read(self) -> bool {
+        !matches!(self, Self::Unread)
+    }
+
+    fn named_window(self) -> Option<&'a WindowId> {
+        match self {
+            Self::Named(window) => Some(window),
+            Self::Unread | Self::Focused => None,
+        }
+    }
+}
+
+/// Checks request arguments without selecting or starting a desktop.
+pub(crate) fn validate_observe_shape(request: &ObserveRequest) -> Result<(), ProtocolError> {
+    if request.accessibility_window.is_some() && !request.include_accessibility {
+        return Err(ProtocolError::invalid_request(
+            "accessibility_window names the window whose elements to read, so it needs include_accessibility to be true",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn observe(
     request_id: RequestId,
-    source: SourceSelector,
-    continue_from: Option<ObservationId>,
-    include_accessibility: bool,
+    request: ObserveRequest,
     state: &ServiceState,
     desktop: &Desktop,
     connection_id: waldo_protocol::ConnectionId,
 ) -> ServerMessage {
+    let ObserveRequest {
+        source,
+        continue_from,
+        include_accessibility,
+        accessibility_window,
+        desktop: _,
+    } = request;
     let previous = if let Some(previous_id) = continue_from {
         let controller = state.controller.lock().await;
         // The same source selector can name an output on two desktops, so
@@ -52,7 +110,7 @@ pub(crate) async fn observe(
 
     match capture_observation(
         source,
-        include_accessibility,
+        Semantics::requested(include_accessibility, accessibility_window.as_ref()),
         state,
         desktop,
         connection_id,
@@ -134,17 +192,17 @@ impl SampledFrame {
 
 pub(crate) async fn capture_observation(
     source: SourceSelector,
-    include_accessibility: bool,
+    semantics: Semantics<'_>,
     state: &ServiceState,
     desktop: &Desktop,
     connection_id: waldo_protocol::ConnectionId,
     cancellation: Option<&ExecutionToken>,
 ) -> Result<CapturedObservation, ProtocolError> {
-    let sampled = sample_frame(&source, include_accessibility, desktop, cancellation).await?;
+    let sampled = sample_frame(&source, semantics.read(), desktop, cancellation).await?;
     record_sampled_frame(
         source,
         sampled,
-        include_accessibility,
+        semantics,
         state,
         desktop,
         connection_id,
@@ -191,12 +249,11 @@ pub(crate) async fn sample_frame(
 }
 
 /// Records a sampled frame of `source` as an observation, reading the
-/// focused window's accessibility state for it where `include_accessibility`
-/// is set.
+/// accessibility state `semantics` asks for beside it.
 pub(crate) async fn record_sampled_frame(
     source: SourceSelector,
     sampled: SampledFrame,
-    include_accessibility: bool,
+    semantics: Semantics<'_>,
     state: &ServiceState,
     desktop: &Desktop,
     connection_id: waldo_protocol::ConnectionId,
@@ -205,9 +262,7 @@ pub(crate) async fn record_sampled_frame(
     let SampledFrame {
         frame:
             CapturedFrame {
-                focused_window,
-                focused_window_state,
-                focused_process_windows,
+                inspected,
                 output,
                 logical_bounds,
                 provenance,
@@ -218,6 +273,7 @@ pub(crate) async fn record_sampled_frame(
         frame_fingerprint,
         ..
     } = sampled;
+    let focused_window = inspected.focused_window.clone();
     let observation_id = state.controller.lock().await.record_observation(
         connection_id,
         desktop.id,
@@ -229,7 +285,8 @@ pub(crate) async fn record_sampled_frame(
             scale: output.scale,
             transform: output.transform,
             focused_window: focused_window.clone(),
-            include_accessibility,
+            include_accessibility: semantics.read(),
+            accessibility_window: semantics.named_window().cloned(),
             cursor_position: None,
             frame_fingerprint,
             application_frame_fingerprint,
@@ -251,8 +308,11 @@ pub(crate) async fn record_sampled_frame(
         accessibility_available,
         accessibility_complete,
         accessibility_limitation,
-    ) = if include_accessibility {
-        match (&desktop.accessibility, focused_window_state) {
+    ) = if semantics.read() {
+        match (
+            &desktop.accessibility,
+            window_to_read(semantics, &inspected, &output.id),
+        ) {
             (None, _) => (
                 Vec::new(),
                 None,
@@ -260,21 +320,8 @@ pub(crate) async fn record_sampled_frame(
                 false,
                 Some(no_backend_limitation(desktop)),
             ),
-            (Some(_), None) => (
-                Vec::new(),
-                None,
-                false,
-                false,
-                Some(NO_FOCUSED_WINDOW_LIMITATION.to_owned()),
-            ),
-            (Some(_), Some(window)) if window.pid.is_none() => (
-                Vec::new(),
-                None,
-                false,
-                false,
-                Some(UNKNOWN_PROCESS_LIMITATION.to_owned()),
-            ),
-            (Some(backend), Some(window)) => {
+            (Some(_), Err(limitation)) => (Vec::new(), None, false, false, Some(limitation)),
+            (Some(backend), Ok((window, process_windows))) => {
                 let backend = std::sync::Arc::clone(backend);
                 let cancellation = cancellation.cloned();
                 match tokio::task::spawn_blocking(move || {
@@ -282,7 +329,7 @@ pub(crate) async fn record_sampled_frame(
                     Ok(
                         match backend.snapshot(
                             &window,
-                            focused_process_windows,
+                            process_windows,
                             logical_bounds,
                             cancellation.as_ref(),
                         ) {
@@ -315,6 +362,13 @@ pub(crate) async fn record_sampled_frame(
     } else {
         (Vec::new(), None, false, false, None)
     };
+    // An application goes on reporting an element focused within a window
+    // that has lost focus, and input would not reach that element.
+    let focused_element = focused_element.filter(|_| {
+        semantics
+            .named_window()
+            .is_none_or(|named| focused_window.as_ref() == Some(named))
+    });
 
     let observation = Observation {
         id: observation_id,
@@ -387,18 +441,54 @@ pub(crate) fn no_backend_limitation(desktop: &Desktop) -> String {
 }
 
 /// Tells the agent why an observation with no focused window has no
-/// semantics: they are read for the focused window alone.
-const NO_FOCUSED_WINDOW_LIMITATION: &str =
-    "no window has focus, and accessibility semantics are read for the focused window";
+/// semantics: they are read for that window unless the request names one.
+const NO_FOCUSED_WINDOW_LIMITATION: &str = "no window has focus, and accessibility semantics are read for the focused window unless accessibility_window names another";
 
-/// Tells the agent why the focused window's semantics were not read.
-const UNKNOWN_PROCESS_LIMITATION: &str = "Niri does not report the focused window's process, so its accessible application could not be identified";
+/// Tells the agent why the window's semantics were not read.
+const UNKNOWN_PROCESS_LIMITATION: &str = "Niri does not report the window's process, so its accessible application could not be identified";
+
+/// The window whose elements `semantics` asks for, with how many windows
+/// Niri shows its process to have; otherwise the limitation saying why its
+/// elements cannot be read. A window named for its elements has to be on the
+/// workspace that `output`, the one observed, shows.
+fn window_to_read(
+    semantics: Semantics<'_>,
+    inspected: &NiriSnapshot,
+    output: &OutputId,
+) -> Result<(WindowState, usize), String> {
+    let open = |id: &WindowId| inspected.windows.iter().find(|window| &window.id == id);
+    let window = match semantics.named_window() {
+        Some(named) => {
+            let window = open(named).ok_or_else(|| {
+                format!(
+                    "window {}, named in accessibility_window, is not open",
+                    named.0
+                )
+            })?;
+            if !inspected.shows(window, output) {
+                return Err(format!(
+                    "window {}, named in accessibility_window, is not on the workspace the observed output shows",
+                    named.0
+                ));
+            }
+            window
+        }
+        None => inspected
+            .focused_window
+            .as_ref()
+            .and_then(open)
+            .ok_or_else(|| NO_FOCUSED_WINDOW_LIMITATION.to_owned())?,
+    };
+    if window.pid.is_none() {
+        return Err(UNKNOWN_PROCESS_LIMITATION.to_owned());
+    }
+    Ok((window.clone(), inspected.windows_of_process(window)))
+}
 
 pub(crate) struct CapturedFrame {
-    pub(crate) focused_window: Option<WindowId>,
-    pub(crate) focused_window_state: Option<waldo_protocol::WindowState>,
-    /// How many windows Niri shows the focused window's process to have.
-    pub(crate) focused_process_windows: usize,
+    /// The desktop as Niri reported it just before the frame, its windows
+    /// included where they were asked for.
+    pub(crate) inspected: NiriSnapshot,
     pub(crate) output: OutputState,
     pub(crate) logical_bounds: LogicalRect,
     pub(crate) provenance: CaptureProvenance,
@@ -429,18 +519,11 @@ pub(crate) fn capture_frame(
         .inspect(include_windows || matches!(source, SourceSelector::Window { .. }))
         .map_err(|error| ProtocolError::backend_failure(error.to_string(), true))?;
     let resolved = resolve_capture_source(source, &snapshot)?;
-    let focused_window = snapshot.focused_window.clone();
-    let focused_window_state = focused_window
-        .as_ref()
-        .and_then(|id| snapshot.windows.iter().find(|window| &window.id == id))
-        .cloned();
-    let focused_process_windows = focused_window_state
-        .as_ref()
-        .map_or(0, |window| snapshot.windows_of_process(window));
     let output = snapshot
         .outputs
-        .into_iter()
+        .iter()
         .find(|output| output.id == resolved.output_id)
+        .cloned()
         .ok_or_else(|| {
             target_error(format!(
                 "Niri output is unavailable: {}",
@@ -477,9 +560,7 @@ pub(crate) fn capture_frame(
     check_capture_cancellation(cancellation)?;
 
     Ok(CapturedFrame {
-        focused_window,
-        focused_window_state,
-        focused_process_windows,
+        inspected: snapshot,
         output,
         logical_bounds,
         provenance: CaptureProvenance {
@@ -501,7 +582,7 @@ struct ResolvedCaptureSource {
 
 fn resolve_capture_source(
     source: &SourceSelector,
-    snapshot: &waldo_niri::NiriSnapshot,
+    snapshot: &NiriSnapshot,
 ) -> Result<ResolvedCaptureSource, ProtocolError> {
     match source {
         SourceSelector::Output { output_id } => Ok(ResolvedCaptureSource {
@@ -545,14 +626,7 @@ fn resolve_capture_source(
                     window_id.0
                 ))
             })?;
-            let visible = window.workspace_id.is_some_and(|workspace_id| {
-                snapshot.workspaces.iter().any(|workspace| {
-                    workspace.id == workspace_id
-                        && workspace.active
-                        && workspace.output_id.as_ref() == Some(&output_id)
-                })
-            });
-            if !visible {
+            if !snapshot.shows(window, &output_id) {
                 return Err(target_error(format!(
                     "Niri window {} is not visible on an active workspace",
                     window_id.0
@@ -696,7 +770,9 @@ mod tests {
 
     use waldo_accessibility::TreeCoverage;
 
-    use super::{region_coordinates, resolve_capture_source, snapshot_evidence};
+    use super::{
+        Semantics, region_coordinates, resolve_capture_source, snapshot_evidence, window_to_read,
+    };
 
     #[test]
     fn what_a_snapshot_could_not_establish_is_explained_to_the_agent() {
@@ -797,6 +873,64 @@ mod tests {
 
         assert_eq!(error.code, ErrorCode::BackendFailure, "{}", error.message);
         assert!(!error.retryable, "{}", error.message);
+    }
+
+    #[test]
+    fn elements_are_read_of_the_named_window_only_where_the_output_shows_it() {
+        let output = OutputId("DP-2".into());
+        let workspace = |id, active| WorkspaceState {
+            id: WorkspaceId::new(id),
+            index: 1,
+            name: None,
+            output_id: Some(output.clone()),
+            focused: active,
+            active,
+        };
+        let window = |id: &str, workspace, pid| WindowState {
+            id: WindowId(id.into()),
+            title: None,
+            application_id: None,
+            pid,
+            logical_size: None,
+            logical_bounds: None,
+            is_floating: false,
+            capture: waldo_protocol::WindowCaptureCapability::default(),
+            focused: id == "10",
+            workspace_id: Some(WorkspaceId::new(workspace)),
+            output_id: Some(output.clone()),
+        };
+        let mut snapshot = NiriSnapshot::unavailable("test");
+        snapshot.workspaces = vec![workspace(1, true), workspace(2, false)];
+        snapshot.windows = vec![
+            window("10", 1, Some(42)),
+            window("11", 1, Some(43)),
+            window("12", 2, Some(43)),
+            window("13", 1, None),
+        ];
+        snapshot.focused_window = Some(WindowId("10".into()));
+        let read = |semantics: Semantics<'_>, snapshot: &NiriSnapshot| {
+            window_to_read(semantics, snapshot, &output)
+                .map(|(window, process_windows)| (window.id.0, process_windows))
+        };
+        let named = |id: &str| WindowId(id.into());
+
+        assert_eq!(read(Semantics::Focused, &snapshot), Ok(("10".into(), 1)));
+        assert_eq!(
+            read(Semantics::Named(&named("11")), &snapshot),
+            Ok(("11".into(), 2))
+        );
+        for (id, cause) in [
+            ("12", "is not on the workspace"),
+            ("13", "does not report the window's process"),
+            ("99", "is not open"),
+        ] {
+            let limitation = read(Semantics::Named(&named(id)), &snapshot).unwrap_err();
+            assert!(limitation.contains(cause), "{limitation}");
+        }
+
+        snapshot.focused_window = None;
+        assert!(read(Semantics::Focused, &snapshot).is_err());
+        assert!(read(Semantics::Named(&named("11")), &snapshot).is_ok());
     }
 
     #[test]

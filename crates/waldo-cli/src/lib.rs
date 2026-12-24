@@ -490,6 +490,7 @@ async fn save_screenshot(
                 source: SourceSelector::Output { output_id },
                 continue_from: None,
                 include_accessibility: false,
+                accessibility_window: None,
                 desktop: Some(desktop),
             },
         })

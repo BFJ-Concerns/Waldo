@@ -1219,6 +1219,7 @@ mod tests {
                         transform: OutputTransform::Normal,
                         focused_window: None,
                         include_accessibility: false,
+                        accessibility_window: None,
                         cursor_position: None,
                         frame_fingerprint: 0,
                         application_frame_fingerprint: 0,
@@ -1253,6 +1254,7 @@ mod tests {
                     },
                     continue_from: None,
                     include_accessibility: false,
+                    accessibility_window: None,
                     desktop: Some(DesktopSelector::Live {}),
                 },
             };

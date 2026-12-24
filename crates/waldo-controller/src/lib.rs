@@ -86,6 +86,10 @@ pub struct ObservationGrounding {
     pub focused_window: Option<WindowId>,
     /// Whether the observation requested an AT-SPI semantic overlay.
     pub include_accessibility: bool,
+    /// The window the observation named to read elements of, in place of the
+    /// focused window. An element of it is acted on whether or not it has
+    /// focus.
+    pub accessibility_window: Option<WindowId>,
     pub cursor_position: Option<waldo_protocol::LogicalPoint>,
     /// Cursor-inclusive fingerprint used for continuation and cursor-only evidence.
     pub frame_fingerprint: u64,
@@ -1229,6 +1233,7 @@ mod tests {
             transform: waldo_protocol::OutputTransform::Normal,
             focused_window: None,
             include_accessibility: false,
+            accessibility_window: None,
             cursor_position: None,
             frame_fingerprint: 0,
             application_frame_fingerprint: 0,

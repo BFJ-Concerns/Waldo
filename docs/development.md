@@ -147,6 +147,7 @@ X11 launch isolation, the accessibility tree of an X11 window shown
 through Niri's X11 bridge, clipboard paste while a watcher reads every offer,
 a paste whose clipboard another program takes once its text is on offer,
 text entry refused when focus moves within its window,
+an action on an element of a window beside the focused one,
 Wayland launches without X11, idle expiry through the
 daemon argument, and the end of a desktop whose compositor died. On hosts
 where nested Niri serves X11, the compositor-death test checks that both a

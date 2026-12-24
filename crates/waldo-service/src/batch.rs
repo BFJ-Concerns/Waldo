@@ -11,10 +11,10 @@ use waldo_action::{
     validate_grounding,
 };
 use waldo_controller::{ExecutionToken, ObservationGrounding};
-use waldo_niri::SessionInspector;
+use waldo_niri::{InspectionError, SessionInspector};
 use waldo_protocol::{
-    Action, ActionRoute, ErrorCode, LogicalPoint, ObservationId, Predicate, ProtocolError,
-    SourceSelector, WindowOperation, WorkspaceOperation,
+    AccessibilityOperation, Action, ActionRoute, ErrorCode, LogicalPoint, ObservationId, Predicate,
+    ProtocolError, SourceSelector, WindowId, WindowOperation, WorkspaceOperation,
 };
 use waldo_screencopy::ScreenCapturer;
 
@@ -226,6 +226,68 @@ impl BatchActionExecutor {
         .map_err(|failure| ActionExecutionFailure::not_executed(failure.protocol_error()))
     }
 
+    /// The windows whose elements `operation` may act on: the one the cited
+    /// observation had focused and the one it named to read elements of. An
+    /// element is given focus in the first alone, where it can be seen to
+    /// take it.
+    fn element_windows(&self, operation: &AccessibilityOperation) -> Vec<&WindowId> {
+        let named = self
+            .grounding
+            .accessibility_window
+            .as_ref()
+            .filter(|_| !matches!(operation, AccessibilityOperation::Focus {}));
+        self.grounding
+            .focused_window
+            .as_ref()
+            .into_iter()
+            .chain(named)
+            .collect()
+    }
+
+    /// Checks that an element of `window` may still be acted on, just before
+    /// the change is sent. A window the observation named needs only to be
+    /// on screen still; any other has to have kept the focus it was observed
+    /// with.
+    fn element_window_held(
+        &self,
+        operation: &AccessibilityOperation,
+        window: &WindowId,
+    ) -> Result<(), ActionExecutionFailure> {
+        let unread = |error: InspectionError| {
+            ActionExecutionFailure::not_executed(ProtocolError::backend_failure(
+                format!("could not read the element's window from Niri before the action: {error}"),
+                true,
+            ))
+        };
+        if matches!(operation, AccessibilityOperation::Focus {})
+            || self.grounding.accessibility_window.as_ref() != Some(window)
+        {
+            if self.inspector.focused_window().map_err(unread)?.as_ref() == Some(window) {
+                return Ok(());
+            }
+            return Err(ActionExecutionFailure::not_executed(
+                ProtocolError::focus_changed("focus moved to another window before input dispatch"),
+            ));
+        }
+        let snapshot = self.inspector.inspect(true).map_err(unread)?;
+        let shown = snapshot
+            .windows
+            .iter()
+            .find(|current| &current.id == window)
+            .is_some_and(|current| snapshot.shows(current, &self.grounding.output_id));
+        if shown {
+            return Ok(());
+        }
+        Err(ActionExecutionFailure::not_executed(ProtocolError {
+            code: ErrorCode::TargetLost,
+            message: format!(
+                "window {}, which the element is in, has closed or is no longer on the workspace the observed output shows; nothing was sent",
+                window.0
+            ),
+            retryable: true,
+        }))
+    }
+
     fn record_pointer_position(&self, action: &Action) -> Result<(), ActionExecutionFailure> {
         if !matches!(
             action,
@@ -295,12 +357,16 @@ impl ActionExecutor for BatchActionExecutor {
             }
             _ => {
                 self.validate_before_dispatch(action)?;
-                let execution = if matches!(
+                let execution = if let Action::Accessibility { operation, .. } = action {
+                    self.desktop.execute_on_element(
+                        action,
+                        &self.element_windows(operation),
+                        &|window| self.element_window_held(operation, window),
+                        cancellation,
+                    )?
+                } else if matches!(
                     action,
-                    Action::Text { .. }
-                        | Action::Key { .. }
-                        | Action::KeyChord { .. }
-                        | Action::Accessibility { .. }
+                    Action::Text { .. } | Action::Key { .. } | Action::KeyChord { .. }
                 ) {
                     self.desktop.execute_with_focus(
                         action,
@@ -375,10 +441,10 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use waldo_action::execute_batch;
-    use waldo_niri::{InspectionError, NiriSnapshot};
+    use waldo_niri::NiriSnapshot;
     use waldo_protocol::{
         InputState, LogicalDelta, LogicalPoint, LogicalRect, OutputId, OutputState,
-        OutputTransform, PointerButton, ReceiptStatus, WindowId, WindowState,
+        OutputTransform, PointerButton, ReceiptStatus, WindowState, WorkspaceId, WorkspaceState,
     };
     use waldo_screencopy::UnavailableCapturer;
 
@@ -431,7 +497,7 @@ mod tests {
     }
 
     #[test]
-    fn keys_chords_and_accessibility_actions_pass_the_observed_window_to_dispatch() {
+    fn keys_and_chords_pass_the_observed_window_to_dispatch() {
         struct GroundedDispatch;
 
         impl ActionExecutor for GroundedDispatch {
@@ -470,10 +536,6 @@ mod tests {
             Action::KeyChord {
                 keys: vec!["shift".into()],
             },
-            Action::Accessibility {
-                element: waldo_protocol::ElementHandle("element-1".into()),
-                operation: waldo_protocol::AccessibilityOperation::Focus {},
-            },
         ];
         let result = execute_batch(&executor, &actions, &test_token());
         assert_eq!(result.receipts.len(), actions.len());
@@ -482,6 +544,166 @@ mod tests {
                 .receipts
                 .iter()
                 .all(|receipt| receipt.status == ReceiptStatus::Executed)
+        );
+    }
+
+    /// Acts on an element of its window, as the accessibility backend does:
+    /// refused unless grounded there, then sent only if the window is held.
+    struct ElementIn {
+        window: WindowId,
+        sent: AtomicUsize,
+    }
+
+    impl ActionExecutor for ElementIn {
+        fn execute(
+            &self,
+            _: &Action,
+            _: &ExecutionToken,
+        ) -> Result<ActionExecution, ActionExecutionFailure> {
+            panic!("an accessibility action must be dispatched with its windows")
+        }
+
+        fn execute_on_element(
+            &self,
+            _: &Action,
+            windows: &[&WindowId],
+            window_held: &dyn Fn(&WindowId) -> Result<(), ActionExecutionFailure>,
+            _: &ExecutionToken,
+        ) -> Result<ActionExecution, ActionExecutionFailure> {
+            if !windows.contains(&&self.window) {
+                return Err(ActionExecutionFailure::not_executed(ProtocolError {
+                    code: ErrorCode::StaleAccessibilityTarget,
+                    message: "not grounded in the element's window".into(),
+                    retryable: false,
+                }));
+            }
+            window_held(&self.window)?;
+            self.sent.fetch_add(1, Ordering::Relaxed);
+            Ok(ActionRoute::Accessibility.into())
+        }
+    }
+
+    /// The focused window 17 with window 18 beside it, both on the workspace
+    /// the output shows, and a workspace it does not show.
+    fn side_by_side() -> NiriSnapshot {
+        let mut current = snapshot();
+        current.workspaces = [(1, true), (2, false)]
+            .map(|(id, active)| WorkspaceState {
+                id: WorkspaceId::new(id),
+                index: 1,
+                name: None,
+                output_id: Some(OutputId("DP-1".into())),
+                focused: active,
+                active,
+            })
+            .into();
+        current.windows[0].workspace_id = Some(WorkspaceId::new(1));
+        let mut beside = current.windows[0].clone();
+        beside.id = WindowId("18".into());
+        beside.focused = false;
+        current.windows.push(beside);
+        current
+    }
+
+    /// The refusal code of one operation on an element of `window`, or
+    /// `None` where it was sent.
+    fn act_on_element(
+        window: &str,
+        named: Option<&str>,
+        operation: AccessibilityOperation,
+        current: NiriSnapshot,
+    ) -> Option<ErrorCode> {
+        let desktop = Arc::new(ElementIn {
+            window: WindowId(window.into()),
+            sent: AtomicUsize::new(0),
+        });
+        let mut recorded = grounding();
+        recorded.accessibility_window = named.map(|id| WindowId(id.into()));
+        let executor = BatchActionExecutor::new(
+            desktop.clone(),
+            Arc::new(FixedInspector(current)),
+            Arc::new(UnavailableCapturer),
+            None,
+            recorded,
+            BTreeMap::new(),
+        );
+        let action = Action::Accessibility {
+            element: waldo_protocol::ElementHandle("element-1".into()),
+            operation,
+        };
+        let refusal = executor
+            .execute(&action, &test_token())
+            .err()
+            .map(|failure| failure.error().code);
+        assert_eq!(
+            desktop.sent.load(Ordering::Relaxed),
+            usize::from(refusal.is_none())
+        );
+        refusal
+    }
+
+    fn press() -> AccessibilityOperation {
+        AccessibilityOperation::Invoke {
+            action: "click".into(),
+        }
+    }
+
+    #[test]
+    fn an_element_of_the_named_window_is_reached_wherever_focus_is() {
+        assert_eq!(
+            act_on_element("18", Some("18"), press(), side_by_side()),
+            None
+        );
+        // Focus that moves to a third window, or to none, changes nothing.
+        for focused in [Some(WindowId("19".into())), None] {
+            let mut moved = side_by_side();
+            moved.focused_window = focused;
+            assert_eq!(act_on_element("18", Some("18"), press(), moved), None);
+        }
+    }
+
+    #[test]
+    fn an_element_of_a_window_the_observation_did_not_record_is_refused() {
+        for named in [None, Some("17"), Some("19")] {
+            assert_eq!(
+                act_on_element("18", named, press(), side_by_side()),
+                Some(ErrorCode::StaleAccessibilityTarget),
+                "{named:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_element_of_the_named_window_is_refused_once_the_window_is_off_screen() {
+        let mut closed = side_by_side();
+        closed.windows.pop();
+        let mut hidden = side_by_side();
+        hidden.windows[1].workspace_id = Some(WorkspaceId::new(2));
+        for current in [closed, hidden] {
+            assert_eq!(
+                act_on_element("18", Some("18"), press(), current),
+                Some(ErrorCode::TargetLost)
+            );
+        }
+    }
+
+    #[test]
+    fn an_unnamed_window_and_a_focus_operation_need_the_window_to_keep_focus() {
+        let mut moved = side_by_side();
+        moved.focused_window = Some(WindowId("18".into()));
+        assert_eq!(act_on_element("17", None, press(), side_by_side()), None);
+        assert_eq!(
+            act_on_element("17", None, press(), moved),
+            Some(ErrorCode::FocusChanged)
+        );
+        let focus = || AccessibilityOperation::Focus {};
+        assert_eq!(
+            act_on_element("17", Some("17"), focus(), side_by_side()),
+            None
+        );
+        assert_eq!(
+            act_on_element("18", Some("18"), focus(), side_by_side()),
+            Some(ErrorCode::StaleAccessibilityTarget)
         );
     }
 
@@ -767,6 +989,7 @@ mod tests {
             transform: OutputTransform::Normal,
             focused_window: Some(WindowId("17".into())),
             include_accessibility: false,
+            accessibility_window: None,
             cursor_position: Some(LogicalPoint { x: 10.0, y: 10.0 }),
             frame_fingerprint: 0,
             application_frame_fingerprint: 0,

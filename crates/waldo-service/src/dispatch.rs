@@ -7,7 +7,7 @@ use waldo_protocol::{
 
 use crate::{
     act::act,
-    observe::observe,
+    observe::{observe, validate_observe_shape},
     server::{ServiceState, enable_capture_capability},
 };
 
@@ -36,20 +36,14 @@ pub(crate) async fn dispatch(
             error: ProtocolError::invalid_request("hello is only valid as the first message"),
         },
         ClientMessage::Observe { request, .. } => {
+            if let Err(error) = validate_observe_shape(&request) {
+                return error_response(request_id, error);
+            }
             let desktop = match state.select_desktop(request.desktop, connection_id).await {
                 Ok(desktop) => desktop,
                 Err(error) => return error_response(request_id, error),
             };
-            observe(
-                request_id,
-                request.source,
-                request.continue_from,
-                request.include_accessibility,
-                state,
-                &desktop,
-                connection_id,
-            )
-            .await
+            observe(request_id, request, state, &desktop, connection_id).await
         }
         ClientMessage::Act { request, .. } => {
             act(request_id, request, state, connection_id, act_ready).await

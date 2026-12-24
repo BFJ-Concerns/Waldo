@@ -2,9 +2,9 @@
 
 use waldo_controller::{BackendCleanup, ExecutionToken, ObservationGrounding};
 use waldo_protocol::{
-    Action, ActionOutput, ActionReceipt, ActionRoute, ErrorCode, LogicalPoint, LogicalRect,
-    OutputState, ProtocolError, ReceiptStatus, SourceSelector, StopReason, WindowId,
-    WindowOperation, WindowState, WorkspaceOperation, WorkspaceState,
+    AccessibilityOperation, Action, ActionOutput, ActionReceipt, ActionRoute, ErrorCode,
+    LogicalPoint, LogicalRect, OutputState, ProtocolError, ReceiptStatus, SourceSelector,
+    StopReason, WindowId, WindowOperation, WindowState, WorkspaceOperation, WorkspaceState,
 };
 
 /// Successful backend execution with its route and optional produced value.
@@ -48,6 +48,21 @@ pub trait ActionExecutor: Send + Sync {
         &self,
         action: &Action,
         _window: Option<&WindowId>,
+        cancellation: &ExecutionToken,
+    ) -> Result<ActionExecution, ActionExecutionFailure> {
+        self.execute(action, cancellation)
+    }
+
+    /// Executes an accessibility action on an element of one of `windows`,
+    /// those the cited observation grounds it in, and refuses an element of
+    /// any other. The executor calls `window_held` with the element's window
+    /// immediately before it sends the change, and sends nothing if it
+    /// fails. The default forwards to `execute` and checks neither.
+    fn execute_on_element(
+        &self,
+        action: &Action,
+        _windows: &[&WindowId],
+        _window_held: &dyn Fn(&WindowId) -> Result<(), ActionExecutionFailure>,
         cancellation: &ExecutionToken,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
         self.execute(action, cancellation)
@@ -353,7 +368,9 @@ pub fn validate_grounding(
             return Err(GroundingFailure::GeometryChanged);
         }
     }
-    if actions_require_stable_focus(actions) && focused_window != recorded.focused_window.as_ref() {
+    if actions_require_stable_focus(actions, recorded)
+        && focused_window != recorded.focused_window.as_ref()
+    {
         return Err(GroundingFailure::FocusChanged);
     }
     if contains_cross_output_drag(actions, outputs) {
@@ -454,10 +471,19 @@ pub fn cursor_after(action: &Action, cursor: Option<LogicalPoint>) -> Option<Log
     }
 }
 
-/// Input directed at application content must not drift to a newly focused window.
-fn actions_require_stable_focus(actions: &[Action]) -> bool {
-    actions.iter().any(|action| {
-        matches!(
+/// Input directed at application content must not drift to a newly focused
+/// window. An action on an element goes to the element's own window, so where
+/// the observation named a window to read, that window need not have focus,
+/// and which window the element is in is checked as the action is sent. An
+/// element is given focus only in the focused window, where it can be seen to
+/// take it.
+fn actions_require_stable_focus(actions: &[Action], recorded: &ObservationGrounding) -> bool {
+    actions.iter().any(|action| match action {
+        Action::Accessibility { operation, .. } => {
+            recorded.accessibility_window.is_none()
+                || matches!(operation, AccessibilityOperation::Focus {})
+        }
+        _ => matches!(
             action,
             Action::PointerMoveAbsolute { .. }
                 | Action::PointerMoveRelative { .. }
@@ -469,14 +495,13 @@ fn actions_require_stable_focus(actions: &[Action]) -> bool {
                 | Action::Key { .. }
                 | Action::KeyChord { .. }
                 | Action::Text { .. }
-                | Action::Accessibility { .. }
                 | Action::ClipboardRead { .. }
                 | Action::ClipboardWrite { .. }
                 | Action::ClipboardWriteOffer { .. }
                 | Action::ClipboardPreserve {}
                 | Action::ClipboardRestore { .. }
                 | Action::ClipboardKeep { .. }
-        )
+        ),
     })
 }
 
@@ -560,6 +585,7 @@ mod tests {
             transform: OutputTransform::Normal,
             focused_window: Some(WindowId("41".into())),
             include_accessibility: false,
+            accessibility_window: None,
             cursor_position: None,
             frame_fingerprint: 0,
             application_frame_fingerprint: 0,
@@ -727,6 +753,41 @@ mod tests {
             ),
             Err(GroundingFailure::FocusChanged)
         );
+    }
+
+    #[test]
+    fn an_element_of_a_named_window_needs_no_focus_to_be_acted_on() {
+        let element = |operation| Action::Accessibility {
+            element: waldo_protocol::ElementHandle("element-1".into()),
+            operation,
+        };
+        let invoke = element(AccessibilityOperation::Invoke {
+            action: "click".into(),
+        });
+        let focus = element(AccessibilityOperation::Focus {});
+        let key = Action::KeyChord {
+            keys: vec!["a".into()],
+        };
+        let unnamed = grounding();
+        let mut named = grounding();
+        named.accessibility_window = Some(WindowId("17".into()));
+        let moved = WindowId("99".into());
+        let validate = |recorded: &ObservationGrounding, actions: &[Action]| {
+            validate_grounding(recorded, &[output()], &[], &[], Some(&moved), actions)
+        };
+
+        assert_eq!(validate(&named, std::slice::from_ref(&invoke)), Ok(()));
+        for (recorded, actions) in [
+            (&unnamed, vec![invoke.clone()]),
+            (&named, vec![focus]),
+            (&named, vec![invoke, key]),
+        ] {
+            assert_eq!(
+                validate(recorded, &actions),
+                Err(GroundingFailure::FocusChanged),
+                "{actions:?}"
+            );
+        }
     }
 
     #[test]

@@ -641,6 +641,7 @@ async fn start_act_verified(
                 },
                 continue_from: None,
                 include_accessibility: false,
+                accessibility_window: None,
                 desktop: Some(DesktopSelector::Live {}),
             },
         },
@@ -853,6 +854,7 @@ async fn recoverably_framed_invalid_requests_keep_the_connection_and_lease_uncha
                 },
                 continue_from: None,
                 include_accessibility: false,
+                accessibility_window: None,
                 desktop: Some(DesktopSelector::Live {}),
             },
         },
@@ -1050,6 +1052,7 @@ async fn continued_observation_reports_real_frame_continuity_and_rejects_other_s
                 source: source.clone(),
                 continue_from: None,
                 include_accessibility: false,
+                accessibility_window: None,
                 desktop: Some(DesktopSelector::Live {}),
             },
         })
@@ -1069,6 +1072,7 @@ async fn continued_observation_reports_real_frame_continuity_and_rejects_other_s
                 source: source.clone(),
                 continue_from: Some(first.id),
                 include_accessibility: false,
+                accessibility_window: None,
                 desktop: Some(DesktopSelector::Live {}),
             },
         })
@@ -1110,6 +1114,7 @@ async fn continued_observation_reports_real_frame_continuity_and_rejects_other_s
                 },
                 continue_from: Some(first.id),
                 include_accessibility: false,
+                accessibility_window: None,
                 desktop: Some(DesktopSelector::Live {}),
             },
         })
@@ -1125,6 +1130,58 @@ async fn continued_observation_reports_real_frame_continuity_and_rejects_other_s
             ..
         }
     ));
+
+    drop(client);
+    shutdown_tx.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[tokio::test]
+async fn naming_a_window_to_read_without_asking_for_accessibility_is_an_invalid_request() {
+    let path = test_socket();
+    let service = ControllerService::bind_with_all_backends(
+        &path,
+        Duration::from_secs(30),
+        Arc::new(FixedInspector),
+        Arc::new(FixedCapturer),
+        Arc::new(SuccessfulExecutor),
+    )
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(service.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
+    let mut client = ControllerClient::connect(&path, ClientId::new("named-window").unwrap())
+        .await
+        .unwrap();
+
+    let response = client
+        .request(&ClientMessage::Observe {
+            request_id: RequestId::new(2),
+            request: ObserveRequest {
+                source: SourceSelector::Output {
+                    output_id: OutputId("DP-1".into()),
+                },
+                continue_from: None,
+                include_accessibility: false,
+                accessibility_window: Some(WindowId("7".into())),
+                desktop: Some(DesktopSelector::Live {}),
+            },
+        })
+        .await
+        .unwrap();
+
+    let ServerMessage::Error { error, request_id } = response else {
+        panic!("the named window was silently not read: {response:?}")
+    };
+    assert_eq!(request_id, Some(RequestId::new(2)));
+    assert_eq!(error.code, ErrorCode::InvalidRequest, "{}", error.message);
+    assert!(
+        error.message.contains("include_accessibility"),
+        "{}",
+        error.message
+    );
 
     drop(client);
     shutdown_tx.send(()).unwrap();
@@ -1169,6 +1226,7 @@ async fn a_region_the_client_placed_outside_its_output_is_an_invalid_request() {
                 },
                 continue_from: None,
                 include_accessibility: false,
+                accessibility_window: None,
                 desktop: Some(DesktopSelector::Live {}),
             },
         })
@@ -1261,6 +1319,7 @@ async fn tiled_window_limit_is_queryable_and_refused_before_screencopy() {
                 },
                 continue_from: None,
                 include_accessibility: false,
+                accessibility_window: None,
                 desktop: Some(DesktopSelector::Live {}),
             },
         })
@@ -1339,6 +1398,7 @@ async fn floating_window_reports_the_exact_output_crop_consumed_by_screencopy() 
                 },
                 continue_from: None,
                 include_accessibility: false,
+                accessibility_window: None,
                 desktop: Some(DesktopSelector::Live {}),
             },
         })
@@ -1427,6 +1487,7 @@ async fn topology_mutation_refreshes_query_observe_grounding_and_final_dispatch(
                 },
                 continue_from: None,
                 include_accessibility: false,
+                accessibility_window: None,
                 desktop: Some(DesktopSelector::Live {}),
             },
         })
@@ -1496,6 +1557,7 @@ async fn topology_mutation_refreshes_query_observe_grounding_and_final_dispatch(
                 },
                 continue_from: None,
                 include_accessibility: false,
+                accessibility_window: None,
                 desktop: Some(DesktopSelector::Live {}),
             },
         })
@@ -1574,6 +1636,7 @@ async fn cross_output_drag_refusal_reaches_no_input_consumer_and_leaves_no_lease
                 },
                 continue_from: None,
                 include_accessibility: false,
+                accessibility_window: None,
                 desktop: Some(DesktopSelector::Live {}),
             },
         })
@@ -1733,6 +1796,7 @@ async fn pipelined_act_then_stop_never_executes_after_stop_completion() {
                 },
                 continue_from: None,
                 include_accessibility: false,
+                accessibility_window: None,
                 desktop: Some(DesktopSelector::Live {}),
             },
         },
@@ -1841,6 +1905,7 @@ async fn a_stop_withdraws_the_acts_queued_behind_the_running_one() {
                 },
                 continue_from: None,
                 include_accessibility: false,
+                accessibility_window: None,
                 desktop: Some(DesktopSelector::Live {}),
             },
         },
@@ -3147,6 +3212,7 @@ async fn observe_live_output(
                 },
                 continue_from: None,
                 include_accessibility: false,
+                accessibility_window: None,
                 desktop: Some(DesktopSelector::Live {}),
             },
         })
@@ -3284,6 +3350,7 @@ async fn wait_and_capture_batch(
                 },
                 continue_from: None,
                 include_accessibility: false,
+                accessibility_window: None,
                 desktop: Some(DesktopSelector::Live {}),
             },
         })
@@ -3379,6 +3446,7 @@ async fn final_wait_reports_its_receipt_and_explicit_verification_still_runs() {
                 },
                 continue_from: None,
                 include_accessibility: false,
+                accessibility_window: None,
                 desktop: Some(DesktopSelector::Live {}),
             },
         })
@@ -3650,6 +3718,7 @@ async fn final_capture_failure_preserves_receipts_for_executed_actions() {
                 },
                 continue_from: None,
                 include_accessibility: false,
+                accessibility_window: None,
                 desktop: Some(DesktopSelector::Live {}),
             },
         })
@@ -3722,6 +3791,7 @@ async fn service_queries_enforce_the_configured_idle_lease_expiry() {
                 },
                 continue_from: None,
                 include_accessibility: false,
+                accessibility_window: None,
                 desktop: Some(DesktopSelector::Live {}),
             },
         })
@@ -3932,6 +4002,7 @@ async fn a_failed_handover_leaves_the_session_executable_and_reports_its_cleanup
                 },
                 continue_from: None,
                 include_accessibility: false,
+                accessibility_window: None,
                 desktop: Some(DesktopSelector::Live {}),
             },
         },
@@ -4037,6 +4108,7 @@ async fn stop_after_holding_shift(
                 },
                 continue_from: None,
                 include_accessibility: false,
+                accessibility_window: None,
                 desktop: Some(DesktopSelector::Live {}),
             },
         })
@@ -4154,6 +4226,7 @@ async fn stop_reports_cleanup_that_left_state_unrestored() {
                 },
                 continue_from: None,
                 include_accessibility: false,
+                accessibility_window: None,
                 desktop: Some(DesktopSelector::Live {}),
             },
         })
@@ -4231,6 +4304,7 @@ async fn stop_from_a_connection_that_drives_nothing_reaches_no_backend() {
                 },
                 continue_from: None,
                 include_accessibility: false,
+                accessibility_window: None,
                 desktop: live,
             },
         })
@@ -4332,6 +4406,7 @@ async fn act_returns_mechanical_post_action_verification_results() {
                 },
                 continue_from: None,
                 include_accessibility: false,
+                accessibility_window: None,
                 desktop: Some(DesktopSelector::Live {}),
             },
         })
@@ -4402,6 +4477,7 @@ async fn act_refuses_invalid_actions_and_unmeasurable_verification_before_dispat
                 },
                 continue_from: None,
                 include_accessibility: false,
+                accessibility_window: None,
                 desktop: Some(DesktopSelector::Live {}),
             },
         })
@@ -4614,6 +4690,7 @@ async fn element_verification_on_a_desktop_without_accessibility_is_refused_befo
                 },
                 continue_from: None,
                 include_accessibility: true,
+                accessibility_window: None,
                 desktop: Some(DesktopSelector::Live {}),
             },
         })
@@ -4719,6 +4796,7 @@ async fn a_pointer_path_waits_for_and_verifies_its_resulting_frame() {
                 },
                 continue_from: None,
                 include_accessibility: false,
+                accessibility_window: None,
                 desktop: Some(DesktopSelector::Live {}),
             },
         })
@@ -4796,6 +4874,7 @@ async fn act_waits_past_transient_changes_for_a_quiet_post_action_frame() {
                 },
                 continue_from: None,
                 include_accessibility: false,
+                accessibility_window: None,
                 desktop: Some(DesktopSelector::Live {}),
             },
         })
@@ -4868,6 +4947,7 @@ async fn cursor_only_damage_cannot_satisfy_application_frame_change() {
                 },
                 continue_from: None,
                 include_accessibility: false,
+                accessibility_window: None,
                 desktop: Some(DesktopSelector::Live {}),
             },
         })
@@ -4954,6 +5034,7 @@ async fn application_frame_change_satisfies_wait_at_the_final_consumer() {
                 },
                 continue_from: None,
                 include_accessibility: false,
+                accessibility_window: None,
                 desktop: Some(DesktopSelector::Live {}),
             },
         })
@@ -5062,6 +5143,7 @@ async fn continuous_repaint_is_changing_at_an_explicit_settle_deadline() {
                     },
                     continue_from: None,
                     include_accessibility: false,
+                    accessibility_window: None,
                     desktop: Some(DesktopSelector::Live {}),
                 },
             })
@@ -5156,6 +5238,7 @@ async fn contradictory_final_evidence_is_inconclusive_not_completed() {
                 },
                 continue_from: None,
                 include_accessibility: false,
+                accessibility_window: None,
                 desktop: Some(DesktopSelector::Live {}),
             },
         })
@@ -5256,6 +5339,7 @@ async fn intercepted_rejected_and_blocked_input_remains_only_dispatched() {
                 },
                 continue_from: None,
                 include_accessibility: false,
+                accessibility_window: None,
                 desktop: Some(DesktopSelector::Live {}),
             },
         })
@@ -5345,6 +5429,7 @@ async fn failed_grounding_validation_rolls_back_new_driving_authority() {
                 },
                 continue_from: None,
                 include_accessibility: false,
+                accessibility_window: None,
                 desktop: Some(DesktopSelector::Live {}),
             },
         })

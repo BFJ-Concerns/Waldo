@@ -61,6 +61,7 @@ async fn observation_grounding_reaches_capture_and_fail_closed_target_checks() {
                 },
                 continue_from: None,
                 include_accessibility: false,
+                accessibility_window: None,
                 desktop: Some(DesktopSelector::Live {}),
             },
         })

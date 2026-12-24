@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Action, Capabilities, ClientId, CompatibilityProfile, ConnectionId, DesktopId, DesktopSelector,
     DesktopState, DrivingSessionId, LaunchEnvironment, Observation, ObservationId, OutputState,
-    Predicate, ProtocolError, RequestId, SourceSelector, WindowState, WorkspaceState,
+    Predicate, ProtocolError, RequestId, SourceSelector, WindowId, WindowState, WorkspaceState,
 };
 
 /// Parameters for a fresh or continued visual observation.
@@ -14,6 +14,13 @@ pub struct ObserveRequest {
     pub source: SourceSelector,
     pub continue_from: Option<ObservationId>,
     pub include_accessibility: bool,
+    /// The window whose elements to read, by its identifier from Query, in
+    /// place of the focused window's. It needs no focus, and neither does an
+    /// accessibility action on its elements other than `focus`: it has to be
+    /// on the workspace the observed output shows. It is refused where
+    /// `include_accessibility` is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accessibility_window: Option<WindowId>,
     /// The desktop to observe. A request naming none observes the caller's
     /// own private desktop, standing it up as `private` would.
     pub desktop: Option<DesktopSelector>,
