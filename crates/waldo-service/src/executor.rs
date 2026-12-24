@@ -246,8 +246,7 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
                 ProtocolError::focus_changed("the focused window disappeared before text dispatch"),
             ));
         }
-        let window = window.map(|window| (window, snapshot.windows_of_process(window)));
-        let focus = self.text_focus(snapshot.focused_window.clone(), window, cancellation)?;
+        let focus = self.text_focus(&snapshot, window, cancellation)?;
         match route {
             TextRoutePreference::Accessibility => {
                 self.accessibility_text(&focus, text, cancellation)
@@ -279,20 +278,20 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
     }
 
     /// Where text entry lands, read as the action runs: `window` is the
-    /// focused window with how many windows Niri shows its process to have.
+    /// focused window of `snapshot`.
     /// A cancellation during the search for the focused element ends the
     /// action with nothing entered.
     fn text_focus(
         &self,
-        window_id: Option<WindowId>,
-        window: Option<(&WindowState, usize)>,
+        snapshot: &waldo_niri::NiriSnapshot,
+        window: Option<&WindowState>,
         cancellation: &ExecutionToken,
     ) -> Result<TextFocus, ActionExecutionFailure> {
         let element = match (&self.accessibility, window) {
             (None, _) => Err("this desktop has no accessibility backend".to_owned()),
             (Some(_), None) => Err("no window has focus".to_owned()),
-            (Some(accessibility), Some((window, process_windows))) => {
-                match accessibility.focused_element(window, process_windows, cancellation) {
+            (Some(accessibility), Some(window)) => {
+                match accessibility.focused_element(window, &snapshot.windows, cancellation) {
                     Ok(found) => found,
                     Err(error) if error.code == ErrorCode::Cancelled => {
                         return Err(ActionExecutionFailure::not_executed(error));
@@ -305,7 +304,7 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
             }
         };
         Ok(TextFocus {
-            window: window_id,
+            window: snapshot.focused_window.clone(),
             element,
         })
     }
@@ -847,6 +846,8 @@ fn restore_after_failure<C: PasteClipboard>(
 
 #[cfg(test)]
 mod tests {
+    mod scripted_field;
+
     use std::{
         cell::Cell,
         sync::{
@@ -1901,8 +1902,6 @@ mod tests {
         let focus_driver = Arc::new(
             VirtualKeyboardExecutor::initialise(endpoints.clone(), Arc::new(read_layout)).unwrap(),
         );
-        // The probe's window is the only one its process opens.
-        let process_windows = 1;
         let window = answered("the probe's window to have focus", || {
             assert!(application.0.try_wait().unwrap().is_none());
             let snapshot = inspector.inspect(true).map_err(|error| error.to_string())?;
@@ -1918,7 +1917,7 @@ mod tests {
         let focused = || {
             answered("an element of the window to have focus", || {
                 accessibility
-                    .focused_element(&window, process_windows, cancellation)
+                    .focused_element(&window, std::slice::from_ref(&window), cancellation)
                     .map_err(|error| error.message)?
             })
         };
