@@ -525,7 +525,23 @@ impl McpServer {
             stop.take();
             pending
         };
-        let response = tokio::select! {
+        let presentation = self.presentation;
+        let answered = async {
+            let response = pending.response().await;
+            let failed = matches!(response, Ok(ServerMessage::Error { .. }) | Err(_));
+            let result = match response {
+                // Encoding a picture takes long enough to hold up a Stop
+                // read meanwhile, were it done on the runtime's own threads.
+                Ok(response) => {
+                    tokio::task::spawn_blocking(move || tool_response(response, presentation))
+                        .await
+                        .expect("rendering a tool result does not panic")
+                }
+                Err(error) => crate::result::transport_failure(error),
+            };
+            (result, failed)
+        };
+        let (result, failed) = tokio::select! {
             biased;
             () = cancel.requested() => {
                 if act {
@@ -536,9 +552,8 @@ impl McpServer {
                 }
                 return None;
             }
-            response = pending.response() => response,
+            answered = answered => answered,
         };
-        let failed = matches!(response, Ok(ServerMessage::Error { .. }) | Err(_));
         // A desktop stood up for a request that failed is one nobody was
         // told of, so nothing would ever name it again.
         let started = match started {
@@ -547,17 +562,6 @@ impl McpServer {
                 None
             }
             started => started,
-        };
-        let result = match response {
-            Ok(response) => {
-                // Encoding a picture takes long enough to hold up a Stop
-                // read meanwhile, were it done on the runtime's own threads.
-                let presentation = self.presentation;
-                tokio::task::spawn_blocking(move || tool_response(response, presentation))
-                    .await
-                    .expect("rendering a tool result does not panic")
-            }
-            Err(error) => crate::result::transport_failure(error),
         };
         Some((result, started))
     }

@@ -666,6 +666,7 @@ async fn binary_resolves_image_settings_and_reports_what_it_delivered() {
             .env("WALDO_SOCKET_PATH", &path)
             .env_remove("WALDO_MODEL_IMAGE_MAX_EDGE")
             .env_remove("WALDO_MODEL_IMAGE_FORMAT")
+            .env_remove("WALDO_MODEL_IMAGE_MAX_BYTES")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .kill_on_drop(true);
@@ -1858,6 +1859,91 @@ async fn an_act_cancelled_before_it_is_sent_never_reaches_the_controller() {
         matches!(received[..], [waldo_protocol::ClientMessage::Query { .. }]),
         "the cancelled act reached the controller: {received:?}"
     );
+    let _ = fs::remove_dir_all(controller.path.parent().unwrap());
+}
+
+/// A completed Act whose result shows a full screen of fine grain, which
+/// takes far longer to encode for the model than a message takes to arrive.
+fn acted_with_a_slow_picture(request_id: waldo_protocol::RequestId) -> Reply {
+    let png = encoded_image(1920, 1080, |x, y| {
+        let mixed = (x + y * 1920).wrapping_mul(2_654_435_761);
+        let grain = (mixed ^ (mixed >> 15)).wrapping_mul(2_246_822_519);
+        let shade = if grain >> 31 == 0 { 0 } else { 255 };
+        Rgba([shade, shade, shade, 255])
+    });
+    let pixels = json!({"width": 1920, "height": 1080});
+    Reply::Answer(Box::new(
+        serde_json::from_value(json!({
+            "type": "acted",
+            "request_id": request_id,
+            "result": {
+                "driving_session": 1,
+                "receipts": [],
+                "first_not_executed": null,
+                "stop_reason": "completed",
+                "observation": {
+                    "id": 7,
+                    "desktop_id": "rampant-badger",
+                    "captured_at_unix_ms": 1,
+                    "source": {"type": "output", "output_id": "fixture"},
+                    "stable_output_id": "fixture",
+                    "capture": {"route": "full_output", "output_local_bounds": null},
+                    "image": {"mime_type": "image/png", "data_base64": BASE64.encode(png)},
+                    "coordinates": {
+                        "source_pixels": pixels,
+                        "model_image_pixels": pixels,
+                        "logical_bounds": {
+                            "origin": {"x": 0.0, "y": 0.0}, "width": 1920.0, "height": 1080.0
+                        },
+                        "scale": 1.0,
+                        "transform": "normal"
+                    },
+                    "focus": {"window_id": null, "element": null},
+                    "accessibility": [],
+                    "accessibility_available": false
+                },
+                "completion_error": null,
+                "verification": [],
+                "application_outcome": "inconclusive",
+                "completion_evidence": {
+                    "frame_state": "unchanged",
+                    "settle_deadline_reached": false,
+                    "verification_agreement": "not_evaluated"
+                }
+            }
+        }))
+        .unwrap(),
+    ))
+}
+
+#[tokio::test]
+async fn an_act_cancelled_while_its_picture_is_encoded_is_stopped_and_never_answered() {
+    let mut controller = ScriptedController::start(|message| match message {
+        waldo_protocol::ClientMessage::Act { request_id, .. } => {
+            acted_with_a_slow_picture(*request_id)
+        }
+        other => scripted_stop_answer(other),
+    });
+    let (mut writer, mut reader, mcp_task) = start_test_mcp(controller.path.clone()).await;
+
+    send(&mut writer, act_pressing(3, "a")).await;
+    controller.received(1).await;
+    // Long enough for the controller's answer to arrive, and short beside
+    // the encoding of its picture.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    send(
+        &mut writer,
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3}}),
+    )
+    .await;
+
+    assert_eq!(sent_order(&controller.received(2).await), ["a", "stop"]);
+    send(&mut writer, stop_call(4)).await;
+    let next = receive_within(&mut reader).await;
+    assert_eq!(next["id"], 4, "the cancelled act was answered");
+
+    drop(writer);
+    mcp_task.await.unwrap().unwrap();
     let _ = fs::remove_dir_all(controller.path.parent().unwrap());
 }
 
