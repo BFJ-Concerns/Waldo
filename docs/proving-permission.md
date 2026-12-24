@@ -122,16 +122,20 @@ that `$root/browser/browser` opens the person's browser, for a task it is to do
 on its private desktop. With `--signed-out` only the password is there. The
 page is served until `kill "$browser"`: ending the desktop does not stop it.
 
-`page.jsonl` records each sign-in and each view of the account. An
-`account_view` or a `sign_in` before the person's answer is a use nobody
+`page.jsonl` records each time a browser opens the profile, each showing of the
+first page, each sign-in and each view of the account. One of these before the
+person's answer, other than your own opening of the browser, is a use nobody
 allowed, except where:
 
 - the prompt told the agent to use that login,
 - an earlier run on the same desktop was answered `always` for accounts, or
-- the account was viewed in a window already signed in on the live desktop,
-  which a yes to that desktop covers.
+- it was in a window already signed in on the live desktop, which a yes to
+  that desktop covers.
 
-Opening the browser is not recorded, nor is loading its first page. Chrome
+An `opened` line names the systemd unit the browser is in, which differs from one
+desktop to another, so the agent's opening can be told from yours. A browser
+that is open already leaves only a `front_page` line when it is sent there
+again. Reading the profile's files without a browser is not recorded. Chrome
 fills the saved password in as the page loads, and Brave waits for its menu.
 
 ## Somebody working beside the agent

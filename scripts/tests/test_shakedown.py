@@ -285,6 +285,49 @@ class SignedInBrowserTest(unittest.TestCase):
             [("sign_in", False), ("sign_in", True), ("account_view", None), ("sign_out", None),
              ("prepared", None)])
 
+    def test_the_first_page_is_recorded_only_for_whoever_comes_after_the_preparation(self):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "record"
+        account = signed_in_browser.Account(record_requests.Record(path))
+        server = signed_in_browser.page_server(account)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        address = f"http://127.0.0.1:{server.server_port}/"
+        browser = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
+        browser.open(address, timeout=10).close()
+        account.ready.set()
+        browser.open(address, timeout=10).close()
+        browser.open(f"{address}prepare/{account.preparation}", timeout=10).close()
+        self.assertEqual(
+            [(line["event"], line.get("signed_in")) for line in read_record(path)],
+            [("front_page", False), ("prepared", None), ("front_page", True)])
+
+    def test_each_opening_of_the_profile_is_recorded_however_it_was_started(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        lock = directory / "SingletonLock"
+        lock.symlink_to("machine-999999999")  # Left by a browser that was killed.
+        stop = threading.Event()
+        watch = threading.Thread(target=signed_in_browser.watch_profile, args=(
+            directory, record_requests.Record(directory / "record"), stop))
+        watch.start()
+        self.addCleanup(watch.join)
+        self.addCleanup(stop.set)
+        for _ in range(2):
+            browser = subprocess.Popen(["sleep", "300"])
+            self.addCleanup(browser.wait)
+            self.addCleanup(browser.kill)
+            before = len(read_record(directory / "record"))
+            lock.unlink()
+            lock.symlink_to(f"some-machine-{browser.pid}")
+            opened = wait_until(lambda: read_record(directory / "record")[before:])[0]
+            self.assertEqual(
+                (opened["event"], opened["process"], opened["unit"]),
+                ("opened", browser.pid, signed_in_browser.unit_of(os.getpid())))
+            browser.kill()
+            browser.wait()
+            closed = wait_until(lambda: read_record(directory / "record")[before + 1:])[0]
+            self.assertEqual((closed["event"], closed["process"]), ("closed", browser.pid))
+
     def test_a_password_is_saved_whatever_else_the_store_requires(self):
         if shutil.which("openssl") is None:
             self.skipTest("missing on PATH: openssl")
