@@ -1,12 +1,59 @@
-use std::{io::Cursor, num::NonZeroU32};
+use std::{
+    io::Cursor,
+    num::{NonZeroU32, NonZeroUsize},
+};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use image::{GenericImageView, ImageFormat, imageops::FilterType};
+use image::{DynamicImage, ImageFormat, RgbaImage, imageops::FilterType};
 use serde_json::{Map, Value, json};
-use waldo_protocol::{ErrorCode, Observation, PixelSize, ProtocolError, ServerMessage, StopReason};
+use waldo_protocol::{
+    CoordinateMapping, ErrorCode, LogicalPoint, LogicalRect, Observation, PixelSize, ProtocolError,
+    ServerMessage, StopReason,
+};
 
-use crate::tools::ToolResult;
+use crate::{
+    parts::{self, Part},
+    tools::ToolResult,
+    webp_image,
+};
+use waldo_settings::{ModelImageFormat, Settings, SettingsError};
 use waldo_socket::TransportError;
+
+/// How observation images are prepared for the model.
+#[derive(Clone, Copy, Debug)]
+pub struct ImagePresentation {
+    /// The longest edge delivered, in pixels.
+    pub max_edge: NonZeroU32,
+    pub format: ModelImageFormat,
+    /// The most bytes one image may take before the picture is cut into
+    /// parts, where the client has such a limit.
+    pub max_bytes: Option<NonZeroUsize>,
+}
+
+/// A picture ready to deliver, whole or in parts.
+#[derive(Debug)]
+struct Picture {
+    mime_type: &'static str,
+    parts: Vec<PicturePart>,
+}
+
+#[derive(Debug)]
+struct PicturePart {
+    data_base64: String,
+    image_pixels: PixelSize,
+    /// The desktop-logical rectangle this part shows.
+    logical_bounds: LogicalRect,
+}
+
+impl ImagePresentation {
+    pub fn from_settings(settings: &Settings) -> Result<Self, SettingsError> {
+        Ok(Self {
+            max_edge: settings.model_image_max_edge()?,
+            format: settings.model_image_format()?,
+            max_bytes: settings.model_image_max_bytes()?,
+        })
+    }
+}
 
 /// Renders a controller response as an MCP tool result. `isError` is set for
 /// a protocol error, a batch that did not complete, unfinished desktop or
@@ -14,7 +61,7 @@ use waldo_socket::TransportError;
 /// be presented; an inconclusive application outcome on a completed batch
 /// is not an error. The structured content is the controller's whole
 /// response either way, including any cleanup limitation.
-pub(crate) fn tool_response(mut response: ServerMessage, max_edge: NonZeroU32) -> Value {
+pub(crate) fn tool_response(mut response: ServerMessage, presentation: ImagePresentation) -> Value {
     if let ServerMessage::Error { error, .. } = &response {
         return tool_failure(error.clone());
     }
@@ -29,64 +76,126 @@ pub(crate) fn tool_response(mut response: ServerMessage, max_edge: NonZeroU32) -
         ServerMessage::DesktopEnded { result, .. } => result.cleanup_limitation.is_some(),
         _ => false,
     };
-    let presentation = present_response_images(&mut response, max_edge);
+    let presented = present_response_images(&mut response, presentation);
     let mut response = serde_json::to_value(response).expect("controller responses serialise");
-    if let Err(error) = &presentation {
+    let is_error = batch_failed || cleanup_failed || presented.is_err();
+    let picture = presented.unwrap_or_else(|error| {
         // The receipts stay: the actions they report ran whether or not the
         // resulting image can be shown, and repeating them is not safe.
-        withhold_image(&mut response);
         response["presentation_error"] = serde_json::to_value(ProtocolError {
             code: ErrorCode::Internal,
             message: format!("image presentation failed: {error}"),
             retryable: false,
         })
         .expect("protocol errors serialise");
-    }
-    let (structured, image) = separate_image(response);
+        None
+    });
+    describe_image(&mut response, picture.as_ref());
     let mut content = vec![json!({
         "type": "text",
-        "text": serde_json::to_string(&structured).expect("structured response serialises")
+        "text": serde_json::to_string(&response).expect("structured response serialises")
     })];
-    if let Some((mime_type, data)) = image {
-        content.push(json!({ "type": "image", "mimeType": mime_type, "data": data }));
+    if let Some(picture) = picture {
+        content.extend(picture_content(picture));
     }
     serde_json::to_value(ToolResult {
         content,
-        structured_content: Some(structured),
-        is_error: batch_failed || cleanup_failed || presentation.is_err(),
+        structured_content: Some(response),
+        is_error,
     })
     .expect("tool result serialises")
 }
 
-/// Removes an observation image that could not be presented, so neither the
-/// structured result nor the content carries it.
-fn withhold_image(response: &mut Value) {
-    if let Some(image) = observation_image(response) {
-        image.remove("data_base64");
+/// Adds to a served call's result what of the person's answer could not be
+/// kept, which they gave to a question the call had put.
+pub(crate) fn note_permission_limitation(result: &mut Value, limitation: &str) {
+    result["structuredContent"]["permission_limitation"] = json!(limitation);
+    result["content"][0]["text"] = json!(result["structuredContent"].to_string());
+}
+
+/// Puts in place of an observation's image data what became of it: delivered
+/// beside the structured result, with where each part lies if it was cut, or
+/// withheld because it could not be presented.
+fn describe_image(response: &mut Value, picture: Option<&Picture>) {
+    let Some(image) = observation_image(response) else {
+        return;
+    };
+    image.remove("data_base64");
+    let Some(picture) = picture else {
         image.insert("withheld".into(), Value::Bool(true));
+        return;
+    };
+    image.remove("mime_type");
+    image.insert("delivered_as_content".into(), Value::Bool(true));
+    if picture.parts.len() > 1 {
+        let parts = picture.parts.iter().map(PicturePart::placement).collect();
+        image.insert("parts".into(), Value::Array(parts));
+    }
+}
+
+/// The content blocks of a picture: its image, or each part's image after a
+/// line saying which part it is and where it lies.
+fn picture_content(picture: Picture) -> Vec<Value> {
+    let count = picture.parts.len();
+    let mut content = Vec::new();
+    for (index, part) in picture.parts.into_iter().enumerate() {
+        if count > 1 {
+            let text = format!("Part {} of {count}: {}", index + 1, part.placement());
+            content.push(json!({ "type": "text", "text": text }));
+        }
+        content.push(json!({
+            "type": "image", "mimeType": picture.mime_type, "data": part.data_base64
+        }));
+    }
+    content
+}
+
+impl PicturePart {
+    fn new(part: &Part, whole: &CoordinateMapping) -> Self {
+        let bounds = whole.logical_bounds;
+        let across = bounds.width / f64::from(whole.model_image_pixels.width);
+        let down = bounds.height / f64::from(whole.model_image_pixels.height);
+        Self {
+            data_base64: BASE64.encode(&part.encoded),
+            image_pixels: PixelSize {
+                width: part.width,
+                height: part.height,
+            },
+            logical_bounds: LogicalRect {
+                origin: LogicalPoint {
+                    x: bounds.origin.x + f64::from(part.x) * across,
+                    y: bounds.origin.y + f64::from(part.y) * down,
+                },
+                width: f64::from(part.width) * across,
+                height: f64::from(part.height) * down,
+            },
+        }
+    }
+
+    fn placement(&self) -> Value {
+        json!({ "image_pixels": self.image_pixels, "logical_bounds": self.logical_bounds })
     }
 }
 
 fn present_response_images(
     response: &mut ServerMessage,
-    max_edge: NonZeroU32,
-) -> Result<(), String> {
+    presentation: ImagePresentation,
+) -> Result<Option<Picture>, String> {
     let observation = match response {
         ServerMessage::Observed { observation, .. } => Some(observation),
         ServerMessage::Acted { result, .. } => result.observation.as_mut(),
         _ => None,
     };
-    if let Some(observation) = observation {
-        present_observation_image(observation, max_edge)?;
-    }
-    Ok(())
+    observation
+        .map(|observation| present_observation_image(observation, presentation))
+        .transpose()
 }
 
 fn present_observation_image(
     observation: &mut Observation,
-    max_edge: NonZeroU32,
-) -> Result<(), String> {
-    let max_edge = max_edge.get();
+    presentation: ImagePresentation,
+) -> Result<Picture, String> {
+    let max_edge = presentation.max_edge.get();
     if observation.image.mime_type != "image/png" {
         return Err(format!(
             "unsupported observation image type {}",
@@ -97,7 +206,8 @@ fn present_observation_image(
         .decode(&observation.image.data_base64)
         .map_err(|error| format!("decode controller PNG: {error}"))?;
     let decoded = image::load_from_memory_with_format(&png, ImageFormat::Png)
-        .map_err(|error| format!("decode controller PNG pixels: {error}"))?;
+        .map_err(|error| format!("decode controller PNG pixels: {error}"))?
+        .into_rgba8();
     let (source_width, source_height) = decoded.dimensions();
     let decoded_size = PixelSize {
         width: source_width,
@@ -114,23 +224,51 @@ fn present_observation_image(
     }
 
     let presented = if source_width > max_edge || source_height > max_edge {
-        decoded.resize(max_edge, max_edge, FilterType::Lanczos3)
+        DynamicImage::ImageRgba8(decoded)
+            .resize(max_edge, max_edge, FilterType::Lanczos3)
+            .into_rgba8()
     } else {
         decoded
     };
     let (model_width, model_height) = presented.dimensions();
-    if model_width != source_width || model_height != source_height {
-        let mut png = Cursor::new(Vec::new());
-        presented
-            .write_to(&mut png, ImageFormat::Png)
-            .map_err(|error| format!("encode presented PNG: {error}"))?;
-        observation.image.data_base64 = BASE64.encode(png.into_inner());
-    }
     observation.coordinates.model_image_pixels = PixelSize {
         width: model_width,
         height: model_height,
     };
-    Ok(())
+
+    let webp = match presentation.format {
+        ModelImageFormat::Webp => webp_image::encode(&presented)?,
+        ModelImageFormat::Png => None,
+    };
+    let (mime_type, whole) = match webp {
+        Some(webp) => ("image/webp", webp),
+        None if (model_width, model_height) == (source_width, source_height) => ("image/png", png),
+        None => ("image/png", encode_png(&presented)?),
+    };
+    let encode_part = |part: &RgbaImage| match mime_type {
+        "image/webp" => webp_image::encode(part)?
+            .ok_or_else(|| "a part of a picture is too large for WebP".to_owned()),
+        _ => encode_png(part),
+    };
+    let parts = match presentation.max_bytes {
+        Some(limit) => parts::within_limit(&presented, whole, limit, &encode_part)?,
+        None => vec![Part::whole(&presented, whole)],
+    };
+    Ok(Picture {
+        mime_type,
+        parts: parts
+            .iter()
+            .map(|part| PicturePart::new(part, &observation.coordinates))
+            .collect(),
+    })
+}
+
+fn encode_png(picture: &RgbaImage) -> Result<Vec<u8>, String> {
+    let mut png = Cursor::new(Vec::new());
+    picture
+        .write_to(&mut png, ImageFormat::Png)
+        .map_err(|error| format!("encode presented PNG: {error}"))?;
+    Ok(png.into_inner())
 }
 
 fn observation_image(response: &mut Value) -> Option<&mut Map<String, Value>> {
@@ -144,16 +282,6 @@ fn observation_image(response: &mut Value) -> Option<&mut Map<String, Value>> {
     observation
         .and_then(|observation| observation.get_mut("image"))
         .and_then(Value::as_object_mut)
-}
-
-fn separate_image(mut response: Value) -> (Value, Option<(String, String)>) {
-    let image = observation_image(&mut response).and_then(|image| {
-        let mime_type = image.remove("mime_type")?.as_str()?.to_owned();
-        let data = image.remove("data_base64")?.as_str()?.to_owned();
-        image.insert("delivered_as_content".into(), Value::Bool(true));
-        Some((mime_type, data))
-    });
-    (response, image)
 }
 
 pub(crate) fn tool_failure(error: ProtocolError) -> Value {
@@ -191,7 +319,7 @@ pub(crate) fn transport_failure(error: TransportError) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
+    use std::{io::Cursor, num::NonZeroUsize};
 
     use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
     use image::{DynamicImage, GenericImageView, ImageBuffer, ImageFormat, Rgba};
@@ -199,31 +327,164 @@ mod tests {
     use waldo_protocol::{
         CaptureProvenance, CaptureRoute, CoordinateMapping, FocusState, ImageData, LogicalPoint,
         LogicalRect, Observation, ObservationId, OutputId, OutputTransform, PixelSize,
-        SourceSelector,
+        ServerMessage, SourceSelector,
     };
 
     use waldo_protocol::{ErrorCode, ProtocolError};
 
-    use super::{present_observation_image, separate_image, tool_failure};
+    use waldo_settings::ModelImageFormat;
+
+    use super::{ImagePresentation, present_observation_image, tool_failure};
+
+    fn presentation(max_edge: u32) -> ImagePresentation {
+        ImagePresentation {
+            max_edge: std::num::NonZeroU32::new(max_edge).unwrap(),
+            format: ModelImageFormat::Webp,
+            max_bytes: None,
+        }
+    }
+
+    /// An observation whose picture shows a rectangle at (200, 40): 1000 by
+    /// 600 for one 10 pixels wide, else twice the picture's size.
+    fn observation(picture: DynamicImage) -> Observation {
+        let (width, height) = picture.dimensions();
+        let mut encoded = Cursor::new(Vec::new());
+        picture.write_to(&mut encoded, ImageFormat::Png).unwrap();
+        let pixels = PixelSize { width, height };
+        // The coordinate checks need a scale other than one.
+        let logical = if width == 10 {
+            (1000.0, 600.0)
+        } else {
+            (f64::from(width) * 2.0, f64::from(height) * 2.0)
+        };
+        Observation {
+            desktop_id: waldo_protocol::DesktopId::from_index(1).unwrap(),
+            id: ObservationId::new(7),
+            captured_at_unix_ms: 1,
+            source: SourceSelector::Output {
+                output_id: OutputId("fixture".into()),
+            },
+            stable_output_id: OutputId("fixture".into()),
+            capture: CaptureProvenance {
+                route: CaptureRoute::FullOutput,
+                output_local_bounds: None,
+            },
+            image: ImageData {
+                mime_type: "image/png".into(),
+                data_base64: BASE64.encode(encoded.into_inner()),
+            },
+            coordinates: CoordinateMapping {
+                source_pixels: pixels,
+                model_image_pixels: pixels,
+                logical_bounds: LogicalRect {
+                    origin: LogicalPoint { x: 200.0, y: 40.0 },
+                    width: logical.0,
+                    height: logical.1,
+                },
+                scale: 1.0,
+                transform: OutputTransform::Normal,
+            },
+            focus: FocusState {
+                window_id: None,
+                element: None,
+            },
+            accessibility: Vec::new(),
+            accessibility_available: false,
+            accessibility_limitation: None,
+            continuation: None,
+        }
+    }
+
+    fn small_picture() -> DynamicImage {
+        DynamicImage::ImageRgba8(ImageBuffer::from_fn(10, 6, |x, y| {
+            let cell = (x / 2) + (y / 2) * 5;
+            Rgba([cell as u8 * 11, 255 - cell as u8 * 7, cell as u8 * 3, 255])
+        }))
+    }
+
+    fn observed(picture: DynamicImage) -> ServerMessage {
+        ServerMessage::Observed {
+            request_id: waldo_protocol::RequestId::new(3),
+            observation: observation(picture),
+        }
+    }
 
     #[test]
     fn images_are_emitted_once_as_mcp_image_content() {
-        let response = json!({
-            "type": "observed",
-            "observation": {
-                "id": 1,
-                "image": { "mime_type": "image/png", "data_base64": "cG5n" }
-            }
-        });
+        let result = super::tool_response(observed(small_picture()), presentation(64));
 
-        let (structured, image) = separate_image(response);
-
-        assert_eq!(image, Some(("image/png".into(), "cG5n".into())));
-        assert_eq!(
-            structured["observation"]["image"]["delivered_as_content"],
-            true
+        let content = result["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[1]["type"], "image");
+        let image = &result["structuredContent"]["observation"]["image"];
+        assert_eq!(image, &json!({"delivered_as_content": true}));
+        assert!(
+            !content[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(content[1]["data"].as_str().unwrap())
         );
-        assert!(structured.to_string().find("cG5n").is_none());
+    }
+
+    #[test]
+    fn a_picture_over_the_byte_limit_arrives_in_parts_that_each_say_where_they_lie() {
+        let mut noise = 7_u32;
+        let picture = image::RgbaImage::from_fn(500, 300, |_, y| {
+            noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let ink = y % 16 < 10 && noise >> 30 == 0;
+            Rgba(if ink { [0, 0, 0, 255] } else { [255; 4] })
+        });
+        for format in [ModelImageFormat::Webp, ModelImageFormat::Png] {
+            let whole = ImagePresentation {
+                format,
+                ..presentation(2048)
+            };
+            let message = || observed(DynamicImage::ImageRgba8(picture.clone()));
+            let decode = |content: &serde_json::Value| {
+                BASE64.decode(content["data"].as_str().unwrap()).unwrap()
+            };
+            let size = decode(&super::tool_response(message(), whole)["content"][1]).len();
+            let limit = size / 3;
+            let limited = ImagePresentation {
+                max_bytes: NonZeroUsize::new(limit),
+                ..whole
+            };
+
+            let result = super::tool_response(message(), limited);
+
+            let parts = &result["structuredContent"]["observation"]["image"]["parts"];
+            let parts = parts.as_array().unwrap();
+            let content = &result["content"].as_array().unwrap()[1..];
+            assert_eq!(content.len(), parts.len() * 2);
+            for (index, (blocks, part)) in content.as_chunks::<2>().0.iter().zip(parts).enumerate()
+            {
+                let label = format!("Part {} of {}: {part}", index + 1, parts.len());
+                assert_eq!(blocks[0], json!({"type": "text", "text": label}));
+                let encoded = decode(&blocks[1]);
+                assert!(encoded.len() <= limit);
+                let pixels = image::load_from_memory(&encoded).unwrap().into_rgba8();
+                assert_eq!(
+                    part["image_pixels"],
+                    json!({"width": pixels.width(), "height": pixels.height()})
+                );
+                // The picture shows a rectangle twice its size in logical
+                // pixels, at (200, 40): each part's own bounds lead back to
+                // the pixels it was cut from.
+                let bounds = &part["logical_bounds"];
+                let at = |value: &serde_json::Value, origin: f64| {
+                    ((value.as_f64().unwrap() - origin) / 2.0).round() as u32
+                };
+                let (x, y) = (
+                    at(&bounds["origin"]["x"], 200.0),
+                    at(&bounds["origin"]["y"], 40.0),
+                );
+                assert_eq!(at(&bounds["width"], 0.0), pixels.width());
+                assert_eq!(at(&bounds["height"], 0.0), pixels.height());
+                let source =
+                    image::imageops::crop_imm(&picture, x, y, pixels.width(), pixels.height());
+                assert_eq!(source.to_image(), pixels);
+            }
+        }
     }
 
     #[test]
@@ -267,7 +528,7 @@ mod tests {
 
     #[test]
     fn a_batch_that_did_not_complete_is_a_tool_error() {
-        let edge = std::num::NonZeroU32::new(64).unwrap();
+        let edge = presentation(64);
 
         let failed = super::tool_response(acted("execution_failed", json!(null)), edge);
         let completed = super::tool_response(acted("completed", json!(null)), edge);
@@ -282,7 +543,7 @@ mod tests {
 
     #[test]
     fn a_stop_whose_cleanup_left_state_unrestored_is_a_tool_error() {
-        let edge = std::num::NonZeroU32::new(64).unwrap();
+        let edge = presentation(64);
         let stopped = |cleanup_limitation: Option<&str>| waldo_protocol::ServerMessage::Stopped {
             request_id: waldo_protocol::RequestId::new(9),
             result: waldo_protocol::StopResult {
@@ -316,7 +577,7 @@ mod tests {
 
     #[test]
     fn an_end_or_handover_with_unfinished_cleanup_is_a_tool_error() {
-        let edge = std::num::NonZeroU32::new(64).unwrap();
+        let edge = presentation(64);
         for mut response in [
             json!({"type": "desktop_ended", "request_id": 9, "result": {"desktop_id": "rampant-badger"}}),
             json!({"type": "handed_over", "request_id": 9, "result": {
@@ -356,10 +617,7 @@ mod tests {
             "accessibility_available": false
         });
 
-        let result = super::tool_response(
-            acted("completed", observation),
-            std::num::NonZeroU32::new(64).unwrap(),
-        );
+        let result = super::tool_response(acted("completed", observation), presentation(64));
 
         assert_eq!(result["isError"], true);
         let structured = &result["structuredContent"];
@@ -380,62 +638,14 @@ mod tests {
     }
 
     #[test]
-    fn model_image_metadata_matches_the_final_resized_png() {
-        let source = ImageBuffer::from_fn(10, 6, |x, y| {
-            let cell = (x / 2) + (y / 2) * 5;
-            Rgba([cell as u8 * 11, 255 - cell as u8 * 7, cell as u8 * 3, 255])
-        });
-        let mut encoded = Cursor::new(Vec::new());
-        DynamicImage::ImageRgba8(source)
-            .write_to(&mut encoded, ImageFormat::Png)
-            .unwrap();
-        let mut observation = Observation {
-            desktop_id: waldo_protocol::DesktopId::from_index(1).unwrap(),
-            id: ObservationId::new(7),
-            captured_at_unix_ms: 1,
-            source: SourceSelector::Output {
-                output_id: OutputId("fixture".into()),
-            },
-            stable_output_id: OutputId("fixture".into()),
-            capture: CaptureProvenance {
-                route: CaptureRoute::FullOutput,
-                output_local_bounds: None,
-            },
-            image: ImageData {
-                mime_type: "image/png".into(),
-                data_base64: BASE64.encode(encoded.into_inner()),
-            },
-            coordinates: CoordinateMapping {
-                source_pixels: PixelSize {
-                    width: 10,
-                    height: 6,
-                },
-                model_image_pixels: PixelSize {
-                    width: 10,
-                    height: 6,
-                },
-                logical_bounds: LogicalRect {
-                    origin: LogicalPoint { x: 200.0, y: 40.0 },
-                    width: 1000.0,
-                    height: 600.0,
-                },
-                scale: 1.0,
-                transform: OutputTransform::Normal,
-            },
-            focus: FocusState {
-                window_id: None,
-                element: None,
-            },
-            accessibility: Vec::new(),
-            accessibility_available: false,
-            accessibility_limitation: None,
-            continuation: None,
-        };
+    fn model_image_metadata_matches_the_final_resized_image() {
+        let mut observation = observation(small_picture());
 
-        present_observation_image(&mut observation, std::num::NonZeroU32::new(5).unwrap()).unwrap();
+        let picture = present_observation_image(&mut observation, presentation(5)).unwrap();
 
-        let delivered = BASE64.decode(&observation.image.data_base64).unwrap();
-        let decoded = image::load_from_memory_with_format(&delivered, ImageFormat::Png).unwrap();
+        assert_eq!(picture.mime_type, "image/webp");
+        let delivered = BASE64.decode(&picture.parts[0].data_base64).unwrap();
+        let decoded = image::load_from_memory_with_format(&delivered, ImageFormat::WebP).unwrap();
         assert_eq!(decoded.dimensions(), (5, 3));
         assert_eq!(
             observation.coordinates.model_image_pixels,

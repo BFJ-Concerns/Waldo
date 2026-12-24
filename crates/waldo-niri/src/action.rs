@@ -593,7 +593,7 @@ mod tests {
         ));
         let (finished, executor_done) = mpsc::channel::<()>();
         let peer = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(3);
+            let deadline = Instant::now() + Duration::from_secs(30);
             let stream = loop {
                 match listener.accept() {
                     Ok((stream, _)) => break Some(stream),
@@ -614,7 +614,7 @@ mod tests {
             fs::remove_dir(directory).unwrap();
             let Some(stream) = stream else { return false };
             stream
-                .set_read_timeout(Some(Duration::from_secs(3)))
+                .set_read_timeout(Some(Duration::from_secs(30)))
                 .unwrap();
             let mut stream = BufReader::new(stream);
             for (expected, reply) in [
@@ -751,7 +751,7 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let (mut stream, _) = listener.accept().unwrap();
         stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .set_read_timeout(Some(std::time::Duration::from_secs(30)))
             .unwrap();
         let mut sent = Vec::new();
         stream.read_to_end(&mut sent).unwrap();

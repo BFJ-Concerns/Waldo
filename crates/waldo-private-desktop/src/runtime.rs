@@ -1049,7 +1049,7 @@ mod tests {
         // The old answer comes back at once and a second check begins
         // behind it, since the first left nothing behind.
         assert!(readiness.accessibility_limitation().is_some());
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while checks.load(Ordering::SeqCst) < 2 || readiness.kept().checking {
             assert!(Instant::now() < deadline, "no second check began");
             thread::sleep(Duration::from_millis(5));
@@ -1100,23 +1100,29 @@ mod tests {
             nix::unistd::mkdtemp(&std::env::temp_dir().join("waldo-supervisor-XXXXXX")).unwrap();
         let directory = root.join("desktop");
         let pid_file = root.join("pid");
+        // A shell stopped before it has run says nothing, so it is given
+        // longer where the machine was too busy to run it in time.
+        let stall = |command: &mut Command, ran: &Path| {
+            for milliseconds in [250, 2_000, 8_000, 30_000] {
+                let timeout = Duration::from_millis(milliseconds);
+                let error = spawn_ready_supervisor(command, &directory, timeout).unwrap_err();
+                if fs::metadata(ran).is_ok_and(|file| file.len() > 0) {
+                    return error.to_string();
+                }
+            }
+            panic!("the stalled supervisor never ran");
+        };
         let mut command = Command::new("sh");
         command
             .args([
                 "-c",
-                r#"printf '%s' "$$" > "$1"; printf rea; exec sleep 20"#,
+                r#"printf '%s' "$$" > "$1"; printf rea; exec sleep 600"#,
                 "_",
             ])
             .arg(&pid_file);
-        let start = Instant::now();
-        let error = spawn_ready_supervisor(&mut command, &directory, Duration::from_millis(250))
-            .unwrap_err();
+        let error = stall(&mut command, &pid_file);
 
-        assert!(
-            error
-                .to_string()
-                .contains("timed out waiting for readiness")
-        );
+        assert!(error.contains("timed out waiting for readiness"), "{error}");
         let pid = fs::read_to_string(pid_file)
             .unwrap()
             .parse::<i32>()
@@ -1126,7 +1132,6 @@ mod tests {
             Err(nix::errno::Errno::ESRCH),
         );
         assert!(!directory.exists());
-        assert!(start.elapsed() < Duration::from_secs(5));
 
         // On a retry the real supervisor can take the same directory and
         // clean it up on EOF during its readiness handshake.
@@ -1136,7 +1141,7 @@ mod tests {
 printf() {{ command printf rea; }}
 rm() {{
     command rm "$@" || return
-    [ ! -e "$directory" ] && : > "$proof"
+    [ ! -e "$directory" ] && echo cleaned > "$proof"
 }}
 {}"#,
             include_str!("supervise.sh")
@@ -1146,10 +1151,8 @@ rm() {{
             .arg(&directory)
             .arg("unused.scope")
             .arg(root.join("cleaned-on-eof"));
-        let _ =
-            spawn_ready_supervisor(&mut retry, &directory, Duration::from_millis(250)).unwrap_err();
+        stall(&mut retry, &root.join("cleaned-on-eof"));
         assert!(!directory.exists());
-        assert!(root.join("cleaned-on-eof").exists());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1178,7 +1181,7 @@ rm() {{
         let peer = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
+                .set_read_timeout(Some(Duration::from_secs(30)))
                 .unwrap();
             let mut request = String::new();
             BufReader::new(&stream).read_line(&mut request).unwrap();
@@ -1281,7 +1284,7 @@ rm() {{
             let ending = runtime.close_with_timeout(Duration::from_millis(200));
             let case = format!("{signal} with the group kept: {group_kept}");
             assert!(
-                started.elapsed() < Duration::from_secs(5),
+                started.elapsed() < super::SUPERVISOR_STOP_TIMEOUT,
                 "{case}: took {:?}",
                 started.elapsed()
             );

@@ -93,11 +93,14 @@ blinks its caret for some seconds after its last input, so a difference
 between two frames that lies within a strip no wider than a caret and no
 taller than a line of large text is not taken for a change at once: it is a blink once its pixels have turned back
 the way they came, as a caret's do, and a change where they are still
-going one way a second after the first such difference, as a fill that
+going one way a second after the first such difference, and at least six
+differences have gone so if any two frames since came more than 250 ms
+apart, as a fill that
 grows, text drawn a sliver at a time or a thin line whose colour keeps
 moving are. Until then the frame is not `settled`, and Waldo goes on
 starting captures until a second and one capture after the first such
-difference to see which it is, and the last of them may end later. A batch that types into a
+difference, or up to five captures after it where frames come that far apart and go
+on differing, to see which it is, and the last of them may end later. A batch that types into a
 field is therefore `settled` once the text holds still, and one after
 which only the caret blinked is `unchanged`. Anything wider that goes on
 changing still counts: a terminal's block cursor that blinks, a spinner or

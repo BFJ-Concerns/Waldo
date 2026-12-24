@@ -16,6 +16,9 @@ and runs the Cargo workspace, private desktop, live-session and Python
 launcher tests. CI runs `scripts/gate --all` on every push and pull
 request, including documentation changes. With `--all`, the gate
 continues through later stages after a failure and names failed stages.
+Its closing summary names each test it left out and why, and a full run
+fails where Cargo ignored a test that `scripts/gate` neither runs nor lists
+as opt-in.
 The hosted job has a 60-minute limit.
 
 The gate runs from any shell and needs no Niri login. Its environment
@@ -41,8 +44,8 @@ The private desktop tests use neither session: those that need a compositor
 start nested ones of their own, and the gate names each test it omits and
 the prerequisite that was missing. The Python tests that open a fixture
 window give it a virtual X display of its own. `cargo test --workspace`
-alone reports the live-session tests and the private desktop tests that
-need a running desktop as ignored.
+alone reports the live-session tests, the private desktop tests that need a
+running desktop and the Qt fixture test as ignored.
 
 The live clipboard tests stay outside the gate, whichever session it uses:
 the `live_` unit tests of `waldo-clipboard`, its `live_session` test target,
@@ -59,10 +62,10 @@ stage but the tests and starts no session, `--private-desktops` and
 Run `./install-local` only when a change is ready to replace your live
 installation (a rehearsal with `WALDO_INSTALL_ROOT` leaves it alone): it
 builds and installs the binaries, enables the user service, installs the
-plugin, proves plugin loading and image delivery, and records the environment
-that proof exercised — outputs, scale, transforms, keyboard layout,
-capabilities — as the installation's profile. It needs the active Niri
-session. `plugins/waldo/` is the plugin source; never patch the installed
+plugin, proves plugin loading and image delivery on a private desktop, and
+records the live environment it found — outputs, scale, transforms, keyboard
+layout, capabilities — as the installation's profile. It needs the active
+Niri session. `plugins/waldo/` is the plugin source; never patch the installed
 copy. With the service running, `waldo --desktop live query` shows the
 live desktop's profile, capabilities, outputs and keyboard layout.
 
@@ -85,6 +88,16 @@ live desktop's profile, capabilities, outputs and keyboard layout.
   sources to that one call.
 - `waldo-cli` and `waldo-mcp` are bindings over the same controller protocol;
   `waldo-socket` supplies their transport.
+- An agent needs the person's permission for their live desktop.
+  `waldo-mcp`, which every agent comes through, has the client put the
+  question and goes by its answer, and refuses the request without a yes. Where
+  the client cannot, the agent asks in its conversation and records the answer
+  with the `permission` tool. The question has no required field, and for the
+  Codex CLI no field at all, because with approvals bypassed that is all it
+  accepts by itself. An answer is recorded as its line is read, before the call
+  that asked for it goes on. The controller and the `waldo` CLI ask nothing.
+  `waldo-settings` keeps the permissions given for good. Nothing here defends
+  against an agent that sets out to get round it.
 - `waldo-settings` declares every runtime setting once — each value that
   differs between machines or people — while `install-local` reads its own
   installer settings from its environment. `docs/configuration.md`

@@ -1,35 +1,41 @@
 # When your private desktop cannot serve the task
 
-`SKILL.md` gives the rule: the task moves to the live desktop only on the
-operator's word. This file says what the refusal of a private desktop
-means, what to check before the live desktop is offered, what to tell the
-operator, and what counts as their word.
+This file says what the refusal of a private desktop means, what to turn to
+in its place, and what to check on the live desktop before you work there.
 
 Not every installation can run a private desktop: where this one cannot, a
-request naming `private` is refused with what is missing, and
-`capabilities.private_desktop` in a Query of the live desktop reports the
-same; that Query only reads, and disturbs nothing of the operator's. And on
-an installation that can run one, a desktop can still fail while it is
-starting, which the capability does not show.
-`references/launched-applications.md` says how a private desktop that is
-running comes to lack X11, or the operator's settings and logins.
+request naming `private` is refused with what is missing. And on an
+installation that can run one, a desktop can still fail while it is
+starting. `references/launched-applications.md` says how a private desktop
+that is running comes to lack X11, or the operator's settings and logins.
 
-The live desktop is not offered for work that nothing has shown it can do.
-It has capabilities of its own, and what your private desktop lacks it may
-lack as well: X11 on either desktop rests on the same programs on the
-machine. So where the task needs a program with no Wayland support, Query
-the live desktop, `{"include_windows":false,"desktop":{"type":"live"}}`,
-and read `capabilities.x11` in the result before you offer the live
-desktop, and before you move there on authority the operator gave in
-advance. That Query only reads, so it needs no authority from them. With
-`available` false, or where the Query fails, nothing shows the program
-would run there: tell the operator what Waldo reported of each desktop, and
-leave the live desktop unoffered and unused, because moving there would
-cost them their desktop for a program that exits at start.
+Where the task needs the operator's logins, there are two ways to them, and
+each has its own permission. An application on your private desktop that can
+be pointed at them, as `references/launched-applications.md` describes, needs
+permission for their accounts. One they are already signed in to on their
+live desktop needs permission for that desktop.
 
-Where the live desktop's `capabilities.x11` is available, or the task does
-not depend on X11, tell the operator what Waldo reported and
-that the task can be done on their live desktop if they want it there, and
-work there once they say so. They have already said so when their request,
-or a standing instruction of theirs, put the work on their own desktop or
-allowed the live desktop where a private one cannot do the work.
+Where only the live desktop is left, tell the operator in the conversation
+what Waldo reported, that you are turning to theirs for the task, and that a
+yes covers everything open there, because the question their app puts to them
+may say none of it. Then send your request there without waiting for a reply:
+the app asks them if no yes stands. A request or a standing instruction of
+theirs that allows the live desktop where a private one cannot do the work is
+already a yes, which you record first, as `references/asking-permission.md`
+describes.
+
+## A program that needs X11
+
+The live desktop may lack X11 as well, because X11 on either desktop rests on
+the same programs on the machine, and you cannot look without permission: a
+Query of the live desktop needs it too. So say as well, before you send
+anything there, that the program may turn out not to run there either.
+
+Then Query the live desktop before you do anything else there,
+`{"include_windows":false,"desktop":{"type":"live"}}`, and read
+`capabilities.x11`. Refused `permission_needed`, do as its message says. With
+`available` true, go on. With `available` false, or where the Query fails for
+another reason, nothing shows the program would run: tell the operator
+what Waldo reported of each desktop, and do nothing more on theirs, because
+working there would cost them their desktop for a program that exits at
+start.

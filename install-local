@@ -208,7 +208,8 @@ check_codex_marketplace_location() {
 # proof launches the host without these WALDO_* overrides so that only the
 # installed manifests can pass them to its MCP server.
 runtime_settings=(WALDO_SOCKET_PATH WALDO_LEASE_IDLE_TIMEOUT_SECONDS
-    WALDO_CLIPBOARD_PASTE_CHORD WALDO_MODEL_IMAGE_MAX_EDGE)
+    WALDO_CLIPBOARD_PASTE_CHORD WALDO_MODEL_IMAGE_MAX_EDGE
+    WALDO_MODEL_IMAGE_FORMAT WALDO_MODEL_IMAGE_MAX_BYTES)
 # GNU timeout signals the proof's process group, including its MCP server.
 proof_deadline=300
 run_proof() {
@@ -329,7 +330,7 @@ install_plugin_copy() {
         manifest_tmp="$(mktemp)"
         jq --arg command "$mcp_bin" --argjson env "$server_env" \
             '.mcpServers.waldo.command = $command
-            | if $env == {} then . else .mcpServers.waldo.env = $env end' \
+            | if $env == {} then . else .mcpServers.waldo.env += $env end' \
             "$plugin_home/$manifest" >"$manifest_tmp"
         install -m 0644 "$manifest_tmp" "$plugin_home/$manifest"
         rm -f -- "$manifest_tmp"
@@ -476,11 +477,14 @@ wait_for_controller() {
     return 1
 }
 
-# The desktop a proof looks at where it must not be the person's own: a
-# private one, started for the proof and ended after it. A machine that lacks
-# what a private desktop needs still gets Waldo, whose live desktop is then all
-# it serves, and proof_desktop_missing says why. Where the controller says it
-# can run one and it does not start, the installation fails.
+# The desktop the proofs look at: a private one, started for them and ended
+# after them. An agent needs the person's permission before it looks at their
+# own desktop, and a proof has nobody in it to ask.
+#
+# A machine that lacks what a private desktop needs still gets Waldo, whose
+# live desktop is then all it serves; nothing is looked at there, and
+# proof_desktop_missing says why. Where the controller says it can run one and
+# it does not start, the installation fails.
 start_proof_desktop() {
     local queried="$1" reply="$proof_dir/private-desktop.json"
     proof_desktop_id=""
@@ -491,13 +495,20 @@ start_proof_desktop() {
     if [[ -n "$proof_desktop_missing" ]]; then
         return 0
     fi
-    timeout 120 "$waldo_bin" --desktop private query >"$reply" || true
-    proof_desktop_id="$(jq -er '
-        select(.type == "queried") | .result as $desktop
-        | $desktop.desktop_id | strings
-        | select(. as $id | any($desktop.desktops[]?; .id == $id and .kind == "private"))
-    ' "$reply")" || {
+    timeout 120 "$waldo_bin" send - <<<'{"type":"start_desktop","request_id":2}' >"$reply" || true
+    # Kept before anything is asked of the desktop, so that one which starts
+    # and then fails is ended too.
+    proof_desktop_id="$(jq -er 'select(.type == "desktop_started") | .result.desktop_id | strings' "$reply")" || {
         printf 'The private desktop to prove Waldo on did not start: %s\n' \
+            "$(jq -r '.error.message // empty' "$reply" 2>/dev/null)" >&2
+        return 1
+    }
+    timeout 60 "$waldo_bin" --desktop "$proof_desktop_id" query >"$reply" || true
+    jq -e --arg id "$proof_desktop_id" '
+        .type == "queried" and .result.desktop_id == $id
+        and any(.result.desktops[]?; .id == $id and .kind == "private")
+    ' "$reply" >/dev/null || {
+        printf 'The private desktop %s to prove Waldo on did not answer a query: %s\n' "$proof_desktop_id" \
             "$(jq -r '.error.message // empty' "$reply" 2>/dev/null)" >&2
         return 1
     }
@@ -510,7 +521,7 @@ end_proof_desktop() {
         return 0
     fi
     reply="$(timeout 60 "$waldo_bin" end-desktop "$id")" || {
-        printf 'The private desktop %s used for the proof was not ended cleanly: %s\n' "$id" \
+        printf 'The private desktop %s used for the proofs was not ended cleanly: %s\n' "$id" \
             "$(jq -r '.error.message // .result.cleanup_limitation // empty' <<<"$reply" 2>/dev/null)" >&2
         return 1
     }
@@ -677,37 +688,29 @@ print_connection() {
 # The proof turn: one real headless turn of the agent with the plugin loaded,
 # judged from its transcript. The judge counts tool results, never the
 # model's words: an image content block delivered inside an Observe tool
-# result, whose observation identifies the same live desktop as the installer's
-# CLI query and carries the delivered_as_content flag, is the proof;
-# the completion marker only shows the turn ran to its end.
+# result, whose observation identifies the private desktop the installer
+# started for the proofs and carries the delivered_as_content flag, is the
+# proof; the completion marker only shows the turn ran to its end.
 #
-# Both calls name the live desktop, the one whose CLI query the installer
-# records as the environment, so the desktop the turn proves is the desktop
-# recorded: a call naming no desktop reaches a private one instead. The prompt
-# gives each request whole because the turn must not depend on the agent
-# having read the skill, and it tells the agent what the judges count so that
-# it neither repeats a failed Observe nor ends with Stop.
-#
-# The prompt names the capabilities the profile records as available: the two
-# the turn's calls exercise, Niri IPC through Query and screencopy through
-# Observe. That paragraph and the capability filter of the recording step
-# state one fact, so a change to what the proof exercises changes both.
+# The prompt gives each request whole because the turn must not depend on the
+# agent having read the skill, and it tells the agent what the judges count so
+# that it neither repeats a failed Observe nor ends with Stop.
 #
 # read takes the text with no external command; it returns non-zero on
 # reaching the end of the here-document, which is the only way it finishes.
 read -r -d '' proof_prompt <<'PROMPT' || true
 You are running one step of Waldo's installer: a check that this agent can load the Waldo plugin, reach the controller, and receive a screenshot inside a tool result. The installer judges the check from the record of your tool calls, not from your reply.
 
-The check is about the operator's live desktop, the Niri session the installer is running in. The installer has already queried that desktop itself, and once the check passes it records the outputs and keyboard layout it found there as this installation's environment. The check counts a screenshot only when it comes from that same desktop, so both calls below name the live desktop. A private desktop is the usual place to work, but here it would start a desktop nobody needs and prove nothing about the one being recorded.
+The installer has started a private desktop for this check, whose desktop_id is @PROOF_DESKTOP@. The check counts a screenshot only when it comes from that desktop, so both calls below name it. It is empty and is not the operator's live desktop, so neither call needs anyone's permission, and nobody is here to answer a question.
 
-Make two Waldo tool calls:
+Make two Waldo tool calls, one after the other. Each request is given whole, so nothing needs to be read or looked up first:
 
-1. Query the live desktop for its outputs:
-   {"include_windows":false,"desktop":{"type":"live"}}
+1. Query that desktop for its outputs:
+   {"include_windows":false,"desktop":{"type":"existing","desktop_id":"@PROOF_DESKTOP@"}}
 2. Observe one of the outputs that Query listed. Any one will do. Send this request with the id Query gave for that output as output_id:
-   {"source":{"type":"output","output_id":"<output id>"},"include_accessibility":false,"desktop":{"type":"live"}}
+   {"source":{"type":"output","output_id":"<output id>"},"include_accessibility":false,"desktop":{"type":"existing","desktop_id":"@PROOF_DESKTOP@"}}
 
-Those two calls are the whole check. The installer records a capability as available only where this turn exercised it, and the turn exercises two: Niri IPC, which answers Query, and screen capture, which Observe uses. Whatever the controller reports, it records none of the others as available (pointer and keyboard input, the clipboard, accessibility), so nothing beyond these calls is wanted. The check passes only when the turn holds exactly one Observe call and no Act or Stop call: call Observe once, and end without calling Stop, since two read-only calls leave no held input and no lease to release.
+Those two calls are the whole check, so make no other Waldo call, the permission tool included. It passes only when the turn holds exactly one Observe call and no Act or Stop call: call Observe once, and end without calling Stop, since two read-only calls leave no held input and no lease to release.
 
 When Observe has returned its screenshot, reply with MCP_IMAGE_PROOF_OK and nothing else. The installer reads that marker only as a sign that the turn ran to its end. If the Waldo tools are missing from this session, or either call is refused or fails, do not repeat the call or look for another way to reach Waldo, because only calls to these tools count. Reply with one sentence naming what was missing, or the call that failed and the error it returned, and leave the marker out.
 PROMPT
@@ -724,11 +727,11 @@ same_skills() {
 # whose tool_use_result carries the content blocks and structured content.
 # $2 names the plugin source the turn must have loaded: waldo@<marketplace>
 # for a registered plugin, waldo@inline for a --plugin-dir load. $3 is the
-# live desktop ID. The optional $4 is the candidate root whose version and
+# proof desktop ID. The optional $4 is the candidate root whose version and
 # bytes must match the reported path.
 summarise_claude_turn() {
-    local transcript="$1" plugin_source="$2" live_id="$3" candidate="${4:-$plugin_home}" summary
-    summary="$(jq -s --arg plugin_source "$plugin_source" --arg live_id "$live_id" '
+    local transcript="$1" plugin_source="$2" proof_id="$3" candidate="${4:-$plugin_home}" summary
+    summary="$(jq -s --arg plugin_source "$plugin_source" --arg proof_id "$proof_id" '
         . as $events
         | [$events[] | select(.type == "system" and .subtype == "init")] as $inits
         | [$events[] | select(.type == "assistant") | .message.content[]? | select(.type == "tool_use")] as $tool_uses
@@ -746,7 +749,7 @@ summarise_claude_turn() {
                     and (.source.data | type == "string")
                     and (.source.data | length > 0)
                 )
-                and .structuredContent.observation.desktop_id == $live_id
+                and .structuredContent.observation.desktop_id == $proof_id
                 and .structuredContent.observation.image.delivered_as_content == true
             )] as $image_results
         | {
@@ -799,8 +802,8 @@ claude_turn_proves() {
 # Codex's exec --json transcript: MCP tool calls and their results arrive
 # as item.completed events, the result carried as an object or as JSON text.
 summarise_codex_turn() {
-    local transcript="$1" live_id="$2"
-    jq -s --arg live_id "$live_id" '
+    local transcript="$1" proof_id="$2"
+    jq -s --arg proof_id "$proof_id" '
         . as $events
         | [$events[]
             | select(
@@ -817,11 +820,11 @@ summarise_codex_turn() {
             | select(
                 any(.content[]?;
                     .type == "image"
-                    and .mimeType == "image/png"
+                    and (.mimeType == "image/webp" or .mimeType == "image/png")
                     and (.data | type == "string")
                     and (.data | length > 0)
                 )
-                and $observation.desktop_id == $live_id
+                and $observation.desktop_id == $proof_id
                 and $observation.image.delivered_as_content == true
             )] as $image_results
         | {
@@ -856,12 +859,14 @@ codex_turn_proves() {
 # step_update whose tool_info names call_mcp_tool with the server, namespaced
 # as <plugin>_<server>, and the tool. An MCP tool result reaches the
 # transcript as its text, and an image in it as a line naming the file the
-# CLI saved it to. The CLI gives the model that image in the same turn, but
-# the transcript shows only the saved file, so the summary counts what it
-# shows: saved files that open with a PNG signature and header chunk.
+# CLI saved it to. The CLI shows the model an image of 10,240 bytes or fewer
+# in the same turn and leaves it to open the file of a larger one, but the
+# transcript shows only the saved file either way, so the summary counts what it
+# shows: saved files that open as a WebP or a PNG does, the two formats Waldo
+# delivers.
 summarise_agy_turn() {
-    local transcript="$1" live_id="$2" summary path saved_png_images=0
-    summary="$(jq -s --arg live_id "$live_id" '
+    local transcript="$1" proof_id="$2" summary path saved_images=0
+    summary="$(jq -s --arg proof_id "$proof_id" '
         . as $events
         | [$events[]
             | select(.event == "step_update")
@@ -875,9 +880,9 @@ summarise_agy_turn() {
             | strings
             | {
                 observation: ((split("\n")[0] | fromjson?) // {} | .observation),
-                images: [scan("\\[Resource offloaded to file://(/[^\\]\n]+\\.png)\\]")[0]]
+                images: [scan("\\[Resource offloaded to file://(/[^\\]\n]+\\.(?:webp|png))\\]")[0]]
             }
-            | select(.observation.desktop_id == $live_id
+            | select(.observation.desktop_id == $proof_id
                 and .observation.image.delivered_as_content == true
                 and (.images | length) > 0)
             | .images[0]] as $image_paths
@@ -892,18 +897,21 @@ summarise_agy_turn() {
                 | length)
         }' "$transcript")" || return 1
     while IFS= read -r path; do
-        if [[ "$(head -c 16 -- "$path" 2>/dev/null | od -An -tx1 | tr -d ' \n')" \
-            == 89504e470d0a1a0a????????49484452 ]]; then
-            saved_png_images=$((saved_png_images + 1))
-        fi
+        # RIFF, a length, WEBP and a VP8 chunk; or the PNG signature, a
+        # length and the header chunk.
+        case "$(head -c 16 -- "$path" 2>/dev/null | od -An -tx1 | tr -d ' \n')" in
+            52494646????????57454250565038?? | 89504e470d0a1a0a????????49484452)
+                saved_images=$((saved_images + 1))
+                ;;
+        esac
     done < <(jq -r '.image_paths[]' <<<"$summary")
-    jq --argjson saved_png_images "$saved_png_images" '. + {saved_png_images: $saved_png_images}' <<<"$summary"
+    jq --argjson saved_images "$saved_images" '. + {saved_images: $saved_images}' <<<"$summary"
 }
 
 agy_turn_proves() {
     jq -e '
         .observe_calls == 1
-        and .saved_png_images == 1
+        and .saved_images == 1
         and .mutating_calls == 0
         and .completion_markers >= 1
     ' <<<"$1" >/dev/null
@@ -990,8 +998,11 @@ claude_registration_and_proof() {
         session=(--setting-sources local --plugin-dir "$plugin_home")
     fi
     agent_detail="$(jq -n --arg plugin_source "$plugin_source" '{plugin_source: $plugin_source}')" || return 1
+    if [[ -z "$proof_desktop_id" ]]; then
+        return 0
+    fi
     local transcript="$proof_dir/claude.jsonl"
-    run_proof "$transcript" run_claude claude -p "$proof_prompt" \
+    run_proof "$transcript" run_claude claude -p "${proof_prompt//@PROOF_DESKTOP@/$proof_desktop_id}" \
         --output-format stream-json \
         --verbose \
         --no-session-persistence \
@@ -999,13 +1010,13 @@ claude_registration_and_proof() {
         --allowedTools mcp__plugin_waldo_waldo__query mcp__plugin_waldo_waldo__observe \
         --permission-prompts none \
         "${session[@]}" || return 1
-    agent_summary="$(summarise_claude_turn "$transcript" "$plugin_source" "$live_desktop_id")" || {
+    agent_summary="$(summarise_claude_turn "$transcript" "$plugin_source" "$proof_desktop_id")" || {
         agent_summary="null"
         agent_diagnostic="Claude Code transcript could not be summarised"
         return 1
     }
     claude_turn_proves "$agent_summary" || {
-        agent_diagnostic="Claude Code did not prove plugin loading and one MCP image from the live desktop: $(jq -c . <<<"$agent_summary")"
+        agent_diagnostic="Claude Code did not prove plugin loading and one MCP image from the private desktop: $(jq -c . <<<"$agent_summary")"
         return 1
     }
 }
@@ -1059,6 +1070,9 @@ codex_registration_and_proof() {
     }
     agent_detail="$(jq -n --arg path "$installed_manifest" --arg sha256 "$manifest_sha256" \
         '{plugin_manifest: {path: $path, sha256: $sha256}}')" || return 1
+    if [[ -z "$proof_desktop_id" ]]; then
+        return 0
+    fi
     local transcript="$proof_dir/codex.jsonl"
     run_proof "$transcript" run_codex codex exec \
         --json \
@@ -1066,14 +1080,14 @@ codex_registration_and_proof() {
         --sandbox read-only \
         --cd "$proof_dir/cwd" \
         --skip-git-repo-check \
-        "$proof_prompt" || return 1
-    agent_summary="$(summarise_codex_turn "$transcript" "$live_desktop_id")" || {
+        "${proof_prompt//@PROOF_DESKTOP@/$proof_desktop_id}" || return 1
+    agent_summary="$(summarise_codex_turn "$transcript" "$proof_desktop_id")" || {
         agent_summary="null"
         agent_diagnostic="Codex transcript could not be summarised"
         return 1
     }
     codex_turn_proves "$agent_summary" || {
-        agent_diagnostic="Codex did not prove plugin loading and one MCP image from the live desktop: $(jq -c . <<<"$agent_summary")"
+        agent_diagnostic="Codex did not prove plugin loading and one MCP image from the private desktop: $(jq -c . <<<"$agent_summary")"
         return 1
     }
 }
@@ -1130,18 +1144,21 @@ agy_registration_and_proof() {
     }
     agent_detail="$(jq -n --arg path "$installed_root/.antigravity-plugin/plugin.json" --arg sha256 "$manifest_sha256" \
         '{plugin_manifest: {path: $path, sha256: $sha256}}')" || return 1
+    if [[ -z "$proof_desktop_id" ]]; then
+        return 0
+    fi
     local transcript="$proof_dir/agy.jsonl"
-    run_proof "$transcript" run_agy agy -p "$proof_prompt" \
+    run_proof "$transcript" run_agy agy -p "${proof_prompt//@PROOF_DESKTOP@/$proof_desktop_id}" \
         --output-format stream-json \
         --sandbox \
         --settings "$agy_proof_settings" || return 1
-    agent_summary="$(summarise_agy_turn "$transcript" "$live_desktop_id")" || {
+    agent_summary="$(summarise_agy_turn "$transcript" "$proof_desktop_id")" || {
         agent_summary="null"
         agent_diagnostic="Antigravity CLI transcript could not be summarised"
         return 1
     }
     agy_turn_proves "$agent_summary" || {
-        agent_diagnostic="the Antigravity CLI did not prove plugin loading and one MCP image from the live desktop: $(jq -c . <<<"$agent_summary")"
+        agent_diagnostic="the Antigravity CLI did not prove plugin loading and one MCP image from the private desktop: $(jq -c . <<<"$agent_summary")"
         return 1
     }
 }
@@ -1154,8 +1171,10 @@ Run from a terminal inside your Niri session. Builds and installs waldod,
 waldo and waldo-mcp, installs and restarts the waldod user service, installs
 the Waldo plugin in every supported agent on PATH (Claude Code as claude, the
 Codex CLI as codex, the Antigravity CLI as agy) and proves each in one real
-turn that sends a screenshot of one of your live outputs to that agent's
-service. The installation fails if any of those proofs fails.
+turn that sends that agent's service a screenshot of an empty private desktop.
+No agent looks at your own desktop. The installation fails if any of those
+proofs fails. On a machine that cannot run private desktops it installs without
+the proofs and says so.
 
 With none of those agents on PATH it checks Waldo's MCP server itself, on an
 empty private desktop, and sends nothing to anyone. It ends by saying how to
@@ -1424,16 +1443,19 @@ if ! wait_for_controller "$query_output"; then
 fi
 
 failure_stage="installed CLI query"
-live_desktop_id="$(jq -er '
+jq -e '
     select(.type == "queried" and (.result.outputs | length) > 0)
     | .result as $desktop
     | $desktop.desktop_id | strings
     | select(. as $id | any($desktop.desktops[]?; .id == $id and .kind == "live"))
-' "$query_output")"
+' "$query_output" >/dev/null
 
 proof_dir="$(mktemp -d)"
 chmod 0700 "$proof_dir"
 install -d -m 0700 "$proof_dir/cwd"
+
+failure_stage="private desktop for the proofs"
+start_proof_desktop "$query_output"
 
 # Every present agent is installed and proved, even after another has failed,
 # so one run names every agent that needs attention.
@@ -1462,18 +1484,15 @@ if ((${#failed_agents[@]} > 0)); then
 fi
 
 if ((${#present_agents[@]} == 0)); then
-    failure_stage="private desktop for the proof"
-    start_proof_desktop "$query_output"
     failure_stage="proof of the MCP server"
     if ! prove_server "$proof_desktop_id"; then
         printf "Waldo's MCP server did not pass its check: %s\n" "$server_diagnostic" >&2
         exit 1
     fi
-    server_summary="$(jq --arg missing "$proof_desktop_missing" \
-        '. + {limitation: (if $missing == "" then null else $missing end)}' <<<"$server_summary")"
-    failure_stage="end of the private desktop for the proof"
-    end_proof_desktop
 fi
+
+failure_stage="end of the private desktop for the proofs"
+end_proof_desktop
 
 failure_stage="verified environment recording"
 recorded_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -1495,7 +1514,9 @@ jq \
     --arg mcp_binary_sha256 "$mcp_binary_sha256" \
     --argjson agents "$agent_records" \
     --argjson server_proof "$server_summary" \
-    '($server_proof == null) as $agents_proved | {
+    --arg proof_desktop_missing "$proof_desktop_missing" \
+    '($proof_desktop_missing == "") as $proved
+    | ($proved and $server_proof == null) as $agents_proved | {
         recorded_at: $recorded_at,
         installation: {
             available: true,
@@ -1505,17 +1526,18 @@ jq \
             plugin_loaded: $agents_proved,
             mcp_image_delivery: $agents_proved,
             server_proof: $server_proof,
+            proof_limitation: (if $proved then null else $proof_desktop_missing end),
             plugin_home: $plugin_home,
             mcp_binary: {path: $mcp_binary, sha256: $mcp_binary_sha256},
             agents: $agents
         },
         profile: .result.profile,
-        # Query exercises Niri IPC and an agent image proof exercises
-        # screencopy. The server proof never looks at the live desktop.
-        # Other positive availability reports describe controller discovery.
+        # The query these facts come from exercises Niri IPC on the live
+        # desktop, and the proofs a private desktop. Every other positive
+        # report is only what the controller found of the live desktop.
         capabilities: (.result.capabilities | with_entries(
-            if .key == "niri_ipc" or (.key == "screencopy" and $agents_proved) or .value.available != true then .
-            else .value = {available: false, version: null, limitation: "not exercised by the installation proof"}
+            if .key == "niri_ipc" or (.key == "private_desktop" and $proved) or .value.available != true then .
+            else .value = {available: false, version: null, limitation: "not exercised by the installer"}
             end
         )),
         outputs: .result.outputs,
@@ -1526,15 +1548,21 @@ install -m 0600 "$profile_tmp" "$profile_file"
 rm -f -- "$profile_tmp"
 
 installation_succeeded=true
-if ((${#proved_agents[@]} > 0)); then
+if ((${#present_agents[@]} == 0)); then
+    printf 'Installed Waldo, and recorded %s\n' "$profile_file"
+    if [[ -z "$proof_desktop_missing" ]]; then
+        printf 'Its MCP server works: it returned a picture of a private desktop. No agent has tried it yet.\n'
+    else
+        printf 'Its MCP server answers, but no agent has tried it yet and no picture was taken: that needs a private desktop, and this machine cannot run one (%s). An agent asks you before it uses your own desktop.\n' \
+            "$proof_desktop_missing"
+    fi
+elif [[ -z "$proof_desktop_missing" ]]; then
     printf 'Installed Waldo, proved plugin loading and first in-turn MCP image delivery in %s, and recorded %s\n' \
         "$(joined_names "${proved_agents[@]}")" "$profile_file"
-elif [[ -z "$proof_desktop_missing" ]]; then
-    printf 'Installed Waldo and recorded %s\n' "$profile_file"
-    printf 'Its MCP server works: it returned a picture of a private desktop. No agent has tried it yet.\n'
 else
-    printf 'Installed Waldo and recorded %s\n' "$profile_file"
-    printf 'Its MCP server answers. This machine cannot run a private desktop (%s), so no picture was tried, and an agent can work only on your own desktop.\n' \
+    printf 'Installed Waldo in %s, and recorded %s\n' \
+        "$(joined_names "${proved_agents[@]}")" "$profile_file"
+    printf 'No agent has tried it yet: that needs a private desktop, and this machine cannot run one (%s). An agent asks you before it uses your own desktop.\n' \
         "$proof_desktop_missing"
 fi
 if [[ "$install_mode" == canonical ]]; then

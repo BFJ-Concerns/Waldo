@@ -5,9 +5,9 @@
 Waldo lets a coding agent see and use graphical applications on a Niri
 Wayland machine. With Waldo installed, a Claude Code, Codex CLI or
 Antigravity CLI session works on a private desktop of its own beside your
-session, launching the applications its task needs there, or on your live
-desktop when you ask for that or the task needs something you already have
-open there. On either it can take
+session, launching the applications its task needs there, or, with your
+permission, on your live desktop, where the applications you already have
+open are. On either it can take
 screenshots of outputs and windows, read an application's accessibility
 tree, and drive the pointer, keyboard, clipboard, windows and workspaces —
 then check what actually happened before it carries on.
@@ -31,8 +31,9 @@ Waldo is a small controller with two clients:
 - `waldod` is the controller. It runs as a systemd user service inside your
   Niri session and serves a private Unix socket.
 - `waldo-mcp` is an MCP server that the Waldo plugin starts for the agent. It
-  exposes four tools: `query`, `observe`, `act` and `stop`, and any other MCP
-  client can launch it as well ([Other MCP clients](docs/usage.md#other-mcp-clients)).
+  exposes five tools: `query`, `observe`, `act`, `stop` and `permission`, and
+  any other MCP client can launch it as well
+  ([Other MCP clients](docs/usage.md#other-mcp-clients)).
 - `waldo` is a command-line client for the same protocol. The agent uses it
   to launch programs onto its private desktop, and you can use it to list,
   capture and end private desktops, to reproduce what an agent did and to
@@ -56,7 +57,8 @@ desktop outlasts the agent's Stop and its connection to the controller. It
 ends, with every application launched into it, once it has gone unused for
 two hours, when its compositor stops, when you end it with
 `waldo end-desktop`, or when the controller stops. A session reaches your
-live desktop only by naming it.
+live desktop only by naming it, and only once you have
+[given permission](#giving-permission).
 
 Waldo talks to each desktop through Niri's IPC socket, the wlr screencopy,
 virtual-pointer and virtual-keyboard Wayland protocols, the ext or wlr
@@ -89,8 +91,8 @@ another drives the live one.
 
 - A running [Niri](https://github.com/YaLTeR/niri) session managed by a
   systemd user manager (`systemctl --user` must work), which runs `waldod`.
-- A Rust toolchain with Cargo (Rust 1.88 or later) and the libxkbcommon
-  development headers.
+- A Rust toolchain with Cargo (Rust 1.88 or later), a C compiler and the
+  libxkbcommon development headers.
 - An agent that can start a local (stdio) MCP server, with a model that can
   read pictures. The installer sets three up for you where it finds them on
   `PATH`: [Claude Code](https://docs.anthropic.com/en/docs/claude-code) as
@@ -118,11 +120,11 @@ cd Waldo
 The installer builds and installs `waldod`, `waldo` and `waldo-mcp` with
 `cargo install`, starts the `waldod` user service, and installs the Waldo
 plugin in each supported agent on your `PATH`. It then proves each agent with
-one real headless turn that observes your live desktop, the desktop whose
-outputs and capabilities the installer records, and the installation fails
-if any agent's proof fails. Each turn sends a screenshot of one of your
-outputs to that agent's service (Anthropic, OpenAI or Google), so clear
-anything sensitive from the screen first.
+one real headless turn that looks at an empty private desktop started for the
+purpose, and the installation fails if any agent's proof fails. Each turn
+sends a picture of that empty desktop to the agent's service (Anthropic,
+OpenAI or Google). Nothing of yours is in it. On a machine that cannot run
+private desktops, the installer skips the proofs and says so.
 
 With none of the three on `PATH`, the installer checks Waldo's MCP server
 itself instead and sends nothing to anyone. It ends by printing what to give
@@ -207,13 +209,71 @@ Open a calculator, work out 17 × 23 with its buttons, and tell me what it shows
 
 The agent loads the desktop-control skill, starts its private desktop,
 launches the application there, observes it, acts in grounded batches, and
-calls Stop when it has finished. The private desktop is the default: the
-agent works on your live desktop when you ask for the work to be done
-there, or when the task needs something you already have open there, such
-as a signed-in application or a document in progress. Where its private
-desktop cannot do the work, it tells you what Waldo reported and moves to
-your live desktop only if you say so. Your agent's usual permission
-prompts apply to Waldo's tools.
+calls Stop when it has finished. The private desktop is the default. Your
+agent's usual permission prompts apply to Waldo's tools.
+
+A browser on the private desktop is signed out of everything. A job that
+needs your logins, such as finding an order in your webmail, is done in your
+own browser, on your own desktop, in front of you. The agent
+[asks you first](#giving-permission), and while it works it uses your pointer
+and takes your keyboard focus, so choose a moment when you can leave the
+computer to it.
+
+### Giving permission
+
+Some tasks need your own desktop: a document you have open there, say, or
+something its private desktop cannot run. Before an agent looks at your
+desktop or does anything there, Waldo has its app ask you: one question, for
+the whole desktop. After a yes the agent can see and use anything you have
+open.
+
+- Accept, and it holds until you quit the app the agent runs in, or take it
+  back by telling the agent so. That can be longer than the session you gave
+  it in.
+- Say always, and no agent that uses Waldo on this computer asks again. Your
+  screen may then be sent to the service of whichever agent you use, without
+  a question first. Claude Code offers this in the question. In the Codex CLI
+  and the Antigravity CLI, tell the agent "always".
+- Ask for the work to be done on your desktop in the first place, and the
+  agent takes that as a yes for this once.
+
+You are also asked before an agent uses your saved passwords or the accounts
+you are signed in to, on its private desktop as on yours. Tell it to use one
+in the first place, as in "sign in to the wiki with my saved password", and it
+takes that as a yes for that one, this once. An agent you have allowed to use
+your desktop can use whatever is already open and signed in there without
+asking again. It asks before it opens anything else with your logins, such as
+a program started with your own profile.
+
+The Antigravity CLI asks in its own words, "Do you want to proceed?", with the
+name of Waldo's tool. Your yes there covers as much as it does elsewhere: the
+whole of your desktop, or all your saved passwords and accounts.
+
+Waldo goes by what the app answers. The Codex CLI and the Antigravity CLI
+answer yes for you when you run them with approvals bypassed, so there an
+agent can use your desktop without your seeing a question. An app that cannot
+show the question leaves the agent to ask you in the conversation.
+
+If you say no, or nobody is there to answer, the agent leaves those things
+alone and tells you what it could not do.
+
+To see what you have allowed for good, or to take it back:
+
+```sh
+waldo permission
+waldo permission live-desktop ask
+waldo permission accounts ask
+```
+
+The change holds from an agent's next request. An agent you told yes for this
+once can go on until you quit the app it runs in, unless you tell it to stop.
+
+Waldo holds agents to this for your desktop, and refuses their requests until
+there is a yes. For passwords and accounts it relies on the agent to say when
+it needs them.
+Neither is a defence against an agent that sets out to get round it.
+
+### Applications on a private desktop
 
 Applications on a private desktop start with a home directory of their own,
 so they start without your settings or logins unless a launch points them
@@ -233,7 +293,7 @@ waldo desktops
 The first prints your live desktop's state; the second lists the private
 desktops running beside it.
 
-[Using Waldo](docs/usage.md) is the reference for the four MCP tools, the
+[Using Waldo](docs/usage.md) is the reference for the MCP tools, the
 command-line client, image coordinates and what Waldo's results mean.
 
 ### Taking back control
@@ -269,6 +329,8 @@ installer's.
 
 ## Privacy and safety
 
+- An agent asks before it looks at or works on your live desktop, as
+  [Giving permission](#giving-permission) describes.
 - Screenshots, accessibility names and values, and clipboard contents that
   Waldo returns through MCP enter the agent's model conversation. Waldo has
   no redaction: anything visible on the observed output can be sent.

@@ -33,7 +33,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libxkbcommon-dev libxkbcommon-x11-0 libx11-data \
             systemd dbus-user-session at-spi2-core jq rsync wl-clipboard \
-            xvfb xauth xwayland python3-gi gir1.2-gtk-4.0 libgl1-mesa-dri \
+            xvfb xauth xwayland python3-gi gir1.2-gtk-4.0 \
+            python3-pyside6.qttest python3-pyside6.qtwidgets libgl1-mesa-dri \
             language-pack-gnome-fr-base \
             clang libudev-dev libgbm-dev libegl1-mesa-dev libwayland-dev libinput-dev \
             libdbus-1-dev libseat-dev libpango1.0-dev libdisplay-info-dev \

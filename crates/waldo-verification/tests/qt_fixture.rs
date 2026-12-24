@@ -3,6 +3,7 @@ use std::{path::Path, process::Command};
 use waldo_verification::PrivateRoot;
 
 #[test]
+#[ignore = "requires Python 3 with PySide6"]
 fn qt_entry_reports_each_button_transition_and_names_its_control() {
     let fixture_directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
     let root = PrivateRoot::create_scratch("qt-entry").unwrap();
@@ -17,14 +18,9 @@ import os
 import sys
 from pathlib import Path
 
-try:
-    from PySide6.QtCore import Qt
-    from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QApplication
-except ModuleNotFoundError as error:
-    if error.name != "PySide6":
-        raise
-    sys.exit(77)
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
 
 root = Path(sys.argv[1])
 sys.argv = ["interaction_qt.py", "--seed", "1",
@@ -68,10 +64,6 @@ finally:
         .arg(root.path())
         .output()
         .unwrap();
-    if output.status.code() == Some(77) {
-        eprintln!("Qt fixture test skipped: PySide6 is unavailable");
-        return;
-    }
     assert!(
         output.status.success(),
         "Qt fixture test exited with {}\n{}",
