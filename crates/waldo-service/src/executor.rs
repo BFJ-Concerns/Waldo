@@ -1471,6 +1471,87 @@ mod tests {
         assert!(observed.lock().unwrap().is_empty());
     }
 
+    /// The batch hands a window action a check to make once its wait for
+    /// Niri is over, and this executor has to pass it on. The wait is real: a
+    /// Niri socket whose accept queue is full until the test makes room.
+    #[test]
+    fn a_window_action_that_waited_for_niri_is_rechecked_before_it_is_sent() {
+        use nix::sys::socket::{Backlog, listen};
+        use std::{
+            os::unix::net::{UnixListener, UnixStream},
+            thread,
+            time::Duration,
+        };
+        use waldo_action::ActionExecutor;
+
+        let settings = waldo_settings::Settings::from_sources(
+            None,
+            std::iter::empty::<(std::ffi::OsString, std::ffi::OsString)>(),
+            None,
+        )
+        .unwrap();
+        let mut controller = waldo_controller::Controller::new(Duration::from_secs(30));
+        let connection = controller.connect();
+        let authority = controller
+            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
+            .unwrap();
+        let focus = waldo_protocol::Action::Window {
+            window_id: waldo_protocol::WindowId("17".into()),
+            operation: waldo_protocol::WindowOperation::Focus {},
+        };
+        let refusal = ActionExecutionFailure::not_executed(error());
+
+        // A busy machine can make room before the action has asked for a
+        // place, and it then has no wait to recheck after. Each round leaves
+        // it longer, within the second Niri is given to take a connection.
+        let waited = (0..4).any(|round| {
+            let directory =
+                nix::unistd::mkdtemp(&std::env::temp_dir().join("waldo-recheck-XXXXXX")).unwrap();
+            let socket = directory.join("niri.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            listen(&listener, Backlog::new(0).unwrap()).unwrap();
+            let queued = UnixStream::connect(&socket).unwrap();
+            let executor = super::DesktopActionExecutor::with_backends(
+                waldo_endpoints::DesktopEndpoints::new(Default::default(), socket, String::new()),
+                focused_on("17"),
+                None,
+                Arc::new(|| panic!("a window action needs no keyboard layout")),
+                &settings,
+                Err(error()),
+                Ok(TestKeyboard {
+                    observed: Default::default(),
+                    refusal: None,
+                    release_limitation: None,
+                }),
+                Ok(TestClipboard::default()),
+            )
+            .unwrap();
+            let rechecked = AtomicBool::new(false);
+            let result = thread::scope(|scope| {
+                scope.spawn(|| {
+                    thread::sleep(Duration::from_millis(50 << round));
+                    drop(queued);
+                    drop(listener.accept().unwrap());
+                });
+                executor.execute_with_recheck(
+                    &focus,
+                    &|| {
+                        rechecked.store(true, Ordering::Relaxed);
+                        Err(refusal.clone())
+                    },
+                    authority.cancellation(),
+                )
+            });
+            std::fs::remove_dir_all(directory).unwrap();
+            let rechecked = rechecked.into_inner();
+            if rechecked {
+                assert_eq!(result, Err(refusal.clone()));
+            }
+            rechecked
+        });
+        assert!(waited, "no window action was rechecked after its wait");
+    }
+
     #[test]
     fn a_paste_whose_window_lost_focus_sends_nothing() {
         use waldo_action::ActionExecutor;

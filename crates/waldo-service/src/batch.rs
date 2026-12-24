@@ -711,11 +711,15 @@ mod tests {
     fn window_and_workspace_operations_are_rechecked_against_the_desktop_at_dispatch() {
         /// Answers the batch's check before dispatch with the window and
         /// the workspace present, and every later inspection with both gone.
+        /// It lists windows only where they are asked for, as Niri's does.
         struct TargetsGo(AtomicUsize);
 
         impl SessionInspector for TargetsGo {
-            fn inspect(&self, _include_windows: bool) -> Result<NiriSnapshot, InspectionError> {
+            fn inspect(&self, include_windows: bool) -> Result<NiriSnapshot, InspectionError> {
                 let mut current = snapshot();
+                if !include_windows {
+                    current.windows.clear();
+                }
                 if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
                     current.workspaces = vec![waldo_protocol::WorkspaceState {
                         id: waldo_protocol::WorkspaceId::new(1),
@@ -783,6 +787,44 @@ mod tests {
                 "{action:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_clipboard_action_is_refused_once_focus_moves_while_the_batch_runs() {
+        /// Moves the focus to another window after the first action's check.
+        struct FocusMoves(AtomicUsize);
+
+        impl SessionInspector for FocusMoves {
+            fn inspect(&self, _include_windows: bool) -> Result<NiriSnapshot, InspectionError> {
+                let mut current = snapshot();
+                if self.0.fetch_add(1, Ordering::SeqCst) > 0 {
+                    current.focused_window = Some(WindowId("18".into()));
+                }
+                Ok(current)
+            }
+        }
+
+        let read = Action::ClipboardRead {
+            mime_type: "text/plain".into(),
+        };
+        let desktop = Arc::new(CountingExecutor::default());
+        let executor = BatchActionExecutor::new(
+            desktop.clone(),
+            Arc::new(FocusMoves(AtomicUsize::new(0))),
+            Arc::new(UnavailableCapturer),
+            None,
+            grounding(),
+            BTreeMap::new(),
+        );
+        let execution = execute_batch(&executor, &[read.clone(), read], &test_token());
+
+        assert_eq!(execution.receipts[0].status, ReceiptStatus::Executed);
+        assert_eq!(execution.receipts[1].status, ReceiptStatus::Failed);
+        assert_eq!(
+            execution.receipts[1].error.as_ref().map(|error| error.code),
+            Some(ErrorCode::FocusChanged)
+        );
+        assert_eq!(desktop.0.load(Ordering::Relaxed), 1);
     }
 
     #[test]
