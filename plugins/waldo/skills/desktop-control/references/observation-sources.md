@@ -85,8 +85,8 @@ A window can be observed on its own only where Query reports that window's
   `unsupported_capability`. Keep observing the output that contains the
   window. Focusing a window with a window action does not make it
   capturable.
-- A window on a workspace that its output does not show is refused with
-  `target_lost`, as is one that has closed. Observing the output does not
+- A capturable window on a workspace that its output does not show is refused
+  with `target_lost`, as is one that has closed. Observing the output does not
   show it either. Focus it with a window action, which shows its workspace,
   and then observe.
 - A capturable window that is shown and not focused is refused with

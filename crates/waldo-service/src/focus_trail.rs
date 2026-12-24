@@ -8,20 +8,23 @@
 //! window has shown that it handled that input: focus moved to another
 //! element, or the focused element's text, caret or selection changed. Where
 //! it shows nothing the text is refused, since the input may yet move focus
-//! to another field or open another window. A window that does not show its
-//! focus at all leaves the order of the input to rely on.
+//! to another field or open another window. The exception is a click that can
+//! do no more than place the caret in the field that has the focus already. A
+//! window that does not show its focus at all leaves the order of the input
+//! to rely on.
 
 use std::{
+    collections::BTreeSet,
     thread,
     time::{Duration, Instant},
 };
 
-use waldo_accessibility::{FocusView, FocusedElement};
+use waldo_accessibility::{FocusView, TextPlace};
 use waldo_action::{ActionExecution, ActionExecutionFailure};
 use waldo_controller::ExecutionToken;
 use waldo_protocol::{
     AccessibilityOperation, Action, ActionRoute, ElementHandle, ErrorCode, InputState,
-    LogicalPoint, ProtocolError,
+    LogicalPoint, PointerButton, ProtocolError,
 };
 
 /// How long a window may show nothing new before the input sent to it counts
@@ -52,6 +55,8 @@ pub(crate) struct FocusTrail {
     standing: Standing,
     /// Whether input was sent that text has to stay behind.
     input_sent: bool,
+    /// The keys the batch has pressed and not let go.
+    held: BTreeSet<String>,
 }
 
 #[derive(Debug)]
@@ -60,9 +65,7 @@ enum Standing {
     /// `view`, where that was read.
     Seen {
         view: Option<FocusView>,
-        /// Whether some of the input's effect may still be to come, so that
-        /// only focus on another element shows the next one's.
-        partial: bool,
+        owed: Owed,
     },
     Sent(Sent),
     /// The window does not show its focus.
@@ -71,11 +74,24 @@ enum Standing {
     Lost(ProtocolError),
 }
 
+/// What an input that was taken as handled may still do, which is then no
+/// sign of the input after it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Owed {
+    Nothing,
+    /// A click that may still place the caret.
+    Caret,
+    /// Typing whose last characters may still arrive.
+    Characters,
+}
+
 /// An input sent, and the focus just before it.
 #[derive(Debug)]
 struct Sent {
-    before: FocusView,
-    partial: bool,
+    /// `None` where the input's own receipt says that it was handled, which
+    /// leaves only where the focus then is to be seen.
+    before: Option<FocusView>,
+    owed: Owed,
     input: Input,
     /// The element a wait of the batch has since seen focused.
     awaited: Option<ElementHandle>,
@@ -85,8 +101,12 @@ struct Sent {
 enum Input {
     /// Text typed, of so many characters.
     Text(i32),
-    /// A pointer button pressed, at this point where it is known.
-    Press(Option<LogicalPoint>),
+    /// A click of the primary button with no key held, which in a text field
+    /// places the caret or selects, and does nothing else there.
+    Click {
+        at: Option<LogicalPoint>,
+        count: u8,
+    },
     Other,
 }
 
@@ -94,29 +114,43 @@ enum Input {
 enum Effect {
     None,
     /// Some effect, or a place the input leaves the focus in whenever it is
-    /// handled, but not that all of it has been.
-    Partial,
+    /// handled, with what it may still do.
+    Partial(Owed),
     Whole,
 }
 
 impl Input {
     /// The input `action` is, where it can move the focus or change what
     /// the focused element holds. A press does what its release completes,
-    /// so the release is no input of its own; nor is a modifier, which does
-    /// nothing until another key is pressed with it.
-    fn of(action: &Action, pointer: Option<LogicalPoint>) -> Option<Self> {
+    /// so the release is no input of its own; nor are modifiers alone, which
+    /// do nothing until another key is pressed with them.
+    fn of(action: &Action, pointer: Option<LogicalPoint>, key_held: bool) -> Option<Self> {
+        let primary = |button: &PointerButton, at, count| {
+            Some(if *button == PointerButton::Primary && !key_held {
+                Self::Click { at, count }
+            } else {
+                Self::Other
+            })
+        };
         match action {
-            Action::PointerClick { position, .. } => Some(Self::Press(Some(*position))),
-            Action::PointerDrag { .. } => Some(Self::Other),
+            Action::PointerClick {
+                position,
+                button,
+                count,
+            } => primary(button, Some(*position), *count),
             Action::PointerButton {
+                button,
                 state: InputState::Pressed,
-                ..
-            } => Some(Self::Press(pointer)),
+            } => primary(button, pointer, 1),
+            Action::PointerDrag { .. } => Some(Self::Other),
             Action::Key {
                 key,
                 state: InputState::Pressed,
             } => (!waldo_virtual_keyboard::is_modifier(key)).then_some(Self::Other),
-            Action::KeyChord { .. } => Some(Self::Other),
+            Action::KeyChord { keys } => (!keys
+                .iter()
+                .all(|key| waldo_virtual_keyboard::is_modifier(key)))
+            .then_some(Self::Other),
             Action::Text { text, .. } => Some(Self::Text(
                 i32::try_from(text.chars().count()).unwrap_or(i32::MAX),
             )),
@@ -134,9 +168,10 @@ impl FocusTrail {
             texts,
             standing: Standing::Seen {
                 view: None,
-                partial: false,
+                owed: Owed::Nothing,
             },
             input_sent: false,
+            held: BTreeSet::new(),
         }
     }
 
@@ -156,7 +191,7 @@ impl FocusTrail {
         cancellation: &ExecutionToken,
     ) -> Result<(), ActionExecutionFailure> {
         let is_text = matches!(action, Action::Text { .. });
-        if Input::of(action, None).is_none() || self.texts == 0 {
+        if Input::of(action, None, false).is_none() || self.texts == 0 {
             return Ok(());
         }
         self.texts -= usize::from(is_text);
@@ -178,7 +213,7 @@ impl FocusTrail {
                 Ok(FocusView::Unseen(_)) => Standing::Unseen,
                 Ok(view) => Standing::Seen {
                     view: Some(view),
-                    partial: false,
+                    owed: Owed::Nothing,
                 },
                 Err(error) if error.code == ErrorCode::Cancelled => {
                     return Err(ActionExecutionFailure::not_executed(error));
@@ -213,7 +248,13 @@ impl FocusTrail {
             }
             return;
         }
-        let Some(input) = Input::of(action, pointer) else {
+        if let Action::Key { key, state } = action {
+            match state {
+                InputState::Pressed => self.held.insert(key.clone()),
+                InputState::Released => self.held.remove(key),
+            };
+        }
+        let Some(input) = Input::of(action, pointer, !self.held.is_empty()) else {
             return;
         };
         // The receipt of these says that the application was seen to do it.
@@ -229,18 +270,21 @@ impl FocusTrail {
         if !confirmed {
             self.input_sent = true;
         }
-        if let Standing::Seen { view, partial } = &mut self.standing {
-            let before = view.take();
-            let partial = std::mem::take(partial);
-            if !confirmed && let Some(before) = before {
-                self.standing = Standing::Sent(Sent {
-                    before,
-                    partial,
-                    input,
-                    awaited: None,
-                });
-            }
-        }
+        let Standing::Seen { view, owed } = &mut self.standing else {
+            return;
+        };
+        let (before, owed) = (view.take(), *owed);
+        let before = if confirmed { None } else { before };
+        self.standing = if before.is_some() || (confirmed && self.input_sent) {
+            Standing::Sent(Sent {
+                before,
+                owed,
+                input,
+                awaited: None,
+            })
+        } else {
+            Standing::Seen { view: None, owed }
+        };
     }
 }
 
@@ -254,10 +298,7 @@ fn settle(
 ) -> Result<Standing, ActionExecutionFailure> {
     let limit = Instant::now() + WATCH_LIMIT;
     let mut last = (sent.before.clone(), Instant::now());
-    let mut known = match &sent.before {
-        FocusView::On(element) => Some(element.handle.clone()),
-        _ => None,
-    };
+    let mut known = sent.before.as_ref().and_then(focused_handle);
     loop {
         if cancellation.is_cancelled() {
             return Err(ActionExecutionFailure::not_executed(
@@ -275,40 +316,47 @@ fn settle(
                 unanswered(&error)
             })
         })?;
-        if matches!(view, FocusView::Unseen(_)) {
+        let unseen = matches!(view, FocusView::Unseen(_));
+        // The element last seen with the focus has lost it, so the input was
+        // handled, and moved the focus to where the window does not show it.
+        if unseen && known.is_some() {
             return Ok(Standing::Unseen);
         }
         let now = Instant::now();
-        if last.0 != view {
-            last = (view.clone(), now);
+        if !unseen && last.0.as_ref() != Some(&view) {
+            last = (Some(view.clone()), now);
         }
         let unchanged = now.duration_since(last.1);
         let out_of_time = unchanged >= SHOWN_DEADLINE || now >= limit;
         let effect = sent.effect(&view, sight)?;
         let usable = !for_text || sent.takes_text(&view);
-        let partial = match effect {
-            Effect::Whole => false,
-            Effect::Partial => true,
+        let (steady, owed) = match effect {
+            Effect::Whole => (true, sent.owed_after_all()),
+            Effect::Partial(owed) => (unchanged >= STEADY, owed),
             Effect::None if out_of_time => return Err(not_shown(NOT_SHOWN)),
             Effect::None => {
                 thread::sleep(POLL);
                 continue;
             }
         };
-        if usable && (!partial || unchanged >= STEADY || out_of_time) {
+        if usable && (steady || out_of_time) {
             return Ok(Standing::Seen {
                 view: Some(view),
-                partial,
+                owed,
             });
         }
         if out_of_time {
             return Err(not_shown(TAKES_NO_TEXT));
         }
-        known = match &view {
-            FocusView::On(element) => Some(element.handle.clone()),
-            _ => None,
-        };
+        known = focused_handle(&view);
         thread::sleep(POLL);
+    }
+}
+
+fn focused_handle(view: &FocusView) -> Option<ElementHandle> {
+    match view {
+        FocusView::On(element) => Some(element.handle.clone()),
+        FocusView::Nowhere | FocusView::Unseen(_) => None,
     }
 }
 
@@ -342,38 +390,74 @@ impl Sent {
         element.takes_text || self.awaited.as_ref() == Some(&element.handle)
     }
 
+    /// What may still come of the input before this one, once all of this
+    /// one's effect was seen: nothing, as the application comes to them in
+    /// order, unless this one went past it, by accessibility.
+    fn owed_after_all(&self) -> Owed {
+        if self.before.is_none() {
+            self.owed
+        } else {
+            Owed::Nothing
+        }
+    }
+
     /// What `view`, read since, shows of the input.
     fn effect(
         &self,
         view: &FocusView,
         sight: &dyn FocusSight,
     ) -> Result<Effect, ActionExecutionFailure> {
-        let (FocusView::On(before), FocusView::On(now)) = (&self.before, view) else {
-            return Ok(if self.before == *view {
-                Effect::None
-            } else {
-                Effect::Whole
-            });
+        if matches!(view, FocusView::Unseen(_)) {
+            return Ok(Effect::None);
+        }
+        let Some(before) = &self.before else {
+            return Ok(Effect::Whole);
+        };
+        let (before, now) = match (before, view) {
+            (FocusView::On(before), FocusView::On(now)) => (before, now),
+            // On its way from one element to another it is on neither.
+            (FocusView::On(_), _) => return Ok(Effect::Partial(Owed::Nothing)),
+            (before, view) if before == view => return Ok(Effect::None),
+            _ => return Ok(Effect::Whole),
         };
         // The agent named the element its text is for, and it has the focus.
         if before.handle != now.handle || self.awaited.as_ref() == Some(&now.handle) {
             return Ok(Effect::Whole);
         }
-        let changed = before.place != now.place;
+        let (Some(from), Some(to)) = (before.place, now.place) else {
+            return Ok(if before.place == now.place {
+                Effect::None
+            } else {
+                Effect::Partial(Owed::Nothing)
+            });
+        };
+        let own_change = from != to
+            && match self.owed {
+                Owed::Nothing => true,
+                Owed::Caret => to.selection.0 != to.selection.1 || to.characters != from.characters,
+                // Typing only adds, once the first of it replaced what was
+                // selected.
+                Owed::Characters => to.characters < from.characters,
+            };
         Ok(match self.input {
-            Input::Text(characters) if self.holds_typed(before, now, characters) => Effect::Whole,
-            Input::Text(_) if changed => Effect::Partial,
-            _ if changed && !self.partial => Effect::Whole,
-            Input::Press(Some(point)) => {
+            Input::Text(typed) if self.holds_typed(from, to, typed) => Effect::Whole,
+            Input::Text(_) if from != to => Effect::Partial(Owed::Characters),
+            Input::Text(_) => Effect::None,
+            _ if own_change => Effect::Whole,
+            Input::Click {
+                at: Some(at),
+                count,
+            } if to.characters == 0 || count == 1 => {
                 let under = sight
-                    .under(&now.handle, point)
+                    .under(&now.handle, at)
                     .map_err(ActionExecutionFailure::not_executed)?;
-                match now.place {
-                    // Nothing in an empty field shows a press there, which
-                    // leaves the focus where it is whenever it is handled.
-                    Some(place) if under && place.characters == 0 => Effect::Whole,
-                    _ if under => Effect::Partial,
-                    _ => Effect::None,
+                // Such a click leaves the focus where it is whenever it is
+                // handled, and may have shown all there is to show: nothing in
+                // an empty field, and nothing where the caret was there before.
+                match (under, to.characters) {
+                    (false, _) => Effect::None,
+                    (true, 0) => Effect::Whole,
+                    (true, _) => Effect::Partial(Owed::Caret),
                 }
             }
             _ => Effect::None,
@@ -381,13 +465,14 @@ impl Sent {
     }
 
     /// Whether the element holds as many characters more as were typed, less
-    /// those the typing replaced.
-    fn holds_typed(&self, before: &FocusedElement, now: &FocusedElement, typed: i32) -> bool {
-        let (Some(before), Some(now)) = (before.place, now.place) else {
-            return false;
-        };
+    /// those the typing replaced. Where it replaced as many as it typed, only
+    /// the selection's end tells the two apart.
+    fn holds_typed(&self, before: TextPlace, now: TextPlace, typed: i32) -> bool {
         let (start, end) = before.selection;
-        !self.partial && now.characters == before.characters - (end - start) + typed
+        self.owed != Owed::Characters
+            && now != before
+            && now.selection.0 == now.selection.1
+            && now.characters == before.characters - (end - start) + typed
     }
 }
 
@@ -395,9 +480,9 @@ impl Sent {
 mod tests {
     use std::cell::{Cell, RefCell};
 
-    use waldo_accessibility::TextPlace;
+    use waldo_accessibility::FocusedElement;
     use waldo_controller::Controller;
-    use waldo_protocol::{PointerButton, Predicate, TextRoutePreference};
+    use waldo_protocol::{Predicate, TextRoutePreference};
 
     use super::*;
 
@@ -498,29 +583,36 @@ mod tests {
     /// Runs `actions` as a batch sends them, by the keyboard or the pointer;
     /// the refusal that stopped it, with the place of the action refused.
     fn run(sight: &Shows, actions: &[Action]) -> Result<FocusTrail, (usize, ErrorCode)> {
-        let mut controller = Controller::new(Duration::from_secs(30));
-        let connection = controller.connect();
-        let authority = controller
-            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
-            .unwrap();
         let texts = actions
             .iter()
             .filter(|action| matches!(action, Action::Text { .. }))
             .count();
         let mut trail = FocusTrail::new(texts);
         for (index, action) in actions.iter().enumerate() {
-            trail
-                .before(action, sight, authority.cancellation())
-                .map_err(|failure| {
-                    assert!(matches!(
-                        failure,
-                        ActionExecutionFailure::NotExecuted { .. }
-                    ));
-                    (index, failure.error().code)
-                })?;
-            trail.after(action, &ActionRoute::VirtualKeyboard.into(), None);
+            send(&mut trail, sight, action).map_err(|code| (index, code))?;
         }
         Ok(trail)
+    }
+
+    /// Sends `action` as the next of the batch `trail` follows, or says why
+    /// it was refused.
+    fn send(trail: &mut FocusTrail, sight: &Shows, action: &Action) -> Result<(), ErrorCode> {
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let connection = controller.connect();
+        let authority = controller
+            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
+            .unwrap();
+        trail
+            .before(action, sight, authority.cancellation())
+            .map_err(|failure| {
+                assert!(matches!(
+                    failure,
+                    ActionExecutionFailure::NotExecuted { .. }
+                ));
+                failure.error().code
+            })?;
+        trail.after(action, &ActionRoute::VirtualKeyboard.into(), None);
+        Ok(())
     }
 
     #[test]
@@ -538,17 +630,24 @@ mod tests {
 
     #[test]
     fn text_is_refused_where_the_input_before_it_shows_no_effect() {
-        for (actions, refused) in [
-            (vec![chord(&["ctrl", "n"]), text("note")], 1),
-            // A later input's effect does not stand in for an earlier one's.
-            (vec![chord(&["ctrl", "n"]), chord(&["tab"]), text("x")], 2),
-        ] {
-            let sight = Shows::new([field("name", 5)]);
-            assert_eq!(
-                run(&sight, &actions).unwrap_err(),
-                (refused, ErrorCode::WaitFailed)
-            );
-        }
+        let sight = Shows::new([field("name", 5)]);
+        assert_eq!(
+            run(&sight, &[chord(&["ctrl", "n"]), text("note")]).unwrap_err(),
+            (1, ErrorCode::WaitFailed)
+        );
+    }
+
+    #[test]
+    fn a_later_inputs_effect_does_not_stand_in_for_an_earlier_ones() {
+        let mut trail = FocusTrail::new(1);
+        let unmoved = Shows::new([field("name", 5)]);
+        send(&mut trail, &unmoved, &chord(&["ctrl", "n"])).unwrap();
+        send(&mut trail, &unmoved, &chord(&["tab"])).unwrap();
+        let moved = Shows::new([field("password", 0)]);
+        assert_eq!(
+            send(&mut trail, &moved, &text("x")).unwrap_err(),
+            ErrorCode::WaitFailed
+        );
     }
 
     #[test]
@@ -571,6 +670,118 @@ mod tests {
         let elsewhere = Shows::new([field("name", 0)]);
         assert_eq!(
             run(&elsewhere, &[click(), text("alice")]).unwrap_err(),
+            (1, ErrorCode::WaitFailed)
+        );
+    }
+
+    #[test]
+    fn only_a_click_that_can_do_no_more_than_place_the_caret_passes_unseen() {
+        let click_with = |button, count| Action::PointerClick {
+            position: LogicalPoint { x: 1.0, y: 1.0 },
+            button,
+            count,
+        };
+        let hold = Action::Key {
+            key: "ctrl".into(),
+            state: InputState::Pressed,
+        };
+        let plain = click_with(PointerButton::Primary, 1);
+        let on_name = |actions: &[Action]| {
+            let mut sight = Shows::new([field("name", 5)]);
+            sight.under = Some("name");
+            run(&sight, actions)
+        };
+        on_name(&[plain.clone(), text("x")]).unwrap();
+        for actions in [
+            vec![click_with(PointerButton::Secondary, 1), text("x")],
+            vec![click_with(PointerButton::Primary, 2), text("x")],
+            vec![hold, plain.clone(), text("x")],
+        ] {
+            let last = actions.len() - 1;
+            assert_eq!(
+                on_name(&actions).unwrap_err(),
+                (last, ErrorCode::WaitFailed),
+                "{actions:?}"
+            );
+        }
+
+        // The caret the click may still place is no sign of a key after it,
+        // and a selection is.
+        let unmoved = vec![field("name", 5); 30];
+        for (after, handled) in [
+            (element("name", true, 5, 5), true),
+            (
+                FocusView::On(FocusedElement {
+                    handle: ElementHandle("name".into()),
+                    takes_text: true,
+                    place: Some(TextPlace {
+                        characters: 5,
+                        caret: 2,
+                        selection: (2, 2),
+                    }),
+                }),
+                false,
+            ),
+        ] {
+            let mut sight = Shows::new(unmoved.iter().cloned().chain([after]));
+            sight.under = Some("name");
+            let actions = [plain.clone(), chord(&["ctrl", "a"]), text("x")];
+            assert_eq!(run(&sight, &actions).is_ok(), handled);
+        }
+    }
+
+    #[test]
+    fn typing_over_as_many_characters_is_seen_by_the_selection_it_ends() {
+        let selected = element("name", true, 5, 5);
+        let actions = [text("carol"), chord(&["ctrl", "n"]), text("x")];
+        // The first of the typing arrives while the chord is still to come.
+        let mut views = vec![selected; 4];
+        views.extend([field("name", 1), field("name", 5)]);
+        let sight = Shows::new(views);
+        assert_eq!(
+            run(&sight, &actions).unwrap_err(),
+            (2, ErrorCode::WaitFailed)
+        );
+    }
+
+    #[test]
+    fn text_after_a_confirmed_focus_behind_input_goes_only_to_what_takes_text() {
+        let focus = Action::Accessibility {
+            element: ElementHandle("open".into()),
+            operation: AccessibilityOperation::Focus {},
+        };
+        let actions = [chord(&["tab"]), focus.clone(), text("secret")];
+        let button = element("open", false, 0, 0);
+        let tabbed = [field("name", 5), field("password", 0)];
+        let onto = |view: &FocusView| Shows::new(tabbed.iter().chain([view]).cloned());
+        assert_eq!(
+            run(&onto(&button), &actions).unwrap_err(),
+            (2, ErrorCode::WaitFailed)
+        );
+        run(&onto(&field("note", 3)), &actions).unwrap();
+        let waited = [
+            chord(&["tab"]),
+            focus,
+            wait_for_focus("open"),
+            text("secret"),
+        ];
+        run(&onto(&button), &waited).unwrap();
+    }
+
+    #[test]
+    fn a_window_that_stops_showing_its_focus_has_shown_only_a_field_left() {
+        let unseen = || FocusView::Unseen("not searched whole".into());
+        run(
+            &Shows::new([field("name", 5), unseen()]),
+            &[chord(&["tab"]), text("x")],
+        )
+        .unwrap();
+        assert_eq!(
+            run(
+                &Shows::new([FocusView::Nowhere, unseen()]),
+                &[chord(&["tab"]), text("x")]
+            )
+            .unwrap_err(),
             (1, ErrorCode::WaitFailed)
         );
     }
@@ -643,8 +854,9 @@ mod tests {
             key: "shift".into(),
             state: InputState::Pressed,
         };
-        let trail = run(&sight, &[hold]).unwrap();
-        assert!(!trail.input_sent());
+        let modifiers = [hold, chord(&["shift", "ctrl"])];
+        assert!(!run(&sight, &modifiers).unwrap().input_sent());
+        run(&sight, &[&modifiers[..], &[text("alice")]].concat()).unwrap();
         assert_eq!(sight.looks.get(), 0);
     }
 }

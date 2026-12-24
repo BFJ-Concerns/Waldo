@@ -966,20 +966,26 @@ however slow the application: click the first field, enter text, press Tab,
 enter text, press Return.
 
 The window shows that it handled an input when the focus moves to another
-element, or the focused element's length, caret or selection changes. A click
-in an empty field that already has the focus needs no other sign where Waldo
-can tell where the field is on the screen, which it cannot in a tiled window
-smaller than its output. Pointer movement, scrolling, releases and modifier
-keys on their own are not waited for. An accessibility action that sets the
-focus or a field's text is confirmed by its own receipt.
+element, or the focused element's length, caret or selection changes. Pointer
+movement, scrolling, releases and modifier keys on their own are not waited
+for. An accessibility action that sets the focus or a field's text is confirmed
+by its own receipt.
+
+There is one exception. A click in the field that already has the focus can
+leave everything as it was, so text may follow it with nothing shown: at once
+where the field is empty, and after half a second where it holds text. This
+holds only for the primary button with no key held in the same batch, only for a
+single click where the field holds text, and only where Waldo can tell that the
+field is under the click, which it cannot in a tiled window smaller than its
+output. Any other click with nothing to show has the text after it refused, as
+it may open a menu or another window.
 
 The text is refused, and nothing of it entered, where:
 
 - **the window shows nothing for two seconds**, or the focus ends on
-  something that takes no text: `wait_failed`. The input may still be about
-  to move the focus. It may also have had nothing to change, as `ctrl+a` has
-  in an empty field, or a click there where the field has the focus and Waldo
-  cannot tell where it is;
+  something that takes no text, or on nothing: `wait_failed`. The input may
+  still be about to move the focus. It may also have had nothing to change, as
+  `ctrl+a` has in an empty field;
 - **another window has the focus**, as where the input opened a dialog:
   `focus_changed`;
 - **the application does not answer** its accessibility bus:

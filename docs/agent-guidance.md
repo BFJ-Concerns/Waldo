@@ -697,17 +697,21 @@ put back:
   text, the text is refused with `wait_failed` and none of it is entered:
   the agent looks at the returned picture and sends the text as the first
   action of the next batch. An input with nothing to change is refused the
-  same way, so the agent leaves out a `ctrl+a` in an empty field, and a click
-  in an empty field that already has the focus, or puts a wait for the
-  field's `focused` state after it. It uses that wait too before text for a
-  canvas or anything else that is no text field. The
+  same way, so the agent leaves out a `ctrl+a` in an empty field, or puts a
+  wait for the field's `focused` state after it. The one exception is a click
+  with the primary button in the field that already has the focus: text follows
+  it though nothing changed, unless Waldo cannot tell that the field is under
+  the click, as in a tiled window smaller than its output. The agent uses the
+  wait too before text for a canvas or anything else that is no text field. The
   `accessibility` route is refused after other input, since it could
   overtake it.
 - **Text after input that opens a window.** Text after a click or a key that
   opened another window is refused with `focus_changed`. A window that lists
-  no focused element gives Waldo nothing to wait for, so its text follows the
-  input at once: right for moving between fields, but a dialog that opens
-  later than the text was sent does not receive it. The agent sends a click
+  no elements, or too many to reach the focused one, gives Waldo nothing to
+  wait for, so its text follows the input at once: right for moving between
+  fields, but a dialog that opens later than the text was sent does not receive
+  it. A window that lists its elements with the focus on none of them has the
+  text refused with `wait_failed`. The agent sends a click
   or key that may open a window in a batch of its own, and the text in the
   next, once the picture shows where the focus is.
 - **What a text receipt means.** A receipt that is `executed` or

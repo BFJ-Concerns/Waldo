@@ -55,7 +55,8 @@ One batch can fill in a form: click the first field, text, `tab`, text,
 `Return`. Text that follows a click, a drag, a key, a chord, earlier typed
 text or an accessibility action is held until the window shows that it
 handled that input: the focus moved to another element, or the focused
-element's length, caret or selection changed. It is then typed or pasted
+element's length, caret or selection changed, or the input was a primary click
+in the field that already had the focus. It is then typed or pasted
 behind the input, and so goes where the input led. Pointer movements,
 scrolls, releases and modifier keys pressed alone are not waited for, nor
 are the accessibility operations `focus` and `set_text`, which their own
@@ -91,8 +92,8 @@ Two kinds of input need planning for:
   own, and the text in the next, once the picture shows where the focus is.
   Waldo cannot always hold the text back for the new window. An input can
   change the field first and open the window after, as `Return` can. And in
-  a window that lists no focused element there is nothing to wait for, so
-  text follows the input at once: it reaches the field the input moved to,
+  a window that lists no elements, or too many to reach the focused one,
+  there is nothing to wait for, so text follows the input at once: it reaches the field the input moved to,
   but not a window that opens later.
 
 Text sent this way is mostly typed, and its `executed` then says only that
