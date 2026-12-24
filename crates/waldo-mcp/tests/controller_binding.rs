@@ -991,7 +991,7 @@ async fn stdio_decode_errors_do_not_repeat_client_values() {
 }
 
 /// Hands out private desktops that run nothing, each with the fixed
-/// output and frame.
+/// output and frame, and input that works.
 struct FakeDesktops;
 
 impl waldo_service::PrivateDesktopHost for FakeDesktops {
@@ -1005,7 +1005,7 @@ impl waldo_service::PrivateDesktopHost for FakeDesktops {
 
     fn stand_up(&self) -> Result<waldo_service::StoodUpDesktop, ProtocolError> {
         Ok(waldo_service::StoodUpDesktop {
-            backends: fixed_backends(),
+            backends: WatchedDesktop::default().backends(),
             running: Box::new(NothingRunning),
         })
     }
@@ -2427,6 +2427,18 @@ impl AskingSession {
     }
 }
 
+/// Checks that an Act was let through and did all it was asked: a batch whose
+/// input failed is a result of the same type.
+fn assert_pressed(result: &Value) {
+    assert_eq!(result["structuredContent"]["type"], "acted", "{result}");
+    assert!(result.get("isError").is_none(), "{result}");
+    let receipts = result["structuredContent"]["result"]["receipts"]
+        .as_array()
+        .unwrap();
+    assert_eq!(receipts.len(), 1, "{result}");
+    assert_eq!(receipts[0]["status"], "executed", "{result}");
+}
+
 /// Whether an answer is a result of this type and no failure. A JSON-RPC error
 /// has no result, and so no `isError` either.
 fn served(answer: &Value, result: &str) -> bool {
@@ -2479,7 +2491,7 @@ async fn the_live_desktop_is_left_alone_until_the_person_has_said_yes() {
         .await;
     assert_eq!(observed["content"][1]["type"], "image", "{observed}");
     let acted = session.press(&observed).await;
-    assert_eq!(acted["structuredContent"]["type"], "acted", "{acted}");
+    assert_pressed(&acted);
 
     let before = live.touched();
     for desktop in [
@@ -2507,7 +2519,7 @@ async fn the_live_desktop_is_left_alone_until_the_person_has_said_yes() {
     let seen = session.observe(json!({"type": "live"})).await;
     assert_eq!(seen["content"][1]["type"], "image", "{seen}");
     let acted = session.press(&seen).await;
-    assert_eq!(acted["structuredContent"]["type"], "acted", "{acted}");
+    assert_pressed(&acted);
 
     // Taken back, it holds for what the agent has already seen as well.
     assert_eq!(
@@ -2728,14 +2740,13 @@ impl QuestionedClient {
     }
 }
 
-/// How often a controller inspects the live desktop as it starts, to learn
-/// what the desktop can do. No connection has it looked at again.
-const INSPECTED_AT_START: usize = 1;
-
 /// A controller on a watched live desktop, for the length of a test.
 struct WatchedController {
     path: PathBuf,
     live: WatchedDesktop,
+    /// How often the controller had looked at the live desktop once it was
+    /// up, to learn what the desktop can do.
+    touched_at_start: usize,
     shutdown: oneshot::Sender<()>,
     task: tokio::task::JoinHandle<Result<(), waldo_service::ServiceError>>,
 }
@@ -2751,6 +2762,7 @@ impl WatchedController {
             Arc::new(FakeDesktops),
         )
         .unwrap();
+        let touched_at_start = live.touched();
         let (shutdown, shut_down) = oneshot::channel();
         let task = tokio::spawn(service.run_until(async {
             let _ = shut_down.await;
@@ -2758,6 +2770,7 @@ impl WatchedController {
         Self {
             path,
             live,
+            touched_at_start,
             shutdown,
             task,
         }
@@ -2810,7 +2823,7 @@ async fn a_live_request_has_the_app_ask_and_an_empty_acceptance_is_a_yes_for_thi
     );
     assert_eq!(
         controller.live.touched(),
-        INSPECTED_AT_START,
+        controller.touched_at_start,
         "it was looked at unasked"
     );
     client.reply(question, json!({"action": "accept"})).await;
@@ -2885,7 +2898,7 @@ async fn a_no_or_no_answer_in_the_app_leaves_the_live_desktop_alone() {
     assert_eq!(stands["live_desktop"], "declined");
     assert_eq!(
         controller.live.touched(),
-        INSPECTED_AT_START,
+        controller.touched_at_start,
         "it was looked at"
     );
 
@@ -3077,7 +3090,7 @@ async fn under_2026_07_28_the_question_comes_as_the_result_and_the_call_made_aga
     assert!(needs_permission(&refused), "asked again after a no");
     assert_eq!(
         controller.live.touched(),
-        INSPECTED_AT_START,
+        controller.touched_at_start,
         "it was looked at"
     );
 
