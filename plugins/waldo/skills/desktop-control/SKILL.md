@@ -42,26 +42,32 @@ Two things are the operator's to allow, for this once or always:
 
 - **Their live desktop**: looking at it, even with a Query, working on it,
   or launching a program onto it. A yes covers everything open there,
-  signed-in windows included. Just send the request: where no yes stands,
-  their app asks them while it waits.
+  signed-in windows included.
 - **Their accounts**, on either kind of desktop: using their saved passwords,
-  their own application profile or logins, or signing in as them.
+  their own application profiles or logins, or signing in as them.
 
-Waldo cannot see you launch onto the live desktop from the shell, or use
-their accounts. Before either, call `permission` with
-`{"needed":["live_desktop"]}`, `{"needed":["accounts"]}` or both in one list,
-and go ahead only on `permitted`. The app's question cannot say what you want
-it for: where that is not plain, tell them first.
+Where no yes stands, their app asks them. For the live desktop, just send the
+request, and it waits for their answer. Waldo cannot see what you do from the
+shell or with their accounts, so call `permission` first and go ahead only on
+`permitted`: `{"needed":["live_desktop"]}` before you launch a program onto
+the live desktop or run the `waldo` command on it, `{"needed":["accounts"]}`
+before you use their accounts, or both in one list. `waldo permission` is
+the operator's own command: never give yourself a yes with it.
+
+Some apps' question names only the tool. So before the request or call that
+will have them asked, say in the conversation what you want it for and what
+a yes covers: their whole desktop with everything open there, or all their
+saved passwords and accounts. Do not wait for a reply, since the app asks.
 
 A request of theirs that itself puts the work on their live desktop is a yes
-for this once: record `{"live_desktop":"once"}` before you start there. One
-that itself tells you to use a password, profile or login of theirs is a yes
-for that alone: go ahead, with no call.
+for this once: record `{"live_desktop":"once"}` before you start there. A yes
+to one named password, profile or login, in their request or in answer to
+you, is for that alone: go ahead, with no call.
 
 After a no or an unanswered question, leave it alone, do what you can without
 it, say what you could not do and why, and do not ask again. Read
 `references/asking-permission.md` when told the app cannot ask, when they say
-always or take a yes back, and when a yes you had is gone.
+always, take a yes back or tell you to stop, and when a yes you had is gone.
 
 ## Naming the desktop
 
@@ -72,14 +78,12 @@ desktop.
 - `{"type":"private"}` starts your private desktop. Send it once, in the Query
   that opens the task, and keep the `desktop_id` in its result, which names
   the desktop from then on. Do not send `private` again while that desktop
-  serves you: depending on how your client connects to Waldo, it reaches the
-  same desktop or starts another, empty one.
+  serves you: it can start another, empty one.
 - `{"type":"existing","desktop_id":"rampant-badger"}` is a desktop by its
   `desktop_id`: your private desktop in every request after the one that
-  started it, and a desktop the operator points you to. It never starts one,
-  and `unknown_desktop` means Waldo serves no desktop of that code: the
-  desktop has ended (*When your private desktop ends*), or the code is not
-  the one it was given.
+  started it, and a desktop the operator points you to. It never starts one:
+  `unknown_desktop` means the desktop has ended or the code is not the one it
+  was given.
 - `{"type":"live"}` is the operator's live desktop.
 
 Act names no desktop: a batch runs on the desktop its observation was taken
@@ -89,27 +93,18 @@ the desktop that reported them and mean nothing on another.
 ### When your private desktop cannot serve the task
 
 A request naming `private` can fail, and its error says why. A private
-desktop that is running can still lack something the task needs: X11, for a
-program that has no Wayland support, or the operator's settings and logins.
-
-In either case read `references/private-desktop-cannot-serve.md` before you
-turn to the live desktop or their accounts.
+desktop that is running can still lack X11, for a program with no Wayland
+support, or the operator's settings and logins. In either case read
+`references/private-desktop-cannot-serve.md` before you turn to the live
+desktop or their accounts.
 
 ### When your private desktop ends
 
-A private desktop can end while the task still needs it: its compositor can
-stop, the operator can end it, or Waldo ends it after a long time unused.
-Everything launched in it ends with it. You find out in one of two ways:
-
-- **A refusal.** A request naming the desktop by its `desktop_id` answers
-  `unknown_desktop`, or one sent just as the compositor stops fails with a
-  retryable `backend_failure`: repeat that one.
-- **A stale Act.** An Act names no desktop, so it fails as ordinary
-  staleness does, with `stale_observation`; when the Observe you send next
-  answers `unknown_desktop`, the desktop has ended rather than changed.
-
-On either sign, read `references/private-desktop-ended.md` before your next
-request. Whatever it leads to, the task does not move to the live desktop,
+A private desktop can end while the task still needs it, with everything
+launched in it. The sign is `unknown_desktop` from a request naming its
+`desktop_id`. An Act, which names no desktop, only fails as stale, and the
+Observe after it gives the sign. Read `references/private-desktop-ended.md`
+then, before your next request. Whatever it leads to, the task does not move to the live desktop,
 and an act that would happen a second time if repeated — a form submitted,
 a message sent, an order placed — is not sent again on a guess when the
 desktop ended before anything showed whether it took effect.
@@ -126,6 +121,10 @@ desktop ended before anything showed whether it took effect.
    starts empty.
 3. Observe the relevant output:
    `{"source":{"type":"output","output_id":"DP-1"},"include_accessibility":true,"desktop":{"type":"existing","desktop_id":"rampant-badger"}}`.
+   Where something in a picture is too small or unclear to read with
+   certainty, or your client saved the picture to a file instead of showing
+   it, Observe a region around the part that matters rather than guess or
+   repeat the whole output.
    Read `references/observation-sources.md` before observing a region of an
    output or a single window, or continuing from an earlier observation.
    Accessibility element handles exist only in an observation taken with
@@ -133,14 +132,22 @@ desktop ended before anything showed whether it took effect.
    how to read and use them. The returned observation identifier,
    geometry, focus, target identity and image are one grounding record, and it
    belongs to the connection that requested it.
-   - Images are already oriented to the logical desktop: `coordinates.transform`
-     was applied before encoding, so do not rotate or reflect coordinates
-     again. `source_pixels` is the capture size; `model_image_pixels` is the
-     delivered image size. Before any absolute pointer action, map a point in
-     the image you received into `logical_bounds` by its fraction of that
-     image: `logical_x = origin.x + width * image_x / image_width`, likewise
-     for y, where `image_width` is `model_image_pixels.width` unless the image
-     reached you resized, in which case use its received width. Apply no
+   - An observation's picture, an Act result's included, arrives as one image
+     or, where your client shows only small ones, as several parts, each
+     after a line such as `Part 2 of 4:` that gives the part's own
+     `logical_bounds` and `image_pixels`. The parts are one observation:
+     look at them all before concluding that something is absent, expect
+     what an edge cuts to continue in the adjoining part, and cite its one
+     identifier whichever parts your points are in.
+   - Images already have `coordinates.transform` applied, so do not rotate or
+     reflect coordinates again. Before any absolute pointer action, map a
+     point by its fraction of the image it is in:
+     `logical_x = origin.x + width * image_x / image_width`, likewise for y.
+     For a picture in one image, `origin` and `width` are from the
+     observation's `logical_bounds`, and `image_width` is
+     `model_image_pixels.width`. For a part, take all three from the line
+     before it: the whole picture's would misplace the point. Where an image
+     reached you resized, `image_width` is its received width. Apply no
      other scale.
 4. Send one coherent Act batch that cites the observation it was planned from.
    The request is
@@ -174,18 +181,13 @@ desktop ended before anything showed whether it took effect.
    that another action stopped still serves. Grounding goes
    stale: changed output layout, geometry or relevant focus, or a wait,
    invalidates coordinates planned before it, as does a Waldo report of
-   stale geometry, focus or target state. Plan the next batch from the
-   fresh observation rather than reusing old coordinates.
+   stale geometry, focus or target state.
 7. When the task is done, abandoned or failed, close everything you opened
    (below), on a private desktop as much as on the live one; a graceful window
    `close` is an Act and needs the lease. Then Stop, as you also do to hand
    back to the operator. Stop cancels the active batch and releases the
    driving lease and any held input on every desktop you were driving. It
-   closes no applications, removes no files and ends no desktop. Stop
-   overtakes Act on the same connection: an Act it withdraws is answered
-   `cancelled`, in a message that names the Stop, with none of its actions
-   run. That answer is the Stop taking effect, so do not send the Act again
-   as a retry.
+   closes no applications, removes no files and ends no desktop.
 
 ## What an Act result shows
 
@@ -210,11 +212,10 @@ that nothing happened, and where `frames_compared` is 0 no frames were
 compared at all.
 
 Read `references/outcome-and-frame-evidence.md` before you act on a `failed`
-outcome, or on an `inconclusive` one from a batch that declared a condition
-and ran to its end; before you take a frame state as showing what a batch
-did or did not do; and before you send a `capture` of a source other than
-the one the batch cites, or a `frame_changed` predicate naming an
-observation other than the one it cites.
+outcome, on an `inconclusive` one from a batch that declared a condition and
+ran to its end, or on a frame state; and before you send a `capture`, or a
+`frame_changed` predicate naming an observation other than the one its batch
+cites.
 
 ## Action shapes
 
@@ -238,17 +239,15 @@ action:
   `shift`, `alt`, `altgr`, `super`, `enter`, `esc`, `backspace`, `tab`,
   `space`, `delete`, the arrows and `home`, `end`, `pageup`, `pagedown`;
 - a compositor focus action is
-  `{"type":"window","window_id":"8","operation":{"type":"focus"}}`;
-  closing a window is `{"type":"window","window_id":"8","operation":{"type":"close"}}`,
-  and resizing keeps `width` and `height`, in logical pixels, inside the
-  operation:
-  `{"type":"window","window_id":"20","operation":{"type":"set_size","width":420,"height":380}}`;
+  `{"type":"window","window_id":"8","operation":{"type":"focus"}}`, and
+  closing a window is
+  `{"type":"window","window_id":"8","operation":{"type":"close"}}`;
 - a wait names `"predicate"`:
   `{"type":"wait","predicate":{"type":"window_exists","window_id":"16"},"timeout_ms":5000}`.
 
 Read `references/action-shapes.md` for relative pointer movement, held
-buttons and keys, drags, paths, window moves, workspaces, accessibility
-actions, captures and clipboard actions.
+buttons and keys, drags, paths, window sizes and moves, workspaces,
+accessibility actions, captures and clipboard actions.
 
 By every route a text action puts its text at the caret, or in place of the
 selection, and keeps the rest of the field. Read `references/text-entry.md`
@@ -272,10 +271,6 @@ are `{"type":"window_exists","window_id":"16"}`,
 `{"type":"process_exited","pid":4242}`. The two element predicates,
 `element_exists` and `element_state`, have requirements of their own: read
 `references/accessibility-elements.md` before you send one.
-Every action variant is a `type` tag with its own fields. There is no
-`focus_window` variant, no generic `pointer` action with a nested
-operation, no action that launches a program, and no `target`, `handle`,
-`condition`, `desktop` or `include_accessibility` field on an action.
 
 ## Grounding rules
 
@@ -288,11 +283,8 @@ operation, no action that launches a program, and no `target`, `handle`,
 - Each desktop has one driver at a time, and anyone may Query or Observe
   beside it; Query's `desktops` lists every desktop with its `kind`, its
   `owner` and the connection driving it. On the live desktop the operator and
-  other agents share that one lease. When Query shows another connection
-  driving the desktop you need, or an Act fails with `lease_held`, as one
-  sent after your own Stop can, wait and re-query or hand back to the
-  operator rather than retrying in a loop. When the operator asks for
-  control, stop and wait until they hand it back.
+  other agents share that one lease. When the operator asks for control,
+  stop and wait until they hand it back.
 
 ## Applications you launch
 
@@ -315,10 +307,9 @@ identity.
   the operator's running instance.
 
 Read `references/launched-applications.md` before a task's first launch,
-and when a window is too narrow for its task: it says how to find the
-program's window, when that window can first be acted on, which window an
-output shows and how to widen one, and what to do about an X11-only program
-or a launch that exits at once. Two rules hold throughout:
+and when a window is too narrow for its task: it covers finding the
+program's window, when that can first be acted on, X11-only programs and a
+launch that exits at once. Two rules hold throughout:
 
 - A program launched with `waldo launch` has a home directory made for that
   desktop and deleted with it. So the application starts without the

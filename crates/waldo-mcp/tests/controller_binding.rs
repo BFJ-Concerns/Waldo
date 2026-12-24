@@ -573,10 +573,12 @@ async fn resized_model_grid_maps_to_the_exact_final_pointer_consumer() {
     )
     .await;
     let observed = receive(&mut client_reader).await;
-    let delivered_png = BASE64
+    assert_eq!(observed["result"]["content"][1]["mimeType"], "image/webp");
+    let delivered_webp = BASE64
         .decode(observed["result"]["content"][1]["data"].as_str().unwrap())
         .unwrap();
-    let delivered = image::load_from_memory_with_format(&delivered_png, ImageFormat::Png).unwrap();
+    let delivered =
+        image::load_from_memory_with_format(&delivered_webp, ImageFormat::WebP).unwrap();
     assert_eq!(delivered.dimensions(), (2048, 1152));
     let mapping = &observed["result"]["structuredContent"]["observation"]["coordinates"];
     assert_eq!(
@@ -641,7 +643,7 @@ async fn resized_model_grid_maps_to_the_exact_final_pointer_consumer() {
 }
 
 #[tokio::test]
-async fn binary_resolves_image_edge_settings_and_reports_delivered_dimensions() {
+async fn binary_resolves_image_settings_and_reports_what_it_delivered() {
     let directory =
         std::env::temp_dir().join(format!("waldo-mcp-image-edge-{}", std::process::id()));
     fs::create_dir_all(directory.join("waldo")).unwrap();
@@ -672,21 +674,28 @@ async fn binary_resolves_image_edge_settings_and_reports_delivered_dimensions() 
     let service_task = tokio::spawn(service.run_until(async {
         let _ = shutdown_rx.await;
     }));
-    for (environment, expected) in [
-        (None, (640, 360)),
-        (Some("1280"), (1280, 720)),
-        (Some("3000"), (2560, 1440)),
+    for (environment, format, expected) in [
+        (None, None, (640, 360)),
+        (Some("1280"), Some("webp"), (1280, 720)),
+        (Some("3000"), None, (2560, 1440)),
+        (Some("1280"), Some("png"), (1280, 720)),
+        (Some("3000"), Some("png"), (2560, 1440)),
     ] {
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_waldo-mcp"));
         command
             .env("XDG_CONFIG_HOME", &directory)
             .env("WALDO_SOCKET_PATH", &path)
             .env_remove("WALDO_MODEL_IMAGE_MAX_EDGE")
+            .env_remove("WALDO_MODEL_IMAGE_FORMAT")
+            .env_remove("WALDO_MODEL_IMAGE_MAX_BYTES")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .kill_on_drop(true);
         if let Some(value) = environment {
             command.env("WALDO_MODEL_IMAGE_MAX_EDGE", value);
+        }
+        if let Some(value) = format {
+            command.env("WALDO_MODEL_IMAGE_FORMAT", value);
         }
         let mut child = command.spawn().unwrap();
         let mut writer = child.stdin.take().unwrap();
@@ -706,10 +715,15 @@ async fn binary_resolves_image_edge_settings_and_reports_delivered_dimensions() 
         );
         send(&mut writer, json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"observe","arguments":{"source":{"type":"output","output_id":"GRID-1"},"continue_from":null,"include_accessibility":false,"desktop":{"type":"live"}}}})).await;
         let response = receive(&mut reader).await;
-        let png = BASE64
+        let (mime_type, format) = match format {
+            Some("png") => ("image/png", ImageFormat::Png),
+            _ => ("image/webp", ImageFormat::WebP),
+        };
+        assert_eq!(response["result"]["content"][1]["mimeType"], mime_type);
+        let picture = BASE64
             .decode(response["result"]["content"][1]["data"].as_str().unwrap())
             .unwrap();
-        let delivered = image::load_from_memory_with_format(&png, ImageFormat::Png).unwrap();
+        let delivered = image::load_from_memory_with_format(&picture, format).unwrap();
         assert_eq!(
             delivered.dimensions(),
             expected,
@@ -1883,6 +1897,91 @@ async fn an_act_cancelled_before_it_is_sent_never_reaches_the_controller() {
     let _ = fs::remove_dir_all(controller.path.parent().unwrap());
 }
 
+/// A completed Act whose result shows a full screen of fine grain, which
+/// takes far longer to encode for the model than a message takes to arrive.
+fn acted_with_a_slow_picture(request_id: waldo_protocol::RequestId) -> Reply {
+    let png = encoded_image(1920, 1080, |x, y| {
+        let mixed = (x + y * 1920).wrapping_mul(2_654_435_761);
+        let grain = (mixed ^ (mixed >> 15)).wrapping_mul(2_246_822_519);
+        let shade = if grain >> 31 == 0 { 0 } else { 255 };
+        Rgba([shade, shade, shade, 255])
+    });
+    let pixels = json!({"width": 1920, "height": 1080});
+    Reply::Answer(Box::new(
+        serde_json::from_value(json!({
+            "type": "acted",
+            "request_id": request_id,
+            "result": {
+                "driving_session": 1,
+                "receipts": [],
+                "first_not_executed": null,
+                "stop_reason": "completed",
+                "observation": {
+                    "id": 7,
+                    "desktop_id": "rampant-badger",
+                    "captured_at_unix_ms": 1,
+                    "source": {"type": "output", "output_id": "fixture"},
+                    "stable_output_id": "fixture",
+                    "capture": {"route": "full_output", "output_local_bounds": null},
+                    "image": {"mime_type": "image/png", "data_base64": BASE64.encode(png)},
+                    "coordinates": {
+                        "source_pixels": pixels,
+                        "model_image_pixels": pixels,
+                        "logical_bounds": {
+                            "origin": {"x": 0.0, "y": 0.0}, "width": 1920.0, "height": 1080.0
+                        },
+                        "scale": 1.0,
+                        "transform": "normal"
+                    },
+                    "focus": {"window_id": null, "element": null},
+                    "accessibility": [],
+                    "accessibility_available": false
+                },
+                "completion_error": null,
+                "verification": [],
+                "application_outcome": "inconclusive",
+                "completion_evidence": {
+                    "frame_state": "unchanged",
+                    "settle_deadline_reached": false,
+                    "verification_agreement": "not_evaluated"
+                }
+            }
+        }))
+        .unwrap(),
+    ))
+}
+
+#[tokio::test]
+async fn an_act_cancelled_while_its_picture_is_encoded_is_stopped_and_never_answered() {
+    let mut controller = ScriptedController::start(|message| match message {
+        waldo_protocol::ClientMessage::Act { request_id, .. } => {
+            acted_with_a_slow_picture(*request_id)
+        }
+        other => scripted_stop_answer(other),
+    });
+    let (mut writer, mut reader, mcp_task) = start_test_mcp(controller.path.clone()).await;
+
+    send(&mut writer, act_pressing(3, "a")).await;
+    controller.received(1).await;
+    // Long enough for the controller's answer to arrive, and short beside
+    // the encoding of its picture.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    send(
+        &mut writer,
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3}}),
+    )
+    .await;
+
+    assert_eq!(sent_order(&controller.received(2).await), ["a", "stop"]);
+    send(&mut writer, stop_call(4)).await;
+    let next = receive_within(&mut reader).await;
+    assert_eq!(next["id"], 4, "the cancelled act was answered");
+
+    drop(writer);
+    mcp_task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(controller.path.parent().unwrap());
+}
+
 /// What a [`ScriptedController`] does with a request it reads.
 enum Reply {
     Answer(Box<waldo_protocol::ServerMessage>),
@@ -2323,8 +2422,16 @@ impl AskingSession {
         let result = self.call("permission", said).await;
         assert!(result.get("isError").is_none(), "{result}");
         let stands = &result["structuredContent"];
+        assert_eq!(stands["type"], "permission", "{result}");
         (stands["live_desktop"].clone(), stands["accounts"].clone())
     }
+}
+
+/// Whether an answer is a result of this type and no failure. A JSON-RPC error
+/// has no result, and so no `isError` either.
+fn served(answer: &Value, result: &str) -> bool {
+    answer["result"]["structuredContent"]["type"] == result
+        && answer["result"].get("isError").is_none()
 }
 
 fn needs_permission(result: &Value) -> bool {
@@ -2371,6 +2478,8 @@ async fn the_live_desktop_is_left_alone_until_the_person_has_said_yes() {
         .observe(json!({"type": "existing", "desktop_id": own_id}))
         .await;
     assert_eq!(observed["content"][1]["type"], "image", "{observed}");
+    let acted = session.press(&observed).await;
+    assert_eq!(acted["structuredContent"]["type"], "acted", "{acted}");
 
     let before = live.touched();
     for desktop in [
@@ -2414,6 +2523,18 @@ async fn the_live_desktop_is_left_alone_until_the_person_has_said_yes() {
     assert_eq!(live.touched(), before, "the live desktop was worked on");
     let stopped = session.call("stop", json!({})).await;
     assert_eq!(stopped["structuredContent"]["type"], "stopped", "{stopped}");
+
+    // Nor does it work on what an observation it was never given may show,
+    // as it might cite after cancelling an Observe.
+    let never_returned = json!({"structuredContent": {"observation": {"id": 4242}}});
+    let refused = session.press(&never_returned).await;
+    let error = &refused["structuredContent"]["error"];
+    assert_eq!(error["code"], "stale_observation", "{refused}");
+    assert!(
+        error["message"].as_str().unwrap().contains("which desktop"),
+        "{refused}"
+    );
+    assert_eq!(live.touched(), before, "the live desktop was worked on");
 
     // A yes for this once is not the next session's.
     let mut next = AskingSession::start(path.clone(), &standing).await;
@@ -2583,20 +2704,22 @@ impl QuestionedClient {
             .await;
     }
 
-    /// Makes a 2026-07-28 call, with the replies to a question where it is
-    /// made again, and returns its result.
+    /// Makes a 2026-07-28 call and returns its result. One made again brings
+    /// the result that asked for that, and the replies.
     async fn modern(
         &mut self,
         id: u64,
         name: &str,
         arguments: Value,
-        replies: Option<Value>,
+        again: Option<(&Value, Value)>,
     ) -> Value {
         let mut call = modern_call(id, name, arguments);
         call["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"] =
             json!({"elicitation": {"form": {}}});
-        if let Some(replies) = replies {
+        if let Some((asked, replies)) = again {
+            assert_eq!(asked["resultType"], "input_required", "{asked}");
             call["params"]["inputResponses"] = replies;
+            call["params"]["requestState"] = asked["requestState"].clone();
         }
         self.send(call).await;
         let answer = self.next().await;
@@ -2692,9 +2815,9 @@ async fn a_live_request_has_the_app_ask_and_an_empty_acceptance_is_a_yes_for_thi
     );
     client.reply(question, json!({"action": "accept"})).await;
     let answers = [client.next().await, client.next().await];
-    for id in [2, 3] {
+    for (id, result) in [(2, "queried"), (3, "observed")] {
         let answer = answers.iter().find(|answer| answer["id"] == id).unwrap();
-        assert!(answer["result"].get("isError").is_none(), "{answer}");
+        assert!(served(answer, result), "{answer}");
     }
 
     client.call(4, "permission", json!({})).await;
@@ -2719,7 +2842,8 @@ async fn a_yes_for_good_in_the_app_covers_the_next_session_unasked() {
             json!({"action": "accept", "content": {"always_live_desktop": true}}),
         )
         .await;
-    assert!(client.next().await["result"].get("isError").is_none());
+    let answer = client.next().await;
+    assert!(served(&answer, "queried"), "{answer}");
 
     let mut next = QuestionedClient::open(controller.path.clone(), &standing).await;
     next.call(2, "observe", observe_live()).await;
@@ -2758,7 +2882,7 @@ async fn a_no_or_no_answer_in_the_app_leaves_the_live_desktop_alone() {
         .await;
     let stands = client.next().await["result"]["structuredContent"].clone();
     assert_eq!(stands["outcome"], "declined", "{stands}");
-    assert_eq!(stands["live_desktop"], "ask");
+    assert_eq!(stands["live_desktop"], "declined");
     assert_eq!(
         controller.live.touched(),
         INSPECTED_AT_START,
@@ -2770,7 +2894,8 @@ async fn a_no_or_no_answer_in_the_app_leaves_the_live_desktop_alone() {
         .await;
     client.next().await;
     client.call(7, "query", query_live()).await;
-    assert!(client.next().await["result"].get("isError").is_none());
+    let answer = client.next().await;
+    assert!(served(&answer, "queried"), "{answer}");
     controller.end().await;
 }
 
@@ -2928,31 +3053,25 @@ async fn under_2026_07_28_the_question_comes_as_the_result_and_the_call_made_aga
             .is_none()
     );
     // A reply to some other question is no reply to this one.
-    let asked = client
-        .modern(
-            2,
-            "query",
-            query_live(),
-            Some(json!({"accounts": {"action": "accept"}})),
-        )
+    let other = json!({"accounts": {"action": "accept"}});
+    let mut asked = client
+        .modern(2, "query", query_live(), Some((&asked, other)))
         .await;
-    assert_eq!(asked["resultType"], "input_required", "{asked}");
     for (id, action, words) in [
         (3, "cancel", "without an answer"),
         (4, "decline", "said no"),
     ] {
+        let reply = json!({"live_desktop": {"action": action}});
         let refused = client
-            .modern(
-                id,
-                "query",
-                query_live(),
-                Some(json!({"live_desktop": {"action": action}})),
-            )
+            .modern(id, "query", query_live(), Some((&asked, reply)))
             .await;
         assert_eq!(refused["resultType"], "complete");
         assert!(needs_permission(&refused));
         let message = &refused["structuredContent"]["error"]["message"];
         assert!(message.as_str().unwrap().contains(words), "{message}");
+        if action == "cancel" {
+            asked = client.modern(30, "query", query_live(), None).await;
+        }
     }
     let refused = client.modern(5, "query", query_live(), None).await;
     assert!(needs_permission(&refused), "asked again after a no");
@@ -2970,7 +3089,10 @@ async fn under_2026_07_28_the_question_comes_as_the_result_and_the_call_made_aga
             7,
             "permission",
             needed,
-            Some(json!({"live_desktop_and_accounts": {"action": "accept"}})),
+            Some((
+                &asked,
+                json!({"live_desktop_and_accounts": {"action": "accept"}}),
+            )),
         )
         .await;
     assert_eq!(
@@ -3010,5 +3132,96 @@ async fn a_yes_for_good_the_app_brings_that_cannot_be_kept_is_told_with_the_resu
     assert!(limitation.contains(standing.to_str().unwrap()));
     let text = queried["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("permission_limitation"), "{text}");
+    controller.end().await;
+}
+
+#[tokio::test]
+async fn under_2026_07_28_a_stop_while_the_person_is_asked_withdraws_the_act() {
+    let controller = WatchedController::start();
+    let mut client = QuestionedClient::connect(controller.path.clone(), &controller.standing());
+    let once = json!({"live_desktop": "once"});
+    client.modern(1, "permission", once, None).await;
+    let seen = client.modern(2, "observe", observe_live(), None).await;
+    let ask = json!({"live_desktop": "ask"});
+    client.modern(3, "permission", ask, None).await;
+    let act = json!({
+        "observation_id": seen["structuredContent"]["observation"]["id"],
+        "actions": [{"type": "key_chord", "keys": ["Return"]}],
+        "verification": []
+    });
+    let accept = json!({"live_desktop": {"action": "accept"}});
+
+    let asked = client.modern(4, "act", act.clone(), None).await;
+    client.modern(5, "stop", json!({}), None).await;
+    let touched = controller.live.touched();
+    let withdrawn = client
+        .modern(6, "act", act.clone(), Some((&asked, accept)))
+        .await;
+    assert_eq!(
+        withdrawn["structuredContent"]["error"]["code"], "cancelled",
+        "{withdrawn}"
+    );
+    assert_eq!(controller.live.touched(), touched, "it was worked on");
+
+    // The person's yes stands for what the agent does from then on.
+    let acted = client.modern(7, "act", act, None).await;
+    assert_eq!(acted["structuredContent"]["type"], "acted", "{acted}");
+    controller.end().await;
+}
+
+#[tokio::test]
+async fn under_2026_07_28_a_call_made_again_records_its_answers_once() {
+    let controller = WatchedController::start();
+    let standing = controller.standing();
+    let mut client = QuestionedClient::connect(controller.path.clone(), &standing);
+    let told = json!({"live_desktop": "always", "needed": ["accounts"]});
+
+    let asked = client.modern(1, "permission", told.clone(), None).await;
+    let kept = waldo_settings::StandingPermissions::in_directory(&standing);
+    let live_desktop = waldo_settings::Permission::LiveDesktop;
+    assert!(kept.is_given(live_desktop).unwrap());
+    kept.take_back(live_desktop).unwrap();
+    let accept = json!({"accounts": {"action": "accept"}});
+    let given = client
+        .modern(2, "permission", told, Some((&asked, accept)))
+        .await;
+    assert_eq!(
+        given["structuredContent"],
+        json!({
+            "type": "permission",
+            "live_desktop": "ask",
+            "accounts": "once",
+            "outcome": "permitted"
+        })
+    );
+    assert!(!kept.is_given(live_desktop).unwrap());
+    controller.end().await;
+}
+
+#[tokio::test]
+async fn a_no_is_still_told_where_the_app_then_fails_to_ask_for_the_rest() {
+    let controller = WatchedController::start();
+    let mut client = QuestionedClient::open(controller.path.clone(), &controller.standing()).await;
+    client.call(2, "query", query_live()).await;
+    let (question, _) = client.question().await;
+    client.reply(question, json!({"action": "decline"})).await;
+    client.next().await;
+
+    let both = json!({"needed": ["live_desktop", "accounts"]});
+    client.call(3, "permission", both).await;
+    let (question, asked) = client.question().await;
+    assert_eq!(offered_for_good(&asked), ["always_accounts"]);
+    client
+        .send(json!({"jsonrpc":"2.0","id":question,"error":{"code":-32601,"message":"no"}}))
+        .await;
+    assert_eq!(
+        client.next().await["result"]["structuredContent"],
+        json!({
+            "type": "permission",
+            "live_desktop": "declined",
+            "accounts": "ask",
+            "outcome": "ask_in_conversation"
+        })
+    );
     controller.end().await;
 }

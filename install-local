@@ -211,7 +211,8 @@ check_codex_marketplace_location() {
 # proof launches the host without these WALDO_* overrides so that only the
 # installed manifests can pass them to its MCP server.
 runtime_settings=(WALDO_SOCKET_PATH WALDO_LEASE_IDLE_TIMEOUT_SECONDS
-    WALDO_CLIPBOARD_PASTE_CHORD WALDO_MODEL_IMAGE_MAX_EDGE)
+    WALDO_CLIPBOARD_PASTE_CHORD WALDO_MODEL_IMAGE_MAX_EDGE
+    WALDO_MODEL_IMAGE_FORMAT WALDO_MODEL_IMAGE_MAX_BYTES)
 # GNU timeout signals the proof's process group, including its MCP server.
 proof_deadline=300
 run_proof() {
@@ -332,7 +333,7 @@ install_plugin_copy() {
         manifest_tmp="$(mktemp)"
         jq --arg command "$mcp_bin" --argjson env "$server_env" \
             '.mcpServers.waldo.command = $command
-            | if $env == {} then . else .mcpServers.waldo.env = $env end' \
+            | if $env == {} then . else .mcpServers.waldo.env += $env end' \
             "$plugin_home/$manifest" >"$manifest_tmp"
         install -m 0644 "$manifest_tmp" "$plugin_home/$manifest"
         rm -f -- "$manifest_tmp"
@@ -497,13 +498,20 @@ start_proof_desktop() {
     if [[ -n "$proof_desktop_missing" ]]; then
         return 0
     fi
-    timeout 120 "$waldo_bin" --desktop private query >"$reply" || true
-    proof_desktop_id="$(jq -er '
-        select(.type == "queried") | .result as $desktop
-        | $desktop.desktop_id | strings
-        | select(. as $id | any($desktop.desktops[]?; .id == $id and .kind == "private"))
-    ' "$reply")" || {
+    timeout 120 "$waldo_bin" send - <<<'{"type":"start_desktop","request_id":2}' >"$reply" || true
+    # Kept before anything is asked of the desktop, so that one which starts
+    # and then fails is ended too.
+    proof_desktop_id="$(jq -er 'select(.type == "desktop_started") | .result.desktop_id | strings' "$reply")" || {
         printf 'The private desktop to prove the agents on did not start: %s\n' \
+            "$(jq -r '.error.message // empty' "$reply" 2>/dev/null)" >&2
+        return 1
+    }
+    timeout 60 "$waldo_bin" --desktop "$proof_desktop_id" query >"$reply" || true
+    jq -e --arg id "$proof_desktop_id" '
+        .type == "queried" and .result.desktop_id == $id
+        and any(.result.desktops[]?; .id == $id and .kind == "private")
+    ' "$reply" >/dev/null || {
+        printf 'The private desktop %s to prove the agents on did not answer a query: %s\n' "$proof_desktop_id" \
             "$(jq -r '.error.message // empty' "$reply" 2>/dev/null)" >&2
         return 1
     }
@@ -657,7 +665,7 @@ summarise_codex_turn() {
             | select(
                 any(.content[]?;
                     .type == "image"
-                    and .mimeType == "image/png"
+                    and (.mimeType == "image/webp" or .mimeType == "image/png")
                     and (.data | type == "string")
                     and (.data | length > 0)
                 )
@@ -696,11 +704,13 @@ codex_turn_proves() {
 # step_update whose tool_info names call_mcp_tool with the server, namespaced
 # as <plugin>_<server>, and the tool. An MCP tool result reaches the
 # transcript as its text, and an image in it as a line naming the file the
-# CLI saved it to. The CLI gives the model that image in the same turn, but
-# the transcript shows only the saved file, so the summary counts what it
-# shows: saved files that open with a PNG signature and header chunk.
+# CLI saved it to. The CLI shows the model an image of 10,240 bytes or fewer
+# in the same turn and leaves it to open the file of a larger one, but the
+# transcript shows only the saved file either way, so the summary counts what it
+# shows: saved files that open as a WebP or a PNG does, the two formats Waldo
+# delivers.
 summarise_agy_turn() {
-    local transcript="$1" proof_id="$2" summary path saved_png_images=0
+    local transcript="$1" proof_id="$2" summary path saved_images=0
     summary="$(jq -s --arg proof_id "$proof_id" '
         . as $events
         | [$events[]
@@ -715,7 +725,7 @@ summarise_agy_turn() {
             | strings
             | {
                 observation: ((split("\n")[0] | fromjson?) // {} | .observation),
-                images: [scan("\\[Resource offloaded to file://(/[^\\]\n]+\\.png)\\]")[0]]
+                images: [scan("\\[Resource offloaded to file://(/[^\\]\n]+\\.(?:webp|png))\\]")[0]]
             }
             | select(.observation.desktop_id == $proof_id
                 and .observation.image.delivered_as_content == true
@@ -732,18 +742,21 @@ summarise_agy_turn() {
                 | length)
         }' "$transcript")" || return 1
     while IFS= read -r path; do
-        if [[ "$(head -c 16 -- "$path" 2>/dev/null | od -An -tx1 | tr -d ' \n')" \
-            == 89504e470d0a1a0a????????49484452 ]]; then
-            saved_png_images=$((saved_png_images + 1))
-        fi
+        # RIFF, a length, WEBP and a VP8 chunk; or the PNG signature, a
+        # length and the header chunk.
+        case "$(head -c 16 -- "$path" 2>/dev/null | od -An -tx1 | tr -d ' \n')" in
+            52494646????????57454250565038?? | 89504e470d0a1a0a????????49484452)
+                saved_images=$((saved_images + 1))
+                ;;
+        esac
     done < <(jq -r '.image_paths[]' <<<"$summary")
-    jq --argjson saved_png_images "$saved_png_images" '. + {saved_png_images: $saved_png_images}' <<<"$summary"
+    jq --argjson saved_images "$saved_images" '. + {saved_images: $saved_images}' <<<"$summary"
 }
 
 agy_turn_proves() {
     jq -e '
         .observe_calls == 1
-        and .saved_png_images == 1
+        and .saved_images == 1
         and .mutating_calls == 0
         and .completion_markers >= 1
     ' <<<"$1" >/dev/null
@@ -1349,10 +1362,10 @@ jq \
         },
         profile: .result.profile,
         # The query these facts come from exercises Niri IPC on the live
-        # desktop. The proofs look at a private one, so every other positive
-        # report about the live desktop is what the controller found.
+        # desktop, and the proofs a private desktop. Every other positive
+        # report is only what the controller found of the live desktop.
         capabilities: (.result.capabilities | with_entries(
-            if .key == "niri_ipc" or .value.available != true then .
+            if .key == "niri_ipc" or (.key == "private_desktop" and $proved) or .value.available != true then .
             else .value = {available: false, version: null, limitation: "not exercised by the installer"}
             end
         )),

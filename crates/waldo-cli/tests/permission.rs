@@ -74,3 +74,33 @@ fn a_person_sees_gives_and_takes_back_what_agents_may_use() {
 
     fs::remove_dir_all(config_home).unwrap();
 }
+
+/// On a full disk the file can be made and not written.
+#[test]
+fn a_permission_that_could_not_be_written_is_not_given() {
+    let config_home =
+        std::env::temp_dir().join(format!("waldo-cli-unwritten-{}", std::process::id()));
+    let permissions = config_home.join("waldo/permissions");
+
+    // Past a file size limit a write fails as it does on a full disk, once
+    // the signal that would end the program is ignored.
+    let refused = Command::new("sh")
+        .args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$0\" \"$@\""])
+        .args([
+            env!("CARGO_BIN_EXE_waldo"),
+            "permission",
+            "live-desktop",
+            "always",
+        ])
+        .env("XDG_CONFIG_HOME", &config_home)
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let message = String::from_utf8(refused.stderr).unwrap();
+    assert!(message.contains("permissions/live-desktop"), "{message}");
+
+    assert_eq!(fs::read_dir(&permissions).unwrap().count(), 0);
+    let now = says(&config_home, &[]);
+    assert!(now.contains("Agents ask before they look at"), "{now}");
+    fs::remove_dir_all(config_home).unwrap();
+}

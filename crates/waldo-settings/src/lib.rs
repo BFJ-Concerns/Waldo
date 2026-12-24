@@ -23,7 +23,7 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     fmt, fs, io,
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroUsize},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -69,6 +69,28 @@ pub const MODEL_IMAGE_MAX_EDGE: SettingSpec = SettingSpec {
     default: Some("2048"),
 };
 
+/// Format of images delivered through MCP: `webp` or `png`.
+pub const MODEL_IMAGE_FORMAT: SettingSpec = SettingSpec {
+    name: "WALDO_MODEL_IMAGE_FORMAT",
+    default: Some("webp"),
+};
+
+/// Bytes above which an image delivered through MCP is cut into parts, for a
+/// client that shows its model no larger picture. Unset, none is cut.
+pub const MODEL_IMAGE_MAX_BYTES: SettingSpec = SettingSpec {
+    name: "WALDO_MODEL_IMAGE_MAX_BYTES",
+    default: None,
+};
+
+/// The formats MCP images can be delivered in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelImageFormat {
+    /// The smaller of a lossless and a lossy encoding.
+    Webp,
+    /// For a client or model that cannot read WebP.
+    Png,
+}
+
 /// Every declared setting. A setting absent from this list is unreadable
 /// through [`Settings`], and a name present here without a reference row fails
 /// the documentation test.
@@ -77,6 +99,8 @@ pub const ALL: &[SettingSpec] = &[
     LEASE_IDLE_TIMEOUT_SECONDS,
     CLIPBOARD_PASTE_CHORD,
     MODEL_IMAGE_MAX_EDGE,
+    MODEL_IMAGE_FORMAT,
+    MODEL_IMAGE_MAX_BYTES,
 ];
 
 /// Where a resolved value came from, for error messages.
@@ -331,6 +355,39 @@ impl Settings {
             })
     }
 
+    /// The format MCP images are delivered in.
+    pub fn model_image_format(&self) -> Result<ModelImageFormat, SettingsError> {
+        let Some((value, source)) = self.text(MODEL_IMAGE_FORMAT)? else {
+            return Ok(ModelImageFormat::Webp);
+        };
+        match value {
+            "webp" => Ok(ModelImageFormat::Webp),
+            "png" => Ok(ModelImageFormat::Png),
+            _ => Err(SettingsError::InvalidValue {
+                name: MODEL_IMAGE_FORMAT.name,
+                source: source.clone(),
+                value: value.to_owned(),
+                reason: "expected webp or png".into(),
+            }),
+        }
+    }
+
+    /// The most bytes one delivered MCP image may take, if there is a limit.
+    pub fn model_image_max_bytes(&self) -> Result<Option<NonZeroUsize>, SettingsError> {
+        let Some((value, source)) = self.text(MODEL_IMAGE_MAX_BYTES)? else {
+            return Ok(None);
+        };
+        value
+            .parse()
+            .map(Some)
+            .map_err(|_| SettingsError::InvalidValue {
+                name: MODEL_IMAGE_MAX_BYTES.name,
+                source: source.clone(),
+                value: value.to_owned(),
+                reason: "expected a positive whole number of bytes".into(),
+            })
+    }
+
     /// The driving lease's idle timeout: at least one second, never disabled.
     pub fn lease_idle_timeout(&self) -> Result<Duration, SettingsError> {
         let (value, source) = match self.text(LEASE_IDLE_TIMEOUT_SECONDS)? {
@@ -392,6 +449,8 @@ fn declared(name: &str) -> Option<SettingSpec> {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
+
     use std::{
         ffi::{OsStr, OsString},
         os::unix::ffi::OsStrExt,
@@ -399,7 +458,9 @@ mod tests {
         time::Duration,
     };
 
-    use super::{LEASE_IDLE_TIMEOUT_SECONDS, SOCKET_PATH, Settings, SettingsError, Source};
+    use super::{
+        LEASE_IDLE_TIMEOUT_SECONDS, ModelImageFormat, SOCKET_PATH, Settings, SettingsError, Source,
+    };
 
     fn settings(
         file: Option<&str>,
@@ -551,6 +612,50 @@ mod tests {
                 error,
                 SettingsError::InvalidValue {
                     name: "WALDO_MODEL_IMAGE_MAX_EDGE",
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn model_image_format_is_webp_unless_set_and_refuses_other_names() {
+        let resolve = |file, environment: &[(&str, &str)]| {
+            settings(file, environment).unwrap().model_image_format()
+        };
+        assert_eq!(resolve(None, &[]).unwrap(), ModelImageFormat::Webp);
+        let file = Some("WALDO_MODEL_IMAGE_FORMAT=png\n");
+        assert_eq!(resolve(file, &[]).unwrap(), ModelImageFormat::Png);
+        assert_eq!(
+            resolve(file, &[("WALDO_MODEL_IMAGE_FORMAT", "webp")]).unwrap(),
+            ModelImageFormat::Webp
+        );
+        for value in ["", "PNG", "jpeg"] {
+            assert!(matches!(
+                resolve(None, &[("WALDO_MODEL_IMAGE_FORMAT", value)]).unwrap_err(),
+                SettingsError::InvalidValue {
+                    name: "WALDO_MODEL_IMAGE_FORMAT",
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn model_image_bytes_are_unlimited_unless_a_positive_number_is_set() {
+        let resolve = |environment: &[(&str, &str)]| {
+            settings(None, environment).unwrap().model_image_max_bytes()
+        };
+        assert_eq!(resolve(&[]).unwrap(), None);
+        assert_eq!(
+            resolve(&[("WALDO_MODEL_IMAGE_MAX_BYTES", "10240")]).unwrap(),
+            NonZeroUsize::new(10_240)
+        );
+        for value in ["", "0", "-1", "10k"] {
+            assert!(matches!(
+                resolve(&[("WALDO_MODEL_IMAGE_MAX_BYTES", value)]).unwrap_err(),
+                SettingsError::InvalidValue {
+                    name: "WALDO_MODEL_IMAGE_MAX_BYTES",
                     ..
                 }
             ));

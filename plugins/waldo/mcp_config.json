@@ -1,7 +1,10 @@
 {
   "mcpServers": {
     "waldo": {
-      "command": "waldo-mcp"
+      "command": "waldo-mcp",
+      "env": {
+        "WALDO_MODEL_IMAGE_MAX_BYTES": "10240"
+      }
     }
   }
 }

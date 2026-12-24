@@ -39,7 +39,15 @@ agent needs it.
   operator says always, for every agent that uses Waldo on the machine. An
   agent about to start a program there from its shell, which Waldo cannot see,
   first calls `permission` with `{"needed":["live_desktop"]}`, which puts the
-  same question.
+  same question. So does one about to run the `waldo` command on the live
+  desktop, a `query` or a `screenshot` of it included, because that command
+  asks nobody. `waldo permission` is the operator's own, and no agent gives
+  itself a yes with it.
+- **What the yes covers.** Some apps, the Antigravity CLI among them, show a
+  question of their own that says only which tool wants to run. So before the
+  question is put, the agent tells the operator in its conversation what it
+  covers: the whole of their desktop with everything open there, or all their
+  saved passwords and accounts.
 - **A yes that is already given.** A request that puts the work on the
   operator's desktop has given permission for this once, and the agent records
   it with `{"live_desktop":"once"}` before its first request there. A yes for
@@ -54,10 +62,12 @@ agent needs it.
   the operator's request or lost in a restart, which it had yet to record.
   Any further request there puts the question again.
   Where the app cannot put the question, the agent asks in its conversation,
-  for this once or always, and records the answer with
+  for this once or always, leaving out whatever the result of `permission`
+  shows as `declined`, and records the answer with
   `{"live_desktop":"once"}` or `{"live_desktop":"always"}`. Whenever the
   operator says always in the conversation, the agent records that, and where
-  they take a yes back it records `ask`.
+  they take a yes back, as by telling it to stop, it records `ask`: until it
+  does, the yes stands.
 - **Permission for passwords and accounts.** The agent also has permission
   before it uses the operator's saved passwords or an account they are signed
   in to, on a private desktop as on the live one: launching an application at
@@ -69,7 +79,11 @@ agent needs it.
   use a password, profile or login has already given permission for what it
   names, for this once. The agent goes ahead without asking and records
   nothing, because a recorded `once` would cover every account until the
-  session ends. A task that merely turns out to need a login has not given it.
+  server ends. The same holds where the agent asks in its conversation: a yes
+  to one login is for that login and is not recorded, and `accounts` is
+  recorded only for a yes that was plainly to all of them. Waldo keeps no
+  yes for good for a single login. A task that merely turns out to need a
+  login has not given it.
   A yes for the live desktop covers the windows already open on it, signed in
   or not. It does not cover a saved password or a new sign-in.
 - **A private desktop outlasts its connection.** Stop leaves it open, and so
@@ -224,7 +238,40 @@ agent needs it.
 - **Coordinate conversion.** The linear image-to-logical formula in
   [Image coordinates and results](usage.md#image-coordinates-and-results), with
   no undeclared display or preview scale and no second rotation or reflection
-  on transformed outputs.
+  on transformed outputs. Where a picture came in parts, a point in one part
+  maps into that part's own `logical_bounds` by its `image_pixels`, and the
+  whole picture's `model_image_pixels` plays no part.
+- **Pictures in parts.** On a client that shows its model only small
+  pictures, one observation's picture can arrive as several, each after a
+  line giving its number and where it lies. Together they are that one
+  observation: the agent reads them all, and a batch planned from any of
+  them cites it. An element cut by an edge continues in the part beside it.
+- **Looking closer.** The agent observes a whole output to find things and
+  see the general layout, and a region of it to read detail or while the
+  work stays in one part of the screen. Where something is too small or
+  unclear to read with certainty, it observes a region around that part and
+  neither guesses nor observes the whole output again. A region within
+  `WALDO_MODEL_IMAGE_MAX_EDGE` leaves Waldo unscaled. Waldo never enlarges a
+  picture, so where a small unscaled region is still unclear the agent reads
+  the text through accessibility or uses the application's own zoom.
+- **Pictures saved to a file.** Some clients save a picture they do not show
+  to a file that the model has to open. With Waldo's Antigravity CLI plugin
+  that is left only for a picture that would need more than nine parts. The
+  rest of the result stands, receipts included. The agent observes a region
+  where it knows which part matters, and opens the file where it does not,
+  or where the region's picture was saved too. It goes by whether it can see
+  the picture: the CLI's `[Resource offloaded to file://` line accompanies
+  every image, so one the agent was shown needs no file opened.
+- **Working within a region.** An Act's result shows the source of the
+  observation it cited, so a batch citing a region returns a picture of that
+  region, which can ground the next. The region holds every point the actions
+  need and the place where their effect will show; a position outside it is
+  refused. A `frame_changed` predicate names an observation of that same
+  region. The result shows nothing beyond the region's edge, so the agent
+  observes the whole output again when the work moves or the expected effect
+  does not appear. A closing `capture` action changes the source without a
+  separate Observe.
+
 ## Accessibility elements
 
 - **Accessibility elements.** An observation taken with

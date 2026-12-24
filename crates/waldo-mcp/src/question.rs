@@ -2,9 +2,13 @@
 //!
 //! MCP calls this elicitation, and each revision carries it in its own way.
 //! Under 2026-07-28 a call that needs an answer is itself answered with the
-//! question, and the client makes the call again with the reply. Under the
-//! earlier revisions the server sends a request of its own while the call
-//! waits. [`Channel`] is whichever of the two a call has, or neither.
+//! question, and the client makes the call again with the reply
+//! ([`AnsweredCalls`]). Under the earlier revisions the server sends a request
+//! of its own while the call waits ([`Questions`]). [`Channel`] is whichever of
+//! the two a call has, or neither.
+//!
+//! Either way a reply is recorded as its line is read, and not by the call
+//! that asked, so what the person said stands whatever becomes of that call.
 //!
 //! The app's answer is taken as the person's, whoever gave it: an app whose
 //! approvals they have bypassed answers for them. It can do so only for a
@@ -24,6 +28,8 @@ use std::{
 use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use waldo_settings::Permission;
+
+use crate::permission::{Permissions, SoFar};
 
 /// One question, for every permission a call still wants.
 #[derive(Debug)]
@@ -114,13 +120,13 @@ impl Question {
     const fn message(&self) -> &'static str {
         match self.about {
             [Permission::LiveDesktop] => {
-                "Let the agent use your desktop? It can then see everything open there, windows you are signed in to included, and work in it with your pointer, keyboard and clipboard. Accepting allows this until the agent's session ends."
+                "Let the agent use your desktop? It can then see everything open there, windows you are signed in to included, and work in it with your pointer, keyboard and clipboard. Accepting allows this until you quit the app the agent runs in, or tell the agent to stop."
             }
             [Permission::Accounts] => {
-                "Let the agent use your saved passwords and the accounts you are signed in to? Accepting allows this until the agent's session ends."
+                "Let the agent use your saved passwords and the accounts you are signed in to? Accepting allows this until you quit the app the agent runs in, or tell the agent to stop."
             }
             _ => {
-                "Let the agent use your desktop, your saved passwords and the accounts you are signed in to? It can then see everything open on your desktop, work there with your pointer, keyboard and clipboard, and sign in as you. Accepting allows this until the agent's session ends."
+                "Let the agent use your desktop, your saved passwords and the accounts you are signed in to? It can then see everything open on your desktop, work there with your pointer, keyboard and clipboard, and sign in as you. Accepting allows this until you quit the app the agent runs in, or tell the agent to stop."
             }
         }
     }
@@ -191,17 +197,6 @@ impl Question {
             _ => Reply::Unusable,
         }
     }
-
-    /// The 2026-07-28 result that asks the client to put this question and
-    /// make the call again.
-    pub(crate) fn input_required(&self, form: Form) -> Value {
-        json!({
-            "resultType": "input_required",
-            "inputRequests": {
-                self.key(): { "method": "elicitation/create", "params": self.params(form) }
-            },
-        })
-    }
 }
 
 const fn always_field(permission: Permission) -> &'static str {
@@ -215,63 +210,126 @@ const fn always_field(permission: Permission) -> &'static str {
 pub(crate) enum Channel {
     /// The client has not said that it can put one.
     Unavailable,
-    /// In the call's result; the call made again carries `inputResponses`.
-    Retry(Form, Option<Value>),
+    /// In the call's result, for the client to make the call again.
+    Retry(Form),
     /// In a request of the server's own.
     Session(Form, Arc<Questions>),
 }
 
-impl Channel {
-    /// The reply a call made again brings, and the question it answers,
-    /// where that is about nothing the call does not want.
-    pub(crate) fn brought(&self, wanted: &[Permission]) -> Option<(&'static Question, Reply)> {
-        let Self::Retry(_, Some(replies)) = self else {
-            return None;
-        };
-        QUESTIONS
-            .iter()
-            .filter(|question| question.about.iter().all(|one| wanted.contains(one)))
-            .find_map(|question| {
-                let reply = replies.get(question.key())?;
-                Some((question, question.read(reply)))
-            })
+/// The calls answered with a question, until the client makes each again.
+///
+/// The result carries an identifier the client has to send back with the
+/// reply (`requestState`), and everything it stands for is kept here, so
+/// nothing a client sends can change it. Each serves once: a reply sent a
+/// second time, or with no identifier of a call still out, answers nothing,
+/// and the call is served as one not made before.
+#[derive(Default)]
+pub(crate) struct AnsweredCalls {
+    waiting: StdMutex<HashMap<String, AnsweredCall>>,
+    next: AtomicU64,
+}
+
+/// A call answered with a question, as it stood then.
+pub(crate) struct AnsweredCall {
+    question: &'static Question,
+    /// What of the person's earlier answers in this call could not be kept.
+    limitations: Vec<String>,
+    /// How many Stops had been read as the call was first made.
+    pub stops_read: u64,
+}
+
+impl AnsweredCalls {
+    /// The result that asks the client to put this question and make the
+    /// call again.
+    pub(crate) fn answer_with(
+        &self,
+        question: &'static Question,
+        form: Form,
+        limitations: Vec<String>,
+        stops_read: u64,
+    ) -> Value {
+        let state = self.next.fetch_add(1, Ordering::Relaxed).to_string();
+        self.waiting().insert(
+            state.clone(),
+            AnsweredCall {
+                question,
+                limitations,
+                stops_read,
+            },
+        );
+        json!({
+            "resultType": "input_required",
+            "inputRequests": {
+                question.key(): { "method": "elicitation/create", "params": question.params(form) }
+            },
+            "requestState": state,
+        })
+    }
+
+    /// The call these parameters make again, if any.
+    pub(crate) fn made_again(&self, params: Option<&Value>) -> Option<AnsweredCall> {
+        let state = params?.get("requestState")?.as_str()?;
+        self.waiting().remove(state)
+    }
+
+    fn waiting(&self) -> MutexGuard<'_, HashMap<String, AnsweredCall>> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl AnsweredCall {
+    /// Records the reply the call made again brings. With none to the
+    /// question that was put, the person is still to be asked.
+    pub(crate) fn settle(self, params: Option<&Value>, permissions: &Permissions) -> SoFar {
+        let mut so_far = params
+            .and_then(|params| params.get("inputResponses"))
+            .and_then(|replies| replies.get(self.question.key()))
+            .map(|reply| permissions.settle(self.question, self.question.read(reply)))
+            .unwrap_or_default();
+        so_far.limitations.splice(0..0, self.limitations);
+        so_far
     }
 }
 
 /// The questions a server under the earlier revisions has put to its client.
 pub(crate) struct Questions {
     outgoing: mpsc::UnboundedSender<Value>,
-    waiting: StdMutex<HashMap<String, oneshot::Sender<Option<Value>>>>,
+    permissions: Arc<Permissions>,
+    waiting: StdMutex<HashMap<String, (&'static Question, oneshot::Sender<SoFar>)>>,
     next: AtomicU64,
-    /// Held from putting a question until its answer is recorded, so that calls
-    /// made together put one question and not one each.
+    /// Held while a question is out, so that calls made together put one
+    /// question and not one each.
     turn: Mutex<()>,
 }
 
 impl Questions {
-    pub(crate) fn new(outgoing: mpsc::UnboundedSender<Value>) -> Self {
+    pub(crate) fn new(
+        outgoing: mpsc::UnboundedSender<Value>,
+        permissions: Arc<Permissions>,
+    ) -> Self {
         Self {
             outgoing,
+            permissions,
             waiting: StdMutex::default(),
             next: AtomicU64::new(1),
             turn: Mutex::default(),
         }
     }
 
-    /// Waits until no other question is out or has its answer unrecorded.
+    /// Waits until no other question is out.
     pub(crate) async fn turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.turn.lock().await
     }
 
-    /// Puts the question and waits for the reply. Dropped before then, it
-    /// withdraws the question from the client.
-    pub(crate) async fn put(&self, question: &Question, form: Form) -> Reply {
+    /// Puts the question and waits until its reply is recorded. Dropped
+    /// before the reply arrives, it withdraws the question from the client.
+    pub(crate) async fn put(&self, question: &'static Question, form: Form) -> SoFar {
         let id = format!(
             "waldo-question-{}",
             self.next.fetch_add(1, Ordering::Relaxed)
         );
         let (reply, replied) = oneshot::channel();
-        self.waiting().insert(id.clone(), reply);
+        self.waiting().insert(id.clone(), (question, reply));
         let out = Out {
             questions: self,
             id,
@@ -282,19 +340,25 @@ impl Questions {
             "method": "elicitation/create",
             "params": question.params(form),
         }));
-        match replied.await {
-            Ok(Some(result)) => question.read(&result),
-            Ok(None) | Err(_) => Reply::Unusable,
-        }
+        replied
+            .await
+            .expect("a question still out keeps its sender")
     }
 
-    /// Hands on the client's response to a request of the server's: its
+    /// Records the client's response to a request of the server's: its
     /// result, or nothing where the client answered with an error. One that
     /// answers no question still out is ignored.
     pub(crate) fn answered(&self, id: &Value, result: Option<Value>) {
-        if let Some(waiting) = id.as_str().and_then(|id| self.waiting().remove(id)) {
-            // The call that asked may have ended meanwhile.
-            let _ = waiting.send(result);
+        let Some((question, waiting)) = id.as_str().and_then(|id| self.waiting().remove(id)) else {
+            return;
+        };
+        let reply = result.map_or(Reply::Unusable, |result| question.read(&result));
+        // The call that asked may have ended meanwhile, which leaves nobody
+        // to tell what could not be kept.
+        if let Err(untold) = waiting.send(self.permissions.settle(question, reply)) {
+            for limitation in untold.limitations {
+                eprintln!("waldo-mcp: {limitation}");
+            }
         }
     }
 
@@ -303,7 +367,9 @@ impl Questions {
         let _ = self.outgoing.send(message);
     }
 
-    fn waiting(&self) -> MutexGuard<'_, HashMap<String, oneshot::Sender<Option<Value>>>> {
+    fn waiting(
+        &self,
+    ) -> MutexGuard<'_, HashMap<String, (&'static Question, oneshot::Sender<SoFar>)>> {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -334,7 +400,7 @@ mod tests {
     use serde_json::json;
     use waldo_settings::Permission::{Accounts, LiveDesktop};
 
-    use super::{Channel, Form, QUESTIONS, Question, Reply};
+    use super::{Form, QUESTIONS, Question, Reply};
 
     #[test]
     fn no_question_has_a_required_field_and_each_offers_a_yes_for_good() {
@@ -381,23 +447,6 @@ mod tests {
         ] {
             assert_eq!(both.read(&result), reply, "{result}");
         }
-    }
-
-    #[test]
-    fn a_reply_is_taken_only_for_what_was_asked() {
-        let accepted = Channel::Retry(
-            Form::WithAlways,
-            Some(json!({"accounts": {"action": "accept"}})),
-        );
-        assert!(accepted.brought(&[LiveDesktop]).is_none());
-        let (question, reply) = accepted.brought(&[LiveDesktop, Accounts]).unwrap();
-        assert_eq!(question.about, [Accounts]);
-        assert_eq!(reply, Reply::Accepted { always: vec![] });
-        assert!(
-            Channel::Retry(Form::Bare, None)
-                .brought(&[LiveDesktop])
-                .is_none()
-        );
     }
 
     #[test]

@@ -13,7 +13,7 @@ client and the results they return. The
 | Tool | Request | Result |
 | --- | --- | --- |
 | `query` | `include_windows`, optional `desktop` | One desktop's outputs, workspaces, focus, keyboard layout and lease state, with capabilities and the list of every desktop the controller serves |
-| `observe` | `source`, `include_accessibility`, optional `continue_from` and `desktop` | An observation identifier, coordinates, a PNG and any available accessibility state; where requested accessibility state is missing or partial, `accessibility_limitation` says what and why (see [Accessibility limitations](#accessibility-limitations)) |
+| `observe` | `source`, `include_accessibility`, optional `continue_from` and `desktop` | An observation identifier, coordinates, an image and any available accessibility state; where requested accessibility state is missing or partial, `accessibility_limitation` says what and why (see [Accessibility limitations](#accessibility-limitations)) |
 | `act` | `observation_id`, ordered `actions`, `verification` predicates | Per-action receipts, the application outcome and, when available, a resulting observation. Verification runs once the actions finish: a frame-change or element predicate is judged on that resulting observation, a window predicate on a fresh inspection of the desktop's windows, and `process_exited` on whether the process still exists. An element predicate cited against an observation made without `include_accessibility`, or a frame comparison against another source, is refused before any action. An element predicate whose resulting observation has no accessibility state, because it was unavailable, is reported in `completion_error` as not measured; that comes once the batch has ended, however far it got, and the receipts say which actions ran. A Stop or a cancellation that comes before verification begins skips it; one that arrives while the predicates are being evaluated leaves their results, or their error, in a result whose `stop_reason` is `cancelled` |
 | `stop` | Empty object | Cancels the client's batch, withdraws each `act` sent before it that has not begun, answered `cancelled`, and releases its driving lease and any held input on every desktop it drives, and touches no desktop the client does not drive; `released_sessions` lists each driving session it ended with its `desktop_id`, and `cleanup_limitation` says what cleanup could not restore, such as a preserved clipboard |
 
@@ -158,12 +158,20 @@ whatever gave it:
 | Answer | What follows |
 | --- | --- |
 | Accepted | A yes for this once, or for good where the optional "always" is set. The request is served |
-| Declined | The request is refused, and so is every later one in this session, without another question, until the agent records something new with `permission` or the person gives a yes for good, here or in another session |
+| Declined | The request is refused, and so is every later one while this `waldo-mcp` process runs, without another question, until the agent records something new with `permission` or the person gives a yes for good, here or in another session |
 | Cancelled | The request is refused. The next one puts the question again |
 
 Under MCP 2026-07-28 the question comes as an `input_required` result, and the
-client makes the call again with the answer. Under the earlier revisions the
-server sends an `elicitation/create` request while the call waits.
+client makes the call again with the answer and the result's `requestState`.
+Without that value the call counts as a new one, and the question is put
+again. Under the earlier revisions the server sends an `elicitation/create`
+request while the call waits. Under any of them:
+
+- An answer is kept as soon as it arrives, even where the call that asked for
+  it is cancelled.
+- A `stop` sent while the person is being asked withdraws the `act` that
+  asked. Accepting afterwards allows what the agent does next, and does not
+  run that `act`.
 
 The question never has a required field. Clients differ in what they do with
 it, as tried with Claude Code 2.1.358, Codex CLI 0.180.0 and Antigravity CLI
@@ -176,13 +184,19 @@ it, as tried with Claude Code 2.1.358, Codex CLI 0.180.0 and Antigravity CLI
   which says to tell the agent instead. `codex exec` without the bypass
   cancels.
 - The Antigravity CLI shows its own "Do you want to proceed?" in place of the
-  question. With its permissions skipped it accepts by itself.
+  question, with the tool's name, so the person does not see there that a yes
+  covers the whole desktop, or all their accounts. With its permissions
+  skipped it accepts by itself.
 
 A client that does not declare form elicitation, or fails to put the question,
 leaves it to the agent: the request is refused, and the message tells the agent
 to ask in its conversation and record the answer. Every refusal has the code
 `permission_needed` and is not retryable, and nothing has been looked at or
 done.
+
+An `act` that cites an observation this server never returned, such as that of
+a cancelled `observe`, may be about the live desktop. Without a yes for that
+desktop it is refused with `stale_observation`, and nobody is asked.
 
 The agent records an answer given in conversation with `permission`:
 
@@ -192,7 +206,7 @@ The agent records an answer given in conversation with `permission`:
 
 | Value | Means |
 | --- | --- |
-| `once` | A yes that holds until this `waldo-mcp` process ends, which for most clients is the end of the agent's session. Where a yes for good already stands, it changes nothing |
+| `once` | A yes that holds until this `waldo-mcp` process ends. The client decides when that is: many keep the process until the person quits the app, through more than one session. Where a yes for good already stands, it changes nothing |
 | `always` | A yes for good, for every agent that uses this configuration home |
 | `ask` | Any yes is taken back, and the person is asked first |
 
@@ -210,7 +224,9 @@ Where no yes stands for some of it, the person is asked, in one question:
 
 The result gives what stands, and with `needed` the `outcome`: `permitted`,
 `declined`, `dismissed`, or `ask_in_conversation` where the client cannot put
-the question.
+the question. Beside the values above, a permission reads `declined` where the
+person has said no to it since this `waldo-mcp` process started. An agent left to ask in its
+conversation does not ask for that one again.
 
 ```json
 {"type":"permission","live_desktop":"ask","accounts":"once","outcome":"permitted"}
@@ -229,7 +245,9 @@ request, so one taken back holds from an agent's next request. An `act`
 already running is not interrupted: use `stop`. `waldo permission` shows and
 changes both.
 
-The `waldo` command is the person's own and needs no permission.
+The `waldo` command is the person's own, so it asks nothing and refuses
+nothing. An agent that runs it on the live desktop needs the same permission
+as for a tool call, and has it before the command runs.
 
 ## Command-line client
 
@@ -399,7 +417,7 @@ controller refuses, it prints the refusal and writes nothing.
 
 Full-output, region and supported foreground-window captures are oriented to
 the logical desktop. Buffer row inversion and output rotation or reflection
-are applied before PNG encoding. `coordinates.transform` describes the output;
+are applied before encoding. `coordinates.transform` describes the output;
 it has already been accounted for in the image. A frame whose flags carry a
 bit Waldo does not know fails the capture, since its orientation cannot be
 established.
@@ -408,7 +426,7 @@ established.
 `model_image_pixels` gives the delivered image dimensions. MCP preserves aspect
 ratio and limits the longest image edge to `WALDO_MODEL_IMAGE_MAX_EDGE`
 (default 2048 pixels), leaving smaller images unscaled; the CLI returns the
-controller image without that presentation resize. An image point maps into
+controller's own PNG at its captured size. An image point maps into
 `logical_bounds` as follows:
 
 ```text
@@ -417,8 +435,33 @@ logical_y = origin.y + image_y * height / model_image_pixels.height
 ```
 
 Positions in actions are desktop-logical coordinates; output and window
-identifiers come from Query. MCP returns the PNG as an image content block and
-marks it `delivered_as_content` in the structured observation.
+identifiers come from Query. MCP returns the image as an image content block
+and marks it `delivered_as_content` in the structured observation.
+
+MCP images are WebP. Windows and text usually arrive lossless; a picture
+that is smaller at quality 60, as one with a photograph in it is, arrives at
+that quality. The format never changes a picture's size in pixels. For a client or
+model that cannot read WebP, set `WALDO_MODEL_IMAGE_FORMAT=png` (see
+[Configuration](configuration.md#runtime-settings)). An image with an edge
+over 16,383 pixels, which WebP cannot hold, is sent as a PNG.
+
+Small text is lost first when a picture is scaled down, by
+`WALDO_MODEL_IMAGE_MAX_EDGE` or by the client. An Observe of a region
+returns that part of the screen as a picture of its own, unscaled where it
+fits the limit.
+
+Some clients show their model only a small picture: the Antigravity CLI
+shows one of 10,240 bytes or fewer in the call that took it, and saves a
+larger one to a file the model has to open. Its plugin therefore sets
+`WALDO_MODEL_IMAGE_MAX_BYTES`, and MCP cuts a larger picture, at its full
+resolution, into up to nine parts within that size. The result then carries
+one image content block for each part, each after a line of text such as
+`Part 2 of 4: {"image_pixels":{…},"logical_bounds":{…}}`, and the observation's
+`image.parts` lists the same in order. An image point in a part maps into that
+part's `logical_bounds` by the formula above, with the part's `image_pixels`
+in place of `model_image_pixels`, which still describes the whole picture. A
+picture that would need more than nine parts is sent whole.
+
 Geometry-dependent actions cite the observation used for their coordinates,
 and `continue_from` must name an observation of exactly the same source.
 Changed output layout, geometry or relevant focus can make that grounding

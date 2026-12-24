@@ -78,8 +78,8 @@ installer reports its exit status.
 
 The profile records the live desktop's outputs and keyboard layout as
 environment facts, from the installer's own `waldo query`, which takes no
-picture. It marks the Niri IPC capability that query exercises as available.
-Other capabilities that Query reports as available on the live desktop are
+picture. It marks as available the Niri IPC capability that query exercises
+and, where the proofs ran, the private desktop they ran on. Other capabilities that Query reports as available on the live desktop are
 marked as unexercised. Capabilities that Query reports as unavailable keep
 the limitation Query returned. Use Query to see what the controller
 currently offers.
@@ -130,11 +130,13 @@ installed manifest, MCP configuration and every skill file must match the
 candidate.
 The proof turn runs `agy -p` with its terminal sandboxed, Waldo's `query`
 and `observe` tools allowed and `act` and `stop` denied; any other tool
-asks for approval, which a headless turn cannot obtain. The CLI gives the
-model a tool result's image in the turn, and its transcript records the
-image only as a file saved beside the conversation. The turn passes only
-where the Observe result names such a file and the file holds a PNG, and
-the recorded summary counts these as `saved_png_images`.
+asks for approval, which a headless turn cannot obtain. The CLI saves every
+tool result's image to a file beside the conversation, and its transcript
+names only that file. It also shows the model an image of 10,240 bytes or
+fewer in the turn; the model has to open the file of a larger one. The turn
+passes only where the Observe result names such a file and the file holds a
+WebP or a PNG, and the recorded summary counts these as `saved_images`. It
+does not show whether the model saw the image.
 That screenshot stays with the conversation, as any Antigravity CLI
 session's images do.
 

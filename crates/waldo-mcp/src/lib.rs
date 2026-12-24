@@ -41,6 +41,7 @@
 mod error;
 mod guidance;
 mod jsonrpc;
+mod parts;
 mod permission;
 mod question;
 mod resources;
@@ -48,6 +49,8 @@ mod result;
 mod revision;
 mod server;
 mod tools;
+mod webp_image;
 
 pub use error::McpError;
+pub use result::ImagePresentation;
 pub use server::McpServer;

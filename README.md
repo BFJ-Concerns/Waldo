@@ -88,8 +88,8 @@ another drives the live one.
 
 - A running [Niri](https://github.com/YaLTeR/niri) session managed by a
   systemd user manager (`systemctl --user` must work), which runs `waldod`.
-- A Rust toolchain with Cargo (Rust 1.88 or later) and the libxkbcommon
-  development headers.
+- A Rust toolchain with Cargo (Rust 1.88 or later), a C compiler and the
+  libxkbcommon development headers.
 - At least one supported agent on `PATH`:
   [Claude Code](https://docs.anthropic.com/en/docs/claude-code) as
   `claude`, the OpenAI Codex CLI as `codex`, or the Antigravity CLI
@@ -141,6 +141,13 @@ launches the application there, observes it, acts in grounded batches, and
 calls Stop when it has finished. The private desktop is the default. Your
 agent's usual permission prompts apply to Waldo's tools.
 
+A browser on the private desktop is signed out of everything. A job that
+needs your logins, such as finding an order in your webmail, is done in your
+own browser, on your own desktop, in front of you. The agent
+[asks you first](#giving-permission), and while it works it uses your pointer
+and takes your keyboard focus, so choose a moment when you can leave the
+computer to it.
+
 ### Giving permission
 
 Some tasks need your own desktop: a document you have open there, say, or
@@ -149,7 +156,9 @@ desktop or does anything there, Waldo has its app ask you: one question, for
 the whole desktop. After a yes the agent can see and use anything you have
 open.
 
-- Accept, and it holds until the agent's session ends.
+- Accept, and it holds until you quit the app the agent runs in, or take it
+  back by telling the agent so. That can be longer than the session you gave
+  it in.
 - Say always, and no agent that uses Waldo on this computer asks again. Your
   screen may then be sent to the service of whichever agent you use, without
   a question first. Claude Code offers this in the question. In the Codex CLI
@@ -161,7 +170,13 @@ You are also asked before an agent uses your saved passwords or the accounts
 you are signed in to, on its private desktop as on yours. Tell it to use one
 in the first place, as in "sign in to the wiki with my saved password", and it
 takes that as a yes for that one, this once. An agent you have allowed to use
-your desktop can use whatever is already signed in there without asking again.
+your desktop can use whatever is already open and signed in there without
+asking again. It asks before it opens anything else with your logins, such as
+a program started with your own profile.
+
+The Antigravity CLI asks in its own words, "Do you want to proceed?", with the
+name of Waldo's tool. Your yes there covers as much as it does elsewhere: the
+whole of your desktop, or all your saved passwords and accounts.
 
 Waldo goes by what the app answers. The Codex CLI and the Antigravity CLI
 answer yes for you when you run them with approvals bypassed, so there an
@@ -180,7 +195,7 @@ waldo permission accounts ask
 ```
 
 The change holds from an agent's next request. An agent you told yes for this
-once can go on until its session ends, unless you tell it to stop.
+once can go on until you quit the app it runs in, unless you tell it to stop.
 
 Waldo holds agents to this for your desktop, and refuses their requests until
 there is a yes. For passwords and accounts it relies on the agent to say when
