@@ -545,6 +545,9 @@ find_private_desktop_prerequisites() {
         gtk=$(private_desktop_gtk_prerequisites) || return 1
     fi
     gtk_runtime="${runtime:-$gtk}"
+    if [[ -z "$runtime" ]]; then
+        qt=$(qt_fixture_prerequisites) || return 1
+    fi
     if [[ -z "$gtk_runtime" ]]; then
         french_glib=$(private_desktop_french_glib_prerequisites) || return 1
     fi
@@ -560,7 +563,7 @@ find_private_desktop_prerequisites() {
 }
 
 test_private_desktops() {
-    local niri= compositor= manager= bus= gtk= runtime= gtk_runtime= x11= french_glib= cgroup=
+    local niri= compositor= manager= bus= gtk= runtime= gtk_runtime= qt= x11= french_glib= cgroup=
     local status=0
     if [[ -z "$not_reached" ]] && ! find_private_desktop_prerequisites; then
         local not_reached="a check for the private desktop prerequisites failed"
@@ -625,6 +628,8 @@ test_private_desktops() {
         "$gtk_runtime" -p waldo-service --test nested_service
     test_with_prerequisites an_element_action_reaches_a_window_beside_the_focused_one_and_leaves_focus_alone \
         "$gtk_runtime" -p waldo-service --test nested_service
+    test_with_prerequisites a_qt_applications_elements_are_named_and_worked_in_the_window_they_were_read_in \
+        "${runtime:-$qt}" -p waldo-service --test nested_service
     test_with_prerequisites an_application_that_stopped_answering_holds_no_call_and_no_stop \
         "$gtk_runtime" -p waldo-service --test nested_service
     test_with_prerequisites a_clipboard_reader_that_stops_reading_holds_neither_the_paste_nor_the_stop \

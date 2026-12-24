@@ -15,12 +15,12 @@ use image::Rgb;
 use waldo_endpoints::DesktopEndpoints;
 use waldo_private_desktop::{DesktopSpec, PREREQUISITES, PrivateDesktop};
 use waldo_protocol::{
-    AccessibilityNode, ActRequest, ActResult, Action, ActionOutput, ApplicationOutcome, ClientId,
-    ClientMessage, DesktopId, DesktopSelector, ElementHandle, EndDesktopRequest, ErrorCode,
-    InputState, LogicalPoint, LogicalRect, MAX_ACTION_DURATION_MS, Observation, ObserveRequest,
-    PointerButton, Predicate, QueryRequest, QueryResult, ReceiptStatus, RequestId,
-    SCHEMA_MAJOR_VERSION, ServerMessage, SourceSelector, WindowId, WindowOperation,
-    WorkspaceOperation,
+    AccessibilityNode, AccessibilityOperation, ActRequest, ActResult, Action, ActionOutput,
+    ApplicationOutcome, ClientId, ClientMessage, DesktopId, DesktopSelector, ElementHandle,
+    EndDesktopRequest, ErrorCode, InputState, LogicalPoint, LogicalRect, MAX_ACTION_DURATION_MS,
+    Observation, ObserveRequest, PointerButton, Predicate, QueryRequest, QueryResult,
+    ReceiptStatus, RequestId, SCHEMA_MAJOR_VERSION, ServerMessage, SourceSelector, WindowId,
+    WindowOperation, WorkspaceOperation,
 };
 use waldo_socket::{ControllerClient, read_message, write_message};
 
@@ -1394,6 +1394,42 @@ async fn text_entry_finds_the_focus_input_gave_without_observing_it() {
         (recorded()["b"] == "copyλ-λ end!").then_some(())
     })
     .await;
+
+    // Asked for by name, the semantic route refuses that text, and nothing
+    // is entered.
+    let named = |text: &str| Action::Text {
+        text: text.into(),
+        route: waldo_protocol::TextRoutePreference::Accessibility,
+    };
+    selected(5, 5).await;
+    let before = replaced.observation.unwrap();
+    let error = refused(&mut client, &before, named("λ")).await;
+    assert_eq!(error.code, ErrorCode::UnsupportedCapability, "{error:?}");
+
+    // At a caret inside the text, and over a selection with text on both
+    // sides, it takes the rest and leaves what is beside them alone.
+    let inserted = act(&mut client, &before, vec![named("in")]).await;
+    eventually("text at the caret inside field B", || {
+        (recorded()["b"] == "copyλin-λ end!").then_some(())
+    })
+    .await;
+    let selecting = act(
+        &mut client,
+        &inserted.observation.unwrap(),
+        vec![chord(["shift", "Right"])],
+    )
+    .await;
+    selected(7, 8).await;
+    act(
+        &mut client,
+        &selecting.observation.unwrap(),
+        vec![named("+")],
+    )
+    .await;
+    eventually("the selection inside field B replaced", || {
+        (recorded()["b"] == "copyλin+λ end!").then_some(())
+    })
+    .await;
     assert_eq!(recorded()["a"], "alpha");
 }
 
@@ -1479,7 +1515,7 @@ async fn observe_field_b(
 fn set_text(element: &ElementHandle, text: &str) -> Action {
     Action::Accessibility {
         element: element.clone(),
-        operation: waldo_protocol::AccessibilityOperation::SetText { text: text.into() },
+        operation: AccessibilityOperation::SetText { text: text.into() },
     }
 }
 
@@ -1650,7 +1686,7 @@ async fn an_element_action_reaches_a_window_beside_the_focused_one_and_leaves_fo
                     set_text(&first_field, "beside"),
                     Action::Accessibility {
                         element: button.handle.clone(),
-                        operation: waldo_protocol::AccessibilityOperation::Invoke {
+                        operation: AccessibilityOperation::Invoke {
                             action: button.actions[0].clone(),
                         },
                     },
@@ -1693,7 +1729,7 @@ async fn an_element_action_reaches_a_window_beside_the_focused_one_and_leaves_fo
         &closing,
         Action::Accessibility {
             element: first_field.clone(),
-            operation: waldo_protocol::AccessibilityOperation::Focus {},
+            operation: AccessibilityOperation::Focus {},
         },
     )
     .await;
@@ -1732,6 +1768,150 @@ async fn an_element_action_reaches_a_window_beside_the_focused_one_and_leaves_fo
         "{:?}",
         unread.accessibility_limitation
     );
+}
+
+#[tokio::test]
+#[ignore = "requires Niri, Xvfb, AT-SPI, PySide6 and a systemd user manager"]
+async fn a_qt_applications_elements_are_named_and_worked_in_the_window_they_were_read_in() {
+    let root = TestDirectory::new("wdqt");
+    let ambient =
+        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+    let socket = root.0.join("controller.sock");
+    let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
+    let mut client = connect_daemon(&socket, "qt-elements").await;
+    let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
+
+    // One process has both windows, each with the same controls.
+    let record = root.0.join("qt.json");
+    let environment = ambient.launch_environment();
+    let mut command = Command::new("python3");
+    command
+        .arg(
+            Path::new("tests/fixtures/qt_controls.py")
+                .canonicalize()
+                .unwrap(),
+        )
+        .arg(&record);
+    for name in environment.unset {
+        command.env_remove(name);
+    }
+    command
+        .envs(environment.set)
+        .env("QT_QPA_PLATFORM", "wayland")
+        // Qt publishes no elements until the session says that an assistive
+        // technology is in use, which this one does not.
+        .env("QT_LINUX_ACCESSIBILITY_ALWAYS_ON", "1");
+    let mut app = Process(command.spawn().unwrap());
+    for name in ["Waldo Qt window one", "Waldo Qt window two"] {
+        wait_for_window(&mut client, &desktop, &test_probe(&root, name), &mut app).await;
+    }
+    let opened = query(&mut client, Some(DesktopSelector::Live {})).await;
+    let window_titled = |title: &str| {
+        let window = opened
+            .windows
+            .iter()
+            .find(|window| window.title.as_deref() == Some(title));
+        window.unwrap().id.clone()
+    };
+    let windows = ["one", "two"].map(|key| window_titled(&format!("Waldo Qt window {key}")));
+    let narrow = |window: &WindowId| Action::Window {
+        window_id: window.clone(),
+        operation: WindowOperation::SetSize {
+            width: 800,
+            height: 900,
+        },
+    };
+    let before = observe(&mut client, &desktop).await;
+    act(&mut client, &before, windows.iter().map(narrow).collect()).await;
+
+    // Whichever window has focus, each is worked by its own elements.
+    for (key, other, window) in [("one", "two", &windows[0]), ("two", "one", &windows[1])] {
+        let untouched = recorded_fields(&record)[other].clone();
+        let frame = observe_named(
+            &mut client,
+            &desktop,
+            window,
+            &[
+                "Waldo Qt field",
+                "Waldo Qt choices",
+                "Beta",
+                "Waldo Qt level",
+                "Waldo Qt button",
+            ],
+        )
+        .await;
+        let element = |name: &str| {
+            let mut named = frame
+                .accessibility
+                .iter()
+                .filter(|node| node.name.as_deref() == Some(name));
+            let node = named.next().unwrap();
+            assert!(named.next().is_none(), "{name} is listed twice: {frame:?}");
+            assert_eq!(node.window_id.as_ref(), Some(window), "{node:?}");
+            node
+        };
+        let button = element("Waldo Qt button");
+        let on = |name: &str, operation| Action::Accessibility {
+            element: element(name).handle.clone(),
+            operation,
+        };
+        act(
+            &mut client,
+            &frame,
+            vec![
+                set_text(&element("Waldo Qt field").handle, "\u{e9}t\u{e9}"),
+                on("Beta", AccessibilityOperation::Select {}),
+                on(
+                    "Waldo Qt level",
+                    AccessibilityOperation::SetValue { value: "7".into() },
+                ),
+                Action::Accessibility {
+                    element: button.handle.clone(),
+                    operation: AccessibilityOperation::Invoke {
+                        action: button.actions[0].clone(),
+                    },
+                },
+            ],
+        )
+        .await;
+        let worked = serde_json::json!({
+            "text": "\u{e9}t\u{e9}", "pressed": 1, "chosen": "Beta", "level": 7,
+        });
+        eventually("the window's controls to show the actions", || {
+            (recorded_fields(&record)[key] == worked).then_some(())
+        })
+        .await;
+        assert_eq!(recorded_fields(&record)[other], untouched);
+    }
+}
+
+/// An observation of the elements of `window` that lists every name given.
+async fn observe_named(
+    client: &mut ControllerClient,
+    desktop: &QueryResult,
+    window: &WindowId,
+    names: &[&str],
+) -> Observation {
+    let deadline = Instant::now() + FIXTURE_DEADLINE;
+    loop {
+        let frame = observe_elements(client, desktop, Some(window)).await;
+        let listed = |name: &&str| {
+            frame
+                .accessibility
+                .iter()
+                .any(|node| node.name.as_deref() == Some(*name))
+        };
+        if names.iter().all(listed) {
+            return frame;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{names:?} were never all listed: {:?}, {:?}",
+            frame.accessibility,
+            frame.accessibility_limitation
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 #[tokio::test]
@@ -1782,7 +1962,7 @@ async fn an_application_that_stopped_answering_holds_no_call_and_no_stop() {
     };
     let focus_field = || Action::Accessibility {
         element: field.clone(),
-        operation: waldo_protocol::AccessibilityOperation::Focus {},
+        operation: AccessibilityOperation::Focus {},
     };
     let act_request = |request_id: u64, actions: Vec<Action>| ClientMessage::Act {
         request_id: RequestId::new(request_id),
@@ -1853,9 +2033,9 @@ async fn an_application_that_stopped_answering_holds_no_call_and_no_stop() {
     let ServerMessage::Acted { result, .. } = reply else {
         panic!("Act failed: {reply:?}");
     };
-    assert_ne!(
+    assert_eq!(
         result.receipts[0].route,
-        Some(waldo_protocol::ActionRoute::Accessibility),
+        Some(waldo_protocol::ActionRoute::VirtualKeyboard),
         "{result:?}"
     );
 
@@ -1925,12 +2105,17 @@ async fn an_application_that_stopped_answering_holds_no_call_and_no_stop() {
         let ServerMessage::Acted { result, .. } = blocked.response().await.unwrap() else {
             panic!("the overtaken Act was not answered");
         };
-        let error = result.receipts[0].error.as_ref().unwrap();
-        if error.code == ErrorCode::Cancelled {
+        // A Stop that came before the application was asked says otherwise,
+        // or leaves an action that was never begun without an error.
+        let overtaken = result.receipts[0].error.as_ref().is_some_and(|error| {
+            error.code == ErrorCode::Cancelled
+                && error.message.contains("before the application answered")
+        });
+        if overtaken {
             assert_eq!(result.stop_reason, waldo_protocol::StopReason::Cancelled);
             return;
         }
-        eprintln!("the Stop did not overtake the Act: {error:?}");
+        eprintln!("the Stop did not overtake the Act: {result:?}");
     }
     panic!("no Stop overtook the Act waiting on the stopped application");
 }
