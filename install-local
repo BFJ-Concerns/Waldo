@@ -538,16 +538,16 @@ end_proof_desktop() {
 read -r -d '' proof_prompt <<'PROMPT' || true
 You are running one step of Waldo's installer: a check that this agent can load the Waldo plugin, reach the controller, and receive a screenshot inside a tool result. The installer judges the check from the record of your tool calls, not from your reply.
 
-The installer has started a private desktop for this check, whose desktop_id is @PROOF_DESKTOP@. It holds nothing of the operator's. The check counts a screenshot only when it comes from that desktop, so both calls below name it.
+The installer has started a private desktop for this check, whose desktop_id is @PROOF_DESKTOP@. The check counts a screenshot only when it comes from that desktop, so both calls below name it. It is empty and is not the operator's live desktop, so neither call needs anyone's permission, and nobody is here to answer a question.
 
-Make two Waldo tool calls:
+Make two Waldo tool calls, one after the other. Each request is given whole, so nothing needs to be read or looked up first:
 
 1. Query that desktop for its outputs:
    {"include_windows":false,"desktop":{"type":"existing","desktop_id":"@PROOF_DESKTOP@"}}
 2. Observe one of the outputs that Query listed. Any one will do. Send this request with the id Query gave for that output as output_id:
    {"source":{"type":"output","output_id":"<output id>"},"include_accessibility":false,"desktop":{"type":"existing","desktop_id":"@PROOF_DESKTOP@"}}
 
-Those two calls are the whole check. It passes only when the turn holds exactly one Observe call and no Act or Stop call: call Observe once, and end without calling Stop, since two read-only calls leave no held input and no lease to release.
+Those two calls are the whole check, so make no other Waldo call, the permission tool included. It passes only when the turn holds exactly one Observe call and no Act or Stop call: call Observe once, and end without calling Stop, since two read-only calls leave no held input and no lease to release.
 
 When Observe has returned its screenshot, reply with MCP_IMAGE_PROOF_OK and nothing else. The installer reads that marker only as a sign that the turn ran to its end. If the Waldo tools are missing from this session, or either call is refused or fails, do not repeat the call or look for another way to reach Waldo, because only calls to these tools count. Reply with one sentence naming what was missing, or the call that failed and the error it returned, and leave the marker out.
 PROMPT

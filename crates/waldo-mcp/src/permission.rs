@@ -32,28 +32,31 @@ use waldo_settings::{Permission, StandingPermissions};
 
 use crate::{guidance, result::tool_failure, tools::ToolResult};
 
-/// How far the person's yes reaches.
+/// What the operator has said, and for how long it holds.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Answer {
-    /// No yes stands: the person is asked first.
+    /// No yes stands, so the operator is asked first. Sent when they take a
+    /// yes back.
     Ask,
-    /// Yes, until this session ends.
+    /// Yes, until this server process ends, which is usually when the session
+    /// does. Also for a yes that does not say how long.
     Once,
-    /// Yes, for every agent and session from now on.
+    /// Yes, for every agent using Waldo on this computer, until the operator
+    /// takes it back.
     Always,
 }
 
-/// What the person has said since. A field left out changes nothing; with
-/// both left out the call only reports what stands.
+/// What the operator has told you. A field left out changes nothing; with both
+/// left out the call only reports what stands.
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PermissionRequest {
-    /// Looking at and working on the person's live desktop, everything open
-    /// there included.
+    /// Looking at the operator's live desktop, working on it and launching
+    /// programs onto it, with everything open there.
     pub live_desktop: Option<Answer>,
-    /// Using the person's saved passwords or the accounts they are signed in
-    /// to, on any desktop.
+    /// Using the operator's saved passwords, their own application profiles or
+    /// logins, or signing in as them, on any desktop.
     pub accounts: Option<Answer>,
 }
 
@@ -149,7 +152,9 @@ impl Permissions {
             Answer::Ask => {
                 *self.this_session().given(permission) = false;
                 self.standing.take_back(permission).err().map(|error| {
-                    format!("The permission given for good could not be taken back: {error}.")
+                    format!(
+                        "The operator's always could not be taken back, and still stands for every agent: {error}. Act as though it were taken back, and tell the operator."
+                    )
                 })
             }
             // One that stands for good already covers this session. Noting it
@@ -165,7 +170,7 @@ impl Permissions {
                 *self.this_session().given(permission) = kept.is_err();
                 kept.err().map(|error| {
                     format!(
-                        "The permission could not be kept for good, and holds for this session only: {error}."
+                        "The operator's always could not be kept, and holds as once: {error}. Go ahead, and tell the operator that agents will ask again in later sessions."
                     )
                 })
             }
@@ -191,7 +196,9 @@ impl Permissions {
 }
 
 fn unreadable(error: &io::Error) -> String {
-    format!("Waldo could not read whether the person gave permission for good: {error}.")
+    format!(
+        "Waldo could not read whether the operator has already said always, and goes by ask until they answer: {error}."
+    )
 }
 
 #[cfg(test)]
