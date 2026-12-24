@@ -6,7 +6,11 @@ use std::{
     fs::File,
     io::Write,
     os::fd::AsFd,
-    sync::{Arc, Condvar, Mutex, mpsc},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -41,6 +45,7 @@ pub struct ScriptedKeyboard {
     recorder: JoinHandle<()>,
     sent: Arc<(Mutex<Vec<SentInput>>, Condvar)>,
     seat: SeatKeyboard,
+    answering: Arc<AtomicBool>,
 }
 
 /// The seat's keyboard as the compositor holds it, through which it reports
@@ -134,6 +139,8 @@ impl ScriptedKeyboard {
             .expect("compile the scripted seat's keymap")
             .text;
         let (seat_tx, seat_rx) = mpsc::channel();
+        let answering = Arc::new(AtomicBool::new(true));
+        let still_answering = Arc::clone(&answering);
         let recorder = thread::spawn(move || {
             let (manager, seat) = answer_setup(&mut compositor, XKB_V1, &reported);
             seat_tx.send(seat).unwrap();
@@ -146,9 +153,11 @@ impl ScriptedKeyboard {
                 } else if request.object == 1 && request.opcode == 0 {
                     // Answer a checkpoint only once all preceding requests
                     // have been recorded.
-                    compositor
-                        .event(request.word(0), 0, &0u32.to_ne_bytes())
-                        .unwrap();
+                    if still_answering.load(Ordering::SeqCst) {
+                        compositor
+                            .event(request.word(0), 0, &0u32.to_ne_bytes())
+                            .unwrap();
+                    }
                 } else if Some(request.object) == keyboard {
                     let (sent, ready) = &*recorded;
                     let mut sent = sent.lock().unwrap();
@@ -185,7 +194,14 @@ impl ScriptedKeyboard {
             recorder,
             sent,
             seat,
+            answering,
         }
+    }
+
+    /// From here on the compositor reads what it is sent and answers no
+    /// round trip, as one that has stalled.
+    pub fn stop_answering(&self) {
+        self.answering.store(false, Ordering::SeqCst);
     }
 
     /// Has the seat report a keymap, which the keyboard reads when it next
@@ -224,7 +240,7 @@ impl ScriptedKeyboard {
             .with_state(|state| {
                 state
                     .device
-                    .checkpoint_for_test()
+                    .confirm()
                     .map_err(waldo_action::ActionExecutionFailure::not_executed)
             })
             .expect("round trip to the recording compositor");

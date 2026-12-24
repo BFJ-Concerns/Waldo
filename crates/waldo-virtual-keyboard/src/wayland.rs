@@ -45,6 +45,7 @@ use protocol::client::{
 };
 
 const SETUP_TIMEOUT: Duration = Duration::from_secs(1);
+const CONFIRM_TIMEOUT: Duration = Duration::from_secs(1);
 const KEYMAP_FORMAT_XKB_V1: u32 = 1;
 const KEY_RELEASED: u32 = 0;
 const KEY_PRESSED: u32 = 1;
@@ -212,15 +213,19 @@ impl Device {
         .unwrap();
     }
 
-    #[cfg(test)]
-    pub(crate) fn checkpoint_for_test(&mut self) -> Result<(), ProtocolError> {
+    /// Waits for the compositor to have read everything sent to it. A flush
+    /// alone leaves requests unread where the connection closes before the
+    /// compositor comes to it.
+    pub(crate) fn confirm(&mut self) -> Result<(), ProtocolError> {
         roundtrip(
             &self.connection,
             &mut self.queue,
             &mut self.state,
-            Instant::now() + SETUP_TIMEOUT,
+            Instant::now() + CONFIRM_TIMEOUT,
         )
-        .map_err(|error| ProtocolError::backend_failure(error.to_string(), false))
+        .map_err(|error| {
+            ProtocolError::backend_failure(format!("confirm virtual-keyboard input: {error}"), true)
+        })
     }
 
     /// Flushes and dispatches after an action; failure means the action's

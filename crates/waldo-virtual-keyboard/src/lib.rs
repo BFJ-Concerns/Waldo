@@ -252,14 +252,18 @@ impl ActionExecutor for VirtualKeyboardExecutor {
     fn release_all(&self) -> Option<String> {
         // A poisoned lock still holds the device, so recover the guard
         // rather than leave keys held. The keys are released explicitly,
-        // not through Drop, so a flush that fails is reported rather than
-        // lost: the compositor may still see those keys as down.
+        // not through Drop, so a release the compositor did not confirm is
+        // reported rather than lost: it may still see those keys as down.
         let mut guard = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut state = guard.take()?;
-        let released = state.release_held();
+        let released = if state.queue_release() {
+            state.device.confirm()
+        } else {
+            Ok(())
+        };
         drop(state);
         released.err().map(|error| {
             format!(
@@ -533,6 +537,14 @@ impl KeyboardState {
     /// their releases are planned, so the error names a flush that did not
     /// complete: the compositor may still hold what was released.
     fn release_held(&mut self) -> Result<(), ProtocolError> {
+        self.queue_release();
+        self.device.settle()
+    }
+
+    /// Queues what [`Self::release_held`] sends; whether there was anything
+    /// to release.
+    fn queue_release(&mut self) -> bool {
+        let mut queued = false;
         for keycode in self.model.held_keys() {
             let transitions = self
                 .model
@@ -547,11 +559,13 @@ impl KeyboardState {
             for transition in transitions {
                 self.emit(transition);
             }
+            queued = true;
         }
         if let Some(transition) = self.model.clear_modifier_state() {
             self.emit(transition);
+            queued = true;
         }
-        self.device.settle()
+        queued
     }
 }
 
@@ -1240,6 +1254,49 @@ mod recorded_dispatch_tests {
     }
 
     #[test]
+    fn a_release_is_reported_done_only_once_the_compositor_has_read_it() {
+        for answers in [true, false] {
+            let keyboard = ScriptedKeyboard::start("us");
+            let shift = keyboard.keycode("shift");
+            let executor = keyboard.executor();
+            let mut controller = Controller::new(Duration::from_secs(30));
+            executor
+                .execute(
+                    &Action::Key {
+                        key: "shift".into(),
+                        state: InputState::Pressed,
+                    },
+                    &token(&mut controller),
+                )
+                .unwrap();
+            if !answers {
+                keyboard.stop_answering();
+            }
+            let limitation = executor.release_all();
+            if answers {
+                assert_eq!(limitation, None);
+            } else {
+                let limitation = limitation.expect("an unread release was reported done");
+                assert!(
+                    limitation.contains("keys may still be held")
+                        && limitation.contains("deadline elapsed"),
+                    "{limitation}"
+                );
+            }
+            drop(executor);
+            assert_eq!(keys(&keyboard.finish()), [(shift, true), (shift, false)]);
+        }
+    }
+
+    #[test]
+    fn a_keyboard_that_holds_nothing_is_let_go_without_waiting_on_the_compositor() {
+        let keyboard = ScriptedKeyboard::start("us");
+        keyboard.stop_answering();
+        assert_eq!(keyboard.executor().release_all(), None);
+        assert!(keyboard.finish().is_empty());
+    }
+
+    #[test]
     fn a_stop_after_the_last_check_sends_none_of_the_actions_keys() {
         let keyboard = ScriptedKeyboard::start("us");
         let mut controller = Controller::new(Duration::from_secs(30));
@@ -1538,7 +1595,7 @@ mod release_tests {
             .release_all()
             .expect("a failed release flush must not disappear");
         assert!(
-            limitation.contains("keys may still be held") && limitation.contains("flush"),
+            limitation.contains("keys may still be held") && limitation.contains("confirm"),
             "{limitation}"
         );
         controller.end_lease(cleanup.expect("cancellation granted lease cleanup"));
