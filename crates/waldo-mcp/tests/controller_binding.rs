@@ -3297,6 +3297,94 @@ async fn a_call_that_ends_takes_its_question_with_it() {
 }
 
 #[tokio::test]
+async fn a_yes_that_comes_straight_behind_a_stop_allows_nothing() {
+    let controller = WatchedController::start();
+    let standing = controller.standing();
+    let mut client = QuestionedClient::open(controller.path.clone(), &standing).await;
+    client.call(2, "observe", observe_live()).await;
+    let (question, _) = client.question().await;
+    client.reply(question, json!({"action": "accept"})).await;
+    let seen = client.next().await["result"].clone();
+    client
+        .call(3, "permission", json!({"live_desktop": "ask"}))
+        .await;
+    client.next().await;
+    let touched = controller.live.touched();
+    let act = json!({
+        "observation_id": seen["structuredContent"]["observation"]["id"],
+        "actions": [{"type": "key_chord", "keys": ["Return"]}],
+        "verification": []
+    });
+    client.call(4, "act", act).await;
+    let (question, _) = client.question().await;
+
+    // Both lines are there to be read before the act can take its question
+    // back.
+    let stop = json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{
+        "name": "stop", "arguments": {}
+    }});
+    let always = json!({"always_live_desktop": true});
+    let accept = json!({"jsonrpc":"2.0","id":question,"result":{
+        "action": "accept", "content": always
+    }});
+    client
+        .writer
+        .write_all(format!("{stop}\n{accept}\n").as_bytes())
+        .await
+        .unwrap();
+    client.call(6, "permission", json!({})).await;
+    let mut answers = std::collections::BTreeMap::new();
+    while answers.len() < 3 {
+        let message = client.next().await;
+        if let Some(id) = message["id"].as_u64() {
+            answers.insert(id, message["result"]["structuredContent"].clone());
+        }
+    }
+    assert_eq!(answers[&4]["error"]["code"], "cancelled", "{answers:?}");
+    assert_eq!(answers[&6]["live_desktop"], "ask", "{answers:?}");
+    assert!(!standing.exists(), "it was kept for good");
+    assert_eq!(controller.live.touched(), touched, "it was worked on");
+    controller.end().await;
+}
+
+#[tokio::test]
+async fn an_earlier_answer_in_a_call_is_told_though_a_later_question_fails() {
+    let told = json!({"live_desktop": "always", "needed": ["accounts"]});
+    let stands = json!({
+        "type": "permission",
+        "live_desktop": "always",
+        "accounts": "ask",
+        "outcome": "ask_in_conversation",
+        "asked_now": true
+    });
+    let controller = WatchedController::start();
+    let mut client = QuestionedClient::open(controller.path.clone(), &controller.standing()).await;
+    client.call(2, "permission", told.clone()).await;
+    let (question, _) = client.question().await;
+    client.reply(question, json!({"action": "accept"})).await;
+    let (question, _) = client.question().await;
+    client
+        .send(json!({"jsonrpc":"2.0","id":question,"error":{"code":-32601,"message":"no"}}))
+        .await;
+    assert_eq!(client.next().await["result"]["structuredContent"], stands);
+    controller.end().await;
+
+    let controller = WatchedController::start();
+    let mut client = QuestionedClient::connect(controller.path.clone(), &controller.standing());
+    let asked = client.modern(1, "permission", told.clone(), None).await;
+    let accept = json!({"always_live_desktop": {"action": "accept"}});
+    let asked = client
+        .modern(2, "permission", told.clone(), Some((&asked, accept)))
+        .await;
+    let unusable = json!({"accounts": {"action": "unheard of"}});
+    let failed = client
+        .modern(3, "permission", told, Some((&asked, unusable)))
+        .await;
+    assert_eq!(failed["structuredContent"], stands);
+    controller.end().await;
+}
+
+#[tokio::test]
 async fn under_2026_07_28_the_question_comes_as_the_result_and_the_call_made_again_is_served() {
     let controller = WatchedController::start();
     let mut client = QuestionedClient::connect(controller.path.clone(), &controller.standing());
@@ -3448,6 +3536,14 @@ async fn under_2026_07_28_a_stop_while_the_person_is_asked_withdraws_the_act() {
     });
 
     let asked = client.modern(4, "act", act.clone(), None).await;
+    // Another question fails meanwhile, which has the agent's word taken until
+    // the app gets an answer, as it then does.
+    let needed = json!({"needed": ["accounts"]});
+    let other = client.modern(40, "permission", needed.clone(), None).await;
+    let unusable = json!({"accounts": {"action": "unheard of"}});
+    client
+        .modern(41, "permission", needed, Some((&other, unusable)))
+        .await;
     client.modern(5, "stop", json!({}), None).await;
     let touched = controller.live.touched();
     // It stays withdrawn where the client sends the same reply twice.
@@ -3463,6 +3559,10 @@ async fn under_2026_07_28_a_stop_while_the_person_is_asked_withdraws_the_act() {
         );
     }
     assert_eq!(controller.live.touched(), touched, "it was worked on");
+
+    let reported = json!({"accounts": "once"});
+    let asked = client.modern(42, "permission", reported, None).await;
+    assert_eq!(asked["resultType"], "input_required", "{asked}");
 
     // The question went with the act, so the yes to it lets nothing in, and
     // a no holds.

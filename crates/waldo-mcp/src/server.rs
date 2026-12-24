@@ -299,6 +299,7 @@ impl McpServer {
         let questions = Arc::new(Questions::new(
             responses.clone(),
             Arc::clone(&self.permissions),
+            Arc::clone(&self.stops_read),
         ));
         let output = write_responses(&mut writer, outgoing);
         tokio::pin!(output);
@@ -423,7 +424,11 @@ impl McpServer {
         let channel = match (form, era) {
             (None, _) => Channel::Unavailable,
             (Some(form), Era::Modern) => Channel::Retry(form),
-            (Some(form), Era::Handshake) => Channel::Session(form, Arc::clone(questions)),
+            (Some(form), Era::Handshake) => {
+                let act = matches!(answer, Answer::Call(ControllerTool::Act, _))
+                    .then(|| self.stops_read.load(Ordering::SeqCst));
+                Channel::Session(form, Arc::clone(questions), act)
+            }
         };
         let (stops_read, so_far) = match made {
             // An Act made again stands where it stood when it was first made,
@@ -584,10 +589,11 @@ impl McpServer {
                 question,
                 form,
                 limitations,
+                asked_now,
             } => {
                 let stops_read = self.stops_read.load(Ordering::SeqCst);
                 self.answered_calls
-                    .answer_with(question, form, limitations, stops_read)
+                    .answer_with(question, form, limitations, asked_now, stops_read)
             }
             Asked::Settled {
                 outcome,
@@ -700,6 +706,7 @@ impl McpServer {
                         question,
                         form,
                         limitations,
+                        asked_now,
                     } => {
                         // Only an Act is withdrawn by a Stop.
                         let stops_read = turn.as_ref().map_or(0, |turn| turn.stops_read);
@@ -707,6 +714,7 @@ impl McpServer {
                             question,
                             form,
                             limitations,
+                            asked_now,
                             stops_read,
                         );
                         return Some((result, None));

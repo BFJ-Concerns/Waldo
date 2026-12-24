@@ -32,7 +32,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use waldo_settings::Permission;
 
-use crate::permission::{Permissions, SoFar, Want};
+use crate::permission::{Outcome, Permissions, SoFar, Want};
 
 /// One question, for the permissions a call still wants.
 #[derive(Debug, Eq, PartialEq)]
@@ -242,8 +242,9 @@ pub(crate) enum Channel {
     Unavailable,
     /// In the call's result, for the client to make the call again.
     Retry(Form),
-    /// In a request of the server's own.
-    Session(Form, Arc<Questions>),
+    /// In a request of the server's own. For an Act it carries how many Stops
+    /// had been read as the Act was, since a later one withdraws it.
+    Session(Form, Arc<Questions>, Option<u64>),
 }
 
 /// The calls answered with a question, until the client makes each again.
@@ -280,6 +281,8 @@ pub(crate) struct AnsweredCall {
     question: &'static Question,
     /// What of the person's earlier answers in this call could not be kept.
     limitations: Vec<String>,
+    /// Whether an earlier question of this call's has been answered.
+    asked_now: bool,
     /// How many Stops had been read as the call was first made.
     pub stops_read: u64,
 }
@@ -292,6 +295,7 @@ impl AnsweredCalls {
         question: &'static Question,
         form: Form,
         limitations: Vec<String>,
+        asked_now: bool,
         stops_read: u64,
     ) -> Value {
         let number = self.next.fetch_add(1, Ordering::Relaxed);
@@ -301,6 +305,7 @@ impl AnsweredCalls {
             AnsweredCall {
                 question,
                 limitations,
+                asked_now,
                 stops_read,
             },
         );
@@ -356,6 +361,7 @@ impl AnsweredCall {
             .map(|reply| permissions.settle(self.question, reply))
             .unwrap_or_default();
         so_far.limitations.splice(0..0, self.limitations);
+        so_far.asked_now |= self.asked_now;
         so_far
     }
 
@@ -367,7 +373,10 @@ impl AnsweredCall {
         permissions: &Permissions,
     ) -> bool {
         match self.reply(params) {
-            Some(Reply::Accepted { .. }) => true,
+            Some(Reply::Accepted { .. }) => {
+                permissions.note_app_asked(true);
+                true
+            }
             Some(reply) => {
                 permissions.settle(self.question, reply);
                 false
@@ -383,11 +392,21 @@ impl AnsweredCall {
     }
 }
 
+/// A question put and not yet answered, as its reply is read.
+struct Waiting {
+    question: &'static Question,
+    /// For an Act, how many Stops had been read as it was.
+    act: Option<u64>,
+    settled: oneshot::Sender<SoFar>,
+}
+
 /// The questions a server under the earlier revisions has put to its client.
 pub(crate) struct Questions {
     outgoing: mpsc::UnboundedSender<Value>,
     permissions: Arc<Permissions>,
-    waiting: StdMutex<HashMap<String, (&'static Question, oneshot::Sender<SoFar>)>>,
+    waiting: StdMutex<HashMap<String, Waiting>>,
+    /// How many Stops have been read from the client.
+    stops_read: Arc<AtomicU64>,
     next: AtomicU64,
     /// Held while a question is out, so that calls made together put one
     /// question and not one each.
@@ -398,10 +417,12 @@ impl Questions {
     pub(crate) fn new(
         outgoing: mpsc::UnboundedSender<Value>,
         permissions: Arc<Permissions>,
+        stops_read: Arc<AtomicU64>,
     ) -> Self {
         Self {
             outgoing,
             permissions,
+            stops_read,
             waiting: StdMutex::default(),
             next: AtomicU64::new(1),
             turn: Mutex::default(),
@@ -415,13 +436,25 @@ impl Questions {
 
     /// Puts the question and waits until its reply is recorded. Dropped
     /// before the reply arrives, it withdraws the question from the client.
-    pub(crate) async fn put(&self, question: &'static Question, form: Form) -> SoFar {
+    pub(crate) async fn put(
+        &self,
+        question: &'static Question,
+        form: Form,
+        act: Option<u64>,
+    ) -> SoFar {
         let id = format!(
             "waldo-question-{}",
             self.next.fetch_add(1, Ordering::Relaxed)
         );
-        let (reply, replied) = oneshot::channel();
-        self.waiting().insert(id.clone(), (question, reply));
+        let (settled, replied) = oneshot::channel();
+        self.waiting().insert(
+            id.clone(),
+            Waiting {
+                question,
+                act,
+                settled,
+            },
+        );
         let out = Out {
             questions: self,
             id,
@@ -439,15 +472,33 @@ impl Questions {
 
     /// Records the client's response to a request of the server's: its
     /// result, or nothing where the client answered with an error. One that
-    /// answers no question still out is ignored.
+    /// answers no question still out is ignored. So is a yes for an Act that a
+    /// Stop has withdrawn, which may be read before the Act has taken its
+    /// question back.
     pub(crate) fn answered(&self, id: &Value, result: Option<Value>) {
-        let Some((question, waiting)) = id.as_str().and_then(|id| self.waiting().remove(id)) else {
+        let Some(Waiting {
+            question,
+            act,
+            settled,
+        }) = id.as_str().and_then(|id| self.waiting().remove(id))
+        else {
             return;
         };
         let reply = result.map_or(Reply::Unusable, |result| question.read(&result));
+        let withdrawn = act.is_some_and(|read| read != self.stops_read.load(Ordering::SeqCst));
+        let so_far = if withdrawn && matches!(reply, Reply::Accepted { .. }) {
+            self.permissions.note_app_asked(true);
+            // The Act is answered as withdrawn, whatever this says.
+            SoFar {
+                outcome: Some(Outcome::Dismissed),
+                ..SoFar::default()
+            }
+        } else {
+            self.permissions.settle(question, reply)
+        };
         // The call that asked may have ended meanwhile, which leaves nobody
         // to tell what could not be kept.
-        if let Err(untold) = waiting.send(self.permissions.settle(question, reply)) {
+        if let Err(untold) = settled.send(so_far) {
             for limitation in untold.limitations {
                 eprintln!("waldo-mcp: {limitation}");
             }
@@ -459,9 +510,7 @@ impl Questions {
         let _ = self.outgoing.send(message);
     }
 
-    fn waiting(
-        &self,
-    ) -> MutexGuard<'_, HashMap<String, (&'static Question, oneshot::Sender<SoFar>)>> {
+    fn waiting(&self) -> MutexGuard<'_, HashMap<String, Waiting>> {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }

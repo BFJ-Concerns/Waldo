@@ -196,6 +196,8 @@ pub(crate) enum Asked {
         question: &'static Question,
         form: Form,
         limitations: Vec<String>,
+        /// Whether an earlier question of this call's has been answered.
+        asked_now: bool,
     },
 }
 
@@ -253,9 +255,10 @@ impl Permissions {
                         question,
                         form: *form,
                         limitations,
+                        asked_now,
                     };
                 }
-                Channel::Session(form, questions) => {
+                Channel::Session(form, questions, act) => {
                     let _turn = questions.turn().await;
                     // The answer to a question that was out meanwhile may
                     // have settled this one.
@@ -263,13 +266,18 @@ impl Permissions {
                         asked_now = true;
                         continue;
                     }
-                    let answered = questions.put(question, *form).await;
+                    let answered = questions.put(question, *form, *act).await;
                     outcome = answered.outcome;
-                    asked_now = answered.asked_now;
+                    asked_now |= answered.asked_now;
                     limitations.extend(answered.limitations);
                 }
             }
         }
+    }
+
+    /// Notes whether the app has put a question and got an answer to it.
+    pub(crate) fn note_app_asked(&self, asked: bool) {
+        self.this_session().app_failed_to_ask = !asked;
     }
 
     /// Records the reply to a question. A yes has no outcome yet, since it
@@ -279,7 +287,7 @@ impl Permissions {
             asked_now: reply != Reply::Unusable,
             ..SoFar::default()
         };
-        self.this_session().app_failed_to_ask = reply == Reply::Unusable;
+        self.note_app_asked(reply != Reply::Unusable);
         match reply {
             Reply::Accepted { always } => {
                 for &permission in question.about {
@@ -550,10 +558,14 @@ mod tests {
         for (action, stands) in [("accept", "once"), ("decline", "declined")] {
             let permissions = Arc::new(Permissions::new(StandingPermissions::none()));
             let (outgoing, mut sent) = mpsc::unbounded_channel();
-            let questions = Arc::new(Questions::new(outgoing, Arc::clone(&permissions)));
+            let questions = Arc::new(Questions::new(
+                outgoing,
+                Arc::clone(&permissions),
+                Arc::default(),
+            ));
             let asking = tokio::spawn({
                 let permissions = Arc::clone(&permissions);
-                let channel = Channel::Session(Form::WithAlways, Arc::clone(&questions));
+                let channel = Channel::Session(Form::WithAlways, Arc::clone(&questions), None);
                 async move {
                     permissions
                         .ask(
@@ -589,6 +601,7 @@ mod tests {
                 Question::first_of(&[Want::any(Permission::Accounts)]),
                 Form::WithAlways,
                 vec!["an earlier limitation".into()],
+                false,
                 3,
             )["requestState"]
                 .clone()
