@@ -16,16 +16,20 @@
 //! at least once since the last wider difference, and stays within the
 //! values it has taken since. The move that first turns a pixel back may
 //! go past them: a caret first seen part way through a fade, then drawn
-//! solid by a key, fades out past where it was first seen. A narrow difference whose pixels have still
-//! not turned back once [`CARET_TURN`] has passed since the first such
-//! difference is a change, and so is each later one that moves a pixel of
-//! that change again; a change leaves nothing undecided, so it settles once
-//! it stops. A narrow difference that moves none of a change's pixels is
+//! solid by a key, fades out past where it was first seen. A narrow
+//! difference whose pixels have still not turned back once [`CARET_TURN`]
+//! has passed since the first such difference is a change, provided no two
+//! frames since came further apart than [`CARET_UNSEEN_TURN`]. Across a
+//! longer gap a caret can turn twice unseen and look as if it went on one
+//! way, so the change then takes [`CARET_TURN_DIFFERENCES`] such
+//! differences. Each later difference that moves a pixel of a change again
+//! is one too; a change leaves nothing undecided, so it settles once it
+//! stops. A narrow difference that moves none of a change's pixels is
 //! undecided for a second of its own. A blink settles nothing while pixels
-//! an earlier narrow difference changed are neither turned back nor part
-//! of a change. A frame that
-//! matches the one before decides nothing, so a caret sampled more slowly
-//! than it blinks, and seen off twice running, is not taken for a change.
+//! an earlier narrow difference changed are neither turned back nor part of
+//! a change. A frame that matches the one before decides nothing, so a
+//! caret sampled more slowly than it blinks, and seen off twice running, is
+//! not taken for a change.
 //!
 //! So a caret that fades in and out, by turns one column and two, is a blink
 //! once it has turned, while a line whose colour keeps moving one way, a
@@ -55,6 +59,15 @@ const CARET_MAX_HEIGHT: f64 = 64.0;
 /// shows it for 0.8 seconds of each 1.2, and Qt and Chromium for half of a
 /// second.
 pub(crate) const CARET_TURN: Duration = Duration::from_secs(1);
+/// The longest time between two frames in which a caret cannot turn back and
+/// turn again unseen: GTK holds its caret solid, and then off, for 0.3 seconds
+/// of each blink.
+const CARET_UNSEEN_TURN: Duration = Duration::from_millis(250);
+/// How many narrow differences, none of which turns back, a change takes where
+/// frames came further apart than [`CARET_UNSEEN_TURN`]. Each frame can then
+/// catch a fading caret further on in a different blink, and a few in a row do
+/// by chance.
+const CARET_TURN_DIFFERENCES: u32 = 6;
 
 /// How the pixels of two frames differ.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -146,9 +159,24 @@ pub(crate) struct CaretBlinks {
     /// What each pixel a narrow difference changed has done since the last
     /// wider difference.
     pixels: BTreeMap<(u32, u32), PixelHistory>,
-    /// When the first narrow difference still undecided was seen: one
-    /// whose pixels have neither turned back nor been taken for a change.
-    undecided_since: Option<Instant>,
+    /// The narrow differences still undecided: those whose pixels have
+    /// neither turned back nor been taken for a change.
+    undecided: Option<Undecided>,
+    /// When the last frame was seen.
+    last_frame: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Undecided {
+    /// When the first of them was seen.
+    since: Instant,
+    /// How many there have been.
+    differences: u32,
+    /// Whether two frames since came further apart than
+    /// [`CARET_UNSEEN_TURN`].
+    sparse: bool,
+    /// Whether the last frame differed from the one before it.
+    moving: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -169,11 +197,17 @@ impl CaretBlinks {
     /// What `difference`, between the frame taken at `at` and the frame
     /// before it, is.
     pub(crate) fn classify(&mut self, difference: Difference, at: Instant) -> Verdict {
+        let last_frame = self.last_frame.replace(at);
+        if let Some(undecided) = &mut self.undecided {
+            undecided.sparse |= last_frame
+                .is_some_and(|last| at.saturating_duration_since(last) > CARET_UNSEEN_TURN);
+            undecided.moving = difference != Difference::None;
+        }
         match difference {
             Difference::None => Verdict::NoChange,
             Difference::Wider => {
                 self.pixels.clear();
-                self.undecided_since = None;
+                self.undecided = None;
                 Verdict::Change
             }
             Difference::CaretSized(changed) => {
@@ -194,20 +228,28 @@ impl CaretBlinks {
                         .values()
                         .all(|history| history.turned() || history.changed)
                     {
-                        self.undecided_since = None;
+                        self.undecided = None;
                     }
                     return Verdict::NoChange;
                 }
                 if unturned {
-                    self.undecided_since.get_or_insert(at);
+                    self.undecided
+                        .get_or_insert(Undecided {
+                            since: at,
+                            differences: 0,
+                            sparse: false,
+                            moving: true,
+                        })
+                        .differences += 1;
                 }
-                if let Some(since) = self.undecided_since
-                    && at.saturating_duration_since(since) >= CARET_TURN
-                {
+                if self.undecided.is_some_and(|undecided| {
+                    at.saturating_duration_since(undecided.since) >= CARET_TURN
+                        && (!undecided.sparse || undecided.differences >= CARET_TURN_DIFFERENCES)
+                }) {
                     for history in self.pixels.values_mut() {
                         history.changed |= !history.turned();
                     }
-                    self.undecided_since = None;
+                    self.undecided = None;
                     return Verdict::Change;
                 }
                 if continues_a_change {
@@ -221,7 +263,20 @@ impl CaretBlinks {
 
     /// When the first of the narrow differences still undecided was seen.
     pub(crate) fn undecided_since(&self) -> Option<Instant> {
-        self.undecided_since
+        self.undecided.map(|undecided| undecided.since)
+    }
+
+    /// How long after the first of the narrow differences still undecided to
+    /// go on capturing, each capture coming `next_capture` after the last, to
+    /// see whether they are a blink or a change.
+    pub(crate) fn time_to_decide(&self, next_capture: Duration) -> Duration {
+        let turn = CARET_TURN + next_capture;
+        match self.undecided {
+            Some(undecided) if undecided.sparse && undecided.moving => {
+                turn.max(next_capture * (CARET_TURN_DIFFERENCES - 1))
+            }
+            _ => turn,
+        }
     }
 
     /// Records the pixel's move and says whether it is a caret's, one that
@@ -612,6 +667,46 @@ mod tests {
     }
 
     #[test]
+    fn a_fading_caret_caught_further_on_by_slow_captures_is_not_a_change() {
+        // Frames 0.4 seconds apart each catch the caret of another blink
+        // further on in its fade, and then one drawn solid.
+        let started = Instant::now();
+        let mut blinks = CaretBlinks::default();
+        let shades = [20, 60, 100, 140, 180, 230, 20];
+        let verdicts: Vec<_> = shades
+            .windows(2)
+            .enumerate()
+            .map(|(index, pair)| {
+                let difference = measure(&line_of_shade(pair[0]), &line_of_shade(pair[1]), 1.0);
+                blinks.classify(difference, started + CARET_TURN * 2 / 5 * index as u32)
+            })
+            .collect();
+
+        assert_eq!(verdicts[..5], [Undecided; 5]);
+        assert_eq!(verdicts[5], NoChange);
+    }
+
+    #[test]
+    fn one_late_frame_is_enough_to_hide_a_caret_turning() {
+        // Close frames catch a caret fading out, a late one catches it lower
+        // in another blink, and it goes on fading out.
+        let started = Instant::now();
+        let mut blinks = CaretBlinks::default();
+        let mut step = |from: u8, to: u8, milliseconds| {
+            blinks.classify(
+                measure(&line_of_shade(from), &line_of_shade(to), 1.0),
+                started + Duration::from_millis(milliseconds),
+            )
+        };
+
+        assert_eq!(step(20, 60, 0), Undecided);
+        assert_eq!(step(60, 90, 50), Undecided);
+        assert_eq!(step(90, 130, 1_250), Undecided);
+        assert_eq!(step(130, 170, 1_300), Undecided);
+        assert_eq!(step(170, 60, 1_900), NoChange);
+    }
+
+    #[test]
     fn a_line_that_turns_once_and_then_keeps_moving_one_way_is_a_change() {
         let frames: Vec<_> = [100, 90]
             .into_iter()
@@ -785,17 +880,15 @@ mod tests {
 
         assert_eq!(step(&mut blinks, 200, 150, started), Undecided);
         assert_eq!(blinks.undecided_since(), Some(started));
-        // A frame like the one before decides nothing however late it comes.
-        assert_eq!(
-            blinks.classify(Difference::None, started + CARET_TURN * 2),
-            NoChange
-        );
+        // A frame like the one before decides nothing.
+        for quarter in 1..4 {
+            assert_eq!(
+                blinks.classify(Difference::None, started + CARET_TURN * quarter / 4),
+                NoChange
+            );
+        }
         assert_eq!(blinks.undecided_since(), Some(started));
-        assert_eq!(
-            step(&mut blinks, 150, 100, started + CARET_TURN / 2),
-            Undecided
-        );
-        assert_eq!(step(&mut blinks, 100, 50, started + CARET_TURN), Change);
+        assert_eq!(step(&mut blinks, 150, 50, started + CARET_TURN), Change);
         // A change leaves nothing undecided, and the next like it is one too.
         assert_eq!(blinks.undecided_since(), None);
         assert_eq!(step(&mut blinks, 50, 40, started + CARET_TURN * 2), Change);
