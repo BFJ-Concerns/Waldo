@@ -1,0 +1,105 @@
+---
+description: What an agent's question about your desktop or your accounts covers, how long each answer lasts, and how to take it back
+---
+
+# Giving an agent permission
+
+An agent that uses Waldo works on a private desktop of its own, and needs no
+permission for that. It asks you before it uses either of two things of yours:
+
+- **your desktop**, with everything open on it, or
+- **your saved passwords and the accounts you are signed in to**.
+
+You can say no to either. The agent leaves that alone, does what it can
+without it, and tells you what it could not do.
+
+## What a yes covers
+
+A yes to your desktop is for all of it. The agent can see everything open
+there, windows you are signed in to included, and can use any of it with your
+pointer, keyboard and clipboard. The pictures it takes go to the service your
+agent uses.
+
+A yes to your passwords and accounts is for all of them, on the agent's
+private desktop as on yours. It lets the agent sign in as you, have a password
+manager fill in a login, or start a program with your own profile.
+
+The two are separate. An agent allowed to use your desktop can use what is
+already open and signed in there. It asks again before it signs in to anything
+else or uses a saved password. Where a task needs both, one question covers
+both.
+
+## What each answer does
+
+| Your answer | What happens |
+| --- | --- |
+| Yes | Holds until you quit the app the agent runs in, or tell the agent to stop. |
+| Always | Every agent that uses Waldo on this computer goes ahead without asking, until you [take it back](#see-or-take-back-what-you-allowed). |
+| No | You are not asked again until you quit the app. If you change your mind sooner, tell the agent. |
+| Closing the question | Counts as a no for now. The question comes back if the agent tries again. |
+
+A yes can outlast the conversation you gave it in, because many apps keep
+Waldo running from one conversation to the next. Once you have quit the app an
+agent asks again, even in a conversation you resume. It can ask sooner if the
+app restarts Waldo.
+
+With always, your screen may be sent to the service of whichever agent you
+use, with no question first.
+
+## How the question looks in your app
+
+- **Claude Code** shows Waldo's question, with an optional box for always.
+- **The Codex CLI** shows Waldo's question with no such box. To allow it
+  always, tell the agent so.
+- **The Antigravity CLI** asks "Do you want to proceed?" and names Waldo's
+  tool, without saying how much a yes covers. It covers as much as it does
+  elsewhere: your whole desktop, or all your passwords and accounts. To allow
+  it always, tell the agent so.
+- **Other apps** may show the question, or leave the agent to ask you in the
+  conversation.
+
+> [!WARNING]
+> The Codex CLI and the Antigravity CLI answer yes for you when you run them
+> with their approvals bypassed. An agent there can use your desktop without
+> your seeing a question.
+
+## Saying yes in the request
+
+If you ask for work to be done on your own desktop, the agent takes that as a
+yes to your desktop, and it lasts as long as any other yes.
+
+If you tell it to use a particular login, as in "sign in to the wiki with my
+saved password", it takes that as a yes for that login, this once.
+
+## See or take back what you allowed
+
+To stop an agent you said yes to, tell it to stop using your desktop or your
+accounts, or quit the app it runs in. If it is in the middle of something,
+[Taking back control](../README.md#taking-back-control) says how to interrupt
+it.
+
+To see what every agent may do without asking, and to go back to being asked:
+
+```sh
+waldo permission
+waldo permission live-desktop ask
+waldo permission accounts ask
+```
+
+The change holds from an agent's next request. It does not end a plain yes,
+which holds until you quit the app or tell the agent to stop. Put `always` in
+place of `ask` to allow something for good.
+
+If your shell cannot find `waldo`, it is in `~/.cargo/bin` unless you
+installed it elsewhere.
+
+## What Waldo can and cannot hold an agent to
+
+For your desktop, Waldo refuses the agent's requests until there is a yes. For
+passwords and accounts it cannot tell when an agent uses one, so it relies on
+the agent to ask.
+
+Neither is a defence against an agent that sets out to get round it. The
+`waldo` command, for one, asks nobody: it is there for you, and an agent that
+can run commands can run it too. Waldo's guidance tells the agent to get your
+yes first.

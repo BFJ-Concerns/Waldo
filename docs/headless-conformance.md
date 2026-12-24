@@ -71,17 +71,23 @@ also as `fixture-output.log`. Every fixture runs in English whatever the
 session's language, since the circuits find some controls by the names a
 toolkit gives them.
 
-A journey or coherent Act that falls short names everything it lacked. A
-check that fails sends Stop before its fixture is ended, and every
-clean-up step then runs: one that also fails is reported beside the first
-failure. Interrupting the verifier, or sending it SIGTERM, ends its
-fixtures and its controller with it. A campaign that could not end its controller still writes its
-summary, with the reason under `controller_shutdown_error`.
+A journey or coherent Act that finished but fell short names everything it
+lacked. One whose fixture never showed the typed text, the drag or another
+input the check waits for fails with a time limit instead, and names none of
+them. The fixture's last state and events are then under `failures/`.
+
+A check that fails sends Stop, and every clean-up step then runs: one that
+also fails is reported beside the first failure. Interrupting the verifier,
+or sending it SIGTERM, ends its fixtures and its controller with it. A
+campaign that could not end its controller still writes its summary, with
+the reason under `controller_shutdown_error`.
 
 Each toolkit journey types a private text. The saved request holds a label
 in its place, and the campaign ends by looking for that text in everything
-it kept. `private_marker_typed` in `summary.json` says whether a fixture
-received the text, without which that search shows nothing.
+it kept. That search shows nothing unless a fixture received the text.
+`private_marker_typed` in `summary.json` is true once a toolkit journey has
+run to its end with the text in its fixture. It stays false where every
+journey stopped early, even if one had received the text by then.
 
 The toolkit journeys check the entry's journal for the explicit F6 press
 and release and Ctrl+F7 chord, including each transition. The typed marker
@@ -105,9 +111,10 @@ the coordinate circuits begin with.
 The coordinate circuit's first step clicks a grid that shows nothing of the
 click and changes the colour of one cell two and a half seconds later. One
 Act clicks, waits for `frame_changed` and captures. It passes only where the
-wait reported a change and the returned picture shows it. It fails where the
-wait reported a change the picture lacks, or missed one the grid had made.
-`delayed_completion` in the circuit's `summary.json` records each part.
+wait reported a change and the returned picture shows it, and
+`delayed_completion` in the circuit's `summary.json` records each part. A
+wait that times out makes the Act an error. The circuit then fails with that
+error and writes no `summary.json`.
 
 ### The clipboard circuit
 
@@ -166,9 +173,9 @@ Niri names a client outside that process tree and the X server shows the
 window in its client list or root window tree (`x11_root_window_seen`).
 The three legacy GTK circuits and the coherent Act use the GTK admission
 result. Their cells are unavailable when that preflight cannot admit GTK.
-`runtime_backend` is what the fixture reports. GTK and Qt read theirs from the connection they made
-(`GdkWaylandDisplay`, `wayland`, `xcb`). Electron's `ozone-wayland` is the
-platform it was asked for.
+`runtime_backend` is what the fixture reports. GTK and Qt read theirs from
+the connection they made (`GdkWaylandDisplay`, `wayland`, `xcb`). Electron's
+`ozone-wayland` is the platform it was asked for.
 
 ## With the runtimes installed
 
