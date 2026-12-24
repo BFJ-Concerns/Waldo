@@ -8,9 +8,11 @@ use waldo_controller::ExecutionToken;
 use waldo_protocol::{ElementHandle, LogicalPoint, LogicalRect, ProtocolError, WindowState};
 
 use super::{
-    ACCESSIBLE, AccessibilityBackend, NoFocus, ObservedElement, OrGone, ReadError, TEXT, bus::Bus,
-    optional, optional_property, proxy, read_extents, read_states, required, screen_offset,
-    translated,
+    ACCESSIBLE, AccessibilityBackend, NoFocus, ObservedElement, OrGone, ReadError, TEXT,
+    browser_focus::{BrowserFocus, browser_focus, upward},
+    bus::Bus,
+    optional, optional_property, proxy, read_extents, read_focus_node, read_states, required,
+    screen_offset, translated,
 };
 
 /// Where the focus of a window is, as its application shows it.
@@ -61,9 +63,9 @@ impl AccessibilityBackend {
         let cancelled = || cancellation.is_cancelled();
         let bus = Bus::cancellable(&connection, &cancelled);
         if let Some(known) = known
-            && let Some(focused) = self.read_focused(&bus, known)?
+            && let Some(view) = self.view_from(&bus, known)?
         {
-            return Ok(FocusView::On(focused));
+            return Ok(view);
         }
         match self.search_focus(window, desktop_windows, cancellation)? {
             // Focus that left the element between the two reads is moving.
@@ -73,6 +75,43 @@ impl AccessibilityBackend {
             Err(NoFocus::Nowhere) => Ok(FocusView::Nowhere),
             Err(NoFocus::Unseen(reason)) => Ok(FocusView::Unseen(reason)),
         }
+    }
+
+    /// The focus as it is found from `known`, the element last seen with it:
+    /// still there, or elsewhere in the same browser window. `None` where
+    /// the window has to be searched.
+    fn view_from(
+        &self,
+        bus: &Bus<'_>,
+        known: &ElementHandle,
+    ) -> Result<Option<FocusView>, ProtocolError> {
+        let Some(observed) = self.issued(known)? else {
+            return Ok(None);
+        };
+        let root = &observed.window_root;
+        // An element of a page says that it has the focus while the address
+        // bar has it.
+        let key = match browser_focus(bus, root).or_gone()? {
+            None => return Ok(None),
+            Some(None) => return Ok(self.read_focused(bus, known)?.map(FocusView::On)),
+            Some(Some(BrowserFocus::On(key))) => key,
+            Some(Some(BrowserFocus::Nowhere | BrowserFocus::PageUnlisted)) => {
+                return Ok(Some(FocusView::Nowhere));
+            }
+        };
+        let Some(node) = read_focus_node(bus, &key).or_gone()? else {
+            return Ok(Some(FocusView::Nowhere));
+        };
+        let handle = self.state()?.registry.handle_for(
+            key,
+            root.clone(),
+            &observed.window,
+            node.accessible_id,
+        );
+        Ok(Some(
+            self.read_focused(bus, &handle)?
+                .map_or(FocusView::Nowhere, FocusView::On),
+        ))
     }
 
     /// Whether `element` lies under `point` on the screen, given where its
@@ -91,9 +130,11 @@ impl AccessibilityBackend {
         let connection = self.connection()?;
         let cancelled = || cancellation.is_cancelled();
         let bus = Bus::cancellable(&connection, &cancelled);
-        let root = read_extents(&bus, &observed.window_root).or_gone()?;
         let bounds = read_extents(&bus, &observed.key).or_gone()?;
-        let Some(offset) = screen_offset(root.flatten(), window_bounds) else {
+        let Some(offset) = window_offset(&bus, &observed, window_bounds)
+            .or_gone()?
+            .flatten()
+        else {
             return Ok(false);
         };
         Ok(bounds
@@ -106,13 +147,7 @@ impl AccessibilityBackend {
     }
 
     fn issued(&self, element: &ElementHandle) -> Result<Option<ObservedElement>, ProtocolError> {
-        let state = self.state.lock().map_err(|_| {
-            ProtocolError::backend_failure(
-                "accessibility handle registry is poisoned".to_owned(),
-                false,
-            )
-        })?;
-        Ok(state.registry.handles.get(element).cloned())
+        Ok(self.state()?.registry.handles.get(element).cloned())
     }
 
     /// `element` as it is now, where it still has focus.
@@ -131,6 +166,34 @@ impl AccessibilityBackend {
             place,
         }))
     }
+}
+
+/// How far the extents of the window's elements must move to land on the
+/// screen, given where the window is there. Chromium's extents of a window
+/// take in the shadow it draws around it, so there the outermost element of
+/// the window's own size stands for the window. One in a page does not, as a
+/// page scrolls.
+fn window_offset(
+    bus: &Bus<'_>,
+    observed: &ObservedElement,
+    window: LogicalRect,
+) -> Result<Option<LogicalPoint>, ReadError> {
+    let root = read_extents(bus, &observed.window_root)?;
+    if let Some(offset) = screen_offset(root, window) {
+        return Ok(Some(offset));
+    }
+    for (key, role) in upward(bus, &observed.window_root, &observed.key)?
+        .iter()
+        .rev()
+    {
+        if *role == Role::DocumentWeb {
+            break;
+        }
+        if let Some(offset) = screen_offset(read_extents(bus, key)?, window) {
+            return Ok(Some(offset));
+        }
+    }
+    Ok(None)
 }
 
 fn read_focused_element(

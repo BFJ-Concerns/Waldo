@@ -209,7 +209,7 @@ fn click(
     confirm_selected(cancellation, || chosen(accessible, can_leave))
 }
 
-fn parent_of(accessible: &Object<'_>) -> Result<Option<ObjectKey>, ReadError> {
+pub(crate) fn parent_of(accessible: &Object<'_>) -> Result<Option<ObjectKey>, ReadError> {
     let parent: ObjectRefOwned = required(
         accessible,
         accessible.get_property("Parent"),

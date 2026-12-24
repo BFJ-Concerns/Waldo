@@ -1,0 +1,32 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Waldo login</title>
+<!-- A login form whose fields fill the page, so that a click on the upper or
+     the lower half reaches the name or the password. The title says what the
+     form was submitted with, for a test to read without the accessibility
+     tree. The address's `slow` is how long, in milliseconds, the page's
+     script is busy with each key and press before the browser may go on. -->
+<style>
+  html, body, form { height: 100%; margin: 0 }
+  input { display: block; box-sizing: border-box; width: 100%; height: 45% }
+</style>
+<form onsubmit="submitted(event)">
+  <input name="name" aria-label="Name" autocomplete="off">
+  <input name="password" aria-label="Password" type="password" autocomplete="off">
+  <button>Log in</button>
+</form>
+<script>
+const asked = new URLSearchParams(location.search);
+const slow = Number(asked.get("slow") ?? 0);
+for (const kind of ["keydown", "mousedown"])
+  addEventListener(kind, () => {
+    const start = performance.now();
+    while (performance.now() - start < slow);
+  }, true);
+if (asked.has("arrived")) document.title = "Waldo login: arrived";
+function submitted(event) {
+  event.preventDefault();
+  const { name, password } = event.target.elements;
+  document.title = `Waldo login: ${name.value} ${password.value}`;
+}
+</script>

@@ -1,5 +1,6 @@
 //! AT-SPI observation of one window and deterministic element actions.
 
+mod browser_focus;
 mod choice;
 mod focus_view;
 mod focused_field;
@@ -16,7 +17,7 @@ pub use paste::{FocusedPaste, PasteReadback};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     ops::ControlFlow,
-    sync::Mutex,
+    sync::{Mutex, MutexGuard},
     thread,
     time::{Duration, Instant},
 };
@@ -41,6 +42,8 @@ use crate::{
 
 mod bus;
 mod x11_owner;
+
+use browser_focus::{BrowserFocus, browser_focus};
 
 /// How many applications on the accessibility bus a snapshot searches for
 /// the window's own.
@@ -258,12 +261,7 @@ impl AccessibilityBackend {
         observed_region: LogicalRect,
         cancellation: Option<&ExecutionToken>,
     ) -> Result<AccessibilitySnapshot, ProtocolError> {
-        let mut state = self.state.lock().map_err(|_| {
-            ProtocolError::backend_failure(
-                "accessibility handle registry is poisoned".to_owned(),
-                false,
-            )
-        })?;
+        let mut state = self.state()?;
         let connection = state.connection.clone();
         let cancelled = || cancellation.is_some_and(ExecutionToken::is_cancelled);
         let source = BusSource {
@@ -305,12 +303,7 @@ impl AccessibilityBackend {
         desktop_windows: &[WindowState],
         cancellation: &ExecutionToken,
     ) -> Result<Result<ElementHandle, NoFocus>, ProtocolError> {
-        let mut state = self.state.lock().map_err(|_| {
-            ProtocolError::backend_failure(
-                "accessibility handle registry is poisoned".to_owned(),
-                false,
-            )
-        })?;
+        let mut state = self.state()?;
         let connection = state.connection.clone();
         let cancelled = || cancellation.is_cancelled();
         let source = BusSource {
@@ -368,14 +361,18 @@ impl AccessibilityBackend {
         ))
     }
 
-    /// The connection to the accessibility bus.
-    fn connection(&self) -> Result<Connection, ProtocolError> {
-        let state = self.state.lock().map_err(|_| {
+    fn state(&self) -> Result<MutexGuard<'_, BackendState>, ProtocolError> {
+        self.state.lock().map_err(|_| {
             ProtocolError::backend_failure(
                 "accessibility handle registry is poisoned".to_owned(),
                 false,
             )
-        })?;
+        })
+    }
+
+    /// The connection to the accessibility bus.
+    fn connection(&self) -> Result<Connection, ProtocolError> {
+        let state = self.state()?;
         Ok(state.connection.clone())
     }
 
@@ -387,12 +384,7 @@ impl AccessibilityBackend {
         element: &ElementHandle,
     ) -> Result<Option<ObjectKey>, ProtocolError> {
         let observed = {
-            let state = self.state.lock().map_err(|_| {
-                ProtocolError::backend_failure(
-                    "accessibility handle registry is poisoned".to_owned(),
-                    false,
-                )
-            })?;
+            let state = self.state()?;
             let Some(observed) = state.registry.handles.get(element).cloned() else {
                 return Ok(None);
             };
@@ -767,6 +759,8 @@ trait AccessibilitySource {
     /// page, where it lists one only once asked. Returns whether it is such
     /// an application, whose page may take a moment to appear.
     fn ask_for_page(&self, root: &ObjectKey) -> Result<bool, ProtocolError>;
+    /// Where the focus is in the window at `root`, where it is a browser's.
+    fn browser_focus(&self, root: &ObjectKey) -> Result<Option<BrowserFocus>, ReadError>;
     /// The process the desktop's X server records as owning `window`, where
     /// Niri shows the window through its X11 bridge.
     fn x11_owner(&self, window: &WindowState, size: Option<LogicalSize>) -> X11Owner;
@@ -802,6 +796,10 @@ impl AccessibilitySource for BusSource<'_> {
         ask_for_page(&self.bus, root)
             .or_gone()
             .map(|asked| asked == Some(true))
+    }
+
+    fn browser_focus(&self, root: &ObjectKey) -> Result<Option<BrowserFocus>, ReadError> {
+        browser_focus(&self.bus, root)
     }
 
     fn x11_owner(&self, window: &WindowState, size: Option<LogicalSize>) -> X11Owner {
@@ -893,15 +891,19 @@ fn take_snapshot(
             (key.clone(), handle)
         })
         .collect();
-    let mut focused = None;
+    let marked = listed.iter().filter(|(_, raw)| raw.focused);
+    let mut marked: Vec<_> = marked.map(|(key, _)| key.clone()).collect();
+    if marked.len() > 1
+        && let Some(Some(BrowserFocus::On(key))) = source.browser_focus(&root).or_gone()?
+    {
+        marked = vec![key];
+    }
+    let focused = marked.last().and_then(|key| handles.get(key).cloned());
     let nodes = listed
         .into_iter()
         .map(|(key, raw)| {
             let is_root = key == root;
             let handle = handles[&key].clone();
-            if raw.focused {
-                focused = Some(handle.clone());
-            }
             let bounds = if is_root {
                 window_bounds
             } else {
@@ -1017,13 +1019,20 @@ fn ask_for_page(bus: &Bus<'_>, root: &ObjectKey) -> Result<bool, ReadError> {
     if toolkit(bus, root)?.as_deref() != Some(CHROMIUM) {
         return Ok(false);
     }
+    list_page(bus, root)?;
+    Ok(true)
+}
+
+/// Has Chromium list the page of the window at `root`, as
+/// [`ask_for_page`] says.
+fn list_page(bus: &Bus<'_>, root: &ObjectKey) -> Result<(), ReadError> {
     let window = proxy(bus, root, ACCESSIBLE)?;
     optional(
         &window,
         window.call::<_, _, HashMap<String, String>>("GetAttributes", &()),
         "read accessibility attributes",
     )?;
-    Ok(true)
+    Ok(())
 }
 
 /// The toolkit that the application of the element at `key` says it is built
@@ -1134,6 +1143,32 @@ fn find_focus_until(
             ))));
         }
     };
+    loop {
+        check()?;
+        let focus = match source.browser_focus(&root) {
+            Ok(focus) => focus,
+            Err(ReadError::Gone) => {
+                return Ok(Err(NoFocus::Unseen(
+                    "the window went away while it was searched".to_owned(),
+                )));
+            }
+            Err(ReadError::Failed(error) | ReadError::Unanswered(error)) => return Err(error),
+        };
+        match focus {
+            None => break,
+            Some(BrowserFocus::On(key)) => {
+                let node = source.read_focus(&key).or_gone()?;
+                return Ok(match node {
+                    Some(node) => {
+                        Ok(registry.handle_for(key, root, &window.id, node.accessible_id))
+                    }
+                    None => Err(NoFocus::Nowhere),
+                });
+            }
+            Some(BrowserFocus::Nowhere) => return Ok(Err(NoFocus::Nowhere)),
+            Some(BrowserFocus::PageUnlisted) => thread::sleep(PAGE_POLL),
+        }
+    }
     let mut focused = None;
     let unanswered = std::cell::Cell::new(false);
     let walked = walk(
@@ -2333,7 +2368,10 @@ fn stale_target(message: &str) -> ProtocolError {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, collections::BTreeMap};
+    use std::{
+        cell::{Cell, RefCell},
+        collections::BTreeMap,
+    };
 
     use waldo_protocol::{
         LogicalPoint, LogicalRect, LogicalSize, ProtocolError, WindowCaptureCapability, WindowId,
@@ -2341,7 +2379,7 @@ mod tests {
     };
 
     use super::{
-        AccessibilitySnapshot, AccessibilitySource, HandleRegistry, MAX_APPLICATIONS,
+        AccessibilitySnapshot, AccessibilitySource, BrowserFocus, HandleRegistry, MAX_APPLICATIONS,
         MAX_TOP_LEVELS, ObjectKey, RawNode, ReadError, TreeCoverage, X11Owner,
         rectangles_intersect, take_snapshot,
     };
@@ -2606,6 +2644,9 @@ mod tests {
         /// after it was read that many times since.
         page: Option<(ObjectKey, ObjectKey, usize)>,
         reads_since_asked: Cell<Option<usize>>,
+        /// What a browser says of its focus, one answer after another and
+        /// then the last; empty where the windows are no browser's.
+        browser_focus: RefCell<Vec<BrowserFocus>>,
     }
 
     impl FakeDesktop {
@@ -2622,6 +2663,7 @@ mod tests {
                 focus_reads: Cell::new(0),
                 page: None,
                 reads_since_asked: Cell::new(None),
+                browser_focus: RefCell::new(Vec::new()),
             }
         }
 
@@ -2760,6 +2802,15 @@ mod tests {
                 self.reads_since_asked.set(Some(0));
             }
             Ok(asked)
+        }
+
+        fn browser_focus(&self, _: &ObjectKey) -> Result<Option<BrowserFocus>, ReadError> {
+            let mut answers = self.browser_focus.borrow_mut();
+            Ok(if answers.len() > 1 {
+                Some(answers.remove(0))
+            } else {
+                answers.first().cloned()
+            })
         }
 
         fn x11_owner(&self, window: &WindowState, _: Option<LogicalSize>) -> X11Owner {
@@ -2913,6 +2964,43 @@ mod tests {
             not_found.starts_with("the window's accessibility tree was not found: "),
             "{not_found}"
         );
+    }
+
+    #[test]
+    fn a_browser_says_which_of_the_elements_marked_has_the_focus() {
+        let bounds = rect(0.0, 0.0, 300.0, 200.0);
+        let mut desktop = FakeDesktop::new();
+        desktop.application(":1.1", Some(7), &[("Login", bounds)]);
+        let window = observed(7, Some("Login"), Some(bounds));
+        let key = |path: &str| ObjectKey {
+            name: ":1.1".into(),
+            path: path.into(),
+        };
+        // The address bar and, still, the page's field.
+        for path in ["/address", "/field"] {
+            let mut element = node(Some(path), None);
+            element.focused = true;
+            desktop.objects.insert(key(path), Some(element));
+        }
+        let Some(Some(root)) = desktop.objects.get_mut(&key("/window/0")) else {
+            panic!("the fake application has a window");
+        };
+        root.children = vec![key("/address"), key("/field")];
+        // The browser lists its page only a while after it was asked.
+        let answers = [
+            BrowserFocus::PageUnlisted,
+            BrowserFocus::On(key("/address")),
+        ];
+        desktop.browser_focus = RefCell::new(answers.to_vec());
+
+        let mut registry = HandleRegistry::new();
+        let found = super::find_focus(&desktop, &mut registry, &window, &[], far(), &|| false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(registry.handles[&found].key, key("/address"));
+        let snapshot =
+            take_snapshot(&desktop, &mut registry, &window, &[], SCREEN, &|| false).unwrap();
+        assert_eq!(snapshot.focused, Some(found));
     }
 
     #[test]

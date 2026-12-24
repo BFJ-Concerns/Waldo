@@ -3299,6 +3299,70 @@ async fn a_list_takes_a_choice_and_a_drop_down_that_would_only_highlight_it_refu
     assert_eq!(titles, [Some("Waldo choices: Banana, Small")]);
 }
 
+/// A Chromium browser with a profile of its own in `root`.
+fn chromium(root: &TestDirectory) -> Command {
+    let mut browser = Command::new(installed(&[
+        "google-chrome-stable",
+        "google-chrome",
+        "chromium",
+        "chromium-browser",
+        "brave",
+    ]));
+    browser
+        .args([
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-gpu",
+            "--password-store=basic",
+            "--ozone-platform=wayland",
+        ])
+        .arg(format!(
+            "--user-data-dir={}",
+            root.0.join("profile").display()
+        ));
+    browser
+}
+
+/// Firefox with a profile of its own in `root`.
+fn firefox(root: &TestDirectory) -> Command {
+    let profile = root.0.join("profile");
+    fs::create_dir(&profile).unwrap();
+    let mut browser = Command::new(installed(&["firefox"]));
+    browser
+        .args(["--no-remote", "--profile"])
+        .arg(&profile)
+        .env("MOZ_ENABLE_WAYLAND", "1");
+    browser
+}
+
+/// Opens the page `fixture` in `browser` on `ambient`, its address ending in
+/// `query`.
+fn open_page(
+    ambient: &PrivateDesktop,
+    mut browser: Command,
+    fixture: &str,
+    query: &str,
+) -> Process {
+    let environment = ambient.launch_environment();
+    for name in environment.unset {
+        browser.env_remove(name);
+    }
+    browser
+        .arg(page_address(fixture, query))
+        .envs(environment.set)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    Process(browser.spawn().unwrap())
+}
+
+fn page_address(fixture: &str, query: &str) -> String {
+    let page = Path::new("tests/fixtures")
+        .join(fixture)
+        .canonicalize()
+        .unwrap();
+    format!("file://{}{query}", page.display())
+}
+
 /// A browser showing `order.html` beside a window that has focus, and what
 /// the page was told.
 struct OrderPage {
@@ -3315,24 +3379,9 @@ impl OrderPage {
         root: &TestDirectory,
         ambient: &PrivateDesktop,
         mut client: ControllerClient,
-        mut browser: Command,
+        browser: Command,
     ) -> (Self, [Process; 2]) {
-        let environment = ambient.launch_environment();
-        for name in environment.unset {
-            browser.env_remove(name);
-        }
-        let page = Path::new("tests/fixtures/order.html")
-            .canonicalize()
-            .unwrap();
-        let browser = Process(
-            browser
-                .arg(format!("file://{}", page.display()))
-                .envs(environment.set)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap(),
-        );
+        let browser = open_page(ambient, browser, "order.html", "");
         let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
         let deadline = Instant::now() + FIXTURE_DEADLINE;
         let window = loop {
@@ -3458,25 +3507,7 @@ async fn a_chromium_page_is_read_and_worked_beside_the_focused_window() {
     let socket = root.0.join("controller.sock");
     let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
     let client = connect_daemon(&socket, "chromium-page").await;
-    let mut browser = Command::new(installed(&[
-        "google-chrome-stable",
-        "google-chrome",
-        "chromium",
-        "chromium-browser",
-        "brave",
-    ]));
-    browser
-        .args([
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-gpu",
-            "--password-store=basic",
-            "--ozone-platform=wayland",
-        ])
-        .arg(format!(
-            "--user-data-dir={}",
-            root.0.join("profile").display()
-        ));
+    let browser = chromium(&root);
     let (mut page, _windows) = OrderPage::open(&root, &ambient, client, browser).await;
 
     let select = || waldo_protocol::AccessibilityOperation::Select {};
@@ -3511,13 +3542,7 @@ async fn a_firefox_page_is_read_and_worked_beside_the_focused_window() {
     let socket = root.0.join("controller.sock");
     let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
     let client = connect_daemon(&socket, "firefox-page").await;
-    let profile = root.0.join("profile");
-    fs::create_dir(&profile).unwrap();
-    let mut browser = Command::new(installed(&["firefox"]));
-    browser
-        .args(["--no-remote", "--profile"])
-        .arg(&profile)
-        .env("MOZ_ENABLE_WAYLAND", "1");
+    let browser = firefox(&root);
     let (mut page, _windows) = OrderPage::open(&root, &ambient, client, browser).await;
 
     let select = || waldo_protocol::AccessibilityOperation::Select {};
@@ -3532,4 +3557,122 @@ async fn a_firefox_page_is_read_and_worked_beside_the_focused_window() {
     )
     .await;
     choose_what_the_page_draws(&mut page, "placed, fruit Banana, name Ada").await;
+}
+
+/// Fills in the login page `browser` opens, and works its address bar, each
+/// in one Act: first on a page as quick as it comes, with nothing read of its
+/// elements yet, and then on one whose script is busy with every key.
+async fn a_login_page_is_filled_in(name: &str, browser: fn(&TestDirectory) -> Command) {
+    use waldo_protocol::TextRoutePreference::Automatic;
+    let root = TestDirectory::new(name);
+    let ambient =
+        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+    let socket = root.0.join("controller.sock");
+    let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
+    let mut client = connect_daemon(&socket, name).await;
+    let _browser = open_page(&ambient, browser(&root), "login.html", "");
+    page_titled(&mut client, "Waldo login").await;
+    let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
+
+    // The window fills the output, and the page nearly all of the window.
+    let screen = desktop.outputs[0].logical_bounds;
+    let click = |down: f64| Action::PointerClick {
+        position: LogicalPoint {
+            x: screen.width / 2.0,
+            y: screen.height * down,
+        },
+        button: PointerButton::Primary,
+        count: 1,
+    };
+    let (name_field, password_field) = (0.35, 0.75);
+    let text = |text: &str| typed(text, Automatic);
+    let slow = page_address("login.html", "?slow=150&arrived");
+    let acts = [
+        (
+            vec![
+                click(name_field),
+                text("alice"),
+                pressed(&["Tab"]),
+                text("secret"),
+                pressed(&["Return"]),
+            ],
+            "Waldo login: alice secret",
+        ),
+        // The page goes on showing the focus in its password field while the
+        // address bar has the keyboard.
+        (
+            vec![pressed(&["ctrl", "l"]), text(&slow), pressed(&["Return"])],
+            "Waldo login: arrived",
+        ),
+        (
+            vec![
+                click(name_field),
+                text("bob"),
+                pressed(&["Tab"]),
+                text("hidden"),
+                pressed(&["Return"]),
+            ],
+            "Waldo login: bob hidden",
+        ),
+        // The password field has the focus, so the click shows nothing.
+        (
+            vec![
+                click(password_field),
+                pressed(&["ctrl", "a"]),
+                text("changed"),
+                pressed(&["shift", "Tab"]),
+                text("carol"),
+                pressed(&["Return"]),
+            ],
+            "Waldo login: carol changed",
+        ),
+    ];
+    for (actions, title) in acts {
+        let mut look = observe_output(&desktop, None);
+        if let ClientMessage::Observe { request, .. } = &mut look {
+            request.include_accessibility = false;
+        }
+        let reply = request_patiently(&mut client, look).await;
+        let ServerMessage::Observed { observation, .. } = reply else {
+            panic!("Observe failed: {reply:?}");
+        };
+        act(&mut client, &observation, actions).await;
+        page_titled(&mut client, title).await;
+    }
+}
+
+/// Waits for a browser to show the page titled `title`, whose window's title
+/// puts the browser's own name after it.
+async fn page_titled(client: &mut ControllerClient, title: &str) {
+    let deadline = Instant::now() + FIXTURE_DEADLINE;
+    loop {
+        let current = query(client, Some(DesktopSelector::Live {})).await;
+        let shown = current.windows.iter().any(|window| {
+            let window = window.title.as_deref().unwrap_or_default();
+            window
+                .strip_prefix(title)
+                .is_some_and(|rest| rest.starts_with([' ', '-', '—']))
+        });
+        if shown {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "awaiting {title:?}: {:?}",
+            current.windows
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Niri, Xvfb, AT-SPI, a Chromium browser and a systemd user manager"]
+async fn a_login_page_in_chromium_and_its_address_bar_are_each_filled_in_by_one_act() {
+    a_login_page_is_filled_in("wdchromelogin", chromium).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Niri, Xvfb, AT-SPI, Firefox and a systemd user manager"]
+async fn a_login_page_in_firefox_and_its_address_bar_are_each_filled_in_by_one_act() {
+    a_login_page_is_filled_in("wdfoxlogin", firefox).await;
 }
