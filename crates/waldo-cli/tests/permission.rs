@@ -50,6 +50,16 @@ fn a_person_sees_gives_and_takes_back_what_agents_may_use() {
     assert!(taken_back.contains(asked), "{taken_back}");
     assert!(!kept.exists());
 
+    // The other permission is given and taken back by itself.
+    says(&config_home, &["live-desktop", "always"]);
+    let kept_accounts = kept.with_file_name("accounts");
+    says(&config_home, &["accounts", "always"]);
+    assert!(kept_accounts.is_file());
+    says(&config_home, &["accounts", "ask"]);
+    assert!(!kept_accounts.exists());
+    assert!(kept.is_file(), "the wrong one was taken back");
+    says(&config_home, &["live-desktop", "ask"]);
+
     for incomplete in [&["live-desktop"][..], &["always"], &["live-desktop", "yes"]] {
         assert_eq!(waldo(&config_home, incomplete).status.code(), Some(2));
     }

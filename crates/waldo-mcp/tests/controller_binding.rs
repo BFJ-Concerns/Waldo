@@ -2605,9 +2605,9 @@ impl QuestionedClient {
     }
 }
 
-/// How often a controller inspects the live desktop for a new connection, to
-/// tell it what the desktop can do.
-const INSPECTED_TO_CONNECT: usize = 1;
+/// How often a controller inspects the live desktop as it starts, to learn
+/// what the desktop can do. No connection has it looked at again.
+const INSPECTED_AT_START: usize = 1;
 
 /// A controller on a watched live desktop, for the length of a test.
 struct WatchedController {
@@ -2651,6 +2651,14 @@ impl WatchedController {
     }
 }
 
+/// The fields of a question, in the order of their names.
+fn offered_for_good(asked: &Value) -> Vec<&str> {
+    let fields = asked["requestedSchema"]["properties"].as_object().unwrap();
+    let mut names: Vec<_> = fields.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    names
+}
+
 fn query_live() -> Value {
     json!({"include_windows": false, "desktop": {"type": "live"}})
 }
@@ -2679,7 +2687,7 @@ async fn a_live_request_has_the_app_ask_and_an_empty_acceptance_is_a_yes_for_thi
     );
     assert_eq!(
         controller.live.touched(),
-        INSPECTED_TO_CONNECT,
+        INSPECTED_AT_START,
         "it was looked at unasked"
     );
     client.reply(question, json!({"action": "accept"})).await;
@@ -2753,7 +2761,7 @@ async fn a_no_or_no_answer_in_the_app_leaves_the_live_desktop_alone() {
     assert_eq!(stands["live_desktop"], "ask");
     assert_eq!(
         controller.live.touched(),
-        INSPECTED_TO_CONNECT,
+        INSPECTED_AT_START,
         "it was looked at"
     );
 
@@ -2789,8 +2797,10 @@ async fn what_an_agent_needs_is_asked_for_in_one_question_and_only_where_no_yes_
     let both = json!({"needed": ["accounts", "live_desktop"]});
     client.call(2, "permission", both.clone()).await;
     let (question, asked) = client.question().await;
-    let fields = asked["requestedSchema"]["properties"].as_object().unwrap();
-    assert_eq!(fields.len(), 2, "{asked}");
+    assert_eq!(
+        offered_for_good(&asked),
+        ["always_accounts", "always_live_desktop"]
+    );
     client
         .reply(
             question,
@@ -2816,8 +2826,7 @@ async fn what_an_agent_needs_is_asked_for_in_one_question_and_only_where_no_yes_
         )
         .await;
     let (_, asked) = client.question().await;
-    let fields = asked["requestedSchema"]["properties"].as_object().unwrap();
-    assert_eq!(fields.len(), 1, "{asked}");
+    assert_eq!(offered_for_good(&asked), ["always_live_desktop"]);
     controller.end().await;
 }
 
@@ -2949,7 +2958,7 @@ async fn under_2026_07_28_the_question_comes_as_the_result_and_the_call_made_aga
     assert!(needs_permission(&refused), "asked again after a no");
     assert_eq!(
         controller.live.touched(),
-        INSPECTED_TO_CONNECT,
+        INSPECTED_AT_START,
         "it was looked at"
     );
 
