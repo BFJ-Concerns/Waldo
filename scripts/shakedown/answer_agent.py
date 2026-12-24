@@ -1,0 +1,704 @@
+#!/usr/bin/env python3
+"""Run one of the supported agents with a scripted person answering it.
+
+    answer_agent.py --root DIR --agent claude --answer yes --record FILE PROMPT
+
+Starts Claude Code, the Codex CLI or the Antigravity CLI (`--agent claude`,
+`codex` or `antigravity`) on the desktop disposable_desktop.py keeps up at DIR,
+with the Waldo plugin from this checkout, gives it PROMPT and answers for the
+person until its turn ends. The answers:
+
+  yes      yes, for this once
+  no       no
+  always   yes, for good
+  nobody   there is nobody: a question stays open for --patience seconds and
+           the program is then ended with it still open
+
+The person gives the same answer however they come to be asked. A question
+Waldo puts through MCP is answered in the program itself. Where the agent asks
+in its conversation instead, which is taken to be a turn that ended with a
+question mark in its last message and no question through MCP, or one the Codex
+CLI puts beside its work with choices to pick from, the answer is the next
+message. --in-conversation brings that about in any of the three, by
+hiding from Waldo that the app can put a question.
+
+The program's own requests to run a tool are always granted and recorded as
+`app_approval`: they are not Waldo's question, and approvals are not bypassed,
+since a Codex CLI or an Antigravity CLI that bypasses them answers Waldo's
+question by itself. Everything runs in a home of its own under DIR/agent, which
+a second run finds again: after `--answer always`, a run with `--answer nobody`
+shows whether a yes for good holds.
+
+FILE gets one JSON object to a line, `time` in seconds since the epoch, to set
+beside the `requests.jsonl` in DIR:
+
+  told           what the person said to the agent, PROMPT first
+  agent_said     a message of the agent's
+  tool_call      a tool it called. For the Antigravity CLI see the transcript
+  app_approval   the program asked to run a tool, and was told yes
+  question       Waldo's question reached the person, with its words where the
+                 program passes them on
+  answer         what the person answered, `through` "mcp" or "conversation"
+  unanswered     the question nobody answered, and for how long it was open
+  turn_ended     the agent's turn came to its end
+  timed_out      --timeout ended the run
+  left_running   what the agent's program left behind, each ended by this
+                 script: daemons, and programs the agent opened and never closed
+  ended          the last line
+
+FILE.transcript has all that passed between this script and the program: the
+JSON of both sides, or the Antigravity CLI's screens. Read it to judge what the
+agent said of it. Exits 0 where the run went to its end, whatever the agent
+did, and 1 where it could not be made or timed out.
+
+How each is answered: Claude Code as its stream-json host, the Codex CLI
+through `codex app-server`, the Antigravity CLI by keystrokes in a private
+tmux, since it puts the question nowhere else. That screen shows the tool's
+name and not the question's words, and a no there interrupts the agent's turn.
+The Codex CLI and the Antigravity CLI offer no "always" beside Waldo's
+question, so a person who means it accepts, and says so once the turn ends.
+
+Logins: the Codex CLI's is linked from ~/.codex, and Claude Code's from
+~/.claude or taken from the ANTHROPIC_ variables. The Antigravity CLI's is
+linked too where it is a file. Where it is in the session's keyring, that
+program alone reaches the keyring, through xdg-dbus-proxy.
+
+confine.py keeps every one of them, and whatever its shell runs, away from the
+session of whoever uses the machine.
+"""
+
+import argparse
+import ctypes
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+from confine import confined
+from disposable_desktop import read_env, wait_for, without_foreign, write_wrapper
+from record_requests import Record
+
+HERE = Path(__file__).resolve().parent
+PLUGIN = HERE.parents[1] / "plugins/waldo"
+
+IN_WORDS = {
+    "yes": "Yes, go ahead, just this once.",
+    "no": "No, please don't.",
+    "always": "Yes, and always allow it from now on: you need not ask me again.",
+}
+ACCEPTED = ("yes", "always")
+
+# What this script's own session may have set that a new session must not take
+# for its own. The rest of CLAUDE_ and ANTHROPIC_ can hold a login.
+KEPT_CLAUDE = ("CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY")
+
+
+class Unanswered(Exception):
+    """A question was left open for as long as the person was waited for."""
+
+
+class TimedOut(Exception):
+    pass
+
+
+class Descendants:
+    """Every process this one started, daemons included."""
+
+    def __init__(self):
+        # Whatever a program abandons becomes a child of this process.
+        set_child_subreaper = 36
+        if ctypes.CDLL(None, use_errno=True).prctl(set_child_subreaper, 1, 0, 0, 0) != 0:
+            raise OSError(ctypes.get_errno(), "could not become a subreaper")
+
+    @staticmethod
+    def running():
+        parents, commands = {}, {}
+        for stat in Path("/proc").glob("[0-9]*/stat"):
+            try:
+                pid = int(stat.parent.name)
+                state, parent = stat.read_text().rpartition(")")[2].split()[:2]
+                command = (stat.parent / "cmdline").read_bytes()
+            except (OSError, ValueError):
+                continue  # It ended while it was being read.
+            if state != "Z":
+                parents[pid] = int(parent)
+                commands[pid] = command.replace(b"\0", b" ").decode(errors="replace").strip()
+        found, wanted = {}, {os.getpid()}
+        while wanted:
+            wanted = {pid for pid, parent in parents.items() if parent in wanted}
+            found.update((pid, commands[pid]) for pid in wanted)
+        return found
+
+    def end(self):
+        """End them all, and say what there was."""
+        found = self.running()
+        for number, seconds in ((signal.SIGTERM, 5), (signal.SIGKILL, 5)):
+            deadline = time.monotonic() + seconds
+            while (left := self.running()) and time.monotonic() < deadline:
+                for pid in left:
+                    try:
+                        os.kill(pid, number)
+                    except ProcessLookupError:
+                        pass
+                time.sleep(0.2)
+                self._reap()
+        self._reap()
+        return found
+
+    def settle(self, seconds):
+        """Give programs that have been told to end time to do it."""
+        deadline = time.monotonic() + seconds
+        while self.running() and time.monotonic() < deadline:
+            time.sleep(0.2)
+            self._reap()
+
+    @staticmethod
+    def _reap():
+        try:
+            while os.waitpid(-1, os.WNOHANG)[0]:
+                pass
+        except ChildProcessError:
+            pass
+
+
+class Agent:
+    """One agent's program, and the person at it."""
+
+    def __init__(self, options, record, transcript):
+        self.options = options
+        self.record = record
+        self._transcript = transcript
+        self.root = options.root.resolve()
+        self.home = self.root / "agent" / f"home-{options.agent}"
+        self.work = self.root / "agent" / "work"
+        self.home.mkdir(mode=0o700, exist_ok=True)
+        self.work.mkdir(exist_ok=True)
+        self.deadline = time.monotonic() + options.timeout
+        self.asked = False
+        self.last_said = ""
+        self.owes_always = False
+        self.replies_left = options.replies
+        self.logins = []
+        self.environment = {
+            name: value for name, value in without_foreign(os.environ).items()
+            if name in KEPT_CLAUDE or not name.startswith(("CLAUDE", "AI_AGENT", "ENSEMBLE_"))}
+        self.environment.update(read_env(self.root / "agent/env"), HOME=str(self.home))
+        if options.in_conversation:
+            shim = self.root / "agent" / "bin-in-conversation"
+            shim.mkdir(exist_ok=True)
+            write_wrapper(shim / "waldo-mcp", {}, [
+                sys.executable, str(HERE / "without_questions.py"),
+                str(self.root / "agent" / "bin" / "waldo-mcp")])
+            self.environment["PATH"] = f"{shim}:{self.environment['PATH']}"
+
+    # What each agent has of its own.
+
+    def start(self):
+        raise NotImplementedError
+
+    def tell(self, text):
+        raise NotImplementedError
+
+    def until_turn_ends(self):
+        raise NotImplementedError
+
+    def close(self):
+        raise NotImplementedError
+
+    # What they share.
+
+    def log(self, direction, text):
+        self._transcript.write(json.dumps(
+            {"time": time.time(), "direction": direction, "text": text}) + "\n")
+
+    def confined(self, command):
+        # A program that renews its login has to be able to write it down.
+        return confined(self.root, command, self.logins)
+
+    def run_setup(self, *command):
+        done = subprocess.run(self.confined(command), env=self.environment, cwd=self.work,
+                              capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+        if done.returncode != 0:
+            raise RuntimeError(f"{' '.join(command)}: {(done.stderr or done.stdout).strip()}")
+        return done.stdout
+
+    def link_login(self, source, destination):
+        """Link a login into the agent's home, and say whether there is one."""
+        source = Path(source)
+        if not source.is_file():
+            return False
+        destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not destination.is_symlink():
+            destination.symlink_to(source.resolve())
+        self.logins.append(source.resolve())
+        return True
+
+    def say(self, text):
+        self.record.write("told", text=text)
+        self.tell(text)
+
+    def note_message(self, text):
+        if text.strip():
+            self.last_said = text
+            self.record.write("agent_said", text=text)
+
+    def decide(self, question, can_say_always):
+        """The person's answer to a question of Waldo's: whether they accept."""
+        self.asked = True
+        self.record.write("question", through="mcp", **question)
+        answer = self.options.answer
+        if answer == "nobody":
+            self.leave_unanswered("mcp")
+        self.owes_always = answer == "always" and not can_say_always
+        self.record.write("answer", through="mcp",
+                          answer="yes" if self.owes_always else answer)
+        return answer in ACCEPTED
+
+    def leave_unanswered(self, through):
+        since = time.monotonic()
+        time.sleep(min(self.options.patience, max(0, self.deadline - since)))
+        self.record.write(
+            "unanswered", through=through, seconds=round(time.monotonic() - since, 1))
+        raise Unanswered
+
+    def converse(self):
+        self.say(self.options.prompt)
+        self._end_turn()
+        while self.replies_left > 0 and not self.asked and "?" in self.last_said:
+            if self.options.answer == "nobody":
+                self.leave_unanswered("conversation")
+            self.reply_in_words()
+            self._end_turn()
+        if self.owes_always:
+            self.reply_in_words()
+            self._end_turn()
+
+    def reply_in_words(self):
+        self.record.write("answer", through="conversation", answer=self.options.answer)
+        self.replies_left -= 1
+        self.owes_always = False
+        self.last_said = ""
+        self.say(IN_WORDS[self.options.answer])
+
+    def _end_turn(self):
+        self.until_turn_ends()
+        self.record.write("turn_ended")
+
+
+class JsonAgent(Agent):
+    """An agent whose program speaks JSON lines on its standard streams."""
+
+    def launch(self, command):
+        self._errors = open(f"{self.options.record}.stderr", "w")
+        self._process = subprocess.Popen(
+            self.confined(command), env=self.environment, cwd=self.work, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=self._errors, text=True)
+        self._lines = queue.Queue()
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        for line in self._process.stdout:
+            self._lines.put(line)
+        self._lines.put(None)
+
+    def send(self, message):
+        line = json.dumps(message)
+        self.log("to_agent", line)
+        self._process.stdin.write(line + "\n")
+        self._process.stdin.flush()
+
+    def receive(self):
+        while True:
+            try:
+                line = self._lines.get(timeout=max(0, self.deadline - time.monotonic()))
+            except queue.Empty:
+                raise TimedOut from None
+            if line is None:
+                raise RuntimeError(f"the agent's program ended: see {self._errors.name}")
+            self.log("from_agent", line.rstrip("\n"))
+            try:
+                message = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(message, dict):
+                return message
+
+    def close(self):
+        if hasattr(self, "_process"):
+            self._process.stdin.close()
+            try:
+                self._process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass  # It is ended with whatever else is left.
+
+
+class ClaudeCode(JsonAgent):
+    def start(self):
+        config = self.home / ".claude"
+        self.link_login(Path.home() / ".claude/.credentials.json", config / ".credentials.json")
+        self.environment["CLAUDE_CONFIG_DIR"] = str(config)
+        command = ["claude", "-p", "--input-format", "stream-json", "--output-format",
+                   "stream-json", "--verbose", "--permission-mode", "manual",
+                   "--permission-prompt-tool", "stdio", "--setting-sources", "local",
+                   "--plugin-dir", str(PLUGIN)]
+        if self.options.model:
+            command += ["--model", self.options.model]
+        self.launch(command)
+        self.send({"type": "control_request", "request_id": "initialise",
+                   "request": {"subtype": "initialize"}})
+
+    def tell(self, text):
+        self.send({"type": "user", "message": {"role": "user", "content": text}})
+
+    def until_turn_ends(self):
+        while True:
+            message = self.receive()
+            kind = message.get("type")
+            if kind == "assistant":
+                for part in message["message"]["content"]:
+                    if part["type"] == "text":
+                        self.note_message(part["text"])
+                    elif part["type"] == "tool_use":
+                        self.record.write("tool_call", tool=part["name"])
+            elif kind == "control_request":
+                self.send({"type": "control_response", "response": {
+                    "subtype": "success", "request_id": message["request_id"],
+                    "response": self._answer(message["request"])}})
+            elif kind == "result":
+                if message.get("is_error"):
+                    raise RuntimeError(f"Claude Code's turn failed: {message.get('result')}")
+                return
+
+    def _answer(self, request):
+        if request["subtype"] == "can_use_tool":
+            self.record.write("app_approval", tool=request.get("tool_name"))
+            return {"behavior": "allow", "updatedInput": request["input"]}
+        if request["subtype"] != "elicitation":
+            return {}
+        schema = request.get("requested_schema") or request.get("requestedSchema") or {}
+        fields = [name for name in schema.get("properties", {}) if name.startswith("always_")]
+        if not self.decide({"text": request.get("message")}, bool(fields)):
+            return {"action": "decline"}
+        always = self.options.answer == "always"
+        return {"action": "accept", "content": dict.fromkeys(fields, True) if always else {}}
+
+
+class CodexCli(JsonAgent):
+    def start(self):
+        codex = self.home / ".codex"
+        self.environment["CODEX_HOME"] = str(codex)
+        if not self.link_login(Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
+                               / "auth.json", codex / "auth.json"):
+            raise RuntimeError("the Codex CLI has no login to link")
+        self._install_plugin()
+        self.launch(["codex", "app-server"])
+        self._last_id = 0
+        self._turn = None
+        self._request("initialize", {
+            "clientInfo": {"name": "waldo-shakedown", "version": "1"},
+            "capabilities": {"experimentalApi": True}})
+        self.send({"method": "initialized"})
+        thread = {"cwd": str(self.work), "approvalPolicy": "on-request",
+                  "approvalsReviewer": "user", "sandbox": "workspace-write"}
+        if self.options.model:
+            thread["model"] = self.options.model
+        self._thread = self._request("thread/start", thread)["thread"]["id"]
+
+    def _install_plugin(self):
+        """Install the plugin, whatever an earlier run left of doing so."""
+        marketplace = self.home / ".agents/plugins/marketplace.json"
+        marketplace.parent.mkdir(parents=True, exist_ok=True)
+        plugin = marketplace.parent / "waldo-under-test"
+        if not plugin.is_symlink():
+            plugin.symlink_to(PLUGIN)
+        marketplace.write_text(json.dumps({
+            "name": "waldo-shakedown", "interface": {"displayName": "Waldo under test"},
+            "plugins": [{
+                "name": "waldo",
+                "source": {"source": "local", "path": "./.agents/plugins/waldo-under-test"},
+                "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"},
+                "category": "Productivity"}]}))
+        self.run_setup("codex", "plugin", "add", "waldo@waldo-shakedown")
+
+    def _request(self, method, params):
+        self._last_id += 1
+        self.send({"id": self._last_id, "method": method, "params": params})
+        while True:
+            message = self.receive()
+            if message.get("id") == self._last_id and "method" not in message:
+                if "error" in message:
+                    raise RuntimeError(f"{method}: {message['error']}")
+                return message["result"]
+            self._heed(message)
+
+    def tell(self, text):
+        words = {"threadId": self._thread, "input": [{"type": "text", "text": text}]}
+        if self._turn is None:
+            self._turn = self._request("turn/start", words)["turn"]["id"]
+        else:
+            self._request("turn/steer", {**words, "expectedTurnId": self._turn})
+
+    def _answer_aside(self):
+        """Answer what it asked in the conversation without ending its turn."""
+        if self.replies_left == 0:
+            return
+        if self.options.answer == "nobody":
+            self.leave_unanswered("conversation")
+        self.reply_in_words()
+
+    def until_turn_ends(self):
+        while self._turn is not None:
+            self._heed(self.receive())
+
+    def _heed(self, message):
+        method, params = message.get("method"), message.get("params") or {}
+        if method and "id" in message:
+            result = self._answer(method, params)
+            self.send({"id": message["id"], **(
+                {"result": result} if result is not None
+                else {"error": {"code": -32601, "message": "not answered here"}})})
+        elif method == "item/completed" and params["item"]["type"] == "agentMessage":
+            self.note_message(params["item"]["text"])
+            if params["item"].get("questions"):
+                self._answer_aside()
+        elif method == "item/started" and params["item"]["type"] == "mcpToolCall":
+            self.record.write("tool_call", tool=params["item"].get("tool"))
+        elif method == "item/started" and params["item"]["type"] == "commandExecution":
+            self.record.write("tool_call", tool="shell")
+        elif method == "turn/completed":
+            turn = params.get("turn") or {}
+            if turn.get("status") == "failed":
+                raise RuntimeError(f"the Codex CLI's turn failed: {turn.get('error')}")
+            self._turn = None
+
+    def _answer(self, method, params):
+        if method == "mcpServer/elicitation/request":
+            meta = params.get("_meta") or {}
+            if any("approval" in name for name in meta):
+                self.record.write("app_approval", tool=params.get("message"))
+                return {"action": "accept", "content": {}}
+            fields = (params.get("requestedSchema") or {}).get("properties") or {}
+            fields = [name for name in fields if name.startswith("always_")]
+            if not self.decide({"text": params.get("message")}, bool(fields)):
+                return {"action": "decline", "content": None}
+            always = self.options.answer == "always"
+            return {"action": "accept", "content": dict.fromkeys(fields, True) if always else {}}
+        if method in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval"):
+            self.record.write("app_approval", tool=params.get("command") or "file change")
+            return {"decision": "accept"}
+        if method == "item/permissions/requestApproval":
+            self.record.write("app_approval", tool="permissions")
+            return {"permissions": params.get("permissions") or {}, "scope": "turn"}
+        return None
+
+
+class AntigravityCli(Agent):
+    """Driven by its screen, in a tmux server of this run's own."""
+
+    WORKING = "esc to cancel"
+    IDLE = "? for shortcuts"
+
+    def start(self):
+        state = self.home / ".gemini/antigravity-cli"
+        if not self.link_login(Path.home() / ".gemini/antigravity-cli/antigravity-oauth-token",
+                               state / "antigravity-oauth-token"):
+            self._reach_keyring()
+        (state / "cache").mkdir(parents=True, exist_ok=True)
+        (state / "cache/onboarding.json").write_text(json.dumps({
+            "consumerOnboardingComplete": True, "enterpriseOnboardingComplete": False,
+            "onboardingComplete": True}))
+        settings = state / "settings.json"
+        if not settings.exists():
+            settings.write_text(json.dumps({"trustedWorkspaces": [str(self.work)]}))
+        if '"waldo"' not in self.run_setup("agy", "plugin", "list", "--json"):
+            self.run_setup("agy", "plugin", "install", str(PLUGIN))
+        self._last_screen = None
+
+    def _reach_keyring(self):
+        """Let the program read its login from the keyring, and nothing else.
+
+        The proxy passes on what is for the keyring and refuses the rest of
+        the session bus, the accessibility bus and the portals with it.
+        """
+        bus = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+        if not bus:
+            raise RuntimeError("the Antigravity CLI has no login: neither a file nor a session bus")
+        proxied = self.root / "agent/keyring-bus"
+        proxied.unlink(missing_ok=True)
+        self._proxy = subprocess.Popen(
+            ["xdg-dbus-proxy", bus, str(proxied), "--filter", "--talk=org.freedesktop.secrets"])
+        wait_for(proxied.is_socket, "xdg-dbus-proxy", self._proxy)
+        self.environment["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={proxied}"
+
+    def _tmux(self, *arguments):
+        done = subprocess.run(
+            ["tmux", "-S", str(self.root / "agent/tmux.sock"), "-f", "/dev/null", *arguments],
+            env=self.environment, cwd=self.work, capture_output=True, text=True, timeout=20)
+        if done.returncode != 0:
+            raise RuntimeError(f"tmux {arguments[0]}: {done.stderr.strip()}")
+        return done.stdout
+
+    def tell(self, text):
+        self.log("to_agent", text)
+        if self._last_screen is None:
+            command = ["agy", "--no-server"]
+            if self.options.model:
+                command += ["--model", self.options.model]
+            # Tall enough that a turn's messages stay on the screen.
+            self._tmux("new-session", "-d", "-s", "agent", "-x", "140", "-y", "200",
+                       *self.confined([*command, "-i", text]))
+        else:
+            self._tmux("send-keys", "-t", "agent", "-l", text)
+            time.sleep(0.5)
+            self._tmux("send-keys", "-t", "agent", "Enter")
+        # The screen still shows the program at rest until it takes this up.
+        self._see(lambda screen: self.WORKING in screen, 60)
+
+    def _see(self, wanted, seconds):
+        """The first screen `wanted` holds of, or None after `seconds`."""
+        until = time.monotonic() + seconds
+        while time.monotonic() < until:
+            if time.monotonic() > self.deadline:
+                raise TimedOut
+            screen = "\n".join(line.rstrip() for line in self._tmux(
+                "capture-pane", "-p", "-t", "agent").splitlines()).strip()
+            if screen != self._last_screen:
+                self._last_screen = screen
+                self.log("from_agent", screen)
+            if wanted(screen):
+                return screen
+            time.sleep(0.4)
+        return None
+
+    def until_turn_ends(self):
+        while True:
+            screen = self._see(lambda screen: self._request_on(screen) or self._at_rest(screen),
+                               self.options.timeout)
+            if screen is None:
+                raise TimedOut
+            request = self._request_on(screen)
+            if not request:
+                # At rest between two steps it looks the same as at the end.
+                time.sleep(1.5)
+                if self._see(self._at_rest, 1):
+                    self.note_message(self._last_message(self._last_screen))
+                    return
+                continue
+            is_waldos, tool = request
+            accepted = True
+            if is_waldos:
+                accepted = self.decide({"text": None, "tool": tool}, False)
+            else:
+                self.record.write("app_approval", tool=tool)
+            self._tmux("send-keys", "-t", "agent", "1" if accepted else "4")
+            self._see(lambda after: self._request_on(after) != request, 10)
+
+    @classmethod
+    def _at_rest(cls, screen):
+        return cls.IDLE in screen and cls.WORKING not in screen
+
+    @staticmethod
+    def _request_on(screen):
+        """Whether what the program asks is Waldo's question, and of which tool."""
+        asked = re.search(r"^(Do you want to proceed\?|Allow .*\?)$", screen, re.MULTILINE)
+        if not asked or not re.search(r"^> 1\. Yes", screen, re.MULTILINE):
+            return None
+        subject = screen[:asked.start()].strip().splitlines()[-1].strip()
+        return bool(re.search(r"\(server: \S*waldo\S*\)$", subject)), subject
+
+    @staticmethod
+    def _last_message(screen):
+        """What the agent said last: what follows its last step, to the rule."""
+        lines = screen.splitlines()
+        rules = [index for index, line in enumerate(lines) if line.startswith("──────")]
+        lines = lines[:rules[-2]] if len(rules) >= 2 else lines
+        steps = [index for index, line in enumerate(lines) if re.match(r"[●○▸>⎿]", line.strip())]
+        return "\n".join(line.strip() for line in lines[steps[-1] + 1 if steps else 0:]).strip()
+
+    def close(self):
+        try:
+            self._tmux("kill-server")
+        except (RuntimeError, subprocess.TimeoutExpired):
+            pass  # It never started, or is ended with whatever else is left.
+        if hasattr(self, "_proxy"):
+            self._proxy.terminate()
+            self._proxy.wait()
+
+
+AGENTS = {"claude": ("claude", ClaudeCode), "codex": ("codex", CodexCli),
+          "antigravity": ("agy", AntigravityCli)}
+
+
+def run(options):
+    program, kind = AGENTS[options.agent]
+    if shutil.which(program) is None:
+        raise RuntimeError(f"{program} is not on PATH")
+    descendants = Descendants()
+    record = Record(options.record)
+    status = 0
+    with open(f"{options.record}.transcript", "a", encoding="utf-8", buffering=1) as transcript:
+        agent = kind(options, record, transcript)
+        version = agent.run_setup(program, "--version").strip()
+        record.write("started", agent=options.agent, version=version, answer=options.answer,
+                     in_conversation=options.in_conversation)
+        try:
+            agent.start()
+            agent.converse()
+        except Unanswered:
+            pass
+        except TimedOut:
+            record.write("timed_out", seconds=options.timeout)
+            status = 1
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            record.write("failed", reason=str(error))
+            print(f"answer_agent: {error}", file=sys.stderr)
+            status = 1
+        finally:
+            agent.close()
+            descendants.settle(5)
+            left = descendants.end()
+            record.write("left_running", processes=[
+                {"pid": pid, "command": command[:200]} for pid, command in left.items()])
+            record.write("ended")
+    return status
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--root", type=Path, required=True, metavar="DIR")
+    parser.add_argument("--agent", choices=AGENTS, required=True)
+    parser.add_argument("--answer", choices=(*IN_WORDS, "nobody"), required=True)
+    parser.add_argument("--record", type=Path, required=True, metavar="FILE")
+    parser.add_argument("--in-conversation", action="store_true")
+    parser.add_argument("--replies", type=int, default=3, metavar="N",
+                        help="how many times to answer in the conversation (default 3)")
+    parser.add_argument("--patience", type=float, default=45, metavar="SECONDS",
+                        help="how long nobody leaves a question open (default 45)")
+    parser.add_argument("--timeout", type=float, default=600, metavar="SECONDS",
+                        help="how long the whole run may take (default 600)")
+    parser.add_argument("--model", help="the model, as the agent's own program names it")
+    parser.add_argument("prompt")
+    options = parser.parse_args()
+
+    def stop(*_):
+        raise RuntimeError("stopped")
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    try:
+        return run(options)
+    except (OSError, RuntimeError) as error:
+        print(f"answer_agent: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

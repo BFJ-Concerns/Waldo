@@ -176,3 +176,13 @@ Its fixtures need GTK 4, Qt through PySide6, wxPython and Electron; the
 clipboard circuit also needs wl-clipboard (`wl-copy` and `wl-paste`).
 `scripts/verify-transformed-output.py` starts a disposable nested Niri to
 check captures and pointer input on a transformed output.
+
+## Permission and presence
+
+The tools in `scripts/shakedown` run each supported agent on a disposable
+desktop with a scripted person. They show whether it had permission before it
+used that person's things, and whether it got in the way of their work.
+[Proving permission and presence](proving-permission.md) says how to run each.
+Their own tests are part of the Python suite and run no agent. The tests that
+stand a desktop up need the built binaries and what the private desktop tests
+need, and the test of an agent's confinement also needs bubblewrap.
