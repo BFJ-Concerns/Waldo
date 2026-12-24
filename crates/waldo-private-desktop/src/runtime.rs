@@ -15,11 +15,8 @@ use crate::{
     DesktopSpec, FOREIGN_DESKTOP_VARIABLES, StartError, USER_DIRECTORY_OVERRIDES,
     compositor::Compositor, display,
 };
-use nix::{
-    errno::Errno,
-    poll::{PollFd, PollFlags, poll},
-};
-use waldo_endpoints::DesktopEndpoints;
+use nix::poll::PollFlags;
+use waldo_endpoints::{DesktopEndpoints, deadline::wait_ready};
 use waldo_niri::{InspectionError, read_output_geometry};
 use zbus::blocking::{Proxy, connection::Builder as BusBuilder};
 
@@ -711,20 +708,12 @@ fn read_supervisor_ready(stdout: &mut ChildStdout, deadline: Instant) -> io::Res
     let mut message = [0; b"ready\n".len()];
     let mut unread = message.as_mut_slice();
     while !unread.is_empty() {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "timed out waiting for readiness",
-            ));
-        }
-        let mut descriptors = [PollFd::new(stdout.as_fd(), PollFlags::POLLIN)];
-        let timeout = remaining.as_millis().clamp(1, u128::from(u16::MAX)) as u16;
-        match poll(&mut descriptors, timeout) {
-            Ok(0) | Err(Errno::EINTR) => continue,
-            Ok(_) => {}
-            Err(error) => return Err(error.into()),
-        }
+        wait_ready(
+            stdout.as_fd(),
+            PollFlags::POLLIN,
+            deadline,
+            "timed out waiting for readiness",
+        )?;
         match stdout.read(unread) {
             Ok(0) => break,
             Ok(count) => unread = &mut unread[count..],

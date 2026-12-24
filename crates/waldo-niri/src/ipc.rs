@@ -3,12 +3,14 @@
 use std::{
     io::{self, BufRead, BufReader, Write},
     os::unix::net::UnixStream,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use niri_ipc::{Reply, Request};
+use waldo_endpoints::deadline::time_left;
 
 const MAX_REPLY_BYTES: usize = 1024 * 1024;
+const ELAPSED: &str = "Niri IPC deadline elapsed";
 
 pub(crate) fn encode_request(request: &Request) -> io::Result<Vec<u8>> {
     let mut message = serde_json::to_vec(request).map_err(io::Error::from)?;
@@ -22,7 +24,7 @@ pub(crate) fn write_request(
     deadline: Instant,
 ) -> io::Result<()> {
     while !pending.is_empty() {
-        stream.set_write_timeout(Some(remaining(deadline)?))?;
+        stream.set_write_timeout(Some(time_left(deadline, ELAPSED)?))?;
         match stream.write(pending) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
             Ok(count) => pending = &pending[count..],
@@ -41,7 +43,7 @@ pub(crate) fn read_reply(
     loop {
         stream
             .get_ref()
-            .set_read_timeout(Some(remaining(deadline)?))?;
+            .set_read_timeout(Some(time_left(deadline, ELAPSED)?))?;
         let bytes = match stream.fill_buf() {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             result => result.map_err(reply_io)?,
@@ -69,18 +71,10 @@ pub(crate) fn read_reply(
     }
 }
 
-fn remaining(deadline: Instant) -> io::Result<Duration> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err(reply_io(io::ErrorKind::TimedOut.into()));
-    }
-    Ok(remaining)
-}
-
 fn reply_io(error: io::Error) -> io::Error {
     match error.kind() {
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
-            io::Error::new(io::ErrorKind::TimedOut, "Niri IPC deadline elapsed")
+            io::Error::new(io::ErrorKind::TimedOut, ELAPSED)
         }
         _ => error,
     }
@@ -88,6 +82,8 @@ fn reply_io(error: io::Error) -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use niri_ipc::Response;
 

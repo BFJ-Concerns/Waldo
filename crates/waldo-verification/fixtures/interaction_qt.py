@@ -27,7 +27,7 @@ TOOLKIT = "xwayland" if OPTIONS.display_route == "xwayland" else "qt"
 # must not run the native cell through XWayland or the reverse.
 os.environ["QT_QPA_PLATFORM"] = "xcb" if OPTIONS.display_route == "xwayland" else "wayland"
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, Qt, QTimer  # noqa: E402
+from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QTimer  # noqa: E402
 from PySide6.QtGui import QColor, QKeyEvent, QMouseEvent, QPalette, QWheelEvent  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication,
@@ -99,8 +99,6 @@ class QtInteractionFixture:
             control=options.control,
             runtime_backend=QApplication.platformName(),
         )
-        self.pointer_origin = None
-        self.dragged = False
         self.window = QWidget()
         self.window.setWindowTitle(self.title)
         self.window.resize(920, 700)
@@ -162,48 +160,15 @@ class QtInteractionFixture:
 
     def pointer_move(self, event: QMouseEvent):
         position = event.position()
-        self.oracle.count("pointer_moves")
-        if self.pointer_origin is not None:
-            distance = abs(position.x() - self.pointer_origin.x()) + abs(
-                position.y() - self.pointer_origin.y()
-            )
-            self.dragged = self.dragged or distance >= 12
-        self.oracle.record(
-            "pointer_moved",
-            "interaction-surface",
-            x=position.x(),
-            y=position.y(),
-        )
+        self.oracle.pointer_moved(position.x(), position.y())
 
     def pointer_press(self, event: QMouseEvent):
         position = event.position()
-        self.pointer_origin = QPointF(position)
-        self.dragged = False
-        self.oracle.count("pointer_presses")
-        self.oracle.record(
-            "pointer_pressed",
-            "interaction-surface",
-            x=position.x(),
-            y=position.y(),
-            button=int(event.button().value),
-        )
+        self.oracle.pointer_pressed(position.x(), position.y(), int(event.button().value))
 
     def pointer_release(self, event: QMouseEvent):
         position = event.position()
-        self.oracle.count("pointer_releases")
-        # A release ends either a drag or a click, never both.
-        if self.dragged:
-            self.oracle.count("drags")
-        else:
-            self.oracle.count("clicks")
-        self.oracle.record(
-            "pointer_released",
-            "interaction-surface",
-            x=position.x(),
-            y=position.y(),
-            button=int(event.button().value),
-        )
-        self.pointer_origin = None
+        self.oracle.pointer_released(position.x(), position.y(), int(event.button().value))
 
     def scroll(self, event: QWheelEvent):
         delta = event.angleDelta()

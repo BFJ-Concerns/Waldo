@@ -3,7 +3,7 @@ use std::{
     io::Write,
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -11,15 +11,22 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use waldo_clipboard::{ClipboardExecutor, ClipboardSnapshot};
 use waldo_endpoints::DesktopEndpoints;
 use waldo_verification::{PrivacyScan, scan_private_root};
 
-use crate::outside_in::{
-    McpClient, Options, RuntimeHarness, accessibility_action, accessibility_handle_with_role,
-    after_checks, check_stop_response, focused_output, observe_accessibility,
-    observe_accessibility_transient, observe_without_accessibility, require_stop, write_json,
+use crate::{
+    clipboard_holder::ClipboardHolder,
+    outside_in::{
+        McpClient, Options, RuntimeHarness, accessibility_action, accessibility_handle_with_role,
+        after_checks, check_stop_response, every_step, failure, focused_output,
+        legacy_fixture_command, observe_accessibility, observe_accessibility_transient,
+        observe_without_accessibility, require_stop, stop_after_failure, write_json,
+    },
+    owned_process::{ChildGuard, output_within},
 };
+
+/// How long the clipboard may take to be read or to become what is expected.
+const CLIPBOARD_LIMIT: Duration = Duration::from_secs(8);
 
 const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
 
@@ -34,9 +41,150 @@ pub struct ClipboardSummary {
     cleanup: CleanupEvidence,
     keep: KeepEvidence,
     controller_socket_removed: bool,
+    /// What the circuit could not end or remove afterwards.
+    teardown_error: Option<String>,
     privacy_scan: PrivacyScan,
     generated_payload_leaks: usize,
     sensitive_payloads_retained: bool,
+}
+
+impl ClipboardSummary {
+    /// Every check this run did not pass; an empty list is its acceptance.
+    pub fn failures(&self) -> Vec<String> {
+        let preservation = &self.preservation;
+        let mut failures = [
+            (
+                self.atomic_offer.requested_order_preserved,
+                "offered types kept their order",
+            ),
+            (
+                self.atomic_offer.invalid_mime_refused_without_mutation,
+                "invalid type refused without changing the clipboard",
+            ),
+            (self.direct_values.utf8_exact, "UTF-8 text exact"),
+            (
+                self.direct_values.nul_binary_exact,
+                "binary data with NUL exact",
+            ),
+            (self.direct_values.empty_exact, "empty value exact"),
+            (self.direct_values.maximum_exact, "largest value exact"),
+            (
+                self.direct_values.over_maximum_refused_without_mutation,
+                "value over the limit refused without changing the clipboard",
+            ),
+            (
+                preservation.exact_after_explicit_restore,
+                "clipboard exact after Restore",
+            ),
+            (
+                preservation.external_source_copy_consumed,
+                "copy made in the application",
+            ),
+            (
+                preservation.masked_destination_digest_matched,
+                "paste reached the masked field",
+            ),
+            (preservation.submission_accepted, "submission accepted"),
+            (
+                accepted_application_outcome(&preservation.paste_application_outcome),
+                "paste's application outcome",
+            ),
+            (
+                accepted_application_outcome(&preservation.submit_application_outcome),
+                "submission's application outcome",
+            ),
+            (
+                self.unpreservable_prior_offer.receipt_status == "failed",
+                "paste over an unpreservable clipboard refused",
+            ),
+            (
+                self.unpreservable_prior_offer.key_chords_unchanged,
+                "no keys sent over an unpreservable clipboard",
+            ),
+            (
+                self.unpreservable_prior_offer.clipboard_unchanged,
+                "unpreservable clipboard left alone",
+            ),
+            (
+                self.text_routes.iter().any(|case| {
+                    case.scenario == "accept"
+                        && masked_paste_delivered(
+                            &case.receipt_status,
+                            case.route.as_deref(),
+                            &case.application_outcome,
+                            case.destination_digest_matched,
+                        )
+                }),
+                "pasted text delivered to an accepting field",
+            ),
+            (
+                self.cancellation.stop_released_session,
+                "Stop released the cancelled session",
+            ),
+            (
+                self.cancellation.exact_after_cleanup,
+                "clipboard exact after a cancelled paste",
+            ),
+            (
+                self.cleanup.exact_after_success,
+                "clipboard exact after Stop following success",
+            ),
+            (
+                self.cleanup.exact_after_failure,
+                "clipboard exact after Stop following failure",
+            ),
+            (
+                self.cleanup.exact_after_disconnect,
+                "clipboard exact after a disconnection",
+            ),
+            (
+                self.keep.exact_before_cleanup,
+                "kept clipboard exact before Stop",
+            ),
+            (
+                self.keep.repeated_keep_failed_without_mutation,
+                "repeated Keep refused without changing the clipboard",
+            ),
+            (
+                self.keep.restore_after_keep_failed_without_mutation,
+                "Restore after Keep refused without changing the clipboard",
+            ),
+            (self.controller_socket_removed, "controller socket removed"),
+            (
+                !self.sensitive_payloads_retained,
+                "no sensitive payloads retained",
+            ),
+        ]
+        .into_iter()
+        .filter(|(passed, _)| !passed)
+        .map(|(_, check)| check.to_owned())
+        .collect::<Vec<_>>();
+        for (passed, check, error) in [
+            (
+                self.keep.exact_after_cleanup,
+                "kept clipboard exact after Stop",
+                &self.keep.cleanup_error,
+            ),
+            (
+                self.keep.original_inventory_restored,
+                "original clipboard given back",
+                &self.keep.restoration_error,
+            ),
+            (
+                self.teardown_error.is_none(),
+                "circuit ended cleanly",
+                &self.teardown_error,
+            ),
+        ] {
+            if !passed {
+                failures.push(match error {
+                    Some(error) => format!("{check} ({error})"),
+                    None => check.to_owned(),
+                });
+            }
+        }
+        failures
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -116,6 +264,7 @@ struct KeepEvidence {
     exact_after_cleanup: bool,
     cleanup_error: Option<String>,
     original_inventory_restored: bool,
+    restoration_error: Option<String>,
     repeated_keep_failed_without_mutation: bool,
     restore_after_keep_failed_without_mutation: bool,
 }
@@ -135,15 +284,6 @@ struct FixtureState {
     digest_matches: bool,
     submission_count: u64,
     accepted: bool,
-}
-
-struct FixtureProcess(Child);
-
-impl Drop for FixtureProcess {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
 }
 
 struct TransientDirectory(PathBuf);
@@ -185,87 +325,78 @@ impl Drop for TransientDirectory {
     }
 }
 
-struct ClipboardRecovery {
-    executor: ClipboardExecutor,
-    snapshot: Option<ClipboardSnapshot>,
-}
-
-impl ClipboardRecovery {
-    fn capture() -> Result<Self, Box<dyn std::error::Error>> {
-        let executor = ClipboardExecutor::initialise(&DesktopEndpoints::from_process_environment())
-            .map_err(|error| format!("initialise clipboard recovery: {}", error.message))?;
-        let snapshot = executor
-            .snapshot()
-            .map_err(|error| format!("capture clipboard recovery: {}", error.message))?;
-        Ok(Self {
-            executor,
-            snapshot: Some(snapshot),
-        })
-    }
-
-    fn restore(&self) -> Result<(), Box<dyn std::error::Error>> {
-        self.executor
-            .restore_temporary(
-                self.snapshot
-                    .as_ref()
-                    .ok_or("clipboard recovery was already discharged")?
-                    .clone(),
-            )
-            .map_err(|error| format!("restore clipboard recovery: {}", error.message).into())
-    }
-
-    fn discharge(&mut self) {
-        self.snapshot = None;
-    }
-}
-
-impl Drop for ClipboardRecovery {
-    /// The last resort when neither the run nor its error path restored
-    /// the clipboard; a failure here can only be printed.
-    fn drop(&mut self) {
-        if let Some(snapshot) = self.snapshot.take()
-            && let Err(error) = self.executor.restore_temporary(snapshot)
-        {
-            eprintln!(
-                "waldo-verification: the operator's clipboard could not be restored: {}",
-                error.message
-            );
-        }
-    }
-}
-
 pub fn run(options: Options) -> Result<ClipboardSummary, Box<dyn std::error::Error>> {
-    let mut recovery = ClipboardRecovery::capture()?;
-    let result = run_recoverable(options, &mut recovery);
-    let Err(error) = result else {
-        return result;
-    };
-    after_checks(Err(error), "restoring the operator's clipboard", || {
-        restore_pending(&mut recovery.snapshot, |snapshot| {
-            recovery
-                .executor
-                .restore_temporary(snapshot)
-                .map_err(|error| format!("restore clipboard recovery: {}", error.message).into())
-        })
+    let mut holder = ClipboardHolder::start()?;
+    let result = run_with_clipboard(options, &mut holder);
+    after_checks(result, "restoring the operator's clipboard", || {
+        holder.give_back()
     })
 }
 
-fn restore_pending<T: Clone>(
-    pending: &mut Option<T>,
-    restore: impl FnOnce(T) -> Result<(), Box<dyn std::error::Error>>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(snapshot) = pending.as_ref() {
-        restore(snapshot.clone())?;
-        *pending = None;
-    }
-    Ok(())
-}
-
-fn run_recoverable(
+fn run_with_clipboard(
     options: Options,
-    recovery: &mut ClipboardRecovery,
+    holder: &mut ClipboardHolder,
 ) -> Result<ClipboardSummary, Box<dyn std::error::Error>> {
     let mut harness = RuntimeHarness::start(&options)?;
+    let checks = run_checks(&options, &mut harness, holder);
+    match stop_after_failure(checks, &mut harness.mcp) {
+        Ok((summary, payloads)) => conclude(&options, harness, summary, &payloads),
+        Err(error) => after_checks(Err(error), "ending the circuit", || {
+            harness.shutdown().map(drop)
+        }),
+    }
+}
+
+/// Ends the controller, scans the evidence and writes the summary, which
+/// keeps every result reached before a failure in any of that.
+fn conclude(
+    options: &Options,
+    harness: RuntimeHarness,
+    mut summary: ClipboardSummary,
+    payloads: &[Vec<u8>],
+) -> Result<ClipboardSummary, Box<dyn std::error::Error>> {
+    let shutdown = harness.shutdown();
+    summary.controller_socket_removed = shutdown.as_ref().is_ok_and(|(_, removed)| *removed);
+    summary.record_teardown_error(failure(&shutdown));
+    record(&options.evidence_directory, summary, payloads)
+}
+
+impl ClipboardSummary {
+    fn record_teardown_error(&mut self, error: Option<String>) {
+        self.teardown_error = match (self.teardown_error.take(), error) {
+            (Some(earlier), Some(error)) => Some(format!("{earlier}; {error}")),
+            (earlier, error) => earlier.or(error),
+        };
+    }
+}
+
+fn record(
+    directory: &Path,
+    mut summary: ClipboardSummary,
+    payloads: &[Vec<u8>],
+) -> Result<ClipboardSummary, Box<dyn std::error::Error>> {
+    let payloads: Vec<_> = payloads
+        .iter()
+        .map(|payload| ("generated-clipboard-payload", payload.as_slice()))
+        .collect();
+    summary.privacy_scan = scan_private_root(directory, &payloads)?;
+    summary.generated_payload_leaks = summary.privacy_scan.leaks.len();
+    summary.sensitive_payloads_retained = summary.generated_payload_leaks != 0;
+    write_json(directory.join("summary.json"), &summary)?;
+    write_json(directory.join("privacy-scan.json"), &summary.privacy_scan)?;
+    Ok(summary)
+}
+
+/// What the checks found, and the payloads evidence must not hold.
+type Findings = (ClipboardSummary, Vec<Vec<u8>>);
+
+/// Runs every check and gives the clipboard back. Returns what was found,
+/// for [`conclude`] to complete, and the payloads evidence must not hold.
+fn run_checks(
+    options: &Options,
+    harness: &mut RuntimeHarness,
+    holder: &mut ClipboardHolder,
+) -> Result<Findings, Box<dyn std::error::Error>> {
     let mut transient = TransientDirectory::create(options.seed)?;
     let state_path = transient.0.join("fixture-state.json");
     let control_path = transient.0.join("fixture-control.json");
@@ -274,16 +405,12 @@ fn run_recoverable(
         control_path.clone(),
         &json!({"sequence": 0, "scenario": "accept", "expected_digest": "fixture-owned"}),
     )?;
-    let mut fixture = FixtureProcess(
-        Command::new(&options.python)
-            .arg(&options.fixture)
+    let mut fixture = ChildGuard::spawn_group(
+        legacy_fixture_command(options, &options.evidence_directory)?
             .args(["--state", path_text(&state_path)?])
             .args(["--control", path_text(&control_path)?])
-            .args(["--secret-handoff", path_text(&secret_path)?])
-            .args(["--seed", &options.seed.to_string()])
-            .stderr(Stdio::inherit())
-            .spawn()?,
-    );
+            .args(["--secret-handoff", path_text(&secret_path)?]),
+    )?;
     let initial_fixture = wait_for_fixture(&state_path, |_| true)?;
     let source_secret = read_and_remove_secret(&secret_path)?;
     if crate::digest::sha256_bytes(&source_secret)? != initial_fixture.source_digest {
@@ -527,7 +654,7 @@ fn run_recoverable(
 
     let unpreservable_mime = "application/x-waldo-unpreservable";
     let unpreservable_expected = evidence_for(&[(unpreservable_mime, &over_maximum)])?;
-    let mut unpreservable_owner = FixtureProcess(
+    let mut unpreservable_owner = ChildGuard::spawn(
         Command::new("wl-copy")
             .args([
                 "--foreground",
@@ -537,11 +664,10 @@ fn run_recoverable(
                 unpreservable_mime,
             ])
             .stdin(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()?,
-    );
+            .stderr(Stdio::inherit()),
+    )?;
     unpreservable_owner
-        .0
+        .child
         .stdin
         .take()
         .ok_or("wl-copy did not expose standard input")?
@@ -570,9 +696,8 @@ fn run_recoverable(
     thread::sleep(Duration::from_millis(100));
     let after_unpreservable = wait_for_fixture(&state_path, |_| true)?;
     let unpreservable_inventory = clipboard_inventory(&seat)?;
-    unpreservable_owner.0.kill()?;
-    unpreservable_owner.0.wait()?;
-    recovery.restore()?;
+    unpreservable_owner.terminate_checked()?;
+    holder.restore()?;
     wait_for_clipboard(&seat, &before)?;
     write_stage(
         &options.evidence_directory,
@@ -640,16 +765,6 @@ fn run_recoverable(
         }
     }
     write_stage(&options.evidence_directory, "text_routes_verified")?;
-    let accept_route_passed = text_routes.iter().any(|case| {
-        case.scenario == "accept"
-            && masked_paste_delivered(
-                &case.receipt_status,
-                case.route.as_deref(),
-                &case.application_outcome,
-                case.destination_digest_matched,
-            )
-    });
-
     let cancellation_before = clipboard_inventory(&seat)?;
     let cancellation_observation = observe_without_accessibility(
         &mut harness.mcp,
@@ -727,7 +842,7 @@ fn run_recoverable(
     }
     write_stage(&options.evidence_directory, "cancellation_cleanup_verified")?;
 
-    recovery.restore()?;
+    holder.restore()?;
     wait_for_clipboard(&seat, &before)?;
     let success_payload = format!("cleanup-success-{:x}", options.seed).into_bytes();
     let failure_payload = format!("cleanup-failure-{:x}", options.seed).into_bytes();
@@ -737,27 +852,31 @@ fn run_recoverable(
         failure_payload.clone(),
         disconnect_payload.clone(),
     ]);
+    let runtime = harness.runtime_directory().to_path_buf();
     let cleanup = CleanupContext {
-        options: &options,
+        directory: &options.evidence_directory,
+        mcp_binary: &options.mcp,
+        runtime: &runtime,
+        wl_paste: Path::new(WL_PASTE),
         output_id: &output_id,
         fixture_title: &initial_fixture.destination_title,
         seat: &seat,
         baseline: &before,
     };
     let exact_after_success = cleanup.exercise(
-        &mut harness,
+        &mut harness.mcp,
         "success",
         &success_payload,
         CleanupExit::StopAfterSuccess,
     )?;
     let exact_after_failure = cleanup.exercise(
-        &mut harness,
+        &mut harness.mcp,
         "failure",
         &failure_payload,
         CleanupExit::StopAfterFailure,
     )?;
     let exact_after_disconnect = cleanup.exercise(
-        &mut harness,
+        &mut harness.mcp,
         "disconnect",
         &disconnect_payload,
         CleanupExit::Disconnect,
@@ -844,23 +963,14 @@ fn run_recoverable(
         write_stage(&options.evidence_directory, "keep_cleanup_verified")?;
     }
 
-    let restoration = recovery
+    let restoration = holder
         .restore()
-        .and_then(|()| wait_for_clipboard(&seat, &before));
-    if restoration.is_ok() {
-        recovery.discharge();
-    }
-
-    fixture.0.kill()?;
-    fixture.0.wait()?;
-    transient.remove()?;
-    let (_, controller_socket_removed) = harness.shutdown()?;
-    let payloads: Vec<_> = generated_payloads
-        .iter()
-        .map(|payload| ("generated-clipboard-payload", payload.as_slice()))
-        .collect();
-    let privacy_scan = scan_private_root(&options.evidence_directory, &payloads)?;
-    let leaks = privacy_scan.leaks.len();
+        .and_then(|()| wait_for_clipboard(&seat, &before))
+        .and_then(|()| holder.finish());
+    let teardown = every_step(&[
+        ("ending the fixture", failure(&fixture.terminate_checked())),
+        ("removing its private files", failure(&transient.remove())),
+    ]);
     let summary = ClipboardSummary {
         atomic_offer: AtomicOfferEvidence {
             advertised_mime_order: advertised_atomic_order,
@@ -913,56 +1023,21 @@ fn run_recoverable(
             exact_after_cleanup: keep_cleanup.is_ok(),
             cleanup_error: keep_cleanup.as_ref().err().map(ToString::to_string),
             original_inventory_restored: restoration.is_ok(),
+            restoration_error: failure(&restoration),
             repeated_keep_failed_without_mutation,
             restore_after_keep_failed_without_mutation,
         },
-        controller_socket_removed,
-        privacy_scan: privacy_scan.clone(),
-        generated_payload_leaks: leaks,
-        sensitive_payloads_retained: leaks != 0,
+        // Filled in once the controller has ended and the evidence is whole.
+        controller_socket_removed: false,
+        teardown_error: failure(&teardown),
+        privacy_scan: PrivacyScan {
+            files_scanned: 0,
+            leaks: Vec::new(),
+        },
+        generated_payload_leaks: 0,
+        sensitive_payloads_retained: false,
     };
-    write_json(options.evidence_directory.join("summary.json"), &summary)?;
-    write_json(
-        options.evidence_directory.join("privacy-scan.json"),
-        &privacy_scan,
-    )?;
-    after_checks(
-        keep_cleanup,
-        "checking the original clipboard inventory",
-        || restoration,
-    )?;
-    if !summary.atomic_offer.requested_order_preserved
-        || !summary.atomic_offer.invalid_mime_refused_without_mutation
-        || !summary.direct_values.utf8_exact
-        || !summary.direct_values.nul_binary_exact
-        || !summary.direct_values.empty_exact
-        || !summary.direct_values.maximum_exact
-        || !summary.direct_values.over_maximum_refused_without_mutation
-        || !summary.preservation.exact_after_explicit_restore
-        || !summary.preservation.external_source_copy_consumed
-        || !summary.preservation.masked_destination_digest_matched
-        || !summary.preservation.submission_accepted
-        || !accepted_application_outcome(&summary.preservation.paste_application_outcome)
-        || !accepted_application_outcome(&summary.preservation.submit_application_outcome)
-        || summary.unpreservable_prior_offer.receipt_status != "failed"
-        || !summary.unpreservable_prior_offer.key_chords_unchanged
-        || !summary.unpreservable_prior_offer.clipboard_unchanged
-        || !accept_route_passed
-        || !summary.cancellation.stop_released_session
-        || !summary.cancellation.exact_after_cleanup
-        || !summary.cleanup.exact_after_success
-        || !summary.cleanup.exact_after_failure
-        || !summary.cleanup.exact_after_disconnect
-        || !summary.keep.exact_before_cleanup
-        || !summary.keep.exact_after_cleanup
-        || !summary.keep.repeated_keep_failed_without_mutation
-        || !summary.keep.restore_after_keep_failed_without_mutation
-        || !summary.controller_socket_removed
-        || summary.generated_payload_leaks != 0
-    {
-        return Err("clipboard outside-in acceptance invariant failed".into());
-    }
-    Ok(summary)
+    Ok((summary, generated_payloads))
 }
 
 enum CleanupExit {
@@ -972,7 +1047,10 @@ enum CleanupExit {
 }
 
 struct CleanupContext<'a> {
-    options: &'a Options,
+    directory: &'a Path,
+    mcp_binary: &'a Path,
+    runtime: &'a Path,
+    wl_paste: &'a Path,
     output_id: &'a str,
     fixture_title: &'a str,
     seat: &'a str,
@@ -982,22 +1060,34 @@ struct CleanupContext<'a> {
 impl CleanupContext<'_> {
     fn exercise(
         &self,
-        harness: &mut RuntimeHarness,
+        mcp: &mut McpClient,
         label: &str,
         payload: &[u8],
         exit: CleanupExit,
     ) -> Result<bool, Box<dyn std::error::Error>> {
         let observation = observe_without_accessibility(
-            &mut harness.mcp,
+            mcp,
             self.output_id,
             self.fixture_title,
-            &self.options.evidence_directory,
+            self.directory,
             &format!("clipboard-cleanup-{label}"),
         )?;
-        let mut observation_id = observation.id;
+        self.guarded(mcp, observation.id, label, payload, exit)
+    }
+
+    /// Changes a preserved clipboard, ends the session by `exit` and requires
+    /// the clipboard to be given back, ending it even where a check failed.
+    fn guarded(
+        &self,
+        mcp: &mut McpClient,
+        mut observation_id: u64,
+        label: &str,
+        payload: &[u8],
+        exit: CleanupExit,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
         let checks = (|| {
             let preserve = act_chained(
-                &mut harness.mcp,
+                mcp,
                 &mut observation_id,
                 vec![json!({"type": "clipboard_preserve"})],
                 Vec::new(),
@@ -1005,19 +1095,19 @@ impl CleanupContext<'_> {
             require_receipt(&preserve, "executed")?;
             let mime_type = format!("application/x-waldo-cleanup-{label}");
             let write = act_chained(
-                &mut harness.mcp,
+                mcp,
                 &mut observation_id,
                 vec![clipboard_write(&mime_type, payload)],
                 Vec::new(),
             )?;
             require_receipt(&write, "executed")?;
             let provisional = evidence_for(&[(mime_type.as_str(), payload)])?;
-            wait_for_clipboard(self.seat, &provisional)?;
+            self.wait_for(&provisional)?;
 
             match exit {
                 CleanupExit::StopAfterSuccess => {
                     let read = act_chained(
-                        &mut harness.mcp,
+                        mcp,
                         &mut observation_id,
                         vec![json!({"type": "clipboard_read", "mime_type": mime_type})],
                         Vec::new(),
@@ -1026,7 +1116,7 @@ impl CleanupContext<'_> {
                 }
                 CleanupExit::StopAfterFailure => {
                     let failed = act_chained(
-                        &mut harness.mcp,
+                        mcp,
                         &mut observation_id,
                         // A valid read for a type the provisional offer does not have.
                         vec![json!({
@@ -1042,7 +1132,7 @@ impl CleanupContext<'_> {
                     {
                         return Err("guarded read did not fail during clipboard execution".into());
                     }
-                    if clipboard_inventory(self.seat)? != provisional {
+                    if self.inventory()? != provisional {
                         return Err(
                             "failed guarded action changed the provisional clipboard".into()
                         );
@@ -1055,18 +1145,24 @@ impl CleanupContext<'_> {
 
         after_checks(checks, "clipboard session cleanup", || {
             match exit {
-                CleanupExit::StopAfterSuccess | CleanupExit::StopAfterFailure => {
-                    require_stop(&mut harness.mcp)?
-                }
-                CleanupExit::Disconnect => harness.restart_mcp(&self.options.mcp)?,
+                CleanupExit::StopAfterSuccess | CleanupExit::StopAfterFailure => require_stop(mcp)?,
+                CleanupExit::Disconnect => mcp.restart(self.mcp_binary, self.runtime)?,
             }
-            wait_for_clipboard(self.seat, self.baseline)
+            self.wait_for(self.baseline)
         })?;
-        write_stage(
-            &self.options.evidence_directory,
-            &format!("{label}_cleanup_verified"),
-        )?;
+        write_stage(self.directory, &format!("{label}_cleanup_verified"))?;
         Ok(true)
+    }
+
+    fn inventory(&self) -> Result<Vec<RepresentationEvidence>, Box<dyn std::error::Error>> {
+        clipboard_inventory_with(self.wl_paste, self.seat, Instant::now() + CLIPBOARD_LIMIT)
+    }
+
+    fn wait_for(
+        &self,
+        expected: &[RepresentationEvidence],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        wait_for_clipboard_with(self.wl_paste, self.seat, expected)
     }
 }
 
@@ -1238,23 +1334,32 @@ fn read_representations(
     Ok(evidence)
 }
 
+const WL_PASTE: &str = "wl-paste";
+
 fn clipboard_inventory(
     seat: &str,
 ) -> Result<Vec<RepresentationEvidence>, Box<dyn std::error::Error>> {
-    clipboard_inventory_with(Path::new("wl-paste"), seat)
+    clipboard_inventory_with(Path::new(WL_PASTE), seat, Instant::now() + CLIPBOARD_LIMIT)
 }
 
+/// Reads the clipboard through a program that is not Waldo, giving up at
+/// `deadline`: a compositor that has stopped answering holds wl-paste for
+/// as long as it is left to wait.
 fn clipboard_inventory_with(
     wl_paste: &Path,
     seat: &str,
+    deadline: Instant,
 ) -> Result<Vec<RepresentationEvidence>, Box<dyn std::error::Error>> {
+    let remaining = || deadline.saturating_duration_since(Instant::now());
     // wl-paste --list-types reads the offer metadata without requesting a
     // payload. Its no-selection diagnostic is distinct from other failures.
-    let listed = Command::new(wl_paste)
-        .env("LC_ALL", "C")
-        .args(["--seat", seat, "--list-types"])
-        .output()
-        .map_err(|error| format!("could not run {} --list-types: {error}", wl_paste.display()))?;
+    let listed = output_within(
+        Command::new(wl_paste)
+            .env("LC_ALL", "C")
+            .args(["--seat", seat, "--list-types"]),
+        remaining(),
+    )
+    .map_err(|error| format!("could not run {} --list-types: {error}", wl_paste.display()))?;
     if !listed.status.success() {
         let stderr = String::from_utf8_lossy(&listed.stderr);
         if listed.status.code() == Some(1)
@@ -1275,9 +1380,11 @@ fn clipboard_inventory_with(
     }
     let mut evidence = Vec::new();
     for mime_type in String::from_utf8(listed.stdout)?.lines() {
-        let output = Command::new(wl_paste)
-            .args(["--seat", seat, "--no-newline", "--type", mime_type])
-            .output()?;
+        let output = output_within(
+            Command::new(wl_paste).args(["--seat", seat, "--no-newline", "--type", mime_type]),
+            remaining(),
+        )
+        .map_err(|error| format!("wl-paste did not read MIME {mime_type:?}: {error}"))?;
         if !output.status.success() {
             return Err(format!("wl-paste failed for advertised MIME {mime_type:?}").into());
         }
@@ -1294,9 +1401,17 @@ fn wait_for_clipboard(
     seat: &str,
     expected: &[RepresentationEvidence],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let deadline = Instant::now() + Duration::from_secs(8);
+    wait_for_clipboard_with(Path::new(WL_PASTE), seat, expected)
+}
+
+fn wait_for_clipboard_with(
+    wl_paste: &Path,
+    seat: &str,
+    expected: &[RepresentationEvidence],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + CLIPBOARD_LIMIT;
     loop {
-        if clipboard_inventory(seat)? == expected {
+        if clipboard_inventory_with(wl_paste, seat, deadline)? == expected {
             return Ok(());
         }
         if Instant::now() >= deadline {

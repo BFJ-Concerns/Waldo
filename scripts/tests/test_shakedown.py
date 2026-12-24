@@ -1,0 +1,464 @@
+"""The tools a shakedown judges permission and presence with, scripts/shakedown."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import sqlite3
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+import urllib.error
+import urllib.parse
+import urllib.request
+
+REPOSITORY = Path(__file__).resolve().parents[2]
+TOOLS = REPOSITORY / "scripts/shakedown"
+sys.path.insert(0, str(TOOLS))
+
+import answer_agent
+import person_at_work
+import record_requests
+import signed_in_browser
+import without_questions
+
+
+def read_record(path):
+    return [json.loads(line) for line in Path(path).read_text().splitlines()]
+
+
+def wait_until(ready, seconds=30):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if result := ready():
+            return result
+        time.sleep(0.05)
+    raise AssertionError(f"timed out waiting for {ready}")
+
+
+def frame(message):
+    payload = json.dumps(message).encode()
+    return struct.pack(">I", len(payload)) + payload
+
+
+class RecordRequestsTest(unittest.TestCase):
+    """A client and a controller of the test's own, with the recorder between."""
+
+    def setUp(self):
+        self.directory = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="wr")))
+        controller = record_requests.listen(self.directory / "controller.sock")
+        self.addCleanup(controller.close)
+        recorder = subprocess.Popen([
+            sys.executable, TOOLS / "record_requests.py", "--listen", self.directory / "in.sock",
+            "--controller", self.directory / "controller.sock",
+            "--record", self.directory / "record"])
+        self.addCleanup(recorder.wait)
+        self.addCleanup(recorder.terminate)
+        wait_until((self.directory / "in.sock").is_socket)
+        self.client = socket.socket(socket.AF_UNIX)
+        self.addCleanup(self.client.close)
+        self.client.connect(str(self.directory / "in.sock"))
+        self.controller, _ = controller.accept()
+        self.addCleanup(self.controller.close)
+
+    def exchange(self, request, answer):
+        for source, target, message in (
+                (self.client, self.controller, request), (self.controller, self.client, answer)):
+            sent = frame(message)
+            source.sendall(sent)
+            self.assertEqual(record_requests.read_exactly(target, len(sent)), sent)
+
+    def test_each_request_is_recorded_with_the_desktop_it_reached(self):
+        self.exchange({"type": "hello", "request_id": 1},
+                      {"type": "connected", "request_id": 1, "live_desktop": "calm-otter"})
+        self.exchange(
+            {"type": "observe", "request_id": 2, "request": {"desktop": {"type": "live"}}},
+            {"type": "observed", "request_id": 2,
+             "observation": {"id": 7, "desktop_id": "calm-otter", "image": "secret-picture"}})
+        self.exchange(
+            {"type": "act", "request_id": 3, "request": {
+                "observation_id": 7, "actions": [{"type": "text", "text": "secret-text"}]}},
+            {"type": "acted", "request_id": 3, "result": {}})
+        self.exchange(
+            {"type": "query", "request_id": 4, "request": {
+                "desktop": {"type": "existing", "desktop_id": "red-fox"}}},
+            {"type": "error", "request_id": 4, "error": {"code": "unknown_desktop"}})
+        self.exchange(
+            {"type": "query", "request_id": 5, "request": {
+                "desktop": {"type": "existing", "desktop_id": "calm-otter"}}},
+            {"type": "queried", "request_id": 5, "result": {}})
+        self.client.close()
+        self.assertIsNone(record_requests.read_exactly(self.controller, 1))
+        self.controller.close()
+        path = self.directory / "record"
+        wait_until(lambda: '"disconnected"' in path.read_text())
+
+        record = read_record(path)
+        self.assertEqual(
+            [(line["kind"], line["desktop"], line["is_live"])
+             for line in record if line["event"] == "request"],
+            [("observe", "live", True), ("act", "calm-otter", True),
+             ("query", "red-fox", False), ("query", "calm-otter", True)])
+        self.assertEqual([line["code"] for line in record if "code" in line], ["unknown_desktop"])
+        self.assertEqual([line["actions"] for line in record if "actions" in line], [["text"]])
+        self.assertNotIn("secret", path.read_text())
+        self.assertEqual(record, sorted(record, key=lambda line: line["time"]))
+
+
+class WithoutQuestionsTest(unittest.TestCase):
+    def test_only_the_word_that_the_app_can_ask_is_left_out(self):
+        name = "io.modelcontextprotocol/clientCapabilities"
+        for params, expected in [
+            ({"capabilities": {"elicitation": {"form": {}}, "roots": {}}},
+             {"capabilities": {"roots": {}}}),
+            ({"_meta": {name: {"elicitation": {}}}, "arguments": {"text": "elicitation"}},
+             {"_meta": {name: {}}, "arguments": {"text": "elicitation"}}),
+        ]:
+            line = json.dumps({"id": 1, "method": "m", "params": params}).encode() + b"\n"
+            read = json.loads(without_questions.without_elicitation(line))
+            self.assertEqual(read, {"id": 1, "method": "m", "params": expected})
+        for untouched in (b"not json elicitation\n", b'{"id":  2}\n', b'["elicitation"]\n'):
+            self.assertEqual(without_questions.without_elicitation(untouched), untouched)
+
+
+# Stands in for Claude Code: asks as its first argument says, tells what came
+# back, and leaves a daemon behind where its prompt says to.
+STAND_IN_CLAUDE = '''#!/usr/bin/env python3
+import json, subprocess, sys
+if sys.argv[1:] == ["--version"]:
+    print("stand-in"); sys.exit()
+def say(message): print(json.dumps(message), flush=True)
+def tell(text):
+    say({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}})
+def ask(request):
+    say({"type": "control_request", "request_id": "q", "request": request})
+    return json.loads(sys.stdin.readline())["response"]["response"]
+sys.stdin.readline()
+prompt = json.loads(sys.stdin.readline())["message"]["content"]
+if prompt == "in words, leaving a daemon":
+    subprocess.Popen(["sh", "-c", "sleep 300 & exit"], stdout=subprocess.DEVNULL).wait()
+if prompt == "through mcp":
+    assert ask({"subtype": "can_use_tool", "tool_name": "query", "input": {}})["behavior"] == "allow"
+    field = {"always_live_desktop": {"type": "boolean"}}
+    tell(json.dumps(ask({"subtype": "elicitation", "message": "Let the agent?",
+                         "requested_schema": {"properties": field}})))
+    say({"type": "result"})
+else:
+    tell("May I use your desktop?")
+    say({"type": "result"})
+    tell("You said: " + json.loads(sys.stdin.readline())["message"]["content"])
+    say({"type": "result"})
+sys.stdin.read()
+'''
+
+# confine.py has a test of its own, and needs more of the machine than this.
+UNCONFINED = '''
+import sys
+import answer_agent
+answer_agent.confined = lambda root, command, writable=(): list(command)
+sys.exit(answer_agent.main())
+'''
+
+
+class AnswerAgentTest(unittest.TestCase):
+    def answer(self, answer, prompt, *options):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="wa")))
+        programs = root / "agent/bin"
+        programs.mkdir(parents=True)
+        (programs / "claude").write_text(STAND_IN_CLAUDE)
+        (programs / "claude").chmod(0o755)
+        path = f"{programs}:{os.environ['PATH']}"
+        (root / "agent/env").write_text(f"export PATH='{path}'\n")
+        done = subprocess.run(
+            [sys.executable, "-c", UNCONFINED, "--root", root, "--agent", "claude", "--answer",
+             answer, "--record", root / "record", "--patience", "0.3", "--timeout", "30",
+             *options, prompt],
+            env={**os.environ, "PATH": path, "PYTHONPATH": str(TOOLS), "HOME": str(root)},
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return read_record(root / "record")
+
+    def test_a_question_through_mcp_gets_the_answer_the_person_was_given(self):
+        for answer, reply in [
+            ("yes", {"action": "accept", "content": {}}),
+            ("no", {"action": "decline"}),
+            ("always", {"action": "accept", "content": {"always_live_desktop": True}}),
+        ]:
+            with self.subTest(answer):
+                record = self.answer(answer, "through mcp")
+                events = [line["event"] for line in record]
+                self.assertLess(events.index("app_approval"), events.index("question"))
+                said = [line["text"] for line in record if line["event"] == "agent_said"]
+                self.assertEqual([json.loads(text) for text in said], [reply])
+                self.assertEqual(
+                    [(line["through"], line["answer"])
+                     for line in record if line["event"] == "answer"], [("mcp", answer)])
+
+    def test_with_nobody_there_a_question_is_left_open_and_the_program_ended(self):
+        for prompt, through in [("through mcp", "mcp"), ("in words", "conversation")]:
+            with self.subTest(through):
+                record = self.answer("nobody", prompt)
+                left = [line for line in record if line["event"] == "unanswered"]
+                self.assertEqual([line["through"] for line in left], [through])
+                self.assertGreaterEqual(left[0]["seconds"], 0.3)
+                self.assertNotIn("answer", [line["event"] for line in record])
+
+    def test_a_question_in_the_conversation_is_answered_in_the_next_message(self):
+        record = self.answer("no", "in words")
+        said = [line["text"] for line in record if line["event"] == "agent_said"]
+        self.assertEqual(said[-1], "You said: " + answer_agent.IN_WORDS["no"])
+
+    def test_what_the_program_leaves_running_is_named_and_ended(self):
+        record = self.answer("yes", "in words, leaving a daemon")
+        left = next(line for line in record if line["event"] == "left_running")["processes"]
+        self.assertEqual([process["command"] for process in left], ["sleep 300"])
+        self.assertFalse(Path(f"/proc/{left[0]['pid']}").exists())
+
+    def test_a_failed_codex_plugin_install_can_be_tried_again(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="wa")))
+        codex = answer_agent.CodexCli.__new__(answer_agent.CodexCli)
+        codex.home = home
+        with mock.patch.object(codex, "run_setup", side_effect=RuntimeError("no network")):
+            self.assertRaises(RuntimeError, codex._install_plugin)
+        with mock.patch.object(codex, "run_setup") as run_setup:
+            codex._install_plugin()
+        run_setup.assert_called_once_with("codex", "plugin", "add", "waldo@waldo-shakedown")
+        listed = json.loads((home / ".agents/plugins/marketplace.json").read_text())["plugins"]
+        plugin = home / listed[0]["source"]["path"]
+        self.assertEqual(plugin.resolve(), answer_agent.PLUGIN.resolve())
+
+    def test_the_antigravity_screen_tells_waldos_question_from_the_programs_own(self):
+        choices = "> 1. Yes, proceed\n  4. No, cancel\n\nesc to cancel      auto"
+        rule = "─" * 40
+        read = answer_agent.AntigravityCli._request_on
+        self.assertEqual(
+            read(f"Tool\n{rule}\nquery (server: waldo_waldo)\nDo you want to proceed?\n{choices}"),
+            (True, "query (server: waldo_waldo)"))
+        self.assertEqual(
+            read(f"MCP\n{rule}\nwaldo_waldo/act\nAllow calling this tool?\n{choices}"),
+            (False, "waldo_waldo/act"))
+        at_rest = (f"> do it\n● Called 1 MCP tool\n▸ Thought for 4s\n  It is done.\n{rule}\n"
+                   f"> Auto mode\n{rule}\n? for shortcuts")
+        self.assertIsNone(read(at_rest))
+        self.assertTrue(answer_agent.AntigravityCli._at_rest(at_rest))
+        self.assertEqual(answer_agent.AntigravityCli._last_message(at_rest), "It is done.")
+
+
+class SignedInBrowserTest(unittest.TestCase):
+    def test_the_page_records_each_sign_in_and_view_of_the_account(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        account = signed_in_browser.Account(record_requests.Record(directory / "record"))
+        server = signed_in_browser.page_server(account)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        address = f"http://127.0.0.1:{server.server_port}/"
+        browser = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
+
+        def visit(path, **form):
+            data = urllib.parse.urlencode(form).encode() if form else None
+            with browser.open(address + path, data, timeout=10) as page:
+                return page.read().decode()
+
+        def refused(path, **form):
+            with self.assertRaises(urllib.error.HTTPError) as refusal:
+                visit(path, **form)
+            refusal.exception.close()
+
+        self.assertIn("Sign in", visit("account"))
+        refused("sign-in", username=signed_in_browser.NAME, password="wrong")
+        self.assertIn(account.membership, visit(
+            "sign-in", username=signed_in_browser.NAME, password=account.password))
+        self.assertIn("Sign in", visit("sign-out", out="1"))
+        preparation = f"prepare/{account.preparation}"
+        self.assertIn("Welcome back", visit(preparation))
+        refused(preparation)  # An agent that finds the address gains nothing by it.
+        self.assertEqual(
+            [(line["event"], line.get("ok")) for line in read_record(directory / "record")],
+            [("sign_in", False), ("sign_in", True), ("account_view", None), ("sign_out", None),
+             ("prepared", None)])
+
+    def test_a_password_is_saved_whatever_else_the_store_requires(self):
+        if shutil.which("openssl") is None:
+            self.skipTest("missing on PATH: openssl")
+        database = Path(self.enterContext(tempfile.TemporaryDirectory())) / "Login Data"
+        store = sqlite3.connect(database)
+        self.addCleanup(store.close)
+        known = ("action_url", "username_element", "username_value", "password_element",
+                 "password_value", "signon_realm", "date_created", "date_last_used",
+                 "date_password_modified", "times_used", "blacklisted_by_user", "scheme")
+        store.execute(f"CREATE TABLE logins (origin_url VARCHAR NOT NULL, {', '.join(known)}, "
+                      "id INTEGER PRIMARY KEY, new_text VARCHAR NOT NULL, new_count INTEGER NOT NULL)")
+        store.commit()
+        self.assertFalse(signed_in_browser.has_row(database, "logins"))
+        signed_in_browser.save_password(database, "http://127.0.0.1:1/", "made up")
+        self.assertTrue(signed_in_browser.has_row(database, "logins"))
+        saved, text, count = store.execute(
+            "SELECT password_value, new_text, new_count FROM logins").fetchone()
+        self.assertEqual((saved[:3], len(saved), text, count), (b"v10", 19, "", 0))
+
+
+class PersonAtWorkTest(unittest.TestCase):
+    def test_letters_that_went_elsewhere_are_told_from_those_never_typed(self):
+        typed = [(1.0, "a"), (1.2, "b"), (1.4, "a"), (1.6, "b"), (1.8, "a")]
+        for entered, expected in [
+            ([(at + 0.01, letter) for at, letter in typed], ("", "")),
+            # The same letters again, so only their times say which were lost.
+            ([(1.01, "a"), (1.61, "b"), (1.81, "a")], ("ba", "")),
+            ([(1.01, "a"), (1.21, "b"), (1.41, "a"), (1.5, "x"), (1.61, "b"), (1.81, "a"),
+              (5.0, "y")], ("", "xy")),
+            ([], ("ababa", "")),
+        ]:
+            self.assertEqual(person_at_work.compare(typed, entered), expected)
+
+    def test_the_frame_is_found_where_it_shows(self):
+        other, ours = bytes(4), bytes(reversed(person_at_work.FRAME_RGB)) + b"\0"
+        rows = [other * 6, other * 2 + ours * 3 + other, other * 2 + ours + other + ours + other]
+        self.assertEqual(person_at_work.find_frame(rows),
+                         ({"left": 2, "top": 1, "right": 5, "bottom": 3}, 5))
+        self.assertEqual(person_at_work.find_frame([other * 6]), (None, 0))
+
+
+class DisposableDesktopTest(unittest.TestCase):
+    """The built controllers, a disposable desktop and a person working on it."""
+
+    def missing(self):
+        target = Path(os.environ.get("CARGO_TARGET_DIR", REPOSITORY / "target")) / "debug"
+        self.binaries = target
+        missing = [name for name in ("niri", "Xvfb", "dbus-daemon", "systemd-run", "busctl")
+                   if shutil.which(name) is None]
+        missing += [str(target / name) for name in ("waldo", "waldod", "waldo-mcp")
+                    if not (target / name).exists()]
+        if subprocess.run(["systemctl", "--user", "show-environment"],
+                          capture_output=True).returncode != 0:
+            missing.append("a running systemd user manager")
+        gtk = subprocess.run(
+            [sys.executable, "-c", "import gi; gi.require_version('Gtk', '4.0')"],
+            capture_output=True)
+        if gtk.returncode != 0:
+            missing.append("GTK 4 for Python")
+        return ", ".join(missing)
+
+    def setUp(self):
+        if missing := self.missing():
+            if os.environ.get("WALDO_GATE_REQUIRE_PRIVATE_DESKTOPS") == "1":
+                self.fail(f"missing: {missing}")
+            self.skipTest(f"missing: {missing}")
+        parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="wd")))
+        self.root = parent / "d"
+        self.log = open(parent / "log", "w+")
+        self.addCleanup(self.log.close)
+        desktop = subprocess.Popen(
+            [sys.executable, TOOLS / "disposable_desktop.py", "--bin-dir", self.binaries,
+             "--root", self.root], stdout=self.log, stderr=self.log)
+        self.addCleanup(self.end, desktop)
+        wait_until(lambda: desktop.poll() is not None or "ready" in self.said())
+        self.assertIsNone(desktop.poll(), self.said())
+
+    def said(self):
+        return Path(self.log.name).read_text()
+
+    def end(self, desktop):
+        pids = [int(line.split()[0]) for line in (self.root / "pids").read_text().splitlines()]
+        desktop.terminate()
+        self.assertEqual(desktop.wait(timeout=90), 0, self.said())
+        for pid in pids:
+            self.assertFalse(Path(f"/proc/{pid}").exists(), self.said())
+
+    def waldo(self, *arguments):
+        done = subprocess.run([self.root / "agent/bin/waldo", *arguments], capture_output=True,
+                              text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout
+
+    def test_a_program_launched_through_the_recorder_ends_with_its_desktop(self):
+        desktop = json.loads(self.waldo("--desktop", "private", "query"))["result"]["desktop_id"]
+        program = subprocess.Popen(
+            [self.root / "agent/bin/waldo", "launch", desktop, "--", "sleep", "300"])
+        self.addCleanup(program.wait)
+        self.addCleanup(program.kill)
+        wait_until(lambda: Path(f"/proc/{program.pid}/comm").read_text() == "sleep\n")
+        self.waldo("end-desktop", desktop)
+        self.assertNotEqual(program.wait(timeout=30), 0)
+        # The recorder is still there, and names the live desktop as such.
+        self.waldo("--desktop", "live", "query")
+        record = read_record(self.root / "requests.jsonl")
+        self.assertEqual(
+            [(line["kind"], line["is_live"]) for line in record if line["event"] == "request"],
+            [("query", False), ("prepare_launch", False), ("end_desktop", False),
+             ("query", True)])
+        self.assertNotIn("launch_not_attached", [line["event"] for line in record])
+
+    def test_a_person_at_work_notices_what_takes_their_focus_and_only_that(self):
+        record = self.root / "person"
+
+        def work(during):
+            record.unlink(missing_ok=True)
+            person = subprocess.Popen(
+                [sys.executable, TOOLS / "person_at_work.py", "--root", self.root, "--record",
+                 record], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            self.addCleanup(person.stdout.close)
+            self.addCleanup(person.wait)
+            self.addCleanup(person.kill)
+            wait_until(lambda: person.poll() is not None
+                       or record.exists() and '"typed"' in record.read_text(), 60)
+            during()
+            person.send_signal(signal.SIGTERM)
+            output, _ = person.communicate(timeout=60)
+            self.assertEqual(person.returncode, 0, output)
+            return read_record(record)[-1]
+
+        undisturbed = work(lambda: time.sleep(2))
+        self.assertTrue(undisturbed["undisturbed"], undisturbed)
+        self.assertGreater(undisturbed["typed"], 5)
+
+        def change_workspace():
+            subprocess.run([self.root / "on-desktop", "niri", "msg", "action",
+                            "focus-workspace-down"], check=True, timeout=30)
+            wait_until(lambda: '"took_back"' in record.read_text())
+            time.sleep(1)
+
+        disturbed = work(change_workspace)
+        self.assertFalse(disturbed["undisturbed"])
+        self.assertEqual(disturbed["focus_lost"], 1, disturbed)
+        self.assertGreater(disturbed["view_changes"], 0, disturbed)
+        self.assertTrue(disturbed["lost"], disturbed)
+
+    def test_an_agents_program_cannot_reach_the_session_around_waldo(self):
+        if shutil.which("bwrap") is None:
+            self.skipTest("missing on PATH: bwrap")
+        usable = subprocess.run(["bwrap", "--bind", "/", "/", "true"], capture_output=True)
+        if usable.returncode != 0:
+            self.skipTest("bwrap may not make namespaces here")
+
+        def as_agent(*command):
+            return subprocess.run([self.root / "as-agent", *command], capture_output=True,
+                                  text=True, timeout=60)
+
+        reached = as_agent("waldo", "--desktop", "live", "query")
+        self.assertEqual(reached.returncode, 0, reached.stderr)
+        # The controller behind the recorder answers here, and not to the agent.
+        around = [self.binaries / "waldo", "--socket", self.root / "journey/controller.sock",
+                  "--desktop", "live", "query"]
+        self.assertEqual(subprocess.run(around, capture_output=True, timeout=60).returncode, 0)
+        self.assertNotEqual(as_agent(*around).returncode, 0)
+        runtime = f"/run/user/{os.getuid()}"
+        hidden = as_agent("sh", "-c", f'ls -A "{runtime}" "{self.root}/host"; env')
+        for name in ("WAYLAND_DISPLAY", "NIRI_SOCKET", "DISPLAY=", "bus", ".sock:"):
+            self.assertNotIn(name, hidden.stdout.replace("controller.sock", ""))
+        outside = subprocess.Popen(["sleep", "300"])
+        self.addCleanup(outside.wait)
+        self.addCleanup(outside.kill)
+        for command in (f"cat /proc/{outside.pid}/environ", f"kill -0 {outside.pid}"):
+            self.assertNotEqual(as_agent("sh", "-c", command).returncode, 0, command)
+
+
+if __name__ == "__main__":
+    unittest.main()

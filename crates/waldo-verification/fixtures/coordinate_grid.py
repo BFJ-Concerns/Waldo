@@ -86,7 +86,11 @@ class CoordinateFixture(Gtk.Application):
 
     def colour(self, column, row):
         cell = row * self.options.columns + column
-        phase = self.phase if cell == 0 else self.click_count if cell == 1 else 0
+        phase = self.phase if cell == 0 else 0
+        # A delayed run shows nothing of the click itself, so its first visible
+        # change is the one a wait for a change has to wait for.
+        if cell == 1 and self.options.scenario != "delayed":
+            phase = self.click_count
         if self.options.scenario == "continuous" and cell == 0:
             phase = self.frame_count
         seed = self.options.seed
