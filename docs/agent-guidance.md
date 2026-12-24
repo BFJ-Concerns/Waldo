@@ -240,6 +240,15 @@ agent needs it.
   last can pass, so the agent observes again before anything else; where
   the limitation returns, and in the other two cases, it works in that
   window from the frame.
+- **A window without focus.** Where a window's elements can do the job, the
+  agent names the window in `accessibility_window` and acts by handle in
+  place of focusing it, above all on the operator's live desktop, where
+  taking the focus sends what they are typing to another window. It first
+  sees in the frame that the window and the element are in plain sight,
+  since Waldo cannot tell that of a tiled window. It takes the focus or uses
+  the pointer only where the elements cannot do the job or could not be read,
+  where something has to be brought into view, or where the task needs keys,
+  typed text, a paste, pointer input or the accessibility `focus` operation.
 - **Element predicates.** `element_exists` and `element_state` are measured
   on accessibility evidence. In `verification` that is the batch's
   resulting observation, taken after the actions the way the cited one was,
