@@ -147,8 +147,8 @@ and each receipt says what became of its own action:
   paste refused for another reason once its text was on offer keeps that
   refusal's code, and is `indeterminate` because the Stop kept the
   clipboard from being put back, though no chord was sent:
-  `references/clipboard-paste.md` covers it. A `set_text` stopped between
-  two reads of the field has `verification_failed`, as
+  `references/clipboard-paste.md` covers it. A `set_text` stopped just as
+  a read of the field was answered has `verification_failed`, as
   `references/text-entry.md` says. And text already sent by the
   `accessibility` route is not interrupted, as *An application that has
   stopped answering* says.
@@ -183,7 +183,8 @@ anything reached the application:
   virtual keyboard, its receipt naming that route, and `executed` means
   the keys were sent. Where the keyboard refuses before it sends anything,
   as for a character the layout cannot type, `automatic` pastes instead,
-  as `references/text-entry.md` says of that route. A paste then has no
+  except after the three codes `references/text-entry.md` names under
+  *A receipt that is not `executed`*. A paste then has no
   field to read back, so one that sends its chord is `indeterminate`. The
   `accessibility` route, named in the action, is `failed` with
   `unsupported_capability`, having entered nothing.

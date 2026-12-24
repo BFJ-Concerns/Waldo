@@ -123,7 +123,8 @@ What `unchanged` tells you depends on what was compared:
 - **`frames_compared` is 0.** This is the count after a batch holding no
   action that can change the screen, only waits, clipboard actions and
   captures, for which Waldo takes one frame; after a batch that an action
-  other than a timed-out `wait` stopped, for which it also takes one; and
+  other than a timed-out `wait` stopped, for which it also takes one, or
+  none where a Stop cut the batch short; and
   in a result whose first capture failed, so that it carries no
   observation. A capture that fails later also leaves the result with
   no observation, but keeps the count and the `frame_state` of the frames
@@ -160,7 +161,8 @@ A batch stops at the first action whose receipt is `failed` or
   at once and returns it with the receipts, so `frames_compared` is 0,
   `frame_state` is `unchanged` and `settle_deadline_reached` is false
   whatever the screen was doing. Where that frame cannot be taken, the
-  result has no observation and `completion_error` says why.
+  result has no observation and `completion_error` says why. Where a Stop
+  cut the batch short, Waldo takes no frame, and the result has neither.
 
 That one frame is taken without waiting for anything to finish. The
 actions before the one that stopped the batch ran, and that one may have
