@@ -51,11 +51,14 @@ request is right.
 - `focus_changed`, `geometry_changed`, `target_lost`: the desktop is no
   longer as the cited observation recorded it. The focused window is
   another one; the observed window or its output moved or changed size; or
-  a window, workspace or output the batch names has gone, or the window
-  named in `accessibility_window` whose element the batch acts on has
-  closed or left the workspace its output shows. Observe again and
-  plan the batch from that observation, with coordinates taken from it.
-  `SKILL.md` says how a batch brings these on itself.
+  a window, workspace or output the batch names has gone. On an
+  accessibility action `target_lost` means that the window named in
+  `accessibility_window` has closed or left the workspace the output shows,
+  and nothing was sent. Observe again and plan the batch from that
+  observation, with coordinates taken from it. Where the focus moved and the
+  batch does nothing but act on elements, by any operation but `focus`, name
+  their window in `accessibility_window` as you observe, instead of focusing
+  it again. `SKILL.md` says how a batch brings these on itself.
 - `stale_observation`: Waldo does not hold an observation the request
   names for you on that desktop. From an Act, it is the one the batch cites
   or one a `frame_changed` names, which also needs to be recent enough to
@@ -69,10 +72,11 @@ request is right.
   element it was issued for, or names an element of a window that neither had
   focus in the observation your batch cites nor, for any operation but
   `focus`, was named in its `accessibility_window`. In the latter
-  case the message names the element's window and nothing is sent. Focus
-  the named window before observing again. Observe with
-  `include_accessibility` true and take the element's handle from that
-  observation. A `select` answers with the same code where the child at
+  case the message names the element's window and nothing is sent. Observe
+  again with `include_accessibility` true and that window in
+  `accessibility_window`, without focusing it, and take the element's handle
+  from that observation. Only the `focus` operation needs the window focused
+  before you observe. A `select` answers with the same code where the child at
   the element's current index in its current parent is no longer the
   element. A `select` whose element has no parent, or gives no index in
   its parent, is refused `unsupported_capability` instead, which a fresh

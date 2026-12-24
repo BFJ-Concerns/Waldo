@@ -30,8 +30,10 @@ A window can be observed on its own only where Query reports that window's
   `unsupported_capability`. Keep observing the output that contains the
   window. Focusing a window with a window action does not make it
   capturable.
-- A capturable window that is not focused is refused with `focus_changed`:
-  focus it with a window action, then observe it.
+- A capturable window that is not focused is refused with `focus_changed`.
+  Observe the output that shows it instead, with the window named in
+  `accessibility_window` where you want its elements. Focus it with a window
+  action only where nothing but its own image will do.
 
 ## Continuing from an earlier observation
 

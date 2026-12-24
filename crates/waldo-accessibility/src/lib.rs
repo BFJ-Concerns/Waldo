@@ -629,11 +629,11 @@ impl HandleRegistry {
             let window = &observed.window.0;
             let message = if matches!(operation, AccessibilityOperation::Focus {}) {
                 format!(
-                    "the element is in window {window}, which was not the focused window in the cited observation, and an element is given focus only in the focused window; nothing was sent. Focus that window, observe it with accessibility, and act on the handle that observation gives"
+                    "the element is in window {window}, which did not have focus in the cited observation, and the focus operation acts only in the window that has it; nothing was sent. To set the element's text, value or selection, or to invoke it, no focus is needed: observe with accessibility_window naming that window. Where the element itself must have focus, focus that window with a window action, observe again with include_accessibility true, and use the handle that observation gives"
                 )
             } else {
                 format!(
-                    "the element is in window {window}, which the cited observation neither had focused nor named in accessibility_window; nothing was sent. Observe with accessibility_window naming that window, and act on the handle that observation gives"
+                    "the element is in window {window}, which the cited observation neither had focused nor named in accessibility_window; nothing was sent. Without focusing that window, observe again with include_accessibility true and accessibility_window naming it, and use the handle that observation gives"
                 )
             };
             return Err(ProtocolError {

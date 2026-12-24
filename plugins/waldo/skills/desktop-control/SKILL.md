@@ -111,11 +111,12 @@ desktop ended before anything showed whether it took effect.
    `{"source":{"type":"output","output_id":"DP-1"},"include_accessibility":true,"desktop":{"type":"existing","desktop_id":"rampant-badger"}}`.
    Read `references/observation-sources.md` before observing a region of an
    output or a single window, or continuing from an earlier observation.
-   Accessibility element handles exist only in an observation taken with
-   `include_accessibility` true; `references/accessibility-elements.md` says
-   how to read and use them. The returned observation identifier,
-   geometry, focus, target identity and image are one grounding record, and it
-   belongs to the connection that requested it.
+   `include_accessibility` true lists the focused window's elements, with
+   handles to act by. To work in another window in view, give its id in
+   `accessibility_window` instead of focusing it. Read
+   `references/accessibility-elements.md` before you act on an element or,
+   on the live desktop, focus or click a window. An observation belongs to
+   the connection that requested it.
    - Images are already oriented to the logical desktop: `coordinates.transform`
      was applied before encoding, so do not rotate or reflect coordinates
      again. `source_pixels` is the capture size; `model_image_pixels` is the
@@ -263,10 +264,10 @@ operation, no action that launches a program, and no `target`, `handle`,
 
 ## Grounding rules
 
-- Use window and workspace actions for positively identified compositor state;
-  use visual input only against pixels actually visible in the cited
-  observation.
-- Do not click through an occluding window, dialog or fullscreen surface.
+- On the live desktop leave focus and pointer alone where a window's
+  elements can do the work.
+- Point only at pixels visible in the cited observation, never through an
+  occluding window or dialog.
 - Treat an indeterminate receipt as possibly executed: observe current state
   before deciding whether repeating the action is safe.
 - Each desktop has one driver at a time, and anyone may Query or Observe

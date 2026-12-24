@@ -281,7 +281,7 @@ impl BatchActionExecutor {
         Err(ActionExecutionFailure::not_executed(ProtocolError {
             code: ErrorCode::TargetLost,
             message: format!(
-                "window {}, which the element is in, has closed or is no longer on the workspace the observed output shows; nothing was sent",
+                "window {}, which the element is in, has closed or is no longer on the workspace the observed output shows; nothing was sent. Observe again, naming the window, to learn which",
                 window.0
             ),
             retryable: true,

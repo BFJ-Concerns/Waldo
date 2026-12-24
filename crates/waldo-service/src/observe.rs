@@ -442,7 +442,7 @@ pub(crate) fn no_backend_limitation(desktop: &Desktop) -> String {
 
 /// Tells the agent why an observation with no focused window has no
 /// semantics: they are read for that window unless the request names one.
-const NO_FOCUSED_WINDOW_LIMITATION: &str = "no window has focus, and accessibility semantics are read for the focused window unless accessibility_window names another";
+const NO_FOCUSED_WINDOW_LIMITATION: &str = "no window has focus and the observation named none in accessibility_window, so no elements were read: observe again with the window to read named there, which needs no focus";
 
 /// Tells the agent why the window's semantics were not read.
 const UNKNOWN_PROCESS_LIMITATION: &str = "Niri does not report the window's process, so its accessible application could not be identified";
@@ -461,13 +461,13 @@ fn window_to_read(
         Some(named) => {
             let window = open(named).ok_or_else(|| {
                 format!(
-                    "window {}, named in accessibility_window, is not open",
+                    "window {}, named in accessibility_window, is not open: Query with include_windows lists the windows that are",
                     named.0
                 )
             })?;
             if !inspected.shows(window, output) {
                 return Err(format!(
-                    "window {}, named in accessibility_window, is not on the workspace the observed output shows",
+                    "window {}, named in accessibility_window, is not on the workspace the observed output shows, so its elements were not read: Query gives the output and workspace it is on",
                     named.0
                 ));
             }
