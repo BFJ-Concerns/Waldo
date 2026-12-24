@@ -1143,7 +1143,7 @@ mod tests {
 
     mod lease_timing {
         use std::{
-            sync::{Arc, Mutex, mpsc},
+            sync::{Arc, Mutex, atomic::Ordering, mpsc},
             time::{Duration, Instant},
         };
 
@@ -1152,12 +1152,14 @@ mod tests {
         use waldo_niri::{InspectionError, NiriSnapshot, SessionInspector};
         use waldo_protocol::{
             ActRequest, ClientMessage, ConnectionId, DesktopId, DesktopSelector, ErrorCode,
-            LogicalPoint, LogicalRect, ObserveRequest, OutputId, OutputState, OutputTransform,
-            QueryRequest, RequestId, ServerMessage, SourceSelector, StopReason,
+            HandoverRequest, LogicalPoint, LogicalRect, ObserveRequest, OutputId, OutputState,
+            OutputTransform, PrepareLaunchRequest, QueryRequest, RequestId, ServerMessage,
+            SourceSelector, StopReason,
         };
         use waldo_screencopy::{Capture, CaptureError, ScreenCapturer};
 
         use super::super::{DesktopBackends, NoPrivateDesktops, ServiceState, dispatch};
+        use super::stop_order::{ReleaseCount, TestHost, backends};
 
         const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -1288,8 +1290,9 @@ mod tests {
             let capturer = HeldCapture {
                 gate: Mutex::new(None),
             };
+            let gate = Arc::new(Mutex::new(None));
             let (state, driver, desktop, _) =
-                cited_act(Some(capturer), "present", Arc::default()).await;
+                cited_act(Some(capturer), "present", gate.clone()).await;
             let observe = ClientMessage::Observe {
                 request_id: RequestId::new(2),
                 request: ObserveRequest {
@@ -1310,8 +1313,33 @@ mod tests {
                     .await
                     .acquire_driving_lease(desktop, driver, Duration::ZERO)
                     .unwrap();
+                let (entered_tx, entered_rx) = oneshot::channel();
+                let (resume_tx, resume_rx) = mpsc::channel();
+                *gate.lock().unwrap() = Some((entered_tx, resume_rx));
                 let before_request = state.elapsed();
-                let reply = dispatch(request, &state, driver, 0, None).await;
+                let renewed = || async {
+                    !state.controller.lock().await.idle_lease_expired(
+                        desktop,
+                        before_request + IDLE_TIMEOUT - Duration::from_nanos(1),
+                    )
+                };
+                // The interval has restarted before the request reaches a
+                // backend, so the lease cannot lapse while one serves it.
+                let (reply, renewed_in_time) =
+                    tokio::join!(dispatch(request, &state, driver, 0, None), async {
+                        tokio::time::timeout(Duration::from_secs(30), entered_rx)
+                            .await
+                            .expect("the request did not reach its inspection")
+                            .unwrap();
+                        let renewed_in_time = renewed().await;
+                        resume_tx.send(()).unwrap();
+                        renewed_in_time
+                    });
+                assert!(
+                    renewed_in_time,
+                    "the lease could lapse while the backend served its driver"
+                );
+                assert!(renewed().await, "the request did not renew its lease");
                 let after_request = state.elapsed();
                 if is_observe {
                     assert!(matches!(reply, ServerMessage::Observed { .. }), "{reply:?}");
@@ -1326,15 +1354,132 @@ mod tests {
                     controller.driving_session(desktop).unwrap().id(),
                     original.id()
                 );
-                assert!(
-                    !controller.idle_lease_expired(
-                        desktop,
-                        before_request + IDLE_TIMEOUT - Duration::from_nanos(1)
-                    ),
-                    "the request did not renew its driving lease"
-                );
                 assert!(controller.idle_lease_expired(desktop, after_request + IDLE_TIMEOUT));
             }
+        }
+
+        /// The ordinary case: an agent that waits on its private desktop by
+        /// looking at it. Each request here either names that desktop or,
+        /// naming none, means it.
+        #[tokio::test]
+        async fn a_request_for_a_private_desktop_keeps_its_drivers_lease() {
+            let mut state = ServiceState::new(
+                IDLE_TIMEOUT,
+                backends(&Arc::default()),
+                Arc::new(TestHost::default()),
+            );
+            state.started_at = Instant::now() - Duration::from_secs(1);
+            let (driver, other) = {
+                let mut controller = state.controller.lock().await;
+                (controller.connect(), controller.connect())
+            };
+            let private = state
+                .select_desktop(Some(DesktopSelector::Private {}), driver)
+                .await
+                .unwrap()
+                .id;
+            let live = {
+                let mut controller = state.controller.lock().await;
+                let live = controller.live_desktop();
+                controller
+                    .acquire_driving_lease(live, other, Duration::ZERO)
+                    .unwrap();
+                live
+            };
+
+            let named = Some(DesktopSelector::Existing {
+                desktop_id: private,
+            });
+            let request_id = RequestId::new(2);
+            let mut requests = Vec::new();
+            for desktop in [None, Some(DesktopSelector::Private {}), named] {
+                requests.push(ClientMessage::Query {
+                    request_id,
+                    request: QueryRequest {
+                        include_windows: false,
+                        desktop,
+                    },
+                });
+                requests.push(ClientMessage::Observe {
+                    request_id,
+                    request: ObserveRequest {
+                        source: SourceSelector::Output {
+                            output_id: OutputId("absent".into()),
+                        },
+                        continue_from: None,
+                        include_accessibility: false,
+                        accessibility_window: None,
+                        desktop,
+                    },
+                });
+            }
+            requests.push(ClientMessage::PrepareLaunch {
+                request_id,
+                request: PrepareLaunchRequest {
+                    desktop_id: private,
+                },
+            });
+            // Handovers refused before any clean-up, to a client that is
+            // not connected.
+            for desktop in [None, named] {
+                requests.push(ClientMessage::Handover {
+                    request_id,
+                    request: HandoverRequest {
+                        target: ConnectionId::new(99),
+                        desktop,
+                    },
+                });
+            }
+
+            for request in requests {
+                state
+                    .controller
+                    .lock()
+                    .await
+                    .acquire_driving_lease(private, driver, Duration::ZERO)
+                    .unwrap();
+                dispatch(request.clone(), &state, driver, 0, None).await;
+
+                let controller = state.controller.lock().await;
+                assert!(controller.driving_session(private).is_some());
+                assert!(
+                    !controller.idle_lease_expired(private, IDLE_TIMEOUT),
+                    "{request:?} left its lease to lapse"
+                );
+                assert!(
+                    controller.idle_lease_expired(live, IDLE_TIMEOUT),
+                    "{request:?} renewed another desktop's lease"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_request_after_the_deadline_does_not_keep_an_expired_lease() {
+            // Nothing sweeps this service, so the lease that has run out is
+            // still in place when its driver's request comes.
+            let releases = Arc::new(ReleaseCount::default());
+            let mut state = ServiceState::new(
+                IDLE_TIMEOUT,
+                backends(&releases),
+                Arc::new(NoPrivateDesktops::new("test only")),
+            );
+            state.started_at = Instant::now() - IDLE_TIMEOUT;
+            let driver = {
+                let mut controller = state.controller.lock().await;
+                let driver = controller.connect();
+                let live = controller.live_desktop();
+                controller
+                    .acquire_driving_lease(live, driver, Duration::ZERO)
+                    .unwrap();
+                driver
+            };
+
+            let reply = dispatch(live_query(), &state, driver, 0, None).await;
+            let ServerMessage::Queried { result, .. } = reply else {
+                panic!("Query failed: {reply:?}");
+            };
+            assert_eq!(result.driving_session, None);
+            assert_eq!(releases.count.load(Ordering::Relaxed), 1);
         }
 
         #[tokio::test]
@@ -1507,8 +1652,8 @@ mod tests {
         use crate::desktop::{RunningPrivateDesktop, StoodUpDesktop};
 
         #[derive(Default)]
-        struct ReleaseCount {
-            count: AtomicUsize,
+        pub(super) struct ReleaseCount {
+            pub(super) count: AtomicUsize,
             first_released_at: Mutex<Option<Instant>>,
             input_failure: Option<&'static str>,
             first_restore_failure: Option<&'static str>,
@@ -1551,16 +1696,25 @@ mod tests {
             }
         }
 
-        fn backends(releases: &Arc<ReleaseCount>) -> DesktopBackends {
+        pub(super) fn backends(releases: &Arc<ReleaseCount>) -> DesktopBackends {
             let mut backends =
                 DesktopBackends::inspection_only(Arc::new(UnavailableInspector::new("test only")));
             backends.executor = releases.clone();
             backends
         }
 
-        struct TestHost {
+        pub(super) struct TestHost {
             releases: Arc<ReleaseCount>,
             running: Arc<AtomicBool>,
+        }
+
+        impl Default for TestHost {
+            fn default() -> Self {
+                Self {
+                    releases: Arc::default(),
+                    running: Arc::new(AtomicBool::new(true)),
+                }
+            }
         }
 
         impl PrivateDesktopHost for TestHost {
@@ -1588,11 +1742,11 @@ mod tests {
             }
 
             fn launch_environment(&self) -> LaunchEnvironment {
-                unreachable!("this test launches no applications")
+                LaunchEnvironment::default()
             }
 
             fn adopt_launched(&self, _process: u32) -> std::io::Result<()> {
-                unreachable!("this test launches no applications")
+                Ok(())
             }
 
             fn end(self: Box<Self>) -> Option<String> {

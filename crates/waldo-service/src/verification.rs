@@ -10,7 +10,9 @@ use waldo_protocol::{
 };
 
 use crate::{
-    caret::changed_beyond_caret, desktop::Desktop, observe::CapturedObservation,
+    caret::{Watched, changed_beyond_caret},
+    desktop::Desktop,
+    observe::{CapturedObservation, capture_frame},
     server::ServiceState,
 };
 
@@ -24,6 +26,16 @@ pub(crate) struct VerificationPlan {
 struct PriorFrame {
     application_frame_fingerprint: u64,
     application_pixels: FramePixels,
+}
+
+/// What the predicates measured.
+#[derive(Default)]
+pub(crate) struct Measured {
+    /// Each predicate's result, in the order declared.
+    pub(crate) results: Vec<bool>,
+    /// Whether a frame change was measured false for a cursor that blinks
+    /// where the earlier frame shows none, and so may have come there.
+    pub(crate) unplaced_blink: bool,
 }
 
 impl VerificationPlan {
@@ -90,15 +102,17 @@ impl VerificationPlan {
     }
 
     /// Measures every predicate against `captured`, or answers `cancelled`
-    /// where `cancellation` interrupts a frame comparison.
+    /// where `cancellation` interrupts a frame comparison. Where `captured`
+    /// differs from an earlier frame as a block cursor's blink would make it,
+    /// its source is captured for up to a second more to see which it is.
     pub(crate) async fn evaluate(
         &self,
         captured: &CapturedObservation,
         desktop: &Desktop,
         cancellation: &ExecutionToken,
-    ) -> Result<Vec<bool>, ProtocolError> {
+    ) -> Result<Measured, ProtocolError> {
         if self.predicates.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Measured::default());
         }
         let needs_semantics = self.predicates.iter().any(|predicate| {
             matches!(
@@ -133,6 +147,7 @@ impl VerificationPlan {
         };
 
         let mut frames_changed = BTreeMap::new();
+        let mut unplaced_blink = false;
         for (from, prior) in &self.prior_frames {
             let changed =
                 if prior.application_frame_fingerprint == captured.application_frame_fingerprint {
@@ -144,19 +159,40 @@ impl VerificationPlan {
                         captured.observation.coordinates.scale,
                         cancellation.clone(),
                     );
-                    tokio::task::spawn_blocking(move || {
-                        changed_beyond_caret(&earlier, &later, scale, || token.is_cancelled())
+                    let source = captured.observation.source.clone();
+                    let inspector = Arc::clone(&desktop.inspector);
+                    let capturer = Arc::clone(&desktop.capturer);
+                    let watched = tokio::task::spawn_blocking(move || {
+                        changed_beyond_caret(
+                            &earlier,
+                            &later,
+                            scale,
+                            || token.is_cancelled(),
+                            || {
+                                capture_frame(
+                                    &source,
+                                    inspector.as_ref(),
+                                    capturer.as_ref(),
+                                    false,
+                                    Some(&token),
+                                )
+                                .map(|frame| frame.application_png)
+                            },
+                        )
                     })
                     .await
-                    .map_err(|error| verification_backend(error.to_string()))?
+                    .map_err(|error| verification_backend(error.to_string()))??
                     .ok_or_else(|| {
                         ProtocolError::cancelled("a Stop interrupted the frame comparison")
-                    })?
+                    })?;
+                    unplaced_blink |= watched == Watched::UnplacedBlink;
+                    watched == Watched::Change
                 };
             frames_changed.insert(*from, changed);
         }
 
-        self.predicates
+        let results = self
+            .predicates
             .iter()
             .map(|predicate| match predicate {
                 Predicate::FrameChanged { from } => {
@@ -176,7 +212,11 @@ impl VerificationPlan {
                     node.states.iter().any(|actual| actual == state) == *present
                 })),
             })
-            .collect()
+            .collect::<Result<_, ProtocolError>>()?;
+        Ok(Measured {
+            results,
+            unplaced_blink,
+        })
     }
 }
 

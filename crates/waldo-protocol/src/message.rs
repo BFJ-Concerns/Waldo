@@ -367,10 +367,11 @@ pub struct StartDesktopResult {
 pub struct EndDesktopResult {
     pub desktop_id: DesktopId,
     /// Payload-free reason something was left behind: desktop state the
-    /// clean-up of the desktop's driving lease could not restore, or
-    /// processes of the desktop that could not all be ended. Absent when
-    /// the lease's clean-up completed and nothing of the desktop is left
-    /// running.
+    /// clean-up of the desktop's driving lease could not restore, processes
+    /// of the desktop that could not all be ended, or its runtime directory,
+    /// which could not be removed. Absent when this end met none of those.
+    /// Where a Stop was already cleaning up the lease, what that left is in
+    /// the Stop's own result and not here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleanup_limitation: Option<String>,
 }

@@ -21,8 +21,8 @@ use waldo_protocol::{
     ApplicationOutcome, ClientId, ClientMessage, DesktopId, DesktopSelector, ElementHandle,
     EndDesktopRequest, ErrorCode, InputState, LogicalPoint, LogicalRect, MAX_ACTION_DURATION_MS,
     Observation, ObserveRequest, PointerButton, Predicate, QueryRequest, QueryResult,
-    ReceiptStatus, RequestId, SCHEMA_MAJOR_VERSION, ServerMessage, SourceSelector, WindowId,
-    WindowOperation, WindowState, WorkspaceOperation,
+    ReceiptStatus, RequestId, SCHEMA_MAJOR_VERSION, ServerMessage, SourceSelector, StopReason,
+    StopRequest, WindowId, WindowOperation, WindowState, WorkspaceOperation,
 };
 use waldo_socket::{ControllerClient, read_message, write_message};
 
@@ -146,29 +146,30 @@ async fn observe_elements(
     desktop: &QueryResult,
     window: Option<&WindowId>,
 ) -> Observation {
-    let reply = request_patiently(
-        client,
-        ClientMessage::Observe {
-            request_id: RequestId::new(3),
-            request: ObserveRequest {
-                source: SourceSelector::Output {
-                    output_id: desktop.outputs[0].id.clone(),
-                },
-                continue_from: None,
-                include_accessibility: true,
-                accessibility_window: window.cloned(),
-                desktop: Some(DesktopSelector::Existing {
-                    desktop_id: desktop.desktop_id,
-                }),
-            },
-        },
-    )
-    .await;
+    let reply = request_patiently(client, observe_output(desktop, window)).await;
     let ServerMessage::Observed { observation, .. } = reply else {
         panic!("Observe failed: {reply:?}");
     };
     assert_eq!(observation.desktop_id, desktop.desktop_id);
     observation
+}
+
+/// The request [`observe_elements`] makes.
+fn observe_output(desktop: &QueryResult, window: Option<&WindowId>) -> ClientMessage {
+    ClientMessage::Observe {
+        request_id: RequestId::new(3),
+        request: ObserveRequest {
+            source: SourceSelector::Output {
+                output_id: desktop.outputs[0].id.clone(),
+            },
+            continue_from: None,
+            include_accessibility: true,
+            accessibility_window: window.cloned(),
+            desktop: Some(DesktopSelector::Existing {
+                desktop_id: desktop.desktop_id,
+            }),
+        },
+    }
 }
 
 async fn act(
@@ -1029,6 +1030,75 @@ async fn text_typed_into_a_field_settles_while_its_caret_blinks() {
     assert_application_unchanged(&still);
     assert_eq!(still.verification, [false]);
     assert_eq!(still.application_outcome, ApplicationOutcome::Failed);
+
+    // An Act that a Stop reaches while it samples returns no observation,
+    // though it has frames to show: the elements it would read for the last
+    // of them were never read. A Stop can come before the first comparison
+    // or after the last on a busy machine, and another is then sent.
+    let released = request_patiently(
+        &mut client,
+        ClientMessage::Stop {
+            request_id: RequestId::new(5),
+            request: StopRequest {},
+        },
+    )
+    .await;
+    assert!(
+        matches!(released, ServerMessage::Stopped { .. }),
+        "{released:?}"
+    );
+    let driver = waldo_socket::PipelinedControllerClient::connect(
+        &socket,
+        ClientId::new("caret-blink-stop").unwrap(),
+    )
+    .await
+    .unwrap();
+    let mut before_stop = Duration::from_millis(400);
+    let stopped = tokio::time::timeout(FIXTURE_DEADLINE, async {
+        for corner in [8.0, 4.0].map(corner).iter().cycle() {
+            let reply = driver.request(observe_output(&desktop, None)).await;
+            let ServerMessage::Observed { observation, .. } = reply.unwrap() else {
+                panic!("Observe failed");
+            };
+            let acting = driver
+                .send(ClientMessage::Act {
+                    request_id: RequestId::new(4),
+                    request: ActRequest {
+                        observation_id: observation.id,
+                        actions: vec![corner.clone()],
+                        verification: vec![],
+                    },
+                })
+                .await;
+            tokio::time::sleep(before_stop).await;
+            let reply = driver
+                .request(ClientMessage::Stop {
+                    request_id: RequestId::new(5),
+                    request: StopRequest {},
+                })
+                .await
+                .unwrap();
+            assert!(matches!(reply, ServerMessage::Stopped { .. }), "{reply:?}");
+            let reply = acting.response().await.unwrap();
+            let ServerMessage::Acted { result, .. } = reply else {
+                panic!("Act failed: {reply:?}");
+            };
+            if result.stop_reason != StopReason::Cancelled {
+                before_stop = before_stop * 2 / 3;
+            } else if result.completion_evidence.frames_compared < Some(2) {
+                before_stop = before_stop * 3 / 2;
+            } else {
+                return result;
+            }
+        }
+        unreachable!("the corners repeat")
+    })
+    .await
+    .expect("a Stop reaches the Act while it samples");
+    assert!(
+        stopped.observation.is_none(),
+        "the interrupted Act returned an observation"
+    );
 }
 
 /// Observes until the frame itself shows field A of the text entry fixture
