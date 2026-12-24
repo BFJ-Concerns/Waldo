@@ -3529,6 +3529,36 @@ async fn under_2026_07_28_what_is_reported_for_good_is_asked_for_apart_from_the_
 }
 
 #[tokio::test]
+async fn under_2026_07_28_an_answer_counts_though_another_question_failed_meanwhile() {
+    for (action, stands) in [("accept", "once"), ("decline", "declined")] {
+        let controller = WatchedController::start();
+        let mut client = QuestionedClient::connect(controller.path.clone(), &controller.standing());
+        let told = json!({"live_desktop": "once"});
+        let asked = client.modern(1, "permission", told.clone(), None).await;
+        let needed = json!({"needed": ["accounts"]});
+        let other = client.modern(2, "permission", needed.clone(), None).await;
+        let unusable = json!({"accounts": {"action": "unheard of"}});
+        let failed = client
+            .modern(3, "permission", needed, Some((&other, unusable)))
+            .await;
+        assert_eq!(
+            failed["structuredContent"]["outcome"], "ask_in_conversation",
+            "{failed}"
+        );
+
+        let reply = json!({"live_desktop": {"action": action}});
+        let answered = client
+            .modern(4, "permission", told, Some((&asked, reply)))
+            .await;
+        assert_eq!(
+            answered["structuredContent"]["live_desktop"], stands,
+            "{answered}"
+        );
+        controller.end().await;
+    }
+}
+
+#[tokio::test]
 async fn a_no_is_still_told_where_the_app_then_fails_to_ask_for_the_rest() {
     let controller = WatchedController::start();
     let mut client = QuestionedClient::open(controller.path.clone(), &controller.standing()).await;

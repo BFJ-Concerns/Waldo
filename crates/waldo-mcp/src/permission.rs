@@ -370,7 +370,10 @@ impl Permissions {
         let request: PermissionRequest =
             crate::server::decode_tool_arguments(arguments, "PermissionRequest")
                 .map_err(tool_failure)?;
-        let app_asks = app_can_ask && !self.this_session().app_failed_to_ask;
+        // A call made again brings the answer to a question the app did put,
+        // whatever became of another since.
+        let app_asks = app_can_ask
+            && (matches!(made, Made::Again(_)) || !self.this_session().app_failed_to_ask);
         let afresh = matches!(made, Made::Afresh);
         let mut limitations = Vec::new();
         let mut wanted: Vec<Want> = Vec::new();
