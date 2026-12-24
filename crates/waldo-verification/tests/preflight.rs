@@ -111,6 +111,14 @@ fn preflight_reports_fixture_exit_journal_and_unconfirmed_cleanup() {
             result["limitation"].as_str().unwrap().contains(reason),
             "{result}"
         );
+        // A clean-up that failed is added to what the inspection found.
+        assert!(
+            result["limitation"]
+                .as_str()
+                .unwrap()
+                .contains("fixture inspection failed: phase cannot be empty"),
+            "{result}"
+        );
         assert_eq!(result["cleanup_complete"], success);
         assert_eq!(result["event_log_valid"], journal_valid);
         let matrix = read("matrix-admission.json");

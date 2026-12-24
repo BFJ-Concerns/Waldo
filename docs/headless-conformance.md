@@ -30,8 +30,8 @@ worktree, the script also mounts its Git directories outside the checkout
 read-only, so the campaign can record the source commit. The only writable
 host directory is a fresh staging directory beside the requested evidence
 directory. When the campaign ends, the script moves the campaign's evidence
-directory out of staging to the requested path. The container gets no host
-devices. Its root gets
+directory out of staging to the requested path, which is the one the
+verdict names. The container gets no host devices. Its root gets
 `SYS_ADMIN`, which systemd needs to manage the container's cgroups; that
 also lets root in the container remount the checkout writable, so the
 read-only mounts hold the campaign, which runs as you, and not the
@@ -65,21 +65,59 @@ keyboard layout. `summary.json` holds the same outcomes in full, with the
 evidence for each cell. Keep the command output with the evidence
 directory for the conformance record. Each fixture's own diagnostics are
 in the evidence, not the command output: the campaign's under
-`fixture-output/`, and the preflight's beside each toolkit's admission
-result as `fixture-output.log`.
+`fixture-output/`, the preflight's beside each toolkit's admission
+result as `fixture-output.log`, and each legacy circuit's under `legacy/`,
+also as `fixture-output.log`. Every fixture runs in English whatever the
+session's language, since the circuits find some controls by the names a
+toolkit gives them.
+
+A journey or coherent Act that falls short names everything it lacked. A
+check that fails sends Stop before its fixture is ended, and every
+clean-up step then runs: one that also fails is reported beside the first
+failure. Interrupting the verifier, or sending it SIGTERM, ends its
+fixtures and its controller with it. A campaign that could not end its controller still writes its
+summary, with the reason under `controller_shutdown_error`.
+
+Each toolkit journey types a private text. The saved request holds a label
+in its place, and the campaign ends by looking for that text in everything
+it kept. `private_marker_typed` in `summary.json` says whether a fixture
+received the text, without which that search shows nothing.
 
 The toolkit journeys check the entry's journal for the explicit F6 press
 and release and Ctrl+F7 chord, including each transition. The typed marker
-has its own digest check. The surface journal must show three presses and
-three releases from the input Act. The journey then focuses another
-workspace on the same output and returns to the fixture through a window
-focus Act. The workspace and window focus records give Niri's focused ID
-before and after each Act and the target ID. The coherent Act checks where
-the pointer ended on the GTK surface after the entry click. It also checks
-that the process named by its Wait was reaped between dispatching the Act
-and receiving its reply. Failed toolkit, mixed-application, coherent Act
-and legacy circuit cells link to the replies they retained, including
-replies they could not use.
+has its own digest check. The surface journal must show three presses of
+the primary button from the input Act, each released before the next. The
+journey then focuses another workspace on the same output and returns to
+the fixture through a window focus Act. The workspace and window focus
+records give Niri's focused ID before and after each Act and the target
+ID. Each Act must have moved focus to its target, and the window must end
+on the workspace it began on, with that workspace focused.
+
+The coherent Act checks where the pointer ended on the GTK surface after the
+entry click. It also checks that the process named by its Wait was reaped
+between dispatching the Act and receiving its reply. Failed toolkit,
+mixed-application, coherent Act and legacy circuit cells link to the replies
+they retained, including replies they could not use and the capability query
+the coordinate circuits begin with.
+
+### The delayed change
+
+The coordinate circuit's first step clicks a grid that shows nothing of the
+click and changes the colour of one cell two and a half seconds later. One
+Act clicks, waits for `frame_changed` and captures. It passes only where the
+wait reported a change and the returned picture shows it. It fails where the
+wait reported a change the picture lacks, or missed one the grid had made.
+`delayed_completion` in the circuit's `summary.json` records each part.
+
+### The clipboard circuit
+
+The clipboard circuit replaces the session's clipboard and gives it back. A
+separate process holds what was there from before the first change. It goes
+on serving the clipboard after the verifier has exited, until something
+else is copied, and gives it back by itself if the verifier is killed. A
+clipboard that could not be given back fails the circuit, and so does any
+other check its summary names. A read that gets no answer fails with its
+time limit instead of holding the campaign.
 
 ### The mixed-application task
 
@@ -142,22 +180,26 @@ package databases and upgrades the system as it installs.
 sudo scripts/install-conformance-fixtures
 ```
 
-On other distributions, install the equivalent runtimes. GTK uses
-Python GObject, Pycairo and GTK 4. Qt uses PySide6 and the Qt 6 Wayland and XCB
-platform plugins. Electron needs Wayland support and a working Chromium
-sandbox. The X11 row uses Qt's XCB
-backend, XWayland, xwayland-satellite with on-demand activation, and
-`xprop` and `xwininfo` for independent window checks. The desktop uses
-Niri, Mesa, Xvfb, a D-Bus session daemon and AT-SPI. The clipboard circuit
-uses `wl-copy` and `wl-paste`. It checks for an empty selection using
-`wl-paste --list-types`, which requests no clipboard payload. The transformed-output check also uses
-wxPython, Pillow and Grim.
+On other distributions, install the equivalent runtimes. GTK uses Python
+GObject, Pycairo and GTK 4. GTK is not admitted, and the reason names
+Pycairo, where Python cannot load it. Qt uses PySide6 and the Qt 6 Wayland
+and XCB platform plugins. Electron needs Wayland support and a working
+Chromium sandbox. The X11 row uses Qt's XCB backend, XWayland,
+xwayland-satellite with on-demand activation, and `xprop` and `xwininfo`
+for independent window checks. The desktop uses Niri, Mesa, Xvfb, a D-Bus
+session daemon and AT-SPI. The clipboard circuit uses `wl-copy` and
+`wl-paste`. It checks for an empty selection using `wl-paste
+--list-types`, which requests no clipboard payload. The transformed-output
+check also uses wxPython, Pillow and Grim.
 
 Run the checks as an ordinary user with a running systemd user manager
 and a valid `XDG_RUNTIME_DIR`, from the root of a Git checkout with `git`
 on `PATH`. The verifier uses the same disposable Niri runtime as the gate,
 with its own display, session bus and AT-SPI bus. Use a short temporary
-path to leave room for the Unix sockets created inside it.
+path to leave room for the Unix sockets created inside it. The controller's
+socket goes under `TMPDIR`, or under `XDG_RUNTIME_DIR` where that path is
+too long for a socket. With neither short enough, the campaign stops and
+asks for a shorter `TMPDIR`.
 
 The examples use Arch's system Python and the default `electron` on
 `PATH`. Both verifier commands accept `--python` for a different

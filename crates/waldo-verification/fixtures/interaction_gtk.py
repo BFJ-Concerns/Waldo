@@ -40,8 +40,6 @@ class GtkInteractionFixture(Gtk.Application):
             events=options.events,
             control=options.control,
         )
-        self.pointer_origin = None
-        self.dragged = False
 
     def do_activate(self):
         display = Gdk.Display.get_default()
@@ -161,39 +159,15 @@ class GtkInteractionFixture(Gtk.Application):
         self.oracle.record("pointer_left", "interaction-surface")
 
     def pointer_move(self, _controller, x, y):
-        self.oracle.count("pointer_moves")
-        if self.pointer_origin is not None:
-            distance = abs(x - self.pointer_origin[0]) + abs(y - self.pointer_origin[1])
-            self.dragged = self.dragged or distance >= 12
-        self.oracle.record("pointer_moved", "interaction-surface", x=x - BOUNDARY_INSET, y=y - BOUNDARY_INSET)
+        self.oracle.pointer_moved(x - BOUNDARY_INSET, y - BOUNDARY_INSET)
 
     def pointer_press(self, gesture, _count, x, y):
-        self.pointer_origin = (x, y)
-        self.dragged = False
-        self.oracle.count("pointer_presses")
-        self.oracle.record(
-            "pointer_pressed",
-            "interaction-surface",
-            x=x - BOUNDARY_INSET,
-            y=y - BOUNDARY_INSET,
-            button=gesture.get_current_button(),
-        )
+        self.oracle.pointer_pressed(
+            x - BOUNDARY_INSET, y - BOUNDARY_INSET, gesture.get_current_button())
 
     def pointer_release(self, gesture, _count, x, y):
-        self.oracle.count("pointer_releases")
-        # A release ends either a drag or a click, never both.
-        if self.dragged:
-            self.oracle.count("drags")
-        else:
-            self.oracle.count("clicks")
-        self.oracle.record(
-            "pointer_released",
-            "interaction-surface",
-            x=x - BOUNDARY_INSET,
-            y=y - BOUNDARY_INSET,
-            button=gesture.get_current_button(),
-        )
-        self.pointer_origin = None
+        self.oracle.pointer_released(
+            x - BOUNDARY_INSET, y - BOUNDARY_INSET, gesture.get_current_button())
 
     def scroll(self, _controller, horizontal, vertical):
         if horizontal:
@@ -275,8 +249,19 @@ class GtkInteractionFixture(Gtk.Application):
         return GLib.SOURCE_CONTINUE
 
 
+def require_painting():
+    """The window is painted through Pycairo, which GTK's bindings load only
+    when they first paint, long after the fixture has said it is ready."""
+    try:
+        gi.require_foreign("cairo")
+    except ImportError as error:
+        raise SystemExit(
+            f"the GTK fixture needs Pycairo to paint its window, and this Python has none: {error}")
+
+
 def main():
     options = arguments()
+    require_painting()
     title = f"Waldo GTK Interaction Oracle {options.seed:08x}"
     if options.probe_api:
         print(probe_json("gtk", "native_wayland", options.seed, title), end="")

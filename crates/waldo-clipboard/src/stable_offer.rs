@@ -989,6 +989,11 @@ impl Publication {
         self.selection_lost.load(Ordering::Acquire)
     }
 
+    /// Whether the worker answering this offer's transfers is still running.
+    pub(crate) fn is_serving(&self) -> bool {
+        !self.worker_ended.load(Ordering::Acquire)
+    }
+
     pub(crate) fn ownership_unrecoverable(&self) -> bool {
         self.worker_ended.load(Ordering::Acquire) && !self.selection_lost()
     }

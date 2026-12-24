@@ -13,6 +13,7 @@ base64.workspace = true
 clap.workspace = true
 image.workspace = true
 niri-ipc.workspace = true
+nix = { workspace = true, features = ["process", "signal"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
@@ -29,6 +30,7 @@ waldo-cli = { path = "../waldo-cli" }
 waldo-controller = { path = "../waldo-controller" }
 waldo-mcp = { path = "../waldo-mcp" }
 waldo-niri = { path = "../waldo-niri" }
+waldo-private-desktop = { path = "../waldo-private-desktop" }
 waldo-screencopy = { path = "../waldo-screencopy" }
 waldo-service = { path = "../waldo-service" }
 

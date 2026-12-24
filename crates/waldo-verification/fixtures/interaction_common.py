@@ -7,6 +7,10 @@ import time
 
 
 SCHEMA_VERSION = 1
+# A pointer pressed on the surface and moved this far, in logical pixels
+# across and down together, is dragging rather than clicking.
+DRAG_DISTANCE = 12
+SURFACE = "interaction-surface"
 FIXTURE_VERSION = "1"
 CAPABILITIES = {
     "pointer": True,
@@ -50,6 +54,8 @@ class InteractionOracle:
         self.text_length = 0
         self.text_sha256 = None
         self.selection = None
+        self.pointer_origin = None
+        self.dragged = False
         # Returns the surface and entry rectangles in one window-local frame,
         # or None before the window is laid out; see write_state.
         self.target_geometry = lambda: None
@@ -137,6 +143,26 @@ class InteractionOracle:
 
     def count(self, name, amount=1):
         self.counters[name] += amount
+
+    def pointer_moved(self, x, y):
+        self.count("pointer_moves")
+        if self.pointer_origin is not None:
+            distance = abs(x - self.pointer_origin[0]) + abs(y - self.pointer_origin[1])
+            self.dragged = self.dragged or distance >= DRAG_DISTANCE
+        self.record("pointer_moved", SURFACE, x=x, y=y)
+
+    def pointer_pressed(self, x, y, button):
+        self.pointer_origin = (x, y)
+        self.dragged = False
+        self.count("pointer_presses")
+        self.record("pointer_pressed", SURFACE, x=x, y=y, button=button)
+
+    def pointer_released(self, x, y, button):
+        self.count("pointer_releases")
+        # A release ends either a drag or a click, never both.
+        self.count("drags" if self.dragged else "clicks")
+        self.pointer_origin = None
+        self.record("pointer_released", SURFACE, x=x, y=y, button=button)
 
     def update_text(self, value):
         self.text_length = len(value)

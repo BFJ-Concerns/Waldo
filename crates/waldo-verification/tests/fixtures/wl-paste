@@ -12,8 +12,21 @@ case "$1" in
                 printf 'Verbindung fehlgeschlagen\n' >&2
                 exit 1 ;;
             empty)
+                # wl-paste answers in the language it is run in.
+                if [ "${LC_ALL:-}" = C ]; then
+                    printf 'Nothing is copied\n' >&2
+                else
+                    printf 'Nichts kopiert\n' >&2
+                fi
+                exit 1 ;;
+            types-then-empty)
+                printf 'text/plain\n'
                 printf 'Nothing is copied\n' >&2
                 exit 1 ;;
+            silent)
+                exit 0 ;;
+            stalled)
+                exec sleep 30 ;;
             other-failure)
                 printf 'Nothing is copied\n' >&2
                 exit 8 ;;
@@ -25,6 +38,9 @@ case "$1" in
         if [ "$scenario" = mime-failure ]; then
             printf 'Lecture impossible\n' >&2
             exit 1
+        fi
+        if [ "$scenario" = mime-stalled ]; then
+            exec sleep 30
         fi
         case "$3" in
             text/plain) printf hello ;;
