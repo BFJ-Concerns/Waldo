@@ -102,7 +102,9 @@ def container_command(name, read_only, staging):
                       "mount -o remount,rw /sys/fs/cgroup && exec /usr/lib/systemd/systemd"]
 
 
-def campaign_command(evidence, campaign_args):
+def campaign_command(evidence, reported, campaign_args):
+    """The campaign writes to `evidence` in the container; its verdict names
+    `reported`, where the caller finds the same directory afterwards."""
     target = TARGET / "debug"
     return [
         str(target / "examples" / "gate-session"), f"{CONTAINER_TMP}/desktop",
@@ -114,6 +116,7 @@ def campaign_command(evidence, campaign_args):
         "--corpus-directory", str(REPOSITORY / "crates/waldo-verification/corpus/v5"),
         "--plugin-manifest", str(REPOSITORY / "plugins/waldo/.claude-plugin/plugin.json"),
         "--python", "/usr/bin/python3",
+        "--reported-evidence-directory", str(reported),
         *campaign_args,
     ]
 
@@ -190,7 +193,7 @@ def run(options):
     build_image(options.refresh)
     staging = Path(tempfile.mkdtemp(prefix=f".{evidence.name}.", dir=evidence.parent))
     try:
-        return run_container(options, staging / evidence.name, uid, gid)
+        return run_container(options, staging / evidence.name, evidence, uid, gid)
     finally:
         collect_evidence(staging, evidence)
 
@@ -208,7 +211,7 @@ def collect_evidence(staging, evidence):
               file=sys.stderr)
 
 
-def run_container(options, staged_evidence, uid, gid):
+def run_container(options, staged_evidence, evidence, uid, gid):
     name = f"waldo-conformance-{uuid.uuid4().hex[:12]}"
     try:
         subprocess.run(container_command(name, read_only_mounts(), staged_evidence.parent),
@@ -222,7 +225,8 @@ def run_container(options, staged_evidence, uid, gid):
         return subprocess.run(
             ["docker", "exec", "--user", f"{uid}:{gid}", "--workdir", str(REPOSITORY),
              *environment, name,
-             *campaign_command(EVIDENCE_MOUNT / staged_evidence.name, options.campaign_args)],
+             *campaign_command(EVIDENCE_MOUNT / staged_evidence.name, evidence,
+                               options.campaign_args)],
         ).returncode
     finally:
         remove_container(name)
