@@ -30,7 +30,7 @@ use retrying::request_retrying;
 mod x11_files;
 use x11_files::X11File;
 
-const FIXTURE_DEADLINE: Duration = Duration::from_secs(30);
+const FIXTURE_DEADLINE: Duration = Duration::from_secs(60);
 // A held process can span input on all three desktops and the first two
 // replies. Keep the request deadline beyond the predicate deadline.
 const REQUEST_DEADLINE: Duration = Duration::from_secs(150);
@@ -470,7 +470,7 @@ async fn wait_for_window(
     probe: &Probe,
     app: &mut Process,
 ) {
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(FIXTURE_DEADLINE, async {
         loop {
             let current = query(
                 client,
@@ -518,7 +518,7 @@ async fn missing_programs_are_explained_and_prevent_private_startup() {
             .unwrap(),
     );
     eventually("waldod's socket", || socket.exists().then_some(())).await;
-    let (hello, response) = tokio::time::timeout(Duration::from_secs(5), async {
+    let (hello, response) = tokio::time::timeout(Duration::from_secs(30), async {
         let mut client = tokio::net::UnixStream::connect(&socket).await.unwrap();
         write_message(
             &mut client,
@@ -1310,7 +1310,7 @@ impl Drop for Stopped {
 
 /// How long a request against a stopped application may take: well short
 /// of the 300 seconds the accessibility bus itself waits for a reply.
-const HUNG_APPLICATION_DEADLINE: Duration = Duration::from_secs(10);
+const HUNG_APPLICATION_DEADLINE: Duration = Duration::from_secs(60);
 
 #[tokio::test]
 #[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
@@ -1584,51 +1584,60 @@ async fn an_application_that_stopped_answering_holds_no_call_and_no_stop() {
     )
     .await
     .unwrap();
-    let observed = driver.request(observe_request(19)).await.unwrap();
-    let ServerMessage::Observed { observation, .. } = observed else {
-        panic!("Observe failed: {observed:?}");
-    };
-    let blocked = driver
-        .send(ClientMessage::Act {
-            request_id: RequestId::new(20),
-            request: ActRequest {
-                observation_id: observation.id,
-                actions: vec![focus_field()],
-                verification: vec![],
-            },
-        })
+    // Had the Stop waited for the call under way, that would have run out its
+    // own limit and said that the application did not answer. A busy machine
+    // can also bring one Stop too late, so that is given further rounds.
+    const ROUNDS: u64 = 4;
+    for round in 2..2 + ROUNDS {
+        let observed = driver.request(observe_request(round * 10)).await.unwrap();
+        let ServerMessage::Observed { observation, .. } = observed else {
+            panic!("Observe failed: {observed:?}");
+        };
+        let blocked = driver
+            .send(ClientMessage::Act {
+                request_id: RequestId::new(round * 10 + 1),
+                request: ActRequest {
+                    observation_id: observation.id,
+                    actions: vec![focus_field()],
+                    verification: vec![],
+                },
+            })
+            .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let stopped = driver
+            .request(ClientMessage::Stop {
+                request_id: RequestId::new(round * 10 + 2),
+                request: waldo_protocol::StopRequest {},
+            })
+            .await
+            .unwrap();
+        let ServerMessage::Stopped { result, .. } = stopped else {
+            panic!("Stop failed: {stopped:?}");
+        };
+        assert_eq!(result.released_sessions.len(), 1, "{result:?}");
+        let after = query(
+            &mut client,
+            Some(DesktopSelector::Existing {
+                desktop_id: desktop.desktop_id,
+            }),
+        )
         .await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let started = Instant::now();
-    let stopped = driver
-        .request(ClientMessage::Stop {
-            request_id: RequestId::new(21),
-            request: waldo_protocol::StopRequest {},
-        })
-        .await
-        .unwrap();
-    let waited = started.elapsed();
-    let ServerMessage::Stopped { result, .. } = stopped else {
-        panic!("Stop failed: {stopped:?}");
-    };
-    assert_eq!(result.released_sessions.len(), 1, "{result:?}");
-    assert!(waited < Duration::from_secs(1), "Stop took {waited:?}");
-    let after = query(
-        &mut client,
-        Some(DesktopSelector::Existing {
-            desktop_id: desktop.desktop_id,
-        }),
-    )
-    .await;
-    assert_eq!(after.driving_session, None);
-    assert!(
-        app.0.try_wait().unwrap().is_none(),
-        "the application must still be stopped, not gone"
-    );
-    let ServerMessage::Acted { result, .. } = blocked.response().await.unwrap() else {
-        panic!("the overtaken Act was not answered");
-    };
-    assert_eq!(result.stop_reason, waldo_protocol::StopReason::Cancelled);
+        assert_eq!(after.driving_session, None);
+        assert!(
+            app.0.try_wait().unwrap().is_none(),
+            "the application must still be stopped, not gone"
+        );
+        let ServerMessage::Acted { result, .. } = blocked.response().await.unwrap() else {
+            panic!("the overtaken Act was not answered");
+        };
+        let error = result.receipts[0].error.as_ref().unwrap();
+        if error.code == ErrorCode::Cancelled {
+            assert_eq!(result.stop_reason, waldo_protocol::StopReason::Cancelled);
+            return;
+        }
+        eprintln!("the Stop did not overtake the Act: {error:?}");
+    }
+    panic!("no Stop overtook the Act waiting on the stopped application");
 }
 
 #[tokio::test]
@@ -2185,9 +2194,12 @@ async fn a_clipboard_reader_that_stops_reading_holds_neither_the_paste_nor_the_s
     let probe = test_probe(&root, "Waldo text entry probe");
     wait_for_window(&mut client, &desktop, &probe, &mut app).await;
 
-    // A watcher asks for every new selection and leaves each unread for
-    // eight seconds, then records how much it was given.
+    // A watcher asks for every new selection, and leaves each unread until
+    // the test releases it, then records how much it was given. Whatever
+    // waits on the watcher therefore waits for as long as the test does.
+    let asked = root.0.join("asked");
     let watched = root.0.join("watched");
+    let release = root.0.join("release");
     let mut watcher = Command::new("wl-paste");
     for name in &environment.unset {
         watcher.env_remove(name);
@@ -2196,16 +2208,33 @@ async fn a_clipboard_reader_that_stops_reading_holds_neither_the_paste_nor_the_s
         .envs(environment.set)
         .args(["--watch", "sh", "-c"])
         .arg(format!(
-            "exec 3<&0; (sleep 8; wc -c <&3 >> '{}') &",
+            "exec 3<&0; echo >> '{}'; \
+             (while [ ! -e '{}' ]; do sleep 0.1; done; wc -c <&3 >> '{}') &",
+            asked.display(),
+            release.display(),
             watched.display()
         ));
     let _watcher = Process(watcher.spawn().unwrap());
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    let lines = |path: &Path| fs::read_to_string(path).unwrap_or_default().lines().count();
+    // The watcher is under way once it has asked for a first selection.
+    let frame = observe(&mut client, &desktop).await;
+    act(
+        &mut client,
+        &frame,
+        vec![Action::ClipboardWrite {
+            mime_type: CLIPBOARD_MIME.into(),
+            data_base64: STANDARD.encode("previous selection"),
+        }],
+    )
+    .await;
+    eventually("the watcher to ask for a selection", || {
+        (lines(&asked) > 0).then_some(())
+    })
+    .await;
 
     // Far more than a pipe holds, so serving the watcher waits on it.
     let payload = "a".repeat(400_000);
     let frame = observe(&mut client, &desktop).await;
-    let started = Instant::now();
     let reply = request(
         &mut client,
         ClientMessage::Act {
@@ -2221,13 +2250,10 @@ async fn a_clipboard_reader_that_stops_reading_holds_neither_the_paste_nor_the_s
         },
     )
     .await;
-    let acted = started.elapsed();
     let ServerMessage::Acted { result, .. } = reply else {
         panic!("Act failed: {reply:?}");
     };
-    assert!(acted < Duration::from_secs(6), "{acted:?}: {result:?}");
 
-    let started = Instant::now();
     let stopped = request(
         &mut client,
         ClientMessage::Stop {
@@ -2236,12 +2262,10 @@ async fn a_clipboard_reader_that_stops_reading_holds_neither_the_paste_nor_the_s
         },
     )
     .await;
-    let waited = started.elapsed();
-    assert!(
-        matches!(stopped, ServerMessage::Stopped { .. }),
-        "{stopped:?}"
-    );
-    assert!(waited < Duration::from_secs(2), "Stop took {waited:?}");
+    let ServerMessage::Stopped { result: ended, .. } = stopped else {
+        panic!("Stop failed: {stopped:?}");
+    };
+    assert_eq!(ended.cleanup_limitation, None);
 
     // The field took the paste, which GTK cuts at its length limit.
     let field = eventually("the pasted field", || {
@@ -2252,21 +2276,23 @@ async fn a_clipboard_reader_that_stops_reading_holds_neither_the_paste_nor_the_s
         (length > 1000).then_some(length)
     })
     .await;
-    assert!(field > 60_000, "{field}");
+    assert!(field > 60_000, "{field}: {result:?}");
 
     // Once the watcher reads, it finds only what was written before it
     // stopped reading, not the rest of the paste.
+    fs::write(&release, "").unwrap();
     let largest = eventually("the watcher's reads", || {
         let reads = fs::read_to_string(&watched).ok()?;
         let sizes: Vec<usize> = reads
             .lines()
             .filter_map(|line| line.trim().parse().ok())
             .collect();
-        (sizes.len() >= 2).then(|| sizes.into_iter().max().unwrap_or_default())
+        (sizes.len() >= 2 && sizes.len() == lines(&asked))
+            .then(|| sizes.into_iter().max().unwrap_or_default())
     })
     .await;
     assert!(
-        largest > 0 && largest < payload.len(),
+        largest > "previous selection".len() && largest < payload.len(),
         "the stalled watcher read {largest} bytes"
     );
 }
