@@ -498,6 +498,9 @@ impl McpClient {
     fn start(binary: &Path, runtime: &Path) -> Result<Self, Box<dyn std::error::Error>> {
         let mut child = Command::new(binary)
             .env("XDG_RUNTIME_DIR", runtime)
+            // The evidence is read from each observation's one whole picture,
+            // whatever limit the operator's own settings give their client.
+            .env("WALDO_MODEL_IMAGE_MAX_BYTES", usize::MAX.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
