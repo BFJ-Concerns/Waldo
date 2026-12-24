@@ -28,7 +28,7 @@ use crate::{
         rpc_error,
     },
     permission::{Asked, Outcome, Permissions, SoFar, Told},
-    question::{AnsweredCalls, Channel, Questions},
+    question::{AnsweredCalls, Channel, Made, Questions},
     resources,
     result::{ImagePresentation, note_permission_limitation, tool_failure, tool_response},
     revision::{
@@ -377,16 +377,16 @@ impl McpServer {
         };
 
         let era = Era::of(params.as_ref());
-        let made_again = match era {
-            Era::Modern => self.answered_calls.made_again(params.as_ref()),
-            Era::Handshake => None,
+        let made = match era {
+            Era::Modern => self.answered_calls.made(params.as_ref()),
+            Era::Handshake => Made::Afresh,
         };
         let answer = match self.answer(
             era,
             &method,
             params.as_ref(),
             handshake,
-            made_again.is_some(),
+            !matches!(made, Made::Afresh),
         ) {
             Answer::Now(Ok(result)) => {
                 return Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
@@ -411,15 +411,23 @@ impl McpServer {
             (Some(form), Era::Modern) => Channel::Retry(form),
             (Some(form), Era::Handshake) => Channel::Session(form, Arc::clone(questions)),
         };
-        // An Act made again stands where it stood when it was first made, so
-        // a Stop read while the person was being asked withdraws it.
-        let stops_read = made_again.as_ref().map_or_else(
-            || self.stops_read.load(Ordering::SeqCst),
-            |call| call.stops_read,
-        );
-        let so_far = made_again
-            .map(|call| call.settle(params.as_ref(), &self.permissions))
-            .unwrap_or_default();
+        let (stops_read, so_far) = match made {
+            // An Act made again stands where it stood when it was first made,
+            // so a Stop read while the person was being asked withdraws it.
+            Made::Again(call) => (
+                call.stops_read,
+                call.settle(params.as_ref(), &self.permissions),
+            ),
+            // The Act it repeats may have run, or been withdrawn by a Stop.
+            // Anything else is safe to serve as a new call.
+            Made::Repeated if matches!(answer, Answer::Call(ControllerTool::Act, _)) => {
+                let result = era.complete(tool_failure(repeated_act()));
+                return Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+            }
+            Made::Repeated | Made::Afresh => {
+                (self.stops_read.load(Ordering::SeqCst), SoFar::default())
+            }
+        };
         let work = match answer {
             Answer::Call(tool, arguments) => {
                 let message = match self.tool_message(tool, arguments) {
@@ -482,7 +490,7 @@ impl McpServer {
         method: &str,
         params: Option<&Value>,
         handshake: &mut Handshake,
-        made_again: bool,
+        made_before: bool,
     ) -> Answer {
         if era == Era::Modern {
             if let Err(failure) = check_modern_request(params) {
@@ -524,7 +532,7 @@ impl McpServer {
                 Ok(ToolCall {
                     tool: Tool::Permission,
                     arguments,
-                }) => match self.permissions.tell(arguments, made_again) {
+                }) => match self.permissions.tell(arguments, made_before) {
                     Ok(told) if told.needed.is_empty() => Answer::Now(Ok(
                         era.complete(self.permissions.report(told.limitations, None))
                     )),
@@ -978,6 +986,15 @@ fn withdrawn_by_stop() -> ProtocolError {
     ProtocolError {
         code: waldo_protocol::ErrorCode::Cancelled,
         message: "a stop sent after this act withdrew it before it reached the desktop; none of its actions ran".into(),
+        retryable: false,
+    }
+}
+
+/// The answer to an Act that brings the reply to a question no longer out.
+fn repeated_act() -> ProtocolError {
+    ProtocolError {
+        code: waldo_protocol::ErrorCode::Cancelled,
+        message: "Waldo is no longer waiting for the answer this act brings: the act was made again with it already, or the question was put before this server started or given up since. None of the actions in this copy ran".into(),
         retryable: false,
     }
 }

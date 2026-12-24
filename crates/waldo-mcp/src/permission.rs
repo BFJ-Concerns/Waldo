@@ -307,10 +307,10 @@ impl Permissions {
     }
 
     /// Records what a call of the `permission` tool says the person has
-    /// said, or returns the tool result to refuse it with. A call made again
-    /// with the reply to a question had its answers recorded when it was first
-    /// made, and the person may have changed one since.
-    pub(crate) fn tell(&self, arguments: Value, made_again: bool) -> Result<Told, Value> {
+    /// said, or returns the tool result to refuse it with. A call made before,
+    /// which brings the reply to a question, had its answers recorded when it
+    /// was first made, and the person may have changed one since.
+    pub(crate) fn tell(&self, arguments: Value, made_before: bool) -> Result<Told, Value> {
         let request: PermissionRequest =
             crate::server::decode_tool_arguments(arguments, "PermissionRequest")
                 .map_err(tool_failure)?;
@@ -320,7 +320,7 @@ impl Permissions {
             (Permission::Accounts, request.accounts),
         ] {
             if let Some(answer) = answer
-                && !made_again
+                && !made_before
             {
                 limitations.extend(self.record(permission, answer));
             }
@@ -445,7 +445,7 @@ mod tests {
             LIVE_DESKTOP_DECLINED, LIVE_DESKTOP_DISMISSED, LIVE_DESKTOP_REFUSAL, PERMISSION_TOOL,
             SKILL_FILES,
         },
-        question::{AnsweredCalls, Channel, Form, Question, Questions},
+        question::{AnsweredCalls, Channel, Form, Made, Question, Questions},
     };
 
     /// What stands for the person's accounts, as the tool reports it.
@@ -502,7 +502,9 @@ mod tests {
             "requestState": put(),
             "inputResponses": {"live_desktop": {"action": "accept"}}
         });
-        let call = calls.made_again(Some(&other)).unwrap();
+        let Made::Again(call) = calls.made(Some(&other)) else {
+            panic!("the call is out")
+        };
         assert_eq!(call.stops_read, 3);
         let so_far = call.settle(Some(&other), &permissions);
         assert!(so_far.outcome.is_none());
@@ -513,15 +515,26 @@ mod tests {
             "requestState": put(),
             "inputResponses": {"accounts": {"action": "accept"}}
         });
-        let call = calls.made_again(Some(&accepted)).unwrap();
+        let Made::Again(call) = calls.made(Some(&accepted)) else {
+            panic!("the call is out")
+        };
         call.settle(Some(&accepted), &permissions);
         assert_eq!(accounts(&permissions), "once");
         assert!(
-            calls.made_again(Some(&accepted)).is_none(),
+            matches!(calls.made(Some(&accepted)), Made::Repeated),
             "it counted twice"
         );
         accepted.as_object_mut().unwrap().remove("requestState");
-        assert!(calls.made_again(Some(&accepted)).is_none());
+        assert!(matches!(calls.made(Some(&accepted)), Made::Afresh));
+
+        // One a client never comes back with does not stay for good.
+        let dropped = json!({"requestState": put()});
+        let kept = json!({"requestState": put()});
+        for _ in 0..63 {
+            put();
+        }
+        assert!(matches!(calls.made(Some(&dropped)), Made::Repeated));
+        assert!(matches!(calls.made(Some(&kept)), Made::Again(_)));
     }
 
     /// The JSON objects in a text the server gives a model as it stands.

@@ -3167,18 +3167,72 @@ async fn under_2026_07_28_a_stop_while_the_person_is_asked_withdraws_the_act() {
     let asked = client.modern(4, "act", act.clone(), None).await;
     client.modern(5, "stop", json!({}), None).await;
     let touched = controller.live.touched();
-    let withdrawn = client
-        .modern(6, "act", act.clone(), Some((&asked, accept)))
-        .await;
-    assert_eq!(
-        withdrawn["structuredContent"]["error"]["code"], "cancelled",
-        "{withdrawn}"
-    );
+    // It stays withdrawn where the client sends the same reply twice, though
+    // the yes it brings stands by then.
+    for id in [6, 7] {
+        let withdrawn = client
+            .modern(id, "act", act.clone(), Some((&asked, accept.clone())))
+            .await;
+        assert_eq!(
+            withdrawn["structuredContent"]["error"]["code"], "cancelled",
+            "{withdrawn}"
+        );
+    }
     assert_eq!(controller.live.touched(), touched, "it was worked on");
 
     // The person's yes stands for what the agent does from then on.
-    let acted = client.modern(7, "act", act, None).await;
-    assert_eq!(acted["structuredContent"]["type"], "acted", "{acted}");
+    let acted = client.modern(8, "act", act, None).await;
+    assert_pressed(&acted);
+    controller.end().await;
+}
+
+#[tokio::test]
+async fn under_2026_07_28_a_reply_sent_twice_runs_its_act_once_and_records_nothing_more() {
+    let controller = WatchedController::start();
+    let mut client = QuestionedClient::connect(controller.path.clone(), &controller.standing());
+    let once = json!({"live_desktop": "once"});
+    client.modern(1, "permission", once, None).await;
+    let seen = client.modern(2, "observe", observe_live(), None).await;
+    let ask = json!({"live_desktop": "ask"});
+    client.modern(3, "permission", ask.clone(), None).await;
+    let act = json!({
+        "observation_id": seen["structuredContent"]["observation"]["id"],
+        "actions": [{"type": "key_chord", "keys": ["Return"]}],
+        "verification": []
+    });
+    let accept = json!({"live_desktop": {"action": "accept"}});
+
+    let asked = client.modern(4, "act", act.clone(), None).await;
+    let acted = client
+        .modern(5, "act", act.clone(), Some((&asked, accept.clone())))
+        .await;
+    assert_pressed(&acted);
+    let touched = controller.live.touched();
+    let repeated = client.modern(6, "act", act, Some((&asked, accept))).await;
+    let error = &repeated["structuredContent"]["error"];
+    assert_eq!(error["code"], "cancelled", "{repeated}");
+    assert_eq!(error["retryable"], false, "{repeated}");
+    assert_eq!(controller.live.touched(), touched, "it was done twice");
+
+    // What a call told the server is not told again by its second copy, which
+    // the person may have taken back meanwhile.
+    let told = json!({"live_desktop": "once", "needed": ["accounts"]});
+    let accept = json!({"accounts": {"action": "accept"}});
+    let asked = client.modern(7, "permission", told.clone(), None).await;
+    let again = Some((&asked, accept.clone()));
+    client.modern(8, "permission", told.clone(), again).await;
+    client.modern(9, "permission", ask, None).await;
+    let again = Some((&asked, accept));
+    let repeated = client.modern(10, "permission", told, again).await;
+    assert_eq!(
+        repeated["structuredContent"],
+        json!({
+            "type": "permission",
+            "live_desktop": "ask",
+            "accounts": "once",
+            "outcome": "permitted"
+        })
+    );
     controller.end().await;
 }
 
