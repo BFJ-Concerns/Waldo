@@ -3,7 +3,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use waldo_protocol::{ActRequest, ObserveRequest, QueryRequest, StopRequest};
 
-use crate::jsonrpc::RpcFailure;
+use crate::{guidance::PERMISSION_TOOL, jsonrpc::RpcFailure, permission::PermissionRequest};
 
 /// A `tools/call` request's tool name and arguments.
 #[derive(Debug)]
@@ -12,9 +12,17 @@ pub(crate) struct ToolCall {
     pub arguments: Value,
 }
 
-/// The four tools the model sees.
+/// The tools the model sees.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Tool {
+    /// One the controller serves.
+    Controller(ControllerTool),
+    /// Records and reports what the person permits, which this server keeps.
+    Permission,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ControllerTool {
     Observe,
     Act,
     Query,
@@ -24,10 +32,11 @@ pub(crate) enum Tool {
 impl Tool {
     fn named(name: &str) -> Option<Self> {
         match name {
-            "observe" => Some(Self::Observe),
-            "act" => Some(Self::Act),
-            "query" => Some(Self::Query),
-            "stop" => Some(Self::Stop),
+            "observe" => Some(Self::Controller(ControllerTool::Observe)),
+            "act" => Some(Self::Controller(ControllerTool::Act)),
+            "query" => Some(Self::Controller(ControllerTool::Query)),
+            "stop" => Some(Self::Controller(ControllerTool::Stop)),
+            "permission" => Some(Self::Permission),
             _ => None,
         }
     }
@@ -107,6 +116,13 @@ pub(crate) fn tools() -> Vec<Value> {
             false,
             false,
         ),
+        tool::<PermissionRequest>(
+            "permission",
+            "What you may use",
+            PERMISSION_TOOL,
+            false,
+            false,
+        ),
     ]
 }
 
@@ -136,16 +152,22 @@ fn tool<T: JsonSchema>(
 mod tests {
     use serde_json::json;
 
-    use super::{Tool, ToolCall, tools};
+    use super::{ControllerTool, Tool, ToolCall, tools};
 
     #[test]
-    fn tool_list_exposes_the_four_operations_and_risk_hints() {
+    fn tool_list_exposes_every_operation_and_its_risk_hints() {
         let tools = tools();
         let names: Vec<_> = tools.iter().map(|tool| tool["name"].as_str()).collect();
 
         assert_eq!(
             names,
-            [Some("observe"), Some("act"), Some("query"), Some("stop")]
+            [
+                Some("observe"),
+                Some("act"),
+                Some("query"),
+                Some("stop"),
+                Some("permission")
+            ]
         );
         assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
         assert_eq!(tools[1]["annotations"]["readOnlyHint"], false);
@@ -160,6 +182,8 @@ mod tests {
         assert_eq!(tools[3]["annotations"]["readOnlyHint"], false);
         assert_eq!(tools[3]["annotations"]["destructiveHint"], false);
         assert_eq!(tools[1]["inputSchema"]["type"], "object");
+        assert_eq!(tools[4]["annotations"]["readOnlyHint"], false);
+        assert_eq!(tools[4]["annotations"]["destructiveHint"], false);
     }
 
     #[test]
@@ -171,10 +195,11 @@ mod tests {
         assert_eq!(
             listed,
             [
-                Some(Tool::Observe),
-                Some(Tool::Act),
-                Some(Tool::Query),
-                Some(Tool::Stop)
+                Some(Tool::Controller(ControllerTool::Observe)),
+                Some(Tool::Controller(ControllerTool::Act)),
+                Some(Tool::Controller(ControllerTool::Query)),
+                Some(Tool::Controller(ControllerTool::Stop)),
+                Some(Tool::Permission)
             ]
         );
 

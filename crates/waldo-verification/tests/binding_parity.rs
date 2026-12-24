@@ -296,6 +296,18 @@ impl McpClient {
             .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
             .await
             .unwrap();
+        // The CLI is the person's own; an agent's binding needs their word.
+        let permitted = client
+            .call(
+                5,
+                "tools/call",
+                json!({"name": "permission", "arguments": {"live_desktop": "once"}}),
+            )
+            .await;
+        assert_eq!(
+            permitted["result"]["structuredContent"]["live_desktop"], "once",
+            "{permitted}"
+        );
         client
     }
 

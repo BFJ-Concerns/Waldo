@@ -29,6 +29,9 @@
 //! every batch and releases every lease the process holds, on every desktop,
 //! so it never depends on a request naming the right one.
 //!
+//! What an agent may use of the person's own is decided here too, since every
+//! agent comes through this binding: the `permission` module.
+//!
 //! The guidance a model is given, in the `guidance` module and the skill, is
 //! one text for every revision, since a model cannot tell which its client
 //! speaks. It has the model send `private` once and name the desktop by its
@@ -37,6 +40,7 @@
 mod error;
 mod guidance;
 mod jsonrpc;
+mod permission;
 mod resources;
 mod result;
 mod revision;

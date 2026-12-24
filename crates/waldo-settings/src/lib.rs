@@ -28,6 +28,10 @@ use std::{
     time::Duration,
 };
 
+mod permission;
+
+pub use permission::{Permission, StandingPermissions};
+
 /// One operator-settable value: its environment-variable name and the
 /// default the configuration reference documents for it (`None` when the default is derived,
 /// such as a path beneath a runtime directory).
@@ -362,16 +366,18 @@ impl Settings {
 /// neither base is an absolute path, so the file is never looked for
 /// relative to the working directory.
 pub fn settings_file_path() -> Option<PathBuf> {
-    settings_file_path_from(env::var_os("XDG_CONFIG_HOME"), env::var_os("HOME"))
+    config_directory().map(|directory| directory.join("settings"))
 }
 
-fn settings_file_path_from(
-    config_home: Option<OsString>,
-    home: Option<OsString>,
-) -> Option<PathBuf> {
+/// Waldo's own directory in the configuration home, by the same rule.
+fn config_directory() -> Option<PathBuf> {
+    config_directory_from(env::var_os("XDG_CONFIG_HOME"), env::var_os("HOME"))
+}
+
+fn config_directory_from(config_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
     absolute_directory(config_home)
         .or_else(|| absolute_directory(home).map(|home| home.join(".config")))
-        .map(|config_home| config_home.join("waldo/settings"))
+        .map(|config_home| config_home.join("waldo"))
 }
 
 /// An environment directory, ignored unless absolute, as the XDG base
@@ -670,18 +676,18 @@ mod tests {
     }
 
     #[test]
-    fn the_settings_file_is_never_looked_for_in_the_working_directory() {
+    fn no_configuration_is_looked_for_in_the_working_directory() {
         let path = |config: Option<&str>, home: Option<&str>| {
-            super::settings_file_path_from(config.map(OsString::from), home.map(OsString::from))
+            super::config_directory_from(config.map(OsString::from), home.map(OsString::from))
         };
 
         assert_eq!(
             path(Some("/cfg"), Some("/home/a")),
-            Some("/cfg/waldo/settings".into())
+            Some("/cfg/waldo".into())
         );
         assert_eq!(
             path(Some("relative"), Some("/home/a")),
-            Some("/home/a/.config/waldo/settings".into())
+            Some("/home/a/.config/waldo".into())
         );
         assert_eq!(path(Some(""), Some("")), None);
         assert_eq!(path(None, Some("home")), None);
