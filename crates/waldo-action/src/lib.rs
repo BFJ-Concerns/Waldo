@@ -56,8 +56,9 @@ pub trait ActionExecutor: Send + Sync {
     /// Executes an accessibility action on an element of one of `windows`,
     /// those the cited observation grounds it in, and refuses an element of
     /// any other. The executor calls `window_held` with the element's window
-    /// immediately before it sends the change, and sends nothing if it
-    /// fails. The default forwards to `execute` and checks neither.
+    /// once it has read the element, and sends nothing if it fails. It asks
+    /// once: a window that changes after the answer is not noticed. The
+    /// default forwards to `execute` and checks neither.
     fn execute_on_element(
         &self,
         action: &Action,

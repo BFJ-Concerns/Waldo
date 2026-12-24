@@ -17,12 +17,12 @@ use image::Rgb;
 use waldo_endpoints::DesktopEndpoints;
 use waldo_private_desktop::{DesktopSpec, PREREQUISITES, PrivateDesktop};
 use waldo_protocol::{
-    AccessibilityNode, ActRequest, ActResult, Action, ActionOutput, ApplicationOutcome, ClientId,
-    ClientMessage, DesktopId, DesktopSelector, ElementHandle, EndDesktopRequest, ErrorCode,
-    InputState, LogicalPoint, LogicalRect, MAX_ACTION_DURATION_MS, Observation, ObserveRequest,
-    PointerButton, Predicate, QueryRequest, QueryResult, ReceiptStatus, RequestId,
-    SCHEMA_MAJOR_VERSION, ServerMessage, SourceSelector, WindowId, WindowOperation,
-    WorkspaceOperation,
+    AccessibilityNode, AccessibilityOperation, ActRequest, ActResult, Action, ActionOutput,
+    ApplicationOutcome, ClientId, ClientMessage, DesktopId, DesktopSelector, ElementHandle,
+    EndDesktopRequest, ErrorCode, InputState, LogicalPoint, LogicalRect, MAX_ACTION_DURATION_MS,
+    Observation, ObserveRequest, PointerButton, Predicate, QueryRequest, QueryResult,
+    ReceiptStatus, RequestId, SCHEMA_MAJOR_VERSION, ServerMessage, SourceSelector, WindowId,
+    WindowOperation, WindowState, WorkspaceOperation,
 };
 use waldo_socket::{ControllerClient, read_message, write_message};
 
@@ -1396,6 +1396,42 @@ async fn text_entry_finds_the_focus_input_gave_without_observing_it() {
         (recorded()["b"] == "copyλ-λ end!").then_some(())
     })
     .await;
+
+    // Asked for by name, the semantic route refuses that text, and nothing
+    // is entered.
+    let named = |text: &str| Action::Text {
+        text: text.into(),
+        route: waldo_protocol::TextRoutePreference::Accessibility,
+    };
+    selected(5, 5).await;
+    let before = replaced.observation.unwrap();
+    let error = refused(&mut client, &before, named("λ")).await;
+    assert_eq!(error.code, ErrorCode::UnsupportedCapability, "{error:?}");
+
+    // At a caret inside the text, and over a selection with text on both
+    // sides, it takes the rest and leaves what is beside them alone.
+    let inserted = act(&mut client, &before, vec![named("in")]).await;
+    eventually("text at the caret inside field B", || {
+        (recorded()["b"] == "copyλin-λ end!").then_some(())
+    })
+    .await;
+    let selecting = act(
+        &mut client,
+        &inserted.observation.unwrap(),
+        vec![chord(["shift", "Right"])],
+    )
+    .await;
+    selected(7, 8).await;
+    act(
+        &mut client,
+        &selecting.observation.unwrap(),
+        vec![named("+")],
+    )
+    .await;
+    eventually("the selection inside field B replaced", || {
+        (recorded()["b"] == "copyλin+λ end!").then_some(())
+    })
+    .await;
     assert_eq!(recorded()["a"], "alpha");
 }
 
@@ -1487,7 +1523,7 @@ async fn observe_field_b(
 fn set_text(element: &ElementHandle, text: &str) -> Action {
     Action::Accessibility {
         element: element.clone(),
-        operation: waldo_protocol::AccessibilityOperation::SetText { text: text.into() },
+        operation: AccessibilityOperation::SetText { text: text.into() },
     }
 }
 
@@ -1658,7 +1694,7 @@ async fn an_element_action_reaches_a_window_beside_the_focused_one_and_leaves_fo
                     set_text(&first_field, "beside"),
                     Action::Accessibility {
                         element: button.handle.clone(),
-                        operation: waldo_protocol::AccessibilityOperation::Invoke {
+                        operation: AccessibilityOperation::Invoke {
                             action: button.actions[0].clone(),
                         },
                     },
@@ -1701,7 +1737,7 @@ async fn an_element_action_reaches_a_window_beside_the_focused_one_and_leaves_fo
         &closing,
         Action::Accessibility {
             element: first_field.clone(),
-            operation: waldo_protocol::AccessibilityOperation::Focus {},
+            operation: AccessibilityOperation::Focus {},
         },
     )
     .await;
@@ -1740,6 +1776,356 @@ async fn an_element_action_reaches_a_window_beside_the_focused_one_and_leaves_fo
         "{:?}",
         unread.accessibility_limitation
     );
+}
+
+#[tokio::test]
+#[ignore = "requires Niri, Xvfb, AT-SPI, PySide6 and a systemd user manager"]
+async fn a_qt_applications_elements_are_named_and_worked_in_the_window_they_were_read_in() {
+    let root = TestDirectory::new("wdqt");
+    let ambient =
+        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+    let socket = root.0.join("controller.sock");
+    let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
+    let mut client = connect_daemon(&socket, "qt-elements").await;
+    let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
+
+    // One process has both windows, each with the same controls.
+    let record = root.0.join("qt.json");
+    let mut app = Process(qt_controls(&ambient, &record).spawn().unwrap());
+    for name in ["Waldo Qt window one", "Waldo Qt window two"] {
+        wait_for_window(&mut client, &desktop, &test_probe(&root, name), &mut app).await;
+    }
+    let opened = query(&mut client, Some(DesktopSelector::Live {})).await;
+    let window_titled = |title: &str| {
+        let window = opened
+            .windows
+            .iter()
+            .find(|window| window.title.as_deref() == Some(title));
+        window.unwrap().id.clone()
+    };
+    let windows = ["one", "two"].map(|key| window_titled(&format!("Waldo Qt window {key}")));
+    let narrow = |window: &WindowId| Action::Window {
+        window_id: window.clone(),
+        operation: WindowOperation::SetSize {
+            width: 800,
+            height: 900,
+        },
+    };
+    let before = observe(&mut client, &desktop).await;
+    act(&mut client, &before, windows.iter().map(narrow).collect()).await;
+
+    // Whichever window has focus, each is worked by its own elements.
+    for (key, other, window) in [("one", "two", &windows[0]), ("two", "one", &windows[1])] {
+        let untouched = recorded_fields(&record)[other].clone();
+        let frame = observe_named(
+            &mut client,
+            &desktop,
+            window,
+            &[
+                "Waldo Qt field",
+                "Waldo Qt choices",
+                "Beta",
+                "Waldo Qt level",
+                "Waldo Qt button",
+            ],
+        )
+        .await;
+        let element = |name: &str| {
+            let mut named = frame
+                .accessibility
+                .iter()
+                .filter(|node| node.name.as_deref() == Some(name));
+            let node = named.next().unwrap();
+            assert!(named.next().is_none(), "{name} is listed twice: {frame:?}");
+            assert_eq!(node.window_id.as_ref(), Some(window), "{node:?}");
+            node
+        };
+        let button = element("Waldo Qt button");
+        let on = |name: &str, operation| Action::Accessibility {
+            element: element(name).handle.clone(),
+            operation,
+        };
+        act(
+            &mut client,
+            &frame,
+            vec![
+                set_text(&element("Waldo Qt field").handle, "\u{e9}t\u{e9}"),
+                on("Beta", AccessibilityOperation::Select {}),
+                on(
+                    "Waldo Qt level",
+                    AccessibilityOperation::SetValue { value: "7".into() },
+                ),
+                Action::Accessibility {
+                    element: button.handle.clone(),
+                    operation: AccessibilityOperation::Invoke {
+                        action: button.actions[0].clone(),
+                    },
+                },
+            ],
+        )
+        .await;
+        let worked = serde_json::json!({
+            "text": "\u{e9}t\u{e9}", "pressed": 1, "chosen": "Beta", "level": 7,
+        });
+        eventually("the window's controls to show the actions", || {
+            (recorded_fields(&record)[key] == worked).then_some(())
+        })
+        .await;
+        assert_eq!(recorded_fields(&record)[other], untouched);
+    }
+}
+
+/// The command that opens the windows of `qt_controls.py` on `ambient`.
+fn qt_controls(ambient: &PrivateDesktop, record: &Path) -> Command {
+    let environment = ambient.launch_environment();
+    let mut command = Command::new("python3");
+    command
+        .arg(
+            Path::new("tests/fixtures/qt_controls.py")
+                .canonicalize()
+                .unwrap(),
+        )
+        .arg(record);
+    for name in environment.unset {
+        command.env_remove(name);
+    }
+    command
+        .envs(environment.set)
+        .env("QT_QPA_PLATFORM", "wayland")
+        // Qt publishes no elements until the session says that an assistive
+        // technology is in use, which this one does not.
+        .env("QT_LINUX_ACCESSIBILITY_ALWAYS_ON", "1");
+    command
+}
+
+#[tokio::test]
+#[ignore = "requires Niri, Xvfb, AT-SPI, PySide6 and a systemd user manager"]
+async fn qt_windows_of_one_title_are_given_their_own_elements_or_none() {
+    let root = TestDirectory::new("wdqs");
+    let ambient =
+        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+    let socket = root.0.join("controller.sock");
+    let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
+    let mut client = connect_daemon(&socket, "qt-one-title").await;
+    let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
+
+    // Two of the windows have the same controls. The third has none, and Qt
+    // publishes no accessible window for it. With no title bar of Qt's own,
+    // the others' extents are their windows' sizes.
+    let record = root.0.join("plain.json");
+    let mut command = qt_controls(&ambient, &record);
+    command
+        .arg("Document")
+        .env("QT_WAYLAND_DISABLE_WINDOWDECORATION", "1");
+    let mut app = Process(command.spawn().unwrap());
+    let opened = windows_opened(&mut client, &mut app, 3).await;
+    let sizes = [(900, 900), (500, 700), (300, 400)];
+    resize(&mut client, &desktop, &opened, &sizes, &record, 1.0).await;
+    let recorded = recorded_fields(&record);
+    let [one, two, bare] = ["one", "two", "bare"].map(|key| {
+        let position = sizes
+            .iter()
+            .position(|size| shows(&recorded, key, *size, 1.0));
+        opened[position.unwrap()].clone()
+    });
+
+    // While one of the windows of that title has no accessible window, either
+    // of the others' may be that one's.
+    for window in [&one, &two, &bare] {
+        assert_refused(&mut client, &desktop, window, SIZES_DO_NOT_TELL).await;
+    }
+
+    // Once it has closed, each window is worked by its own elements.
+    let before = observe(&mut client, &desktop).await;
+    let close = Action::Window {
+        window_id: bare,
+        operation: WindowOperation::Close {},
+    };
+    act(&mut client, &before, vec![close]).await;
+    for (key, other, window) in [("one", "two", &one), ("two", "one", &two)] {
+        let untouched = recorded_fields(&record)[other].clone();
+        let frame = observe_named(&mut client, &desktop, window, &["Waldo Qt field"]).await;
+        let mut fields = frame
+            .accessibility
+            .iter()
+            .filter(|node| node.name.as_deref() == Some("Waldo Qt field"));
+        let field = fields.next().unwrap().handle.clone();
+        assert!(fields.next().is_none(), "{frame:?}");
+        act(&mut client, &frame, vec![set_text(&field, key)]).await;
+        eventually("the window's own field to hold the text", || {
+            (recorded_fields(&record)[key]["text"] == key).then_some(())
+        })
+        .await;
+        assert_eq!(recorded_fields(&record)[other], untouched);
+    }
+    let alike = [(700, 700), (700, 700)];
+    let windows = [one, two];
+    resize(&mut client, &desktop, &windows, &alike, &record, 1.0).await;
+    for window in &windows {
+        assert_refused(&mut client, &desktop, window, SIZES_DO_NOT_TELL).await;
+    }
+    drop(app);
+
+    // Qt leaves the title bar it draws out of the extents it publishes, and
+    // gives them in units of its own where it is told to scale. Those of the
+    // larger window can then be nearer the smaller's size than its own.
+    for (scale, sizes) in [
+        (1.0, [(620, 460), (560, 400)]),
+        (1.5, [(900, 640), (600, 480)]),
+    ] {
+        let record = root.0.join(format!("scaled-{scale}.json"));
+        let mut command = qt_controls(&ambient, &record);
+        command
+            .args(["Document", "two"])
+            .env("QT_SCALE_FACTOR", scale.to_string());
+        let mut app = Process(command.spawn().unwrap());
+        let windows = windows_opened(&mut client, &mut app, 2).await;
+        resize(&mut client, &desktop, &windows, &sizes, &record, scale).await;
+        for window in &windows {
+            assert_refused(&mut client, &desktop, window, SIZES_DO_NOT_TELL).await;
+        }
+    }
+}
+
+/// What a limitation says where more than one accessible window carries the
+/// title of the window asked for.
+const SIZES_DO_NOT_TELL: &str = "sizes do not tell them apart";
+
+/// The windows of the Qt fixture `app`, all titled "Document", once it has
+/// opened `count` and those of any before it have gone.
+async fn windows_opened(
+    client: &mut ControllerClient,
+    app: &mut Process,
+    count: usize,
+) -> Vec<WindowId> {
+    let pid = app.0.id();
+    let deadline = Instant::now() + FIXTURE_DEADLINE;
+    loop {
+        let windows = query(client, Some(DesktopSelector::Live {})).await.windows;
+        let own = |window: &WindowState| {
+            window.pid == Some(pid) && window.title.as_deref() == Some("Document")
+        };
+        if windows.len() == count && windows.iter().all(own) {
+            return windows.into_iter().map(|window| window.id).collect();
+        }
+        assert_eq!(app.0.try_wait().unwrap(), None, "the fixture exited");
+        assert!(Instant::now() < deadline, "{windows:?} opened");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Whether the Qt fixture's `recorded` size for `key`, which it gives in
+/// units `scale` times a logical pixel, is that of a window Niri shows as
+/// `size`, with or without the title bar Qt draws.
+fn shows(recorded: &serde_json::Value, key: &str, size: (u32, u32), scale: f64) -> bool {
+    let short_by = |index: usize, side: u32| {
+        let held = recorded["sizes"][key][index].as_f64().unwrap_or_default();
+        f64::from(side) - held * scale
+    };
+    (-2.0..20.0).contains(&short_by(0, size.0)) && (-2.0..60.0).contains(&short_by(1, size.1))
+}
+
+/// Gives each of the Qt fixture's `windows` its size, and waits until Niri
+/// and the application both show it.
+async fn resize(
+    client: &mut ControllerClient,
+    desktop: &QueryResult,
+    windows: &[WindowId],
+    sizes: &[(u32, u32)],
+    record: &Path,
+    scale: f64,
+) {
+    let before = observe(client, desktop).await;
+    let set_size = |(window, size): (&WindowId, &(u32, u32))| Action::Window {
+        window_id: window.clone(),
+        operation: WindowOperation::SetSize {
+            width: size.0,
+            height: size.1,
+        },
+    };
+    act(
+        client,
+        &before,
+        windows.iter().zip(sizes).map(set_size).collect(),
+    )
+    .await;
+    let deadline = Instant::now() + FIXTURE_DEADLINE;
+    loop {
+        let current = query(client, Some(DesktopSelector::Live {})).await.windows;
+        let recorded = recorded_fields(record);
+        let has_size = |(id, size): (&WindowId, &(u32, u32))| {
+            let window = current.iter().find(|window| window.id == *id).unwrap();
+            window.logical_size.is_some_and(|held| {
+                held.width == f64::from(size.0) && held.height == f64::from(size.1)
+            })
+        };
+        let recorded_as = |size: &(u32, u32)| {
+            ["one", "two", "bare"]
+                .iter()
+                .filter(|key| shows(&recorded, key, *size, scale))
+                .count()
+        };
+        if windows.iter().zip(sizes).all(has_size)
+            && sizes.iter().all(|size| {
+                recorded_as(size) == sizes.iter().filter(|other| *other == size).count()
+            })
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{windows:?} were not given {sizes:?}: {current:?} {recorded}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Checks that an observation of `window` gives none of its elements and says
+/// that its tree was not found, for `reason`.
+async fn assert_refused(
+    client: &mut ControllerClient,
+    desktop: &QueryResult,
+    window: &WindowId,
+    reason: &str,
+) {
+    let frame = observe_elements(client, desktop, Some(window)).await;
+    assert!(!frame.accessibility_available, "{frame:?}");
+    assert!(frame.accessibility.is_empty(), "{frame:?}");
+    let limitation = frame.accessibility_limitation.unwrap();
+    assert!(
+        limitation.starts_with("the window's accessibility tree was not found")
+            && limitation.contains(reason),
+        "{limitation}"
+    );
+}
+
+/// An observation of the elements of `window` that lists every name given.
+async fn observe_named(
+    client: &mut ControllerClient,
+    desktop: &QueryResult,
+    window: &WindowId,
+    names: &[&str],
+) -> Observation {
+    let deadline = Instant::now() + FIXTURE_DEADLINE;
+    loop {
+        let frame = observe_elements(client, desktop, Some(window)).await;
+        let listed = |name: &&str| {
+            frame
+                .accessibility
+                .iter()
+                .any(|node| node.name.as_deref() == Some(*name))
+        };
+        if names.iter().all(listed) {
+            return frame;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{names:?} were never all listed: {:?}, {:?}",
+            frame.accessibility,
+            frame.accessibility_limitation
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 #[tokio::test]
@@ -1790,7 +2176,7 @@ async fn an_application_that_stopped_answering_holds_no_call_and_no_stop() {
     };
     let focus_field = || Action::Accessibility {
         element: field.clone(),
-        operation: waldo_protocol::AccessibilityOperation::Focus {},
+        operation: AccessibilityOperation::Focus {},
     };
     let act_request = |request_id: u64, actions: Vec<Action>| ClientMessage::Act {
         request_id: RequestId::new(request_id),
@@ -1861,9 +2247,9 @@ async fn an_application_that_stopped_answering_holds_no_call_and_no_stop() {
     let ServerMessage::Acted { result, .. } = reply else {
         panic!("Act failed: {reply:?}");
     };
-    assert_ne!(
+    assert_eq!(
         result.receipts[0].route,
-        Some(waldo_protocol::ActionRoute::Accessibility),
+        Some(waldo_protocol::ActionRoute::VirtualKeyboard),
         "{result:?}"
     );
 
@@ -1933,12 +2319,17 @@ async fn an_application_that_stopped_answering_holds_no_call_and_no_stop() {
         let ServerMessage::Acted { result, .. } = blocked.response().await.unwrap() else {
             panic!("the overtaken Act was not answered");
         };
-        let error = result.receipts[0].error.as_ref().unwrap();
-        if error.code == ErrorCode::Cancelled {
+        // A Stop that came before the application was asked says otherwise,
+        // or leaves an action that was never begun without an error.
+        let overtaken = result.receipts[0].error.as_ref().is_some_and(|error| {
+            error.code == ErrorCode::Cancelled
+                && error.message.contains("before the application answered")
+        });
+        if overtaken {
             assert_eq!(result.stop_reason, waldo_protocol::StopReason::Cancelled);
             return;
         }
-        eprintln!("the Stop did not overtake the Act: {error:?}");
+        eprintln!("the Stop did not overtake the Act: {result:?}");
     }
     panic!("no Stop overtook the Act waiting on the stopped application");
 }

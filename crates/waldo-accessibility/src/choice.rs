@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use atspi_common::{Interface, InterfaceSet, ObjectRefOwned, State};
+use atspi_common::{Interface, InterfaceSet, ObjectRefOwned, State, StateSet};
 use waldo_action::ActionExecutionFailure;
 use waldo_controller::ExecutionToken;
 use waldo_protocol::{ActionRoute, ErrorCode, ProtocolError};
@@ -59,9 +59,8 @@ const ONLY_HIGHLIGHTED: &str = "the element is in a drop-down or a menu whose ap
 /// choice made through the parent, and Chromium refuses one. Any other element
 /// is chosen through its parent, save in a drop-down or a menu: GTK and Qt then
 /// move the highlight, show the option as selected and keep the value they had,
-/// so it is
-/// refused, whether or not it shows as selected already. `window_held` is
-/// called immediately before the change is sent.
+/// so it is refused, whether or not it shows as selected already. `window_held`
+/// is called before the last read, of the place in a list that names the target.
 pub(crate) fn select(
     bus: &Bus<'_>,
     key: &ObjectKey,
@@ -72,46 +71,19 @@ pub(crate) fn select(
 ) -> Result<(), ActionExecutionFailure> {
     let states = read_before_action(read_states(accessible))?;
     let already = states.contains(State::Selected);
-    let actions = proxy(bus, key, ACTION).map_err(ActionExecutionFailure::not_executed)?;
-    let names = if interfaces.contains(Interface::Action) {
-        read_before_action(action_names(&actions))?
-    } else {
-        Vec::new()
-    };
-    let named = |wanted: &str| names.iter().position(|name| name == wanted);
-    let mut choice = named(SELECT);
-    let mut can_leave = true;
-    if choice.is_none()
-        && let Some(CHROMIUM | GECKO) = read_before_action(toolkit(bus, key))?.as_deref()
-    {
+    if let Some(CHROMIUM | GECKO) = read_before_action(toolkit(bus, key))?.as_deref() {
         if already {
             return Ok(());
         }
-        let role = read_before_action(role_of(accessible))?;
-        // Chrome does not mark the tabs of its own window as selectable, nor
-        // Firefox the items of a menu that a page draws.
-        let selectable = states.contains(State::Selectable)
-            || role == MENU_ITEM
-            || role == TAB && states.contains(State::Enabled);
-        choice = CLICKS.into_iter().find_map(named).filter(|_| selectable);
-        if choice.is_none() {
-            return Err(ActionExecutionFailure::not_executed(
-                ProtocolError::unsupported_capability(NOT_SELECTABLE),
-            ));
-        }
-        can_leave = OPTIONS.contains(&role.as_str());
-    }
-    if let Some(index) = choice {
-        if already {
-            return Ok(());
-        }
-        window_held()?;
-        require_true(
-            actions.call("DoAction", &(index as i32)),
-            "select accessibility element",
-        )?;
-        let can_leave = can_leave && states.contains(State::Showing);
-        return confirm_selected(cancellation, || chosen(accessible, can_leave));
+        return click(
+            bus,
+            key,
+            accessible,
+            interfaces,
+            states,
+            window_held,
+            cancellation,
+        );
     }
 
     let parent = read_before_action(parent_of(accessible))?;
@@ -157,6 +129,11 @@ pub(crate) fn select(
         "read selection parent interfaces",
     ))?;
     require_interface(&parent_interfaces, Interface::Selection, "selection")?;
+    let selection = proxy(bus, &parent, SELECTION).map_err(ActionExecutionFailure::not_executed)?;
+    // The parent is told the child by its index, which another child has once
+    // one before it is added or removed, so which child has it is the last
+    // thing read before the call.
+    window_held()?;
     let indexed_child: ObjectRefOwned = read_before_action(required(
         &parent_accessible,
         parent_accessible.call("GetChildAtIndex", &index),
@@ -167,8 +144,6 @@ pub(crate) fn select(
             "accessibility selection parent no longer contains the observed child",
         )));
     }
-    let selection = proxy(bus, &parent, SELECTION).map_err(ActionExecutionFailure::not_executed)?;
-    window_held()?;
     require_true(
         selection.call("SelectChild", &index),
         "select accessibility element",
@@ -177,7 +152,61 @@ pub(crate) fn select(
         selection
             .call("IsChildSelected", &index)
             .map_err(|error| after_dispatch("verify selected accessibility child", error))
-    })
+    })?;
+    // Children that moved between the read above and the selection leave
+    // another child at the index selected.
+    let indexed_child: ObjectRefOwned = parent_accessible
+        .call("GetChildAtIndex", &index)
+        .map_err(|error| after_dispatch("confirm which accessibility child was selected", error))?;
+    if object_key(&indexed_child).as_ref() != Some(key) {
+        return Err(not_seen_selected(
+            "the elements beside the selected one changed while it was selected, so another may have been selected in its place",
+        ));
+    }
+    Ok(())
+}
+
+/// Chooses an element of a browser, in `states`, by the action of its own that
+/// does what a click there does.
+fn click(
+    bus: &Bus<'_>,
+    key: &ObjectKey,
+    accessible: &Object<'_>,
+    interfaces: &InterfaceSet,
+    states: StateSet,
+    window_held: &dyn Fn() -> Result<(), ActionExecutionFailure>,
+    cancellation: &ExecutionToken,
+) -> Result<(), ActionExecutionFailure> {
+    let not_selectable = || {
+        ActionExecutionFailure::not_executed(ProtocolError::unsupported_capability(NOT_SELECTABLE))
+    };
+    if !interfaces.contains(Interface::Action) {
+        return Err(not_selectable());
+    }
+    let role = read_before_action(role_of(accessible))?;
+    // Chrome does not mark the tabs of its own window as selectable, nor
+    // Firefox the items of a menu that a page draws.
+    let selectable = states.contains(State::Selectable)
+        || role == MENU_ITEM
+        || role == TAB && states.contains(State::Enabled);
+    let actions = proxy(bus, key, ACTION).map_err(ActionExecutionFailure::not_executed)?;
+    // The browser is told the action by its place in its list, which it may
+    // change at any time, so the names are the last thing read.
+    window_held()?;
+    let names = read_before_action(action_names(&actions))?;
+    let named = |wanted: &str| names.iter().position(|name| name == wanted);
+    let select = named(SELECT);
+    let clicks = || CLICKS.into_iter().find_map(named).filter(|_| selectable);
+    let Some(index) = select.or_else(clicks) else {
+        return Err(not_selectable());
+    };
+    require_true(
+        actions.call("DoAction", &(index as i32)),
+        "select accessibility element",
+    )?;
+    let can_leave =
+        states.contains(State::Showing) && (select.is_some() || OPTIONS.contains(&role.as_str()));
+    confirm_selected(cancellation, || chosen(accessible, can_leave))
 }
 
 fn parent_of(accessible: &Object<'_>) -> Result<Option<ObjectKey>, ReadError> {
@@ -250,13 +279,18 @@ fn confirm_selected(
             thread::sleep(SELECTION_POLL.min(deadline - now));
             continue;
         };
-        return Err(ActionExecutionFailure::indeterminate(
-            ActionRoute::Accessibility,
-            ProtocolError {
-                code: ErrorCode::VerificationFailed,
-                message: message.to_owned(),
-                retryable: false,
-            },
-        ));
+        return Err(not_seen_selected(message));
     }
+}
+
+/// The failure of a selection that was sent and not seen to be made.
+fn not_seen_selected(message: &str) -> ActionExecutionFailure {
+    ActionExecutionFailure::indeterminate(
+        ActionRoute::Accessibility,
+        ProtocolError {
+            code: ErrorCode::VerificationFailed,
+            message: message.to_owned(),
+            retryable: false,
+        },
+    )
 }
