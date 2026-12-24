@@ -13,7 +13,7 @@ client and the results they return. The
 | Tool | Request | Result |
 | --- | --- | --- |
 | `query` | `include_windows`, optional `desktop` | One desktop's outputs, workspaces, focus, keyboard layout and lease state, with capabilities and the list of every desktop the controller serves |
-| `observe` | `source`, `include_accessibility`, optional `continue_from` and `desktop` | An observation identifier, coordinates, a PNG and any available accessibility state; where requested accessibility state is missing or partial, `accessibility_limitation` says what and why (see [Accessibility limitations](#accessibility-limitations)) |
+| `observe` | `source`, `include_accessibility`, optional `accessibility_window`, `continue_from` and `desktop` | An observation identifier, coordinates, a PNG and any available accessibility state; where requested accessibility state is missing or partial, `accessibility_limitation` says what and why (see [Accessibility limitations](#accessibility-limitations)) |
 | `act` | `observation_id`, ordered `actions`, `verification` predicates | Per-action receipts, the application outcome and, when available, a resulting observation. Verification runs once the actions finish: a frame-change or element predicate is judged on that resulting observation, a window predicate on a fresh inspection of the desktop's windows, and `process_exited` on whether the process still exists. An element predicate cited against an observation made without `include_accessibility`, or a frame comparison against another source, is refused before any action. An element predicate whose resulting observation has no accessibility state, because it was unavailable, is reported in `completion_error` as not measured; that comes once the batch has ended, however far it got, and the receipts say which actions ran. A Stop or a cancellation that comes before verification begins skips it; one that arrives while the predicates are being evaluated leaves their results, or their error, in a result whose `stop_reason` is `cancelled` |
 | `stop` | Empty object | Cancels the client's batch, withdraws each `act` sent before it that has not begun, answered `cancelled`, and releases its driving lease and any held input on every desktop it drives, and touches no desktop the client does not drive; `released_sessions` lists each driving session it ended with its `desktop_id`, and `cleanup_limitation` says what cleanup could not restore, such as a preserved clipboard |
 
@@ -384,11 +384,40 @@ The result of a batch the Stop interrupted carries no observation. One
 whose closing observation the Stop interrupted carries the last frame
 read whole before it, or none where the Stop came during the first. Where
 the cited observation asked for accessibility state and Waldo was to read
-it from the focused window's application, that state is read once
+it from a window's application, that state is read once
 sampling ends, and a Stop then or earlier in the closing observation
 leaves the result with no observation.
 Verification is skipped unless it had already begun; a Stop that comes
 during verification leaves the closing observation in the result.
+
+## Reading a window beside the focused one
+
+An observation that asks for accessibility state reads the elements of the
+window that has focus. Name another window's ID in `accessibility_window`
+to read that window's elements in place of them:
+
+```json
+{"source":{"type":"output","output_id":"OUTPUT_NAME"},"include_accessibility":true,"accessibility_window":"WINDOW_ID"}
+```
+
+The window keeps its place and the focus stays where it is. An `invoke`,
+`set_text`, `set_value` or `select` on one of the elements, in a batch
+citing that observation, reaches the window without focus too, and the
+batch's closing observation reads the same window again. The application
+may still move focus itself, as by opening a window in answer.
+
+- The window has to be on the workspace the observed output shows, when it
+  is observed and again when each action is sent. An action is refused with
+  `target_lost` once it is not. Niri does not report where a tiled window
+  is within a workspace's view, so Waldo cannot tell one that is scrolled
+  out of that view, or covered by another window, from one in plain sight:
+  the image shows which it is.
+- The accessibility action `focus`, like pointer and keyboard input, needs
+  the window to have focus.
+- `focus` in the observation still gives the window that has focus, and
+  gives a focused element only where that is the window read.
+- `accessibility_window` without `include_accessibility` is refused with
+  `invalid_request`.
 
 ## Accessibility limitations
 
@@ -400,9 +429,11 @@ where:
 
 - the desktop has no accessibility backend, for the reason Query's
   `capabilities.accessibility` gives;
-- no window has focus, since the elements are read for the focused window
-  alone;
-- Niri does not report the focused window's process, so its accessible
+- no window has focus and the observation named none in
+  `accessibility_window`;
+- the window it named there is not open, or is not on the workspace the
+  observed output shows;
+- Niri does not report the window's process, so its accessible
   application could not be identified;
 - the window's tree was not found, because no accessible application was
   shown to be the window's own, because its application was found but none
@@ -756,9 +787,11 @@ reports which backends are available and, for each unavailable one, its
   selection, which any program on the desktop can read, whichever window
   has focus. Window and workspace operations can target an unfocused
   window by its ID. An accessibility action reaches only an element of the
-  window that had focus in the observation its batch cites. A handle from
+  window that had focus in the observation its batch cites, or of the
+  window that observation named in `accessibility_window`, which
+  [needs no focus](#reading-a-window-beside-the-focused-one). A handle from
   another window is refused with `stale_accessibility_target` before
-  dispatch. Focus that window and observe it again to get its handle.
+  dispatch. Observe with that window named to act on it.
   Pointer or keyboard
   input to an application in the background and an independent seat on
   the live desktop are not supported.

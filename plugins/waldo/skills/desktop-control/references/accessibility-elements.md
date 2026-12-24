@@ -1,7 +1,8 @@
 # Accessibility elements
 
 An observation taken with `include_accessibility` true lists the elements of
-the focused window, and of no other, in `accessibility`. Each has a `handle`,
+the focused window, or of the window its `accessibility_window` names in
+place of it, and of no other, in `accessibility`. Each has a `handle`,
 a `role`, its `states` and the `actions` it offers. An element has a `name`,
 a `value` or `text` only where its application gives it one, so an element
 with no name is an ordinary one, told from its neighbours by its role and by
@@ -99,8 +100,9 @@ where that evidence comes from, and so what they mean, differs between
   is refused with `invalid_request`. `element_exists` holds where the
   handle is in that observation's element list, and `element_state` needs
   the element in that list too, even with `present` false. The list holds
-  what the resulting observation read, so where focus moved to another
-  window, both read false of an element that is still there.
+  what the resulting observation read, so where the cited observation named
+  no window in `accessibility_window` and focus moved to another window,
+  both read false of an element that is still there.
 - **In a `wait`** they are measured on the element itself, afresh at each
   check, so the batch may cite any observation. `element_exists` holds
   while the handle still resolves to the element it was issued for. The handle comes from an

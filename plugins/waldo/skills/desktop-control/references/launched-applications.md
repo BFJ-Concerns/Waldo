@@ -46,7 +46,9 @@ window `focused`, then observe and act. Where focus moves to another
 window after you observed, a pointer, key, text, accessibility or
 clipboard action is refused `focus_changed`: the whole Act before anything
 runs where the move came first, or that action's receipt where it came
-while the batch ran, the earlier actions' receipts standing. Observe again
+while the batch ran, the earlier actions' receipts standing. An
+accessibility action other than `focus` is not refused so on an element of
+a window the observation named in `accessibility_window`. Observe again
 and plan from the new observation.
 
 ## Which window an output shows

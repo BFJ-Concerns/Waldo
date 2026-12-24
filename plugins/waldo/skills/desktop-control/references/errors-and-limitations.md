@@ -51,7 +51,9 @@ request is right.
 - `focus_changed`, `geometry_changed`, `target_lost`: the desktop is no
   longer as the cited observation recorded it. The focused window is
   another one; the observed window or its output moved or changed size; or
-  a window, workspace or output the batch names has gone. Observe again and
+  a window, workspace or output the batch names has gone, or the window
+  named in `accessibility_window` whose element the batch acts on has
+  closed or left the workspace its output shows. Observe again and
   plan the batch from that observation, with coordinates taken from it.
   `SKILL.md` says how a batch brings these on itself.
 - `stale_observation`: Waldo does not hold an observation the request
@@ -64,8 +66,9 @@ request is right.
   Where the Observe answers `unknown_desktop`, `SKILL.md` says what that
   means under *Naming the desktop*.
 - `stale_accessibility_target`: an element handle no longer resolves to the
-  element it was issued for, or names an element of a window other than the
-  one that had focus in the observation your batch cites. In the latter
+  element it was issued for, or names an element of a window that neither had
+  focus in the observation your batch cites nor, for any operation but
+  `focus`, was named in its `accessibility_window`. In the latter
   case the message names the element's window and nothing is sent. Focus
   the named window before observing again. Observe with
   `include_accessibility` true and take the element's handle from that
@@ -144,7 +147,7 @@ bus within 2000 ms", after the name of the call that went unanswered. The error 
 `backend_failure` marked retryable, and where the words stand says whether
 anything reached the application:
 
-- **In an observation's `accessibility_limitation`.** The focused window's
+- **In an observation's `accessibility_limitation`.** The window's
   elements were not read: `accessibility_available` is false and the list
   is empty. The image and the geometry beside them stand.
 - **In a `failed` receipt of an accessibility action**, or of a `wait` on
