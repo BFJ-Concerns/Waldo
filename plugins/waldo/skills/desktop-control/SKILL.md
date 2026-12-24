@@ -176,8 +176,8 @@ desktop ended before anything showed whether it took effect.
    after one: it says what ran and what the error asks of you.
 6. Ground the next batch in fresh evidence. The Act result's own
    post-action observation is grounding when it is present, shows the
-   source the next batch needs, and the batch ran to its end or stopped at
-   a `wait` whose timeout passed; otherwise Observe again, unless
+   source the next batch needs, and the batch ran to its end or stopped
+   with `wait_failed`; otherwise Observe again, unless
    `references/outcome-and-frame-evidence.md` says the frame of a batch
    that another action stopped still serves. Grounding goes
    stale: changed output layout, geometry or relevant focus, or a wait,
@@ -231,7 +231,11 @@ action:
   `{"type":"pointer_move_absolute","position":{"x":3600,"y":250}}`;
 - a scroll run is `{"type":"scroll","delta":{"x":0,"y":-120}}`, in
   logical pixels along each axis; positive values scroll down and to the
-  right;
+  right. It scrolls what is under the pointer, and only a pointer action
+  earlier in the same batch tells Waldo where that is: no observation or
+  earlier Act does. So put an absolute movement to a point over what is to
+  scroll before it, in every batch that scrolls. `pointer_button` and
+  `pointer_move_relative` need the same;
 - text entry targets the focused element and has no element field:
   `{"type":"text","text":"Waldo 42!","route":"automatic"}` (routes are
   `automatic`, `accessibility`, `clipboard_paste` and `virtual_keyboard`);
@@ -253,11 +257,11 @@ accessibility actions, captures and clipboard actions.
 By every route a text action puts its text at the caret, or in place of the
 selection, and keeps the rest of the field. Read `references/text-entry.md`
 before a task's first text action: it says how to replace what a field
-holds, where text sent straight after a click can land, what each route's
-receipt shows, and why typed accented text has to be checked.
-`automatic` text may paste. Read `references/clipboard-paste.md` before
-using the paste route or resending text that was not `executed`: a resend
-can double it.
+holds, how one batch can fill in a form and why text in it can be refused,
+what each route's receipt shows, and why typed accented text has to be
+checked. `automatic` text may paste. Read `references/clipboard-paste.md`
+before using the paste route or resending text that was not `executed`: a
+resend can double it.
 
 A drag's or path's `duration_ms` and a wait's `timeout_ms` are each at most
 60000. Read `references/long-gestures-and-waits.md` before sending a longer
