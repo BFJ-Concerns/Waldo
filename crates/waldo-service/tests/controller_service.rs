@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     fs,
     os::unix::fs::{PermissionsExt, symlink},
     path::PathBuf,
@@ -2890,6 +2891,30 @@ async fn a_slow_capture_that_changes_and_then_holds_still_settles() {
     assert_eq!(result.completion_evidence.frames_compared, Some(3));
 }
 
+#[tokio::test]
+async fn an_act_records_one_observation_however_many_frames_it_samples() {
+    // An observation is recorded, and accessibility read for it, once: for
+    // the frame that is returned and not for each frame sampled before it.
+    let cited = Cell::new(None);
+    let result = act_on_scripted_frames_with(
+        ScriptedFrameCapturer::placeholders(
+            &[b"before", b"during", b"later", b"after"],
+            Duration::from_millis(30),
+        ),
+        1.0,
+        |observation| {
+            cited.set(Some(observation.get()));
+            key_a(observation)
+        },
+        |_| Vec::new(),
+    )
+    .await;
+
+    assert!(result.completion_evidence.frames_compared > Some(3));
+    let returned = result.observation.expect("the Act observed its result");
+    assert_eq!(returned.id.get(), cited.get().unwrap() + 1);
+}
+
 fn png(image: &image::RgbaImage) -> Vec<u8> {
     let mut png = std::io::Cursor::new(Vec::new());
     image.write_to(&mut png, image::ImageFormat::Png).unwrap();
@@ -3066,6 +3091,54 @@ async fn a_key_after_which_only_the_caret_blinks_leaves_the_frame_unchanged() {
     assert!(result.completion_evidence.frames_compared > Some(1));
     assert_eq!(result.verification, [false]);
     assert_eq!(result.application_outcome, ApplicationOutcome::Failed);
+}
+
+#[tokio::test]
+async fn a_caret_in_another_phase_at_the_end_is_no_frame_change() {
+    // The caret is off in every frame after the one observed, so the frames
+    // the predicate compares differ, and only their pixels show how little.
+    let frames = vec![text_field(40, 1), text_field(40, 0)];
+    let result = act_on_scripted_frames_with(
+        ScriptedFrameCapturer::images(frames),
+        1.0,
+        key_a,
+        frame_changed,
+    )
+    .await;
+
+    assert_eq!(
+        result.completion_evidence.frame_state,
+        ApplicationFrameState::Unchanged,
+        "{:?}",
+        result.completion_evidence
+    );
+    assert_eq!(result.verification, [false]);
+}
+
+#[tokio::test]
+async fn a_wait_for_a_frame_change_ends_when_text_follows_the_blinks() {
+    let mut frames = only_the_caret_blinking();
+    frames.truncate(6);
+    frames.push(text_field(60, 1));
+    let result = act_on_scripted_frames_with(
+        ScriptedFrameCapturer::images(frames),
+        1.0,
+        |from| {
+            vec![Action::Wait {
+                predicate: Predicate::FrameChanged { from },
+                timeout_ms: 30_000,
+            }]
+        },
+        |_| Vec::new(),
+    )
+    .await;
+
+    assert_eq!(result.receipts[0].status, ReceiptStatus::Executed);
+    let shown = BASE64
+        .decode(result.observation.unwrap().image.data_base64)
+        .unwrap();
+    let shown = image::load_from_memory(&shown).unwrap().into_rgba8();
+    assert_eq!(*shown.get_pixel(61, 24), INK, "the wait ended on a blink");
 }
 
 #[tokio::test]
