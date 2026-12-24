@@ -126,11 +126,20 @@ impl ServiceState {
             let (desktop, session, outcome) = match ending {
                 LeaseEnding::Granted(mut cleanup) => {
                     self.wait_for_execution(cleanup.desktop()).await;
-                    let attempt = self
-                        .desktops
-                        .get(cleanup.desktop())
-                        .map(|desktop| desktop.release_held_input(&cleanup))
-                        .unwrap_or_default();
+                    let desktop = self.desktops.get(cleanup.desktop());
+                    let attempt = match &desktop {
+                        Some(desktop) => desktop.release_held_input(&cleanup),
+                        // A lease's desktop is kept until the lease has
+                        // ended. Were it gone all the same, nothing here
+                        // would have been released, and the report says so.
+                        None => BackendCleanup {
+                            other: Some(format!(
+                                "desktop {} was gone before its lease ended, so its held input was not released and its clipboard was not put back",
+                                cleanup.desktop()
+                            )),
+                            ..BackendCleanup::default()
+                        },
+                    };
                     let limitation = cleanup.record_attempt(attempt);
                     self.controller.lock().await.end_lease(cleanup);
                     self.lease_ending_finished.notify_waiters();
