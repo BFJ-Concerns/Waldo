@@ -5,9 +5,9 @@ what the controls of each window show, so a test reads which window its action
 reached.
 
 Given a title after the path, the two windows both have it, and so does a
-third with no controls, for which Qt publishes no accessible window. The
-record then holds the size of each under "sizes", by which a test tells which
-is which.
+third with no controls, for which Qt publishes no accessible window, unless
+"two" follows the title. The record then holds the size of each under "sizes",
+by which a test tells which is which.
 """
 
 import json
@@ -97,7 +97,7 @@ def open_window(key):
 
 application = QApplication(sys.argv[:1])
 windows = [open_window(key) for key in ("one", "two")]
-if shared_title:
+if shared_title and "two" not in sys.argv[3:]:
     bare = BareWindow()
     bare.setTitle(shared_title)
     bare.resize(420, 320)

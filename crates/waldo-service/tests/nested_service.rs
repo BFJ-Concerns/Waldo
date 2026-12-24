@@ -20,7 +20,7 @@ use waldo_protocol::{
     EndDesktopRequest, ErrorCode, InputState, LogicalPoint, LogicalRect, MAX_ACTION_DURATION_MS,
     Observation, ObserveRequest, PointerButton, Predicate, QueryRequest, QueryResult,
     ReceiptStatus, RequestId, SCHEMA_MAJOR_VERSION, ServerMessage, SourceSelector, WindowId,
-    WindowOperation, WorkspaceOperation,
+    WindowOperation, WindowState, WorkspaceOperation,
 };
 use waldo_socket::{ControllerClient, read_message, write_message};
 
@@ -1902,43 +1902,39 @@ async fn qt_windows_of_one_title_are_given_their_own_elements_or_none() {
     let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
 
     // Two of the windows have the same controls. The third has none, and Qt
-    // publishes no accessible window for it.
-    let record = root.0.join("qt.json");
+    // publishes no accessible window for it. With no title bar of Qt's own,
+    // the others' extents are their windows' sizes.
+    let record = root.0.join("plain.json");
     let mut command = qt_controls(&ambient, &record);
-    let mut app = Process(command.arg("Document").spawn().unwrap());
-    let deadline = Instant::now() + FIXTURE_DEADLINE;
-    let opened: Vec<WindowId> = loop {
-        let windows = query(&mut client, Some(DesktopSelector::Live {}))
-            .await
-            .windows;
-        if windows.len() == 3 {
-            assert!(
-                windows
-                    .iter()
-                    .all(|window| window.title.as_deref() == Some("Document")),
-                "{windows:?}"
-            );
-            break windows.into_iter().map(|window| window.id).collect();
-        }
-        assert_eq!(app.0.try_wait().unwrap(), None, "the fixture exited");
-        assert!(Instant::now() < deadline, "{windows:?} opened");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
-
-    // Sizes far apart say which window of the record each is.
+    command
+        .arg("Document")
+        .env("QT_WAYLAND_DISABLE_WINDOWDECORATION", "1");
+    let mut app = Process(command.spawn().unwrap());
+    let opened = windows_opened(&mut client, &mut app, 3).await;
     let sizes = [(900, 900), (500, 700), (300, 400)];
-    resize(&mut client, &desktop, &opened, sizes, &record).await;
+    resize(&mut client, &desktop, &opened, &sizes, &record, 1.0).await;
     let recorded = recorded_fields(&record);
-    let of_key = |key: &str| {
-        let position = sizes.iter().position(|size| shows(&recorded, key, *size));
-        (opened[position.unwrap()].clone(), sizes[position.unwrap()])
-    };
-    let [(one, _), (two, _), (bare, _)] = ["one", "two", "bare"].map(of_key);
-    let windows = [one, two, bare];
+    let [one, two, bare] = ["one", "two", "bare"].map(|key| {
+        let position = sizes
+            .iter()
+            .position(|size| shows(&recorded, key, *size, 1.0));
+        opened[position.unwrap()].clone()
+    });
 
-    // Each window with controls is given its own, and the third nobody's.
-    resize(&mut client, &desktop, &windows, sizes, &record).await;
-    for (key, other, window) in [("one", "two", &windows[0]), ("two", "one", &windows[1])] {
+    // While one of the windows of that title has no accessible window, either
+    // of the others' may be that one's.
+    for window in [&one, &two, &bare] {
+        assert_refused(&mut client, &desktop, window, SIZES_DO_NOT_TELL).await;
+    }
+
+    // Once it has closed, each window is worked by its own elements.
+    let before = observe(&mut client, &desktop).await;
+    let close = Action::Window {
+        window_id: bare,
+        operation: WindowOperation::Close {},
+    };
+    act(&mut client, &before, vec![close]).await;
+    for (key, other, window) in [("one", "two", &one), ("two", "one", &two)] {
         let untouched = recorded_fields(&record)[other].clone();
         let frame = observe_named(&mut client, &desktop, window, &["Waldo Qt field"]).await;
         let mut fields = frame
@@ -1954,44 +1950,71 @@ async fn qt_windows_of_one_title_are_given_their_own_elements_or_none() {
         .await;
         assert_eq!(recorded_fields(&record)[other], untouched);
     }
-    assert_refused(&mut client, &desktop, &windows[2], "").await;
-
-    // The title bar Qt draws is no part of the extents it publishes, so
-    // those of the first fit the second too, and which is whose is unknown.
-    let near = [(620, 460), (560, 400), (300, 900)];
-    resize(&mut client, &desktop, &windows, near, &record).await;
-    for window in &windows[..2] {
-        assert_refused(
-            &mut client,
-            &desktop,
-            window,
-            "its size does not tell them apart",
-        )
-        .await;
+    let alike = [(700, 700), (700, 700)];
+    let windows = [one, two];
+    resize(&mut client, &desktop, &windows, &alike, &record, 1.0).await;
+    for window in &windows {
+        assert_refused(&mut client, &desktop, window, SIZES_DO_NOT_TELL).await;
     }
+    drop(app);
 
-    // One accessible window may be either of two that Niri shows. The other
-    // window's is still its own.
-    let one_between_two = [(620, 460), (900, 900), (560, 400)];
-    resize(&mut client, &desktop, &windows, one_between_two, &record).await;
-    for window in [&windows[0], &windows[2]] {
-        assert_refused(
-            &mut client,
-            &desktop,
-            window,
-            "may be another window of the process",
-        )
-        .await;
+    // Qt leaves the title bar it draws out of the extents it publishes, and
+    // gives them in units of its own where it is told to scale. Those of the
+    // larger window can then be nearer the smaller's size than its own.
+    for (scale, sizes) in [
+        (1.0, [(620, 460), (560, 400)]),
+        (1.5, [(900, 640), (600, 480)]),
+    ] {
+        let record = root.0.join(format!("scaled-{scale}.json"));
+        let mut command = qt_controls(&ambient, &record);
+        command
+            .args(["Document", "two"])
+            .env("QT_SCALE_FACTOR", scale.to_string());
+        let mut app = Process(command.spawn().unwrap());
+        let windows = windows_opened(&mut client, &mut app, 2).await;
+        resize(&mut client, &desktop, &windows, &sizes, &record, scale).await;
+        for window in &windows {
+            assert_refused(&mut client, &desktop, window, SIZES_DO_NOT_TELL).await;
+        }
     }
-    observe_named(&mut client, &desktop, &windows[1], &["Waldo Qt field"]).await;
 }
 
-/// Whether the Qt fixture's `recorded` size for `key` is that of a window
-/// Niri shows as `size`, with or without the title bar Qt draws.
-fn shows(recorded: &serde_json::Value, key: &str, (width, height): (u32, u32)) -> bool {
-    let dimension = |index: usize| recorded["sizes"][key][index].as_u64().unwrap_or_default();
-    (dimension(0)..=dimension(0) + 20).contains(&u64::from(width))
-        && (dimension(1)..=dimension(1) + 60).contains(&u64::from(height))
+/// What a limitation says where more than one accessible window carries the
+/// title of the window asked for.
+const SIZES_DO_NOT_TELL: &str = "sizes do not tell them apart";
+
+/// The windows of the Qt fixture `app`, all titled "Document", once it has
+/// opened `count` and those of any before it have gone.
+async fn windows_opened(
+    client: &mut ControllerClient,
+    app: &mut Process,
+    count: usize,
+) -> Vec<WindowId> {
+    let pid = app.0.id();
+    let deadline = Instant::now() + FIXTURE_DEADLINE;
+    loop {
+        let windows = query(client, Some(DesktopSelector::Live {})).await.windows;
+        let own = |window: &WindowState| {
+            window.pid == Some(pid) && window.title.as_deref() == Some("Document")
+        };
+        if windows.len() == count && windows.iter().all(own) {
+            return windows.into_iter().map(|window| window.id).collect();
+        }
+        assert_eq!(app.0.try_wait().unwrap(), None, "the fixture exited");
+        assert!(Instant::now() < deadline, "{windows:?} opened");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Whether the Qt fixture's `recorded` size for `key`, which it gives in
+/// units `scale` times a logical pixel, is that of a window Niri shows as
+/// `size`, with or without the title bar Qt draws.
+fn shows(recorded: &serde_json::Value, key: &str, size: (u32, u32), scale: f64) -> bool {
+    let short_by = |index: usize, side: u32| {
+        let held = recorded["sizes"][key][index].as_f64().unwrap_or_default();
+        f64::from(side) - held * scale
+    };
+    (-2.0..20.0).contains(&short_by(0, size.0)) && (-2.0..60.0).contains(&short_by(1, size.1))
 }
 
 /// Gives each of the Qt fixture's `windows` its size, and waits until Niri
@@ -2000,13 +2023,17 @@ async fn resize(
     client: &mut ControllerClient,
     desktop: &QueryResult,
     windows: &[WindowId],
-    sizes: [(u32, u32); 3],
+    sizes: &[(u32, u32)],
     record: &Path,
+    scale: f64,
 ) {
     let before = observe(client, desktop).await;
-    let set_size = |(window, (width, height)): (&WindowId, (u32, u32))| Action::Window {
+    let set_size = |(window, size): (&WindowId, &(u32, u32))| Action::Window {
         window_id: window.clone(),
-        operation: WindowOperation::SetSize { width, height },
+        operation: WindowOperation::SetSize {
+            width: size.0,
+            height: size.1,
+        },
     };
     act(
         client,
@@ -2018,17 +2045,21 @@ async fn resize(
     loop {
         let current = query(client, Some(DesktopSelector::Live {})).await.windows;
         let recorded = recorded_fields(record);
-        let has_size = |(id, (width, height)): (&WindowId, (u32, u32))| {
+        let has_size = |(id, size): (&WindowId, &(u32, u32))| {
             let window = current.iter().find(|window| window.id == *id).unwrap();
-            window.logical_size.is_some_and(|size| {
-                size.width == f64::from(width) && size.height == f64::from(height)
+            window.logical_size.is_some_and(|held| {
+                held.width == f64::from(size.0) && held.height == f64::from(size.1)
             })
+        };
+        let recorded_as = |size: &(u32, u32)| {
+            ["one", "two", "bare"]
+                .iter()
+                .filter(|key| shows(&recorded, key, *size, scale))
+                .count()
         };
         if windows.iter().zip(sizes).all(has_size)
             && sizes.iter().all(|size| {
-                ["one", "two", "bare"]
-                    .iter()
-                    .any(|key| shows(&recorded, key, *size))
+                recorded_as(size) == sizes.iter().filter(|other| *other == size).count()
             })
         {
             return;

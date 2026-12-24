@@ -1311,11 +1311,11 @@ fn top_levels(
 /// Why none of an application's windows was taken as the observed window.
 #[derive(Debug, PartialEq)]
 enum WindowNotFound {
-    /// Several windows carry the window's title, and size does not tell them
+    /// Several windows carry the window's title, and sizes do not tell them
     /// apart.
     TitleShared,
-    /// No window carries the window's title, and several may be the window by
-    /// their size.
+    /// No window carries the window's title, and sizes do not tell which of
+    /// several that may be the window is.
     SizeShared,
     /// The one window that may be the observed one may be another instead:
     /// one that Niri shows too, or one that it does not list.
@@ -1328,10 +1328,10 @@ impl WindowNotFound {
     fn reason(&self, process: u32) -> String {
         match self {
             Self::TitleShared => format!(
-                "several accessible windows of process {process} carry the window's title, and its size does not tell them apart, either because a size is unknown or because a shadow or a title bar could account for the difference"
+                "several accessible windows of process {process} carry the window's title, and sizes do not tell them apart, since not every window of that title has the size of just one of them"
             ),
             Self::SizeShared => format!(
-                "none of the accessible windows of process {process} carries the window's title, and several that carry no other name may be it by their size"
+                "none of the accessible windows of process {process} carries the window's title, and sizes do not tell which of several that may be it is"
             ),
             Self::MayBeAnother => format!(
                 "an accessible window of process {process} is like the observed window, but its title and size leave open that it may be another window of the process"
@@ -1386,20 +1386,6 @@ fn translated(bounds: LogicalRect, offset: LogicalPoint) -> LogicalRect {
 /// that it is one of `others`, the other windows Niri shows the process to
 /// have, nor that `window` is another of the candidates.
 ///
-/// A title that one window alone has, and one candidate alone carries,
-/// settles that pair whatever its sizes: an application gives both from one
-/// title. For the rest, each candidate is set against each window it
-/// [`may_be`], and `window` is weighed with everything that joins it, one
-/// step or several away: what a candidate is depends on what its rivals are.
-///
-/// A window and a candidate that nothing else joins still need something to
-/// show they are a pair, since the window may have no tree and the candidate
-/// may be a popup, which Niri does not list. The title does, or an exact
-/// size, or there being no other window and no other candidate. Where more
-/// are joined, only sizes that pair them all off exactly tell them apart. An
-/// application's extents are all larger than its windows, or all smaller, so
-/// were any of those pairs wrong, some window would be left without its size.
-///
 /// `of_another_process` says which of `others` belong elsewhere, and is not
 /// asked of one that no candidate could be.
 fn select_window_root(
@@ -1423,82 +1409,78 @@ fn select_window_root(
 
 /// The index in `nodes` of the accessible window that is the first of
 /// `windows`. `sole` says that the process has no other of either.
+///
+/// An application gives a window's title and its accessible name from one
+/// source, so names divide the process's windows first. Those of a title are
+/// weighed with the accessible windows that carry it, and one of each is a
+/// pair whatever the sizes. A window whose title too few carry may be an
+/// accessible window with no name, and one whose name too few windows have
+/// may be an untitled window, so those are weighed together.
+///
+/// Within such a group only sizes can tell, and one that differs shows
+/// nothing: a shadow, a title bar and the application's own scale each part
+/// a window from its extents, the last by any amount. So sizes tell only
+/// where they pair off the whole group exactly. An application's extents are
+/// all larger than its windows or all smaller, so were any of those pairs
+/// wrong, some window or accessible window would be left over.
+///
+/// The process's only window takes its only accessible window by less: there
+/// is no other to confuse them with, so a size near enough for a shadow or a
+/// title bar to explain will do.
 fn pick_window_root(
     nodes: &[&RawNode],
     windows: &[&WindowState],
     sole: bool,
 ) -> Result<usize, WindowNotFound> {
-    let titled = |window: usize| -> Vec<usize> {
-        (0..nodes.len())
-            .filter(|node| carries_title(nodes[*node], windows[window]))
-            .collect()
-    };
-    let named_pairs: Vec<(usize, usize)> = (0..windows.len())
-        .filter_map(|window| {
-            let title = &windows[window].title;
-            let alone = windows.iter().filter(|other| other.title == *title).count() == 1;
-            match titled(window).as_slice() {
-                [node] if alone => Some((*node, window)),
-                _ => None,
+    let window = windows[0];
+    let carriers = |title: &Option<String>| nodes.iter().filter(|node| node.name == *title).count();
+    let holders = |name: &Option<String>| windows.iter().filter(|held| held.title == *name).count();
+    let by_title = window.title.is_some() && carriers(&window.title) > 0;
+    let rivals: Vec<_> = windows
+        .iter()
+        .filter(|rival| match &rival.title {
+            title if by_title => *title == window.title,
+            None => true,
+            title => carriers(title) < holders(title),
+        })
+        .collect();
+    let group: Vec<_> = (0..nodes.len())
+        .filter(|index| match &nodes[*index].name {
+            name if by_title => *name == window.title,
+            None => true,
+            name => {
+                holders(name) < carriers(name)
+                    && rivals
+                        .iter()
+                        .any(|rival| may_be_named(nodes[*index], rival))
             }
         })
         .collect();
-    if let Some((node, _)) = named_pairs.iter().find(|(_, window)| *window == 0) {
-        return Ok(*node);
-    }
 
-    let joined = |node: usize, window: usize| {
-        may_be(nodes[node], windows[window])
-            && !named_pairs
-                .iter()
-                .any(|(named, titled)| *named == node || *titled == window)
+    if let ([index], [_]) = (group.as_slice(), rivals.as_slice())
+        && (by_title || sole && is_near_size_of(nodes[*index], window))
+    {
+        return Ok(*index);
+    }
+    let fits = |index: &usize, window: &WindowState| {
+        may_be_named(nodes[*index], window) && has_size_of(nodes[*index], window)
     };
-    let own: Vec<_> = (0..nodes.len()).filter(|node| joined(*node, 0)).collect();
-    let mut near_windows = vec![0];
-    let mut near_nodes = Vec::new();
-    let mut reached = 0;
-    while let Some(&window) = near_windows.get(reached) {
-        reached += 1;
-        for node in (0..nodes.len()).filter(|node| joined(*node, window)) {
-            if near_nodes.contains(&node) {
-                continue;
-            }
-            near_nodes.push(node);
-            for rival in (0..windows.len()).filter(|rival| joined(node, *rival)) {
-                if !near_windows.contains(&rival) {
-                    near_windows.push(rival);
-                }
-            }
-        }
-    }
-
-    let sized = |node: &usize, window: &usize| has_size_of(nodes[*node], windows[*window]);
-    let paired_by_size = near_windows
+    let paired_off = rivals
         .iter()
-        .all(|window| near_nodes.iter().filter(|node| sized(node, window)).count() == 1)
-        && near_nodes.iter().all(|node| {
-            near_windows
-                .iter()
-                .filter(|window| sized(node, window))
-                .count()
-                == 1
-        });
-    if paired_by_size && let Some(node) = own.iter().find(|node| sized(node, &0)) {
-        return Ok(*node);
+        .all(|rival| group.iter().filter(|index| fits(index, rival)).count() == 1)
+        && group
+            .iter()
+            .all(|index| rivals.iter().filter(|rival| fits(index, rival)).count() == 1);
+    if paired_off && let Some(index) = group.iter().find(|index| fits(index, window)) {
+        return Ok(*index);
     }
-    match own.as_slice() {
-        [node] if near_windows.len() == 1 && (sole || carries_title(nodes[*node], windows[0])) => {
-            Ok(*node)
-        }
-        [_] => Err(WindowNotFound::MayBeAnother),
-        _ if titled(0).len() > 1 => Err(WindowNotFound::TitleShared),
-        [] => Err(WindowNotFound::NoneMatches),
-        _ => Err(WindowNotFound::SizeShared),
-    }
-}
-
-fn carries_title(node: &RawNode, window: &WindowState) -> bool {
-    window.title.is_some() && node.name == window.title
+    Err(match (group.len(), rivals.len()) {
+        (0, _) => WindowNotFound::NoneMatches,
+        (1, 1) if sole => WindowNotFound::NoneMatches,
+        (1, _) => WindowNotFound::MayBeAnother,
+        _ if by_title => WindowNotFound::TitleShared,
+        _ => WindowNotFound::SizeShared,
+    })
 }
 
 /// Whether an accessible window's name allows it to be `window`.
@@ -1509,15 +1491,15 @@ fn may_be_named(node: &RawNode, window: &WindowState) -> bool {
     }
 }
 
-/// Whether nothing in the name or extents of `node` shows that it is not
-/// `window`. Extents and the window's size can part either way by what is
-/// drawn around the contents: GTK 3 counts the shadow of a window that draws
-/// its own decorations, and Qt leaves out a title bar it draws itself.
-fn may_be(node: &RawNode, window: &WindowState) -> bool {
+/// Whether decorations could account for how the extents of `node` differ
+/// from the size of `window`, or either is unknown. GTK 3 counts the shadow
+/// of a window that draws its own decorations, and Qt leaves out a title bar
+/// it draws itself.
+fn is_near_size_of(node: &RawNode, window: &WindowState) -> bool {
     /// The most by which decorations part the two in width or in height.
     /// GTK 3's own shadow adds 52 and Qt's title bar takes 33.
     const DECORATIONS: f64 = 128.0;
-    may_be_named(node, window) && sizes_within(node, window, DECORATIONS) != Some(false)
+    sizes_within(node, window, DECORATIONS) != Some(false)
 }
 
 /// Whether the extents of `node` are known to be the size of `window`, within
@@ -3128,17 +3110,23 @@ mod tests {
             height: 600.0,
         });
         // The window of the size Niri gives, not the first one listed.
-        assert_eq!(taken_window(&desktop, &tiled), "/window/1");
+        let beside = [another("8", Some("Document"), rect(0.0, 0.0, 300.0, 200.0))];
+        assert_eq!(
+            names(&snapshot_beside(&desktop, &tiled, &beside)),
+            ["Document", "Document button"]
+        );
+        let sizes = [(DOCUMENT, 300.0, 200.0), (DOCUMENT, 800.0, 600.0)];
+        assert_given(&[sizes[1], sizes[0]], &sizes, &[Some(1), Some(0)]);
 
         let unsized_window = observed(42, Some("Document"), None);
         assert_not_found(
             &snapshot_of(&desktop, &unsized_window),
-            "several accessible windows of process 42 carry the window's title, and its size does not tell them apart",
+            "several accessible windows of process 42 carry the window's title, and sizes do not tell them apart",
         );
         let other_size = observed(42, Some("Document"), Some(rect(0.0, 0.0, 640.0, 480.0)));
         assert_not_found(
             &snapshot_of(&desktop, &other_size),
-            "carry the window's title, and its size does not tell them apart",
+            "carry the window's title, and sizes do not tell them apart",
         );
     }
 
@@ -3162,7 +3150,7 @@ mod tests {
 
         assert_not_found(
             &snapshot_of(&desktop(["Document", "Document"]), &window("Document")),
-            "carry the window's title, and its size does not tell them apart",
+            "carry the window's title, and sizes do not tell them apart",
         );
         assert_not_found(
             &snapshot_of(&desktop(["Editor", "Preferences"]), &window("Document")),
@@ -3180,7 +3168,7 @@ mod tests {
         };
         assert_not_found(
             &snapshot_of(&competing(true), &window("Document")),
-            "carries the window's title, and several that carry no other name may be it by their size",
+            "carries the window's title, and sizes do not tell which of several that may be it is",
         );
         assert_eq!(
             taken_window(&competing(false), &window("Document")),
@@ -3200,37 +3188,44 @@ mod tests {
     }
 
     #[test]
-    fn a_window_with_no_name_is_weighed_when_sizes_are_compared() {
-        let small = rect(0.0, 0.0, 300.0, 200.0);
-        let large = rect(0.0, 0.0, 800.0, 600.0);
-        let window = observed(42, Some("Document"), Some(large));
-        let desktop = |unnamed_size| {
-            let mut desktop = FakeDesktop::new();
-            desktop.application(
-                ":1.1",
-                Some(42),
-                &[("Document", large), ("Document", small), ("", unnamed_size)],
-            );
-            desktop.unname(":1.1", 2);
-            desktop
-        };
-
-        // The unnamed window may be the observed one, and it has its size.
-        assert_not_found(
-            &snapshot_of(&desktop(large), &window),
-            "carry the window's title, and its size does not tell them apart",
+    fn a_tree_with_no_name_is_a_rival_only_where_too_few_carry_a_title() {
+        let large = (DOCUMENT, 800.0, 600.0);
+        let small = (DOCUMENT, 300.0, 200.0);
+        let unnamed = (None, 800.0, 600.0);
+        // Each window has a tree that carries its title, so the one with no
+        // name, such as a popup's, is neither's.
+        assert_given(
+            &[large, small],
+            &[unnamed, small, large],
+            &[Some(2), Some(1)],
         );
-        assert_eq!(taken_window(&desktop(small), &window), "/window/0");
+        // It may be a third window's of that title, or that of any of them.
+        assert_given(&[large, small, small], &[unnamed, small, large], &[None; 3]);
+        // Nor is it shown to be a window's of another title.
+        let editor = (Some("Editor"), 800.0, 600.0);
+        assert_given(&[editor, large, large], &[unnamed, large], &[None; 3]);
+        assert_given(
+            &[editor, large, small],
+            &[unnamed, large, small],
+            &[Some(0), Some(1), Some(2)],
+        );
+        // A name more trees have than windows may be an untitled window's.
+        assert_given(&[unnamed, large], &[large, large], &[None, None]);
+        assert_given(&[unnamed, small], &[small], &[None, Some(0)]);
+        assert_given(&[unnamed, large], &[unnamed, large, small], &[None, None]);
+        // A size does not outweigh a name that is another's.
+        assert_given(
+            &[large, (None, 300.0, 200.0)],
+            &[editor, (None, 300.0, 200.0)],
+            &[None, None],
+        );
 
-        // With no window carrying the title, unnamed windows of the size
-        // are told apart only where one has it.
-        let mut untitled = FakeDesktop::new();
-        untitled.application(":1.1", Some(42), &[("", large), ("", large)]);
-        untitled.unname(":1.1", 0);
-        untitled.unname(":1.1", 1);
-        assert_not_found(
-            &snapshot_of(&untitled, &window),
-            "none of the accessible windows of process 42 carries the window's title, and several that carry no other name may be it by their size",
+        let limitation = given(&[large], &[unnamed, unnamed])[0].clone().unwrap_err();
+        assert!(
+            limitation.contains(
+                "none of the accessible windows of process 42 carries the window's title, and sizes do not tell which of several that may be it is"
+            ),
+            "{limitation}"
         );
     }
 
@@ -3556,69 +3551,139 @@ mod tests {
             &[None, Some(0)],
         );
         assert_given(&[small], &[popup, (None, 900.0, 700.0)], &[None]);
+        // Nor where that other is one whose name keeps it from being either.
+        let palette = (Some("Palette"), 900.0, 700.0);
+        assert_given(&[small], &[popup, palette], &[None]);
+        assert_given(
+            &[(None, 300.0, 150.0), palette],
+            &[(Some("Hint"), 340.0, 170.0)],
+            &[None, None],
+        );
     }
 
     #[test]
-    fn alike_windows_whose_trees_leave_out_a_title_bar_are_not_mixed_up() {
-        // Qt windows of one title, floating and stacked in a tiled column.
-        // The tree of the larger is larger than the smaller window, as a
-        // shadow would make that one's own.
-        // The tree of the smaller is by itself too short for a window a whole
-        // 120 higher, whatever is drawn around that one.
-        for (larger, smaller, smaller_alone) in [
-            ((620.0, 460.0), (560.0, 400.0), None),
-            ((1920.0, 600.0), (1920.0, 480.0), Some(0)),
+    fn alike_windows_whose_trees_differ_from_them_in_size_are_all_refused() {
+        type Size = (f64, f64);
+        // Qt leaves out a title bar it draws, GTK 3 takes in a shadow, and
+        // an application's own scale parts the sizes by any amount.
+        let bar: fn(Size) -> Size = |(width, height)| (width - 6.0, height - 33.0);
+        let shadow: fn(Size) -> Size = |(width, height)| (width + 52.0, height + 52.0);
+        let scaled: fn(Size) -> Size = |(width, height)| (width / 1.5, height / 1.5);
+        let grown: fn(Size) -> Size = |(width, height)| (width * 1.5, height * 1.5);
+        let both: fn(Size) -> Size = |(width, height)| (width / 1.5 - 4.0, height / 1.5 - 22.0);
+        for (extents, larger, smaller) in [
+            (bar, (620.0, 460.0), (560.0, 400.0)),
+            (bar, (1920.0, 600.0), (1920.0, 480.0)),
+            (bar, (900.0, 700.0), (560.0, 400.0)),
+            // The smaller window's tree has the larger's size.
+            (shadow, (652.0, 452.0), (600.0, 400.0)),
+            (shadow, (700.0, 560.0), (500.0, 300.0)),
+            // The larger window's tree is the smaller's but for its title
+            // bar, and nothing is near the larger.
+            (both, (900.0, 640.0), (600.0, 480.0)),
+            // The larger window's tree has the smaller's size.
+            (scaled, (900.0, 600.0), (600.0, 400.0)),
+            (scaled, (900.0, 600.0), (300.0, 200.0)),
+            (grown, (800.0, 600.0), (500.0, 400.0)),
+            (grown, (900.0, 600.0), (600.0, 400.0)),
         ] {
-            let window = |(width, height)| (DOCUMENT, width, height);
-            let tree = |(width, height)| (DOCUMENT, width - 6.0, height - 33.0);
-            let windows = [window(larger), window(smaller)];
-            assert_given(&windows, &[tree(smaller)], &[None, smaller_alone]);
-            for trees in [&[tree(larger), tree(smaller)][..], &[tree(larger)]] {
+            let sized = |(width, height)| (DOCUMENT, width, height);
+            let windows = [sized(larger), sized(smaller)];
+            let (large, small) = (sized(extents(larger)), sized(extents(smaller)));
+            for (trees, reason) in [
+                (&[large, small][..], "sizes do not tell them apart"),
+                (&[large], MAY_BE_ANOTHER),
+                (&[small], MAY_BE_ANOTHER),
+            ] {
                 assert_given(&windows, trees, &[None, None]);
-                let limitation = given(&windows, trees)[1].clone().unwrap_err();
-                assert!(
-                    limitation.contains(if trees.len() == 2 {
-                        "its size does not tell them apart"
-                    } else {
-                        MAY_BE_ANOTHER
-                    }),
-                    "{limitation}"
-                );
+                for refused in given(&windows, trees) {
+                    let limitation = refused.unwrap_err();
+                    assert!(limitation.contains(reason), "{limitation}");
+                }
+            }
+            // Untitled, with trees that have no name, they are no clearer.
+            let untitled = windows.map(|(_, width, height)| (None, width, height));
+            let unnamed = [large, small].map(|(_, width, height)| (None, width, height));
+            assert_given(&untitled, &unnamed, &[None, None]);
+            assert_given(&untitled, &unnamed[..1], &[None, None]);
+            assert_given(&untitled, &unnamed[1..], &[None, None]);
+        }
+    }
+
+    #[test]
+    fn no_arrangement_of_three_windows_gives_one_the_tree_of_another() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Tree {
+            Named,
+            Unnamed,
+            Missing,
+        }
+        // What one application makes of its windows' sizes.
+        let extents: [fn(f64) -> f64; 6] = [
+            |side| side,
+            |side| side + 52.0,
+            |side| side - 33.0,
+            |side| side * 1.5,
+            |side| side / 1.5,
+            |side| side / 1.5 - 22.0,
+        ];
+        let (mut arranged, mut given) = (0, 0);
+        for extent in extents {
+            // Each size is what the extents of the one before it read.
+            let first = 900.0;
+            let sizes = [first, extent(first), extent(extent(first))];
+            let mut each = Vec::new();
+            for side in sizes {
+                for title in [DOCUMENT, Some("Editor"), None] {
+                    for tree in [Tree::Named, Tree::Unnamed, Tree::Missing] {
+                        each.push((title, side, tree));
+                    }
+                }
+            }
+            for a in &each {
+                for b in &each {
+                    for c in &each {
+                        let process = [a, b, c];
+                        let windows = process.map(|(title, side, _)| {
+                            another("8", *title, rect(0.0, 0.0, *side, *side))
+                        });
+                        let (owners, trees): (Vec<_>, Vec<_>) = process
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, (_, _, tree))| *tree != Tree::Missing)
+                            .map(|(owner, (title, side, tree))| {
+                                let name = title.filter(|_| *tree == Tree::Named);
+                                let side = extent(*side);
+                                (owner, node(name, Some(rect(0.0, 0.0, side, side))))
+                            })
+                            .unzip();
+                        let nodes: Vec<_> = trees.iter().collect();
+                        for asked in 0..3 {
+                            let mut order = [0, 1, 2];
+                            order.swap(0, asked);
+                            let listed = order.map(|index| &windows[index]);
+                            arranged += 1;
+                            if let Ok(taken) = super::pick_window_root(&nodes, &listed, false) {
+                                given += 1;
+                                assert_eq!(owners[taken], asked, "{process:?}");
+                            }
+                        }
+                    }
+                }
             }
         }
-        // The reason is the other window where only one tree is near in size.
-        let columns = [(DOCUMENT, 1920.0, 600.0), (DOCUMENT, 1920.0, 480.0)];
-        let trees = [(DOCUMENT, 1914.0, 567.0), (DOCUMENT, 1914.0, 447.0)];
-        let limitation = given(&columns, &trees)[0].clone().unwrap_err();
-        assert!(limitation.contains(MAY_BE_ANOTHER), "{limitation}");
-        // Where the sizes are too far apart to be confused, each has its own.
-        let windows = [(DOCUMENT, 900.0, 700.0), (DOCUMENT, 560.0, 400.0)];
-        let (large, small) = ((DOCUMENT, 894.0, 667.0), (DOCUMENT, 554.0, 367.0));
-        assert_given(&windows, &[small, large], &[Some(1), Some(0)]);
-        assert_given(&windows, &[large], &[Some(0), None]);
-        assert_given(&windows, &[small], &[None, Some(0)]);
-    }
-
-    #[test]
-    fn alike_windows_whose_trees_take_in_a_shadow_are_not_mixed_up() {
-        // The smaller window's shadow brings its tree to the larger's size.
-        let windows = [(DOCUMENT, 652.0, 452.0), (DOCUMENT, 600.0, 400.0)];
-        let (large, small) = ((DOCUMENT, 704.0, 504.0), (DOCUMENT, 652.0, 452.0));
-        for trees in [&[large, small][..], &[large], &[small]] {
-            assert_given(&windows, trees, &[None, None]);
-        }
-        assert_given(
-            &[(DOCUMENT, 500.0, 300.0), (DOCUMENT, 700.0, 560.0)],
-            &[(DOCUMENT, 752.0, 612.0), (DOCUMENT, 552.0, 352.0)],
-            &[Some(1), Some(0)],
-        );
+        assert!(given > arranged / 20, "{given} of {arranged}");
     }
 
     #[test]
     fn exact_sizes_tell_alike_windows_apart_only_where_every_one_has_its_own() {
         let (large, small) = ((DOCUMENT, 600.0, 400.0), (DOCUMENT, 548.0, 348.0));
         assert_given(&[large, small], &[small, large], &[Some(1), Some(0)]);
-        // Either tree could be the window's that has none.
+        // Either tree could be the window's that has none, however far the
+        // sizes are apart.
+        let far = (DOCUMENT, 1800.0, 1200.0);
+        assert_given(&[large, far], &[large], &[None, None]);
+        assert_given(&[large, far], &[far], &[None, None]);
         assert_given(&[large, small], &[large], &[None, None]);
         assert_given(&[large, small], &[small], &[None, None]);
         // One tree of the smaller size does not account for both windows
@@ -3630,13 +3695,14 @@ mod tests {
                 &[None; 3],
             );
         }
-        // Nor is it enough that a window and its rival each have one, where
-        // the rival has a rival that has none.
+        // Nor is it enough that two of three have one.
         let chain = [600.0, 500.0, 400.0].map(|width| (DOCUMENT, width, 400.0));
         assert_given(&chain, &chain, &[Some(0), Some(1), Some(2)]);
         assert_given(&chain, &chain[..2], &[None; 3]);
-        // Nor where another tree is near enough to be the window's.
+        // Another tree of the title may be the window's: an application can
+        // keep one for a window it has hidden, which Niri does not list.
         assert_given(&[small], &[small, large], &[None]);
+        assert_given(&[small], &[small, far], &[None]);
         // Rounding does not part two sizes, and more than that does.
         assert_given(&[large, large], &[large, large], &[None, None]);
         let rounded = (DOCUMENT, 592.0, 408.0);
@@ -3682,7 +3748,8 @@ mod tests {
             &[unnamed, named("Preferences", frame)],
             &[None; 3],
         );
-        // An unnamed tree may be any window's that has its size.
+        // An unnamed tree may be any window's that has none, by its size or
+        // against it.
         assert_given(
             &[named("Editor", frame), named("Preferences", frame)],
             &[unnamed],
@@ -3691,7 +3758,7 @@ mod tests {
         assert_given(
             &[named("Editor", frame), named("Preferences", (300.0, 200.0))],
             &[unnamed],
-            &[Some(0), None],
+            &[None, None],
         );
     }
 
