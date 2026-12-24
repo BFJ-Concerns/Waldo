@@ -640,7 +640,7 @@ same one again can repeat it. Observe, and send only what is still to do.
 | `stale_observation` | Waldo does not hold an observation the request names, for this connection on that desktop, or no longer keeps the pixels a comparison needs |
 | `focus_changed` | The focused window is not the one the cited observation recorded, or focus left the field text was going to. From an `observe`, the window named as its source does not have focus |
 | `geometry_changed` | The observed window or its output has moved, changed size or been transformed since |
-| `target_lost` | A window, workspace or output the request needs has gone, a window to be observed is on no workspace an output shows, or a window named in `accessibility_window` is no longer on the workspace the output shows |
+| `target_lost` | A window, workspace or output the request needs has gone, a window to be observed is on no workspace an output shows, or, for an action on an element, the window the observation named in `accessibility_window` is no longer on the workspace the output shows |
 | `stale_accessibility_target` | The element is no longer as the observation had it, or is in a window the batch may not act on ([Reading a window beside the focused one](#reading-a-window-beside-the-focused-one)) |
 | `lease_held` | Another connection drives the desktop, a lease on it is still being released, or a batch of the caller's own is still running |
 | `not_lease_owner` | A handover came from a connection that does not hold the lease, or a clipboard guard belongs to another driving session |
@@ -654,10 +654,14 @@ same one again can repeat it. Observe, and send only what is still to do.
 
 After an `act` refused with `focus_changed`, `geometry_changed`, `target_lost`
 or `stale_observation`, observe again and plan the batch from the new
-observation. An `observe` refused with one of these is refused again until its
-cause changes. Focus the window or observe its output after `focus_changed`,
-bring the window back into view after `target_lost`, and leave out
-`continue_from` after `stale_observation`.
+observation.
+
+An `observe` refused with `focus_changed`, `target_lost` or
+`stale_observation` is refused again until its cause changes. Focus the window
+or observe its output after `focus_changed`. After `target_lost`, use `query`
+to see which windows and outputs there are, and focus the window if it is still
+open. Leave out `continue_from` after `stale_observation`.
+
 [When text entry refuses](#when-text-entry-refuses) says what the codes mean
 for text.
 

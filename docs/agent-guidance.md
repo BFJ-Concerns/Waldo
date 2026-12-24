@@ -547,11 +547,14 @@ cause changes:
 - **`focus_changed`**: the window named as its `source` does not have focus.
   The agent observes the output instead, or focuses the window first.
 - **`target_lost`**: that window has closed or is on no workspace an output
-  shows, or a window named in `accessibility_window` is not on the workspace
-  the observed output shows. The agent finds it with Query, and focuses it if
-  it is still there.
+  shows, or the output named has gone. The agent finds out with Query what is
+  there, and focuses the window if it is still open.
 - **`stale_observation`**: Waldo no longer holds the observation named in
   `continue_from`. The agent leaves that out.
+
+A window named in `accessibility_window` that has closed, or is not on the
+workspace the observed output shows, does not refuse the Observe. The image
+comes back with no elements, and `accessibility_limitation` says why.
 
 `stale_accessibility_target` from an accessibility action has three causes,
 and each needs its own observation with `include_accessibility`:
