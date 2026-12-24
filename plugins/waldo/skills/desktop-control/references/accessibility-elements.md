@@ -95,8 +95,11 @@ where it has no name, and then reach it in either of two ways:
   accessibility operations in `references/action-shapes.md` reach the
   element the same way. Prefer this route where it serves: it needs no
   position, and it lands on the element the handle names or fails as stale.
-  Only a `select` whose list changes as it runs may land on a neighbour, and
-  its receipt is then `indeterminate` with `verification_failed`.
+  Only a `select` whose list changes as it runs may land on a neighbour. Its
+  receipt is then `indeterminate`, with `verification_failed` where Waldo
+  sees that the element moved, `backend_failure` where the application stops
+  answering first, or `cancelled` where a Stop comes first. A move undone
+  before Waldo looks is not seen, and the receipt says `executed`.
 - **By a pointer position**, where no listed action serves. Convert the
   image point where you found it to a pointer position as step 3 of the
   control loop in `SKILL.md` sets out. Its position comes from the image
