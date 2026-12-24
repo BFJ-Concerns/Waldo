@@ -158,7 +158,7 @@ whatever gave it:
 | Answer | What follows |
 | --- | --- |
 | Accepted | A yes for this once, or for good where the optional "always" is set. The request is served |
-| Declined | The request is refused, and so is every later one in this session, without another question, until the agent records something new with `permission` or the person gives a yes for good, here or in another session |
+| Declined | The request is refused, and so is every later one while this `waldo-mcp` process runs, without another question, until the agent records something new with `permission` or the person gives a yes for good, here or in another session |
 | Cancelled | The request is refused. The next one puts the question again |
 
 Under MCP 2026-07-28 the question comes as an `input_required` result, and the
@@ -225,7 +225,7 @@ Where no yes stands for some of it, the person is asked, in one question:
 The result gives what stands, and with `needed` the `outcome`: `permitted`,
 `declined`, `dismissed`, or `ask_in_conversation` where the client cannot put
 the question. Beside the values above, a permission reads `declined` where the
-person has said no to it in this session. An agent left to ask in its
+person has said no to it since this `waldo-mcp` process started. An agent left to ask in its
 conversation does not ask for that one again.
 
 ```json

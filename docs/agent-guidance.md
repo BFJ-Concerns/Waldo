@@ -41,7 +41,8 @@ agent needs it.
   first calls `permission` with `{"needed":["live_desktop"]}`, which puts the
   same question. So does one about to run the `waldo` command on the live
   desktop, a `query` or a `screenshot` of it included, because that command
-  asks nobody.
+  asks nobody. `waldo permission` is the operator's own, and no agent gives
+  itself a yes with it.
 - **What the yes covers.** Some apps, the Antigravity CLI among them, show a
   question of their own that says only which tool wants to run. So before the
   question is put, the agent tells the operator in its conversation what it
@@ -65,7 +66,8 @@ agent needs it.
   shows as `declined`, and records the answer with
   `{"live_desktop":"once"}` or `{"live_desktop":"always"}`. Whenever the
   operator says always in the conversation, the agent records that, and where
-  they take a yes back it records `ask`.
+  they take a yes back, as by telling it to stop, it records `ask`: until it
+  does, the yes stands.
 - **Permission for passwords and accounts.** The agent also has permission
   before it uses the operator's saved passwords or an account they are signed
   in to, on a private desktop as on the live one: launching an application at
@@ -79,7 +81,9 @@ agent needs it.
   nothing, because a recorded `once` would cover every account until the
   server ends. The same holds where the agent asks in its conversation: a yes
   to one login is for that login and is not recorded, and `accounts` is
-  recorded only where the agent asked about all of them. A task that merely turns out to need a login has not given it.
+  recorded only for a yes that was plainly to all of them. Waldo keeps no
+  yes for good for a single login. A task that merely turns out to need a
+  login has not given it.
   A yes for the live desktop covers the windows already open on it, signed in
   or not. It does not cover a saved password or a new sign-in.
 - **A private desktop outlasts its connection.** Stop leaves it open, and so
