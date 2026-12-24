@@ -13,7 +13,7 @@ path = "src/lib.rs"
 
 [features]
 # A compositor tests script by hand, for clients' set-up waits.
-scripted-compositor = []
+scripted-compositor = ["nix/uio"]
 
 [dependencies]
 nix.workspace = true

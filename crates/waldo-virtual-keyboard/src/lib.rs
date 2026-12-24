@@ -287,12 +287,20 @@ impl KeyboardState {
         endpoints: &DesktopEndpoints,
         active_layout: &ActiveLayoutSource,
     ) -> Result<Self, KeyboardUnavailable> {
-        let (mut device, compositor_keymap) =
+        let (device, compositor_keymap) =
             Device::connect(endpoints).map_err(|error| KeyboardUnavailable {
                 limitation: format!("virtual keyboard is unavailable: {}", error.message),
                 error,
                 recheck_keymap: false,
             })?;
+        Self::on_device(device, compositor_keymap, active_layout)
+    }
+
+    fn on_device(
+        mut device: Device,
+        compositor_keymap: Option<String>,
+        active_layout: &ActiveLayoutSource,
+    ) -> Result<Self, KeyboardUnavailable> {
         let keymap = match compositor_keymap {
             Some(text) => {
                 compile_compositor_keymap(&text).map_err(|error| KeyboardUnavailable {
@@ -784,7 +792,7 @@ mod preparation_tests {
 #[cfg(test)]
 mod recorded_dispatch_tests {
     use std::{
-        cell::Cell,
+        cell::{Cell, RefCell},
         sync::{
             Arc,
             atomic::{AtomicU32, Ordering},
@@ -796,8 +804,8 @@ mod recorded_dispatch_tests {
     use waldo_controller::{Controller, ExecutionToken};
     use waldo_protocol::{Action, ErrorCode, InputState, ProtocolError, TextRoutePreference};
 
-    use crate::ActiveLayout;
-    use crate::scripted::{ScriptedKeyboard, SentInput};
+    use crate::scripted::{NO_KEYMAP, ScriptedKeyboard, SentInput, XKB_V1};
+    use crate::{ActiveLayout, keymap::CompiledKeymap};
 
     fn keys(sent: &[SentInput]) -> Vec<(u32, bool)> {
         sent.iter()
@@ -1014,6 +1022,8 @@ mod recorded_dispatch_tests {
                 }
             }),
         );
+        // Set-up read the layout once.
+        layout_reads.store(0, Ordering::Relaxed);
         let mut controller = Controller::new(Duration::from_secs(30));
         let stop = token(&mut controller);
         let checks = Cell::new(0);
@@ -1048,11 +1058,9 @@ mod recorded_dispatch_tests {
 
     #[test]
     fn a_keymap_refresh_failure_prevents_the_second_target_check() {
-        let keyboard = ScriptedKeyboard::start("us");
+        let mut keyboard = ScriptedKeyboard::start("us");
         let executor = keyboard.executor();
-        let queue_keymap = executor
-            .with_state(|state| Ok(state.device.keymap_injector_for_test()))
-            .unwrap();
+        let report_keymap = RefCell::new(|| keyboard.report_keymap(XKB_V1, "invalid keymap"));
         let mut controller = Controller::new(Duration::from_secs(30));
         let checked = Cell::new(false);
         let refusal = executor
@@ -1065,7 +1073,7 @@ mod recorded_dispatch_tests {
                         !checked.replace(true),
                         "target checked again before the refresh"
                     );
-                    queue_keymap("invalid keymap".into());
+                    report_keymap.borrow_mut()();
                     Ok(())
                 },
                 || panic!("the keymap refresh refused the action"),
@@ -1078,6 +1086,110 @@ mod recorded_dispatch_tests {
                 if error.code == ErrorCode::UnsupportedCapability
         ));
         assert!(keyboard.checkpoint().is_empty());
+    }
+
+    #[test]
+    fn a_keymap_the_seat_reports_before_dispatch_refuses_the_action_and_is_adopted() {
+        let mut keyboard = ScriptedKeyboard::start("us");
+        let replacement = CompiledKeymap::from_names("evdev", "pc105", "de", "", None)
+            .unwrap()
+            .text;
+        // The German layout types z on the key that types y on US.
+        let german_z = keyboard.keycode("y");
+        let text = Action::Text {
+            text: "z".into(),
+            route: TextRoutePreference::VirtualKeyboard,
+        };
+        let executor = keyboard.executor();
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let stop = token(&mut controller);
+        let report_keymap = RefCell::new(|| keyboard.report_keymap(XKB_V1, &replacement));
+        let refusal = executor
+            .execute_after_refresh(
+                &text,
+                &stop,
+                || Ok(()),
+                || {
+                    report_keymap.borrow_mut()();
+                    Ok(())
+                },
+                || panic!("a late keymap must refuse before final confirmation"),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                &refusal,
+                ActionExecutionFailure::NotExecuted { error }
+                    if error.retryable && error.message.contains("changed before key dispatch")
+            ),
+            "{refusal:?}"
+        );
+        assert!(keyboard.checkpoint().is_empty());
+
+        executor.execute(&text, &stop).unwrap();
+        assert_eq!(
+            keys(&keyboard.checkpoint()),
+            [(german_z, true), (german_z, false)]
+        );
+    }
+
+    #[test]
+    fn a_reported_keymap_is_taken_up_once_and_a_failed_one_is_recovered_from() {
+        let mut keyboard = ScriptedKeyboard::start("us");
+        let executor = keyboard.executor();
+        let compile = |layouts| {
+            CompiledKeymap::from_names("evdev", "pc105", layouts, "", None)
+                .unwrap()
+                .text
+        };
+        let (original, replacement) = (compile("us"), compile("de"));
+        let refresh = || {
+            let mut refreshed = None;
+            executor
+                .with_state(|state| {
+                    refreshed = Some((state.refresh_keymap(), state.keymap.text.clone()));
+                    Ok(())
+                })
+                .unwrap();
+            refreshed.unwrap()
+        };
+
+        keyboard.report_keymap(XKB_V1, &original);
+        assert_eq!(refresh(), (Ok(false), original.clone()));
+        keyboard.report_keymap(NO_KEYMAP, "");
+        assert_eq!(refresh(), (Ok(false), original.clone()));
+        keyboard.report_keymap(XKB_V1, &replacement);
+        assert_eq!(refresh(), (Ok(true), replacement.clone()));
+        assert_eq!(refresh(), (Ok(false), replacement.clone()));
+
+        // One that cannot be used refuses every action until another comes.
+        keyboard.report_keymap(XKB_V1, "invalid keymap");
+        for _ in 0..2 {
+            assert_eq!(
+                refresh().0.unwrap_err().code,
+                ErrorCode::UnsupportedCapability
+            );
+        }
+
+        // An upload that failed is made again without another report.
+        keyboard.report_keymap(XKB_V1, &original);
+        executor
+            .with_state(|state| {
+                let error = state
+                    .refresh_keymap_with(|_, _| {
+                        Err(ProtocolError::backend_failure(
+                            "injected memory file failure",
+                            true,
+                        ))
+                    })
+                    .unwrap_err();
+                assert!(error.retryable);
+                assert_eq!(state.keymap.text, replacement);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(refresh(), (Ok(true), original.clone()));
+        assert_eq!(refresh(), (Ok(false), original));
     }
 
     #[test]
@@ -1265,7 +1377,7 @@ mod release_tests {
 
     #[test]
     #[ignore = "requires a live Niri session"]
-    fn live_dispatch_honours_refusal_and_recovers_the_keymap() {
+    fn live_dispatch_types_with_the_compositors_keymap_and_honours_refusal() {
         let layout = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let endpoints = DesktopEndpoints::from_process_environment();
         let (_, compositor_keymap) = Device::connect(&endpoints).unwrap();
@@ -1324,69 +1436,10 @@ mod release_tests {
         );
 
         layout.store(0, std::sync::atomic::Ordering::Relaxed);
-        let (queue_keymap, original) = executor
-            .with_state(|state| {
-                Ok((
-                    state.device.keymap_injector_for_test(),
-                    state.keymap.text.clone(),
-                ))
-            })
-            .unwrap();
-        assert_eq!(original, compositor_keymap);
-        let replacement = ["us,de", "de,us"]
-            .into_iter()
-            .map(|layouts| {
-                CompiledKeymap::from_names("evdev", "pc105", layouts, "", None)
-                    .unwrap()
-                    .text
-            })
-            .find(|keymap| keymap != &original)
-            .unwrap();
-        let changed = executor
-            .execute_after_refresh(
-                &action,
-                cancellation,
-                || Ok(()),
-                || {
-                    queue_keymap(replacement.clone());
-                    Ok(())
-                },
-                || panic!("a late keymap must refuse before final confirmation"),
-            )
-            .unwrap_err();
-        assert!(
-            changed
-                .error()
-                .message
-                .contains("changed before key dispatch")
-        );
         executor
             .with_state(|state| {
                 assert!(state.model.held_keys().is_empty());
-                assert_eq!(state.keymap.text, replacement);
-                queue_keymap(replacement.clone());
-                assert!(!state.refresh_keymap().unwrap());
-                queue_keymap("invalid keymap".into());
-                assert_eq!(
-                    state.refresh_keymap().unwrap_err().code,
-                    waldo_protocol::ErrorCode::UnsupportedCapability,
-                );
-                assert!(state.refresh_keymap().is_err());
-
-                queue_keymap(original.clone());
-                let error = state
-                    .refresh_keymap_with(|_, _| {
-                        Err(ProtocolError::backend_failure(
-                            "injected memory file failure",
-                            true,
-                        ))
-                    })
-                    .unwrap_err();
-                assert!(error.retryable);
-                assert_eq!(state.keymap.text, replacement);
-                assert!(state.refresh_keymap().unwrap());
-                assert_eq!(state.keymap.text, original);
-                assert!(!state.refresh_keymap().unwrap());
+                assert_eq!(state.keymap.text, compositor_keymap);
                 Ok(())
             })
             .unwrap();
