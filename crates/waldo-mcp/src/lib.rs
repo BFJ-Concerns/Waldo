@@ -30,7 +30,8 @@
 //! so it never depends on a request naming the right one.
 //!
 //! What an agent may use of the person's own is decided here too, since every
-//! agent comes through this binding: the `permission` module.
+//! agent comes through this binding: the `permission` module, with the
+//! `question` module putting its question to the person.
 //!
 //! The guidance a model is given, in the `guidance` module and the skill, is
 //! one text for every revision, since a model cannot tell which its client
@@ -41,6 +42,7 @@ mod error;
 mod guidance;
 mod jsonrpc;
 mod permission;
+mod question;
 mod resources;
 mod result;
 mod revision;

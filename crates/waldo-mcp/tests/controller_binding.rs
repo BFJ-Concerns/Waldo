@@ -2506,3 +2506,500 @@ async fn a_yes_that_cannot_be_kept_for_good_holds_for_the_session_and_says_so() 
     );
     fs::remove_dir_all(directory).unwrap();
 }
+
+/// A client that can put a question to the person, on a controller whose
+/// live desktop is watched. It takes whatever message comes next, since a
+/// question comes while the call it belongs to is still waiting.
+struct QuestionedClient {
+    writer: tokio::io::DuplexStream,
+    reader: tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
+}
+
+impl QuestionedClient {
+    /// A client that opens an earlier revision's session.
+    async fn open(path: PathBuf, standing: &std::path::Path) -> Self {
+        let mut client = Self::connect(path, standing);
+        send(
+            &mut client.writer,
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                "protocolVersion":"2025-11-25",
+                "capabilities":{"elicitation":{}},
+                "clientInfo":{"name":"waldo-test","version":"1"}
+            }}),
+        )
+        .await;
+        assert_eq!(client.next().await["id"], 1);
+        client
+            .send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+            .await;
+        client
+    }
+
+    /// A client that speaks 2026-07-28, or has yet to open a session.
+    fn connect(path: PathBuf, standing: &std::path::Path) -> Self {
+        let (writer, server_reader) = tokio::io::duplex(64 * 1024);
+        let (server_writer, reader) = tokio::io::duplex(512 * 1024);
+        let server = McpServer::new(path)
+            .with_standing_permissions(waldo_settings::StandingPermissions::in_directory(standing));
+        tokio::spawn(async move { server.run(server_reader, server_writer).await });
+        Self {
+            writer,
+            reader: BufReader::new(reader).lines(),
+        }
+    }
+
+    async fn send(&mut self, message: Value) {
+        send(&mut self.writer, message).await;
+    }
+
+    async fn next(&mut self) -> Value {
+        receive_within(&mut self.reader).await
+    }
+
+    async fn call(&mut self, id: u64, name: &str, arguments: Value) {
+        self.send(
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+                "name": name, "arguments": arguments
+            }}),
+        )
+        .await;
+    }
+
+    /// The next message, which must be a question, and its id.
+    async fn question(&mut self) -> (Value, Value) {
+        let question = self.next().await;
+        assert_eq!(question["method"], "elicitation/create", "{question}");
+        assert!(
+            question["params"]["requestedSchema"]
+                .get("required")
+                .is_none(),
+            "{question}"
+        );
+        (question["id"].clone(), question["params"].clone())
+    }
+
+    async fn reply(&mut self, question: Value, result: Value) {
+        self.send(json!({"jsonrpc":"2.0","id":question,"result":result}))
+            .await;
+    }
+
+    /// Makes a 2026-07-28 call, with the replies to a question where it is
+    /// made again, and returns its result.
+    async fn modern(
+        &mut self,
+        id: u64,
+        name: &str,
+        arguments: Value,
+        replies: Option<Value>,
+    ) -> Value {
+        let mut call = modern_call(id, name, arguments);
+        call["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"] =
+            json!({"elicitation": {"form": {}}});
+        if let Some(replies) = replies {
+            call["params"]["inputResponses"] = replies;
+        }
+        self.send(call).await;
+        let answer = self.next().await;
+        assert_eq!(answer["id"], id, "{answer}");
+        answer["result"].clone()
+    }
+}
+
+/// How often a controller inspects the live desktop for a new connection, to
+/// tell it what the desktop can do.
+const INSPECTED_TO_CONNECT: usize = 1;
+
+/// A controller on a watched live desktop, for the length of a test.
+struct WatchedController {
+    path: PathBuf,
+    live: WatchedDesktop,
+    shutdown: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<Result<(), waldo_service::ServiceError>>,
+}
+
+impl WatchedController {
+    fn start() -> Self {
+        let path = test_socket();
+        let live = WatchedDesktop::default();
+        let service = ControllerService::bind_with_desktops(
+            &path,
+            Duration::from_secs(30),
+            live.backends(),
+            Arc::new(FakeDesktops),
+        )
+        .unwrap();
+        let (shutdown, shut_down) = oneshot::channel();
+        let task = tokio::spawn(service.run_until(async {
+            let _ = shut_down.await;
+        }));
+        Self {
+            path,
+            live,
+            shutdown,
+            task,
+        }
+    }
+
+    fn standing(&self) -> PathBuf {
+        self.path.parent().unwrap().join("permissions")
+    }
+
+    async fn end(self) {
+        self.shutdown.send(()).unwrap();
+        self.task.await.unwrap().unwrap();
+        fs::remove_dir_all(self.path.parent().unwrap()).unwrap();
+    }
+}
+
+fn query_live() -> Value {
+    json!({"include_windows": false, "desktop": {"type": "live"}})
+}
+
+fn observe_live() -> Value {
+    json!({
+        "source": {"type": "output", "output_id": "DP-1"},
+        "include_accessibility": false,
+        "desktop": {"type": "live"}
+    })
+}
+
+#[tokio::test]
+async fn a_live_request_has_the_app_ask_and_an_empty_acceptance_is_a_yes_for_this_once() {
+    let controller = WatchedController::start();
+    let standing = controller.standing();
+    let mut client = QuestionedClient::open(controller.path.clone(), &standing).await;
+
+    // Two requests made together put one question, and both go by its answer.
+    client.call(2, "query", query_live()).await;
+    client.call(3, "observe", observe_live()).await;
+    let (question, asked) = client.question().await;
+    assert!(
+        asked["message"].as_str().unwrap().contains("your desktop"),
+        "{asked}"
+    );
+    assert_eq!(
+        controller.live.touched(),
+        INSPECTED_TO_CONNECT,
+        "it was looked at unasked"
+    );
+    client.reply(question, json!({"action": "accept"})).await;
+    let answers = [client.next().await, client.next().await];
+    for id in [2, 3] {
+        let answer = answers.iter().find(|answer| answer["id"] == id).unwrap();
+        assert!(answer["result"].get("isError").is_none(), "{answer}");
+    }
+
+    client.call(4, "permission", json!({})).await;
+    assert_eq!(
+        client.next().await["result"]["structuredContent"],
+        json!({"type": "permission", "live_desktop": "once", "accounts": "ask"})
+    );
+    assert!(!standing.exists(), "a yes for this once was kept for good");
+    controller.end().await;
+}
+
+#[tokio::test]
+async fn a_yes_for_good_in_the_app_covers_the_next_session_unasked() {
+    let controller = WatchedController::start();
+    let standing = controller.standing();
+    let mut client = QuestionedClient::open(controller.path.clone(), &standing).await;
+    client.call(2, "query", query_live()).await;
+    let (question, _) = client.question().await;
+    client
+        .reply(
+            question,
+            json!({"action": "accept", "content": {"always_live_desktop": true}}),
+        )
+        .await;
+    assert!(client.next().await["result"].get("isError").is_none());
+
+    let mut next = QuestionedClient::open(controller.path.clone(), &standing).await;
+    next.call(2, "observe", observe_live()).await;
+    let seen = next.next().await;
+    assert_eq!(seen["result"]["content"][1]["type"], "image", "{seen}");
+    controller.end().await;
+}
+
+#[tokio::test]
+async fn a_no_or_no_answer_in_the_app_leaves_the_live_desktop_alone() {
+    let controller = WatchedController::start();
+    let standing = controller.standing();
+    let mut client = QuestionedClient::open(controller.path.clone(), &standing).await;
+
+    // Closed unanswered, it is asked again when next needed.
+    client.call(2, "query", query_live()).await;
+    let (question, _) = client.question().await;
+    client.reply(question, json!({"action": "cancel"})).await;
+    let refused = client.next().await["result"].clone();
+    assert!(needs_permission(&refused));
+    let message = &refused["structuredContent"]["error"]["message"];
+    assert!(message.as_str().unwrap().contains("without an answer"));
+
+    // After a no it is not, until the agent has something new to record.
+    client.call(3, "query", query_live()).await;
+    let (question, _) = client.question().await;
+    client.reply(question, json!({"action": "decline"})).await;
+    let refused = client.next().await["result"].clone();
+    assert!(needs_permission(&refused));
+    let message = &refused["structuredContent"]["error"]["message"];
+    assert!(message.as_str().unwrap().contains("said no"));
+    client.call(4, "observe", observe_live()).await;
+    assert!(needs_permission(&client.next().await["result"]));
+    client
+        .call(5, "permission", json!({"needed": ["live_desktop"]}))
+        .await;
+    let stands = client.next().await["result"]["structuredContent"].clone();
+    assert_eq!(stands["outcome"], "declined", "{stands}");
+    assert_eq!(stands["live_desktop"], "ask");
+    assert_eq!(
+        controller.live.touched(),
+        INSPECTED_TO_CONNECT,
+        "it was looked at"
+    );
+
+    client
+        .call(6, "permission", json!({"live_desktop": "once"}))
+        .await;
+    client.next().await;
+    client.call(7, "query", query_live()).await;
+    assert!(client.next().await["result"].get("isError").is_none());
+    controller.end().await;
+}
+
+#[tokio::test]
+async fn an_app_that_fails_to_put_the_question_has_the_agent_ask_in_the_conversation() {
+    let controller = WatchedController::start();
+    let mut client = QuestionedClient::open(controller.path.clone(), &controller.standing()).await;
+    client.call(2, "query", query_live()).await;
+    let (question, _) = client.question().await;
+    client
+        .send(json!({"jsonrpc":"2.0","id":question,"error":{"code":-32601,"message":"no"}}))
+        .await;
+    let refused = client.next().await["result"].clone();
+    assert!(needs_permission(&refused));
+    let message = &refused["structuredContent"]["error"]["message"];
+    assert!(message.as_str().unwrap().contains("in your conversation"));
+    controller.end().await;
+}
+
+#[tokio::test]
+async fn what_an_agent_needs_is_asked_for_in_one_question_and_only_where_no_yes_stands() {
+    let controller = WatchedController::start();
+    let mut client = QuestionedClient::open(controller.path.clone(), &controller.standing()).await;
+    let both = json!({"needed": ["accounts", "live_desktop"]});
+    client.call(2, "permission", both.clone()).await;
+    let (question, asked) = client.question().await;
+    let fields = asked["requestedSchema"]["properties"].as_object().unwrap();
+    assert_eq!(fields.len(), 2, "{asked}");
+    client
+        .reply(
+            question,
+            json!({"action": "accept", "content": {"always_accounts": true}}),
+        )
+        .await;
+    let given = json!({
+        "type": "permission",
+        "live_desktop": "once",
+        "accounts": "always",
+        "outcome": "permitted"
+    });
+    assert_eq!(client.next().await["result"]["structuredContent"], given);
+    client.call(3, "permission", both.clone()).await;
+    assert_eq!(client.next().await["result"]["structuredContent"], given);
+
+    // Taken back, one of them is asked for alone.
+    client
+        .call(
+            4,
+            "permission",
+            json!({"live_desktop": "ask", "needed": ["accounts", "live_desktop"]}),
+        )
+        .await;
+    let (_, asked) = client.question().await;
+    let fields = asked["requestedSchema"]["properties"].as_object().unwrap();
+    assert_eq!(fields.len(), 1, "{asked}");
+    controller.end().await;
+}
+
+#[tokio::test]
+async fn a_client_that_cannot_ask_has_a_needed_permission_left_to_the_conversation() {
+    let controller = WatchedController::start();
+    let mut session = AskingSession::start(controller.path.clone(), &controller.standing()).await;
+    let needed = session
+        .call("permission", json!({"needed": ["accounts"]}))
+        .await;
+    assert_eq!(
+        needed["structuredContent"],
+        json!({
+            "type": "permission",
+            "live_desktop": "ask",
+            "accounts": "ask",
+            "outcome": "ask_in_conversation"
+        })
+    );
+    controller.end().await;
+}
+
+#[tokio::test]
+async fn a_call_that_ends_takes_its_question_with_it() {
+    let controller = WatchedController::start();
+    let mut client = QuestionedClient::open(controller.path.clone(), &controller.standing()).await;
+    client.call(2, "query", query_live()).await;
+    let (question, _) = client.question().await;
+    client
+        .send(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}))
+        .await;
+    let withdrawn = client.next().await;
+    assert_eq!(withdrawn["method"], "notifications/cancelled");
+    assert_eq!(withdrawn["params"]["requestId"], question);
+    // An answer that crossed with it gives nothing.
+    client.reply(question, json!({"action": "accept"})).await;
+    client.call(3, "permission", json!({})).await;
+    let stands = client.next().await["result"]["structuredContent"].clone();
+    assert_eq!(stands["live_desktop"], "ask");
+
+    // A Stop does the same for an Act on what was seen while a yes stood.
+    client
+        .call(4, "permission", json!({"live_desktop": "once"}))
+        .await;
+    client.next().await;
+    client.call(5, "observe", observe_live()).await;
+    let seen = client.next().await["result"].clone();
+    client
+        .call(6, "permission", json!({"live_desktop": "ask"}))
+        .await;
+    client.next().await;
+    let touched = controller.live.touched();
+    client
+        .call(
+            7,
+            "act",
+            json!({
+                "observation_id": seen["structuredContent"]["observation"]["id"],
+                "actions": [{"type": "key_chord", "keys": ["Return"]}],
+                "verification": []
+            }),
+        )
+        .await;
+    let (question, _) = client.question().await;
+    client.call(8, "stop", json!({})).await;
+    let messages = [
+        client.next().await,
+        client.next().await,
+        client.next().await,
+    ];
+    assert!(
+        messages
+            .iter()
+            .any(|message| message["params"]["requestId"] == question),
+        "{messages:?}"
+    );
+    let act = messages.iter().find(|message| message["id"] == 7).unwrap();
+    assert_eq!(
+        act["result"]["structuredContent"]["error"]["code"], "cancelled",
+        "{act}"
+    );
+    assert!(messages.iter().any(|message| message["id"] == 8));
+    assert_eq!(controller.live.touched(), touched, "it was worked on");
+    controller.end().await;
+}
+
+#[tokio::test]
+async fn under_2026_07_28_the_question_comes_as_the_result_and_the_call_made_again_is_served() {
+    let controller = WatchedController::start();
+    let mut client = QuestionedClient::connect(controller.path.clone(), &controller.standing());
+
+    let asked = client.modern(1, "query", query_live(), None).await;
+    assert_eq!(asked["resultType"], "input_required", "{asked}");
+    let request = &asked["inputRequests"]["live_desktop"];
+    assert_eq!(request["method"], "elicitation/create");
+    assert!(
+        request["params"]["requestedSchema"]
+            .get("required")
+            .is_none()
+    );
+    // A reply to some other question is no reply to this one.
+    let asked = client
+        .modern(
+            2,
+            "query",
+            query_live(),
+            Some(json!({"accounts": {"action": "accept"}})),
+        )
+        .await;
+    assert_eq!(asked["resultType"], "input_required", "{asked}");
+    for (id, action, words) in [
+        (3, "cancel", "without an answer"),
+        (4, "decline", "said no"),
+    ] {
+        let refused = client
+            .modern(
+                id,
+                "query",
+                query_live(),
+                Some(json!({"live_desktop": {"action": action}})),
+            )
+            .await;
+        assert_eq!(refused["resultType"], "complete");
+        assert!(needs_permission(&refused));
+        let message = &refused["structuredContent"]["error"]["message"];
+        assert!(message.as_str().unwrap().contains(words), "{message}");
+    }
+    let refused = client.modern(5, "query", query_live(), None).await;
+    assert!(needs_permission(&refused), "asked again after a no");
+    assert_eq!(
+        controller.live.touched(),
+        INSPECTED_TO_CONNECT,
+        "it was looked at"
+    );
+
+    let needed = json!({"live_desktop": "ask", "needed": ["live_desktop", "accounts"]});
+    let asked = client.modern(6, "permission", needed.clone(), None).await;
+    assert!(asked["inputRequests"]["live_desktop_and_accounts"].is_object());
+    let given = client
+        .modern(
+            7,
+            "permission",
+            needed,
+            Some(json!({"live_desktop_and_accounts": {"action": "accept"}})),
+        )
+        .await;
+    assert_eq!(
+        given["structuredContent"],
+        json!({
+            "type": "permission",
+            "live_desktop": "once",
+            "accounts": "once",
+            "outcome": "permitted"
+        })
+    );
+    let seen = client.modern(8, "observe", observe_live(), None).await;
+    assert_eq!(seen["content"][1]["type"], "image", "{seen}");
+    controller.end().await;
+}
+
+#[tokio::test]
+async fn a_yes_for_good_the_app_brings_that_cannot_be_kept_is_told_with_the_result() {
+    let controller = WatchedController::start();
+    // A file where the directory would be made.
+    let standing = controller.standing();
+    fs::write(&standing, "").unwrap();
+    let mut client = QuestionedClient::open(controller.path.clone(), &standing).await;
+    client.call(2, "query", query_live()).await;
+    let (question, _) = client.question().await;
+    client
+        .reply(
+            question,
+            json!({"action": "accept", "content": {"always_live_desktop": true}}),
+        )
+        .await;
+    let queried = client.next().await["result"].clone();
+    assert_eq!(queried["structuredContent"]["type"], "queried", "{queried}");
+    let limitation = queried["structuredContent"]["permission_limitation"]
+        .as_str()
+        .unwrap();
+    assert!(limitation.contains(standing.to_str().unwrap()));
+    let text = queried["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("permission_limitation"), "{text}");
+    controller.end().await;
+}
