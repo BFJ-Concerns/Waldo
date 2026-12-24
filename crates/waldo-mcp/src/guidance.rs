@@ -105,6 +105,12 @@ pub(crate) const SKILL_FILES: &[(&str, &str)] = &[
         include_str!("../../../plugins/waldo/skills/desktop-control/references/action-shapes.md"),
     ),
     (
+        "references/asking-permission.md",
+        include_str!(
+            "../../../plugins/waldo/skills/desktop-control/references/asking-permission.md"
+        ),
+    ),
+    (
         "references/clipboard-paste.md",
         include_str!("../../../plugins/waldo/skills/desktop-control/references/clipboard-paste.md"),
     ),
@@ -292,9 +298,15 @@ mod tests {
             r#"then {"type":"existing","desktop_id":"ID"} with the `desktop_id` returned"#,
             "`private` again can start another, empty one",
             "answers only for the desktop queried",
-            "The program's `HOME` is the desktop's own, empty, deleted with it and without the operator's settings or logins: reach their files by full path and save what must last outside it.",
-            "Where your private desktop cannot serve the task — its request fails with the reason, it lacks X11, or the task needs those settings or logins — tell the operator what Waldo reported, and act on the live desktop only on their word, because input there takes over their pointer, keyboard focus and clipboard.",
-            "once a request naming it answers `unknown_desktop`, start another with `private`",
+            "The program's `HOME` is empty, deleted with the desktop, without the operator's settings or logins: reach their files by full path and save what must last outside it.",
+            // The live desktop is the exception, and why.
+            "only where yours cannot serve the task or the operator wants it done there, as input there takes over their pointer, focus and clipboard",
+            // What is the operator's to allow, and how a yes is had.
+            "Before you look at, work on or launch onto the live desktop, or on any desktop use the operator's saved passwords, profile or logins or sign in as them, call `permission` with {}: where it answers `ask`, ask them, for this once or always, and record their answer.",
+            "Their own request for work on the live desktop is already a yes for this once: record it.",
+            "On a no, or with nobody to answer, leave those things alone and say what you could not do.",
+            // A private desktop that ended is replaced by another.
+            "Once a request naming your desktop answers `unknown_desktop`, it has ended with all launched in it: start another with `private`",
             "redo the lost work there, not on the live desktop",
         ] {
             assert!(SERVER_INSTRUCTIONS.contains(held), "missing: {held}");
