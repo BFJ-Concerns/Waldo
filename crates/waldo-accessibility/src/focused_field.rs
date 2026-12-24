@@ -27,6 +27,21 @@ pub(crate) struct FieldPlace {
     pub text: Result<String, &'static str>,
 }
 
+impl FieldPlace {
+    /// How many characters the field holds once `inserted` of them replace
+    /// the selection, or `None` past what AT-SPI can count.
+    pub(crate) fn characters_after(&self, inserted: usize) -> Option<i32> {
+        i32::try_from(inserted)
+            .ok()?
+            .checked_add(self.characters - (self.end - self.start))
+    }
+
+    /// Whether the field holds more than is read of it whole.
+    pub(crate) fn is_long(&self) -> bool {
+        usize::try_from(self.characters).is_ok_and(|characters| characters > MAX_TEXT_CHARACTERS)
+    }
+}
+
 /// Why the place of an entry into the focused field was not read.
 pub(crate) enum PlaceUnread {
     /// Focus was seen to have left the field, or its window.
@@ -176,6 +191,26 @@ async fn read_whole_text(proxy: &Proxy<'_>, length: i32) -> Result<String, &'sta
         return Err("the focused field holds more than 512 characters");
     }
     read_range(proxy, 0, length).await
+}
+
+/// Whether the field now holds `characters` characters, with `text` at
+/// `start`: what an edit leaves in a field too long to read whole. The length
+/// is asked first, so a long text is read only once it can be there.
+pub(crate) async fn holds_at(
+    field: &Proxy<'_>,
+    start: i32,
+    text: &str,
+    characters: i32,
+) -> Result<bool, &'static str> {
+    let count: i32 = field
+        .get_property("CharacterCount")
+        .await
+        .map_err(|_| UNREADABLE)?;
+    if count != characters {
+        return Ok(false);
+    }
+    let end = start + text.chars().count() as i32;
+    Ok(read_range(field, start, end).await? == text)
 }
 
 /// The characters from `start` to `end` of a Text proxy.
