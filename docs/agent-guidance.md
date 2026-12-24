@@ -319,8 +319,8 @@ needs to know this:
   ordinary.
   `accessibility_available` says whether the elements were read, and
   `accessibility_limitation` what is missing and why; where it says the
-  window has more elements than are listed, an element missing from the list
-  is not thereby absent. Where the limitation says the application's coordinates
+  window has more elements than are listed, or that its page lists none, an
+  element missing from the list is not thereby absent. Where the limitation says the application's coordinates
   could not be anchored to the window's place on the screen, as is usual
   for a tiled window, the elements below the window carry no bounds while
   their handles, names, states and actions still hold. The agent finds

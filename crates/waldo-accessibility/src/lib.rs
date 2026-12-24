@@ -109,8 +109,9 @@ pub struct AccessibilitySnapshot {
 pub enum TreeCoverage {
     /// Every node of the window's tree was read.
     Whole,
-    /// The window has more elements than `nodes` holds: an element absent
-    /// from the nodes may still exist, and focus beyond them is unknown.
+    /// The window has more elements than `nodes` holds, or a browser may not
+    /// have finished listing them: an element absent from the nodes may still
+    /// exist, and focus beyond them is unknown.
     CutShort,
     /// No tree was shown to be the window's, so the snapshot holds no
     /// elements and says nothing of what the window contains.
@@ -855,7 +856,7 @@ fn take_snapshot(
         .unwrap_or_else(|| "accessible application".into());
     check()?;
     let (listed, dropped) = most_useful(visited);
-    let complete = left_out.nothing() && !dropped;
+    let complete = left_out.nothing() && !dropped && !page_missing;
     if dropped || left_out.showing {
         limitations.push(SHOWING_LEFT_OUT_LIMITATION.to_owned());
     } else if left_out.hidden {
@@ -3089,6 +3090,8 @@ mod tests {
         assert!(started.elapsed() >= super::PAGE_DEADLINE);
         assert_eq!(names(&snapshot), ["Page", "Page button"]);
         assert_eq!(snapshot.limitations, [super::NO_PAGE_LIMITATION]);
+        // An element of the page is not shown to be absent.
+        assert_eq!(snapshot.coverage, TreeCoverage::CutShort);
     }
 
     #[test]
