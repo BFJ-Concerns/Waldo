@@ -81,10 +81,14 @@ the authority on every action and predicate variant.
 ### Other MCP clients
 
 An MCP client without a Waldo plugin connects by launching `waldo-mcp`, with
-no arguments, as a stdio server. It reaches the controller on the socket
-`WALDO_SOCKET_PATH` names, or the default one (see
-[Configuration](configuration.md)), and the client's own approval policy
-governs each tool call.
+no arguments, as a stdio server. `./install-local` prints the settings to give
+it, and [Connecting another agent](../README.md#connecting-another-agent) goes
+through them. The server reaches the controller on the socket
+`WALDO_SOCKET_PATH` names, or the default one under `XDG_RUNTIME_DIR` (see
+[Configuration](configuration.md)). A client that passes a server little of
+its own environment must be given one of the two, or the server exits as it
+starts, with the reason on standard error.
+The client's own approval policy governs each tool call.
 
 The server speaks MCP 2026-07-28 and, beside it, the earlier revisions
 2024-11-05, 2025-06-18 and 2025-11-25. It does not speak 2025-03-26, which
@@ -910,8 +914,9 @@ reports which backends are available and, for each unavailable one, its
   the live desktop are not supported.
 - Niri is the only supported compositor. The installer installs and proves
   the plugin in each of Claude Code, the Codex CLI and the Antigravity CLI
-  that is on `PATH`, needs at least one, and fails if any of their proofs
-  fails. The environment file lists each supported agent after a successful
+  that is on `PATH`, and fails if any of their proofs fails. With none
+  there it proves the MCP server itself, and you connect and try your own
+  agent. The environment file lists each supported agent after a successful
   installation. A failed proof records the installation as unavailable and
   names the failed stage.
 - Waldo is a development tool for your own machine, not for a shared

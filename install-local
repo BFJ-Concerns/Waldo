@@ -140,7 +140,8 @@ check_plugin_home() {
 }
 
 # The supported agents, by command and by name. Each one whose command is on
-# PATH is installed and proved alike, and the installation needs at least one.
+# PATH is installed and proved alike. Where none is, the installer proves the
+# MCP server itself, and the person connects their own agent to it.
 supported_agents=(claude codex agy)
 declare -A agent_names=([claude]="Claude Code" [codex]="Codex CLI" [agy]="Antigravity CLI")
 
@@ -158,10 +159,6 @@ require_commands() {
             present_agents+=("$command")
         fi
     done
-    if ((${#present_agents[@]} == 0)); then
-        printf 'Waldo installation requires a supported agent on PATH: claude (Claude Code), codex (Codex CLI) or agy (Antigravity CLI).\n' >&2
-        return 1
-    fi
 }
 
 # Each present agent's shared marketplace manifest is read before anything is
@@ -480,12 +477,12 @@ wait_for_controller() {
     return 1
 }
 
-# The desktop the agents' proofs look at: a private one, started for the
-# proofs and ended after them. An agent needs the person's permission before
-# it looks at their own desktop, and a proof turn has nobody in it to ask.
+# The desktop the proofs look at: a private one, started for them and ended
+# after them. An agent needs the person's permission before it looks at their
+# own desktop, and a proof has nobody in it to ask.
 #
 # A machine that lacks what a private desktop needs still gets Waldo, whose
-# live desktop is then all it serves; no agent's turn runs there, and
+# live desktop is then all it serves; nothing is looked at there, and
 # proof_desktop_missing says why. Where the controller says it can run one and
 # it does not start, the installation fails.
 start_proof_desktop() {
@@ -502,7 +499,7 @@ start_proof_desktop() {
     # Kept before anything is asked of the desktop, so that one which starts
     # and then fails is ended too.
     proof_desktop_id="$(jq -er 'select(.type == "desktop_started") | .result.desktop_id | strings' "$reply")" || {
-        printf 'The private desktop to prove the agents on did not start: %s\n' \
+        printf 'The private desktop to prove Waldo on did not start: %s\n' \
             "$(jq -r '.error.message // empty' "$reply" 2>/dev/null)" >&2
         return 1
     }
@@ -511,7 +508,7 @@ start_proof_desktop() {
         .type == "queried" and .result.desktop_id == $id
         and any(.result.desktops[]?; .id == $id and .kind == "private")
     ' "$reply" >/dev/null || {
-        printf 'The private desktop %s to prove the agents on did not answer a query: %s\n' "$proof_desktop_id" \
+        printf 'The private desktop %s to prove Waldo on did not answer a query: %s\n' "$proof_desktop_id" \
             "$(jq -r '.error.message // empty' "$reply" 2>/dev/null)" >&2
         return 1
     }
@@ -528,6 +525,167 @@ end_proof_desktop() {
             "$(jq -r '.error.message // .result.cleanup_limitation // empty' <<<"$reply" 2>/dev/null)" >&2
         return 1
     }
+}
+
+# What an MCP client is given to connect to this installation: the server's
+# path, and every value the server would otherwise take from its environment.
+# Clients differ in how much of their own environment they pass to a server,
+# and without XDG_RUNTIME_DIR it exits, unable to name the default socket.
+server_environment=(XDG_RUNTIME_DIR XDG_CONFIG_HOME "${runtime_settings[@]}")
+connection_settings() {
+    jq -n --arg command "$mcp_bin" --args '
+        {mcpServers: {waldo: {
+            command: $command,
+            env: ($ENV | with_entries(select(.key as $key | $ARGS.positional | index($key) != null)))
+        }}}
+    ' "${server_environment[@]}"
+}
+
+# Where no supported agent is present, the installer is the MCP client. It
+# starts the server with the command and environment it then tells the person
+# to give their own agent, plus only the HOME and PATH that any client passes,
+# and judges the server's own answers. With a private desktop it has a picture
+# delivered; without one, a Stop still shows that the server reaches the
+# controller, and looks at nothing. Nothing leaves this machine.
+server_proof_deadline=60
+
+# The server drops what it has not answered when its input closes, so each
+# request waits here for the answer before it. The transcript's last line may
+# be half written, which jq refuses, so an unreadable one is read again.
+server_answer() {
+    local transcript="$1" deadline="$2" id="$3" ended
+    while ((SECONDS < deadline)); do
+        ended=false
+        if [[ -e "$transcript.ended" ]]; then
+            ended=true
+        fi
+        if jq -ces --argjson id "$id" 'map(select(.id == $id)) | select(length > 0) | .[0]' \
+            "$transcript" 2>/dev/null; then
+            return 0
+        fi
+        if [[ "$ended" == true ]]; then
+            return 1
+        fi
+        sleep 0.1
+    done
+    return 1
+}
+
+server_tool_call() {
+    jq -cn --argjson id "$1" --arg name "$2" --argjson arguments "$3" \
+        '{jsonrpc: "2.0", id: $id, method: "tools/call", params: {name: $name, arguments: $arguments}}'
+}
+
+server_requests() {
+    local transcript="$1" desktop_id="$2" deadline=$((SECONDS + server_proof_deadline))
+    local answer arguments
+    printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"waldo-installer","version":"1"}}}'
+    server_answer "$transcript" "$deadline" 1 >/dev/null || return 0
+    printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+    if [[ -z "$desktop_id" ]]; then
+        server_tool_call 2 stop '{}'
+        server_answer "$transcript" "$deadline" 2 >/dev/null || true
+        return 0
+    fi
+    arguments="$(jq -cn --arg id "$desktop_id" \
+        '{include_windows: false, desktop: {type: "existing", desktop_id: $id}}')" || return 0
+    server_tool_call 2 query "$arguments"
+    answer="$(server_answer "$transcript" "$deadline" 2)" || return 0
+    arguments="$(jq -ce --arg id "$desktop_id" '
+        .result.structuredContent.result.outputs[0].id | strings
+        | {source: {type: "output", output_id: .}, include_accessibility: false,
+           desktop: {type: "existing", desktop_id: $id}}
+    ' <<<"$answer")" || return 0
+    server_tool_call 3 observe "$arguments"
+    server_answer "$transcript" "$deadline" 3 >/dev/null || true
+}
+
+summarise_server_session() {
+    local transcript="$1" desktop_id="$2"
+    jq -s --arg desktop_id "$desktop_id" '
+        def answer($id): [.[] | select(.id == $id) | .result | objects] | .[0];
+        {
+            initialized: (answer(1).protocolVersion | type == "string"),
+            controller_answered: (answer(2)
+                | .isError != true
+                and (.structuredContent.type == "queried" or .structuredContent.type == "stopped")),
+            image_results: ([answer(3)
+                | objects
+                | select(.isError != true
+                    and any(.content[]?;
+                        .type == "image"
+                        and (.data | type == "string")
+                        and (.data | length > 0))
+                    and .structuredContent.observation.desktop_id == $desktop_id
+                    and .structuredContent.observation.image.delivered_as_content == true)] | length)
+        }' "$transcript"
+}
+
+server_session_proves() {
+    jq -e --arg desktop_id "$2" '
+        .initialized and .controller_answered
+        and (if $desktop_id == "" then true else .image_results == 1 end)
+    ' <<<"$1" >/dev/null
+}
+
+# Sets server_summary, and server_diagnostic on failure.
+prove_server() {
+    local desktop_id="$1" transcript="$proof_dir/server.jsonl" name reason
+    local -a environment=("HOME=$HOME" "PATH=$PATH")
+    server_summary="null"
+    server_diagnostic=""
+    for name in "${server_environment[@]}"; do
+        if [[ -v "$name" ]]; then
+            environment+=("$name=${!name}")
+        fi
+    done
+    : >"$transcript"
+    server_requests "$transcript" "$desktop_id" | {
+        timeout --kill-after=5s "$((server_proof_deadline + 10))" \
+            env -i "${environment[@]}" "$mcp_bin" >"$transcript" || true
+        : >"$transcript.ended"
+    } || true
+    server_summary="$(summarise_server_session "$transcript" "$desktop_id")" || {
+        server_summary="null"
+        server_diagnostic="its answers could not be read"
+        return 1
+    }
+    server_session_proves "$server_summary" "$desktop_id" && return 0
+    reason="$(jq -rs '
+        [.[] | .error.message // (.result | select(.isError == true) | .structuredContent
+            | .error.message // .presentation_error.message // .result.cleanup_limitation) | strings]
+        | last // empty
+    ' "$transcript")" || reason=""
+    server_diagnostic="${reason:-it stopped or did not answer in time}: $(jq -c . <<<"$server_summary")"
+    return 1
+}
+
+# What a person does in an agent the installer does not set up itself. The
+# agent runs the waldo command from its own shell, which has nothing the
+# server alone was given.
+print_connection() {
+    local settings trial step=2
+    settings="$(connection_settings)" || return 1
+    if [[ -z "$proof_desktop_missing" ]]; then
+        trial="Use Waldo to open a calculator on a private desktop, work out 17 × 23 with its buttons, and tell me what it shows."
+    else
+        trial="Use Waldo to look at my own desktop, and tell me what is open there."
+    fi
+    printf '\nTo connect another agent that speaks MCP:\n\n'
+    printf '1. Add Waldo to its MCP servers. Many agents take this as it stands:\n\n%s\n\n' "$settings"
+    printf '   If yours asks for the details instead, Waldo is a local (stdio) server\n'
+    printf '   with that command, no arguments and those environment variables.\n'
+    printf '2. If it loads skills, link this directory into its skills directory, which\n   you may have to create first:\n     %s\n' \
+        "$plugin_home/skills/desktop-control"
+    if [[ ! "$(command -v waldo || true)" -ef "$waldo_bin" ]]; then
+        printf '%s. Put %s on the PATH your agent runs with. It opens\n   applications with the waldo command there.\n' "$((++step))" "$bin_dir"
+    fi
+    if [[ -v WALDO_SOCKET_PATH ]]; then
+        printf '%s. Start your agent with this in its environment too, for the waldo command:\n     WALDO_SOCKET_PATH=%q\n' "$((++step))" "$WALDO_SOCKET_PATH"
+    fi
+    printf '%s. Start a new session in it, and ask:\n     %s\n' "$((++step))" "$trial"
+    printf '\nThe pictures Waldo takes go to the service your agent uses.\n'
+    printf '"Connecting another agent" in README.md says what to do if it does not work.\n'
 }
 
 # The proof turn: one real headless turn of the agent with the plugin loaded,
@@ -1021,6 +1179,10 @@ No agent looks at your own desktop. The installation fails if any of those
 proofs fails. On a machine that cannot run private desktops it installs without
 the proofs and says so.
 
+With none of those agents on PATH it checks Waldo's MCP server itself, on an
+empty private desktop, and sends nothing to anyone. It ends by saying how to
+connect any other agent that speaks MCP.
+
 It takes no arguments. Settings are environment variables, listed in
 docs/configuration.md under "Installer settings"; WALDO_INSTALL_ROOT
 rehearses an installation in a disposable directory.
@@ -1081,6 +1243,7 @@ fi
 controller_pid=""
 proof_desktop_id=""
 proof_desktop_missing=""
+server_summary="null"
 auth_links=()
 proof_dir=""
 query_output=""
@@ -1323,6 +1486,14 @@ if ((${#failed_agents[@]} > 0)); then
     exit 1
 fi
 
+if ((${#present_agents[@]} == 0)); then
+    failure_stage="proof of the MCP server"
+    if ! prove_server "$proof_desktop_id"; then
+        printf "Waldo's MCP server did not pass its check: %s\n" "$server_diagnostic" >&2
+        exit 1
+    fi
+fi
+
 failure_stage="end of the private desktop for the proofs"
 end_proof_desktop
 
@@ -1345,16 +1516,19 @@ jq \
     --arg mcp_binary "$mcp_bin" \
     --arg mcp_binary_sha256 "$mcp_binary_sha256" \
     --argjson agents "$agent_records" \
+    --argjson server_proof "$server_summary" \
     --arg proof_desktop_missing "$proof_desktop_missing" \
-    '($proof_desktop_missing == "") as $proved | {
+    '($proof_desktop_missing == "") as $proved
+    | ($proved and $server_proof == null) as $agents_proved | {
         recorded_at: $recorded_at,
         installation: {
             available: true,
             mode: $mode,
             source_commit: $source_commit,
             source_tree_clean: $source_tree_clean,
-            plugin_loaded: $proved,
-            mcp_image_delivery: $proved,
+            plugin_loaded: $agents_proved,
+            mcp_image_delivery: $agents_proved,
+            server_proof: $server_proof,
             proof_limitation: (if $proved then null else $proof_desktop_missing end),
             plugin_home: $plugin_home,
             mcp_binary: {path: $mcp_binary, sha256: $mcp_binary_sha256},
@@ -1377,7 +1551,15 @@ install -m 0600 "$profile_tmp" "$profile_file"
 rm -f -- "$profile_tmp"
 
 installation_succeeded=true
-if [[ -z "$proof_desktop_missing" ]]; then
+if ((${#present_agents[@]} == 0)); then
+    printf 'Installed Waldo, and recorded %s\n' "$profile_file"
+    if [[ -z "$proof_desktop_missing" ]]; then
+        printf 'Its MCP server works: it returned a picture of a private desktop. No agent has tried it yet.\n'
+    else
+        printf 'Its MCP server answers, but no agent has tried it yet and no picture was taken: that needs a private desktop, and this machine cannot run one (%s). An agent asks you before it uses your own desktop.\n' \
+            "$proof_desktop_missing"
+    fi
+elif [[ -z "$proof_desktop_missing" ]]; then
     printf 'Installed Waldo, proved plugin loading and first in-turn MCP image delivery in %s, and recorded %s\n' \
         "$(joined_names "${proved_agents[@]}")" "$profile_file"
 else
@@ -1392,4 +1574,5 @@ if [[ "$install_mode" == canonical ]]; then
         printf ' --socket %q' "$WALDO_SOCKET_PATH"
     fi
     printf ' --desktop live query\n'
+    print_connection
 fi

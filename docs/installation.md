@@ -21,9 +21,9 @@ purpose. No agent looks at your own desktop, because an agent needs
 
 The installer:
 
-1. checks that at least one supported agent is on `PATH` — `claude`
-   (Claude Code), `codex` (the Codex CLI) or `agy` (the Antigravity CLI) —
-   and that each present agent's marketplace manifest, where it has one, is
+1. looks on `PATH` for the supported agents — `claude`
+   (Claude Code), `codex` (the Codex CLI) and `agy` (the Antigravity CLI) —
+   and checks that each present agent's marketplace manifest, where it has one, is
    a readable JSON manifest with a valid name. New and existing marketplace
    names must consist of one or more ASCII letters, digits, underscores or
    hyphens;
@@ -40,7 +40,12 @@ The installer:
 
 Every agent on `PATH` is installed and proved, even after another has
 failed, and the installation fails if any of them fails, naming each one
-and what went wrong.
+and what went wrong. With none on `PATH`, the installer
+[proves the MCP server itself](#without-a-supported-agent) in step 5.
+
+A canonical installation ends by printing how to
+[connect any other agent](../README.md#connecting-another-agent) that speaks
+MCP, whether or not a supported one is present.
 
 Where the machine lacks something a private desktop needs, such as Xvfb, the
 installer still installs Waldo and the plugin, but no agent is asked to try
@@ -58,8 +63,8 @@ source revision and working-tree status to have been obtained. Once
 building has begun, a failure at any later step, a failed proof or a failed
 metadata probe included, replaces the file with one that records the
 installation as unavailable and names the step that failed; that file holds
-no agent records. A refusal before building — an argument, no supported
-agent on `PATH`, no Niri session, an unsuitable setting or an unreadable
+no agent records. A refusal before building — an argument, a missing
+command, no Niri session, an unsuitable setting or an unreadable
 marketplace manifest — leaves the file as it was.
 
 ## The proof turn
@@ -79,8 +84,8 @@ installer reports its exit status.
 The profile records the live desktop's outputs and keyboard layout as
 environment facts, from the installer's own `waldo query`, which takes no
 picture. It marks as available the Niri IPC capability that query exercises
-and, where the proofs ran, the private desktop they ran on. Other capabilities that Query reports as available on the live desktop are
-marked as unexercised. Capabilities that Query reports as unavailable keep
+and, where the proofs ran, the private desktop they ran on. Other
+capabilities that Query reports as available on the live desktop are marked as unexercised. Capabilities that Query reports as unavailable keep
 the limitation Query returned. Use Query to see what the controller
 currently offers.
 
@@ -95,6 +100,35 @@ on exit.
 Run `./install-local` again to upgrade after pulling new changes.
 Marketplace updates preserve other plugins' entries and replace the manifest
 atomically.
+
+## Without a supported agent
+
+Where none of the three is on `PATH`, the installer connects to `waldo-mcp`
+as an MCP client. It starts the server with the command and environment
+variables it then prints for your own agent, and passes nothing else but
+`HOME` and `PATH`. So the check covers the connection you are about to set
+up, up to your agent itself. It sends nothing to anyone.
+
+The installer has the server Query the empty private desktop it started for
+the purpose and Observe that desktop's output. The installation fails unless
+the server returns a picture of that desktop.
+
+Where the machine lacks something a private desktop needs, such as Xvfb, the
+installer takes no picture. It has the server answer a Stop, which shows that
+the server reaches the controller, and names what is missing. Where the
+controller says it can run a private desktop and it does not start, the
+installation fails with the controller's reason.
+
+The environment file then has `plugin_loaded` and `mcp_image_delivery` false,
+since no agent has loaded the plugin or been given a picture. It holds the
+result of the check under `installation.server_proof`, and what was missing,
+if anything, in `proof_limitation`. Where a supported agent is present,
+`server_proof` is null.
+
+No check shows that your agent passes a tool's pictures to its model. The
+request the installer suggests for your first session does. If the agent
+cannot see the picture, one of two settings may help:
+[Connecting another agent](../README.md#connecting-another-agent) names them.
 
 ## Supported agents
 

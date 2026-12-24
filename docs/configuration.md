@@ -96,7 +96,8 @@ proof clients regardless of the caller's `PATH`.
 
 The installed service and MCP server use the configuration home and runtime
 environment overrides from the installation. A new agent session loads that
-configuration from the installed plugin. For command-line diagnostics, use
+configuration from the installed plugin, and any other agent from the
+settings the installer prints for it. For command-line diagnostics, use
 the command the installer prints. If you use `waldo` directly, put the
 installed binary on `PATH` and use the same configuration home and socket.
 Settings in that configuration home's `waldo/settings` apply to all three

@@ -77,7 +77,7 @@ def image_block(data="UklGRg=="):
     return {"type": "image", "source": {"type": "base64", "media_type": "image/webp", "data": data}}
 
 
-# The private desktop the installer starts for the agents' proofs, and the
+# The private desktop the installer starts for its proofs, and the
 # person's own, which no agent's turn may look at.
 PROOF_DESKTOP_ID = "rampant-badger"
 LIVE_DESKTOP_ID = "calm-heron"
@@ -263,6 +263,54 @@ else:
 '''
 
 
+# The MCP server as the entry point drives it where no supported agent is
+# present. It keeps the environment it was given, logs each tool call to the
+# entry's calls, and serves a tool only once the handshake is complete. It
+# reads nothing else from its environment, since the installer passes it only
+# what a client would. PROBE is the rehearsal's failure: mcp-dies ends it at
+# its first request, mcp-refuses fails Observe or Stop, and mcp-elsewhere
+# observes another desktop.
+MCP_STUB = '''#!/usr/bin/env python3
+import json, os, pathlib, sys
+entry = pathlib.Path(ENTRY)
+(entry / "mcp-environment").write_text(json.dumps(dict(os.environ)))
+ready = False
+for line in sys.stdin:
+    request = json.loads(line)
+    if PROBE == "mcp-dies":
+        sys.exit(1)
+    if request["method"] == "notifications/initialized":
+        ready = True
+        continue
+    if request["method"] == "initialize":
+        result = {"protocolVersion": request["params"]["protocolVersion"]}
+    else:
+        assert ready and request["method"] == "tools/call"
+        tool, arguments = request["params"]["name"], request["params"]["arguments"]
+        with open(entry / "calls", "a") as log:
+            print("mcp " + tool, file=log)
+        content = []
+        if tool != "stop":
+            assert arguments["desktop"] == {"type": "existing", "desktop_id": DESKTOP}
+        if PROBE == "mcp-refuses" and tool != "query":
+            structured = {"type": "error", "error": {"message": "the desktop backend failed"}}
+        elif tool == "stop":
+            structured = {"type": "stopped", "result": {"released_sessions": []}}
+        elif tool == "query":
+            structured = {"type": "queried", "result": {"desktop_id": DESKTOP, "outputs": [{"id": "winit"}]}}
+        else:
+            assert arguments["source"] == {"type": "output", "output_id": "winit"}
+            content = [{"type": "image", "mimeType": "image/webp", "data": "UklGRg=="}]
+            structured = {"type": "observed", "observation": {
+                "desktop_id": "quiet-otter" if PROBE == "mcp-elsewhere" else DESKTOP,
+                "image": {"delivered_as_content": True}}}
+        result = {"content": content, "structuredContent": structured}
+        if structured["type"] == "error":
+            result["isError"] = True
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+'''
+
+
 class InstallerTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix="waldo-installer-case-")
@@ -374,11 +422,8 @@ class InstallerTests(unittest.TestCase):
             'sys.exit(result.returncode)\n')
         installer.chmod(0o755)
         mcp = root / "mcp"
-        mcp.write_text(
-            '#!/usr/bin/env python3\nimport json, os, pathlib\n'
-            'environment = {name: value for name, value in os.environ.items() if '
-            'name.startswith("WALDO_") or name == "XDG_CONFIG_HOME"}\n'
-            '(pathlib.Path(os.environ["ENTRY"]) / "mcp-environment").write_text(json.dumps(environment))\n')
+        mcp.write_text(MCP_STUB.replace("ENTRY", repr(str(root))).replace("PROBE", repr(failure))
+                       .replace("DESKTOP", repr(PROOF_DESKTOP_ID)))
         mcp.chmod(0o755)
         real_timeout = shlex.quote(shutil.which("timeout"))
         scripts = {
@@ -769,12 +814,93 @@ class InstallerTests(unittest.TestCase):
                 self.assertFalse(install_root.exists())
                 shutil.rmtree(self.root / "entry")
 
-    def test_an_installation_with_no_supported_agent_stops_before_anything_is_built(self):
+    def test_with_no_supported_agent_the_mcp_server_itself_is_proved(self):
         result, profile, install_root = self.rehearsal_entry(agents=())
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("requires a supported agent on PATH", result.stderr)
-        self.assertIsNone(profile)
-        self.assertFalse(install_root.exists())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), ["waldo start", "mcp query", "mcp observe", "waldo end"])
+        self.assertIn("returned a picture of a private desktop", result.stdout)
+        self.assertIn("No agent has tried it yet", result.stdout)
+        # The rehearsal's controller has gone, so there is nothing to connect to.
+        self.assertNotIn("mcpServers", result.stdout)
+        installation = profile["installation"]
+        self.assertTrue(installation["available"])
+        self.assertFalse(installation["plugin_loaded"] or installation["mcp_image_delivery"])
+        self.assertEqual(installation["server_proof"], {
+            "initialized": True, "controller_answered": True, "image_results": 1})
+        self.assertIsNone(installation["proof_limitation"])
+        self.assertEqual(installation["agents"], {name: {"present": False} for name in ("claude", "codex", "agy")})
+        self.assertEqual({name for name, entry in profile["capabilities"].items() if entry["available"]},
+                         {"niri_ipc", "private_desktop"})
+        self.assertFalse((self.root / "entry/runtime").exists())
+
+    def test_the_connection_it_prints_is_the_one_it_proved(self):
+        config = self.root / "custom config"
+        cargo = self.root / "custom binaries"
+        plugin = self.root / "custom plugin"
+        result, _, _ = self.rehearsal_entry(agents=(), canonical=True, settings={
+            "XDG_CONFIG_HOME": str(config), "WALDO_CARGO_INSTALL_ROOT": str(cargo),
+            "WALDO_PLUGIN_HOME": str(plugin), "WALDO_MODEL_IMAGE_MAX_EDGE": "800"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        printed = result.stdout
+        server = json.loads(printed[printed.index("\n{\n"):printed.index("\n}\n") + 3])["mcpServers"]["waldo"]
+        self.assertEqual(server, {"command": str(cargo / "bin/waldo-mcp"), "env": {
+            "XDG_RUNTIME_DIR": self.env["XDG_RUNTIME_DIR"], "XDG_CONFIG_HOME": str(config),
+            "WALDO_SOCKET_PATH": str(self.root / "entry/runtime/waldo/controller.sock"),
+            "WALDO_MODEL_IMAGE_MAX_EDGE": "800"}})
+        # An agent may pass on nothing of its own environment but these two.
+        given = json.loads((self.root / "entry/mcp-environment").read_text())
+        given.pop("LC_CTYPE", None)  # Python's own, where no locale is set.
+        self.assertEqual(given, server["env"] | {
+            "HOME": self.env["HOME"], "PATH": str(self.root / "entry/commands")})
+        skill = plugin / "skills/desktop-control"
+        self.assertTrue((skill / "SKILL.md").is_file())
+        self.assertIn(str(skill), printed)
+        self.assertIn(f"3. Put {cargo / 'bin'} on the PATH", printed)
+        # The agent's own shell runs the waldo command, and lacks what only
+        # the server was given.
+        self.assertIn(f"     WALDO_SOCKET_PATH={server['env']['WALDO_SOCKET_PATH']}\n5. Start a new session", printed)
+
+    def test_the_connection_steps_leave_out_what_the_agent_already_has(self):
+        printed = self.successful_steps(
+            'resolve_installation\nproof_desktop_missing=""\ninstall -D /dev/null "$waldo_bin"\n'
+            'chmod +x "$waldo_bin"\nPATH="$bin_dir:$PATH"\nprint_connection')
+        self.assertNotIn("on the PATH", printed)
+        self.assertNotIn("WALDO_SOCKET_PATH", printed)
+        self.assertIn("3. Start a new session", printed)
+
+    def test_the_connection_is_printed_beside_a_proved_agent(self):
+        result, profile, _ = self.rehearsal_entry(agents=("codex",), canonical=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('"mcpServers"', result.stdout)
+        self.assertIsNone(profile["installation"]["server_proof"])
+        self.assertNotIn("mcp query", self.calls())
+
+    def test_a_server_proof_without_a_private_desktop_looks_at_nothing(self):
+        result, profile, _ = self.rehearsal_entry(failure="private-missing", agents=())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), ["mcp stop"])
+        self.assertIn("Xvfb is not on PATH", result.stdout)
+        self.assertNotIn("returned a picture", result.stdout)
+        self.assertEqual(profile["installation"]["server_proof"], {
+            "initialized": True, "controller_answered": True, "image_results": 0})
+        self.assertEqual(profile["installation"]["proof_limitation"], "Xvfb is not on PATH")
+
+    def test_a_server_that_fails_its_proof_fails_the_installation(self):
+        for probe, stage, diagnostic, ended in (
+                ("mcp-dies", "proof of the MCP server", "stopped or did not answer", True),
+                ("mcp-refuses", "proof of the MCP server", "the desktop backend failed", True),
+                ("mcp-elsewhere", "proof of the MCP server", '"image_results":0', True),
+                ("private-start", "private desktop for the proofs", "the compositor exited", False),
+                ("private-query", "private desktop for the proofs", "the compositor exited", True),
+                ("private-end", "end of the private desktop for the proofs", "a process is left", True)):
+            with self.subTest(probe=probe):
+                result, profile, _ = self.rehearsal_entry(failure=probe, agents=())
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertFalse(profile["installation"]["available"])
+                self.assertIn(stage, profile["installation"]["diagnostic"])
+                self.assertEqual(self.calls().count("waldo end"), int(ended))
+                shutil.rmtree(self.root / "entry")
 
     def test_paths_every_binding_must_agree_on_are_made_absolute_or_refused(self):
         relative_socket = self.steps("resolve_installation", WALDO_SOCKET_PATH="relative/controller.sock")
@@ -839,7 +965,7 @@ class InstallerTests(unittest.TestCase):
         summary_text, verdict = output.rsplit("\n", 2)[:2]
         return json.loads(summary_text), verdict == "proves"
 
-    def test_required_commands_take_any_supported_agent_and_list_those_present(self):
+    def test_required_commands_list_the_supported_agents_present_and_need_none(self):
         required = ("cargo", "git", "jq", "realpath", "rsync", "sha256sum", "systemctl", "timeout")
         for agents in (("claude",), ("codex",), ("agy",), ("claude", "codex", "agy")):
             with self.subTest(agents=agents):
@@ -848,9 +974,8 @@ class InstallerTests(unittest.TestCase):
                     f'PATH={shlex.quote(stubs)} require_commands\nprintf "%s\\n" "${{present_agents[@]}}"')
                 self.assertEqual(present.split(), list(agents))
         none = self.stub_commands("none", *required)
-        without_agent = self.steps(f"PATH={shlex.quote(none)} require_commands")
-        self.assertNotEqual(without_agent.returncode, 0)
-        self.assertIn("requires a supported agent on PATH", without_agent.stderr)
+        self.assertEqual(self.successful_steps(
+            f'PATH={shlex.quote(none)} require_commands\nprintf "%s" "${{#present_agents[@]}}"'), "0")
 
     def test_binary_root_and_service_use_the_same_destination(self):
         destination = self.root / 'cargo root % $place'
