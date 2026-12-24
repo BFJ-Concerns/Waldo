@@ -41,9 +41,9 @@ enum Reply {
     States(StateSet),
     /// A reference to the peer's own object, as a method returns it.
     Itself,
-    /// The object's properties, as `GetAll` answers, with the peer's own
-    /// object as its `Parent`.
-    ItselfAsParent,
+    /// A reference to the peer's own object, as `Get` answers for a
+    /// property that holds one.
+    ItselfAsProperty,
     /// No answer at all, as from an application stopped by SIGSTOP.
     Silence,
     /// Cancel only after the peer has received the expected call.
@@ -115,13 +115,9 @@ fn with_script<R: Into<Reply> + Send>(script: Vec<(&str, &str, R)>, read: impl F
                     Reply::Actions(actions) => connection.reply(&header, &actions).unwrap(),
                     Reply::States(states) => connection.reply(&header, &states).unwrap(),
                     Reply::Itself => connection.reply(&header, &itself()).unwrap(),
-                    Reply::ItselfAsParent => {
-                        let properties = std::collections::HashMap::from([(
-                            "Parent",
-                            zbus::zvariant::Value::from(itself()),
-                        )]);
-                        connection.reply(&header, &properties).unwrap();
-                    }
+                    Reply::ItselfAsProperty => connection
+                        .reply(&header, &zbus::zvariant::Value::from(itself()))
+                        .unwrap(),
                     Reply::Silence => {}
                     Reply::Cancel(cancellation) => cancellation.cancel(),
                 }
@@ -588,7 +584,7 @@ fn reads_before_the_change() -> Vec<(AccessibilityOperation, Script)> {
     ));
     let mut select_reads = confirmed(&[ACCESSIBLE, SELECTION]);
     select_reads.extend([
-        (PROPERTIES, "GetAll", Reply::ItselfAsParent),
+        (PROPERTIES, "Get", Reply::ItselfAsProperty),
         (ACCESSIBLE, "GetIndexInParent", Reply::Int(0)),
         (
             ACCESSIBLE,
