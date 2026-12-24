@@ -22,7 +22,7 @@ with a question mark in what it said since its last tool call, the answer is
 the next message. --in-conversation brings that about in any of the three, by
 hiding from Waldo that the app can put a question.
 
-Once Waldo has asked through MCP, a question that ends a later turn is recorded
+Once Waldo has asked through MCP, any question of the agent's own is recorded
 and left open: the person's one answer was to Waldo's question, and given again
 it could allow what nobody meant it to.
 
@@ -299,11 +299,11 @@ class Agent:
             self.reply_in_words(self.tell)
             self._end_turn()
         if "?" in self.last_said:
-            self.record.write("question", through="conversation", text=self.last_said)
-            self.record.write("unanswered", through="conversation", seconds=0)
+            self.answer_in_words(self.last_said)
 
     def answer_in_words(self, question, reply=None):
-        """Answer what the agent asked of its own accord, if it still may be.
+        """Answer what the agent asked of its own accord, if it still may be:
+        not once Waldo has asked, nor past the last of the replies.
 
         `reply` takes the person's words where the program waits for them, and
         they are the next message otherwise.
@@ -311,7 +311,7 @@ class Agent:
         self.record.write("question", through="conversation", text=question)
         if self.options.answer == "nobody":
             self.leave_unanswered("conversation")
-        if self.replies_left <= 0:
+        if self.asked or self.replies_left <= 0:
             self.record.write("unanswered", through="conversation", seconds=0)
             self.last_said = ""
             return False

@@ -152,6 +152,10 @@ if prompt.startswith("through mcp"):
     if prompt.endswith("then in words"):
         tell("May I also use your signed-in account?")
         tell("I will wait for your word.")
+    if prompt.endswith("then with choices"):
+        asked = {"questions": [{"question": "Which account?", "header": "Account"}]}
+        tell(ask({"subtype": "can_use_tool", "tool_name": "AskUserQuestion",
+                  "input": asked})["behavior"])
     say({"type": "result"})
 elif prompt == "with choices":
     asked = {"questions": [{"question": "Which desktop?", "header": "Desktop", "options": []}]}
@@ -232,6 +236,16 @@ class AnswerAgentTest(unittest.TestCase):
                 asked = [line["text"] for line in record if line["event"] == "question"][-1]
                 self.assertIn("signed-in account?", asked)
 
+    def test_a_yes_to_waldo_does_not_answer_choices_the_agent_puts_after_it(self):
+        record = self.answer("yes", "through mcp, then with choices")
+        self.assertEqual(
+            [(line["event"], line["through"]) for line in record
+             if line["event"] in ("question", "answer", "unanswered")],
+            [("question", "mcp"), ("answer", "mcp"), ("question", "conversation"),
+             ("unanswered", "conversation")])
+        self.assertEqual([line["text"] for line in record if line["event"] == "agent_said"][-1],
+                         "deny")
+
     def test_a_question_with_choices_is_a_question_and_not_an_approval(self):
         record = self.answer("no", "with choices")
         self.assertEqual([(line["event"], line.get("text")) for line in record
@@ -291,6 +305,14 @@ class AnswerAgentTest(unittest.TestCase):
              ("answer", "conversation", None),
              ("question", "conversation", "And your files?"),
              ("unanswered", "conversation", None)])
+        # Waldo's question was answered, and neither of the agent's own after it.
+        beside = said("Which account should I use?")
+        beside["params"]["item"]["questions"] = [{}]
+        codex, record = self.codex("yes", [[elicitation, choices, beside, said("Done.")]])
+        self.assertEqual([line["event"] for line in record
+                          if line["event"] in ("question", "answer", "unanswered")],
+                         ["question", "answer", *["question", "unanswered"] * 2])
+        self.assertEqual(codex.sent[1:], [{"id": 2, "result": {"answers": {}}}])
         codex, record = self.codex("yes", [[choices, said("Done.")]])
         self.assertEqual([line["event"] for line in record
                           if line["event"] in ("question", "answer", "unanswered")],

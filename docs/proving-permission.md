@@ -101,8 +101,8 @@ mark in what the agent said since its last tool call, when its turn ends, is
 taken for one, so read the words in its `question` line before you count it as
 asking for permission.
 
-Once Waldo has asked through its own question, one the agent then puts in words
-is not answered. It has a `question` line and an `unanswered` line with
+Once Waldo has asked through its own question, one the agent then puts, in words
+or with choices, is not answered. It has a `question` line and an `unanswered` line with
 `seconds` 0. The exit status does not tell of it, so look for `unanswered` too:
 
 ```sh
