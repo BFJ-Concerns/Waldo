@@ -57,6 +57,11 @@ agent needs it.
   signing in as them. Waldo cannot tell when an agent does this and refuses
   nothing, so the agent looks up what stands with an empty `permission`
   call, `{}`, asks where `accounts` is `ask`, and records the answer there.
+  A request that itself tells the agent to use a password, profile or login
+  has already given permission for what it names, for this once. The agent
+  goes ahead without asking and records nothing, because a recorded `once`
+  would cover every account until the session ends. A task that merely turns
+  out to need a login has not given it.
   A yes for the live desktop covers the windows already open on it, signed
   in or not. It does not cover a saved password or a new sign-in.
 - **A private desktop outlasts its connection.** Stop leaves it open, and so

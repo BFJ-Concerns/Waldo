@@ -305,6 +305,7 @@ mod tests {
             // What is the operator's to allow, and how a yes is had.
             "Before you look at, work on or launch onto the live desktop, or on any desktop use the operator's saved passwords, profile or logins or sign in as them, call `permission` with {}: where it answers `ask`, ask them, for this once or always, and record their answer.",
             "Their own request for work on the live desktop is already a yes for this once: record it.",
+            "One to use their password, profile or login is too, for that alone: do not record it.",
             "On a no, or with nobody to answer, leave those things alone and say what you could not do.",
             // A private desktop that ended is replaced by another.
             "Once a request naming your desktop answers `unknown_desktop`, it has ended with all launched in it: start another with `private`",

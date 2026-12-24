@@ -156,7 +156,9 @@ open.
   agent takes that as a yes for this once.
 
 It also asks before it uses your saved passwords or the accounts you are
-signed in to, on its private desktop as on yours.
+signed in to, on its private desktop as on yours. Tell it to use one in the
+first place, as in "sign in to the wiki with my saved password", and it takes
+that as a yes for that one, this once.
 
 If you say no, or nobody is there to answer, the agent leaves those things
 alone and tells you what it could not do.
