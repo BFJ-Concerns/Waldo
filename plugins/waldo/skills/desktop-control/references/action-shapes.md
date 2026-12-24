@@ -72,11 +72,12 @@ The other operations are
 `set_text` sets the whole of a field, and its receipt says whether Waldo
 then saw the field hold the text: `references/text-entry.md` says what each
 receipt means, under *Replacing what a field holds*.
-`select` chooses an option in a list or a drop-down, where invoking the
-option's own action can clear it instead.
-`references/accessibility-elements.md` says what its receipt shows, under
-*Choosing an option*, how to read the element list, and when a handle serves
-better than a pointer position.
+`select` chooses an option in a browser or an Electron application, and in
+any other in a list, a tree or a set of tabs, but not in a drop-down or a menu.
+`references/accessibility-elements.md` says, under *Choosing an option*, what
+chooses one there and what the receipt of `select` shows. It also says how to
+read the element list, and when a handle serves better than a pointer
+position.
 
 ## Clipboard
 
