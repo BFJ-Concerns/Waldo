@@ -78,8 +78,9 @@ fn discover(
     let connection = endpoints
         .connect_wayland_while(deadline, |_retrying| {
             #[cfg(test)]
-            if _retrying && let Some(callback) = ON_FULL_QUEUE.take() {
+            if _retrying && let Some(mut callback) = ON_FULL_QUEUE.take() {
                 callback();
+                ON_FULL_QUEUE.set(Some(callback));
             }
             !cancellation.is_some_and(ExecutionToken::is_cancelled)
         })
@@ -1336,7 +1337,7 @@ enum Transfer {
 
 #[cfg(test)]
 thread_local! {
-    pub(crate) static ON_FULL_QUEUE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const {
+    pub(crate) static ON_FULL_QUEUE: std::cell::Cell<Option<Box<dyn FnMut()>>> = const {
         std::cell::Cell::new(None)
     };
     pub(crate) static LOSE_SELECTION_ACKNOWLEDGEMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

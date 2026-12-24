@@ -96,9 +96,14 @@ impl ScriptedCompositor {
     /// the test rather than holding it.
     pub fn pair(patience: Duration) -> io::Result<(Connection, Self)> {
         let (client, socket) = UnixStream::pair()?;
-        socket.set_read_timeout(Some(patience))?;
         let connection = Connection::from_socket(client).map_err(io::Error::other)?;
-        Ok((connection, Self { socket }))
+        Ok((connection, Self::on(socket, patience)?))
+    }
+
+    /// The compositor's end of a client connection a test accepted.
+    pub fn on(socket: UnixStream, patience: Duration) -> io::Result<Self> {
+        socket.set_read_timeout(Some(patience))?;
+        Ok(Self { socket })
     }
 
     /// Another handle on the compositor's end, so that a test can send an
