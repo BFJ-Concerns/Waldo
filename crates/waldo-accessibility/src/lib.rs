@@ -76,6 +76,7 @@ fn parse_finite_value(value: &str) -> Result<f64, ProtocolError> {
 }
 
 /// A compact snapshot plus its focused element, if AT-SPI reports one.
+#[derive(Debug)]
 pub struct AccessibilitySnapshot {
     pub nodes: Vec<AccessibilityNode>,
     pub focused: Option<ElementHandle>,
