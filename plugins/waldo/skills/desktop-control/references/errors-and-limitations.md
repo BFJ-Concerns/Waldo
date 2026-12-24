@@ -29,6 +29,9 @@ request is right.
   `observation`, and a batch whose every receipt is `executed` has
   `stop_reason` `execution_failed`: Observe to see what the batch did.
   `references/outcome-and-frame-evidence.md` covers `verification`.
+  With the code `unknown_desktop` it says instead that the private desktop
+  ended while the batch ran, and how: read
+  `references/private-desktop-ended.md`.
 
 ## What a code asks of you
 
@@ -160,6 +163,36 @@ and each receipt says what became of its own action:
 
 A batch cut short among its actions returns no `observation`, so Observe
 before deciding what to send again.
+
+## An Act the operator interrupted
+
+When the operator interrupts you while an Act runs, your app cancels the
+call, and a cancelled call is never answered. Waldo stops the batch as a Stop
+would and releases every desktop you were driving, the live one included. So
+there is nothing left for you to stop, and nothing you still hold: if you
+speak to the operator before your next call, say that the work was stopped and
+the desktop let go, and that some of the input may have gone in.
+
+The next result from any Waldo tool carries `cancelled_acts`, once. Read it
+before you go on. It has an entry for each Act cancelled while it ran:
+
+- **`message`** says whether Waldo stopped the Act and let the desktops go.
+  Where it could not confirm that, tell the operator so.
+- **`receipts`** say how far the batch got, and read as *A batch cut short
+  while it ran* gives them.
+- **`error`**, in place of receipts, is what the Act was refused with, and
+  *Where an error stands* says whether anything ran.
+- **`cleanup_limitation`** is something Waldo could not put back: tell the
+  operator what it says.
+
+An Act cancelled while it still waited its turn ran nothing and has no entry.
+
+Then Observe, and plan from what the desktop shows now: the operator may have
+changed it since. Input that may have gone in is not sent again on a guess.
+The next Act takes the desktop again by itself.
+
+An interruption that comes while no Act is running releases nothing. If you
+were driving a desktop then, you still are: Stop to hand it back.
 
 ## An application that has stopped answering
 

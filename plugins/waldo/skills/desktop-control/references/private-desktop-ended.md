@@ -1,17 +1,28 @@
 # When your private desktop ends
 
-A private desktop ends when its compositor stops, when the operator ends it,
-or when Waldo does after a long time unused. You find out in one of two ways:
+A private desktop ends when its compositor stops, when somebody closes it with
+`waldo end-desktop`, when Waldo closes it after a long time unused, or when
+Waldo shuts down. You find out in one of three ways:
 
+- **An Act cut short.** The desktop ended while the batch ran. The result has
+  `stop_reason` `cancelled` and a `completion_error` with the code
+  `unknown_desktop`. Keyboard and pointer input the batch had sent is
+  `indeterminate` with that code, because the window may have closed before
+  taking it in.
 - **A refusal.** A request naming the desktop by its `desktop_id` answers
   `unknown_desktop`, or one sent just as the compositor stops fails with a
   retryable `backend_failure`: repeat that one.
-- **A stale Act.** An Act names no desktop, so it fails as ordinary
-  staleness does, with `stale_observation`; when the Observe you send next
-  answers `unknown_desktop`, the desktop has ended rather than changed.
+- **A stale Act.** An Act names no desktop, so one sent after the end can
+  fail as ordinary staleness does, with `stale_observation`; when the Observe
+  you send next answers `unknown_desktop`, the desktop has ended rather than
+  changed.
 
 From the moment the desktop stops, or Waldo begins closing it, Query's
 `desktops` no longer lists it either.
+
+The message with `unknown_desktop` says how the desktop ended. Tell the
+operator that. One closed on request was closed by somebody's decision: it is
+not a defect in Waldo, so do not report it as one or suggest that they do.
 
 Start a new private desktop with a Query naming `private`, the one time
 `private` is sent again, and keep the new `desktop_id` to name the new desktop
