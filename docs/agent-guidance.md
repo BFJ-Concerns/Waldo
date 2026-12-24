@@ -641,10 +641,12 @@ agent needs it.
   check a paste makes, over whatever a program has offered since, so the
   agent sends `clipboard_keep` first where the newer contents are to stay.
   A paste whose restoration has failed for good is the exception, as the
-  next item says. Where putting a guard's snapshot back fails, Waldo keeps
-  the guard, and clipboard writes, `clipboard_preserve`, `clipboard_keep`
-  and pastes stay refused in later leases until the end of one of them
-  puts the snapshot back.
+  next item says. Where putting a guard's snapshot back fails, Waldo
+  discards the snapshot with the guard, leaves the clipboard as it is and
+  says so in `cleanup_limitation`. The next lease can write and preserve
+  again. After a handover refused once its clean-up had run, the lease
+  keeps the guard, writes stay refused, and Waldo tries again when the
+  lease ends.
 - **A paste whose restoration failed.** The receipt is `indeterminate`,
   and clipboard writes, `clipboard_preserve`, `clipboard_keep` and pastes
   are refused. A `clipboard_restore` of a preservation the lease holds

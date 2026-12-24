@@ -570,9 +570,11 @@ A `clipboard_restore` of a preservation the lease holds still runs while the ref
 succeeds.
 
 Where putting a guard's snapshot back fails at the end of a lease, Waldo
-keeps the guard, and clipboard writes, `clipboard_preserve`,
-`clipboard_keep` and pastes stay refused in later leases until the end of
-one of them puts the snapshot back.
+discards the snapshot with the guard and leaves the clipboard as it is. A
+later try could replace something you have copied since. The next lease can
+write and preserve again. A handover that is refused after the clean-up
+leaves the lease in place: the guard is then kept, clipboard writes stay
+refused, and Waldo tries again when the lease does end.
 
 A clean-up that fails at the end of a lease is reported in the
 `cleanup_limitation` of the Stop or `waldo end-desktop` that ended it, or

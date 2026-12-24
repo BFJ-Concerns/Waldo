@@ -411,6 +411,13 @@ impl Desktop {
         self.executor.release_for_lease_end()
     }
 
+    /// Drops what [`Desktop::release_held_input`] could not restore and kept
+    /// to try again. Called under the controller's lock with the end of the
+    /// lease itself, so that no batch of the next lease meets it.
+    pub(crate) fn forget_ended_lease(&self) {
+        self.executor.forget_ended_lease();
+    }
+
     fn prepare_launch(&self, launcher: u32) -> Result<LaunchEnvironment, ProtocolError> {
         let running = self.running();
         let Some(running) = running.as_ref() else {

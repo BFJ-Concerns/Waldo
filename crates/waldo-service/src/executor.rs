@@ -767,6 +767,14 @@ impl<C: PasteClipboard, K: PasteKeyboard> ActionExecutor for DesktopActionExecut
             ..clipboard
         }
     }
+
+    fn forget_ended_lease(&self) {
+        // The pointer and the keyboard are torn down as they are released,
+        // whether or not the release was confirmed, and keep nothing.
+        if let Ok(clipboard) = &self.clipboard {
+            clipboard.forget_ended_lease();
+        }
+    }
 }
 
 fn initialisation_failed(backend: &str, error: &ProtocolError) -> String {
@@ -851,6 +859,7 @@ mod tests {
         offered: AtomicBool,
         confirmed: AtomicBool,
         restored: AtomicBool,
+        forgotten: AtomicBool,
     }
 
     impl waldo_action::ActionExecutor for TestClipboard {
@@ -872,6 +881,10 @@ mod tests {
                 clipboard_restore: self.restore_limitation.clone(),
                 ..BackendCleanup::default()
             }
+        }
+
+        fn forget_ended_lease(&self) {
+            self.forgotten.store(true, Ordering::Relaxed);
         }
     }
 
@@ -1264,12 +1277,12 @@ mod tests {
 
         // A lease a refused handover keeps tries the clipboard again, so the
         // executor has to pass on which of its failures can be retried.
-        let report = build(
+        let executor = build(
             Some("keys may still be held"),
             Some("the paste's clipboard is lost"),
             Some("the preserved clipboard can be retried"),
-        )
-        .release_for_lease_end();
+        );
+        let report = executor.release_for_lease_end();
         assert_eq!(report.pointer, None);
         assert_eq!(report.keyboard.as_deref(), Some("keys may still be held"));
         assert_eq!(
@@ -1281,6 +1294,12 @@ mod tests {
             Some("the preserved clipboard can be retried")
         );
         assert_eq!(report.other, None);
+
+        // What can be retried is kept until the lease is over.
+        let forgotten = &executor.clipboard.as_ref().unwrap().forgotten;
+        assert!(!forgotten.load(Ordering::Relaxed));
+        executor.forget_ended_lease();
+        assert!(forgotten.load(Ordering::Relaxed));
     }
 
     /// A desktop whose Niri reports `window` focused, first at the text

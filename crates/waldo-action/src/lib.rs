@@ -102,6 +102,12 @@ pub trait ActionExecutor: Send + Sync {
             ..BackendCleanup::default()
         }
     }
+
+    /// Drops whatever `release_for_lease_end` could not restore and kept to
+    /// try again, now that its lease has ended. Called once the lease is
+    /// over and before another can begin, so no driver inherits it. The
+    /// default keeps nothing and so drops nothing.
+    fn forget_ended_lease(&self) {}
 }
 
 /// A backend failure with an honest statement about whether mutation may have occurred.
