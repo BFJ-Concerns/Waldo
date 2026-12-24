@@ -100,6 +100,15 @@ they retained, including replies they could not use and the capability query
 the coordinate circuits begin with.
 
 ### The clipboard circuit
+### The delayed change
+
+The coordinate circuit's first step clicks a grid that shows nothing of the
+click and changes the colour of one cell two and a half seconds later. One
+Act clicks, waits for `frame_changed` and captures. It passes only where the
+wait reported a change and the returned picture shows it. It fails where the
+wait reported a change the picture lacks, or missed one the grid had made.
+`delayed_completion` in the circuit's `summary.json` records each part.
+
 
 The clipboard circuit replaces the session's clipboard and gives it back. A
 separate process holds what was there from before the first change. It goes

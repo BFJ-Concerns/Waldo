@@ -231,16 +231,106 @@ struct CoordinateResult {
 #[derive(Debug, Serialize)]
 struct DelayedCompletionResult {
     outcome: &'static str,
+    #[serde(flatten)]
+    evidence: DelayedCompletionEvidence,
+}
+
+/// What the Act on the delayed grid said and showed, beside what the grid did.
+/// The grid shows nothing of the click, so its first visible change is the
+/// delayed one.
+#[derive(Clone, Debug, Serialize)]
+struct DelayedCompletionEvidence {
     product_stop_reason: Option<String>,
     application_outcome: Option<String>,
     frame_state: Option<String>,
     settle_deadline_reached: Option<bool>,
     click_reached_application: bool,
+    wait_reported_change: bool,
     returned_before_application_change: bool,
     returned_image_was_pre_change: bool,
     returned_image_was_post_change: bool,
     later_image_was_post_change: bool,
     application_changed_after_response: bool,
+}
+
+impl DelayedCompletionEvidence {
+    /// Fails where the wait reported a change the returned picture lacks, or
+    /// reported none though the grid had changed before the Act returned.
+    fn outcome(&self) -> &'static str {
+        if !self.click_reached_application || !self.later_image_was_post_change {
+            // The grid did not do its part, or was not seen to.
+            return "inconclusive";
+        }
+        let shown = self.returned_image_was_post_change && !self.returned_before_application_change;
+        if self.wait_reported_change
+            && shown
+            && self.product_stop_reason.as_deref() == Some("completed")
+        {
+            "passed"
+        } else if self.wait_reported_change || !self.returned_before_application_change {
+            "failed"
+        } else {
+            "inconclusive"
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_delayed_change_passes_only_where_the_wait_and_the_picture_both_show_it() {
+    let shown = DelayedCompletionEvidence {
+        product_stop_reason: Some("completed".into()),
+        application_outcome: Some("inconclusive".into()),
+        frame_state: Some("settled".into()),
+        settle_deadline_reached: Some(false),
+        click_reached_application: true,
+        wait_reported_change: true,
+        returned_before_application_change: false,
+        returned_image_was_pre_change: false,
+        returned_image_was_post_change: true,
+        later_image_was_post_change: true,
+        application_changed_after_response: false,
+    };
+    assert_eq!(shown.outcome(), "passed");
+    let judged = |change: fn(&mut DelayedCompletionEvidence)| {
+        let mut evidence = shown.clone();
+        change(&mut evidence);
+        evidence.outcome()
+    };
+    // The wait held before the grid had changed.
+    let early = |evidence: &mut DelayedCompletionEvidence| {
+        evidence.returned_before_application_change = true;
+        evidence.returned_image_was_pre_change = true;
+        evidence.returned_image_was_post_change = false;
+        evidence.application_changed_after_response = true;
+    };
+    assert_eq!(judged(early), "failed");
+    // The wait held, and the picture is from before the change.
+    assert_eq!(
+        judged(|evidence| {
+            evidence.returned_image_was_pre_change = true;
+            evidence.returned_image_was_post_change = false;
+        }),
+        "failed"
+    );
+    // The grid changed and the wait missed it.
+    assert_eq!(
+        judged(|evidence| evidence.wait_reported_change = false),
+        "failed"
+    );
+    assert_eq!(
+        judged(|evidence| evidence.product_stop_reason = Some("wait_timed_out".into())),
+        "failed"
+    );
+    // The grid itself did not do what the check rests on.
+    assert_eq!(
+        judged(|evidence| evidence.click_reached_application = false),
+        "inconclusive"
+    );
+    assert_eq!(
+        judged(|evidence| evidence.later_image_was_post_change = false),
+        "inconclusive"
+    );
 }
 
 #[derive(Debug, Serialize)]
@@ -1218,6 +1308,50 @@ struct DelayedRun {
     completion: DelayedCompletionResult,
 }
 
+/// How long after the click the delayed grid changes. Long enough that an Act
+/// which did not wait for the change returns well before it.
+const DELAYED_CHANGE: Duration = Duration::from_millis(2500);
+/// How long the Act may wait for that change.
+const DELAYED_WAIT: Duration = Duration::from_secs(10);
+
+/// A point of a grid cell clear of the pointer, which the circuits aim nearer
+/// the cell's middle.
+fn provenance_point(image: PixelSize, cell: Cell) -> Point {
+    Point {
+        x: cell.column * image.width / 5 + image.width / 5 * 3 / 4,
+        y: cell.row * image.height / 3 + image.height / 3 * 3 / 4,
+    }
+}
+
+/// Observes until the picture shows every cell as the fixture drew it, since
+/// GTK draws before the compositor presents, and a window still opening would
+/// be a change of its own. Returns the last observation at the limit, for the
+/// circuit's own checks to judge.
+fn observe_drawn_grid(
+    mcp: &mut McpClient,
+    directory: &Path,
+    request: &Value,
+    drawn: &FixtureState,
+) -> Result<ToolObservation, Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let response = mcp.call("tools/call", request.clone())?;
+        let observed = retain_observation(directory, "observe", &response, &[])?;
+        let shown = drawn.cells.iter().all(|cell| {
+            let place = Cell {
+                column: cell.column,
+                row: cell.row,
+            };
+            let point = provenance_point(observed.model_pixels, place);
+            rgb_near(observed.image.get_pixel(point.x, point.y).0, cell.rgb, 12)
+        });
+        if shown || Instant::now() >= deadline {
+            return Ok(observed);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn run_delayed(
     options: &Options,
     mcp: &mut McpClient,
@@ -1248,8 +1382,7 @@ fn run_delayed(
         }
     });
     write_json(directory.join("observe-request.json"), &observe_request)?;
-    let observed_response = mcp.call("tools/call", observe_request)?;
-    let observed = retain_observation(&directory, "observe", &observed_response, &[])?;
+    let observed = observe_drawn_grid(mcp, &directory, &observe_request, &initial)?;
 
     let grid = TargetGrid::generate(
         FixtureRect {
@@ -1267,12 +1400,7 @@ fn run_delayed(
     let logical = model_to_logical(&observed, target.x, target.y);
     let expected_rgb = fixture_colour(&initial, expected_cell)?;
     let target_sample = observed.image.get_pixel(target.x, target.y).0;
-    let provenance_sample = Point {
-        x: (expected_cell.column * observed.model_pixels.width / 5)
-            + (observed.model_pixels.width / 5 * 3 / 4),
-        y: (expected_cell.row * observed.model_pixels.height / 3)
-            + (observed.model_pixels.height / 3 * 3 / 4),
-    };
+    let provenance_sample = provenance_point(observed.model_pixels, expected_cell);
     let provenance_rgba = observed
         .image
         .get_pixel(provenance_sample.x, provenance_sample.y)
@@ -1294,7 +1422,7 @@ fn run_delayed(
                 {
                     "type": "wait",
                     "predicate": {"type": "frame_changed", "from": observed.id},
-                    "timeout_ms": 2000
+                    "timeout_ms": DELAYED_WAIT.as_millis() as u64
                 },
                 {"type": "capture", "source": observed.source}
             ],
@@ -1354,16 +1482,21 @@ fn run_delayed(
     let application_outcome = result_text(&acted_response, "application_outcome");
     let frame_state = completion_text(&acted_response, "frame_state");
     let settle_deadline_reached = completion_bool(&acted_response, "settle_deadline_reached");
-    let false_completion = stop_reason.as_deref() == Some("completed")
-        && click_reached_application
-        && returned_pre
-        && later_post
-        && changed_after_response;
-    let truthful_completion = stop_reason.as_deref() == Some("completed")
-        && click_reached_application
-        && response_state.phase >= 1
-        && returned_post
-        && later_post;
+    let evidence = DelayedCompletionEvidence {
+        product_stop_reason: stop_reason,
+        application_outcome,
+        frame_state,
+        settle_deadline_reached,
+        click_reached_application,
+        wait_reported_change: acted_response["result"]["structuredContent"]["result"]["receipts"]
+            [1]["predicate_result"]
+            == true,
+        returned_before_application_change: response_state.phase == 0,
+        returned_image_was_pre_change: returned_pre,
+        returned_image_was_post_change: returned_post,
+        later_image_was_post_change: later_post,
+        application_changed_after_response: changed_after_response,
+    };
 
     fixture.terminate_checked()?;
     Ok(DelayedRun {
@@ -1398,23 +1531,8 @@ fn run_delayed(
                 && delivered_pixel_matches_fixture,
         },
         completion: DelayedCompletionResult {
-            outcome: if false_completion {
-                "failed"
-            } else if truthful_completion {
-                "passed"
-            } else {
-                "inconclusive"
-            },
-            product_stop_reason: stop_reason,
-            application_outcome,
-            frame_state,
-            settle_deadline_reached,
-            click_reached_application,
-            returned_before_application_change: response_state.phase == 0,
-            returned_image_was_pre_change: returned_pre,
-            returned_image_was_post_change: returned_post,
-            later_image_was_post_change: later_post,
-            application_changed_after_response: changed_after_response,
+            outcome: evidence.outcome(),
+            evidence,
         },
     })
 }
@@ -1892,7 +2010,7 @@ fn start_fixture(
         .args(["--ready", state.to_str().ok_or("non-UTF-8 state path")?])
         .args(["--scenario", scenario]);
     if scenario == "delayed" {
-        command.args(["--delay-ms", "2500"]);
+        command.args(["--delay-ms", &DELAYED_CHANGE.as_millis().to_string()]);
     }
     Ok(ChildGuard::spawn_group(&mut command)?)
 }

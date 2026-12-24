@@ -107,5 +107,54 @@ class GtkPrerequisites(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout)["toolkit"], "gtk")
 
 
+# Clicks a grid that has no window, and compares the colours it would paint.
+GRID = """
+import sys
+from types import SimpleNamespace
+sys.path.insert(0, sys.argv[1])
+sys.dont_write_bytecode = True
+import coordinate_grid
+from unittest import mock
+
+def colours(scenario):
+    options = SimpleNamespace(scenario=scenario, seed=7, columns=5, rows=3, delay_ms=750,
+                              continuous_hz=20)
+    grid = coordinate_grid.CoordinateFixture.__new__(coordinate_grid.CoordinateFixture)
+    vars(grid).update(options=options, phase=0, click_count=0, interceptor_count=0,
+                      frame_count=0, continuous_source=None, area=mock.Mock(),
+                      record_pointer_event=mock.Mock())
+    shown = lambda: [grid.colour(column, row) for row in range(3) for column in range(5)]
+    before = shown()
+    with mock.patch.object(coordinate_grid, "GLib") as glib:
+        grid.pointer_event(None, 1, 0, 0, "release")
+        clicked = shown()
+        if scenario == "delayed":
+            (delay, change), _ = glib.timeout_add.call_args
+            assert delay == 750
+            change()
+    return before, clicked, shown()
+
+before, clicked, changed = colours("delayed")
+assert clicked == before, "the click itself was shown"
+assert changed[0] != before[0] and changed[1:] == before[1:]
+before, clicked, _ = colours("interception")
+assert clicked[1] != before[1], "a click that reached the grid was not shown"
+"""
+
+
+class DelayedGrid(unittest.TestCase):
+    def test_the_first_thing_a_delayed_grid_shows_is_the_delayed_change(self):
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory, "gi")
+            package.mkdir()
+            (package / "__init__.py").write_text(GI.format(missing=False))
+            (package / "repository.py").write_text(REPOSITORY)
+            result = subprocess.run(
+                [sys.executable, "-c", GRID, str(FIXTURES)],
+                env={"PYTHONPATH": directory, "PYTHONDONTWRITEBYTECODE": "1"},
+                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
