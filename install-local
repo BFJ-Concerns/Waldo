@@ -675,7 +675,7 @@ print_connection() {
     printf '1. Add Waldo to its MCP servers. Many agents take this as it stands:\n\n%s\n\n' "$settings"
     printf '   If yours asks for the details instead, Waldo is a local (stdio) server\n'
     printf '   with that command, no arguments and those environment variables.\n'
-    printf '2. If it loads skills, link this directory into its skills directory:\n     %s\n' \
+    printf '2. If it loads skills, link this directory into its skills directory, which\n   you may have to create first:\n     %s\n' \
         "$plugin_home/skills/desktop-control"
     if [[ ! "$(command -v waldo || true)" -ef "$waldo_bin" ]]; then
         printf '%s. Put %s on the PATH your agent runs with. It opens\n   applications with the waldo command there.\n' "$((++step))" "$bin_dir"

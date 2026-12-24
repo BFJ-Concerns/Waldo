@@ -173,12 +173,15 @@ The installer ends by printing these steps with your own paths filled in.
    ```
 
 2. If your agent loads skills, link Waldo's into the directory it loads them
-   from, such as `~/.config/opencode/skills`. A link keeps the skill up to
-   date when you upgrade:
+   from. The directory may not exist yet, so create it first. For opencode:
 
    ```sh
-   ln -s ~/.local/share/waldo/plugins/waldo/skills/desktop-control YOUR_AGENTS_SKILLS_DIRECTORY/
+   mkdir -p ~/.config/opencode/skills
+   ln -s ~/.local/share/waldo/plugins/waldo/skills/desktop-control ~/.config/opencode/skills/
    ```
+
+   For another agent, put its own skills directory in both lines. A link
+   keeps the skill up to date when you upgrade.
 
    If it doesn't load skills, Waldo tells the agent where to read the same
    guidance from the MCP server.
@@ -204,8 +207,17 @@ If it doesn't work:
 - **Every Waldo tool fails.** Check that `systemctl --user status waldod`
   says the controller is running. If it isn't, start it with
   `systemctl --user start waldod`.
-- **The agent says it can't see a picture.** Some agents don't pass a tool's
-  pictures on to the model. Waldo needs one that does.
+- **The agent says it can't see a picture.** Waldo sends WebP pictures, which
+  some agents and models can't read. Add `WALDO_MODEL_IMAGE_FORMAT` with the
+  value `png` to the environment variables from step 1, then restart the
+  agent.
+- **The agent gets a saved file instead of a picture, or says the picture is
+  too large.** Some agents show their model only small pictures. Add
+  `WALDO_MODEL_IMAGE_MAX_BYTES` in the same place, with the most bytes your
+  agent shows. For the Antigravity CLI that is `10240`. Waldo then sends a
+  larger picture in up to nine parts.
+- **Neither helps.** Some agents don't pass a tool's pictures on to the model
+  at all. Waldo needs one that does.
 
 After an upgrade, start a new session in your agent. The settings stay the
 same unless you installed with different ones.

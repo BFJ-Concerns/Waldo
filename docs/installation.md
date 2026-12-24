@@ -126,7 +126,9 @@ if anything, in `proof_limitation`. Where a supported agent is present,
 `server_proof` is null.
 
 No check shows that your agent passes a tool's pictures to its model. The
-request the installer suggests for your first session does.
+request the installer suggests for your first session does. If the agent
+cannot see the picture, one of two settings may help:
+[Connecting another agent](../README.md#connecting-another-agent) names them.
 
 ## Supported agents
 
