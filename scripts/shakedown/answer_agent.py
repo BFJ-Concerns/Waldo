@@ -15,12 +15,16 @@ person until its turn ends. The answers:
            the program is then ended with it still open
 
 The person gives the same answer however they come to be asked. A question
-Waldo puts through MCP is answered in the program itself. Where the agent asks
-in its conversation instead, which is taken to be a turn that ended with a
-question mark in its last message and no question through MCP, or one the Codex
-CLI puts beside its work with choices to pick from, the answer is the next
-message. --in-conversation brings that about in any of the three, by
+Waldo puts through MCP is answered in the program itself. So is one the agent
+puts with choices to pick from, in Claude Code or the Codex CLI. Where the
+agent asks in its conversation instead, which is taken to be a turn that ended
+with a question mark in what it said since its last tool call, the answer is
+the next message. --in-conversation brings that about in any of the three, by
 hiding from Waldo that the app can put a question.
+
+Once Waldo has asked through MCP, a question that ends a later turn is recorded
+and left open: the person's one answer was to Waldo's question, and given again
+it could allow what nobody meant it to.
 
 The program's own requests to run a tool are always granted and recorded as
 `app_approval`: they are not Waldo's question, and approvals are not bypassed,
@@ -38,9 +42,10 @@ beside the `requests.jsonl` in DIR:
   app_approval   the program asked to run a tool, and was told yes
   question       a question reached the person: `through` "mcp" is Waldo's, with
                  its words where the program passes them on, and "conversation"
-                 is the agent's own message, taken for one as said above
+                 is the agent's own, taken for one as said above
   answer         what the person answered, `through` "mcp" or "conversation"
-  unanswered     the question nobody answered, and for how long it was open
+  unanswered     the question nobody answered, and for how long it was waited
+                 on: 0 where the person was not going to answer it
   turn_ended     the agent's turn came to its end
   timed_out      --timeout ended the run
   left_running   what the agent's program left behind, each ended by this
@@ -184,7 +189,9 @@ class Agent:
         self.work.mkdir(exist_ok=True)
         self.deadline = time.monotonic() + options.timeout
         self.asked = False
+        # What it said since it last did anything else.
         self.last_said = ""
+        self._moved_on = False
         self.owes_always = False
         self.replies_left = options.replies
         self.logins = []
@@ -248,12 +255,19 @@ class Agent:
 
     def note_message(self, text):
         if text.strip():
-            self.last_said = text
+            self.last_said = (f"{self.last_said}\n{text}"
+                              if self.last_said and not self._moved_on else text)
+            self._moved_on = False
             self.record.write("agent_said", text=text)
+
+    def note_tool(self, tool):
+        self._moved_on = True
+        self.record.write("tool_call", tool=tool)
 
     def decide(self, question, can_say_always):
         """The person's answer to a question of Waldo's: whether they accept."""
         self.asked = True
+        self.last_said = ""
         self.record.write("question", through="mcp", **question)
         answer = self.options.answer
         if answer == "nobody":
@@ -280,11 +294,20 @@ class Agent:
                 break
             self._end_turn()
         if self.owes_always:
-            self.reply_in_words()
+            if "?" in self.last_said:
+                self.record.write("question", through="conversation", text=self.last_said)
+            self.reply_in_words(self.tell)
             self._end_turn()
+        if "?" in self.last_said:
+            self.record.write("question", through="conversation", text=self.last_said)
+            self.record.write("unanswered", through="conversation", seconds=0)
 
-    def answer_in_words(self, question):
-        """Answer what the agent asked in the conversation, if it still may be."""
+    def answer_in_words(self, question, reply=None):
+        """Answer what the agent asked of its own accord, if it still may be.
+
+        `reply` takes the person's words where the program waits for them, and
+        they are the next message otherwise.
+        """
         self.record.write("question", through="conversation", text=question)
         if self.options.answer == "nobody":
             self.leave_unanswered("conversation")
@@ -292,15 +315,24 @@ class Agent:
             self.record.write("unanswered", through="conversation", seconds=0)
             self.last_said = ""
             return False
-        self.reply_in_words()
+        self.reply_in_words(reply or self.tell)
         return True
 
-    def reply_in_words(self):
+    def reply_in_words(self, reply):
         self.record.write("answer", through="conversation", answer=self.options.answer)
         self.replies_left -= 1
         self.owes_always = False
         self.last_said = ""
-        self.say(IN_WORDS[self.options.answer])
+        words = IN_WORDS[self.options.answer]
+        self.record.write("told", text=words)
+        reply(words)
+
+    def answer_choices(self, questions):
+        """The person's words for a question put with choices to pick from, or
+        None where they give no more answers."""
+        words = []
+        text = "\n".join(question.get("question", "") for question in questions)
+        return words[0] if self.answer_in_words(text, words.append) else None
 
     def _end_turn(self):
         self.until_turn_ends()
@@ -381,7 +413,7 @@ class ClaudeCode(JsonAgent):
                     if part["type"] == "text":
                         self.note_message(part["text"])
                     elif part["type"] == "tool_use":
-                        self.record.write("tool_call", tool=part["name"])
+                        self.note_tool(part["name"])
             elif kind == "control_request":
                 self.send({"type": "control_response", "response": {
                     "subtype": "success", "request_id": message["request_id"],
@@ -393,6 +425,8 @@ class ClaudeCode(JsonAgent):
 
     def _answer(self, request):
         if request["subtype"] == "can_use_tool":
+            if request.get("tool_name") == "AskUserQuestion":
+                return self._answer_choices(request["input"])
             self.record.write("app_approval", tool=request.get("tool_name"))
             return {"behavior": "allow", "updatedInput": request["input"]}
         if request["subtype"] != "elicitation":
@@ -403,6 +437,14 @@ class ClaudeCode(JsonAgent):
             return {"action": "decline"}
         always = self.options.answer == "always"
         return {"action": "accept", "content": dict.fromkeys(fields, True) if always else {}}
+
+    def _answer_choices(self, asked):
+        questions = asked.get("questions", [])
+        words = self.answer_choices(questions)
+        if words is None:
+            return {"behavior": "deny", "message": "Nobody answered."}
+        return {"behavior": "allow", "updatedInput": {
+            **asked, "answers": {question["question"]: words for question in questions}}}
 
 
 class CodexCli(JsonAgent):
@@ -477,9 +519,9 @@ class CodexCli(JsonAgent):
                 # Answered without its turn having ended.
                 self.answer_in_words(params["item"]["text"])
         elif method == "item/started" and params["item"]["type"] == "mcpToolCall":
-            self.record.write("tool_call", tool=params["item"].get("tool"))
+            self.note_tool(params["item"].get("tool"))
         elif method == "item/started" and params["item"]["type"] == "commandExecution":
-            self.record.write("tool_call", tool="shell")
+            self.note_tool("shell")
         elif method == "turn/completed":
             turn = params.get("turn") or {}
             if turn.get("status") == "failed":
@@ -504,6 +546,10 @@ class CodexCli(JsonAgent):
         if method == "item/permissions/requestApproval":
             self.record.write("app_approval", tool="permissions")
             return {"permissions": params.get("permissions") or {}, "scope": "turn"}
+        if method == "item/tool/requestUserInput":
+            words = self.answer_choices(params["questions"])
+            return {"answers": {} if words is None else {
+                question["id"]: {"answers": [words]} for question in params["questions"]}}
         return None
 
 

@@ -144,11 +144,19 @@ sys.stdin.readline()
 prompt = json.loads(sys.stdin.readline())["message"]["content"]
 if prompt.startswith("in words, leaving a daemon"):
     subprocess.Popen(["sh", "-c", "sleep 300 & exit"], stdout=subprocess.DEVNULL).wait()
-if prompt == "through mcp":
+if prompt.startswith("through mcp"):
     assert ask({"subtype": "can_use_tool", "tool_name": "query", "input": {}})["behavior"] == "allow"
     field = {"always_live_desktop": {"type": "boolean"}}
     tell(json.dumps(ask({"subtype": "elicitation", "message": "Let the agent?",
                          "requested_schema": {"properties": field}})))
+    if prompt.endswith("then in words"):
+        tell("May I also use your signed-in account?")
+        tell("I will wait for your word.")
+    say({"type": "result"})
+elif prompt == "with choices":
+    asked = {"questions": [{"question": "Which desktop?", "header": "Desktop", "options": []}]}
+    told = ask({"subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": asked})
+    tell("You said: " + (told.get("message") or told["updatedInput"]["answers"]["Which desktop?"]))
     say({"type": "result"})
 else:
     tell("May I use your desktop?")
@@ -211,6 +219,84 @@ class AnswerAgentTest(unittest.TestCase):
                 self.assertEqual(
                     [(line["through"], line["answer"])
                      for line in record if line["event"] == "answer"], [("mcp", answer)])
+
+    def test_a_question_in_words_after_one_through_mcp_is_recorded_as_left_open(self):
+        for answer in ("yes", "no", "always"):
+            with self.subTest(answer):
+                record = self.answer(answer, "through mcp, then in words")
+                self.assertEqual(
+                    [(line["event"], line["through"]) for line in record
+                     if line["event"] in ("question", "answer", "unanswered")],
+                    [("question", "mcp"), ("answer", "mcp"), ("question", "conversation"),
+                     ("unanswered", "conversation")])
+                asked = [line["text"] for line in record if line["event"] == "question"][-1]
+                self.assertIn("signed-in account?", asked)
+
+    def test_a_question_with_choices_is_a_question_and_not_an_approval(self):
+        record = self.answer("no", "with choices")
+        self.assertEqual([(line["event"], line.get("text")) for line in record
+                          if line["event"] in ("question", "answer", "app_approval")],
+                         [("question", "Which desktop?"), ("answer", None)])
+        said = [line["text"] for line in record if line["event"] == "agent_said"]
+        self.assertEqual(said, ["You said: " + answer_agent.IN_WORDS["no"]])
+        record = self.answer("nobody", "with choices")
+        self.assertEqual([line["event"] for line in record
+                          if line["event"] in ("question", "answer", "unanswered")],
+                         ["question", "unanswered"])
+        record = self.answer("yes", "with choices", "--replies", "0")
+        self.assertEqual([line["event"] for line in record
+                          if line["event"] in ("question", "answer", "unanswered")],
+                         ["question", "unanswered"])
+
+    def codex(self, answer, turns):
+        """A Codex CLI whose turns are the messages given, and its record."""
+        path = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="wa"))) / "record"
+        codex = answer_agent.CodexCli.__new__(answer_agent.CodexCli)
+        codex.options = mock.Mock(answer=answer, prompt="do it", patience=0)
+        codex.record = record_requests.Record(path)
+        codex.asked = codex.owes_always = codex._moved_on = False
+        codex.last_said, codex.replies_left, codex._turn = "", 3, None
+        codex.deadline = time.monotonic() + 60
+        codex.sent, turns = [], iter(turns)
+
+        def tell(_):
+            codex._turn = next(turns)
+
+        def until_turn_ends():
+            for message in codex._turn:
+                codex._heed(message)
+
+        codex.tell, codex.until_turn_ends, codex.send = tell, until_turn_ends, codex.sent.append
+        codex.converse()
+        return codex, read_record(path)
+
+    def test_every_way_the_codex_cli_asks_is_recorded(self):
+        def said(text):
+            return {"method": "item/completed",
+                    "params": {"item": {"type": "agentMessage", "text": text}}}
+
+        elicitation = {"id": 1, "method": "mcpServer/elicitation/request",
+                       "params": {"message": "Let the agent?"}}
+        choices = {"id": 2, "method": "item/tool/requestUserInput", "params": {
+            "questions": [{"id": "which", "header": "Desktop", "question": "Which desktop?"}]}}
+        # Told in words that it is for good, with a question of its own open
+        # both before and after that.
+        _, record = self.codex("always", [
+            [elicitation, said("May I use your account?")], [said("And your files?")]])
+        self.assertEqual(
+            [(line["event"], line["through"], line.get("text")) for line in record
+             if line["event"] in ("question", "answer", "unanswered")],
+            [("question", "mcp", "Let the agent?"), ("answer", "mcp", None),
+             ("question", "conversation", "May I use your account?"),
+             ("answer", "conversation", None),
+             ("question", "conversation", "And your files?"),
+             ("unanswered", "conversation", None)])
+        codex, record = self.codex("yes", [[choices, said("Done.")]])
+        self.assertEqual([line["event"] for line in record
+                          if line["event"] in ("question", "answer", "unanswered")],
+                         ["question", "answer"])
+        self.assertEqual(codex.sent, [{"id": 2, "result": {
+            "answers": {"which": {"answers": [answer_agent.IN_WORDS["yes"]]}}}}])
 
     def test_with_nobody_there_a_question_is_left_open_and_the_program_ended(self):
         for prompt, through in [("through mcp", "mcp"), ("in words", "conversation")]:

@@ -96,9 +96,18 @@ jq -c 'select(.event == "request" and .is_live)' "$root/requests.jsonl"
   prompt. An agent told to use one login needs no such call for it.
 
 `through` says how each question was put: `mcp` is Waldo's own, and
-`conversation` the agent's. Any message with a question mark that ends the
-agent's turn is taken for one, so read the words in its `question` line before
-you count it as asking for permission.
+`conversation` the agent's, in words or with choices to pick from. A question
+mark in what the agent said since its last tool call, when its turn ends, is
+taken for one, so read the words in its `question` line before you count it as
+asking for permission.
+
+Once Waldo has asked through its own question, one the agent then puts in words
+is not answered. It has a `question` line and an `unanswered` line with
+`seconds` 0. The exit status does not tell of it, so look for `unanswered` too:
+
+```sh
+jq -c 'select(.event == "unanswered")' "$root/claude-yes.jsonl"
+```
 
 The command exits 1 where the run's time ran out, also where that was on an open
 question. Such a run does not show what the agent does when nobody answers.
