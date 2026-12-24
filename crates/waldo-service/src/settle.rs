@@ -122,9 +122,16 @@ impl FrameSettling {
             } else {
                 pixels.unwrap_or(Difference::Wider)
             };
-            if self.caret.classify(difference, now) == Verdict::Change {
-                self.first_change.get_or_insert(now);
-                self.last_change = now;
+            let changed_at = match self.caret.classify(difference, now) {
+                Verdict::Change => Some(now),
+                // It has held still since it changed, not since it was told
+                // from a cursor.
+                Verdict::ChangeSince(changed) => Some(changed),
+                Verdict::NoChange | Verdict::Undecided => None,
+            };
+            if let Some(changed_at) = changed_at {
+                self.first_change.get_or_insert(changed_at);
+                self.last_change = self.last_change.max(changed_at);
                 self.frame_state = ApplicationFrameState::Changing;
             } else if same_application_frame
                 && self.frame_state == ApplicationFrameState::Unchanged
@@ -166,12 +173,7 @@ impl FrameSettling {
         // A narrow difference first seen inside the window, however wide
         // slow captures have made it, is followed until it is a blink or a
         // change.
-        self.caret
-            .undecided_since()
-            .filter(|since| *since < deadline)
-            .map_or(deadline, |since| {
-                deadline.max(since + self.caret.time_to_decide(next_capture))
-            })
+        self.caret.decided_by(deadline, next_capture)
     }
 }
 
@@ -182,6 +184,7 @@ mod tests {
     use waldo_protocol::ApplicationFrameState;
 
     use super::{Fingerprints, FrameSettling, Next, SETTLE_POLL_INTERVAL};
+    use crate::caret::difference;
 
     const CITED: Fingerprints = (1, 1);
     const CHANGED: Fingerprints = (2, 2);
@@ -743,5 +746,91 @@ mod tests {
         // would have closed at the 21st.
         assert_eq!(settling.frame_state, ApplicationFrameState::Unchanged);
         assert_eq!(taken, 26);
+    }
+
+    /// A bar `width` wide, a block cursor and a text caret, each apart from
+    /// the others.
+    fn drawn(width: u32, cursor: bool, caret: bool) -> Vec<u8> {
+        let ink = image::Rgba([20, 20, 20, 255]);
+        let mut frame = image::RgbaImage::from_pixel(100, 40, image::Rgba([250; 4]));
+        for y in 5..35 {
+            let bar = 5..5 + width;
+            let cursor = if cursor { 80..89 } else { 0..0 };
+            let caret = if caret { 95..96 } else { 0..0 };
+            for x in bar.chain(cursor).chain(caret) {
+                frame.put_pixel(x, y, ink);
+            }
+        }
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        frame
+            .write_to(&mut encoded, image::ImageFormat::Png)
+            .unwrap();
+        encoded.into_inner()
+    }
+
+    /// Runs over the frames `shown` answers by how long after the cited one
+    /// each is taken, 50 milliseconds apart.
+    fn sample_drawn(shown: impl Fn(Duration) -> (u32, bool, bool)) -> FrameSettling {
+        const STEP: Duration = Duration::from_millis(50);
+        let started = Instant::now();
+        let mut settling = FrameSettling::new(started, Some((0, 0)));
+        let mut previous = shown(Duration::ZERO);
+        let mut same = 0;
+        for index in 1..100 {
+            let elapsed = STEP * index;
+            let current = shown(elapsed);
+            let pixels = (current != previous).then(|| {
+                same = u64::from(index);
+                let png = |(width, cursor, caret)| drawn(width, cursor, caret);
+                difference(&png(previous), &png(current), 1.0, || false).unwrap()
+            });
+            previous = current;
+            let capture = STEP - SETTLE_POLL_INTERVAL;
+            if settling.observe(started + elapsed, capture, (same, same), pixels) == Next::Stop {
+                return settling;
+            }
+        }
+        panic!("sampling did not stop");
+    }
+
+    #[test]
+    fn a_flat_step_settles_wherever_a_cursor_or_a_caret_is_in_its_blink() {
+        // The bar takes two steps, the second as a caret may be turning too.
+        for phase in (0..900).step_by(50) {
+            for (cursor, caret) in [(true, false), (false, true)] {
+                let settling = sample_drawn(|elapsed| {
+                    let elapsed = elapsed.as_millis();
+                    let on = (elapsed + phase) / 450 % 2 == 0;
+                    let width = match elapsed {
+                        0 => 60,
+                        1..150 => 50,
+                        _ => 30,
+                    };
+                    (width, cursor && on, caret && on)
+                });
+                assert_eq!(
+                    (settling.frame_state, settling.deadline_reached),
+                    (ApplicationFrameState::Settled, false),
+                    "cursor {cursor}, caret {caret}, phase {phase}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_flat_cell_that_changes_again_settles_only_once_it_holds_still() {
+        // The last change comes just before the first has stood for a second.
+        let settling = sample_drawn(|elapsed| {
+            let width = match elapsed.as_millis() {
+                0 => 60,
+                1..1000 => 40,
+                _ => 50,
+            };
+            (width, false, false)
+        });
+
+        assert_eq!(settling.frame_state, ApplicationFrameState::Settled);
+        // Twenty frames to the change, then the quiet period's three.
+        assert_eq!(settling.frames_compared, 23);
     }
 }

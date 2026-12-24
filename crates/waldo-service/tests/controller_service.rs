@@ -3286,6 +3286,39 @@ fn flat_changes() -> [[image::RgbaImage; 2]; 4] {
 #[tokio::test]
 async fn a_flat_cell_changed_once_settles_as_a_change() {
     for frames in flat_changes() {
+        assert_settles_as_a_change(frames.to_vec(), Duration::from_millis(30)).await;
+    }
+}
+
+/// `frame` with a text caret drawn on it where `caret` is set.
+fn with_caret(mut frame: image::RgbaImage, caret: bool) -> image::RgbaImage {
+    if caret {
+        for y in 60..80 {
+            frame.put_pixel(150, y, INK);
+        }
+    }
+    frame
+}
+
+#[tokio::test]
+async fn a_flat_cell_changed_once_settles_while_a_caret_blinks_elsewhere() {
+    for (from, to) in [(40, 60), (60, 40)] {
+        for changed_at in [1, 6] {
+            let frames = (0..90)
+                .map(|frame| {
+                    let width = if frame < changed_at { from } else { to };
+                    with_caret(flat_bar(width), (frame + 3) / 9 % 2 == 0)
+                })
+                .collect();
+            assert_settles_as_a_change(frames, Duration::from_millis(30)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_flat_cell_changed_after_a_narrow_step_settles() {
+    for widths in [[60, 58, 40], [40, 42, 60]] {
+        let frames = widths.map(flat_bar).to_vec();
         assert_settles_as_a_change(frames, Duration::from_millis(30)).await;
     }
 }
@@ -3293,11 +3326,11 @@ async fn a_flat_cell_changed_once_settles_as_a_change() {
 #[tokio::test]
 async fn a_flat_cell_changed_once_settles_where_captures_are_too_slow_to_see_a_cursor_turn() {
     let [drawn, ..] = flat_changes();
-    assert_settles_as_a_change(drawn, Duration::from_millis(500)).await;
+    assert_settles_as_a_change(drawn.to_vec(), Duration::from_millis(500)).await;
 }
 
-async fn assert_settles_as_a_change(frames: [image::RgbaImage; 2], capture: Duration) {
-    let mut capturer = ScriptedFrameCapturer::images(frames.to_vec());
+async fn assert_settles_as_a_change(frames: Vec<image::RgbaImage>, capture: Duration) {
+    let mut capturer = ScriptedFrameCapturer::images(frames);
     capturer.capture = capture;
     let result = act_on_scripted_frames_with(capturer, 1.0, key_a, frame_changed).await;
 
