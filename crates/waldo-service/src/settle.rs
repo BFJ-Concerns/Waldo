@@ -21,13 +21,15 @@
 //! where only the caret blinked is unchanged, and a frame does not settle
 //! while a narrow difference is still undecided. The window is held open
 //! for one begun inside it until a caret would have turned back, and one
-//! capture more.
+//! capture more. Where captures are too far apart to follow a caret, and the
+//! frames go on differing, it is held for as many as a change then takes to
+//! show.
 
 use std::time::{Duration, Instant};
 
 use waldo_protocol::ApplicationFrameState;
 
-use crate::caret::{CARET_TURN, CaretBlinks, Difference, Verdict};
+use crate::caret::{CaretBlinks, Difference, Verdict};
 
 /// The least time the sampling window lasts, from just before the first
 /// capture.
@@ -112,14 +114,18 @@ impl FrameSettling {
             self.frames_compared += 1;
         }
         if let Some((previous_frame, previous_application_frame)) = previous {
-            if frame.1 != previous_application_frame {
-                let difference = pixels.unwrap_or(Difference::Wider);
-                if self.caret.classify(difference, now) == Verdict::Change {
-                    self.first_change.get_or_insert(now);
-                    self.last_change = now;
-                    self.frame_state = ApplicationFrameState::Changing;
-                }
-            } else if self.frame_state == ApplicationFrameState::Unchanged
+            let same_application_frame = frame.1 == previous_application_frame;
+            let difference = if same_application_frame {
+                Difference::None
+            } else {
+                pixels.unwrap_or(Difference::Wider)
+            };
+            if self.caret.classify(difference, now) == Verdict::Change {
+                self.first_change.get_or_insert(now);
+                self.last_change = now;
+                self.frame_state = ApplicationFrameState::Changing;
+            } else if same_application_frame
+                && self.frame_state == ApplicationFrameState::Unchanged
                 && frame.0 != previous_frame
             {
                 self.frame_state = ApplicationFrameState::CursorOnly;
@@ -157,7 +163,7 @@ impl FrameSettling {
             .undecided_since()
             .filter(|since| *since < deadline)
             .map_or(deadline, |since| {
-                deadline.max(since + CARET_TURN + next_capture)
+                deadline.max(since + self.caret.time_to_decide(next_capture))
             })
     }
 }
@@ -686,6 +692,32 @@ mod tests {
         assert_eq!(settling.frame_state, ApplicationFrameState::Settled);
         assert!(!settling.deadline_reached);
         assert_eq!(taken, 5);
+    }
+
+    #[test]
+    fn a_caret_blinking_faster_than_slow_captures_can_follow_is_unchanged() {
+        // Captures of 400 ms catch the caret of five blinks each further on
+        // as it fades in, and then a sixth faded out.
+        let caret = [60, 100, 140, 180, 230, 0, 0, 0];
+        let (settling, taken) = sample_pixels_captured_in(
+            Duration::from_millis(400),
+            field(true, 20, 250),
+            caret.map(|caret| field(true, caret, 250)),
+        );
+
+        assert_eq!(settling.frame_state, ApplicationFrameState::Unchanged);
+        assert_eq!(taken, 6);
+    }
+
+    #[test]
+    fn a_narrow_line_that_keeps_darkening_is_a_change_on_slow_captures() {
+        let (settling, _) = sample_pixels_captured_in(
+            Duration::from_millis(800),
+            field(true, 230, 250),
+            (1..).map(|step: u32| field(true, 230, 250 - (step % 20) as u8 * 10)),
+        );
+
+        assert_eq!(settling.frame_state, ApplicationFrameState::Changing);
     }
 
     #[test]

@@ -1707,6 +1707,22 @@ mod tests {
         use waldo_protocol::{Action, TextRoutePreference};
         use waldo_virtual_keyboard::{ActiveLayout, ActiveLayoutSource, VirtualKeyboardExecutor};
 
+        /// Asks until there is an answer: a compositor or an application on
+        /// a busy machine can miss the deadline of one read.
+        fn answered<T>(what: &str, mut ask: impl FnMut() -> Result<T, String>) -> T {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                match ask() {
+                    Ok(answer) => return answer,
+                    Err(reason) => assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for {what}: {reason}"
+                    ),
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
         let directory = TestDirectory::new();
         let desktop =
             PrivateDesktop::start(&DesktopSpec::in_directory(directory.0.join("d"))).unwrap();
@@ -1755,26 +1771,26 @@ mod tests {
         );
         // The probe's window is the only one its process opens.
         let process_windows = 1;
-        let window = {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            loop {
-                let snapshot = inspector.inspect(true).unwrap();
-                if let Some(window) = snapshot.windows.into_iter().find(|w| {
+        let window = answered("the probe's window to have focus", || {
+            assert!(application.0.try_wait().unwrap().is_none());
+            let snapshot = inspector.inspect(true).map_err(|error| error.to_string())?;
+            snapshot
+                .windows
+                .into_iter()
+                .find(|w| {
                     Some(&w.id) == snapshot.focused_window.as_ref()
                         && w.title.as_deref() == Some("Waldo text entry probe")
-                }) && let Ok(Ok(_)) =
-                    accessibility.focused_element(&window, process_windows, cancellation)
-                {
-                    break window;
-                }
-                assert!(application.0.try_wait().unwrap().is_none());
-                assert!(
-                    Instant::now() < deadline,
-                    "the first field never gained focus"
-                );
-                std::thread::sleep(Duration::from_millis(20));
-            }
+                })
+                .ok_or_else(|| "another window or none has it".into())
+        });
+        let focused = || {
+            answered("an element of the window to have focus", || {
+                accessibility
+                    .focused_element(&window, process_windows, cancellation)
+                    .map_err(|error| error.message)?
+            })
         };
+        let first = focused();
 
         let move_focus = {
             let accessibility = Arc::clone(&accessibility);
@@ -1789,22 +1805,15 @@ mod tests {
                         &cancellation,
                     )
                     .unwrap();
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while accessibility
-                    .element_state(original, "focused", &cancellation)
-                    .unwrap()
-                    != Some(false)
-                {
-                    assert!(Instant::now() < deadline, "Tab did not move focus");
-                    std::thread::sleep(Duration::from_millis(10));
-                }
+                answered("Tab to move focus", || {
+                    match accessibility.element_state(original, "focused", &cancellation) {
+                        Ok(Some(false)) => Ok(()),
+                        other => Err(format!("{other:?}")),
+                    }
+                });
             }
         };
 
-        let first = accessibility
-            .focused_element(&window, process_windows, cancellation)
-            .unwrap()
-            .unwrap();
         let edit =
             runtime.block_on(
                 accessibility.enter_focused_text(&first, "abc", cancellation, || {
@@ -1816,10 +1825,7 @@ mod tests {
             panic!("an edit must refuse when the field lost focus: {edit:?}");
         };
         assert_eq!(error.code, ErrorCode::FocusChanged);
-        let second = accessibility
-            .focused_element(&window, process_windows, cancellation)
-            .unwrap()
-            .unwrap();
+        let second = focused();
         move_focus(&second, &["shift", "Tab"]);
 
         for route in [
@@ -1829,32 +1835,9 @@ mod tests {
             if route == TextRoutePreference::Automatic {
                 // The paste case moved A to B. Move on to the non-editable
                 // key sink so automatic selects the virtual keyboard.
-                let second = accessibility
-                    .focused_element(&window, process_windows, cancellation)
-                    .unwrap()
-                    .unwrap();
-                focus_driver
-                    .execute(
-                        &Action::KeyChord {
-                            keys: vec!["Tab".into()],
-                        },
-                        cancellation,
-                    )
-                    .unwrap();
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while accessibility
-                    .element_state(&second, "focused", cancellation)
-                    .unwrap()
-                    != Some(false)
-                {
-                    assert!(Instant::now() < deadline, "Tab did not reach the key sink");
-                    std::thread::sleep(Duration::from_millis(10));
-                }
+                move_focus(&focused(), &["Tab"]);
             }
-            let original = accessibility
-                .focused_element(&window, process_windows, cancellation)
-                .unwrap()
-                .unwrap();
+            let original = focused();
             let move_focus = move_focus.clone();
             let reads = Arc::new(AtomicUsize::new(0));
             let layout: ActiveLayoutSource = Arc::new({
@@ -1904,10 +1887,10 @@ mod tests {
             );
             assert_eq!(failure.error().code, ErrorCode::FocusChanged, "{failure:?}");
             assert_eq!(reads.load(Ordering::Relaxed), 3);
-            assert_eq!(
-                inspector.inspect(false).unwrap().focused_window,
-                Some(window.id.clone())
-            );
+            let after = answered("the desktop to answer an inspection", || {
+                inspector.inspect(false).map_err(|error| error.to_string())
+            });
+            assert_eq!(after.focused_window, Some(window.id.clone()));
         }
         let fields: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
@@ -1915,7 +1898,7 @@ mod tests {
         assert_eq!(fields["b"], "");
         assert_eq!(fields["typed"], "");
         assert_eq!(desktop.end(), None);
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while application.0.try_wait().unwrap().is_none() {
             assert!(
                 Instant::now() < deadline,

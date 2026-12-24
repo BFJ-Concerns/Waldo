@@ -39,6 +39,12 @@ request is right.
   shows; and a scroll, a button press or a relative movement where nothing
   places the pointer, neither the cited observation nor a pointer action
   earlier in the batch. Put an absolute pointer movement before it.
+- `permission_needed`: the request is about the operator's live desktop,
+  and no yes of theirs for it stands. Nothing was looked at or done. The
+  message says why: they said no, the question their app put was closed
+  without an answer, or the app cannot put it, which alone leaves you to ask
+  in the conversation. `references/asking-permission.md` says what each asks
+  of you. Once a yes is recorded, send the same request again.
 - `unsupported_capability`: the desktop, the source or the route cannot do
   what was asked. Where the cause is the desktop's or a backend's, a
   limitation in Query gives the same reason; where it is the request's own
@@ -60,8 +66,9 @@ request is right.
   their window in `accessibility_window` as you observe, instead of focusing
   it again. `SKILL.md` says how a batch brings these on itself.
 - `stale_observation`: Waldo does not hold an observation the request
-  names for you on that desktop. From an Act, it is the one the batch cites
-  or one a `frame_changed` names, which also needs to be recent enough to
+  names for you on that desktop. From an Act, it is the one the batch cites,
+  which may never have reached you, as when its Observe was cancelled, or
+  one a `frame_changed` names, which also needs to be recent enough to
   keep its pixels (`references/outcome-and-frame-evidence.md`): Observe
   again. From an Observe, it is the
   one `continue_from` names, and the same Observe is refused again: send it
@@ -86,10 +93,16 @@ request is right.
 - `lease_held`: another connection is driving the desktop, a lease on it is
   still being released, or another connection's batch is still running
   there; your own batch still running on any desktop is refused the same
-  way. `SKILL.md` says what to do.
+  way. An Act sent just after your own Stop can meet it. Wait, and Query
+  again, whose `desktops` names the connection driving; where it stays held,
+  hand back to the operator rather than retry in a loop.
 - `cancelled`: as the whole answer to an Act, none of its actions ran:
-  a Stop of yours withdrew it, which `SKILL.md` covers, or Waldo is
-  shutting down. A batch cut short while it ran returns a result
+  a Stop of yours withdrew it, as the message then says, or Waldo is
+  shutting down. A Stop withdraws every Act sent before it that has not
+  begun, one still waiting on the operator's permission included, so do not
+  send that Act again as a retry. A yes they give to the question even so
+  stands for what you send next: where the Act is still wanted, plan it from
+  a new observation. A batch cut short while it ran returns a result
   instead, with `stop_reason` `cancelled`, which does not say what ended
   it: your own Stop does this, and so does the desktop ending. *A batch cut
   short while it ran* says what its receipts then show.
@@ -224,3 +237,8 @@ not put back. Read the one that applies instead of inferring the cause.
   be delivered. It comes on an Act that stopped early as well as on one
   that ran to its end. Its receipts stand and say which actions ran, so
   send nothing again on that account: Observe for an image.
+- **`limitation` on a `permission` result, or `permission_limitation` on
+  another.** An answer of the operator's could not be kept, taken back or
+  read. A request whose result has `permission_limitation` was let through,
+  on a yes that holds as `once`. `references/asking-permission.md` says what holds in
+  the other cases.

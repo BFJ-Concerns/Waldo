@@ -11,7 +11,8 @@
 # Without a Niri session, the gate runs the session tests on a disposable
 # desktop. With --all, the Python suite still runs if that session fails
 # before the suite can run. Live clipboard tests remain opt-in.
-# The final summary reports test omissions and their reasons.
+# The final summary names every test left out and why. A full run fails where
+# Cargo ignored a test that this script neither runs nor lists as opt-in.
 set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
@@ -50,20 +51,48 @@ short_test_directory() {
     mktemp -d "$parent/wg.XXXXXX"
 }
 
+# Why the stages from here on are not run, or empty while they are. The gate
+# still goes through them, so that each test they hold is named as left out.
+not_reached=
+
 failed=()
 stage() {
     local name="$1"
     shift
+    [[ -z "$not_reached" ]] || return 0
     printf '\n==> %s\n' "$name"
     if "$@"; then
         return 0
     fi
     failed+=("$name")
     if [[ "$run_all" == false ]]; then
-        printf '\nGate failed at: %s\n' "$name" >&2
-        exit 1
+        not_reached="${not_reached:-the gate stopped at the failure of $name}"
     fi
     return 0
+}
+
+# A stage made of others, which it names itself where they are not reached.
+stage_of_stages() {
+    if [[ -n "$not_reached" ]]; then
+        shift
+        "$@"
+    else
+        stage "$@"
+    fi
+}
+
+# Record that a test, or a suite whose tests are not known by name, was run or
+# named as left out.
+account_for() {
+    printf '%s\n' "$1" >>"$accounted_tests"
+}
+
+# Name a test or suite that is not reached, unless it is accounted for already.
+name_not_reached() {
+    if ! grep -qxF -- "$1" "$accounted_tests"; then
+        printf 'Omitted %s (not run: %s)\n' "$1" "$not_reached" >>"$test_omissions" || return 1
+        account_for "$1"
+    fi
 }
 
 verify_service_file() {
@@ -115,6 +144,62 @@ run_one_ignored_test() {
     fi
 }
 
+# Tests the gate never runs: each needs a live Niri session whose clipboard is
+# empty, and some replace the clipboard's owner.
+opt_in_tests=(
+    tests::live_snapshot_returns_within_its_hard_deadline
+    tests::live_ordered_publication_advertises_and_restores_one_exact_generation
+    an_owner_that_never_closes_its_pipe_hits_the_read_deadline
+    cancelling_a_read_waiting_on_an_owner_returns_promptly
+    a_completed_read_returns_the_owners_exact_bytes
+    empty_clipboard_preservation_returns_through_the_service
+)
+
+workspace_suite="the workspace suite, cargo test --workspace"
+python_suite="the Python launcher tests, scripts/tests"
+
+run_workspace_tests() {
+    local status=0
+    # A target that fails must not hide the tests of those after it.
+    bounded 20m cargo test --workspace --no-fail-fast | tee "$test_directory/workspace-tests" || status=$?
+    if (( status == 124 || status == 137 )); then
+        printf 'Omitted %s, past the last test in its output (it ran out of time)\n' \
+            "$workspace_suite" >>"$test_omissions"
+    elif (( status != 0 )) && ! grep -qE '^running [0-9]+ tests?$' "$test_directory/workspace-tests"; then
+        printf 'Omitted %s (not run: it did not build)\n' "$workspace_suite" >>"$test_omissions"
+    fi
+    # A test's name, a tab, and the reason its #[ignore] gives.
+    sed -nE $'s/\x1b\\[[0-9;]*m//g; s/^test (.+) \\.\\.\\. ignored(, (.*))?$/\\1\t\\3/p' \
+        "$test_directory/workspace-tests" >"$ignored_tests" || return 1
+    return "$status"
+}
+
+test_workspace() {
+    if [[ -n "$not_reached" ]]; then
+        name_not_reached "$workspace_suite"
+        return
+    fi
+    stage "cargo test" run_workspace_tests
+    account_for "$workspace_suite"
+}
+
+# Print the line in $ignored_tests of each test that was not run, omitted or
+# listed as opt-in.
+unaccounted_tests() {
+    awk -F '\t' 'NR == FNR { accounted[$1]++; next } accounted[$1]-- <= 0' \
+        <(printf '%s\n' "${opt_in_tests[@]}"; cat -- "$accounted_tests") "$ignored_tests"
+}
+
+check_every_test_is_accounted_for() {
+    local name reason status=0
+    while IFS=$'\t' read -r name reason; do
+        printf 'Cargo ignores %s (%s), and scripts/gate neither runs it nor lists it as opt-in.\n' \
+            "$name" "${reason:-no reason given}" >&2
+        status=1
+    done < <(unaccounted_tests)
+    return "$status"
+}
+
 omit_test() {
     local name="$1" reason="$2"
     printf 'Omitted %s (%s)\n' "$name" "$reason" | tee -a "$test_omissions" || return 1
@@ -124,11 +209,16 @@ omit_test() {
 test_with_prerequisites() {
     local name="$1" missing="$2"
     shift 2
+    if [[ -n "$not_reached" ]]; then
+        name_not_reached "$name"
+        return
+    fi
     if [[ -n "$missing" ]]; then
         stage "$name" omit_test "$name" "$missing"
     else
         stage "$name" run_one_ignored_test "$name" "$@"
     fi
+    account_for "$name"
 }
 
 missing_session_variables() {
@@ -172,11 +262,55 @@ test_live_session() {
 }
 
 test_python_launchers() {
-    stage "Python launcher tests" bounded 10m "${WALDO_GATE_PYTHON:-python3}" - "$test_omissions" <<'PYTHON'
+    if [[ -n "$not_reached" ]]; then
+        name_not_reached "$python_suite"
+        return
+    fi
+    stage "Python launcher tests" run_python_launchers
+    account_for "$python_suite"
+}
+
+run_python_launchers() {
+    local status=0 found="$test_directory/python-found" started="$test_directory/python-started"
+    : >"$started" || return 1
+    run_python_suite "$test_omissions" "$found" "$started" || status=$?
+    if [[ -e "$found" ]]; then
+        awk 'NR == FNR { started[$0]; next }
+            !($0 in started) { print "Omitted " $0 " (not run: the Python suite did not reach it)" }' \
+            <(echo; cat -- "$started") "$found" >>"$test_omissions" || return 1
+    elif (( status != 0 )); then
+        printf 'Omitted %s (not run: it did not start)\n' "$python_suite" >>"$test_omissions"
+    fi
+    return "$status"
+}
+
+run_python_suite() {
+    bounded 10m "${WALDO_GATE_PYTHON:-python3}" - "$@" <<'PYTHON'
 import sys
 import unittest
 
+
+def test_ids(suite):
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            yield from test_ids(test)
+        else:
+            yield test.id()
+
+
+class GateTestRunner(unittest.TextTestRunner):
+    def run(self, test):
+        with open(sys.argv[2], "w", encoding="utf-8") as found:
+            found.writelines(f"{name}\n" for name in test_ids(test))
+        return super().run(test)
+
+
 class GateTestResult(unittest.TextTestResult):
+    def startTest(self, test):
+        with open(sys.argv[3], "a", encoding="utf-8") as started:
+            print(test.id(), file=started)
+        super().startTest(test)
+
     def addSkip(self, test, reason):
         with open(sys.argv[1], "a", encoding="utf-8") as omissions:
             summary_reason = " ".join(reason.splitlines())
@@ -187,40 +321,38 @@ class GateTestResult(unittest.TextTestResult):
 unittest.main(
     module=None,
     argv=["unittest", "discover", "-s", "scripts/tests", "-v"],
-    testRunner=unittest.TextTestRunner(resultclass=GateTestResult, verbosity=2),
+    testRunner=GateTestRunner(resultclass=GateTestResult, verbosity=2),
 )
 PYTHON
 }
 
 test_session() {
-    local session_done="${WALDO_GATE_SESSION_DONE:-}"
-    unset WALDO_GATE_SESSION_DONE
-    if [[ "$use_disposable_session" == true ]]; then
-        if [[ -n "$session_done" ]]; then
+    if [[ -n "$not_reached" ]]; then
+        test_live_session
+        test_python_launchers
+    elif [[ "$use_disposable_session" == true ]]; then
+        if [[ "$in_disposable_session" == true ]]; then
             printf 'Disposable session did not provide Niri and Wayland sockets.\n' >&2
             return 1
         fi
         local -a args=()
-        # The child writes this after reaching the end of the Python stage,
-        # including when that stage failed in --all mode.
-        local python_done="$TMPDIR/python-done"
         if [[ "$run_all" == true ]]; then
             args+=(--all)
         fi
-        WALDO_GATE_SESSION_DONE="$python_done" stage "disposable Niri session" \
+        # The child records what it ran and left out in the same directory.
+        WALDO_GATE_SESSION_DIRECTORY="$test_directory" stage "disposable Niri session" \
             bounded 20m cargo run --quiet -p waldo-private-desktop --example gate-session -- \
             "$TMPDIR/n" scripts/gate --session-tests "${args[@]}"
-        if [[ "$run_all" == true && ! -f "$python_done" ]]; then
+        # Name what a session that did not start, or ended early, never ran.
+        not_reached="${not_reached:-the disposable Niri session ended first}" test_live_session
+        if [[ -n "$not_reached" ]] || ! grep -qxF -- "$python_suite" "$accounted_tests"; then
             # Partial session variables from the outer shell cannot stand
             # in for the failed disposable desktop.
             NIRI_SOCKET='' WAYLAND_DISPLAY='' test_python_launchers
         fi
     else
-        stage "live-session tests" test_live_session
+        stage_of_stages "live-session tests" test_live_session
         test_python_launchers
-        if [[ -n "$session_done" ]]; then
-            : >"$session_done" || return 1
-        fi
     fi
 }
 
@@ -254,19 +386,27 @@ missing_programs() {
 
 # Print what is missing. A failed probe is a gate error.
 private_desktop_manager_prerequisites() {
-    local names
-    if [[ ! -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus" ]]; then
-        printf 'systemd user bus socket unavailable'
-        return 0
-    fi
-    if ! names=$(env -u DBUS_SESSION_BUS_ADDRESS busctl --user --timeout=10s call \
-        org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ListNames); then
-        printf 'Could not inspect the systemd user bus.\n' >&2
+    local names missing tries deadline=$((SECONDS + 10))
+    # A manager that has just been started takes a moment to open its bus
+    # and to take its name there.
+    for (( tries = 20; ; tries-- )); do
+        names=
+        missing=
+        if [[ ! -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus" ]]; then
+            missing='systemd user bus socket unavailable'
+        elif names=$(env -u DBUS_SESSION_BUS_ADDRESS busctl --user --timeout=10s call \
+            org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ListNames 2>&1); then
+            [[ "$names" != *'"org.freedesktop.systemd1"'* ]] || return 0
+            missing='systemd user manager unavailable'
+        fi
+        (( tries > 1 && SECONDS < deadline )) || break
+        sleep 0.25
+    done
+    if [[ -z "$missing" ]]; then
+        printf '%s\nCould not inspect the systemd user bus.\n' "$names" >&2
         return 1
     fi
-    if [[ "$names" != *'"org.freedesktop.systemd1"'* ]]; then
-        printf 'systemd user manager unavailable'
-    fi
+    printf '%s' "$missing"
 }
 
 private_desktop_bus_prerequisites() (
@@ -338,14 +478,54 @@ PYTHON
     esac
 }
 
-run_private_desktop_tests() {
-    require_test_prerequisites="${WALDO_GATE_REQUIRE_PRIVATE_DESKTOPS:-0}" \
-        stage "private desktop tests" test_private_desktops
+qt_fixture_prerequisites() {
+    local missing status=0
+    missing=$(missing_programs python3)
+    if [[ -n "$missing" ]]; then
+        printf '%s' "$missing"
+        return 0
+    fi
+    bounded 30s python3 - <<'PYTHON' || status=$?
+import sys
+
+try:
+    from PySide6 import QtCore, QtTest, QtWidgets
+except ModuleNotFoundError as error:
+    if (error.name or "").split(".")[0] != "PySide6":
+        raise
+    sys.exit(3)
+PYTHON
+    case "$status" in
+        0) ;;
+        3) printf 'Python 3 with PySide6 unavailable' ;;
+        *) return "$status" ;;
+    esac
 }
 
-test_private_desktops() {
-    local niri compositor manager bus gtk runtime gtk_runtime x11
-    local french_glib=
+test_fixtures() {
+    local qt= status=0
+    if [[ -z "$not_reached" ]] && ! qt=$(qt_fixture_prerequisites); then
+        local not_reached="the check for PySide6 failed"
+        status=1
+    fi
+    test_with_prerequisites qt_entry_reports_each_button_transition_and_names_its_control \
+        "$qt" -p waldo-verification --test qt_fixture
+    return "$status"
+}
+
+run_fixture_tests() {
+    require_test_prerequisites="${WALDO_GATE_REQUIRE_FIXTURE_WINDOWS:-0}" \
+        stage_of_stages "fixture tests" test_fixtures
+}
+
+run_private_desktop_tests() {
+    require_test_prerequisites="${WALDO_GATE_REQUIRE_PRIVATE_DESKTOPS:-0}" \
+        stage_of_stages "private desktop tests" test_private_desktops
+}
+
+# Set what the private desktop tests are missing, in the variables that
+# test_private_desktops declares.
+find_private_desktop_prerequisites() {
     niri=$(missing_programs niri)
     compositor=$(missing_programs niri Xvfb)
     manager=$(missing_programs systemd-run systemctl busctl timeout)
@@ -374,9 +554,17 @@ test_private_desktops() {
         ! bounded 10s env -u DISPLAY xwayland-satellite :65535 --test-listenfd-support >/dev/null 2>&1; then
         x11="xwayland-satellite does not support on-demand activation"
     fi
-    local cgroup=
     if [[ ! -f /sys/fs/cgroup/cgroup.controllers ]]; then
         cgroup="no cgroup v2 hierarchy"
+    fi
+}
+
+test_private_desktops() {
+    local niri= compositor= manager= bus= gtk= runtime= gtk_runtime= x11= french_glib= cgroup=
+    local status=0
+    if [[ -z "$not_reached" ]] && ! find_private_desktop_prerequisites; then
+        local not_reached="a check for the private desktop prerequisites failed"
+        status=1
     fi
 
     test_with_prerequisites runtime::tests::the_nested_compositor_accepts_its_configuration \
@@ -452,10 +640,22 @@ test_private_desktops() {
         "$runtime" -p waldo-service --lib
     private_desktop_cleanup_test a_desktop_whose_compositor_died_is_closed_and_its_owner_given_a_new_one \
         "$runtime" "$x11" -p waldo-service --test private_desktop_failure
+    return "$status"
 }
 
 report_test_omissions() {
+    if [[ "$went_through_every_stage" == false ]]; then
+        not_reached="the gate was interrupted"
+        test_stages
+    fi
     printf '\nTest omissions:\n'
+    if [[ -s "$ignored_tests" ]]; then
+        local name reason
+        while IFS=$'\t' read -r name reason; do
+            printf 'Omitted %s (not in scripts/gate; ignored by Cargo: %s)\n' \
+                "$name" "${reason:-no reason given}"
+        done < <(unaccounted_tests) >>"$test_omissions"
+    fi
     if [[ -s "$test_omissions" ]]; then
         cat -- "$test_omissions"
     else
@@ -463,23 +663,45 @@ report_test_omissions() {
     fi
     if [[ "$mode" == full || "$mode" == --session-tests ]]; then
         printf 'Opt-in only (requires a live Niri session with an empty clipboard):\n'
-        printf '  waldo-clipboard: live_ unit tests and the live_session test target\n'
-        printf '  waldo-service: live_clipboard test target\n'
+        printf '  %s\n' "${opt_in_tests[@]}"
     fi
 }
 
+test_stages() {
+    case "$mode" in
+        full)
+            test_workspace
+            run_fixture_tests
+            run_private_desktop_tests
+            test_session
+            ;;
+        --private-desktops) run_private_desktop_tests ;;
+        --session-tests) test_session ;;
+    esac
+}
+
 require_test_prerequisites=0
+went_through_every_stage=false
+in_disposable_session=false
 if [[ "$mode" != --check ]]; then
-    # The disposable-session child records omissions alongside its completion
-    # marker. Only the outer gate prints the summary and removes the files.
-    if [[ "$mode" == --session-tests && -n "${WALDO_GATE_SESSION_DONE:-}" ]]; then
-        test_omissions="${WALDO_GATE_SESSION_DONE%/*}/test-omissions"
+    # The disposable-session child records what it ran and left out beside the
+    # outer gate's own record. Only the outer gate prints the summary and
+    # removes the files.
+    if [[ "$mode" == --session-tests && -n "${WALDO_GATE_SESSION_DIRECTORY:-}" ]]; then
+        test_directory="$WALDO_GATE_SESSION_DIRECTORY"
+        in_disposable_session=true
+        unset WALDO_GATE_SESSION_DIRECTORY
     else
         test_directory=$(short_test_directory)
-        test_omissions="$test_directory/test-omissions"
         trap 'report_test_omissions; rm -rf -- "$test_directory"' EXIT
         export TMPDIR="$test_directory"
     fi
+    test_omissions="$test_directory/test-omissions"
+    # The names of the ignored tests and the suites this run ran or omitted.
+    accounted_tests="$test_directory/accounted-tests"
+    # What Cargo ignored in the workspace suite, which only a full run has.
+    ignored_tests="$test_directory/ignored-tests"
+    touch -- "$accounted_tests"
     # A headless login can have a user manager without exporting its path.
     if [[ -z "${XDG_RUNTIME_DIR:-}" && -S "/run/user/$UID/bus" ]]; then
         export XDG_RUNTIME_DIR="/run/user/$UID"
@@ -489,21 +711,17 @@ if [[ "$mode" != --check ]]; then
     fi
 fi
 
-case "$mode" in
-    --private-desktops) run_private_desktop_tests ;;
-    --session-tests) test_session || exit 1 ;;
-    *)
-        stage "cargo fmt --check" bounded 5m cargo fmt --all --check
-        stage "cargo check" bounded 20m cargo check --workspace --all-targets
-        stage "clippy (warnings denied)" bounded 20m cargo clippy --workspace --all-targets -- -D warnings
-        stage "systemd-analyze verify" verify_service_file
-        if [[ "$mode" == full ]]; then
-            stage "cargo test" bounded 20m cargo test --workspace
-            run_private_desktop_tests
-            test_session || exit 1
-        fi
-        ;;
-esac
+if [[ "$mode" == full || "$mode" == --check ]]; then
+    stage "cargo fmt --check" bounded 5m cargo fmt --all --check
+    stage "cargo check" bounded 20m cargo check --workspace --all-targets
+    stage "clippy (warnings denied)" bounded 20m cargo clippy --workspace --all-targets -- -D warnings
+    stage "systemd-analyze verify" verify_service_file
+fi
+test_stages || exit 1
+if [[ "$mode" == full ]]; then
+    stage "every ignored test accounted for" check_every_test_is_accounted_for
+fi
+went_through_every_stage=true
 
 if [[ ${#failed[@]} -gt 0 ]]; then
     printf '\nGate failed at: %s\n' "${failed[*]}" >&2

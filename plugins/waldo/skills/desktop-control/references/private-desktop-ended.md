@@ -1,8 +1,17 @@
 # When your private desktop ends
 
-`SKILL.md` says how the end of a private desktop is told. From the moment
-the desktop stops, or Waldo begins closing it, Query's `desktops` no longer
-lists it either.
+A private desktop ends when its compositor stops, when the operator ends it,
+or when Waldo does after a long time unused. You find out in one of two ways:
+
+- **A refusal.** A request naming the desktop by its `desktop_id` answers
+  `unknown_desktop`, or one sent just as the compositor stops fails with a
+  retryable `backend_failure`: repeat that one.
+- **A stale Act.** An Act names no desktop, so it fails as ordinary
+  staleness does, with `stale_observation`; when the Observe you send next
+  answers `unknown_desktop`, the desktop has ended rather than changed.
+
+From the moment the desktop stops, or Waldo begins closing it, Query's
+`desktops` no longer lists it either.
 
 Start a new private desktop with a Query naming `private`, the one time
 `private` is sent again, and keep the new `desktop_id` to name the new desktop

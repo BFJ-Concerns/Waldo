@@ -970,7 +970,7 @@ async fn invalid_request_does_not_cancel_an_active_batch() {
         let _ = shutdown_rx.await;
     }));
     let mut stream = connect_and_start_blocking_act(&path, "invalid-during-act-test").await;
-    tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(2)))
+    tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(30)))
         .await
         .unwrap()
         .unwrap();
@@ -1928,7 +1928,7 @@ async fn a_stop_withdraws_the_acts_queued_behind_the_running_one() {
     };
     write_message(&mut stream, &act(3)).await.unwrap();
     let started_rx = tokio::task::spawn_blocking(move || {
-        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         started_rx
     })
     .await
@@ -1949,7 +1949,7 @@ async fn a_stop_withdraws_the_acts_queued_behind_the_running_one() {
     let mut withdrawn = Vec::new();
     loop {
         let response: ServerMessage =
-            tokio::time::timeout(Duration::from_secs(5), read_message(&mut stream))
+            tokio::time::timeout(Duration::from_secs(30), read_message(&mut stream))
                 .await
                 .expect("the controller answered every request")
                 .unwrap();
@@ -2009,7 +2009,7 @@ async fn a_request_split_across_batch_completion_is_read_whole() {
         let _ = shutdown_rx.await;
     }));
     let mut stream = connect_and_start_blocking_act(&path, "split-frame-test").await;
-    tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(2)))
+    tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(30)))
         .await
         .unwrap()
         .unwrap();
@@ -2030,7 +2030,7 @@ async fn a_request_split_across_batch_completion_is_read_whole() {
 
     proceed_tx.send(()).unwrap();
     let acted: ServerMessage =
-        tokio::time::timeout(Duration::from_secs(5), read_message(&mut stream))
+        tokio::time::timeout(Duration::from_secs(30), read_message(&mut stream))
             .await
             .expect("the batch must complete")
             .unwrap();
@@ -2042,7 +2042,7 @@ async fn a_request_split_across_batch_completion_is_read_whole() {
     stream.write_all(tail).await.unwrap();
     stream.flush().await.unwrap();
     let queried: ServerMessage =
-        tokio::time::timeout(Duration::from_secs(5), read_message(&mut stream))
+        tokio::time::timeout(Duration::from_secs(30), read_message(&mut stream))
             .await
             .expect("the split request must be answered")
             .unwrap();
@@ -2081,7 +2081,7 @@ async fn stop_response_waits_for_an_active_executor_to_quiesce() {
         let _ = shutdown_rx.await;
     }));
     let mut stream = connect_and_start_blocking_act(&path, "stop-quiescence-test").await;
-    tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(2)))
+    tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(30)))
         .await
         .unwrap()
         .unwrap();
@@ -2148,7 +2148,7 @@ impl ActionExecutor for CaptureStopProbe {
         self.resume_cleanup
             .lock()
             .unwrap()
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .unwrap();
         None
     }
@@ -2173,7 +2173,7 @@ impl ScreenCapturer for CaptureStopProbe {
             self.resume_capture
                 .lock()
                 .unwrap()
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(30))
                 .unwrap();
             self.capture_returning.store(true, Ordering::SeqCst);
             if self.fail_capture {
@@ -2303,7 +2303,7 @@ async fn stop_during_capture(during: StopDuringCapture) -> ActResult {
         actions
     })
     .await;
-    let cancellation = tokio::time::timeout(Duration::from_secs(5), started_rx)
+    let cancellation = tokio::time::timeout(Duration::from_secs(30), started_rx)
         .await
         .expect("Act must reach the blocked capture")
         .unwrap();
@@ -2325,7 +2325,7 @@ async fn stop_during_capture(during: StopDuringCapture) -> ActResult {
     )
     .await
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !cancellation.is_cancelled() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -2340,7 +2340,7 @@ async fn stop_during_capture(during: StopDuringCapture) -> ActResult {
     );
     resume_tx.send(()).unwrap();
 
-    tokio::time::timeout(Duration::from_secs(5), cleanup_rx)
+    tokio::time::timeout(Duration::from_secs(30), cleanup_rx)
         .await
         .expect("Stop must start cleanup after the capture returns")
         .unwrap();
@@ -2362,7 +2362,7 @@ async fn stop_during_capture(during: StopDuringCapture) -> ActResult {
 
     let mut stopped = false;
     for _ in 0..(if acted.is_some() { 1 } else { 2 }) {
-        let response = tokio::time::timeout(Duration::from_secs(5), responses.recv())
+        let response = tokio::time::timeout(Duration::from_secs(30), responses.recv())
             .await
             .expect("Stop and Act must answer")
             .unwrap();
@@ -2418,7 +2418,7 @@ async fn handover_response_waits_for_the_old_executor_to_quiesce() {
         .await
         .unwrap();
     let mut owner = connect_and_start_blocking_act(&path, "handover-owner").await;
-    tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(2)))
+    tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(30)))
         .await
         .unwrap()
         .unwrap();
@@ -2475,13 +2475,13 @@ async fn service_shutdown_waits_for_blocking_executor_quiescence() {
         let _ = shutdown_rx.await;
     }));
     let stream = connect_and_start_blocking_act(&path, "shutdown-test").await;
-    tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(2)))
+    tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(30)))
         .await
         .unwrap()
         .unwrap();
 
     shutdown_tx.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(2), task)
+    tokio::time::timeout(Duration::from_secs(30), task)
         .await
         .expect("service shutdown did not quiesce its executor")
         .unwrap()
@@ -2503,7 +2503,7 @@ async fn service_shutdown_does_not_wait_for_an_idle_pre_handshake_peer() {
     let stream = tokio::net::UnixStream::connect(&path).await.unwrap();
 
     shutdown_tx.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(2), task)
+    tokio::time::timeout(Duration::from_secs(30), task)
         .await
         .expect("pre-handshake peer prevented service shutdown")
         .unwrap()
@@ -2592,7 +2592,7 @@ async fn service_shutdown_abandons_blocked_query_and_act_replies() {
     // payload in the socket so the server cannot finish the write.
     let mut replies = Vec::new();
     for (name, peer) in [("Query", &mut query_peer), ("Act", &mut act_peer)] {
-        let payload_len = tokio::time::timeout(Duration::from_secs(5), peer.read_u32())
+        let payload_len = tokio::time::timeout(Duration::from_secs(30), peer.read_u32())
             .await
             .unwrap_or_else(|_| panic!("{name} reply never started"))
             .unwrap() as usize;
@@ -2601,7 +2601,7 @@ async fn service_shutdown_abandons_blocked_query_and_act_replies() {
     }
 
     shutdown_tx.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(2), task)
+    tokio::time::timeout(Duration::from_secs(30), task)
         .await
         .expect("a blocked reply prevented service shutdown")
         .unwrap()
@@ -2640,14 +2640,14 @@ async fn abnormal_client_disconnect_waits_for_executor_quiescence() {
         let _ = shutdown_rx.await;
     }));
     let mut stream = connect_and_start_blocking_act(&path, "disconnect-test").await;
-    tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(2)))
+    tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(30)))
         .await
         .unwrap()
         .unwrap();
 
     stream.write_u32(u32::MAX).await.unwrap();
     drop(stream);
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !finished.load(Ordering::Acquire) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -3644,7 +3644,7 @@ async fn a_refused_pointer_action_returns_one_fresh_observation_without_stop() {
         ]
     })
     .await;
-    let response = tokio::time::timeout(Duration::from_secs(5), read_message(&mut stream))
+    let response = tokio::time::timeout(Duration::from_secs(30), read_message(&mut stream))
         .await
         .expect("refused batch did not return")
         .unwrap();
@@ -3934,7 +3934,7 @@ async fn a_failed_handover_leaves_the_session_executable_and_reports_its_cleanup
         panic!("the target must connect")
     };
     let mut owner = connect_and_start_blocking_act(&path, "handover-owner").await;
-    tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(5)))
+    tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(30)))
         .await
         .unwrap()
         .expect("the batch must start executing");
@@ -3953,7 +3953,7 @@ async fn a_failed_handover_leaves_the_session_executable_and_reports_its_cleanup
     .unwrap();
     // The handover has validated the target and begun cleanup once it
     // cancels the running batch.
-    tokio::task::spawn_blocking(move || cancelled_rx.recv_timeout(Duration::from_secs(5)))
+    tokio::task::spawn_blocking(move || cancelled_rx.recv_timeout(Duration::from_secs(30)))
         .await
         .unwrap()
         .expect("the handover must cancel the running batch");
@@ -3962,7 +3962,7 @@ async fn a_failed_handover_leaves_the_session_executable_and_reports_its_cleanup
     // its side.
     target.shutdown().await.unwrap();
     let mut rest = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), target.read_to_end(&mut rest))
+    tokio::time::timeout(Duration::from_secs(30), target.read_to_end(&mut rest))
         .await
         .expect("the controller must close the departed target")
         .unwrap();
@@ -3971,7 +3971,7 @@ async fn a_failed_handover_leaves_the_session_executable_and_reports_its_cleanup
     let mut handover_error = None;
     for _ in 0..2 {
         let response: ServerMessage =
-            tokio::time::timeout(Duration::from_secs(5), read_message(&mut owner))
+            tokio::time::timeout(Duration::from_secs(30), read_message(&mut owner))
                 .await
                 .expect("the batch and the handover must both answer")
                 .unwrap();
@@ -4027,7 +4027,7 @@ async fn a_failed_handover_leaves_the_session_executable_and_reports_its_cleanup
     .await
     .unwrap();
     let acted: ServerMessage =
-        tokio::time::timeout(Duration::from_secs(5), read_message(&mut owner))
+        tokio::time::timeout(Duration::from_secs(30), read_message(&mut owner))
             .await
             .expect("the session must answer an Act after the failed handover")
             .unwrap();
@@ -4044,7 +4044,7 @@ async fn a_failed_handover_leaves_the_session_executable_and_reports_its_cleanup
     .await
     .unwrap();
     let stopped: ServerMessage =
-        tokio::time::timeout(Duration::from_secs(5), read_message(&mut owner))
+        tokio::time::timeout(Duration::from_secs(30), read_message(&mut owner))
             .await
             .expect("Stop must answer after the failed handover")
             .unwrap();

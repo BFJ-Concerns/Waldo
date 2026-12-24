@@ -27,14 +27,65 @@ agent needs it.
   observation was taken on. Identifiers belong to the desktop that
   reported them.
 - **When the live desktop is used.** The private desktop is the default.
-  The agent chooses the live desktop when the task needs something the
-  operator already has open there, such as a window, a signed-in
-  application or a document in progress, which a private desktop cannot
-  reach, or when the operator has asked for the work to be done there.
-  Where a private desktop cannot do the work, the task moves to the live
-  desktop only on the operator's word: a request that puts the work there,
-  a standing instruction, or an answer when the agent asks. Input there
-  takes over the operator's own pointer, keyboard focus and clipboard.
+  The live desktop is for a task that needs something the operator already
+  has open there, such as a window, a signed-in application or a document
+  in progress, for one a private desktop cannot do, and for work the
+  operator has asked to have done there. Input there takes over the
+  operator's own pointer, keyboard focus and clipboard.
+- **Permission for the live desktop.** The agent looks at the live desktop
+  and works on it only with the operator's permission. It sends its request,
+  and where no yes stands Waldo has the agent's app put one question to the
+  operator, for the whole desktop. A yes holds for this once or, where the
+  operator says always, for every agent that uses Waldo on the machine. An
+  agent about to start a program there from its shell, which Waldo cannot see,
+  first calls `permission` with `{"needed":["live_desktop"]}`, which puts the
+  same question. So does one about to run the `waldo` command on the live
+  desktop, a `query` or a `screenshot` of it included, because that command
+  asks nobody. `waldo permission` is the operator's own, and no agent gives
+  itself a yes with it.
+- **What the yes covers.** Some apps, the Antigravity CLI among them, show a
+  question of their own that says only which tool wants to run. So before the
+  question is put, the agent tells the operator in its conversation what it
+  covers: the whole of their desktop with everything open there, or all their
+  saved passwords and accounts.
+- **A yes that is already given.** A request that puts the work on the
+  operator's desktop has given permission for this once, and the agent records
+  it with `{"live_desktop":"once"}` before its first request there. A yes for
+  this once is lost when the server restarts, so an agent that had one earlier
+  in this conversation records it again without asking. A yes for good survives
+  a restart, so one that no longer stands has been taken back.
+- **When permission is refused.** `permission_needed` means that nothing was
+  looked at or done, and its message says which case it is. Where the operator
+  said no, or the question was closed unanswered, the agent leaves the live
+  desktop alone, says what it could not do, and does not ask again itself.
+  After an unanswered question it first checks that it had no yes already, in
+  the operator's request or lost in a restart, which it had yet to record.
+  Any further request there puts the question again.
+  Where the app cannot put the question, the agent asks in its conversation,
+  for this once or always, leaving out whatever the result of `permission`
+  shows as `declined`, and records the answer with
+  `{"live_desktop":"once"}` or `{"live_desktop":"always"}`. Whenever the
+  operator says always in the conversation, the agent records that, and where
+  they take a yes back, as by telling it to stop, it records `ask`: until it
+  does, the yes stands.
+- **Permission for passwords and accounts.** The agent also has permission
+  before it uses the operator's saved passwords or an account they are signed
+  in to, on a private desktop as on the live one: launching an application at
+  the operator's own profile, letting a password manager fill in a login, or
+  signing in as them. Waldo cannot tell when an agent does this and refuses
+  nothing, so the agent calls `permission` with `{"needed":["accounts"]}` first
+  and goes by the `outcome`. A task that needs the live desktop too names both,
+  so that one question covers them. A request that itself tells the agent to
+  use a password, profile or login has already given permission for what it
+  names, for this once. The agent goes ahead without asking and records
+  nothing, because a recorded `once` would cover every account until the
+  server ends. The same holds where the agent asks in its conversation: a yes
+  to one login is for that login and is not recorded, and `accounts` is
+  recorded only for a yes that was plainly to all of them. Waldo keeps no
+  yes for good for a single login. A task that merely turns out to need a
+  login has not given it.
+  A yes for the live desktop covers the windows already open on it, signed in
+  or not. It does not cover a saved password or a new sign-in.
 - **A private desktop outlasts its connection.** Stop leaves it open, and so
   does the end of the connection that started it, so the agent's
   `desktop_id` keeps naming it until it ends: `unknown_desktop` for a
@@ -117,11 +168,10 @@ agent needs it.
   observed again before work begins in it.
 - **Where no private desktop starts.** A request for one fails with the
   reason. Either the installation cannot run a private desktop, which
-  Query's `private_desktop` capability, read from the live desktop, also
-  reports, or the installation can run one and this desktop failed while
-  starting, which the capability does not show. In both cases the agent
-  tells the operator what Waldo reported, and acts on the live desktop only
-  on the operator's word.
+  Query's `private_desktop` capability also reports, or the installation can
+  run one and this desktop failed while starting, which the capability does
+  not show. In both cases the agent tells the operator what Waldo reported,
+  and uses the live desktop only with their permission.
 - **X11 on a private desktop.** A private desktop always runs Wayland
   applications, and runs X11 applications where the machine has what Niri
   needs to serve them. `capabilities.x11` in a Query of the private desktop
@@ -134,21 +184,16 @@ agent needs it.
   private desktop or the live one; whether it then exits or keeps running
   is its own behaviour, so the agent reads its output and Query's
   `windows`. A task that needs such a program is one the private desktop
-  cannot serve, and the live desktop is not offered for it unchecked: X11
-  on both desktops rests on the same programs on the machine, so the live
-  desktop may lack it too, and one desktop's capability does not answer
-  for the other. The agent first reads `capabilities.x11` in a Query of
-  the live desktop, which changes nothing there and so needs no word
-  from the operator. Where it is available, the agent tells the operator
-  what Waldo reported of the private desktop and that the task can be done
-  on the live one, and acts there only on their word, as where no private
-  desktop starts. Where it is not, or that Query fails, the agent reports
-  what Waldo said of each desktop and neither offers the live desktop nor
-  moves there on a word given in advance, because nothing shows the
-  program would run there: where the live desktop has no X11 it would
-  find no display it can open there either, and a failed Query shows
-  nothing either way. The same check comes before the live desktop
-  where no private desktop started and the task needs such a program.
+  cannot serve. The live desktop may lack X11 too, since X11 on both
+  desktops rests on the same programs on the machine, and one desktop's
+  capability does not answer for the other. So the agent tells the operator
+  what Waldo reported of the private desktop and that theirs may be able to
+  run the program. It then sends a Query of the live desktop, which has them
+  asked, and reads `capabilities.x11` in the result before anything else.
+  Where that is not available, or the Query fails, the agent reports what
+  Waldo said of each desktop and does nothing there, because nothing shows
+  the program would run. The same check comes first where no private desktop
+  started and the task needs such a program.
 - **Where a private desktop ends.** The agent recognises the end, tells an
   ended desktop from a lost connection, and recovers as
   [When a private desktop ends](#when-a-private-desktop-ends) describes.
@@ -196,7 +241,40 @@ agent needs it.
 - **Coordinate conversion.** The linear image-to-logical formula in
   [Image coordinates and results](usage.md#image-coordinates-and-results), with
   no undeclared display or preview scale and no second rotation or reflection
-  on transformed outputs.
+  on transformed outputs. Where a picture came in parts, a point in one part
+  maps into that part's own `logical_bounds` by its `image_pixels`, and the
+  whole picture's `model_image_pixels` plays no part.
+- **Pictures in parts.** On a client that shows its model only small
+  pictures, one observation's picture can arrive as several, each after a
+  line giving its number and where it lies. Together they are that one
+  observation: the agent reads them all, and a batch planned from any of
+  them cites it. An element cut by an edge continues in the part beside it.
+- **Looking closer.** The agent observes a whole output to find things and
+  see the general layout, and a region of it to read detail or while the
+  work stays in one part of the screen. Where something is too small or
+  unclear to read with certainty, it observes a region around that part and
+  neither guesses nor observes the whole output again. A region within
+  `WALDO_MODEL_IMAGE_MAX_EDGE` leaves Waldo unscaled. Waldo never enlarges a
+  picture, so where a small unscaled region is still unclear the agent reads
+  the text through accessibility or uses the application's own zoom.
+- **Pictures saved to a file.** Some clients save a picture they do not show
+  to a file that the model has to open. With Waldo's Antigravity CLI plugin
+  that is left only for a picture that would need more than nine parts. The
+  rest of the result stands, receipts included. The agent observes a region
+  where it knows which part matters, and opens the file where it does not,
+  or where the region's picture was saved too. It goes by whether it can see
+  the picture: the CLI's `[Resource offloaded to file://` line accompanies
+  every image, so one the agent was shown needs no file opened.
+- **Working within a region.** An Act's result shows the source of the
+  observation it cited, so a batch citing a region returns a picture of that
+  region, which can ground the next. The region holds every point the actions
+  need and the place where their effect will show; a position outside it is
+  refused. A `frame_changed` predicate names an observation of that same
+  region. The result shows nothing beyond the region's edge, so the agent
+  observes the whole output again when the work moves or the expected effect
+  does not appear. A closing `capture` action changes the source without a
+  separate Observe.
+
 ## Accessibility elements
 
 - **Accessibility elements.** An observation taken with
@@ -406,10 +484,14 @@ agent needs it.
   input, so a difference no wider than a text caret, and no taller than a
   line of large text, is no change at once: it is a blink once its
   pixels have turned back the way they came, and a change where they still
-  go one way a second after the first such difference, as a growing fill,
+  go one way a second after the first such difference, and at least six
+  differences have gone so if any two frames since came more than 250 ms
+  apart, as a growing fill,
   text drawn a sliver at a time or a thin line whose colour keeps moving
   do; until then the frame is not `settled`, and Act goes on starting
-  captures until a second and one capture after the first such difference
+  captures until a second and one capture after the first such difference,
+  or up to five captures after it where frames come that far apart and go
+  on differing,
   to see which it is, and the last of them may end later. Typing then settles once the
   text holds still, a key after which only the caret blinked leaves the
   frame `unchanged`, and something wider that keeps changing, such as a

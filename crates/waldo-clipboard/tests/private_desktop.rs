@@ -46,7 +46,7 @@ fn a_read_keeps_completed_bytes_when_the_offer_is_withdrawn() {
         assert_eq!(BASE64.decode(data_base64).unwrap(), expected);
         owner
             .transfers
-            .recv_timeout(std::time::Duration::from_secs(1))
+            .recv_timeout(std::time::Duration::from_secs(30))
             .expect("the owner served the read");
     }
 
@@ -60,7 +60,7 @@ fn a_read_keeps_completed_bytes_when_the_offer_is_withdrawn() {
         );
         owner
             .transfers
-            .recv_timeout(std::time::Duration::from_secs(1))
+            .recv_timeout(std::time::Duration::from_secs(30))
             .expect("the owner served the snapshot");
     }
     assert_eq!(desktop.end(), None);
@@ -137,12 +137,12 @@ fn paste_leaves_a_new_clipboard_owner_in_place() {
     );
     previous
         .transfers
-        .recv_timeout(std::time::Duration::from_secs(1))
+        .recv_timeout(std::time::Duration::from_secs(30))
         .unwrap();
     let mut snapshot = executor.snapshot_for_paste(&cancellation).unwrap();
     previous
         .transfers
-        .recv_timeout(std::time::Duration::from_secs(1))
+        .recv_timeout(std::time::Duration::from_secs(30))
         .expect("the old owner served the snapshot");
     let replacement = start_owner(b"replacement");
 
@@ -178,7 +178,7 @@ fn paste_leaves_a_new_clipboard_owner_in_place() {
     assert_eq!(BASE64.decode(data_base64).unwrap(), b"replacement");
     replacement
         .transfers
-        .recv_timeout(std::time::Duration::from_secs(1))
+        .recv_timeout(std::time::Duration::from_secs(30))
         .expect("the new owner still served the read");
     let mut snapshot = executor.snapshot_for_paste(&cancellation).unwrap();
     executor
@@ -188,7 +188,7 @@ fn paste_leaves_a_new_clipboard_owner_in_place() {
         .confirm_paste_offer(&snapshot, &cancellation)
         .unwrap();
     let late_owner = start_owner(b"late replacement");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         if let Err(error) = executor.check_paste_offer(&snapshot) {
             assert!(error.message.contains("clipboard ownership changed"));
@@ -247,7 +247,7 @@ fn checking_selection_does_not_request_a_transfer() {
     );
     owner
         .transfers
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(30))
         .expect("the explicit read requested a transfer");
     drop(owner);
     assert_eq!(desktop.end(), None);

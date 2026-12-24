@@ -129,7 +129,7 @@ impl ActionExecutor for CountingExecutor {
             overlap.changed.notify_all();
             let (entered, _) = overlap
                 .changed
-                .wait_timeout_while(entered, Duration::from_secs(5), |entered| *entered < 3)
+                .wait_timeout_while(entered, Duration::from_secs(30), |entered| *entered < 3)
                 .unwrap();
             if *entered < 3 {
                 return Err(ActionExecutionFailure::not_executed(

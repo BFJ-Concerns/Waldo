@@ -1,7 +1,11 @@
 """Two labelled fields and a key sink, recording what each holds or was typed.
 
 Field A has focus when the window opens. Every change rewrites the record,
-a JSON object at the path given, so a test reads where text arrived.
+a JSON object at the path given, so a test reads where text arrived. A frame
+on the screen can trail the record for as long as the machine is busy, so the
+key sink is filled with blue and with red at ten times the length of field A's
+text, drawn in the same frame as that text. The caret of the field with the
+focus blinks for ten minutes after the last input.
 """
 
 import json
@@ -16,7 +20,7 @@ from gi.repository import Gdk, Gio, Gtk
 
 
 record = Path(sys.argv[1])
-state = {"a": "alpha", "b": "", "activated": "", "typed": ""}
+state = {"a": "alpha", "b": "", "b_selection": [0, 0], "activated": "", "typed": ""}
 
 
 def save():
@@ -29,6 +33,9 @@ def labelled(widget, label):
 
 
 def activate(app):
+    # The default is ten seconds, which a slow test outlasts. GTK counts the
+    # time in microseconds in 32 bits, so an hour overflows it.
+    Gtk.Settings.get_default().set_property("gtk-cursor-blink-timeout", 600)
     window = Gtk.ApplicationWindow(application=app, title="Waldo text entry probe")
     window.set_default_size(420, 320)
     column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=24)
@@ -38,13 +45,38 @@ def activate(app):
 
     first = labelled(Gtk.Entry(text=state["a"]), "Waldo field A")
     second = labelled(Gtk.Entry(), "Waldo field B")
+    sink = labelled(Gtk.DrawingArea(), "Waldo key sink")
+    sink.set_content_height(60)
+
+    sink.set_name("sink")
+    style = Gtk.CssProvider()
+    Gtk.StyleContext.add_provider_for_display(
+        window.get_display(), style, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+    )
+
+    def fill_sink():
+        red = min(10 * len(first.get_text()), 255)
+        style.load_from_data(f"#sink {{ background: rgb({red}, 0, 200); }}".encode())
+
+    fill_sink()
     for key, entry in (("a", first), ("b", second)):
 
         def changed(entry, key=key):
             state[key] = entry.get_text()
+            fill_sink()
             save()
 
         entry.connect("changed", changed)
+
+    # The two ends of field B's selection, both at the caret when it is empty.
+    def selection_changed(*_):
+        bounds = second.get_selection_bounds()
+        caret = second.get_position()
+        state["b_selection"] = list(bounds) if bounds else [caret, caret]
+        save()
+
+    second.connect("notify::cursor-position", selection_changed)
+    second.connect("notify::selection-bound", selection_changed)
 
     def activated(entry):
         state["activated"] = entry.get_text()
@@ -52,8 +84,6 @@ def activate(app):
 
     second.connect("activate", activated)
 
-    sink = labelled(Gtk.DrawingArea(), "Waldo key sink")
-    sink.set_content_height(60)
     sink.set_focusable(True)
     click = Gtk.GestureClick()
     click.connect("pressed", lambda *_: sink.grab_focus())

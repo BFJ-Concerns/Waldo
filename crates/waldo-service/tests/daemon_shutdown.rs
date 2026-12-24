@@ -57,13 +57,13 @@ async fn sigterm_removes_the_bound_controller_socket() {
             .spawn()
             .unwrap(),
     );
-    wait_for_socket(&socket, Duration::from_secs(5));
+    wait_for_socket(&socket, Duration::from_secs(30));
     // Backends initialise before the socket is bound, but signal registration
     // follows binding, so a visible socket does not yet mean SIGTERM is
     // handled. A completed handshake proves the daemon is serving, with its
     // signals registered, before we stop it.
     let client = tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(30),
         ControllerClient::connect(&socket, ClientId::new("shutdown-test").unwrap()),
     )
     .await
@@ -74,7 +74,7 @@ async fn sigterm_removes_the_bound_controller_socket() {
     let signal_result =
         unsafe { nix::libc::kill(i32::try_from(child.0.id()).unwrap(), nix::libc::SIGTERM) };
     assert_eq!(signal_result, 0);
-    let status = wait_for_exit(&mut child.0, Duration::from_secs(5));
+    let status = wait_for_exit(&mut child.0, Duration::from_secs(30));
 
     assert!(status.success(), "{status}");
     assert!(!socket.exists());

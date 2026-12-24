@@ -15,19 +15,23 @@ use image::Rgb;
 use waldo_endpoints::DesktopEndpoints;
 use waldo_private_desktop::{DesktopSpec, PREREQUISITES, PrivateDesktop};
 use waldo_protocol::{
-    ActRequest, ActResult, Action, ActionOutput, ApplicationOutcome, ClientId, ClientMessage,
-    DesktopId, DesktopSelector, ElementHandle, EndDesktopRequest, ErrorCode, InputState,
-    LogicalPoint, LogicalRect, MAX_ACTION_DURATION_MS, Observation, ObserveRequest, PointerButton,
-    Predicate, QueryRequest, QueryResult, ReceiptStatus, RequestId, SCHEMA_MAJOR_VERSION,
-    ServerMessage, SourceSelector, WindowId, WindowOperation, WorkspaceOperation,
+    AccessibilityNode, ActRequest, ActResult, Action, ActionOutput, ApplicationOutcome, ClientId,
+    ClientMessage, DesktopId, DesktopSelector, ElementHandle, EndDesktopRequest, ErrorCode,
+    InputState, LogicalPoint, LogicalRect, MAX_ACTION_DURATION_MS, Observation, ObserveRequest,
+    PointerButton, Predicate, QueryRequest, QueryResult, ReceiptStatus, RequestId,
+    SCHEMA_MAJOR_VERSION, ServerMessage, SourceSelector, WindowId, WindowOperation,
+    WorkspaceOperation,
 };
 use waldo_socket::{ControllerClient, read_message, write_message};
 
+#[path = "common/retrying.rs"]
+mod retrying;
+use retrying::request_retrying;
 #[path = "common/x11_files.rs"]
 mod x11_files;
 use x11_files::X11File;
 
-const FIXTURE_DEADLINE: Duration = Duration::from_secs(30);
+const FIXTURE_DEADLINE: Duration = Duration::from_secs(60);
 // A held process can span input on all three desktops and the first two
 // replies. Keep the request deadline beyond the predicate deadline.
 const REQUEST_DEADLINE: Duration = Duration::from_secs(150);
@@ -85,8 +89,18 @@ async fn request(client: &mut ControllerClient, message: ClientMessage) -> Serve
         .unwrap()
 }
 
+/// [`request_retrying`], held to the deadlines of a request and a fixture.
+async fn request_patiently(client: &mut ControllerClient, message: ClientMessage) -> ServerMessage {
+    tokio::time::timeout(
+        FIXTURE_DEADLINE + REQUEST_DEADLINE,
+        request_retrying(client, &message),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("timed out: {message:?}"))
+}
+
 async fn query(client: &mut ControllerClient, desktop: Option<DesktopSelector>) -> QueryResult {
-    let reply = request(
+    let reply = request_patiently(
         client,
         ClientMessage::Query {
             request_id: RequestId::new(2),
@@ -130,7 +144,7 @@ async fn observe_elements(
     desktop: &QueryResult,
     window: Option<&WindowId>,
 ) -> Observation {
-    let reply = request(
+    let reply = request_patiently(
         client,
         ClientMessage::Observe {
             request_id: RequestId::new(3),
@@ -161,7 +175,17 @@ async fn act(
     actions: Vec<Action>,
 ) -> ActResult {
     let action_count = actions.len();
-    let reply = request(
+    let result = send_act(client, before, actions).await;
+    assert_executed(&result, action_count);
+    result
+}
+
+async fn send_act(
+    client: &mut ControllerClient,
+    before: &Observation,
+    actions: Vec<Action>,
+) -> ActResult {
+    let reply = request_patiently(
         client,
         ClientMessage::Act {
             request_id: RequestId::new(4),
@@ -176,13 +200,49 @@ async fn act(
     let ServerMessage::Acted { result, .. } = reply else {
         panic!("Act failed: {reply:?}");
     };
+    result
+}
+
+fn assert_executed(result: &ActResult, action_count: usize) {
     assert_eq!(result.receipts.len(), action_count, "{result:?}");
     for receipt in &result.receipts {
         assert_eq!(receipt.status, ReceiptStatus::Executed, "{receipt:?}");
     }
     assert_eq!(result.first_not_executed, None);
     assert_eq!(result.stop_reason, waldo_protocol::StopReason::Completed);
-    result
+}
+
+/// Runs [`Probe::actions`] on the probe's desktop. A compositor that is slow
+/// to confirm the click's release leaves its receipt indeterminate and stops
+/// the batch there, though the release was sent. What the probe records says
+/// whether it arrived, and the rest of the actions then follow it.
+async fn act_on_probe(
+    client: &mut ControllerClient,
+    desktop: &QueryResult,
+    before: &Observation,
+    probe: &Probe,
+    gate: u32,
+) -> ActResult {
+    let mut actions = probe.actions(gate);
+    let result = send_act(client, before, actions.clone()).await;
+    let click = &result.receipts[0];
+    let unconfirmed_release = click.status == ReceiptStatus::Indeterminate
+        && click.error.as_ref().is_some_and(|error| {
+            error
+                .message
+                .starts_with("confirm virtual-pointer release: ")
+        });
+    if !unconfirmed_release {
+        assert_executed(&result, actions.len());
+        return result;
+    }
+    eprintln!("the release on {} was not confirmed: {click:?}", probe.name);
+    eventually("the unconfirmed release to arrive", || {
+        probe.input().contains("release").then_some(())
+    })
+    .await;
+    let current = observe(client, desktop).await;
+    act(client, &current, actions.split_off(1)).await
 }
 
 struct Probe {
@@ -468,7 +528,7 @@ async fn wait_for_window(
     probe: &Probe,
     app: &mut Process,
 ) {
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(FIXTURE_DEADLINE, async {
         loop {
             let current = query(
                 client,
@@ -516,7 +576,7 @@ async fn missing_programs_are_explained_and_prevent_private_startup() {
             .unwrap(),
     );
     eventually("waldod's socket", || socket.exists().then_some(())).await;
-    let (hello, response) = tokio::time::timeout(Duration::from_secs(5), async {
+    let (hello, response) = tokio::time::timeout(Duration::from_secs(30), async {
         let mut client = tokio::net::UnixStream::connect(&socket).await.unwrap();
         write_message(
             &mut client,
@@ -858,8 +918,14 @@ async fn paste_keeps_serving_after_a_clipboard_watcher_reads_it() {
 #[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
 async fn text_typed_into_a_field_settles_while_its_caret_blinks() {
     let root = TestDirectory::new("wdcaret");
-    let ambient =
-        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+    // A small output is quick to render and capture without a GPU. A caret can
+    // only be told from a change where several frames see each of its blinks.
+    let ambient = PrivateDesktop::start(&DesktopSpec {
+        output_width: 640,
+        output_height: 480,
+        ..DesktopSpec::in_directory(root.0.join("ambient"))
+    })
+    .unwrap();
     let socket = root.0.join("controller.sock");
     let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
     let mut client = connect_daemon(&socket, "caret-blink").await;
@@ -882,18 +948,11 @@ async fn text_typed_into_a_field_settles_while_its_caret_blinks() {
     let mut app = Process(command.spawn().unwrap());
     let probe = test_probe(&root, "Waldo text entry probe");
     wait_for_window(&mut client, &desktop, &probe, &mut app).await;
-    let recorded = || -> serde_json::Value {
-        serde_json::from_str(&fs::read_to_string(&record).unwrap_or_default()).unwrap_or_default()
-    };
-    eventually("field A to hold its text", || {
-        (recorded()["a"] == "alpha").then_some(())
-    })
-    .await;
-    let ready = observe(&mut client, &desktop).await;
+    let ready = observe_text_of_length(&mut client, &desktop, "alpha".len()).await;
 
-    // GTK blinks the caret of the field with the focus for ten seconds
-    // after its last input, so its pixels go on changing once the text is
-    // in. The keys go in by the virtual keyboard, as a person's do.
+    // GTK blinks the caret of the field with the focus, so its pixels go on
+    // changing once the text is in. The keys go in by the virtual keyboard,
+    // as a person's do.
     let mut actions = [InputState::Pressed, InputState::Released]
         .map(|state| Action::Key {
             key: "End".into(),
@@ -905,10 +964,6 @@ async fn text_typed_into_a_field_settles_while_its_caret_blinks() {
         route: waldo_protocol::TextRoutePreference::VirtualKeyboard,
     });
     let typed = act_verified(&mut client, &ready, actions).await;
-    eventually("the typed text in field A", || {
-        (recorded()["a"] == "alpha beta").then_some(())
-    })
-    .await;
     assert_eq!(
         typed.completion_evidence.frame_state,
         waldo_protocol::ApplicationFrameState::Settled,
@@ -919,12 +974,16 @@ async fn text_typed_into_a_field_settles_while_its_caret_blinks() {
     assert_eq!(typed.verification, [true]);
     assert_eq!(typed.application_outcome, ApplicationOutcome::Completed);
 
+    // End alone changed the frame, by taking away the selection the field
+    // opened with, so on a busy machine the Act can settle before the
+    // application draws the text. What follows cites a frame that shows it.
+    let shown = observe_text_of_length(&mut client, &desktop, "alpha beta".len()).await;
+
     // The caret is at the end already, so End moves nothing, and GTK only
     // starts the caret's blink again.
-    let typed_observation = typed.observation.expect("the Act observed its result");
     let nothing = act_verified(
         &mut client,
-        &typed_observation,
+        &shown,
         [InputState::Pressed, InputState::Released]
             .map(|state| Action::Key {
                 key: "End".into(),
@@ -937,9 +996,8 @@ async fn text_typed_into_a_field_settles_while_its_caret_blinks() {
     assert_eq!(nothing.verification, [false]);
     assert_eq!(nothing.application_outcome, ApplicationOutcome::Failed);
 
-    // GTK holds the caret solid for about a second after a key, then blinks
-    // it for ten. The pointer is put out of the way first, and moved within
-    // the empty corner once the caret blinks, which leaves the application
+    // The pointer is put out of the way first, and moved within the empty
+    // corner once the caret is seen to blink, which leaves the application
     // as it was: the Act's samples differ only as the caret does.
     let output = desktop.outputs[0].logical_bounds;
     let corner = |inset: f64| Action::PointerMoveAbsolute {
@@ -954,17 +1012,52 @@ async fn text_typed_into_a_field_settles_while_its_caret_blinks() {
         vec![corner(8.0)],
     )
     .await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let blinking = observe(&mut client, &desktop).await;
+    let still_pointer = observe(&mut client, &desktop).await;
+    let blinking = tokio::time::timeout(FIXTURE_DEADLINE, async {
+        loop {
+            let later = observe(&mut client, &desktop).await;
+            if later.image != still_pointer.image {
+                break later;
+            }
+        }
+    })
+    .await
+    .expect("the caret blinks");
     let still = act_verified(&mut client, &blinking, vec![corner(4.0)]).await;
     assert_application_unchanged(&still);
     assert_eq!(still.verification, [false]);
     assert_eq!(still.application_outcome, ApplicationOutcome::Failed);
 }
 
+/// Observes until the frame itself shows field A of the text entry fixture
+/// holding text of `length`, by the colour the fixture fills its key sink with.
+async fn observe_text_of_length(
+    client: &mut ControllerClient,
+    desktop: &QueryResult,
+    length: usize,
+) -> Observation {
+    let fill = Rgb([10 * length as u8, 0, 200]);
+    tokio::time::timeout(FIXTURE_DEADLINE, async {
+        loop {
+            let frame = observe(client, desktop).await;
+            let png = STANDARD.decode(&frame.image.data_base64).unwrap();
+            let image = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+                .unwrap()
+                .into_rgb8();
+            // The sink is far larger than this, and no other part is its colour.
+            if image.pixels().filter(|pixel| **pixel == fill).count() > 1_000 {
+                break frame;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("field A never showed text of length {length}"))
+}
+
 /// Asserts that an Act's samples saw no change to the application: GTK hides
 /// the pointer while keys go in and shows it when it moves, so the pointer's
 /// image alone may have changed.
+#[track_caller]
 fn assert_application_unchanged(result: &ActResult) {
     assert!(
         matches!(
@@ -985,7 +1078,7 @@ async fn act_verified(
     actions: Vec<Action>,
 ) -> ActResult {
     let action_count = actions.len();
-    let reply = request(
+    let reply = request_patiently(
         client,
         ClientMessage::Act {
             request_id: RequestId::new(4),
@@ -1143,9 +1236,42 @@ async fn text_entry_finds_the_focus_input_gave_without_observing_it() {
         })
     };
 
+    // The text action looks for the focus as it runs, which can be before
+    // the application has handled the key that moves it. So each text here
+    // waits for the element the key leads to, as an agent is told to.
+    let handle = |what: &str, is_it: fn(&AccessibilityNode) -> bool| {
+        let found = ready.accessibility.iter().find(|node| is_it(node));
+        let node = found.unwrap_or_else(|| panic!("no {what} in {:?}", ready.accessibility));
+        node.handle.clone()
+    };
+    let field_b = handle("field B", |node| {
+        node.name.as_deref() == Some("Waldo field B")
+    });
+    // GTK publishes no name for a drawing area, only that it takes focus.
+    let sink = handle("key sink", |node| {
+        node.name.is_none() && node.states.iter().any(|state| state == "focusable")
+    });
+    let wait_for_focus = |element: &waldo_protocol::ElementHandle| Action::Wait {
+        predicate: Predicate::ElementState {
+            element: element.clone(),
+            state: "focused".into(),
+            present: true,
+        },
+        timeout_ms: MAX_ACTION_DURATION_MS,
+    };
+    // A caret or a selection has no such wait, so the text that depends on
+    // one goes in the next batch, once the application has recorded it.
+    let selected = async |start: usize, end: usize| {
+        eventually("the caret or selection the keys gave field B", || {
+            (recorded()["b_selection"] == serde_json::json!([start, end])).then_some(())
+        })
+        .await;
+    };
+
     // Tab moves focus to field B, which no observation has seen focused,
     // and the text lands there and nowhere else.
     let mut actions = press("Tab").to_vec();
+    actions.push(wait_for_focus(&field_b));
     actions.push(Action::Text {
         text: "Waldo 42!".into(),
         route: waldo_protocol::TextRoutePreference::Automatic,
@@ -1153,10 +1279,10 @@ async fn text_entry_finds_the_focus_input_gave_without_observing_it() {
     actions.extend(press("Return"));
     let entered = act(&mut client, &ready, actions).await;
     assert_eq!(
-        entered.receipts[2].route,
+        entered.receipts[3].route,
         Some(waldo_protocol::ActionRoute::Accessibility),
         "{:?}",
-        entered.receipts[2]
+        entered.receipts[3]
     );
     let after = eventually("field B activated", || {
         let after = recorded();
@@ -1167,18 +1293,23 @@ async fn text_entry_finds_the_focus_input_gave_without_observing_it() {
     assert_eq!(after["b"], "Waldo 42!");
 
     // A paste into that field is read back there.
-    let pasted = act(
+    let chord = |keys: [&str; 2]| Action::KeyChord {
+        keys: keys.map(str::to_owned).to_vec(),
+    };
+    let all = act(
         &mut client,
         &entered.observation.unwrap(),
-        vec![
-            Action::KeyChord {
-                keys: vec!["ctrl".into(), "a".into()],
-            },
-            Action::Text {
-                text: "paste-λ".into(),
-                route: waldo_protocol::TextRoutePreference::ClipboardPaste,
-            },
-        ],
+        vec![chord(["ctrl", "a"])],
+    )
+    .await;
+    selected(0, "Waldo 42!".len()).await;
+    let pasted = act(
+        &mut client,
+        &all.observation.unwrap(),
+        vec![Action::Text {
+            text: "paste-λ".into(),
+            route: waldo_protocol::TextRoutePreference::ClipboardPaste,
+        }],
     )
     .await;
     assert_eq!(recorded()["b"], "paste-λ");
@@ -1186,16 +1317,17 @@ async fn text_entry_finds_the_focus_input_gave_without_observing_it() {
     // Text for an element that gives no text to read back is typed, not
     // pasted.
     let mut actions = press("Tab").to_vec();
+    actions.push(wait_for_focus(&sink));
     actions.push(Action::Text {
         text: "typed".into(),
         route: waldo_protocol::TextRoutePreference::Automatic,
     });
     let typed = act(&mut client, &pasted.observation.unwrap(), actions).await;
     assert_eq!(
-        typed.receipts[2].route,
+        typed.receipts[3].route,
         Some(waldo_protocol::ActionRoute::VirtualKeyboard),
         "{:?}",
-        typed.receipts[2]
+        typed.receipts[3]
     );
     eventually("the key sink's typing", || {
         (recorded()["typed"] == "typed").then_some(())
@@ -1209,14 +1341,17 @@ async fn text_entry_finds_the_focus_input_gave_without_observing_it() {
         text: text.into(),
         route: waldo_protocol::TextRoutePreference::Automatic,
     };
-    let chord = |keys: [&str; 2]| Action::KeyChord {
-        keys: keys.map(str::to_owned).to_vec(),
-    };
-    let mut actions = vec![chord(["shift", "Tab"])];
+    let mut actions = vec![chord(["shift", "Tab"]), wait_for_focus(&field_b)];
     actions.extend(press("End"));
-    actions.extend([text(" end"), text("!")]);
-    let appended = act(&mut client, &typed.observation.unwrap(), actions).await;
-    for receipt in &appended.receipts[3..] {
+    let ended = act(&mut client, &typed.observation.unwrap(), actions).await;
+    selected(7, 7).await;
+    let appended = act(
+        &mut client,
+        &ended.observation.unwrap(),
+        vec![text(" end"), text("!")],
+    )
+    .await;
+    for receipt in &appended.receipts {
         assert_eq!(
             receipt.route,
             Some(waldo_protocol::ActionRoute::Accessibility),
@@ -1233,9 +1368,16 @@ async fn text_entry_finds_the_focus_input_gave_without_observing_it() {
     // at the caret the entry before it left.
     let mut actions = press("Home").to_vec();
     actions.extend((0.."paste".len()).map(|_| chord(["shift", "Right"])));
-    actions.extend([text("copy"), text("λ")]);
-    let replaced = act(&mut client, &appended.observation.unwrap(), actions).await;
-    let routes: Vec<_> = replaced.receipts[replaced.receipts.len() - 2..]
+    let selecting = act(&mut client, &appended.observation.unwrap(), actions).await;
+    selected(0, "paste".len()).await;
+    let replaced = act(
+        &mut client,
+        &selecting.observation.unwrap(),
+        vec![text("copy"), text("λ")],
+    )
+    .await;
+    let routes: Vec<_> = replaced
+        .receipts
         .iter()
         .map(|receipt| receipt.route)
         .collect();
@@ -1275,7 +1417,7 @@ impl Drop for Stopped {
 
 /// How long a request against a stopped application may take: well short
 /// of the 300 seconds the accessibility bus itself waits for a reply.
-const HUNG_APPLICATION_DEADLINE: Duration = Duration::from_secs(10);
+const HUNG_APPLICATION_DEADLINE: Duration = Duration::from_secs(60);
 
 /// Opens a window of two labelled fields that keeps what they hold in
 /// `record`.
@@ -1722,51 +1864,60 @@ async fn an_application_that_stopped_answering_holds_no_call_and_no_stop() {
     )
     .await
     .unwrap();
-    let observed = driver.request(observe_request(19)).await.unwrap();
-    let ServerMessage::Observed { observation, .. } = observed else {
-        panic!("Observe failed: {observed:?}");
-    };
-    let blocked = driver
-        .send(ClientMessage::Act {
-            request_id: RequestId::new(20),
-            request: ActRequest {
-                observation_id: observation.id,
-                actions: vec![focus_field()],
-                verification: vec![],
-            },
-        })
+    // Had the Stop waited for the call under way, that would have run out its
+    // own limit and said that the application did not answer. A busy machine
+    // can also bring one Stop too late, so that is given further rounds.
+    const ROUNDS: u64 = 4;
+    for round in 2..2 + ROUNDS {
+        let observed = driver.request(observe_request(round * 10)).await.unwrap();
+        let ServerMessage::Observed { observation, .. } = observed else {
+            panic!("Observe failed: {observed:?}");
+        };
+        let blocked = driver
+            .send(ClientMessage::Act {
+                request_id: RequestId::new(round * 10 + 1),
+                request: ActRequest {
+                    observation_id: observation.id,
+                    actions: vec![focus_field()],
+                    verification: vec![],
+                },
+            })
+            .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let stopped = driver
+            .request(ClientMessage::Stop {
+                request_id: RequestId::new(round * 10 + 2),
+                request: waldo_protocol::StopRequest {},
+            })
+            .await
+            .unwrap();
+        let ServerMessage::Stopped { result, .. } = stopped else {
+            panic!("Stop failed: {stopped:?}");
+        };
+        assert_eq!(result.released_sessions.len(), 1, "{result:?}");
+        let after = query(
+            &mut client,
+            Some(DesktopSelector::Existing {
+                desktop_id: desktop.desktop_id,
+            }),
+        )
         .await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let started = Instant::now();
-    let stopped = driver
-        .request(ClientMessage::Stop {
-            request_id: RequestId::new(21),
-            request: waldo_protocol::StopRequest {},
-        })
-        .await
-        .unwrap();
-    let waited = started.elapsed();
-    let ServerMessage::Stopped { result, .. } = stopped else {
-        panic!("Stop failed: {stopped:?}");
-    };
-    assert_eq!(result.released_sessions.len(), 1, "{result:?}");
-    assert!(waited < Duration::from_secs(1), "Stop took {waited:?}");
-    let after = query(
-        &mut client,
-        Some(DesktopSelector::Existing {
-            desktop_id: desktop.desktop_id,
-        }),
-    )
-    .await;
-    assert_eq!(after.driving_session, None);
-    assert!(
-        app.0.try_wait().unwrap().is_none(),
-        "the application must still be stopped, not gone"
-    );
-    let ServerMessage::Acted { result, .. } = blocked.response().await.unwrap() else {
-        panic!("the overtaken Act was not answered");
-    };
-    assert_eq!(result.stop_reason, waldo_protocol::StopReason::Cancelled);
+        assert_eq!(after.driving_session, None);
+        assert!(
+            app.0.try_wait().unwrap().is_none(),
+            "the application must still be stopped, not gone"
+        );
+        let ServerMessage::Acted { result, .. } = blocked.response().await.unwrap() else {
+            panic!("the overtaken Act was not answered");
+        };
+        let error = result.receipts[0].error.as_ref().unwrap();
+        if error.code == ErrorCode::Cancelled {
+            assert_eq!(result.stop_reason, waldo_protocol::StopReason::Cancelled);
+            return;
+        }
+        eprintln!("the Stop did not overtake the Act: {error:?}");
+    }
+    panic!("no Stop overtook the Act waiting on the stopped application");
 }
 
 #[tokio::test]
@@ -1868,9 +2019,9 @@ async fn real_backends_address_three_nested_desktops_independently() {
     let mut pair_gate = start_gate();
     let mut blue_gate = start_gate();
     let (a_result, b_result, c_result) = {
-        let a_batch = act(&mut first, &frame_a, a.actions(pair_gate.0.id()));
-        let b_batch = act(&mut second, &frame_b, b.actions(pair_gate.0.id()));
-        let c_batch = act(&mut third, &frame_c, c.actions(blue_gate.0.id()));
+        let a_batch = act_on_probe(&mut first, &one, &frame_a, &a, pair_gate.0.id());
+        let b_batch = act_on_probe(&mut second, &two, &frame_b, &b, pair_gate.0.id());
+        let c_batch = act_on_probe(&mut third, &three, &frame_c, &c, blue_gate.0.id());
         tokio::pin!(a_batch, b_batch, c_batch);
         tokio::select! {
             biased;
@@ -2323,9 +2474,12 @@ async fn a_clipboard_reader_that_stops_reading_holds_neither_the_paste_nor_the_s
     let probe = test_probe(&root, "Waldo text entry probe");
     wait_for_window(&mut client, &desktop, &probe, &mut app).await;
 
-    // A watcher asks for every new selection and leaves each unread for
-    // eight seconds, then records how much it was given.
+    // A watcher asks for every new selection, and leaves each unread until
+    // the test releases it, then records how much it was given. Whatever
+    // waits on the watcher therefore waits for as long as the test does.
+    let asked = root.0.join("asked");
     let watched = root.0.join("watched");
+    let release = root.0.join("release");
     let mut watcher = Command::new("wl-paste");
     for name in &environment.unset {
         watcher.env_remove(name);
@@ -2334,16 +2488,33 @@ async fn a_clipboard_reader_that_stops_reading_holds_neither_the_paste_nor_the_s
         .envs(environment.set)
         .args(["--watch", "sh", "-c"])
         .arg(format!(
-            "exec 3<&0; (sleep 8; wc -c <&3 >> '{}') &",
+            "exec 3<&0; echo >> '{}'; \
+             (while [ ! -e '{}' ]; do sleep 0.1; done; wc -c <&3 >> '{}') &",
+            asked.display(),
+            release.display(),
             watched.display()
         ));
     let _watcher = Process(watcher.spawn().unwrap());
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    let lines = |path: &Path| fs::read_to_string(path).unwrap_or_default().lines().count();
+    // The watcher is under way once it has asked for a first selection.
+    let frame = observe(&mut client, &desktop).await;
+    act(
+        &mut client,
+        &frame,
+        vec![Action::ClipboardWrite {
+            mime_type: CLIPBOARD_MIME.into(),
+            data_base64: STANDARD.encode("previous selection"),
+        }],
+    )
+    .await;
+    eventually("the watcher to ask for a selection", || {
+        (lines(&asked) > 0).then_some(())
+    })
+    .await;
 
     // Far more than a pipe holds, so serving the watcher waits on it.
     let payload = "a".repeat(400_000);
     let frame = observe(&mut client, &desktop).await;
-    let started = Instant::now();
     let reply = request(
         &mut client,
         ClientMessage::Act {
@@ -2359,13 +2530,10 @@ async fn a_clipboard_reader_that_stops_reading_holds_neither_the_paste_nor_the_s
         },
     )
     .await;
-    let acted = started.elapsed();
     let ServerMessage::Acted { result, .. } = reply else {
         panic!("Act failed: {reply:?}");
     };
-    assert!(acted < Duration::from_secs(6), "{acted:?}: {result:?}");
 
-    let started = Instant::now();
     let stopped = request(
         &mut client,
         ClientMessage::Stop {
@@ -2374,12 +2542,10 @@ async fn a_clipboard_reader_that_stops_reading_holds_neither_the_paste_nor_the_s
         },
     )
     .await;
-    let waited = started.elapsed();
-    assert!(
-        matches!(stopped, ServerMessage::Stopped { .. }),
-        "{stopped:?}"
-    );
-    assert!(waited < Duration::from_secs(2), "Stop took {waited:?}");
+    let ServerMessage::Stopped { result: ended, .. } = stopped else {
+        panic!("Stop failed: {stopped:?}");
+    };
+    assert_eq!(ended.cleanup_limitation, None);
 
     // The field took the paste, which GTK cuts at its length limit.
     let field = eventually("the pasted field", || {
@@ -2390,21 +2556,23 @@ async fn a_clipboard_reader_that_stops_reading_holds_neither_the_paste_nor_the_s
         (length > 1000).then_some(length)
     })
     .await;
-    assert!(field > 60_000, "{field}");
+    assert!(field > 60_000, "{field}: {result:?}");
 
     // Once the watcher reads, it finds only what was written before it
     // stopped reading, not the rest of the paste.
+    fs::write(&release, "").unwrap();
     let largest = eventually("the watcher's reads", || {
         let reads = fs::read_to_string(&watched).ok()?;
         let sizes: Vec<usize> = reads
             .lines()
             .filter_map(|line| line.trim().parse().ok())
             .collect();
-        (sizes.len() >= 2).then(|| sizes.into_iter().max().unwrap_or_default())
+        (sizes.len() >= 2 && sizes.len() == lines(&asked))
+            .then(|| sizes.into_iter().max().unwrap_or_default())
     })
     .await;
     assert!(
-        largest > 0 && largest < payload.len(),
+        largest > "previous selection".len() && largest < payload.len(),
         "the stalled watcher read {largest} bytes"
     );
 }

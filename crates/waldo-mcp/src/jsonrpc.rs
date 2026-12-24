@@ -8,6 +8,18 @@ pub(crate) const INVALID_REQUEST: i32 = -32600;
 pub(crate) const METHOD_NOT_FOUND: i32 = -32601;
 pub(crate) const INVALID_PARAMS: i32 = -32602;
 
+/// One line of input.
+#[derive(Debug)]
+pub(crate) enum Incoming {
+    Message(JsonRpcMessage),
+    /// The client's response to a request of the server's: its result, or
+    /// nothing where it answered with an error.
+    Response {
+        id: Value,
+        result: Option<Value>,
+    },
+}
+
 /// One validated JSON-RPC 2.0 request or notification.
 #[derive(Debug)]
 pub(crate) struct JsonRpcMessage {
@@ -51,8 +63,10 @@ impl RpcFailure {
 
 /// Parses and validates one line of input. A line that is not JSON is a
 /// parse error (-32700); JSON that is not a valid request is an invalid
-/// request (-32600). Either way the error is the response to send.
-pub(crate) fn parse_message(line: &str) -> Result<JsonRpcMessage, Value> {
+/// request (-32600). Either way the error is the response to send. A
+/// response is never answered, so one is recognised before anything in it is
+/// checked.
+pub(crate) fn parse_message(line: &str) -> Result<Incoming, Value> {
     let value: Value = serde_json::from_str(line)
         .map_err(|error| rpc_error(Value::Null, PARSE_ERROR, error.to_string()))?;
     let Value::Object(mut message) = value else {
@@ -62,6 +76,14 @@ pub(crate) fn parse_message(line: &str) -> Result<JsonRpcMessage, Value> {
             "a JSON-RPC request must be an object",
         ));
     };
+    if !message.contains_key("method")
+        && (message.contains_key("result") || message.contains_key("error"))
+    {
+        return Ok(Incoming::Response {
+            id: message.remove("id").unwrap_or(Value::Null),
+            result: message.remove("result"),
+        });
+    }
     let id = match message.remove("id") {
         None => None,
         Some(id @ Value::String(_)) => Some(id),
@@ -102,7 +124,7 @@ pub(crate) fn parse_message(line: &str) -> Result<JsonRpcMessage, Value> {
             "params must be an object or an array",
         ));
     }
-    Ok(JsonRpcMessage { id, method, params })
+    Ok(Incoming::Message(JsonRpcMessage { id, method, params }))
 }
 
 pub(crate) fn rpc_error(id: Value, code: i32, message: impl Into<String>) -> Value {
