@@ -12,14 +12,16 @@
 //! than [`CARET_MAX_HEIGHT`] logical pixels. Such a difference is neither a
 //! change nor a blink until the pixels show which. A caret turns back, so a
 //! narrow difference is a blink once every pixel it changes has turned back,
-//! some channel of it moving the way it came, at least once since the last
-//! wider difference and stays within the
+//! each channel of it that has moved having moved back the way it came,
+//! at least once since the last wider difference, and stays within the
 //! values it has taken since. A narrow difference whose pixels have still
 //! not turned back once [`CARET_TURN`] has passed since the first such
-//! difference is a change, and so is each one like it after; a change
-//! leaves nothing undecided, so it settles once it stops. A blink settles
-//! nothing while pixels an earlier narrow difference changed have still
-//! not turned back. A frame that
+//! difference is a change, and so is each later one that moves a pixel of
+//! that change again; a change leaves nothing undecided, so it settles once
+//! it stops. A narrow difference that moves none of a change's pixels is
+//! undecided for a second of its own. A blink settles nothing while pixels
+//! an earlier narrow difference changed are neither turned back nor part
+//! of a change. A frame that
 //! matches the one before decides nothing, so a caret sampled more slowly
 //! than it blinks, and seen off twice running, is not taken for a change.
 //!
@@ -113,9 +115,15 @@ pub(crate) fn difference(
 
 /// Whether the PNG frame `later` differs from `earlier`, both captured at
 /// `scale`, by more than a caret could: the test of whether an application's
-/// frame has changed since an earlier observation of it.
-pub(crate) fn changed_beyond_caret(earlier: &[u8], later: &[u8], scale: f64) -> bool {
-    difference(earlier, later, scale, || false) == Some(Difference::Wider)
+/// frame has changed since an earlier observation of it. `None` where
+/// `interrupted` answered true between the steps of the comparison.
+pub(crate) fn changed_beyond_caret(
+    earlier: &[u8],
+    later: &[u8],
+    scale: f64,
+    interrupted: impl Fn() -> bool,
+) -> Option<bool> {
+    difference(earlier, later, scale, interrupted).map(|difference| difference == Difference::Wider)
 }
 
 /// What a difference between a frame and the one before it is.
@@ -136,22 +144,9 @@ pub(crate) struct CaretBlinks {
     /// What each pixel a narrow difference changed has done since the last
     /// wider difference.
     pixels: BTreeMap<(u32, u32), PixelHistory>,
-    /// What the narrow differences since the last blink or wider difference
-    /// have been taken for.
-    unturned: Unturned,
-}
-
-/// What the narrow differences not shown to be a blink have been taken for.
-#[derive(Clone, Copy, Debug, Default)]
-enum Unturned {
-    /// There have been none.
-    #[default]
-    None,
-    /// Nothing yet, since the first of them.
-    Undecided { since: Instant },
-    /// A change: their pixels went on without turning back for as long as
-    /// a caret's would take to.
-    Change,
+    /// When the first narrow difference still undecided was seen: one
+    /// whose pixels have neither turned back nor been taken for a change.
+    undecided_since: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -161,8 +156,11 @@ struct PixelHistory {
     greatest: [u8; 4],
     /// Which way each channel last moved.
     last_move: [Option<Ordering>; 4],
-    /// Whether any channel has moved back the way it came.
-    turned: bool,
+    /// Whether each channel has moved back the way it came.
+    channel_turned: [bool; 4],
+    /// Whether the pixel went on without turning back for as long as a
+    /// caret's would take to, and so is part of a change.
+    changed: bool,
 }
 
 impl CaretBlinks {
@@ -173,32 +171,46 @@ impl CaretBlinks {
             Difference::None => Verdict::NoChange,
             Difference::Wider => {
                 self.pixels.clear();
-                self.unturned = Unturned::None;
+                self.undecided_since = None;
                 Verdict::Change
             }
             Difference::CaretSized(changed) => {
-                let mut blink = true;
+                let (mut continues_a_change, mut unturned) = (false, false);
                 for pixel in changed.0 {
-                    blink &= self.blinks(pixel);
+                    match self.blinks(pixel) {
+                        (true, _) => {}
+                        (false, true) => continues_a_change = true,
+                        (false, false) => unturned = true,
+                    }
                 }
-                if blink {
+                if !continues_a_change && !unturned {
                     // Pixels an earlier narrow difference changed that have
-                    // not turned back are still what they were taken for.
-                    if self.pixels.values().all(|history| history.turned) {
-                        self.unturned = Unturned::None;
+                    // neither turned back nor been taken for a change are
+                    // still undecided.
+                    if self
+                        .pixels
+                        .values()
+                        .all(|history| history.turned() || history.changed)
+                    {
+                        self.undecided_since = None;
                     }
                     return Verdict::NoChange;
                 }
-                let since = match self.unturned {
-                    Unturned::None => at,
-                    Unturned::Undecided { since } => since,
-                    Unturned::Change => return Verdict::Change,
-                };
-                if at.saturating_duration_since(since) >= CARET_TURN {
-                    self.unturned = Unturned::Change;
+                if unturned {
+                    self.undecided_since.get_or_insert(at);
+                }
+                if let Some(since) = self.undecided_since
+                    && at.saturating_duration_since(since) >= CARET_TURN
+                {
+                    for history in self.pixels.values_mut() {
+                        history.changed |= !history.turned();
+                    }
+                    self.undecided_since = None;
+                    return Verdict::Change;
+                }
+                if continues_a_change {
                     Verdict::Change
                 } else {
-                    self.unturned = Unturned::Undecided { since };
                     Verdict::Undecided
                 }
             }
@@ -207,20 +219,19 @@ impl CaretBlinks {
 
     /// When the first of the narrow differences still undecided was seen.
     pub(crate) fn undecided_since(&self) -> Option<Instant> {
-        match self.unturned {
-            Unturned::Undecided { since } => Some(since),
-            Unturned::None | Unturned::Change => None,
-        }
+        self.undecided_since
     }
 
-    /// Records the pixel's move and says whether it is a caret's: one that
-    /// has turned back, to a value within those it has taken.
-    fn blinks(&mut self, pixel: ChangedPixel) -> bool {
+    /// Records the pixel's move and says whether it is a caret's, one that
+    /// has turned back to a value within those it has taken, and whether
+    /// the pixel was already part of a change.
+    fn blinks(&mut self, pixel: ChangedPixel) -> (bool, bool) {
         let history = self.pixels.entry(pixel.at).or_insert(PixelHistory {
             least: pixel.before,
             greatest: pixel.before,
             last_move: [None; 4],
-            turned: false,
+            channel_turned: [false; 4],
+            changed: false,
         });
         let within = (0..4).all(|channel| {
             (history.least[channel]..=history.greatest[channel]).contains(&pixel.after[channel])
@@ -232,7 +243,7 @@ impl CaretBlinks {
             }
             let last = &mut history.last_move[channel];
             if last.is_some_and(|last| last != direction) {
-                history.turned = true;
+                history.channel_turned[channel] = true;
             }
             *last = Some(direction);
         }
@@ -240,7 +251,16 @@ impl CaretBlinks {
             history.least[channel] = history.least[channel].min(pixel.after[channel]);
             history.greatest[channel] = history.greatest[channel].max(pixel.after[channel]);
         }
-        history.turned && within
+        (history.turned() && within, history.changed)
+    }
+}
+
+impl PixelHistory {
+    /// Whether every channel that has moved has turned back the way it came:
+    /// one that has only ever moved one way is no caret's, whichever other
+    /// channel of the pixel has turned.
+    fn turned(&self) -> bool {
+        (0..4).all(|channel| self.last_move[channel].is_none() || self.channel_turned[channel])
     }
 }
 
@@ -443,9 +463,15 @@ mod tests {
     fn only_a_difference_wider_than_a_caret_is_a_change_since_an_earlier_frame() {
         let earlier = png(&field(50, 230));
 
-        assert!(!changed_beyond_caret(&earlier, &earlier, 1.0));
-        assert!(!changed_beyond_caret(&earlier, &png(&field(50, 0)), 1.0));
-        assert!(changed_beyond_caret(&earlier, &png(&field(53, 230)), 1.0));
+        let changed = |later: &[u8]| changed_beyond_caret(&earlier, later, 1.0, || false);
+
+        assert_eq!(changed(&earlier), Some(false));
+        assert_eq!(changed(&png(&field(50, 0))), Some(false));
+        assert_eq!(changed(&png(&field(53, 230))), Some(true));
+        assert_eq!(
+            changed_beyond_caret(&earlier, &png(&field(53, 230)), 1.0, || true),
+            None
+        );
     }
 
     /// The verdict on each difference between successive `frames`, taken
@@ -577,6 +603,86 @@ mod tests {
         let verdicts = verdicts(&frames);
         assert_eq!(&verdicts[..4], [Undecided; 4]);
         assert!(verdicts[4..].iter().all(|verdict| *verdict == NoChange));
+    }
+
+    #[test]
+    fn a_channel_that_climbs_after_another_has_turned_is_no_blink() {
+        // The line's red turns back; its green then climbs, never turning.
+        let line = |red: u8, green: u8| {
+            let mut image = RgbaImage::from_pixel(200, 60, BACKGROUND);
+            for y in 10..50 {
+                image.put_pixel(100, y, Rgba([red, green, 0, 255]));
+            }
+            image
+        };
+        let mut frames = vec![line(200, 100), line(100, 100), line(200, 100)];
+        frames.extend((1..30).map(|step| line(200, 100 + 4 * step)));
+
+        let verdicts = verdicts(&frames);
+        assert_eq!(&verdicts[..2], [Undecided, NoChange]);
+        change_follows(&verdicts[2..]);
+    }
+
+    #[test]
+    fn a_channel_that_climbs_while_another_alternates_is_no_blink() {
+        // Red turns back at every frame; green climbs every other frame and
+        // never turns, so the red-only frames between must not clear it.
+        let line = |red: u8, green: u8| {
+            let mut image = RgbaImage::from_pixel(200, 60, BACKGROUND);
+            for y in 10..50 {
+                image.put_pixel(100, y, Rgba([red, green, 0, 255]));
+            }
+            image
+        };
+        let frames: Vec<_> = (0..30u8)
+            .map(|step| {
+                line(
+                    if step.is_multiple_of(2) { 200 } else { 100 },
+                    100 + 4 * (step / 2),
+                )
+            })
+            .collect();
+        let started = Instant::now();
+        let mut blinks = CaretBlinks::default();
+        for (index, pair) in frames.windows(2).enumerate() {
+            let at = started + STEP * (index as u32 + 1);
+            blinks.classify(measure(&pair[0], &pair[1], 1.0), at);
+            if at < started + CARET_TURN {
+                assert_eq!(
+                    blinks.undecided_since(),
+                    Some(started + STEP),
+                    "frame {index}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_separate_line_after_a_change_is_undecided_for_a_second_of_its_own() {
+        // One line darkens for over a second and is a change; once it holds
+        // still, a second line beside it darkens once and holds.
+        let lines = |first: u8, second: u8| {
+            let mut image = line_of_shade(first);
+            for y in 10..50 {
+                image.put_pixel(102, y, Rgba([second, second, second, 255]));
+            }
+            image
+        };
+        let mut frames: Vec<_> = (0..25).map(|step| lines(240 - 4 * step, 250)).collect();
+        frames.extend([lines(144, 250), lines(144, 100), lines(144, 100)]);
+        let started = Instant::now();
+        let mut blinks = CaretBlinks::default();
+        let mut last = NoChange;
+        for (index, pair) in frames.windows(2).enumerate() {
+            let at = started + STEP * (index as u32 + 1);
+            last = blinks.classify(measure(&pair[0], &pair[1], 1.0), at);
+            if index == 23 {
+                assert_eq!(last, Change);
+            }
+        }
+
+        assert_eq!(last, NoChange);
+        assert_eq!(blinks.undecided_since(), Some(started + STEP * 26));
     }
 
     #[test]

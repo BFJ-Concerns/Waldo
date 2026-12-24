@@ -246,8 +246,13 @@ pub(crate) async fn act(
     if let Some(captured) = &captured
         && !cancellation.is_cancelled()
     {
-        match verification.evaluate(captured, &desktop).await {
+        match verification
+            .evaluate(captured, &desktop, &cancellation)
+            .await
+        {
             Ok(results) => verification_results = results,
+            // The Stop that interrupted it is reported as the batch's own.
+            Err(error) if error.code == ErrorCode::Cancelled => {}
             Err(error) => {
                 // A batch that already stopped keeps its own stop reason, but
                 // the verification failure is still reported beside it.

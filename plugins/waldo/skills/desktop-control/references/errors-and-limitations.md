@@ -56,8 +56,9 @@ request is right.
   `SKILL.md` says how a batch brings these on itself.
 - `stale_observation`: Waldo does not hold an observation the request
   names for you on that desktop. From an Act, it is the one the batch cites
-  or one a `frame_changed` names, which also needs to be one of the eight
-  newest observations: Observe again. From an Observe, it is the
+  or one a `frame_changed` names, which also needs to be recent enough to
+  keep its pixels (`references/outcome-and-frame-evidence.md`): Observe
+  again. From an Observe, it is the
   one `continue_from` names, and the same Observe is refused again: send it
   without `continue_from`, or naming an observation Waldo still keeps.
   Where the Observe answers `unknown_desktop`, `SKILL.md` says what that
