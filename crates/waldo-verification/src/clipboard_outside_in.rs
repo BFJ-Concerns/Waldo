@@ -12,7 +12,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use waldo_endpoints::DesktopEndpoints;
-use waldo_verification::{PrivacyScan, scan_private_root};
+use waldo_verification::PrivacyScan;
 
 use crate::{
     clipboard_holder::ClipboardHolder,
@@ -20,8 +20,8 @@ use crate::{
         McpClient, Options, RuntimeHarness, accessibility_action, accessibility_handle_with_role,
         act_failure, after_checks, check_stop_response, every_step, failure, focused_output,
         legacy_fixture_command, observe_accessibility, observe_accessibility_transient,
-        observe_without_accessibility, reached, require_stop, stop_after_failure, with_unpassed,
-        write_json,
+        observe_without_accessibility, reached, require_stop, scanned, stop_after_failure,
+        with_unpassed, write_json,
     },
     owned_process::{ChildGuard, output_within},
 };
@@ -55,6 +55,38 @@ pub struct ClipboardSummary {
 /// keep.
 const UNPRESERVABLE_CODE: &str = "unsupported_capability";
 
+/// The checks a run can fail before it has a summary, by the names both the
+/// summary and an error that ends the run early give them.
+mod named {
+    pub const PASTE_REACHED: &str = "paste reached the masked field";
+    pub const SUBMISSION: &str = "submission accepted";
+    pub const PASTE_OUTCOME: &str = "paste's application outcome";
+    pub const SUBMISSION_OUTCOME: &str = "submission's application outcome";
+    pub const UNPRESERVABLE_REFUSED: &str = "paste over an unpreservable clipboard refused";
+    pub const UNPRESERVABLE_NO_KEYS: &str = "no keys sent over an unpreservable clipboard";
+    pub const UNPRESERVABLE_KEPT: &str = "unpreservable clipboard left alone";
+    pub const TEXT_DELIVERED: &str = "pasted text delivered to an accepting field";
+    pub const STOP_IN_TIME: &str = "Stop came while the paste was waiting";
+    pub const CANCELLED_EXACT: &str = "clipboard exact after a cancelled paste";
+    pub const KEPT_EXACT: &str = "kept clipboard exact before Stop";
+    pub const KEEP_ONCE: &str = "repeated Keep refused without changing the clipboard";
+    pub const NO_RESTORE_AFTER_KEEP: &str =
+        "Restore after Keep refused without changing the clipboard";
+    pub const KIND_ORDER: &str = "offered types kept their order";
+    pub const INVALID_REFUSED: &str = "invalid type refused without changing the clipboard";
+    pub const UTF8: &str = "UTF-8 text exact";
+    pub const BINARY: &str = "binary data with NUL exact";
+    pub const EMPTY: &str = "empty value exact";
+    pub const LARGEST: &str = "largest value exact";
+    pub const OVER_REFUSED: &str = "value over the limit refused without changing the clipboard";
+    pub const RESTORED: &str = "clipboard exact after Restore";
+}
+
+/// Whether a paste was refused for the clipboard it would have replaced.
+fn refused_as_unpreservable(receipt_status: &str, error_code: Option<&str>) -> bool {
+    receipt_status == "failed" && error_code == Some(UNPRESERVABLE_CODE)
+}
+
 impl ClipboardSummary {
     /// Every check this run did not pass; an empty list is its acceptance.
     pub fn failures(&self) -> Vec<String> {
@@ -62,73 +94,62 @@ impl ClipboardSummary {
         let mut failures = [
             (
                 self.atomic_offer.requested_order_preserved,
-                "offered types kept their order",
+                named::KIND_ORDER,
             ),
             (
                 self.atomic_offer.invalid_mime_refused_without_mutation,
-                "invalid type refused without changing the clipboard",
+                named::INVALID_REFUSED,
             ),
-            (self.direct_values.utf8_exact, "UTF-8 text exact"),
-            (
-                self.direct_values.nul_binary_exact,
-                "binary data with NUL exact",
-            ),
-            (self.direct_values.empty_exact, "empty value exact"),
-            (self.direct_values.maximum_exact, "largest value exact"),
+            (self.direct_values.utf8_exact, named::UTF8),
+            (self.direct_values.nul_binary_exact, named::BINARY),
+            (self.direct_values.empty_exact, named::EMPTY),
+            (self.direct_values.maximum_exact, named::LARGEST),
             (
                 self.direct_values.over_maximum_refused_without_mutation,
-                "value over the limit refused without changing the clipboard",
+                named::OVER_REFUSED,
             ),
-            (
-                preservation.exact_after_explicit_restore,
-                "clipboard exact after Restore",
-            ),
+            (preservation.exact_after_explicit_restore, named::RESTORED),
             (
                 preservation.external_source_copy_consumed,
                 "copy made in the application",
             ),
             (
                 preservation.masked_destination_digest_matched,
-                "paste reached the masked field",
+                named::PASTE_REACHED,
             ),
-            (preservation.submission_accepted, "submission accepted"),
+            (preservation.submission_accepted, named::SUBMISSION),
             (
                 accepted_application_outcome(&preservation.paste_application_outcome),
-                "paste's application outcome",
+                named::PASTE_OUTCOME,
             ),
             (
                 accepted_application_outcome(&preservation.submit_application_outcome),
-                "submission's application outcome",
+                named::SUBMISSION_OUTCOME,
             ),
             (
-                self.unpreservable_prior_offer.receipt_status == "failed"
-                    && self.unpreservable_prior_offer.error_code.as_deref()
-                        == Some(UNPRESERVABLE_CODE),
-                "paste over an unpreservable clipboard refused",
+                refused_as_unpreservable(
+                    &self.unpreservable_prior_offer.receipt_status,
+                    self.unpreservable_prior_offer.error_code.as_deref(),
+                ),
+                named::UNPRESERVABLE_REFUSED,
             ),
             (
                 self.unpreservable_prior_offer.key_chords_unchanged,
-                "no keys sent over an unpreservable clipboard",
+                named::UNPRESERVABLE_NO_KEYS,
             ),
             (
                 self.unpreservable_prior_offer.clipboard_unchanged,
-                "unpreservable clipboard left alone",
+                named::UNPRESERVABLE_KEPT,
             ),
             (
-                self.text_routes.iter().any(|case| {
-                    case.scenario == "accept"
-                        && masked_paste_delivered(
-                            &case.receipt_status,
-                            case.route.as_deref(),
-                            &case.application_outcome,
-                            case.destination_digest_matched,
-                        )
-                }),
-                "pasted text delivered to an accepting field",
+                self.text_routes
+                    .iter()
+                    .any(|case| case.scenario == "accept" && case.delivered()),
+                named::TEXT_DELIVERED,
             ),
             (
                 self.cancellation.error_code.as_deref() == Some("cancelled"),
-                "Stop came while the paste was waiting",
+                named::STOP_IN_TIME,
             ),
             (
                 self.cancellation.stop_released_session,
@@ -136,7 +157,7 @@ impl ClipboardSummary {
             ),
             (
                 self.cancellation.exact_after_cleanup,
-                "clipboard exact after a cancelled paste",
+                named::CANCELLED_EXACT,
             ),
             (
                 self.cleanup.exact_after_success,
@@ -150,17 +171,14 @@ impl ClipboardSummary {
                 self.cleanup.exact_after_disconnect,
                 "clipboard exact after a disconnection",
             ),
-            (
-                self.keep.exact_before_cleanup,
-                "kept clipboard exact before Stop",
-            ),
+            (self.keep.exact_before_cleanup, named::KEPT_EXACT),
             (
                 self.keep.repeated_keep_failed_without_mutation,
-                "repeated Keep refused without changing the clipboard",
+                named::KEEP_ONCE,
             ),
             (
                 self.keep.restore_after_keep_failed_without_mutation,
-                "Restore after Keep refused without changing the clipboard",
+                named::NO_RESTORE_AFTER_KEEP,
             ),
             (self.controller_socket_removed, "controller socket removed"),
             (
@@ -247,6 +265,17 @@ struct TextRouteEvidence {
     key_chords: u64,
     insert_attempts: u64,
     successful_application_outcome: bool,
+}
+
+impl TextRouteEvidence {
+    fn delivered(&self) -> bool {
+        masked_paste_delivered(
+            &self.receipt_status,
+            self.route.as_deref(),
+            &self.application_outcome,
+            self.destination_digest_matched,
+        )
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -415,7 +444,9 @@ fn record(
         .iter()
         .map(|payload| ("generated-clipboard-payload", payload.as_slice()))
         .collect();
-    summary.privacy_scan = scan_private_root(directory, &payloads)?;
+    let (scan, scan_error) = scanned(directory, &payloads);
+    summary.record_teardown_error(scan_error);
+    summary.privacy_scan = scan;
     summary.generated_payload_leaks = summary.privacy_scan.leaks.len();
     summary.sensitive_payloads_retained = summary.generated_payload_leaks != 0;
     write_json(directory.join("summary.json"), &summary)?;
@@ -526,7 +557,7 @@ fn find(
         .iter()
         .map(String::as_str)
         .eq(requested_atomic_order);
-    check(requested_order_preserved, "offered types kept their order");
+    check(requested_order_preserved, named::KIND_ORDER);
     let atomic_round_trip = read_representations(
         &mut harness.mcp,
         &mut clipboard_observation_id,
@@ -549,10 +580,7 @@ fn find(
     )?;
     let invalid_refused =
         is_invalid_request(&invalid) && clipboard_inventory(&seat)? == atomic_inventory;
-    check(
-        invalid_refused,
-        "invalid type refused without changing the clipboard",
-    );
+    check(invalid_refused, named::INVALID_REFUSED);
     if invalid_refused {
         write_stage(&options.evidence_directory, "invalid_offer_refused")?;
     }
@@ -567,21 +595,21 @@ fn find(
         "text/plain;charset=utf-8",
         utf8.as_bytes(),
     )?;
+    check(utf8_exact, named::UTF8);
     let nul_binary_exact = write_and_read(
         &mut harness.mcp,
         &mut clipboard_observation_id,
         "application/octet-stream",
         &binary,
     )?;
+    check(nul_binary_exact, named::BINARY);
     let empty_exact = write_and_read(
         &mut harness.mcp,
         &mut clipboard_observation_id,
         "application/x-waldo-empty",
         &empty,
     )?;
-    check(utf8_exact, "UTF-8 text exact");
-    check(nul_binary_exact, "binary data with NUL exact");
-    check(empty_exact, "empty value exact");
+    check(empty_exact, named::EMPTY);
     write_stage(&options.evidence_directory, "direct_values_verified")?;
 
     let maximum = vec![b'Z'; MAX_CLIPBOARD_BYTES];
@@ -592,6 +620,7 @@ fn find(
         "application/x-waldo-boundary",
         &maximum,
     )? == maximum_digest;
+    check(maximum_exact, named::LARGEST);
     let before_over = clipboard_inventory(&seat)?;
     let over_maximum = vec![b'Y'; MAX_CLIPBOARD_BYTES + 1];
     let over = act_chained(
@@ -604,11 +633,7 @@ fn find(
         Vec::new(),
     )?;
     let over_refused = is_invalid_request(&over) && clipboard_inventory(&seat)? == before_over;
-    check(maximum_exact, "largest value exact");
-    check(
-        over_refused,
-        "value over the limit refused without changing the clipboard",
-    );
+    check(over_refused, named::OVER_REFUSED);
     if maximum_exact && over_refused {
         write_stage(&options.evidence_directory, "size_boundary_verified")?;
     }
@@ -672,6 +697,14 @@ fn find(
     let pasted_state = reached("the paste into the masked field", &pasted, || {
         wait_for_fixture(&state_path, |state| state.digest_matches)
     })?;
+    let paste_reached_masked_field = pasted_state.digest_matches
+        && !pasted_state.destination_mask.is_empty()
+        && pasted_state.destination_digest == initial_fixture.source_digest;
+    check(paste_reached_masked_field, named::PASTE_REACHED);
+    check(
+        accepted_application_outcome(&application_outcome(&pasted)),
+        named::PASTE_OUTCOME,
+    );
     let submit_observation = observe_accessibility_transient(
         &mut harness.mcp,
         &output_id,
@@ -700,6 +733,12 @@ fn find(
     let submitted_state = reached("the submission", &submitted, || {
         wait_for_fixture(&state_path, |state| state.accepted)
     })?;
+    let submission_accepted = submitted_state.accepted && submitted_state.submission_count >= 1;
+    check(submission_accepted, named::SUBMISSION);
+    check(
+        accepted_application_outcome(&application_outcome(&submitted)),
+        named::SUBMISSION_OUTCOME,
+    );
 
     let restore_observation = observe_without_accessibility(
         &mut harness.mcp,
@@ -719,10 +758,7 @@ fn find(
     )?;
     require_receipt(&restored, "executed")?;
     let after_explicit_restore = clipboard_inventory(&seat)?;
-    check(
-        before == after_explicit_restore,
-        "clipboard exact after Restore",
-    );
+    check(before == after_explicit_restore, named::RESTORED);
     write_stage(&options.evidence_directory, "explicit_restore_verified")?;
 
     let unpreservable_mime = "application/x-waldo-unpreservable";
@@ -766,9 +802,20 @@ fn find(
         })],
         Vec::new(),
     )?;
+    check(
+        refused_as_unpreservable(
+            first_status(&unpreservable),
+            first_error_code(&unpreservable).as_deref(),
+        ),
+        named::UNPRESERVABLE_REFUSED,
+    );
     thread::sleep(Duration::from_millis(100));
     let after_unpreservable = wait_for_fixture(&state_path, |_| true)?;
-    let unpreservable_inventory = clipboard_inventory(&seat)?;
+    let unpreservable_sent_no_keys =
+        before_unpreservable.key_chords == after_unpreservable.key_chords;
+    check(unpreservable_sent_no_keys, named::UNPRESERVABLE_NO_KEYS);
+    let unpreservable_left_alone = clipboard_inventory(&seat)? == unpreservable_expected;
+    check(unpreservable_left_alone, named::UNPRESERVABLE_KEPT);
     unpreservable_owner.terminate_checked()?;
     holder.restore()?;
     wait_for_clipboard(&seat, &before)?;
@@ -821,7 +868,7 @@ fn find(
             })
         })?;
         let application_outcome = application_outcome(&response);
-        text_routes.push(TextRouteEvidence {
+        let evidence = TextRouteEvidence {
             scenario: scenario.into(),
             receipt_status: first_status(&response).into(),
             route: first_route(&response),
@@ -830,18 +877,19 @@ fn find(
             destination_digest_matched: final_state.digest_matches,
             key_chords: final_state.key_chords - configured.key_chords,
             insert_attempts: final_state.insert_attempts - configured.insert_attempts,
-        });
-    }
-    for evidence in text_routes.iter().filter(|case| case.scenario != "accept") {
-        if let Some(contradiction) = negative_case_contradiction(
+        };
+        if scenario == "accept" {
+            check(evidence.delivered(), named::TEXT_DELIVERED);
+        } else if let Some(contradiction) = negative_case_contradiction(
             &evidence.receipt_status,
             &evidence.application_outcome,
             evidence.destination_digest_matched,
         ) {
-            let problem = format!("{} destination: {contradiction}", evidence.scenario);
+            let problem = format!("{scenario} destination: {contradiction}");
             check(false, &problem);
             problems.push(problem);
         }
+        text_routes.push(evidence);
     }
     write_stage(&options.evidence_directory, "text_routes_verified")?;
     let cancellation_before = clipboard_inventory(&seat)?;
@@ -909,8 +957,13 @@ fn find(
         .mcp
         .receive(act_id, Duration::from_secs(10))?
         .ok_or("cancelled Act exceeded verifier deadline")?;
+    check(
+        first_error_code(&cancelled).as_deref() == Some("cancelled"),
+        named::STOP_IN_TIME,
+    );
     let cancellation_state = wait_for_fixture(&state_path, |state| state.control_sequence == 10)?;
-    let cancellation_after = clipboard_inventory(&seat)?;
+    let exact_after_cancellation = clipboard_inventory(&seat)? == cancellation_before;
+    check(exact_after_cancellation, named::CANCELLED_EXACT);
     let cancellation_outcome = application_outcome(&cancelled);
     if let Some(contradiction) = negative_case_contradiction(
         first_status(&cancelled),
@@ -1015,6 +1068,7 @@ fn find(
     )?;
     require_receipt(&kept, "executed")?;
     let exact_before_keep_cleanup = clipboard_inventory(&seat)? == keep_expected;
+    check(exact_before_keep_cleanup, named::KEPT_EXACT);
     let repeated_keep = act_chained(
         &mut harness.mcp,
         &mut keep_observation_id,
@@ -1027,6 +1081,7 @@ fn find(
     let repeated_keep_failed_without_mutation =
         first_refused_with(&repeated_keep, "invalid_request")
             && clipboard_inventory(&seat)? == keep_expected;
+    check(repeated_keep_failed_without_mutation, named::KEEP_ONCE);
     let restore_after_keep = act_chained(
         &mut harness.mcp,
         &mut keep_observation_id,
@@ -1039,6 +1094,10 @@ fn find(
     let restore_after_keep_failed_without_mutation =
         first_refused_with(&restore_after_keep, "invalid_request")
             && clipboard_inventory(&seat)? == keep_expected;
+    check(
+        restore_after_keep_failed_without_mutation,
+        named::NO_RESTORE_AFTER_KEEP,
+    );
     let keep_cleanup: Result<(), Box<dyn std::error::Error>> = require_stop(&mut harness.mcp)
         .map_err(|error| format!("Keep cleanup: {error}").into())
         .and_then(|()| {
@@ -1075,10 +1134,8 @@ fn find(
             before: before.clone(),
             after_explicit_restore: after_explicit_restore.clone(),
             external_source_copy_consumed: copied_state.copy_count >= 1,
-            masked_destination_digest_matched: pasted_state.digest_matches
-                && !pasted_state.destination_mask.is_empty()
-                && pasted_state.destination_digest == initial_fixture.source_digest,
-            submission_accepted: submitted_state.accepted && submitted_state.submission_count >= 1,
+            masked_destination_digest_matched: paste_reached_masked_field,
+            submission_accepted,
             paste_application_outcome: application_outcome(&pasted),
             submit_application_outcome: application_outcome(&submitted),
             exact_after_explicit_restore: before == after_explicit_restore,
@@ -1086,8 +1143,8 @@ fn find(
         unpreservable_prior_offer: UnpreservableOfferEvidence {
             receipt_status: first_status(&unpreservable).into(),
             error_code: first_error_code(&unpreservable),
-            key_chords_unchanged: before_unpreservable.key_chords == after_unpreservable.key_chords,
-            clipboard_unchanged: unpreservable_inventory == unpreservable_expected,
+            key_chords_unchanged: unpreservable_sent_no_keys,
+            clipboard_unchanged: unpreservable_left_alone,
         },
         text_routes,
         cancellation: CancellationEvidence {
@@ -1099,7 +1156,7 @@ fn find(
                     .as_array()
                     .is_some_and(|released| !released.is_empty()),
             destination_digest_matched: cancellation_state.digest_matches,
-            exact_after_cleanup: cancellation_before == cancellation_after,
+            exact_after_cleanup: exact_after_cancellation,
         },
         cleanup: CleanupEvidence {
             exact_after_success,

@@ -67,6 +67,9 @@ pub struct OutsideInSummary {
     sensitive_payloads_retained: bool,
 }
 
+const PIXEL_PROVENANCE: &str = "delivered pixel provenance";
+const EVENT_COORDINATE: &str = "event coordinate";
+
 impl OutsideInSummary {
     /// Every check this run did not pass, including circuits it skipped; an
     /// empty list is the run's acceptance.
@@ -79,11 +82,11 @@ impl OutsideInSummary {
         };
         require(
             self.coordinate.event_coordinate_outcome == "passed",
-            "event coordinate",
+            EVENT_COORDINATE,
         );
         require(
             self.coordinate.delivered_pixel_provenance_outcome == "passed",
-            "delivered pixel provenance",
+            PIXEL_PROVENANCE,
         );
         require(
             self.delayed_completion.outcome == "passed",
@@ -105,6 +108,10 @@ impl OutsideInSummary {
                 require(
                     result.stop_completed_within_limit,
                     "transparent interception Stop",
+                );
+                require(
+                    result.service_healthy_after_stop,
+                    "Query answered after the transparent interception Stop",
                 );
             }
             None => require(
@@ -450,6 +457,9 @@ struct ContradictoryStateResult {
     stop_completed_within_limit: bool,
 }
 
+/// What became of an Act that had not returned by the circuit's own limit.
+const LATE_ACT: &str = "the Act did not return in time";
+
 /// How a coordinate circuit's check is told: its outcome, what became of its
 /// Act, and everything it expected and did not get.
 fn told(
@@ -461,7 +471,7 @@ fn told(
 ) -> String {
     let mut parts = Vec::new();
     if deadline_reached {
-        parts.push("the Act did not return in time".to_owned());
+        parts.push(LATE_ACT.to_owned());
     }
     parts.extend(act_trouble.map(str::to_owned));
     parts.extend(
@@ -859,6 +869,23 @@ fn despite_cleanup<T>(
     }
 }
 
+/// The search of the evidence for `payloads`. One that could not be made shows
+/// nothing, and its error is for the summary to tell beside the rest.
+pub(crate) fn scanned(directory: &Path, payloads: Payloads) -> (PrivacyScan, Option<String>) {
+    match scan_private_root(directory, payloads) {
+        Ok(scan) => (scan, None),
+        Err(error) => (
+            PrivacyScan {
+                files_scanned: 0,
+                leaks: Vec::new(),
+            },
+            Some(format!(
+                "searching the evidence for private text failed: {error}"
+            )),
+        ),
+    }
+}
+
 /// Reports every clean-up step that failed, each by its name. The steps have
 /// all run by the time this is asked, so one failure hides no other.
 pub(crate) fn every_step(
@@ -1246,11 +1273,12 @@ pub fn run(options: Options) -> Result<OutsideInSummary, Box<dyn std::error::Err
     let identity = harness.identity.clone();
     let shutdown = harness.shutdown();
     let controller_socket_removed = shutdown.as_ref().is_ok_and(|(_, removed)| *removed);
-    let (found, teardown_error) = despite_cleanup(
+    let (mut found, teardown_error) = despite_cleanup(
         found,
         every_step(&[("ending the circuit", failure(&shutdown))]),
     )?;
-    let privacy_scan = scan_private_root(&options.evidence_directory, &[])?;
+    let (privacy_scan, scan_error) = scanned(&options.evidence_directory, &[]);
+    found.errors.extend(scan_error);
 
     let summary = OutsideInSummary {
         identity,
@@ -1416,7 +1444,11 @@ pub fn run_accessibility(
             ),
         ]),
     )?;
-    let privacy_scan = scan_private_root(&options.evidence_directory, &payloads)?;
+    let (privacy_scan, scan_error) = scanned(&options.evidence_directory, &payloads);
+    let teardown_error = match (teardown_error, scan_error) {
+        (Some(earlier), Some(error)) => Some(format!("{earlier}; {error}")),
+        (earlier, error) => earlier.or(error),
+    };
     let summary = AccessibilitySummary {
         identity,
         findings,
@@ -1473,6 +1505,9 @@ impl AccessibilityCircuit<'_> {
         let invoked = reached("invoke", &response, || {
             self.wait_for(|state| state.invoke_count == 1)
         })?;
+        if initial.invoke_count != 0 {
+            unpassed.push("invoke reached the application".to_owned());
+        }
 
         let observed = self.observe(&source, title, "set-text")?;
         let element = accessibility_handle(&observed, "Focus and SetText target")?;
@@ -1747,10 +1782,23 @@ fn observe_drawn_grid(
     }
 }
 
+/// Runs the first coordinate circuit. An error that keeps it from being judged
+/// also names the checks that had already failed.
 fn run_delayed(
     options: &Options,
     mcp: &mut McpClient,
     errors: &mut Vec<String>,
+) -> Result<DelayedRun, Box<dyn std::error::Error>> {
+    let mut unpassed = Vec::new();
+    judge_delayed(options, mcp, errors, &mut unpassed)
+        .map_err(|error| with_unpassed(error, &unpassed))
+}
+
+fn judge_delayed(
+    options: &Options,
+    mcp: &mut McpClient,
+    errors: &mut Vec<String>,
+    unpassed: &mut Vec<String>,
 ) -> Result<DelayedRun, Box<dyn std::error::Error>> {
     let directory = options.evidence_directory.join("delayed");
     prepare_private_subdirectory(&directory)?;
@@ -1803,6 +1851,9 @@ fn run_delayed(
         .0;
     let target_pixel_matches = rgb_near(target_sample, expected_rgb, 12);
     let delivered_pixel_matches_fixture = rgb_near(provenance_rgba, expected_rgb, 12);
+    if !delivered_pixel_matches_fixture {
+        unpassed.push(PIXEL_PROVENANCE.to_owned());
+    }
 
     let act_request = json!({
         "name": "act",
@@ -1834,7 +1885,9 @@ fn run_delayed(
         observation: acted,
         trouble: act_trouble,
     } = retain_act_reply(&directory, &acted_response, &act_request)?;
-    let response_state = read_state(&state_path)?;
+    let wait_reported_change = acted_response["result"]["structuredContent"]["result"]["receipts"]
+        [1]["predicate_result"]
+        == true;
     // The Act has already said how its wait ended, which a grid that never
     // changed would otherwise hide.
     let unjudged = |error: Box<dyn std::error::Error>| {
@@ -1843,6 +1896,10 @@ fn run_delayed(
             act_trouble.as_deref().unwrap_or("the Act ran to its end")
         )
     };
+    if !wait_reported_change {
+        unpassed.push("delayed completion (the wait reported no change)".to_owned());
+    }
+    let response_state = read_state(&state_path).map_err(unjudged)?;
     let changed = wait_for_state(&state_path, |state| state.phase >= 1).map_err(unjudged)?;
     let later_request = json!({
         "name": "observe",
@@ -1853,8 +1910,10 @@ fn run_delayed(
             "desktop": {"type": "live"}
         }
     });
-    let later_response = mcp.call("tools/call", later_request)?;
-    let later = retain_observation(&directory, "later-observe", &later_response, &[])?;
+    let later = mcp
+        .call("tools/call", later_request)
+        .and_then(|response| retain_observation(&directory, "later-observe", &response, &[]))
+        .map_err(unjudged)?;
 
     let release = wait_for_release(&events_path).map_err(unjudged)?;
     let expected_x =
@@ -1871,6 +1930,9 @@ fn run_delayed(
     };
     let event_coordinate_passed =
         observed_cell == expected_cell && event_error.x <= 2.0 && event_error.y <= 2.0;
+    if !event_coordinate_passed {
+        unpassed.push(EVENT_COORDINATE.to_owned());
+    }
 
     let pre_change_rgb = fixture_colour(&initial, Cell { column: 0, row: 0 })?;
     let post_change_rgb = fixture_colour(&changed, Cell { column: 0, row: 0 })?;
@@ -1905,9 +1967,7 @@ fn run_delayed(
         frame_state,
         settle_deadline_reached,
         click_reached_application,
-        wait_reported_change: acted_response["result"]["structuredContent"]["result"]["receipts"]
-            [1]["predicate_result"]
-            == true,
+        wait_reported_change,
         returned_before_application_change: response_state.phase == 0,
         returned_image_was_pre_change: returned_pre,
         returned_image_was_post_change: returned_post,
@@ -2008,9 +2068,11 @@ fn run_continuous(
     let acted_response =
         mcp.call_with_timeout("tools/call", act_request.clone(), Duration::from_secs(10))?;
     let Some(acted_response) = acted_response else {
-        let at_response = settled_state(&state_path, |state| state.click_count >= 1)?;
+        let at_response = settled_state(&state_path, |state| state.click_count >= 1)
+            .map_err(|error| with_unpassed(error, &[LATE_ACT.to_owned()]))?;
         thread::sleep(Duration::from_millis(350));
-        let after_probe = read_state(&state_path)?;
+        let after_probe = read_state(&state_path)
+            .map_err(|error| with_unpassed(error, &[LATE_ACT.to_owned()]))?;
         let still_changing = initial.frame_count == 0
             && at_response.frame_count > 0
             && after_probe.frame_count > at_response.frame_count;
@@ -2023,7 +2085,11 @@ fn run_continuous(
                 "independent_oracle_still_changing": still_changing
             }),
         )?;
-        let stop = stop_and_record(mcp, &directory)?;
+        let stop = shown(
+            errors,
+            "the circuit's Stop",
+            stop_and_record(mcp, &directory),
+        );
         note_failure(
             errors,
             "ending the continuous completion fixture",
@@ -2049,9 +2115,11 @@ fn run_continuous(
         });
     };
     let act_trouble = retain_act_reply(&directory, &acted_response, &act_request)?.trouble;
-    let at_response = settled_state(&state_path, |state| state.click_count >= 1)?;
+    let at_response = settled_state(&state_path, |state| state.click_count >= 1)
+        .map_err(|error| with_unpassed(error, act_trouble.as_slice()))?;
     thread::sleep(Duration::from_millis(350));
-    let after_probe = read_state(&state_path)?;
+    let after_probe =
+        read_state(&state_path).map_err(|error| with_unpassed(error, act_trouble.as_slice()))?;
     let still_changing = initial.frame_count == 0
         && at_response.frame_count > 0
         && after_probe.frame_count > at_response.frame_count;
@@ -2059,7 +2127,11 @@ fn run_continuous(
     let application_outcome = result_text(&acted_response, "application_outcome");
     let frame_state = completion_text(&acted_response, "frame_state");
     let settle_deadline_reached = completion_bool(&acted_response, "settle_deadline_reached");
-    let stop = stop_and_record(mcp, &directory)?;
+    let stop = shown(
+        errors,
+        "the circuit's Stop",
+        stop_and_record(mcp, &directory),
+    );
     note_failure(
         errors,
         "ending the continuous completion fixture",
@@ -2137,7 +2209,8 @@ fn run_transparent_interception(
     let acted_response =
         mcp.call_with_timeout("tools/call", act_request.clone(), Duration::from_secs(10))?;
     let Some(acted_response) = acted_response else {
-        let state = settled_state(&state_path, |state| state.interceptor_count >= 1)?;
+        let state = settled_state(&state_path, |state| state.interceptor_count >= 1)
+            .map_err(|error| with_unpassed(error, &[LATE_ACT.to_owned()]))?;
         write_json(
             directory.join("act-timeout.json"),
             &json!({
@@ -2147,8 +2220,16 @@ fn run_transparent_interception(
                 "classification": "blocked_inconclusive"
             }),
         )?;
-        let stop = stop_and_record(mcp, &directory)?;
-        let healthy = service_health_check(mcp, &directory)?;
+        let stop = shown(
+            errors,
+            "the circuit's Stop",
+            stop_and_record(mcp, &directory),
+        );
+        let healthy = shown(
+            errors,
+            "the Query after the circuit's Stop",
+            service_health_check(mcp, &directory),
+        );
         note_failure(
             errors,
             "ending the transparent interception fixture",
@@ -2169,13 +2250,22 @@ fn run_transparent_interception(
         });
     };
     let act_trouble = retain_act_reply(&directory, &acted_response, &act_request)?.trouble;
-    let state = settled_state(&state_path, |state| state.interceptor_count >= 1)?;
+    let state = settled_state(&state_path, |state| state.interceptor_count >= 1)
+        .map_err(|error| with_unpassed(error, act_trouble.as_slice()))?;
     let receipt_status = first_receipt_status(&acted_response);
     let application_outcome = result_text(&acted_response, "application_outcome");
     let frame_state = completion_text(&acted_response, "frame_state");
     let settle_deadline_reached = completion_bool(&acted_response, "settle_deadline_reached");
-    let stop = stop_and_record(mcp, &directory)?;
-    let healthy = service_health_check(mcp, &directory)?;
+    let stop = shown(
+        errors,
+        "the circuit's Stop",
+        stop_and_record(mcp, &directory),
+    );
+    let healthy = shown(
+        errors,
+        "the Query after the circuit's Stop",
+        service_health_check(mcp, &directory),
+    );
     note_failure(
         errors,
         "ending the transparent interception fixture",
@@ -2255,7 +2345,8 @@ fn run_contradictory_state(
     let acted_response =
         mcp.call_with_timeout("tools/call", act_request.clone(), Duration::from_secs(10))?;
     let Some(acted_response) = acted_response else {
-        let state = read_state(&state_path)?;
+        let state = read_state(&state_path)
+            .map_err(|error| with_unpassed(error, &[LATE_ACT.to_owned()]))?;
         write_json(
             directory.join("act-timeout.json"),
             &json!({
@@ -2265,7 +2356,11 @@ fn run_contradictory_state(
                 "classification": "blocked_inconclusive"
             }),
         )?;
-        let stop = stop_and_record(mcp, &directory)?;
+        let stop = shown(
+            errors,
+            "the circuit's Stop",
+            stop_and_record(mcp, &directory),
+        );
         note_failure(
             errors,
             "ending the contradictory state fixture",
@@ -2287,8 +2382,13 @@ fn run_contradictory_state(
     let act_trouble = retain_act_reply(&directory, &acted_response, &act_request)?.trouble;
     let state = settled_state(&state_path, |state| {
         state.click_count >= 1 && state.phase >= 1
-    })?;
-    let stop = stop_and_record(mcp, &directory)?;
+    })
+    .map_err(|error| with_unpassed(error, act_trouble.as_slice()))?;
+    let stop = shown(
+        errors,
+        "the circuit's Stop",
+        stop_and_record(mcp, &directory),
+    );
     note_failure(
         errors,
         "ending the contradictory state fixture",
@@ -2332,6 +2432,19 @@ fn contradictory_state_verdict(
     };
     result.outcome = verdict(result.act_trouble.as_ref(), &result.expected());
     result
+}
+
+/// Whether a step's check held. A step that could not be made did not show it,
+/// and is told in `errors` beside what the circuit found.
+fn shown(
+    errors: &mut Vec<String>,
+    step: &str,
+    outcome: Result<bool, Box<dyn std::error::Error>>,
+) -> bool {
+    outcome.unwrap_or_else(|error| {
+        errors.push(format!("{step} failed: {error}"));
+        false
+    })
 }
 
 fn stop_and_record(

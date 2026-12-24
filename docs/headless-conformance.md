@@ -78,7 +78,8 @@ failed and why. In the coherent Act that is how a wait that ran out is told,
 beside the awaited process not being seen to end. An Act that Waldo refused
 whole left nothing to judge, and the cell gives the refusal. A circuit that
 could not go on names the checks that had failed before that, and the
-coordinate circuits after it are told as not judged.
+coordinate circuits after it are told as not judged. An error that ends the
+campaign before its verdict names the cells that had failed by then.
 
 A check that fails sends Stop, and every clean-up step then runs: one that
 also fails is told by its name, beside everything the checks found. Interrupting the verifier,

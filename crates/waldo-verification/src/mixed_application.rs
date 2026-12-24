@@ -613,8 +613,17 @@ fn staleness_steps(
     });
     let (dispatched, evidence) = act(harness, "stale", &stale_request)?;
     thread::sleep(REFUSAL_SETTLE);
-    let after =
-        read_state(&xwayland.paths.state).ok_or("the XWayland fixture's state is unreadable")?;
+    let after = read_state(&xwayland.paths.state).ok_or_else(|| {
+        format!(
+            "the XWayland fixture's state is unreadable after the Act on its moved window: \
+             refused {:?}, {}",
+            dispatched.refused,
+            dispatched
+                .failure
+                .as_deref()
+                .unwrap_or("Waldo reported no failure")
+        )
+    })?;
     steps.push(record_stale_act(
         harness.evidence(),
         dispatched,

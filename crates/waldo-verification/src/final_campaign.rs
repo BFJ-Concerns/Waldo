@@ -31,7 +31,8 @@ use crate::{
         self, ActReply, Findings, Payloads, RuntimeHarness, ToolObservation, UNFINISHED,
         after_checks, failure, focus_niri_window, keeping_findings, note_failure, observe_request,
         observe_window_without_accessibility, observe_without_accessibility, read_act_reply,
-        redact_value, stop_after_failure, stop_unfinished, write_json, write_redacted_response,
+        redact_value, stop_after_failure, stop_unfinished, with_unpassed, write_json,
+        write_redacted_response,
     },
     owned_process::ChildGuard,
     toolkit_fixtures::{FixtureSpec, SPECS},
@@ -325,7 +326,29 @@ fn marker_payload(marker: &str) -> [(&'static str, &[u8]); 1] {
     [("final-private-marker", marker.as_bytes())]
 }
 
+/// Runs the campaign. An error that keeps it from a verdict also names the
+/// cells that had already failed.
 pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error::Error>> {
+    let mut cells = Vec::new();
+    campaign(options, &mut cells).map_err(|error| with_unpassed(error, &failed_cells(&cells)))
+}
+
+/// Each failed cell with its reason.
+fn failed_cells(cells: &[CampaignCell]) -> Vec<String> {
+    cells
+        .iter()
+        .filter(|cell| cell.outcome == CampaignOutcome::Failed)
+        .map(|cell| {
+            let reason = cell.reason.as_deref().unwrap_or("no reason recorded");
+            format!("{} ({reason})", cell.id)
+        })
+        .collect()
+}
+
+fn campaign(
+    options: Options,
+    cells: &mut Vec<CampaignCell>,
+) -> Result<FinalCampaignSummary, Box<dyn std::error::Error>> {
     let (corpus, coherent_template) = load_saved_corpus(&options.corpus_directory)?;
     let evidence = PrivateRoot::create_retained(&options.evidence_directory)?;
     let identity = campaign_identity(&options, corpus)?;
@@ -341,19 +364,14 @@ pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error:
         within_campaign: true,
     })?;
 
-    let mut cells = admission
-        .matrix_admission
-        .cells
-        .iter()
-        .map(admission_cell)
-        .collect::<Vec<_>>();
+    cells.extend(admission.matrix_admission.cells.iter().map(admission_cell));
 
     let gtk = admission
         .toolkits
         .iter()
         .find(|toolkit| toolkit.toolkit == FixtureToolkit::Gtk);
     if !options.skip_legacy {
-        run_legacy_circuits(&options, &evidence, &mut cells, gtk)?;
+        run_legacy_circuits(&options, &evidence, cells, gtk)?;
     }
 
     let runtime_options = outside_in::Options {
@@ -451,7 +469,7 @@ pub fn run(options: Options) -> Result<FinalCampaignSummary, Box<dyn std::error:
 
     let coverage = finish_coverage(
         &options.evidence_directory,
-        cells,
+        cells.clone(),
         identity.saved_corpus.schema_major,
     )?;
 
@@ -1084,6 +1102,7 @@ fn run_fixture_checks(
     let ActReply { trouble, .. } =
         read_act_reply(&response, &directory, "act-result", &request["actions"])?;
     let mut trouble = Vec::from_iter(trouble);
+    let act_trouble = trouble.clone();
     let digest = crate::digest::sha256_bytes(marker.as_bytes())?;
     let state = settled_fixture_state(&paths.state, |state| {
         state.text_sha256.as_deref() == Some(digest.as_str())
@@ -1093,18 +1112,21 @@ fn run_fixture_checks(
     })
     .or_else(|error| {
         retain_failed_fixture_oracle(harness.evidence(), spec.name, paths, &error.to_string())?;
-        Err(error)
+        Err(with_unpassed(error, &act_trouble))
     })?;
-    let events = complete_fixture_events(&fs::read_to_string(&paths.events)?)?;
+    let events = read_events(&paths.events)
+        .map_err(|error| trouble.push(format!("the fixture's journal is unusable: {error}")))
+        .unwrap_or_default();
     harness
         .evidence()
         .write_json(format!("toolkits/{}/final-state.json", spec.name), &state)?;
     harness
         .evidence()
         .write_json(format!("toolkits/{}/events.json", spec.name), &events)?;
-    let act_events = events
-        .get(prior_events..)
-        .ok_or("fixture event journal shrank during the toolkit Act")?;
+    let act_events = events.get(prior_events..).unwrap_or_else(|| {
+        trouble.push("the fixture's journal shrank during the Act".to_owned());
+        &[]
+    });
     let focus = run_compositor_actions(
         &mut harness.mcp,
         &directory,
@@ -1130,6 +1152,10 @@ fn run_fixture_checks(
         focus,
         trouble,
     })
+}
+
+fn read_events(journal: &Path) -> Result<Vec<FixtureEvent>, Box<dyn std::error::Error>> {
+    Ok(complete_fixture_events(&fs::read_to_string(journal)?)?)
 }
 
 /// A copy of `value` to keep, with `payloads` replaced by their labels.
@@ -1592,7 +1618,8 @@ fn run_coherent_act(
         state.text_sha256.as_deref() == Some(text_digest.as_str())
             && state.counters.drags >= 1
             && state.counters.entry_clicks >= 1
-    })?;
+    })
+    .map_err(|error| with_unpassed(error, &trouble))?;
     harness
         .evidence()
         .write_json("coherent-act/final-state.json", &state)?;
@@ -1601,7 +1628,9 @@ fn run_coherent_act(
         prior_events,
         targets,
         Duration::from_secs(10),
-    )?;
+    )
+    .map_err(|error| trouble.push(format!("the fixture's journal is unusable: {error}")))
+    .unwrap_or_default();
     harness
         .evidence()
         .write_json("coherent-act/events.json", &events)?;
@@ -3453,6 +3482,29 @@ mod verdict_tests {
             sensitive_payloads_retained: false,
             failed: false,
         }
+    }
+
+    #[test]
+    fn an_error_that_ends_the_campaign_names_the_cells_that_had_failed() {
+        let cells = [
+            cell("cli-binary", CampaignOutcome::Passed, None),
+            cell(
+                "legacy-clipboard",
+                CampaignOutcome::Failed,
+                Some("no paste"),
+            ),
+            cell(
+                "environment-scale",
+                CampaignOutcome::Unavailable,
+                Some("one output"),
+            ),
+        ];
+        let error =
+            super::with_unpassed("waldod did not start".into(), &super::failed_cells(&cells));
+        assert_eq!(
+            error.to_string(),
+            "waldod did not start; checks not passed before that: legacy-clipboard (no paste)"
+        );
     }
 
     #[test]
