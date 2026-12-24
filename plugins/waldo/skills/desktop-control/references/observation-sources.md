@@ -36,17 +36,18 @@ application's own zoom.
 ### When your client saved the picture to a file
 
 Some clients save a larger picture to a file and leave you to open it. The
-Antigravity CLI does so with one over 10,240 bytes, and names the file in a
-line that begins `[Resource offloaded to file://`. Go by whether you can see
-the picture, not by that line, which can also accompany a picture you were
-shown.
+Antigravity CLI does so with an image over 10,240 bytes. Waldo's plugin for
+it has a larger picture sent in parts within that size, so only a picture
+that would need more than nine parts is saved there. The CLI also writes a
+line that begins `[Resource offloaded to file://` for every image, each part
+included. Go by whether you can see the picture, not by that line: one you
+were shown needs no file opened.
 
 Only the picture is missing: the rest of the result stands, and after an Act
 the receipts say which actions ran. Where you know which part of the screen
-matters, Observe a region around it. Open the saved file where you do not
-yet know where to look, or where the region's picture was saved as well. An
-ordinary window usually comes through whole, but on a very dense screen even
-a region of 480 by 270 can be too large, so open the file rather than try
+matters, Observe a region around it: its smaller picture is likely to be
+shown, whole or in parts. Open the saved file where you do not yet know where
+to look, or where the region's picture was saved as well, rather than try
 ever smaller regions. The file holds that observation's own picture, and a
 batch planned from it cites that observation.
 

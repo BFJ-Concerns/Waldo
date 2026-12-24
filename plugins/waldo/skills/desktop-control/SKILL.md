@@ -40,15 +40,13 @@ its path in place of `SKILL.md` in this skill's URI.
 ## Naming the desktop
 
 Query and Observe say which desktop they mean in a `desktop` field. Name it in
-every one, so that which desktop a request reaches never rests on a default: a
-request with no `desktop` is taken as `private`, and can start a desktop.
+every one: a request with no `desktop` is taken as `private`, and can start a
+desktop.
 
 - `{"type":"private"}` starts your private desktop. Send it once, in the Query
   that opens the task, and keep the `desktop_id` in its result: that code is
   how you name the desktop from then on. Do not send `private` again while
-  that desktop serves you. Depending on how your client connects to Waldo, a
-  second `private` reaches the same desktop or starts another, empty one, and
-  nothing in the request lets you choose which.
+  that desktop serves you: it can start another, empty one.
 - `{"type":"existing","desktop_id":"rampant-badger"}` is a desktop by its
   `desktop_id`: your private desktop in every request after the one that
   started it, and a desktop the operator points you to. It never starts one,
@@ -112,8 +110,7 @@ desktop ended before anything showed whether it took effect.
    Where something in a picture is too small or unclear to read with
    certainty, or your client saved the picture to a file instead of showing
    it, Observe a region around the part that matters rather than guess or
-   repeat the whole output, and cite that region's observation while the
-   work stays there.
+   repeat the whole output.
    Read `references/observation-sources.md` before observing a region of an
    output or a single window, or continuing from an earlier observation.
    Accessibility element handles exist only in an observation taken with
@@ -121,14 +118,22 @@ desktop ended before anything showed whether it took effect.
    how to read and use them. The returned observation identifier,
    geometry, focus, target identity and image are one grounding record, and it
    belongs to the connection that requested it.
-   - Images are already oriented to the logical desktop: `coordinates.transform`
-     was applied before encoding, so do not rotate or reflect coordinates
-     again. `source_pixels` is the capture size; `model_image_pixels` is the
-     delivered image size. Before any absolute pointer action, map a point in
-     the image you received into `logical_bounds` by its fraction of that
-     image: `logical_x = origin.x + width * image_x / image_width`, likewise
-     for y, where `image_width` is `model_image_pixels.width` unless the image
-     reached you resized, in which case use its received width. Apply no
+   - An observation's picture, an Act result's included, arrives as one image
+     or, where your client shows only small ones, as several parts, each
+     after a line such as `Part 2 of 4:` that gives the part's own
+     `logical_bounds` and `image_pixels`. The parts are one observation:
+     look at them all before concluding that something is absent, expect
+     what an edge cuts to continue in the adjoining part, and cite its one
+     identifier whichever parts your points are in.
+   - Images already have `coordinates.transform` applied, so do not rotate or
+     reflect coordinates again. Before any absolute pointer action, map a
+     point by its fraction of the image it is in:
+     `logical_x = origin.x + width * image_x / image_width`, likewise for y.
+     For a picture in one image, `origin` and `width` are from the
+     observation's `logical_bounds`, and `image_width` is
+     `model_image_pixels.width`. For a part, take all three from the line
+     before it: the whole picture's would misplace the point. Where an image
+     reached you resized, `image_width` is its received width. Apply no
      other scale.
 4. Send one coherent Act batch that cites the observation it was planned from.
    The request is
@@ -142,7 +147,7 @@ desktop ended before anything showed whether it took effect.
    A window or workspace action changes what the observation recorded, so a
    pointer, key, text or accessibility action after one in the same batch
    fails as stale without running: it too starts a new batch from a fresh
-   observation. Use the tagged shapes under *Action shapes* exactly.
+   observation.
 5. Inspect every receipt and the resulting image. An `executed` receipt
    confirms dispatch, not the application's completion; `application_outcome`
    and `completion_evidence` report what post-action evidence supports
@@ -162,8 +167,7 @@ desktop ended before anything showed whether it took effect.
    that another action stopped still serves. Grounding goes
    stale: changed output layout, geometry or relevant focus, or a wait,
    invalidates coordinates planned before it, as does a Waldo report of
-   stale geometry, focus or target state. Plan the next batch from the
-   fresh observation rather than reusing old coordinates.
+   stale geometry, focus or target state.
 7. When the task is done, abandoned or failed, close everything you opened
    (below), on a private desktop as much as on the live one; a graceful window
    `close` is an Act and needs the lease. Then Stop when the desktop portion
@@ -333,9 +337,8 @@ operator asked to leave open. Where you cannot establish ownership, leave it
 running and report it. An application the operator already had open stays
 theirs: neither replaced nor closed.
 
-A private desktop is not yours to end. Waldo ends it once it has gone unused
-for a long time; that is a backstop, and closing what you opened is still
-your part.
+A private desktop is not yours to end: Waldo ends it once it has gone unused
+for a long time.
 
 ## Defect reporting
 
