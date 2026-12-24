@@ -1,9 +1,9 @@
 # Asking the operator's permission
 
 `SKILL.md` says what is the operator's to allow and how Waldo has their app
-ask them for it. This file says when you already have a yes, when the `waldo`
-command needs one, what each answer asks of you, how to ask where the app
-cannot, and what to record.
+ask them for it. This file says when you already have a yes and when one is
+over, when the `waldo` command needs one, what each answer asks of you, how to
+ask where the app cannot, and what to record.
 
 ## A yes you already have
 
@@ -22,19 +22,29 @@ cannot, and what to record.
   for all of those. Any other password, profile, login or sign-in still
   needs a yes, and a task that merely turns out to need a login has not given
   one.
-- **A `once` that has been forgotten.** Waldo holds `once` in the memory of
-  its MCP server. Many apps keep that server until the operator quits them,
-  so a `once` can outlast this session, but a server that restarts answers
-  `ask` again. Where the tool answered `once` earlier in this conversation,
-  and the operator has not taken it back, record `once` again without asking.
-
-An `always` is kept on disk and survives a restart. Where the tool answered
-`always` earlier and answers `ask` now, the operator has taken it back from
-outside this conversation, so it is no longer a yes: have them asked again.
 
 A yes for the live desktop lets you use an application they are already
 signed in to there. Having a password manager fill in a login, or signing in
 to anything new, is a use of their accounts, there too.
+
+## A yes that is over
+
+A yes that stood earlier in this conversation, and reads `ask` now without
+your having recorded that, has ended:
+
+- **A `once`** is held in the memory of Waldo's MCP server and ends with it.
+  Many apps keep that server until the operator quits them, so a `once` can
+  outlast this session, but not the app: they were told that it ends when they
+  quit. The server may instead have restarted while the app ran on. You cannot
+  tell which, so take it as over either way.
+- **An `always`** is kept on disk and survives a restart, so the operator has
+  taken it back from outside this conversation.
+
+Where the task still needs that yes, have them asked again in the usual way.
+Do not record it again yourself, nor a request or standing instruction of
+theirs from before it ended, whose yes went with it. A new request of theirs
+that itself puts the work on their live desktop is a new yes, to record as
+above. Being told to carry on, as in a conversation they resume, is not one.
 
 ## The `waldo` command
 
@@ -59,10 +69,10 @@ request about the live desktop is served on a yes, and otherwise refused with
   conversation either. If they reopen it themselves, as by a later request
   that puts the work on their desktop, record what they say.
 - `dismissed`: the question was closed without an answer, as happens with
-  nobody there. Where you already have a yes, as above, that was never
-  recorded or was forgotten, act on that one. Otherwise do as after a no:
-  sending the same thing again would put the question again, so do that only
-  if they bring it up.
+  nobody there. Where a request of theirs had already given you a yes, as
+  above, that you never recorded and that is not over, act on that one.
+  Otherwise do as after a no: sending the same thing again would put the
+  question again, so do that only if they bring it up.
 - `ask_in_conversation`: the app cannot put the question. Ask there yourself,
   as below.
 

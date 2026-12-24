@@ -1,8 +1,8 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex as StdMutex, PoisonError,
+        Arc, Mutex as StdMutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -28,7 +28,7 @@ use crate::{
         rpc_error,
     },
     permission::{Asked, Outcome, Permissions, SoFar, Told},
-    question::{AnsweredCalls, Channel, Questions},
+    question::{AnsweredCalls, Channel, Made, Questions},
     resources,
     result::{ImagePresentation, note_permission_limitation, tool_failure, tool_response},
     revision::{
@@ -44,7 +44,7 @@ pub struct McpServer {
     socket: Arc<PathBuf>,
     presentation: ImagePresentation,
     client_id: ClientId,
-    controller: Arc<Mutex<Option<PipelinedControllerClient>>>,
+    controller: Arc<Mutex<Option<Connection>>>,
     next_request_id: Arc<AtomicU64>,
     /// How many Stops have been read from the client. An Act read before a
     /// Stop is withdrawn unsent if the Stop has been read at the Act's
@@ -62,11 +62,25 @@ pub struct McpServer {
     permissions: Arc<Permissions>,
     /// The calls answered with a question for the client to put.
     answered_calls: Arc<AnsweredCalls>,
-    /// The kind of desktop each observation returned on the present
-    /// controller connection shows. An Act names no desktop, so this is how
-    /// one that would work on the live desktop is known.
-    observed: Arc<StdMutex<HashMap<ObservationId, DesktopKind>>>,
 }
+
+/// A connection to the controller, and what it has shown. An observation is
+/// known to the connection it was taken on alone, and a controller started
+/// since numbers its own from the beginning, so a late reply from a lost
+/// connection is noted with that one.
+#[derive(Clone)]
+struct Connection {
+    client: PipelinedControllerClient,
+    /// The kind of desktop each observation returned on this connection
+    /// shows. An Act names no desktop, so this is how one that would work on
+    /// the live desktop is known.
+    observed: Arc<StdMutex<BTreeMap<ObservationId, DesktopKind>>>,
+}
+
+/// How many observations a connection's record holds, the newest. More than
+/// the controller keeps, so an Act on one dropped here would be refused there
+/// as stale too.
+const OBSERVATIONS_KNOWN: usize = 1024;
 
 /// Which desktop a request is about, as far as permission goes.
 enum About {
@@ -245,7 +259,6 @@ impl McpServer {
             sending: Arc::new(Mutex::new(())),
             permissions: Arc::new(Permissions::new(StandingPermissions::none())),
             answered_calls: Arc::default(),
-            observed: Arc::default(),
         }
     }
 
@@ -377,16 +390,16 @@ impl McpServer {
         };
 
         let era = Era::of(params.as_ref());
-        let made_again = match era {
-            Era::Modern => self.answered_calls.made_again(params.as_ref()),
-            Era::Handshake => None,
+        let made = match era {
+            Era::Modern => self.answered_calls.made(params.as_ref()),
+            Era::Handshake => Made::Afresh,
         };
         let answer = match self.answer(
             era,
             &method,
             params.as_ref(),
             handshake,
-            made_again.is_some(),
+            !matches!(made, Made::Afresh),
         ) {
             Answer::Now(Ok(result)) => {
                 return Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
@@ -411,15 +424,23 @@ impl McpServer {
             (Some(form), Era::Modern) => Channel::Retry(form),
             (Some(form), Era::Handshake) => Channel::Session(form, Arc::clone(questions)),
         };
-        // An Act made again stands where it stood when it was first made, so
-        // a Stop read while the person was being asked withdraws it.
-        let stops_read = made_again.as_ref().map_or_else(
-            || self.stops_read.load(Ordering::SeqCst),
-            |call| call.stops_read,
-        );
-        let so_far = made_again
-            .map(|call| call.settle(params.as_ref(), &self.permissions))
-            .unwrap_or_default();
+        let (stops_read, so_far) = match made {
+            // An Act made again stands where it stood when it was first made,
+            // so a Stop read while the person was being asked withdraws it.
+            Made::Again(call) => (
+                call.stops_read,
+                call.settle(params.as_ref(), &self.permissions),
+            ),
+            // The Act it repeats may have run, or been withdrawn by a Stop.
+            // Anything else is safe to serve as a new call.
+            Made::Repeated if matches!(answer, Answer::Call(ControllerTool::Act, _)) => {
+                let result = era.complete(tool_failure(repeated_act()));
+                return Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+            }
+            Made::Repeated | Made::Afresh => {
+                (self.stops_read.load(Ordering::SeqCst), SoFar::default())
+            }
+        };
         let work = match answer {
             Answer::Call(tool, arguments) => {
                 let message = match self.tool_message(tool, arguments) {
@@ -482,7 +503,7 @@ impl McpServer {
         method: &str,
         params: Option<&Value>,
         handshake: &mut Handshake,
-        made_again: bool,
+        made_before: bool,
     ) -> Answer {
         if era == Era::Modern {
             if let Err(failure) = check_modern_request(params) {
@@ -524,7 +545,7 @@ impl McpServer {
                 Ok(ToolCall {
                     tool: Tool::Permission,
                     arguments,
-                }) => match self.permissions.tell(arguments, made_again) {
+                }) => match self.permissions.tell(arguments, made_before) {
                     Ok(told) if told.needed.is_empty() => Answer::Now(Ok(
                         era.complete(self.permissions.report(told.limitations, None))
                     )),
@@ -627,15 +648,18 @@ impl McpServer {
             }
         }
 
-        let controller = match self.controller().await {
+        let connected = self.controller().await;
+        // A connection made afresh knows no observation, so nothing below may
+        // answer for an Act that a Stop has withdrawn meanwhile.
+        if turn.as_ref().is_some_and(|turn| self.withdrawn(turn)) {
+            return Some((tool_failure(withdrawn_by_stop()), None));
+        }
+        let controller = match connected {
             Ok(controller) => controller,
-            Err(_) if turn.as_ref().is_some_and(|turn| self.withdrawn(turn)) => {
-                return Some((tool_failure(withdrawn_by_stop()), None));
-            }
             Err(error) => return Some((crate::result::transport_failure(error), None)),
         };
         let mut permission_limitations = so_far.limitations.clone();
-        match self.about(&controller, &message) {
+        match controller.about(&message) {
             About::NothingOfTheirs => {}
             About::Unknown(_) if self.permissions.live_desktop_is_permitted() => {}
             About::Unknown(observation_id) => {
@@ -671,7 +695,11 @@ impl McpServer {
                         limitations,
                     } => permission_limitations = limitations,
                     Asked::Settled { outcome, .. } => {
-                        let refusal = self.permissions.live_desktop_refusal(outcome);
+                        let refusal = if turn.as_ref().is_some_and(|turn| self.withdrawn(turn)) {
+                            withdrawn_by_stop()
+                        } else {
+                            self.permissions.live_desktop_refusal(outcome)
+                        };
                         return Some((tool_failure(refusal), None));
                     }
                 }
@@ -679,7 +707,7 @@ impl McpServer {
         }
         let started = match era {
             Era::Modern => match self
-                .name_a_new_private_desktop(&controller, &mut message)
+                .name_a_new_private_desktop(&controller.client, &mut message)
                 .await
             {
                 Ok(started) => started,
@@ -702,16 +730,14 @@ impl McpServer {
             if turn.as_ref().is_some_and(|turn| self.withdrawn(turn)) {
                 return Some((tool_failure(withdrawn_by_stop()), None));
             }
-            let pending = controller.send(message).await;
+            let pending = controller.client.send(message).await;
             stop.take();
             pending
         };
         let presentation = self.presentation;
         let answered = async {
             let response = pending.response().await;
-            if let Ok(response) = &response {
-                self.note_observation(&controller, response);
-            }
+            let seen = response.as_ref().ok().and_then(|it| controller.seen(it));
             let failed = matches!(response, Ok(ServerMessage::Error { .. }) | Err(_));
             let result = match response {
                 // Encoding a picture takes long enough to hold up a Stop
@@ -723,13 +749,18 @@ impl McpServer {
                 }
                 Err(error) => crate::result::transport_failure(error),
             };
+            // Only now, since a call cancelled while its picture is encoded
+            // returns no observation.
+            if let Some((id, kind)) = seen {
+                controller.note(id, kind);
+            }
             (result, failed)
         };
         let (mut result, failed) = tokio::select! {
             biased;
             () = cancel.requested() => {
                 if act {
-                    self.stop_cancelled_act(&controller).await;
+                    self.stop_cancelled_act(&controller.client).await;
                 }
                 if let Some(desktop_id) = started {
                     self.end_unclaimed_desktop(desktop_id).await;
@@ -751,50 +782,6 @@ impl McpServer {
             note_permission_limitation(&mut result, &permission_limitations.join(" "));
         }
         Some((result, started))
-    }
-
-    /// Which desktop a request would look at or work on. A Stop only ends
-    /// what this server is doing, so it never needs permission.
-    fn about(&self, controller: &PipelinedControllerClient, message: &ClientMessage) -> About {
-        let selector = match message {
-            ClientMessage::Query { request, .. } => request.desktop,
-            ClientMessage::Observe { request, .. } => request.desktop,
-            ClientMessage::Act { request, .. } => {
-                return match self.observed().get(&request.observation_id) {
-                    Some(DesktopKind::Live) => About::LiveDesktop,
-                    Some(DesktopKind::Private) => About::NothingOfTheirs,
-                    None => About::Unknown(request.observation_id),
-                };
-            }
-            _ => return About::NothingOfTheirs,
-        };
-        match selector {
-            Some(DesktopSelector::Live {}) => About::LiveDesktop,
-            Some(DesktopSelector::Existing { desktop_id }) if controller.is_live(desktop_id) => {
-                About::LiveDesktop
-            }
-            _ => About::NothingOfTheirs,
-        }
-    }
-
-    fn note_observation(&self, controller: &PipelinedControllerClient, response: &ServerMessage) {
-        let observation = match response {
-            ServerMessage::Observed { observation, .. } => Some(observation),
-            ServerMessage::Acted { result, .. } => result.observation.as_ref(),
-            _ => None,
-        };
-        if let Some(observation) = observation {
-            let kind = if controller.is_live(observation.desktop_id) {
-                DesktopKind::Live
-            } else {
-                DesktopKind::Private
-            };
-            self.observed().insert(observation.id, kind);
-        }
-    }
-
-    fn observed(&self) -> std::sync::MutexGuard<'_, HashMap<ObservationId, DesktopKind>> {
-        self.observed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The controller request a tool call makes, or the tool result to
@@ -866,7 +853,7 @@ impl McpServer {
             request: EndDesktopRequest { desktop_id },
         };
         let ended = match self.controller().await {
-            Ok(controller) => controller.request(end).await,
+            Ok(controller) => controller.client.request(end).await,
             Err(error) => Err(error),
         };
         if let Some(report) = unclaimed_desktop_end_report(desktop_id, ended) {
@@ -897,22 +884,22 @@ impl McpServer {
     /// The controller connection, made afresh where there is none or the
     /// one there is has failed. Only a failed connection is replaced, so a
     /// call that fails late on an old connection cannot drop a newer one.
-    async fn controller(&self) -> Result<PipelinedControllerClient, TransportError> {
+    async fn controller(&self) -> Result<Connection, TransportError> {
         let mut controller = self.controller.lock().await;
         if controller
             .as_ref()
-            .is_none_or(PipelinedControllerClient::has_failed)
+            .is_none_or(|connection| connection.client.has_failed())
         {
             // Drop the failed connection before awaiting the replacement.
             *controller = None;
-            self.observed().clear();
-            *controller = Some(
-                PipelinedControllerClient::connect(
+            *controller = Some(Connection {
+                client: PipelinedControllerClient::connect(
                     Path::new(self.socket.as_ref()),
                     self.client_id.clone(),
                 )
                 .await?,
-            );
+                observed: Arc::default(),
+            });
         }
         Ok(controller
             .as_ref()
@@ -922,6 +909,59 @@ impl McpServer {
 
     fn next_controller_request_id(&self) -> RequestId {
         RequestId::new(self.next_request_id.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+impl Connection {
+    /// Which desktop a request would look at or work on. A Stop only ends
+    /// what this server is doing, so it never needs permission.
+    fn about(&self, message: &ClientMessage) -> About {
+        let selector = match message {
+            ClientMessage::Query { request, .. } => request.desktop,
+            ClientMessage::Observe { request, .. } => request.desktop,
+            ClientMessage::Act { request, .. } => {
+                return match self.observed().get(&request.observation_id) {
+                    Some(DesktopKind::Live) => About::LiveDesktop,
+                    Some(DesktopKind::Private) => About::NothingOfTheirs,
+                    None => About::Unknown(request.observation_id),
+                };
+            }
+            _ => return About::NothingOfTheirs,
+        };
+        match selector {
+            Some(DesktopSelector::Live {}) => About::LiveDesktop,
+            Some(DesktopSelector::Existing { desktop_id }) if self.client.is_live(desktop_id) => {
+                About::LiveDesktop
+            }
+            _ => About::NothingOfTheirs,
+        }
+    }
+
+    /// The observation a response carries, and the kind of desktop it shows.
+    fn seen(&self, response: &ServerMessage) -> Option<(ObservationId, DesktopKind)> {
+        let observation = match response {
+            ServerMessage::Observed { observation, .. } => observation,
+            ServerMessage::Acted { result, .. } => result.observation.as_ref()?,
+            _ => return None,
+        };
+        let kind = if self.client.is_live(observation.desktop_id) {
+            DesktopKind::Live
+        } else {
+            DesktopKind::Private
+        };
+        Some((observation.id, kind))
+    }
+
+    fn note(&self, observation: ObservationId, kind: DesktopKind) {
+        let mut observed = self.observed();
+        observed.insert(observation, kind);
+        if observed.len() > OBSERVATIONS_KNOWN {
+            observed.pop_first();
+        }
+    }
+
+    fn observed(&self) -> MutexGuard<'_, BTreeMap<ObservationId, DesktopKind>> {
+        self.observed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -978,6 +1018,15 @@ fn withdrawn_by_stop() -> ProtocolError {
     ProtocolError {
         code: waldo_protocol::ErrorCode::Cancelled,
         message: "a stop sent after this act withdrew it before it reached the desktop; none of its actions ran".into(),
+        retryable: false,
+    }
+}
+
+/// The answer to an Act that brings the reply to a question no longer out.
+fn repeated_act() -> ProtocolError {
+    ProtocolError {
+        code: waldo_protocol::ErrorCode::Cancelled,
+        message: "Waldo has already taken the operator's answer that came with this act, or is no longer waiting for it, as after a restart. None of the actions in this copy ran, but an earlier copy of the act may have run: go by that copy's result or, without one, observe the desktop before you decide whether anything is still to be sent".into(),
         retryable: false,
     }
 }

@@ -18,7 +18,7 @@
 //! sent one with none ([`Form::Bare`]).
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{
         Arc, Mutex as StdMutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
@@ -220,13 +220,29 @@ pub(crate) enum Channel {
 ///
 /// The result carries an identifier the client has to send back with the
 /// reply (`requestState`), and everything it stands for is kept here, so
-/// nothing a client sends can change it. Each serves once: a reply sent a
-/// second time, or with no identifier of a call still out, answers nothing,
-/// and the call is served as one not made before.
+/// nothing a client sends can change it. Each serves once: a call that brings
+/// one no longer out is [`Made::Repeated`], and its reply answers nothing.
 #[derive(Default)]
 pub(crate) struct AnsweredCalls {
-    waiting: StdMutex<HashMap<String, AnsweredCall>>,
+    /// By a number that counts up, so the first is the oldest.
+    waiting: StdMutex<BTreeMap<u64, AnsweredCall>>,
     next: AtomicU64,
+}
+
+/// How many calls may be out at once. A client may drop a question without a
+/// word, so the oldest is given up for a new one past this.
+const CALLS_OUT: usize = 64;
+
+/// Whether a call was made before, by the identifier it brings.
+pub(crate) enum Made {
+    /// It brings none.
+    Afresh,
+    /// It is the call that was answered with a question, made again.
+    Again(AnsweredCall),
+    /// It brings an identifier that is not out: a second copy of a call made
+    /// again already, or one from before this server started or given up
+    /// since. What it asks for may have been done or withdrawn.
+    Repeated,
 }
 
 /// A call answered with a question, as it stood then.
@@ -248,33 +264,57 @@ impl AnsweredCalls {
         limitations: Vec<String>,
         stops_read: u64,
     ) -> Value {
-        let state = self.next.fetch_add(1, Ordering::Relaxed).to_string();
-        self.waiting().insert(
-            state.clone(),
+        let number = self.next.fetch_add(1, Ordering::Relaxed);
+        let mut waiting = self.waiting();
+        waiting.insert(
+            number,
             AnsweredCall {
                 question,
                 limitations,
                 stops_read,
             },
         );
+        if waiting.len() > CALLS_OUT {
+            waiting.pop_first();
+        }
+        drop(waiting);
         json!({
             "resultType": "input_required",
             "inputRequests": {
                 question.key(): { "method": "elicitation/create", "params": question.params(form) }
             },
-            "requestState": state,
+            "requestState": request_state(number),
         })
     }
 
-    /// The call these parameters make again, if any.
-    pub(crate) fn made_again(&self, params: Option<&Value>) -> Option<AnsweredCall> {
-        let state = params?.get("requestState")?.as_str()?;
-        self.waiting().remove(state)
+    /// Whether these parameters make a call again.
+    pub(crate) fn made(&self, params: Option<&Value>) -> Made {
+        let Some(state) = params
+            .and_then(|params| params.get("requestState"))
+            .and_then(Value::as_str)
+        else {
+            return Made::Afresh;
+        };
+        let mut waiting = self.waiting();
+        let number = waiting
+            .keys()
+            .copied()
+            .find(|&number| request_state(number) == state);
+        number
+            .and_then(|number| waiting.remove(&number))
+            .map_or(Made::Repeated, Made::Again)
     }
 
-    fn waiting(&self) -> MutexGuard<'_, HashMap<String, AnsweredCall>> {
+    fn waiting(&self) -> MutexGuard<'_, BTreeMap<u64, AnsweredCall>> {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// The identifier of a call answered with a question. It names this process,
+/// so that a reply kept from before a restart is not taken for one to a
+/// question put since.
+fn request_state(number: u64) -> String {
+    format!("{}-{number}", std::process::id())
 }
 
 impl AnsweredCall {

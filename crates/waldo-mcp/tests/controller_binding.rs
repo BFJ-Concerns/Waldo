@@ -991,7 +991,7 @@ async fn stdio_decode_errors_do_not_repeat_client_values() {
 }
 
 /// Hands out private desktops that run nothing, each with the fixed
-/// output and frame.
+/// output and frame, and input that works.
 struct FakeDesktops;
 
 impl waldo_service::PrivateDesktopHost for FakeDesktops {
@@ -1005,7 +1005,7 @@ impl waldo_service::PrivateDesktopHost for FakeDesktops {
 
     fn stand_up(&self) -> Result<waldo_service::StoodUpDesktop, ProtocolError> {
         Ok(waldo_service::StoodUpDesktop {
-            backends: fixed_backends(),
+            backends: WatchedDesktop::default().backends(),
             running: Box::new(NothingRunning),
         })
     }
@@ -1897,9 +1897,9 @@ async fn an_act_cancelled_before_it_is_sent_never_reaches_the_controller() {
     let _ = fs::remove_dir_all(controller.path.parent().unwrap());
 }
 
-/// A completed Act whose result shows a full screen of fine grain, which
-/// takes far longer to encode for the model than a message takes to arrive.
-fn acted_with_a_slow_picture(request_id: waldo_protocol::RequestId) -> Reply {
+/// An observation of a full screen of fine grain, which takes far longer to
+/// encode for the model than a message takes to arrive.
+fn slow_observation() -> Value {
     let png = encoded_image(1920, 1080, |x, y| {
         let mixed = (x + y * 1920).wrapping_mul(2_654_435_761);
         let grain = (mixed ^ (mixed >> 15)).wrapping_mul(2_246_822_519);
@@ -1907,16 +1907,7 @@ fn acted_with_a_slow_picture(request_id: waldo_protocol::RequestId) -> Reply {
         Rgba([shade, shade, shade, 255])
     });
     let pixels = json!({"width": 1920, "height": 1080});
-    Reply::Answer(Box::new(
-        serde_json::from_value(json!({
-            "type": "acted",
-            "request_id": request_id,
-            "result": {
-                "driving_session": 1,
-                "receipts": [],
-                "first_not_executed": null,
-                "stop_reason": "completed",
-                "observation": {
+    json!({
                     "id": 7,
                     "desktop_id": "rampant-badger",
                     "captured_at_unix_ms": 1,
@@ -1936,7 +1927,21 @@ fn acted_with_a_slow_picture(request_id: waldo_protocol::RequestId) -> Reply {
                     "focus": {"window_id": null, "element": null},
                     "accessibility": [],
                     "accessibility_available": false
-                },
+    })
+}
+
+/// A completed Act whose result shows [`slow_observation`].
+fn acted_with_a_slow_picture(request_id: waldo_protocol::RequestId) -> Reply {
+    Reply::Answer(Box::new(
+        serde_json::from_value(json!({
+            "type": "acted",
+            "request_id": request_id,
+            "result": {
+                "driving_session": 1,
+                "receipts": [],
+                "first_not_executed": null,
+                "stop_reason": "completed",
+                "observation": slow_observation(),
                 "completion_error": null,
                 "verification": [],
                 "application_outcome": "inconclusive",
@@ -1976,6 +1981,58 @@ async fn an_act_cancelled_while_its_picture_is_encoded_is_stopped_and_never_answ
     send(&mut writer, stop_call(4)).await;
     let next = receive_within(&mut reader).await;
     assert_eq!(next["id"], 4, "the cancelled act was answered");
+
+    drop(writer);
+    mcp_task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(controller.path.parent().unwrap());
+}
+
+#[tokio::test]
+async fn an_observe_cancelled_while_its_picture_is_encoded_leaves_nothing_to_act_on() {
+    let mut controller = ScriptedController::start(|message| match message {
+        waldo_protocol::ClientMessage::Observe { request_id, .. } => Reply::Answer(Box::new(
+            serde_json::from_value(json!({
+                "type": "observed",
+                "request_id": request_id,
+                "observation": slow_observation()
+            }))
+            .unwrap(),
+        )),
+        other => scripted_stop_answer(other),
+    });
+    let (mut writer, mut reader, mcp_task) = start_test_mcp(controller.path.clone()).await;
+    let call = |id: u64, name: &str, arguments: Value| {
+        json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+            "name": name, "arguments": arguments
+        }})
+    };
+
+    send(&mut writer, call(3, "observe", observe_live())).await;
+    controller.received(1).await;
+    // Long enough for the controller's answer to arrive, and short beside
+    // the encoding of its picture.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    send(
+        &mut writer,
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3}}),
+    )
+    .await;
+    let ask = json!({"live_desktop": "ask"});
+    send(&mut writer, call(4, "permission", ask)).await;
+    let next = receive_within(&mut reader).await;
+    assert_eq!(next["id"], 4, "the cancelled observe was answered");
+
+    let act = json!({
+        "observation_id": 7,
+        "actions": [{"type": "key_chord", "keys": ["a"]}],
+        "verification": []
+    });
+    send(&mut writer, call(5, "act", act)).await;
+    let refused = receive_within(&mut reader).await;
+    assert_eq!(
+        refused["result"]["structuredContent"]["error"]["code"], "stale_observation",
+        "{refused}"
+    );
 
     drop(writer);
     mcp_task.await.unwrap().unwrap();
@@ -2276,7 +2333,55 @@ async fn a_stop_withdraws_an_act_whose_handshake_is_still_pending() {
     fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
-/// A live desktop that counts how often anything looks at it or works on it.
+#[tokio::test]
+async fn an_act_withdrawn_during_a_handshake_that_then_succeeds_is_cancelled_not_stale() {
+    let path = test_socket();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let (mut writer, mut reader, task) = start_test_mcp(path.clone()).await;
+    // With no yes standing, an Act on an observation the new connection does
+    // not know is refused before it is ready to send.
+    send(
+        &mut writer,
+        json!({"jsonrpc":"2.0","id":"back","method":"tools/call","params":{
+            "name":"permission","arguments":{"live_desktop":"ask"}
+        }}),
+    )
+    .await;
+    assert_eq!(receive_within(&mut reader).await["id"], "back");
+    send(&mut writer, act_pressing(3, "a")).await;
+    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(30), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let hello: waldo_protocol::ClientMessage =
+        waldo_socket::read_message(&mut stream).await.unwrap();
+    send(&mut writer, stop_call(4)).await;
+    send(&mut writer, json!({"jsonrpc":"2.0","id":5,"method":"ping"})).await;
+    assert_eq!(receive_within(&mut reader).await["id"], 5);
+    waldo_socket::write_message(
+        &mut stream,
+        &waldo_protocol::ServerMessage::Connected {
+            request_id: hello.request_id(),
+            connection_id: waldo_protocol::ConnectionId::new(1),
+            capabilities: waldo_protocol::Capabilities::unavailable(),
+            live_desktop: None,
+        },
+    )
+    .await
+    .unwrap();
+    let act = receive_within(&mut reader).await;
+    assert_eq!(act["id"], 3, "{act}");
+    assert_eq!(
+        act["result"]["structuredContent"]["error"]["code"], "cancelled",
+        "{act}"
+    );
+    drop(writer);
+    task.await.unwrap().unwrap();
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+/// A desktop that counts how often anything looks at it or works on it.
 #[derive(Clone, Default)]
 struct WatchedDesktop {
     touched: Arc<AtomicUsize>,
@@ -2427,6 +2532,18 @@ impl AskingSession {
     }
 }
 
+/// Checks that an Act was let through and did all it was asked: a batch whose
+/// input failed is a result of the same type.
+fn assert_pressed(result: &Value) {
+    assert_eq!(result["structuredContent"]["type"], "acted", "{result}");
+    assert!(result.get("isError").is_none(), "{result}");
+    let receipts = result["structuredContent"]["result"]["receipts"]
+        .as_array()
+        .unwrap();
+    assert_eq!(receipts.len(), 1, "{result}");
+    assert_eq!(receipts[0]["status"], "executed", "{result}");
+}
+
 /// Whether an answer is a result of this type and no failure. A JSON-RPC error
 /// has no result, and so no `isError` either.
 fn served(answer: &Value, result: &str) -> bool {
@@ -2479,7 +2596,7 @@ async fn the_live_desktop_is_left_alone_until_the_person_has_said_yes() {
         .await;
     assert_eq!(observed["content"][1]["type"], "image", "{observed}");
     let acted = session.press(&observed).await;
-    assert_eq!(acted["structuredContent"]["type"], "acted", "{acted}");
+    assert_pressed(&acted);
 
     let before = live.touched();
     for desktop in [
@@ -2507,7 +2624,7 @@ async fn the_live_desktop_is_left_alone_until_the_person_has_said_yes() {
     let seen = session.observe(json!({"type": "live"})).await;
     assert_eq!(seen["content"][1]["type"], "image", "{seen}");
     let acted = session.press(&seen).await;
-    assert_eq!(acted["structuredContent"]["type"], "acted", "{acted}");
+    assert_pressed(&acted);
 
     // Taken back, it holds for what the agent has already seen as well.
     assert_eq!(
@@ -2728,14 +2845,13 @@ impl QuestionedClient {
     }
 }
 
-/// How often a controller inspects the live desktop as it starts, to learn
-/// what the desktop can do. No connection has it looked at again.
-const INSPECTED_AT_START: usize = 1;
-
 /// A controller on a watched live desktop, for the length of a test.
 struct WatchedController {
     path: PathBuf,
     live: WatchedDesktop,
+    /// How often the controller had looked at the live desktop once it was
+    /// up, to learn what the desktop can do.
+    touched_at_start: usize,
     shutdown: oneshot::Sender<()>,
     task: tokio::task::JoinHandle<Result<(), waldo_service::ServiceError>>,
 }
@@ -2751,6 +2867,7 @@ impl WatchedController {
             Arc::new(FakeDesktops),
         )
         .unwrap();
+        let touched_at_start = live.touched();
         let (shutdown, shut_down) = oneshot::channel();
         let task = tokio::spawn(service.run_until(async {
             let _ = shut_down.await;
@@ -2758,6 +2875,7 @@ impl WatchedController {
         Self {
             path,
             live,
+            touched_at_start,
             shutdown,
             task,
         }
@@ -2810,7 +2928,7 @@ async fn a_live_request_has_the_app_ask_and_an_empty_acceptance_is_a_yes_for_thi
     );
     assert_eq!(
         controller.live.touched(),
-        INSPECTED_AT_START,
+        controller.touched_at_start,
         "it was looked at unasked"
     );
     client.reply(question, json!({"action": "accept"})).await;
@@ -2885,7 +3003,7 @@ async fn a_no_or_no_answer_in_the_app_leaves_the_live_desktop_alone() {
     assert_eq!(stands["live_desktop"], "declined");
     assert_eq!(
         controller.live.touched(),
-        INSPECTED_AT_START,
+        controller.touched_at_start,
         "it was looked at"
     );
 
@@ -3077,7 +3195,7 @@ async fn under_2026_07_28_the_question_comes_as_the_result_and_the_call_made_aga
     assert!(needs_permission(&refused), "asked again after a no");
     assert_eq!(
         controller.live.touched(),
-        INSPECTED_AT_START,
+        controller.touched_at_start,
         "it was looked at"
     );
 
@@ -3154,18 +3272,72 @@ async fn under_2026_07_28_a_stop_while_the_person_is_asked_withdraws_the_act() {
     let asked = client.modern(4, "act", act.clone(), None).await;
     client.modern(5, "stop", json!({}), None).await;
     let touched = controller.live.touched();
-    let withdrawn = client
-        .modern(6, "act", act.clone(), Some((&asked, accept)))
-        .await;
-    assert_eq!(
-        withdrawn["structuredContent"]["error"]["code"], "cancelled",
-        "{withdrawn}"
-    );
+    // It stays withdrawn where the client sends the same reply twice, though
+    // the yes it brings stands by then.
+    for id in [6, 7] {
+        let withdrawn = client
+            .modern(id, "act", act.clone(), Some((&asked, accept.clone())))
+            .await;
+        assert_eq!(
+            withdrawn["structuredContent"]["error"]["code"], "cancelled",
+            "{withdrawn}"
+        );
+    }
     assert_eq!(controller.live.touched(), touched, "it was worked on");
 
     // The person's yes stands for what the agent does from then on.
-    let acted = client.modern(7, "act", act, None).await;
-    assert_eq!(acted["structuredContent"]["type"], "acted", "{acted}");
+    let acted = client.modern(8, "act", act, None).await;
+    assert_pressed(&acted);
+    controller.end().await;
+}
+
+#[tokio::test]
+async fn under_2026_07_28_a_reply_sent_twice_runs_its_act_once_and_records_nothing_more() {
+    let controller = WatchedController::start();
+    let mut client = QuestionedClient::connect(controller.path.clone(), &controller.standing());
+    let once = json!({"live_desktop": "once"});
+    client.modern(1, "permission", once, None).await;
+    let seen = client.modern(2, "observe", observe_live(), None).await;
+    let ask = json!({"live_desktop": "ask"});
+    client.modern(3, "permission", ask.clone(), None).await;
+    let act = json!({
+        "observation_id": seen["structuredContent"]["observation"]["id"],
+        "actions": [{"type": "key_chord", "keys": ["Return"]}],
+        "verification": []
+    });
+    let accept = json!({"live_desktop": {"action": "accept"}});
+
+    let asked = client.modern(4, "act", act.clone(), None).await;
+    let acted = client
+        .modern(5, "act", act.clone(), Some((&asked, accept.clone())))
+        .await;
+    assert_pressed(&acted);
+    let touched = controller.live.touched();
+    let repeated = client.modern(6, "act", act, Some((&asked, accept))).await;
+    let error = &repeated["structuredContent"]["error"];
+    assert_eq!(error["code"], "cancelled", "{repeated}");
+    assert_eq!(error["retryable"], false, "{repeated}");
+    assert_eq!(controller.live.touched(), touched, "it was done twice");
+
+    // What a call told the server is not told again by its second copy, which
+    // the person may have taken back meanwhile.
+    let told = json!({"live_desktop": "once", "needed": ["accounts"]});
+    let accept = json!({"accounts": {"action": "accept"}});
+    let asked = client.modern(7, "permission", told.clone(), None).await;
+    let again = Some((&asked, accept.clone()));
+    client.modern(8, "permission", told.clone(), again).await;
+    client.modern(9, "permission", ask, None).await;
+    let again = Some((&asked, accept));
+    let repeated = client.modern(10, "permission", told, again).await;
+    assert_eq!(
+        repeated["structuredContent"],
+        json!({
+            "type": "permission",
+            "live_desktop": "ask",
+            "accounts": "once",
+            "outcome": "permitted"
+        })
+    );
     controller.end().await;
 }
 

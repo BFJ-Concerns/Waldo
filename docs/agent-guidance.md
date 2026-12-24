@@ -50,16 +50,21 @@ agent needs it.
   saved passwords and accounts.
 - **A yes that is already given.** A request that puts the work on the
   operator's desktop has given permission for this once, and the agent records
-  it with `{"live_desktop":"once"}` before its first request there. A yes for
-  this once is lost when the server restarts, so an agent that had one earlier
-  in this conversation records it again without asking. A yes for good survives
-  a restart, so one that no longer stands has been taken back.
+  it with `{"live_desktop":"once"}` before its first request there. The
+  operator is told that a yes for this once ends when they quit the app, and
+  it ends with the server. So where one the agent had earlier in the
+  conversation, a request it had recorded included, no longer stands, the
+  agent has the operator asked again and does not record it again itself. A
+  new request that puts work on the live desktop is a new yes; being told to
+  carry on, as in a resumed conversation, is not. A server that restarted
+  within the app costs one more question. A yes for good survives a restart,
+  so one that no longer stands has been taken back.
 - **When permission is refused.** `permission_needed` means that nothing was
   looked at or done, and its message says which case it is. Where the operator
   said no, or the question was closed unanswered, the agent leaves the live
   desktop alone, says what it could not do, and does not ask again itself.
-  After an unanswered question it first checks that it had no yes already, in
-  the operator's request or lost in a restart, which it had yet to record.
+  After an unanswered question it first checks that the operator's request had
+  not already given a yes which it never recorded.
   Any further request there puts the question again.
   Where the app cannot put the question, the agent asks in its conversation,
   for this once or always, leaving out whatever the result of `permission`

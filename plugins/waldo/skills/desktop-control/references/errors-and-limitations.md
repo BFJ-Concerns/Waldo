@@ -90,15 +90,19 @@ request is right.
   again, whose `desktops` names the connection driving; where it stays held,
   hand back to the operator rather than retry in a loop.
 - `cancelled`: as the whole answer to an Act, none of its actions ran:
-  a Stop of yours withdrew it, as the message then says, or Waldo is
-  shutting down. A Stop withdraws every Act sent before it that has not
-  begun, one still waiting on the operator's permission included, so do not
-  send that Act again as a retry. A yes they give to the question even so
-  stands for what you send next: where the Act is still wanted, plan it from
-  a new observation. A batch cut short while it ran returns a result
-  instead, with `stop_reason` `cancelled`, which does not say what ended
-  it: your own Stop does this, and so does the desktop ending. *A batch cut
-  short while it ran* says what its receipts then show.
+  a Stop of yours withdrew it, as the message then says, Waldo is shutting
+  down, or this was a spare copy of the Act. A Stop withdraws every Act sent
+  before it that has not begun, one still waiting on the operator's
+  permission included, so do not send that Act again as a retry. Where it is
+  still wanted, plan it from a new observation: the operator is asked again
+  if no yes stands by then. A spare copy is one your app sent with an answer
+  of the operator's that Waldo had already taken or no longer waited for, as
+  after a restart. The message then says that an earlier copy may have run.
+  Go by that copy's result or, without one, Observe before you decide whether
+  anything is still to be sent. A batch cut short while it ran returns a
+  result instead, with `stop_reason` `cancelled`, which does not say what
+  ended it: your own Stop does this, and so does the desktop ending. *A batch
+  cut short while it ran* says what its receipts then show.
 - `wait_failed`: `references/long-gestures-and-waits.md` says what it
   means and how the wait is repeated.
 - `verification_failed` in a receipt: Waldo asked something of the
