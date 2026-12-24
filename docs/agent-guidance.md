@@ -194,6 +194,30 @@ agent needs it.
   [Image coordinates and results](usage.md#image-coordinates-and-results), with
   no undeclared display or preview scale and no second rotation or reflection
   on transformed outputs.
+- **Looking closer.** The agent observes a whole output to find things and
+  see the general layout, and a region of it to read detail or while the
+  work stays in one part of the screen. Where something is too small or
+  unclear to read with certainty, it observes a region around that part and
+  neither guesses nor observes the whole output again. A region within
+  `WALDO_MODEL_IMAGE_MAX_EDGE` leaves Waldo unscaled. Waldo never enlarges a
+  picture, so where a small unscaled region is still unclear the agent reads
+  the text through accessibility or uses the application's own zoom.
+- **Pictures saved to a file.** Some clients save a larger picture to a file
+  that the model has to open, as the Antigravity CLI does with one over
+  10,240 bytes. The rest of the result stands, receipts included. The agent
+  observes a region where it knows which part matters, and opens the file
+  where it does not, or where the region's picture was saved too. It goes by
+  whether it can see the picture: the Antigravity CLI's
+  `[Resource offloaded to file://` line can accompany one it was shown.
+- **Working within a region.** An Act's result shows the source of the
+  observation it cited, so a batch citing a region returns a picture of that
+  region, which can ground the next. The region holds every point the actions
+  need and the place where their effect will show; a position outside it is
+  refused. A `frame_changed` predicate names an observation of that same
+  region. The result shows nothing beyond the region's edge, so the agent
+  observes the whole output again when the work moves or the expected effect
+  does not appear. A closing `capture` action changes the source without a
+  separate Observe.
 ## Accessibility elements
 
 - **Accessibility elements.** An observation taken with
