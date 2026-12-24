@@ -19,8 +19,8 @@ no evidence of that: it holds elements that are scrolled out of view or
 covered by something else as well as those the frame shows. An action by
 handle reaches such an element and is not refused, so an `executed` receipt
 is no sign that the element was visible. The one element you may act on
-without seeing it is an option of a drop-down: `select` it where the frame
-shows the drop-down itself, open or closed.
+without seeing it is an option of a drop-down, where the frame shows the
+drop-down itself, open or closed. *Choosing an option* says how.
 
 `bounds` is a rectangle in logical desktop coordinates, the space pointer
 positions are given in, so a point inside it is used as it stands, with no
@@ -93,28 +93,6 @@ without taking their focus, by turning accessibility on as
 <https://github.com/BFJ-Concerns/Waldo/blob/main/docs/usage.md#turning-accessibility-on-for-your-own-desktop>
 says.
 
-### Choosing an option
-
-Choose an option in a list or a drop-down with `select`, not by invoking the
-option's own action: in Chromium, which Chrome, Brave and Electron are built
-on, invoking an option that is already chosen clears it, and `select` leaves
-it chosen.
-
-An option missing from the list may be in a closed drop-down. Firefox lists a
-drop-down's options only while it is open, and then only those in view.
-Chromium lists them while it is closed, but on a full page can leave them out
-until the drop-down has focus. For both, invoke the drop-down's `open`
-action, and take the option's handle from an observation made after it.
-
-In a list that takes several choices, `select` adds to what is chosen in
-Chromium and replaces it in Firefox.
-
-`select` is `executed` once the option shows as chosen, or has left the
-screen with the menu it was in. Where Waldo sees neither within a second, it
-is `indeterminate` with `verification_failed`, as with a list that a page
-draws itself and does not mark the choice in. The choice may have been made
-all the same, so look at the page before you try again.
-
 ### Entering text in a page
 
 `set_text` fills a field in a Firefox page. For a field in a Chromium or
@@ -137,6 +115,60 @@ it off a drop-down's options even while the drop-down is open.
 - Where it says that the window's page lists no elements, the page is empty
   or the browser had not finished listing it. Observe again if the image
   shows a page.
+
+## Choosing an option
+
+`select` chooses an option anywhere in a browser or an Electron application,
+and in a list, a tree or a set of tabs in any other. For a drop-down or a
+menu in any other application, see *A drop-down or a menu outside a browser*
+below.
+
+`select` is `executed` once the option shows as chosen, or has left the
+screen with the menu it was in. Where Waldo sees neither within a second, it
+is `indeterminate` with `verification_failed`, as with a list that a page
+draws itself and does not mark the choice in. The choice may have been made
+all the same, so look at the frame before you try again.
+
+### In a browser or an Electron application
+
+Use `select` and not the option's own action: in Chromium, which Chrome,
+Brave and Electron are built on, invoking an option that is already chosen
+clears it, and `select` leaves it chosen.
+
+An option missing from the list may be in a closed drop-down. Firefox lists a
+drop-down's options only while it is open, and then only those in view.
+Chromium lists them while it is closed, but on a full page can leave them out
+until the drop-down has focus. For both, invoke the drop-down's `open`
+action, and take the option's handle from an observation made after it.
+
+In a list that takes several choices, `select` adds to what is chosen in
+Chromium and replaces it in Firefox.
+
+### A drop-down or a menu outside a browser
+
+Here `select` is refused `unsupported_capability`, with nothing sent, because
+the application would only highlight the option and keep its old value. A new
+handle does not change that. What chooses the option depends on what the
+application lists:
+
+- **The option lists `Click`**, as most do in GTK 3: invoke it. A drop-down
+  can be open or closed, and its window needs no focus. Leave alone the
+  `Toggle` that Qt lists on a drop-down's option, and the `Activate` that
+  GTK 3 lists on one that is a table cell: each is receipted `executed` and
+  changes nothing.
+- **The drop-down is one of Qt's that can be typed in**: `set_text` on the
+  text field listed beneath it sets the value, and needs no focus.
+- **Anything else**, as in Qt, in GTK 4 and with GTK 3's table cells: use the
+  keyboard or the pointer, with the window focused. Open the drop-down, in Qt
+  by invoking `Show Menu` on the combo box and in GTK 4 by invoking `Click`
+  on its toggle button. Then move to the option with the arrow keys and press
+  Enter, or click it. A Qt Quick drop-down lists no options even while it is
+  open: find them in the frame. On the live desktop this takes the operator's
+  focus, so do only this choice that way and the rest by the window's
+  elements.
+
+The value the drop-down shows afterwards is what proves the choice. An
+option's `selected` state here may be only the highlight.
 
 ## Elements with no bounds
 
