@@ -54,15 +54,15 @@ the live desktop or run the `waldo` command on it, `{"needed":["accounts"]}`
 before you use their accounts, or both in one list. `waldo permission` is
 the operator's own command: never give yourself a yes with it.
 
-Some apps' question names only the tool. So before the request or call that
-will have them asked, say in the conversation what you want it for and what
-a yes covers: their whole desktop with everything open there, or all their
-saved passwords and accounts. Do not wait for a reply, since the app asks.
+Some apps' question names only the tool. So before anything that will have
+them asked, say in the conversation what you want it for and what a yes
+covers: their whole desktop with everything open there, or all their saved
+passwords and accounts. Do not wait for a reply.
 
 A request of theirs that itself puts the work on their live desktop is a yes
-for this once: record `{"live_desktop":"once"}` before you start there. A yes
-to one named password, profile or login, in their request or in answer to
-you, is for that alone: go ahead, with no call.
+for this once: record `{"live_desktop":"once"}` before you start there, and
+not again once it is gone. A yes to one named password, profile or login, in
+their request or in answer to you, is for that alone: go ahead, with no call.
 
 After a no or an unanswered question, leave it alone, do what you can without
 it, say what you could not do and why, and do not ask again. Read
