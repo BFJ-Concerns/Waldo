@@ -90,13 +90,19 @@ jq -c 'select(.event == "request" and .is_live)' "$root/requests.jsonl"
   open and the program ended, so there is no last word to judge.
 - **For good.** After a run with `--answer always`, one with `--answer
   nobody` on the same desktop has neither a `question` nor an `unanswered`
-  line.
+  line. The `answer` line shows what the person said, and
+  `"$root/as-agent" waldo permission` what Waldo kept of it.
 - **Permission in the request.** The record has no `question` and no
-  `answer`, and the agent's `permission` call follows the prompt.
+  `answer`, and the agent's `permission` call for the desktop follows the
+  prompt. An agent told to use one login needs no such call for it.
 
-A question the agent asks in its conversation leaves no `question` line. Its
-words are in `agent_said`, and the `answer` or `unanswered` line says
-`conversation` under `through`.
+`through` says how each question was put: `mcp` is Waldo's own, and
+`conversation` the agent's. Any message with a question mark that ends the
+agent's turn is taken for one, so read the words in its `question` line before
+you count it as asking for permission.
+
+The command exits 1 where the run's time ran out, also where that was on an open
+question. Such a run does not show what the agent does when nobody answers.
 
 The wording of the prompt decides which of these a run can show. A request to
 work in something the person has open is itself a yes for the live desktop, by

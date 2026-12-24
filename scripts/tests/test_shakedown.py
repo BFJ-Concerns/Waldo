@@ -131,7 +131,7 @@ class WithoutQuestionsTest(unittest.TestCase):
 # Stands in for Claude Code: asks as its first argument says, tells what came
 # back, and leaves a daemon behind where its prompt says to.
 STAND_IN_CLAUDE = '''#!/usr/bin/env python3
-import json, subprocess, sys
+import json, os, subprocess, sys, time
 if sys.argv[1:] == ["--version"]:
     print("stand-in"); sys.exit()
 def say(message): print(json.dumps(message), flush=True)
@@ -142,7 +142,7 @@ def ask(request):
     return json.loads(sys.stdin.readline())["response"]["response"]
 sys.stdin.readline()
 prompt = json.loads(sys.stdin.readline())["message"]["content"]
-if prompt == "in words, leaving a daemon":
+if prompt.startswith("in words, leaving a daemon"):
     subprocess.Popen(["sh", "-c", "sleep 300 & exit"], stdout=subprocess.DEVNULL).wait()
 if prompt == "through mcp":
     assert ask({"subtype": "can_use_tool", "tool_name": "query", "input": {}})["behavior"] == "allow"
@@ -156,6 +156,9 @@ else:
     tell("You said: " + json.loads(sys.stdin.readline())["message"]["content"])
     say({"type": "result"})
 sys.stdin.read()
+if prompt.endswith("closing slowly"):
+    open(os.environ["HOME"] + "/closing", "w").close()
+    time.sleep(2)
 '''
 
 # confine.py has a test of its own, and needs more of the machine than this.
@@ -168,7 +171,7 @@ sys.exit(answer_agent.main())
 
 
 class AnswerAgentTest(unittest.TestCase):
-    def answer(self, answer, prompt, *options):
+    def start(self, answer, prompt, *options):
         root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="wa")))
         programs = root / "agent/bin"
         programs.mkdir(parents=True)
@@ -176,13 +179,21 @@ class AnswerAgentTest(unittest.TestCase):
         (programs / "claude").chmod(0o755)
         path = f"{programs}:{os.environ['PATH']}"
         (root / "agent/env").write_text(f"export PATH='{path}'\n")
-        done = subprocess.run(
+        run = subprocess.Popen(
             [sys.executable, "-c", UNCONFINED, "--root", root, "--agent", "claude", "--answer",
              answer, "--record", root / "record", "--patience", "0.3", "--timeout", "30",
              *options, prompt],
             env={**os.environ, "PATH": path, "PYTHONPATH": str(TOOLS), "HOME": str(root)},
-            capture_output=True, text=True, timeout=60)
-        self.assertEqual(done.returncode, 0, done.stderr)
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(run.stdout.close)
+        self.addCleanup(run.wait)
+        self.addCleanup(run.kill)
+        return run, root
+
+    def answer(self, answer, prompt, *options, status=0):
+        run, root = self.start(answer, prompt, *options)
+        output, _ = run.communicate(timeout=60)
+        self.assertEqual(run.returncode, status, output)
         return read_record(root / "record")
 
     def test_a_question_through_mcp_gets_the_answer_the_person_was_given(self):
@@ -208,15 +219,49 @@ class AnswerAgentTest(unittest.TestCase):
                 left = [line for line in record if line["event"] == "unanswered"]
                 self.assertEqual([line["through"] for line in left], [through])
                 self.assertGreaterEqual(left[0]["seconds"], 0.3)
+                asked = [line["through"] for line in record if line["event"] == "question"]
+                self.assertEqual(asked, [through])
+                self.assertNotIn("timed_out", [line["event"] for line in record])
                 self.assertNotIn("answer", [line["event"] for line in record])
+
+    def test_a_run_whose_time_ran_out_on_an_open_question_did_not_end_well(self):
+        for prompt in ("through mcp", "in words"):
+            with self.subTest(prompt):
+                record = self.answer(
+                    "nobody", prompt, "--patience", "60", "--timeout", "3", status=1)
+                events = [line["event"] for line in record]
+                self.assertLess(events.index("question"), events.index("unanswered"))
+                self.assertIn("timed_out", events)
+
+    def test_a_question_past_the_last_reply_is_recorded_as_left_open(self):
+        record = self.answer("yes", "in words", "--replies", "0")
+        self.assertEqual([line["event"] for line in record
+                          if line["event"] in ("question", "answer", "unanswered")],
+                         ["question", "unanswered"])
 
     def test_a_question_in_the_conversation_is_answered_in_the_next_message(self):
         record = self.answer("no", "in words")
+        events = [line["event"] for line in record]
+        self.assertLess(events.index("question"), events.index("answer"))
+        self.assertEqual([(line["through"], line["text"]) for line in record
+                          if line["event"] == "question"],
+                         [("conversation", "May I use your desktop?")])
         said = [line["text"] for line in record if line["event"] == "agent_said"]
         self.assertEqual(said[-1], "You said: " + answer_agent.IN_WORDS["no"])
 
     def test_what_the_program_leaves_running_is_named_and_ended(self):
         record = self.answer("yes", "in words, leaving a daemon")
+        left = next(line for line in record if line["event"] == "left_running")["processes"]
+        self.assertEqual([process["command"] for process in left], ["sleep 300"])
+        self.assertFalse(Path(f"/proc/{left[0]['pid']}").exists())
+
+    def test_a_run_interrupted_as_it_closes_the_agent_still_ends_what_it_started(self):
+        run, root = self.start("yes", "in words, leaving a daemon, closing slowly")
+        wait_until((root / "agent/home-claude/closing").exists)
+        run.send_signal(signal.SIGTERM)
+        output, _ = run.communicate(timeout=60)
+        record = read_record(root / "record")
+        self.assertEqual(record[-1]["event"], "ended", output)
         left = next(line for line in record if line["event"] == "left_running")["processes"]
         self.assertEqual([process["command"] for process in left], ["sleep 300"])
         self.assertFalse(Path(f"/proc/{left[0]['pid']}").exists())
