@@ -237,6 +237,20 @@ not put back. Read the one that applies instead of inferring the cause.
   it says. After a Stop that interrupted a paste,
   `references/clipboard-paste.md` says what Waldo did with the clipboard
   and what the limitation leaves unconfirmed.
+- **`previous_lease_limitation` on an Act's result.** An earlier driving
+  lease on this desktop, another agent's or one of your own, sat idle too
+  long or lost its connection, and Waldo could not undo everything it had
+  left. This batch did not fail for it: its receipts and outcome stand, so
+  send nothing again on that account. Tell the operator what it says.
+  Waldo says it once, and has otherwise only written it to its service log.
+  - Where it names a key or pointer button that may still be held, that
+    may have changed what this batch did, as a held `ctrl` turns typing
+    into shortcuts and a held button turns a movement into a drag. Read
+    the image with that in mind before you plan the next batch.
+  - Where it names a clipboard that was not put back, Waldo has discarded
+    the copy it had saved, so you cannot restore it, and what the clipboard
+    holds now may not be what the operator last copied. You can write to
+    the clipboard and preserve it as usual.
 - **`presentation_error` on an Observe or Act result.** The image could not
   be delivered. It comes on an Act that stopped early as well as on one
   that ran to its end. Its receipts stand and say which actions ran, so

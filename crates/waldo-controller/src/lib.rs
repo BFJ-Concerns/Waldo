@@ -207,9 +207,12 @@ struct DesktopSlot {
     /// Shared by the cleanup grant and its waiters. Retained if a refused
     /// handover leaves the same lease in place.
     cleanup_outcome: Option<CleanupOutcome>,
-    /// Reports of unconfirmed release or restoration that a later cleanup
-    /// cannot resolve, carried while the same lease is retained.
-    unconfirmed_release: BackendCleanup,
+    /// What cleanup has left undone so far, carried while a refused
+    /// handover keeps the same lease in place.
+    unresolved: UnresolvedCleanup,
+    /// What lapsed leases left undone, each report once, until a later
+    /// driver of the desktop is told of it.
+    left_by_lapse: Vec<String>,
     /// The desktop's own end has begun: it takes no new lease, batch or
     /// observation, and is closed once its lease has ended.
     closing: bool,
@@ -225,7 +228,8 @@ impl DesktopSlot {
             active_execution: None,
             ending: None,
             cleanup_outcome: None,
-            unconfirmed_release: BackendCleanup::default(),
+            unresolved: UnresolvedCleanup::default(),
+            left_by_lapse: Vec::new(),
             closing: false,
         }
     }
@@ -268,7 +272,7 @@ impl DesktopSlot {
         self.driving_session = None;
         self.ending = None;
         self.cleanup_outcome = None;
-        self.unconfirmed_release = BackendCleanup::default();
+        self.unresolved = UnresolvedCleanup::default();
     }
 
     /// Starts the ending of this desktop's lease, or names the ending
@@ -292,7 +296,7 @@ impl DesktopSlot {
             desktop,
             session,
             outcome,
-            unconfirmed_release: std::mem::take(&mut self.unconfirmed_release),
+            unresolved: std::mem::take(&mut self.unresolved),
         }))
     }
 }
@@ -304,9 +308,12 @@ impl DesktopSlot {
 pub struct BackendCleanup {
     pub pointer: Option<String>,
     pub keyboard: Option<String>,
-    /// Saved clipboard contents whose restoration can no longer be attempted.
+    /// A clipboard left as it was that no later attempt can put right:
+    /// the saved contents were given up, or the backend's own record of them
+    /// could not be read.
     pub clipboard: Option<String>,
-    /// A failed restoration for which the clipboard backend kept the snapshot.
+    /// A failed restoration for which the clipboard backend kept the snapshot
+    /// and can try again while the lease lasts.
     pub clipboard_restore: Option<String>,
     /// A failure from an executor that does not separate its backends.
     pub other: Option<String>,
@@ -324,6 +331,46 @@ impl BackendCleanup {
         .into_iter()
         .filter_map(Option::as_deref)
         .collect();
+        (!limitations.is_empty()).then(|| limitations.join("; "))
+    }
+}
+
+/// What every cleanup attempt of one lease has left undone.
+#[derive(Debug, Default)]
+struct UnresolvedCleanup {
+    /// Each report that no later attempt can settle, in the order met. A
+    /// backend can fail in one way at a refused handover and in another at
+    /// the next ending, and both hold; the same words again add nothing.
+    lasting: Vec<String>,
+    /// The latest attempt's failure to restore a clipboard that can still
+    /// be restored.
+    clipboard_restore: Option<String>,
+}
+
+impl UnresolvedCleanup {
+    fn add(&mut self, attempt: BackendCleanup) {
+        let BackendCleanup {
+            pointer,
+            keyboard,
+            clipboard,
+            clipboard_restore,
+            other,
+        } = attempt;
+        for report in [pointer, keyboard, clipboard, other].into_iter().flatten() {
+            if !self.lasting.contains(&report) {
+                self.lasting.push(report);
+            }
+        }
+        self.clipboard_restore = clipboard_restore;
+    }
+
+    fn limitation(&self) -> Option<String> {
+        let limitations: Vec<&str> = self
+            .lasting
+            .iter()
+            .chain(&self.clipboard_restore)
+            .map(String::as_str)
+            .collect();
         (!limitations.is_empty()).then(|| limitations.join("; "))
     }
 }
@@ -348,8 +395,9 @@ impl CleanupOutcome {
 /// until the grant is consumed — by [`Controller::end_lease`],
 /// [`Controller::handover`] or [`Controller::abandon_session_cleanup`] — no
 /// batch starts on the desktop and nobody else acquires it. A lease has at
-/// most one grant, so no restoration runs after the lease it was granted
-/// for has ended. A caller holding no lease gets no grant and so has nothing
+/// most one grant at a time, and gets another only where a refused handover
+/// abandoned the one before and kept the lease, so no restoration runs after
+/// the lease it was granted for has ended. A caller holding no lease gets no grant and so has nothing
 /// it may restore. The grant names its lease and is neither copied nor built
 /// outside the controller.
 #[derive(Debug)]
@@ -358,7 +406,7 @@ pub struct SessionCleanup {
     desktop: DesktopId,
     session: DrivingSession,
     outcome: CleanupOutcome,
-    unconfirmed_release: BackendCleanup,
+    unresolved: UnresolvedCleanup,
 }
 
 impl SessionCleanup {
@@ -373,22 +421,18 @@ impl SessionCleanup {
         self.session.owner
     }
 
-    /// Records this attempt and returns the lease's outstanding cleanup
-    /// limitations. A successful release of a replacement device cannot
+    /// Records this attempt and returns everything the lease's cleanup has
+    /// left undone, this attempt's failures beside those of the attempts
+    /// before it. A successful release of a replacement device cannot
     /// confirm a destroyed device's release. A restoration that can
     /// retry is reported from the latest attempt.
     pub fn record_attempt(&mut self, attempt: BackendCleanup) -> Option<String> {
-        let retained = &mut self.unconfirmed_release;
-        retained.pointer = retained.pointer.take().or(attempt.pointer);
-        retained.keyboard = retained.keyboard.take().or(attempt.keyboard);
-        retained.other = retained.other.take().or(attempt.other);
-        retained.clipboard = retained.clipboard.take().or(attempt.clipboard);
-        retained.clipboard_restore = attempt.clipboard_restore;
-        retained.limitation()
+        self.unresolved.add(attempt);
+        self.unresolved.limitation()
     }
 
     fn publish_outcome(&self) {
-        if let Some(limitation) = self.unconfirmed_release.limitation() {
+        if let Some(limitation) = self.unresolved.limitation() {
             let _ = self.outcome.0.set(limitation);
         }
     }
@@ -972,18 +1016,41 @@ impl Controller {
         }
     }
 
+    /// Ends, like [`Controller::end_lease`], a lease that lapsed: it sat
+    /// idle too long or its connection closed, so no reply carries what its
+    /// cleanup left undone. The desktop keeps that for its next driver, who
+    /// meets what was left behind; see [`Controller::take_lapse_report`].
+    pub fn end_lapsed_lease(&mut self, cleanup: SessionCleanup) {
+        if let Some(slot) = self.desktops.get_mut(&cleanup.desktop)
+            && slot.ending == Some(cleanup.session.id)
+            && let Some(limitation) = cleanup.unresolved.limitation()
+            && !slot.left_by_lapse.contains(&limitation)
+        {
+            slot.left_by_lapse.push(limitation);
+        }
+        self.end_lease(cleanup);
+    }
+
+    /// What lapsed leases on this desktop left undone, given out once.
+    ///
+    /// It is for the result of a batch, and not for a Query's: only a driver
+    /// meets a key still held or a clipboard not put back, and a Query from
+    /// a connection that never drives would use the report up.
+    pub fn take_lapse_report(&mut self, desktop: DesktopId) -> Option<String> {
+        let reports = std::mem::take(&mut self.desktops.get_mut(&desktop)?.left_by_lapse);
+        (!reports.is_empty()).then(|| reports.join("; "))
+    }
+
     /// Ends a session cleanup that will not be followed by the end of the
     /// lease, so the retained lease can execute again and idle expiry
-    /// resumes. Keeps any unconfirmed cleanup that cannot be retried.
+    /// resumes. The lease keeps what the cleanup left undone, to report when
+    /// it does end.
     pub fn abandon_session_cleanup(&mut self, cleanup: SessionCleanup) {
         if let Some(slot) = self.desktops.get_mut(&cleanup.desktop)
             && slot.ending == Some(cleanup.session.id)
         {
             slot.ending = None;
-            slot.unconfirmed_release = BackendCleanup {
-                clipboard_restore: None,
-                ..cleanup.unconfirmed_release
-            };
+            slot.unresolved = cleanup.unresolved;
         }
     }
 
@@ -1080,7 +1147,7 @@ impl Controller {
     /// Handover starts a new session. The previous session identity must never
     /// authorise later actions, even when the target connected with the same
     /// logical client identity. A refused handover abandons the cleanup, and
-    /// the old session keeps the lease and any unconfirmed releases.
+    /// the old session keeps the lease and whatever its cleanup left undone.
     pub fn handover(
         &mut self,
         cleanup: SessionCleanup,
@@ -2108,6 +2175,97 @@ mod tests {
             outcome.limitation(),
             Some("input held; temporary paste could not be restored")
         );
+    }
+
+    /// Two pastes of one lease can each fail to give back what they found,
+    /// one before a refused handover and one after. The report of the second
+    /// is as much the agent's to hear as that of the first.
+    #[test]
+    fn a_retained_lease_reports_each_failure_of_the_same_backend() {
+        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let live = controller.live_desktop();
+        let owner = controller.connect();
+        controller
+            .acquire_driving_lease(live, owner, Duration::ZERO)
+            .unwrap();
+        let failed = |clipboard: &str, clipboard_restore: Option<&str>| BackendCleanup {
+            keyboard: Some("keys may still be held".into()),
+            clipboard: Some(clipboard.into()),
+            clipboard_restore: clipboard_restore.map(str::to_owned),
+            ..BackendCleanup::default()
+        };
+
+        let mut refused = controller.begin_session_cleanup(live, owner).unwrap();
+        assert_eq!(
+            refused
+                .record_attempt(failed("first paste", Some("guard, first try")))
+                .as_deref(),
+            Some("keys may still be held; first paste; guard, first try")
+        );
+        controller.abandon_session_cleanup(refused);
+
+        let mut ending = controller.begin_session_cleanup(live, owner).unwrap();
+        let LeaseEnding::Underway { outcome, .. } = controller.begin_lease_cleanup(live).unwrap()
+        else {
+            panic!("a second ending waits for the first");
+        };
+        let whole = "keys may still be held; first paste; second paste; guard, second try";
+        assert_eq!(
+            ending
+                .record_attempt(failed("second paste", Some("guard, second try")))
+                .as_deref(),
+            Some(whole)
+        );
+        controller.end_lease(ending);
+        assert_eq!(outcome.limitation(), Some(whole));
+
+        // The next lease answers for its own cleanup alone.
+        controller
+            .acquire_driving_lease(live, owner, Duration::ZERO)
+            .unwrap();
+        let mut next = controller.begin_session_cleanup(live, owner).unwrap();
+        assert_eq!(next.record_attempt(BackendCleanup::default()), None);
+        controller.end_lease(next);
+    }
+
+    #[test]
+    fn what_a_lapsed_lease_left_is_told_once_and_on_its_own_desktop() {
+        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let live = controller.live_desktop();
+        let owner = controller.connect();
+        let private = controller.open_private_desktop(owner).unwrap();
+        let end = |controller: &mut Controller, left: Option<&str>, lapsed: bool| {
+            controller
+                .acquire_driving_lease(live, owner, Duration::ZERO)
+                .unwrap();
+            let mut cleanup = controller.begin_session_cleanup(live, owner).unwrap();
+            cleanup.record_attempt(BackendCleanup {
+                other: left.map(str::to_owned),
+                ..BackendCleanup::default()
+            });
+            if lapsed {
+                controller.end_lapsed_lease(cleanup);
+            } else {
+                controller.end_lease(cleanup);
+            }
+        };
+
+        // A lease whose ending somebody was told of leaves nothing to tell.
+        end(&mut controller, Some("told in a reply"), false);
+        assert_eq!(controller.take_lapse_report(live), None);
+
+        // Reports wait for a driver through leases that end before one of
+        // their batches answers, and the same words are kept once.
+        end(&mut controller, Some("a key may be held"), true);
+        end(&mut controller, Some("a key may be held"), true);
+        end(&mut controller, Some("the clipboard was lost"), true);
+        end(&mut controller, None, true);
+        assert_eq!(controller.take_lapse_report(private), None);
+        assert_eq!(
+            controller.take_lapse_report(live).as_deref(),
+            Some("a key may be held; the clipboard was lost")
+        );
+        assert_eq!(controller.take_lapse_report(live), None);
     }
 
     #[test]

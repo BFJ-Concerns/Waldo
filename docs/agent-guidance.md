@@ -410,9 +410,11 @@ agent needs it.
   `accessibility_limitation` on an observation, and `cleanup_limitation`
   on the result of a Stop, a handover or `waldo end-desktop` that ended a
   lease, which the agent passes on to the operator. A handover that fails
-  after the clean-up puts the report in its error's message, and a lease
-  that lapses, whose connection closes or whose private desktop ends on
-  its own leaves it only in the controller's log.
+  after the clean-up puts the report in its error's message. A lease that
+  lapses or whose connection closes leaves it in the controller's log and,
+  once, in `previous_lease_limitation` on the next Act result from that
+  desktop; it reports the earlier lease, not a failure of that batch. A
+  private desktop that ends on its own leaves it only in the log.
 - **An application that has stopped answering.** Each call on the
   accessibility bus ends within 2000 ms, and one left unanswered is
   reported as "the application did not answer its accessibility bus within
@@ -746,10 +748,12 @@ agent needs it.
   check a paste makes, over whatever a program has offered since, so the
   agent sends `clipboard_keep` first where the newer contents are to stay.
   A paste whose restoration has failed for good is the exception, as the
-  next item says. Where putting a guard's snapshot back fails, Waldo keeps
-  the guard, and clipboard writes, `clipboard_preserve`, `clipboard_keep`
-  and pastes stay refused in later leases until the end of one of them
-  puts the snapshot back.
+  next item says. Where putting a guard's snapshot back fails, Waldo
+  discards the snapshot with the guard, leaves the clipboard as it is and
+  says so in `cleanup_limitation`. The next lease can write and preserve
+  again. After a handover refused once its clean-up had run, the lease
+  keeps the guard, writes stay refused, and Waldo tries again when the
+  lease ends.
 - **A paste whose restoration failed.** The receipt is `indeterminate`,
   and clipboard writes, `clipboard_preserve`, `clipboard_keep` and pastes
   are refused. A `clipboard_restore` of a preservation the lease holds

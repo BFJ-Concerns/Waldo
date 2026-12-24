@@ -106,15 +106,23 @@ pub trait ActionExecutor: Send + Sync {
         None
     }
 
-    /// Reports an ending's cleanup by backend so a retained lease can
-    /// distinguish retryable restoration from unconfirmed input release.
-    /// With no distinction available, retain the report conservatively.
+    /// Does what `release_all` does, for the end of a lease, and reports what
+    /// was left backend by backend, so that a lease a refused handover keeps
+    /// can tell a restoration it may retry from a release nobody confirmed.
+    /// The default calls `release_all`, whose report names no backend and is
+    /// kept as one that cannot be retried.
     fn release_for_lease_end(&self) -> BackendCleanup {
         BackendCleanup {
             other: self.release_all(),
             ..BackendCleanup::default()
         }
     }
+
+    /// Drops whatever `release_for_lease_end` could not restore and kept to
+    /// try again, now that its lease has ended. Called once the lease is
+    /// over and before another can begin, so no driver inherits it. The
+    /// default keeps nothing and so drops nothing.
+    fn forget_ended_lease(&self) {}
 }
 
 /// A backend failure with an honest statement about whether mutation may have occurred.

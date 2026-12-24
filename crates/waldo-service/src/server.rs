@@ -118,21 +118,57 @@ impl ServiceState {
     /// the controller grants the ending, the lease's batch stops touching
     /// the backends, the backends are restored under the grant (see
     /// [`crate::desktop::Desktop::release_held_input`]), and the grant is
-    /// consumed to end the lease. A caller that finds the ending already
+    /// consumed to end the lease, which leaves nothing of it for the next
+    /// one to meet. A caller that finds the ending already
     /// under way waits for it instead, and takes it over if it is abandoned
     /// with the lease kept.
-    pub async fn end_lease(&self, mut ending: LeaseEnding) -> Option<String> {
+    pub async fn end_lease(&self, ending: LeaseEnding) -> Option<String> {
+        self.carry_ending(ending, Controller::end_lease).await
+    }
+
+    /// Ends a lease that lapsed, as [`Self::end_lease`] does. Nobody waits
+    /// for a reply, so what the cleanup left undone goes to the service log
+    /// and to the desktop's next driver.
+    async fn end_lapsed_lease(&self, boundary: &str, ending: LeaseEnding) {
+        report_unfinished_cleanup(
+            boundary,
+            self.carry_ending(ending, Controller::end_lapsed_lease)
+                .await,
+        );
+    }
+
+    /// Carries `ending` to its end, consuming its grant with `end`.
+    async fn carry_ending(
+        &self,
+        mut ending: LeaseEnding,
+        end: fn(&mut Controller, SessionCleanup),
+    ) -> Option<String> {
         loop {
             let (desktop, session, outcome) = match ending {
                 LeaseEnding::Granted(mut cleanup) => {
                     self.wait_for_execution(cleanup.desktop()).await;
-                    let attempt = self
-                        .desktops
-                        .get(cleanup.desktop())
-                        .map(|desktop| desktop.release_held_input(&cleanup))
-                        .unwrap_or_default();
+                    let desktop = self.desktops.get(cleanup.desktop());
+                    let attempt = match &desktop {
+                        Some(desktop) => desktop.release_held_input(&cleanup),
+                        // A lease's desktop is kept until the lease has
+                        // ended. Were it gone all the same, nothing here
+                        // would have been released, and the report says so.
+                        None => BackendCleanup {
+                            other: Some(format!(
+                                "desktop {} was gone before its lease ended, so its held input was not released and its clipboard was not put back",
+                                cleanup.desktop()
+                            )),
+                            ..BackendCleanup::default()
+                        },
+                    };
                     let limitation = cleanup.record_attempt(attempt);
-                    self.controller.lock().await.end_lease(cleanup);
+                    {
+                        let mut controller = self.controller.lock().await;
+                        end(&mut controller, cleanup);
+                        if let Some(desktop) = &desktop {
+                            desktop.forget_ended_lease();
+                        }
+                    }
                     self.lease_ending_finished.notify_waiters();
                     return limitation;
                 }
@@ -171,11 +207,19 @@ impl ServiceState {
         attempt: BackendCleanup,
     ) -> (Result<DrivingSession, LeaseError>, Option<String>) {
         let limitation = cleanup.record_attempt(attempt);
-        let handed = self
-            .controller
-            .lock()
-            .await
-            .handover(cleanup, target, self.elapsed());
+        let desktop = self.desktops.get(cleanup.desktop());
+        let handed = {
+            let mut controller = self.controller.lock().await;
+            let handed = controller.handover(cleanup, target, self.elapsed());
+            // A refused handover keeps the lease, and with it the clipboard
+            // its next ending tries to restore again.
+            if handed.is_ok()
+                && let Some(desktop) = &desktop
+            {
+                desktop.forget_ended_lease();
+            }
+            handed
+        };
         self.lease_ending_finished.notify_waiters();
         (handed, limitation)
     }
@@ -192,10 +236,8 @@ impl ServiceState {
             let Some(cleanup) = expired else {
                 return;
             };
-            report_unfinished_cleanup(
-                "expired driving lease",
-                self.end_lease(LeaseEnding::Granted(cleanup)).await,
-            );
+            self.end_lapsed_lease("expired driving lease", LeaseEnding::Granted(cleanup))
+                .await;
         }
     }
 }
@@ -393,8 +435,9 @@ impl ControllerService {
     }
 }
 
-/// Cleanup with no client left to answer goes to the service log, so a
-/// clipboard the operator must restore by hand is never lost silently.
+/// Cleanup with no client left to answer goes to the service log, so the
+/// operator can learn of a clipboard that was lost even where no later
+/// driver comes to be told.
 fn report_unfinished_cleanup(boundary: &str, limitation: Option<String>) {
     if let Some(limitation) = limitation {
         eprintln!("Waldo controller cleanup after {boundary} left state unrestored: {limitation}");
@@ -831,7 +874,7 @@ async fn quiesce_connection(
     // An unexpected request-task panic must not leave the exclusion marker set.
     state.finish_execution(connection_id).await;
     for ending in endings {
-        report_unfinished_cleanup("disconnected driver", state.end_lease(ending).await);
+        state.end_lapsed_lease("disconnected driver", ending).await;
     }
 }
 
@@ -1469,6 +1512,10 @@ mod tests {
             first_released_at: Mutex<Option<Instant>>,
             input_failure: Option<&'static str>,
             first_restore_failure: Option<&'static str>,
+            second_restore_failure: Option<&'static str>,
+            /// How many times the backend had restored when it was told to
+            /// forget the lease, for each time it was told.
+            forgotten_after: Mutex<Vec<usize>>,
         }
 
         impl ActionExecutor for ReleaseCount {
@@ -1489,8 +1536,18 @@ mod tests {
                         ..BackendCleanup::default()
                     }
                 } else {
-                    BackendCleanup::default()
+                    BackendCleanup {
+                        clipboard_restore: self.second_restore_failure.map(str::to_owned),
+                        ..BackendCleanup::default()
+                    }
                 }
+            }
+
+            fn forget_ended_lease(&self) {
+                self.forgotten_after
+                    .lock()
+                    .unwrap()
+                    .push(self.count.load(Ordering::Relaxed));
             }
         }
 
@@ -1581,10 +1638,18 @@ mod tests {
             const INPUT: &str = "a pointer button may still be held";
             const CLIPBOARD: &str = "the clipboard could not be restored";
 
-            for desktop_closes in [false, true] {
+            const CLIPBOARD_AGAIN: &str = "the clipboard was refused a second time";
+
+            // Whether the desktop closes during the handover, which refuses
+            // it, and what the ending that takes over then meets as it tries
+            // the clipboard again.
+            for (desktop_closes, retry_failure) in
+                [(false, None), (true, None), (true, Some(CLIPBOARD_AGAIN))]
+            {
                 let releases = Arc::new(ReleaseCount {
                     input_failure: Some(INPUT),
                     first_restore_failure: Some(CLIPBOARD),
+                    second_restore_failure: retry_failure,
                     ..ReleaseCount::default()
                 });
                 let state = Arc::new(ServiceState::new(
@@ -1664,13 +1729,21 @@ mod tests {
                             if error.code == ErrorCode::UnknownDesktop
                             && error.message.contains(INPUT) && error.message.contains(CLIPBOARD)
                     ));
-                    assert!(matches!(
-                        ended,
-                        ServerMessage::DesktopEnded { result, .. }
-                            if result.desktop_id == desktop_id
-                            && result.cleanup_limitation.as_deref() == Some(INPUT)
-                    ));
+                    // The retry's own outcome replaces the first failure to
+                    // restore; the input nobody confirmed stays reported.
+                    let limitation = match retry_failure {
+                        Some(again) => format!("{INPUT}; {again}"),
+                        None => INPUT.to_owned(),
+                    };
+                    let ServerMessage::DesktopEnded { result, .. } = ended else {
+                        panic!("EndDesktop failed: {ended:?}");
+                    };
+                    assert_eq!(result.desktop_id, desktop_id);
+                    assert_eq!(result.cleanup_limitation, Some(limitation));
                     assert_eq!(releases.count.load(Ordering::Relaxed), 2);
+                    // The refused handover left the clipboard to retry, and
+                    // only the ending that followed gave it up.
+                    assert_eq!(*releases.forgotten_after.lock().unwrap(), [2]);
                 } else {
                     let limitation = format!("{INPUT}; {CLIPBOARD}");
                     let ServerMessage::HandedOver { result, .. } = reply else {
@@ -1689,6 +1762,7 @@ mod tests {
                             }] && result.cleanup_limitation.as_deref() == Some(limitation.as_str())
                     ));
                     assert_eq!(releases.count.load(Ordering::Relaxed), 1);
+                    assert_eq!(*releases.forgotten_after.lock().unwrap(), [1]);
                     let released_at = releases.first_released_at.lock().unwrap().unwrap();
                     let mut controller = state.controller.lock().await;
                     assert!(!controller.idle_lease_expired(

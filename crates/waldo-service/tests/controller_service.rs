@@ -4270,6 +4270,165 @@ async fn stop_reports_cleanup_that_left_state_unrestored() {
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }
 
+/// Loses the clipboard at the first lease's end, and at no later one.
+#[derive(Default)]
+struct FirstCleanupFails(AtomicBool);
+
+impl ActionExecutor for FirstCleanupFails {
+    fn execute(
+        &self,
+        _action: &Action,
+        _cancellation: &ExecutionToken,
+    ) -> Result<ActionExecution, ActionExecutionFailure> {
+        Ok(ActionRoute::NiriIpc.into())
+    }
+
+    fn release_all(&self) -> Option<String> {
+        (!self.0.swap(true, Ordering::SeqCst)).then(|| "clipboard restoration failed".into())
+    }
+}
+
+const LAPSE_REPORT: &str = "an earlier driving lease on this desktop lapsed or lost its connection, and its clean-up left something unrestored: clipboard restoration failed";
+
+/// Observes the live output and sends `actions` against that observation.
+async fn observe_and_act(client: &mut ControllerClient, actions: Vec<Action>) -> ServerMessage {
+    let observation_id = observe_live_output(client, 20).await;
+    client
+        .request(&ClientMessage::Act {
+            request_id: RequestId::new(21),
+            request: waldo_protocol::ActRequest {
+                observation_id,
+                actions,
+                verification: Vec::new(),
+            },
+        })
+        .await
+        .unwrap()
+}
+
+fn previous_lease_limitation(acted: ServerMessage) -> Option<String> {
+    let ServerMessage::Acted { result, .. } = acted else {
+        panic!("Act did not return a result: {acted:?}")
+    };
+    assert_eq!(result.stop_reason, StopReason::Completed);
+    assert_eq!(result.completion_error, None);
+    result.previous_lease_limitation
+}
+
+#[tokio::test]
+async fn the_next_driver_is_told_once_what_an_expired_lease_left() {
+    let path = test_socket();
+    let service = ControllerService::bind_with_all_backends(
+        &path,
+        Duration::ZERO,
+        Arc::new(FixedInspector),
+        Arc::new(FixedCapturer),
+        Arc::new(FirstCleanupFails::default()),
+    )
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(service.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
+    let mut client = ControllerClient::connect(&path, ClientId::new("lapse-test").unwrap())
+        .await
+        .unwrap();
+
+    // With no idle time allowed, each request ends the lease before it.
+    let mut told = Vec::new();
+    for _ in 0..3 {
+        told.push(previous_lease_limitation(
+            observe_and_act(&mut client, Vec::new()).await,
+        ));
+    }
+    assert_eq!(told, [None, Some(LAPSE_REPORT.to_owned()), None]);
+
+    drop(client);
+    shutdown_tx.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[tokio::test]
+async fn a_refused_act_leaves_a_disconnected_drivers_report_for_the_next() {
+    let path = test_socket();
+    let service = ControllerService::bind_with_all_backends(
+        &path,
+        Duration::from_secs(30),
+        Arc::new(FixedInspector),
+        Arc::new(FixedCapturer),
+        Arc::new(FirstCleanupFails::default()),
+    )
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(service.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
+    let mut first = ControllerClient::connect(&path, ClientId::new("first-driver").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        previous_lease_limitation(observe_and_act(&mut first, Vec::new()).await),
+        None
+    );
+    let mut second = ControllerClient::connect(&path, ClientId::new("second-driver").unwrap())
+        .await
+        .unwrap();
+    drop(first);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let queried = second
+                .request(&ClientMessage::Query {
+                    request_id: RequestId::new(10),
+                    request: QueryRequest {
+                        include_windows: false,
+                        desktop: Some(DesktopSelector::Live {}),
+                    },
+                })
+                .await
+                .unwrap();
+            let ServerMessage::Queried { result, .. } = queried else {
+                panic!("controller did not return lease state: {queried:?}")
+            };
+            if result.driving_session.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the first driver's lease did not end with its connection");
+
+    // A position off the observed output is refused before anything runs.
+    let refused = observe_and_act(
+        &mut second,
+        vec![Action::PointerMoveAbsolute {
+            position: LogicalPoint {
+                x: -500.0,
+                y: -500.0,
+            },
+        }],
+    )
+    .await;
+    assert!(
+        matches!(refused, ServerMessage::Error { .. }),
+        "{refused:?}"
+    );
+    assert_eq!(
+        previous_lease_limitation(observe_and_act(&mut second, Vec::new()).await).as_deref(),
+        Some(LAPSE_REPORT)
+    );
+    assert_eq!(
+        previous_lease_limitation(observe_and_act(&mut second, Vec::new()).await),
+        None
+    );
+
+    drop(second);
+    shutdown_tx.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
+
 #[tokio::test]
 async fn stop_from_a_connection_that_drives_nothing_reaches_no_backend() {
     let path = test_socket();

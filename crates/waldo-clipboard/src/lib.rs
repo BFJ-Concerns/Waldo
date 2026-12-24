@@ -96,10 +96,11 @@ struct PreservationState {
     published_restore: Option<ClipboardSnapshot>,
     publication: Option<stable_offer::Publication>,
     /// A failed restoration of the operator's clipboard; mutation is blocked
-    /// until restoration succeeds.
+    /// until restoration succeeds or the lease ends.
     failure: Option<ProtocolError>,
-    /// An ordinary write's offer that stopped being served. It blocks
-    /// nothing and is cleared by the next write.
+    /// An offer that stopped being served and that this lease has nothing to
+    /// restore for: an ordinary write's, or a clipboard an earlier lease put
+    /// back. It blocks nothing and is cleared by the next write.
     publication_failure: Option<ProtocolError>,
 }
 
@@ -665,6 +666,35 @@ impl ClipboardExecutor {
         }
     }
 
+    /// Gives up every clipboard the ended lease had saved, with the failure
+    /// to put it back, and leaves alone what is on the clipboard now.
+    ///
+    /// A failure to restore refuses writes so that the lease which met it
+    /// cannot bury what it still has to put back. Past the lease that serves
+    /// nobody. The next driver would be refused for a failure not its own,
+    /// with no step to clear it, since a guard answers only to the session
+    /// that took it. And a later try could not tell whether the person has
+    /// copied something since, and would put the old contents over it. So the
+    /// saved contents go with the lease, as a paste's do when it cannot show
+    /// that the clipboard is still its own, and the lease's own report tells
+    /// of the loss.
+    ///
+    /// A clipboard that was put back, and that Waldo goes on serving, stays
+    /// on offer. Should that offer fail later it is reported as a write's is,
+    /// without refusing anything, for the same reasons.
+    fn forget_saved_clipboards(&self) {
+        // A poisoned state refuses writes until the controller restarts,
+        // whatever it holds.
+        let Ok(mut state) = self.preservation.lock() else {
+            return;
+        };
+        state.guard = None;
+        state.fallback_restore = None;
+        state.pending_paste_restore = None;
+        state.published_restore = None;
+        state.failure = None;
+    }
+
     /// Returns a payload-free marker for an unresolved restoration failure,
     /// which blocks clipboard mutation.
     pub fn limitation(&self) -> Option<String> {
@@ -691,8 +721,9 @@ impl ClipboardExecutor {
         })
     }
 
-    /// Returns a payload-free note that the last write's offer stopped being
-    /// served. It blocks nothing; the next write replaces the offer.
+    /// Returns a payload-free note that what Waldo last offered, a write or a
+    /// clipboard an earlier lease put back, stopped being served. It blocks
+    /// nothing; the next write replaces the offer.
     pub fn publication_caveat(&self) -> Option<String> {
         let mut state = self
             .preservation
@@ -701,7 +732,7 @@ impl ClipboardExecutor {
         Self::promote_publication_failure(&mut state);
         state.publication_failure.as_ref().map(|error| {
             format!(
-                "the last clipboard write is no longer offered: {}; the next clipboard write replaces it",
+                "what Waldo last put on the clipboard is no longer offered: {}; the next clipboard write replaces it",
                 error.message
             )
         })
@@ -818,10 +849,17 @@ impl ActionExecutor for ClipboardExecutor {
                 report.clipboard = Some(self.limitation().unwrap_or(error.message));
             }
             Err(CleanupFailure::Restoration(error)) => {
-                report.clipboard_restore = Some(self.limitation().unwrap_or(error.message));
+                report.clipboard_restore = Some(format!(
+                    "the saved clipboard could not be put back, and Waldo keeps it no longer than the driving lease: {}",
+                    error.message
+                ));
             }
         }
         report
+    }
+
+    fn forget_ended_lease(&self) {
+        self.forget_saved_clipboards();
     }
 }
 
@@ -1015,7 +1053,7 @@ fn cancelled() -> ProtocolError {
 /// Payload-free marker for a restoration failure the clipboard is blocked on.
 fn restoration_limitation(error: &ProtocolError) -> String {
     format!(
-        "clipboard mutation is blocked until exact restoration succeeds: {}",
+        "clipboard mutation is blocked until exact restoration succeeds or the driving lease ends: {}",
         error.message
     )
 }
@@ -2138,6 +2176,87 @@ mod tests {
         assert!(executor.ensure_mutation_allowed().is_ok());
         assert!(executor.limitation().is_none());
         assert!(executor.preservation.lock().unwrap().guard.is_none());
+    }
+
+    /// The seat reaches no compositor, so each attempt to put the clipboard
+    /// back fails as it would on one that has stopped answering.
+    #[test]
+    fn a_guard_its_lease_could_not_restore_does_not_refuse_the_next_lease() {
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let desktop = controller.live_desktop();
+        let owner = controller.connect();
+        let authority = controller
+            .begin_execution(desktop, owner, Duration::ZERO)
+            .unwrap();
+        let executor = guarded_executor(owner, authority.session().id());
+        controller.finish_execution(owner, Duration::ZERO);
+
+        // While the lease lasts, as after a refused handover, the guard is
+        // kept to be tried again and writes are refused.
+        for _ in 0..2 {
+            let report = executor.release_for_lease_end();
+            assert_eq!(report.clipboard, None);
+            let limitation = report.clipboard_restore.unwrap();
+            assert!(limitation.contains("could not be put back"), "{limitation}");
+            assert!(limitation.contains("connect to Wayland"), "{limitation}");
+            assert!(!limitation.contains("not retained evidence"));
+            assert!(executor.preservation.lock().unwrap().guard.is_some());
+            assert!(executor.ensure_mutation_allowed().is_err());
+        }
+
+        let cleanup = controller.begin_session_cleanup(desktop, owner).unwrap();
+        controller.end_lease(cleanup);
+        executor.forget_ended_lease();
+
+        assert_eq!(executor.limitation(), None);
+        let next_owner = controller.connect();
+        let next = controller
+            .begin_execution(desktop, next_owner, Duration::ZERO)
+            .unwrap();
+        for action in [
+            Action::ClipboardPreserve {},
+            Action::ClipboardWrite {
+                mime_type: "text/plain".into(),
+                data_base64: BASE64.encode("next lease"),
+            },
+        ] {
+            let failure = executor.execute(&action, next.cancellation()).unwrap_err();
+            // The request passed the preservation checks and got as far as
+            // the compositor that is not there.
+            assert!(
+                failure.error().message.contains("connect to Wayland"),
+                "{action:?}: {failure:?}"
+            );
+        }
+        executor
+            .cleanup_with(|_| panic!("a later lease must not put back an earlier one's clipboard"))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_clipboard_put_back_by_an_ended_lease_refuses_nothing_when_its_offer_fails() {
+        let executor = guarded_executor(ConnectionId::new(1), DrivingSessionId::new(1));
+        executor.cleanup_with(|_| Ok(None)).unwrap();
+        {
+            // What a restoration that published an offer leaves.
+            let mut state = executor.preservation.lock().unwrap();
+            state.published_restore = Some(ClipboardSnapshot {
+                seat: executor.seat.clone(),
+                sources: vec![("text/plain".into(), b"put back".to_vec())],
+            });
+            state.publication = Some(super::stable_offer::Publication::failed(
+                ProtocolError::backend_failure("ordered publication connection closed", true),
+            ));
+        }
+        executor.forget_ended_lease();
+
+        assert!(executor.ensure_mutation_allowed().is_ok());
+        assert_eq!(executor.limitation(), None);
+        let caveat = executor.publication_caveat().unwrap();
+        assert!(caveat.contains("connection closed"), "{caveat}");
+        executor
+            .cleanup_with(|_| panic!("a later lease must not put back an earlier one's clipboard"))
+            .unwrap();
     }
 
     #[test]

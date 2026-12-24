@@ -124,14 +124,9 @@ and when a handle serves better than a pointer position.
     it. Waldo discards the guard's snapshot unrestored, as
     `references/clipboard-paste.md` says under *When the clipboard is not
     put back during the paste*;
-  - where Waldo cannot put the guard's snapshot on the clipboard, the guard
-    stays, though its lease has gone. Clipboard writes, pastes and
-    `clipboard_preserve` on that desktop are then refused with
-    `unsupported_capability`, in later leases too, and a Query shows
-    `capabilities.clipboard` unavailable with the reason in its
-    `limitation`. No later lease can restore or keep the guard, which is
-    not its own. Waldo tries the restoration again each time a lease on
-    the desktop ends, and the refusals stop once it succeeds.
+  - where Waldo cannot put the guard's snapshot on the clipboard, it
+    discards the snapshot with the guard and leaves the clipboard as it is.
+    The next lease can write to the clipboard and preserve it again.
 
 ## Capture
 

@@ -710,7 +710,9 @@ The clipboard-paste route offers the text until the paste is confirmed or
 its deadline expires. Other clipboard readers can take a copy during that
 time. Waldo stops writing to a reader that has taken nothing for a second,
 as it does for every clipboard offer it serves, so a reader that stalls can
-end up with only part of the text. When the paste ends, failed or not, Waldo puts back what the
+end up with only part of the text. Where the driving lease ends before Waldo
+has put the clipboard back, as after a Stop during the paste, Waldo waits for
+no reader at all: one still reading keeps what it has so far. When the paste ends, failed or not, Waldo puts back what the
 clipboard held before, while the clipboard still holds the paste's own
 offer; a program that took the clipboard in the meantime keeps it, and the
 receipt does not change for that. That holds for the paste's own
@@ -749,9 +751,11 @@ A `clipboard_restore` of a preservation the lease holds still runs while the ref
 succeeds.
 
 Where putting a guard's snapshot back fails at the end of a lease, Waldo
-keeps the guard, and clipboard writes, `clipboard_preserve`,
-`clipboard_keep` and pastes stay refused in later leases until the end of
-one of them puts the snapshot back.
+discards the snapshot with the guard and leaves the clipboard as it is. A
+later try could replace something you have copied since. The next lease can
+write and preserve again. A handover that is refused after the clean-up
+leaves the lease in place: the guard is then kept, clipboard writes stay
+refused, and Waldo tries again when the lease does end.
 
 A clean-up that fails at the end of a lease is reported in the
 `cleanup_limitation` of the Stop or `waldo end-desktop` that ended it, or
@@ -760,7 +764,11 @@ adds it to its error's message. A lease that lapses, whose connection
 closes, whose private desktop ends without `waldo end-desktop`, or that
 the controller's shutdown ends has no reply to carry the report, and the
 controller writes it to its log instead
-(`journalctl --user -u waldod`).
+(`journalctl --user -u waldod`). Where the lease lapsed or its connection
+closed and the desktop is still served, the next `act` on that desktop to
+return a result carries the report too, once, as
+`previous_lease_limitation`, whoever sends it. That batch did not fail for
+it: the field sets neither `isError` nor a failing exit status.
 
 Readback needs an editable field that is not a password
 field, with a readable selection or caret, and checks values up to 512

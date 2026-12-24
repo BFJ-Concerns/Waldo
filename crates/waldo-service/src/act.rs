@@ -264,6 +264,20 @@ pub(crate) async fn act(
         }
     }
 
+    // Taken while the batch still holds the desktop, so no other driver can
+    // take it first, and only for a batch that ran: one refused before its
+    // first action answers with an error that cannot carry it, and leaves it
+    // for the next.
+    let previous_lease_limitation = state
+        .controller
+        .lock()
+        .await
+        .take_lapse_report(desktop.id)
+        .map(|left| {
+            format!(
+                "an earlier driving lease on this desktop lapsed or lost its connection, and its clean-up left something unrestored: {left}"
+            )
+        });
     // Stop can mark this token until the controller removes the active batch.
     // Finish only after all backend calls have returned, then read its final state.
     state.finish_execution(connection_id).await;
@@ -304,6 +318,7 @@ pub(crate) async fn act(
                 verification_agreement: evidence_agreement(&verification_results),
             },
             verification: verification_results,
+            previous_lease_limitation,
         },
     }
 }

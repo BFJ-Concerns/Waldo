@@ -411,6 +411,13 @@ impl Desktop {
         self.executor.release_for_lease_end()
     }
 
+    /// Drops what [`Desktop::release_held_input`] could not restore and kept
+    /// to try again. Called under the controller's lock with the end of the
+    /// lease itself, so that no batch of the next lease meets it.
+    pub(crate) fn forget_ended_lease(&self) {
+        self.executor.forget_ended_lease();
+    }
+
     fn prepare_launch(&self, launcher: u32) -> Result<LaunchEnvironment, ProtocolError> {
         let running = self.running();
         let Some(running) = running.as_ref() else {
@@ -517,9 +524,13 @@ impl Desktops {
     }
 
     /// Moves a private desktop to those ending, so no request resolves it.
+    /// Both lists are held for the move, so the ending of a lease that looks
+    /// the desktop up meanwhile finds it in one or the other and restores it.
     fn begin_end(&self, desktop: DesktopId) -> Option<Arc<Desktop>> {
-        let ended = self.private_desktops().remove(&desktop)?;
-        self.ending_desktops().insert(desktop, Arc::clone(&ended));
+        let mut private = self.private_desktops();
+        let mut ending = self.ending_desktops();
+        let ended = private.remove(&desktop)?;
+        ending.insert(desktop, Arc::clone(&ended));
         Some(ended)
     }
 
@@ -856,6 +867,54 @@ mod tests {
         assert!(desktops.use_desktop(private).is_none());
         desktops.finish_end(private);
         assert!(desktops.get(private).is_none());
+    }
+
+    /// A Stop can end a lease in the moment another connection begins the
+    /// end of its desktop, and looks the desktop up to restore it. The end is
+    /// held here between its two steps, where the desktop must not have left
+    /// the one list without being in the other.
+    #[test]
+    fn a_desktop_whose_end_begins_is_never_out_of_a_lease_endings_reach() {
+        let live = DesktopId::from_index(1).unwrap();
+        let private = DesktopId::from_index(2).unwrap();
+        let backends = || {
+            DesktopBackends::inspection_only(Arc::new(UnavailableInspector::new("test desktop")))
+        };
+        let desktops = Desktops::new(
+            live,
+            backends(),
+            Arc::new(NoPrivateDesktops::new("test host")),
+        );
+        desktops
+            .private_desktops()
+            .insert(private, Arc::new(Desktop::new(private, backends(), None)));
+
+        std::thread::scope(|scope| {
+            let ending = desktops.ending_desktops();
+            let begun = scope.spawn(|| desktops.begin_end(private).is_some());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            // The end has reached its second step once it holds the list of
+            // served desktops, or has taken the desktop out of it.
+            let mut held = 0;
+            let left_unlisted = loop {
+                match desktops.private.try_lock() {
+                    Ok(served) if !served.contains_key(&private) => break true,
+                    Ok(_) => held = 0,
+                    // Held for as long as this looks, not in passing.
+                    Err(_) if held == 5 => break false,
+                    Err(_) => held += 1,
+                }
+                if Instant::now() >= deadline {
+                    break true;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            drop(ending);
+            assert!(begun.join().unwrap());
+            assert!(!left_unlisted, "the desktop was in neither list");
+        });
+        assert!(desktops.use_desktop(private).is_none());
+        assert!(desktops.get(private).is_some());
     }
 
     #[test]

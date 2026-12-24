@@ -779,6 +779,14 @@ impl<C: PasteClipboard, K: PasteKeyboard> ActionExecutor for DesktopActionExecut
             ..clipboard
         }
     }
+
+    fn forget_ended_lease(&self) {
+        // The pointer and the keyboard are torn down as they are released,
+        // whether or not the release was confirmed, and keep nothing.
+        if let Ok(clipboard) = &self.clipboard {
+            clipboard.forget_ended_lease();
+        }
+    }
 }
 
 fn initialisation_failed(backend: &str, error: &ProtocolError) -> String {
@@ -848,6 +856,7 @@ mod tests {
     };
 
     use waldo_action::{ActionExecution, ActionExecutionFailure};
+    use waldo_controller::BackendCleanup;
     use waldo_protocol::{ActionRoute, ErrorCode, ProtocolError};
 
     use super::automatic_text;
@@ -858,9 +867,11 @@ mod tests {
         offer_refusal: Option<ActionExecutionFailure>,
         restore_failure: Option<ProtocolError>,
         release_limitation: Option<String>,
+        restore_limitation: Option<String>,
         offered: AtomicBool,
         confirmed: AtomicBool,
         restored: AtomicBool,
+        forgotten: AtomicBool,
     }
 
     impl waldo_action::ActionExecutor for TestClipboard {
@@ -873,7 +884,19 @@ mod tests {
         }
 
         fn release_all(&self) -> Option<String> {
-            self.release_limitation.clone()
+            unreachable!("a lease's end asks the clipboard which failures it can retry")
+        }
+
+        fn release_for_lease_end(&self) -> BackendCleanup {
+            BackendCleanup {
+                clipboard: self.release_limitation.clone(),
+                clipboard_restore: self.restore_limitation.clone(),
+                ..BackendCleanup::default()
+            }
+        }
+
+        fn forget_ended_lease(&self) {
+            self.forgotten.store(true, Ordering::Relaxed);
         }
     }
 
@@ -1224,7 +1247,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let build = |keyboard: Option<&str>, clipboard: Option<&str>| {
+        let build = |keyboard: Option<&str>, clipboard: Option<&str>, restore: Option<&str>| {
             super::DesktopActionExecutor::with_backends(
                 waldo_endpoints::DesktopEndpoints::from_process_environment(),
                 focused_on("17"),
@@ -1242,25 +1265,53 @@ mod tests {
                 }),
                 Ok(TestClipboard {
                     release_limitation: clipboard.map(str::to_owned),
+                    restore_limitation: restore.map(str::to_owned),
                     ..TestClipboard::default()
                 }),
             )
             .unwrap()
         };
 
-        assert_eq!(build(None, None).release_all(), None);
+        assert_eq!(build(None, None, None).release_all(), None);
         assert_eq!(
-            build(Some("keys may still be held"), None).release_all(),
+            build(Some("keys may still be held"), None, None).release_all(),
             Some("keys may still be held".into())
         );
         assert_eq!(
             build(
                 Some("keys may still be held"),
-                Some("clipboard mutation is blocked")
+                Some("clipboard mutation is blocked"),
+                None
             )
             .release_all(),
             Some("keys may still be held; clipboard mutation is blocked".into())
         );
+
+        // A lease a refused handover keeps tries the clipboard again, so the
+        // executor has to pass on which of its failures can be retried.
+        let executor = build(
+            Some("keys may still be held"),
+            Some("the paste's clipboard is lost"),
+            Some("the preserved clipboard can be retried"),
+        );
+        let report = executor.release_for_lease_end();
+        assert_eq!(report.pointer, None);
+        assert_eq!(report.keyboard.as_deref(), Some("keys may still be held"));
+        assert_eq!(
+            report.clipboard.as_deref(),
+            Some("the paste's clipboard is lost")
+        );
+        assert_eq!(
+            report.clipboard_restore.as_deref(),
+            Some("the preserved clipboard can be retried")
+        );
+        assert_eq!(report.other, None);
+
+        // What can be retried is kept until the lease is over.
+        let forgotten = &executor.clipboard.as_ref().unwrap().forgotten;
+        assert!(!forgotten.load(Ordering::Relaxed));
+        executor.forget_ended_lease();
+        assert!(forgotten.load(Ordering::Relaxed));
     }
 
     /// A desktop whose Niri reports `window` focused, first at the text
