@@ -73,6 +73,7 @@ fn with_peer<const N: usize, R: Into<Reply> + Send>(
 /// [`with_peer`] for a script assembled as it runs.
 fn with_script<R: Into<Reply> + Send>(script: Vec<(&str, &str, R)>, read: impl FnOnce(Connection)) {
     let (client, server) = UnixStream::pair().unwrap();
+    let (listening, peer_listening) = std::sync::mpsc::channel();
     thread::scope(|scope| {
         let server = scope.spawn(move || {
             let connection = ConnectionBuilder::unix_stream(server)
@@ -82,6 +83,7 @@ fn with_script<R: Into<Reply> + Send>(script: Vec<(&str, &str, R)>, read: impl F
                 .build()
                 .unwrap();
             let mut incoming = MessageIterator::from(&connection);
+            listening.send(()).unwrap();
             for (interface, method, result) in script {
                 let message = incoming
                     .next()
@@ -133,6 +135,8 @@ fn with_script<R: Into<Reply> + Send>(script: Vec<(&str, &str, R)>, read: impl F
             .method_timeout(CALL_LIMIT)
             .build()
             .unwrap();
+        // zbus drops a message that arrives while no iterator exists.
+        peer_listening.recv().expect("the peer listens");
         read(client);
         server.join().unwrap();
     });
