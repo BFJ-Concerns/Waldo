@@ -137,6 +137,22 @@ def agy_result(text):
     return {"event": "result", "result": {"conversation_id": "c", "status": "SUCCESS", "response": text}}
 
 
+# What an agent does with the installer's prompt: the desktop its Observe
+# request names, or nothing where Query is sent to another. The agents below
+# look where the prompt sends them, so one that named the person's own desktop
+# would fail their proofs.
+PROMPT_READER = '''import json, os
+
+def prompted_desktop(prompt):
+    requests = [json.loads(line) for line in prompt.splitlines() if line.strip().startswith("{")]
+    observe = next(request["desktop"] for request in requests if "source" in request)
+    query = next(request["desktop"] for request in requests if "include_windows" in request)
+    if query != observe:
+        return None
+    return observe["desktop_id"] if observe["type"] == "existing" else os.environ["LIVE_DESKTOP_ID"]
+'''
+
+
 # The Antigravity CLI as the entry point drives it: --version, plugin install
 # of a directory into $HOME/.gemini/config/plugins, plugin list --json, and a
 # print-mode turn whose Observe image is saved beside its conversation. The
@@ -145,6 +161,7 @@ def agy_result(text):
 # fails --version; agy-proof makes the turn observe another desktop. Every
 # invocation is logged to $ENTRY/calls.
 AGY_STUB = '''import json, os, pathlib, shutil, sys
+from prompt_reader import prompted_desktop
 args = sys.argv[1:]
 with open(pathlib.Path(os.environ["ENTRY"]) / "calls", "a") as log:
     print("agy " + " ".join(args[:2] if args[:1] == ["plugin"] else args[:1]), file=log)
@@ -164,14 +181,14 @@ elif args[0] == "-p":
     def value(flag):
         return args[args.index(flag) + 1] if flag in args[:-1] else None
     settings = json.loads(value("--settings") or "{}").get("permissions", {})
-    if (os.environ["PROOF_DESKTOP_ID"] not in args[1] or value("--output-format") != "stream-json" or "--sandbox" not in args
+    if (value("--output-format") != "stream-json" or "--sandbox" not in args
             or not {"mcp(waldo_waldo/query)", "mcp(waldo_waldo/observe)"} <= set(settings.get("allow", []))
             or not {"mcp(waldo_waldo/act)", "mcp(waldo_waldo/stop)"} <= set(settings.get("deny", []))):
         sys.exit(65)
     media = home / "antigravity-cli/brain/c/media_0.webp"
     media.parent.mkdir(parents=True, exist_ok=True)
     media.write_bytes(bytes.fromhex("WEBP_HEX"))
-    desktop = "quiet-otter" if probe == "agy-proof" else os.environ["PROOF_DESKTOP_ID"]
+    desktop = "quiet-otter" if probe == "agy-proof" else prompted_desktop(args[1])
     observed = {"type": "observed", "observation": {"id": 1, "desktop_id": desktop,
                                                      "image": {"delivered_as_content": True}}}
     for event in (
@@ -193,6 +210,7 @@ else:
 # FAIL_PROBE=codex fails --version; codex-turn fails the turn itself. Every
 # invocation is logged to $ENTRY/calls.
 CODEX_STUB = '''import json, os, pathlib, shutil, signal, subprocess, sys
+from prompt_reader import prompted_desktop
 args = sys.argv[1:]
 with open(pathlib.Path(os.environ["ENTRY"]) / "calls", "a") as log:
     print("codex " + " ".join(args[:2] if args[:1] == ["plugin"] else args[:1]), file=log)
@@ -226,12 +244,12 @@ elif args[0] == "exec":
         subprocess.Popen(["/bin/sh", "-c", 'kill -KILL "$1"', "_", str(os.getpid())])
         signal.pause()
     if ("WALDO_SOCKET_PATH" in os.environ or "WALDO_MODEL_IMAGE_MAX_EDGE" in os.environ
-            or os.environ["PROOF_DESKTOP_ID"] not in args[-1] or probe == "codex-turn" or "--json" not in args or args[args.index("--sandbox") + 1] != "read-only"):
+            or probe == "codex-turn" or "--json" not in args or args[args.index("--sandbox") + 1] != "read-only"):
         sys.exit(1)
     manifests = list((pathlib.Path(os.environ["CODEX_HOME"]) / "plugins/cache").glob("*/waldo/*/.mcp.json"))
     server = json.loads(manifests[0].read_text())["mcpServers"]["waldo"]
     subprocess.run([server["command"]], env=os.environ | server.get("env", {}), check=True)
-    observed = {"type": "observed", "observation": {"id": 1, "desktop_id": os.environ["PROOF_DESKTOP_ID"],
+    observed = {"type": "observed", "observation": {"id": 1, "desktop_id": prompted_desktop(args[-1]),
                                                      "image": {"delivered_as_content": True}}}
     for item in (
         {"type": "mcp_tool_call", "server": "waldo", "tool": "observe", "result": {
@@ -318,7 +336,8 @@ class InstallerTests(unittest.TestCase):
         if failure == "private-missing":
             queried["result"]["capabilities"]["private_desktop"] = {
                 "available": False, "version": None, "limitation": "Xvfb is not on PATH"}
-        started = {"type": "queried", "result": {
+        started = {"type": "desktop_started", "result": {"desktop_id": PROOF_DESKTOP_ID}}
+        answered = {"type": "queried", "result": {
             "desktop_id": PROOF_DESKTOP_ID, "outputs": [{"name": "winit"}],
             "desktops": [live, {"id": PROOF_DESKTOP_ID, "kind": "private"}]}}
         refused = {"type": "error", "error": {"code": "backend_failure", "message": "the compositor exited"}}
@@ -330,9 +349,13 @@ class InstallerTests(unittest.TestCase):
             '#!/bin/bash\n'
             'case "$*" in\n'
             f'  "--desktop live query") echo {shlex.quote(json.dumps(queried))};;\n'
-            '  "--desktop private query") echo "waldo start" >> "$ENTRY/calls"\n'
+            '  "send -") [[ "$(jq -c .type)" == \'"start_desktop"\' ]] || exit 64\n'
+            '    echo "waldo start" >> "$ENTRY/calls"\n'
             f'    if [[ "$FAIL_PROBE" == private-start ]]; then echo {shlex.quote(json.dumps(refused))}; exit 1; fi\n'
             f'    echo {shlex.quote(json.dumps(started))};;\n'
+            f'  "--desktop {PROOF_DESKTOP_ID} query")\n'
+            f'    if [[ "$FAIL_PROBE" == private-query ]]; then echo {shlex.quote(json.dumps(refused))}; exit 1; fi\n'
+            f'    echo {shlex.quote(json.dumps(answered))};;\n'
             f'  "end-desktop {PROOF_DESKTOP_ID}") echo "waldo end" >> "$ENTRY/calls"\n'
             f'    if [[ "$FAIL_PROBE" == private-end ]]; then echo {shlex.quote(json.dumps(unclean))}; exit 1; fi;;\n'
             '  *) exit 64;;\n'
@@ -391,9 +414,9 @@ class InstallerTests(unittest.TestCase):
             "claude": '#!/bin/bash\necho "claude $1" >> "$ENTRY/calls"\n'
                       'if [[ "$1" == --version ]]; then [[ "$FAIL_PROBE" != claude ]] || exit 41; echo fixture-version; exit; fi\n'
                       '[[ "$FAIL_PROBE" != claude-turn ]] || exit 1\n'
-                      '[[ "$2" == *"$PROOF_DESKTOP_ID"* ]] || exit 65\n'
+                      'prompt="$2"\n'
                       'while (($#)); do if [[ "$1" == --plugin-dir ]]; then plugin="$2"; fi; shift; done\n'
-                      'python3 "$ENTRY/emit.py" "$plugin"\n',
+                      'python3 "$ENTRY/emit.py" "$plugin" "$prompt"\n',
             "agy": '#!/bin/bash\nexec python3 "$ENTRY/agy.py" "$@"\n',
             "codex": '#!/bin/bash\nexec python3 "$ENTRY/codex.py" "$@"\n',
             "git": f'#!/bin/bash\nif [[ "$FAIL_PROBE" == git-status && "$*" == *status* ]] || [[ "$FAIL_PROBE" == git-head && "$*" == *rev-parse* ]]; then exit 42; fi\nexec {shlex.quote(real_git)} "$@"\n',
@@ -406,13 +429,16 @@ class InstallerTests(unittest.TestCase):
             command.write_text(content)
             command.chmod(0o755)
         (root / "emit.py").write_text(
-            'import json, pathlib, sys\np = pathlib.Path(sys.argv[1])\n'
+            'import json, pathlib, sys\nfrom prompt_reader import prompted_desktop\np = pathlib.Path(sys.argv[1])\n'
             'v = json.loads((p / ".claude-plugin/plugin.json").read_text())["version"]\n'
             'events = ' + repr([
                 init_event("waldo@inline", "PLACEHOLDER"), tool_use("o1", OBSERVE_TOOL),
                 tool_result("o1", [image_block()], observation(True)), result_event("MCP_IMAGE_PROOF_OK")]) + '\n'
             'events[0]["plugins"][0].update(path=str(p), version=v)\n'
+            'observed = next(e["tool_use_result"]["structuredContent"] for e in events if "tool_use_result" in e)\n'
+            'observed["observation"]["desktop_id"] = prompted_desktop(sys.argv[2])\n'
             'for event in events: print(json.dumps(event))\n')
+        (root / "prompt_reader.py").write_text(PROMPT_READER)
         (root / "agy.py").write_text(AGY_STUB)
         (root / "codex.py").write_text(CODEX_STUB)
         (root / "agy-login").write_text("fixture login")
@@ -428,7 +454,7 @@ class InstallerTests(unittest.TestCase):
                                     "WALDO_INSTALL_ROOT": str(install_root),
                                     "WALDO_ANTIGRAVITY_AUTH_SOURCE": str(root / "agy-login"),
                                     "WALDO_CODEX_AUTH_SOURCE": str(root / "codex-login.json"),
-                                    "PROOF_DESKTOP_ID": str(PROOF_DESKTOP_ID),
+                                    "LIVE_DESKTOP_ID": LIVE_DESKTOP_ID,
                                     "WALDO_PROFILE_FILE": str(profile_file),
                                     "WALDO_RUNTIME_DIR": str(runtime),
                                     "WALDO_SERVICE_FILE": str(service_file or install_root / "home/.config/systemd/user/waldod.service"),
@@ -604,8 +630,8 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         capabilities = profile["capabilities"]
         self.assertEqual({name for name, entry in capabilities.items() if entry["available"]},
-                         {"niri_ipc"})
-        for name in ("screencopy", "virtual_pointer", "virtual_keyboard", "clipboard", "accessibility", "x11", "private_desktop"):
+                         {"niri_ipc", "private_desktop"})
+        for name in ("screencopy", "virtual_pointer", "virtual_keyboard", "clipboard", "accessibility", "x11"):
             self.assertEqual(capabilities[name], {
                 "available": False, "version": None, "limitation": "not exercised by the installer"})
         self.assertEqual(capabilities["driving_indicator"]["limitation"], "not implemented")
@@ -652,6 +678,15 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("the compositor exited", result.stderr)
         self.assertIn("private desktop for the proofs", profile["installation"]["diagnostic"])
         self.assertNotIn("claude -p", self.calls())
+        self.assertNotIn("waldo end", self.calls())
+        shutil.rmtree(self.root / "entry")
+
+        # Nor is one left running that starts and then does not answer.
+        result, profile, _ = self.rehearsal_entry(failure="private-query", agents=agents)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("did not answer a query: the compositor exited", result.stderr)
+        self.assertNotIn("claude -p", self.calls())
+        self.assertEqual(self.calls().count("waldo end"), 1)
 
     def test_required_metadata_failure_records_unavailable_at_recording_stage(self):
         for probe in ("checksum", "git-status", "git-head"):

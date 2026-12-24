@@ -498,13 +498,20 @@ start_proof_desktop() {
     if [[ -n "$proof_desktop_missing" ]]; then
         return 0
     fi
-    timeout 120 "$waldo_bin" --desktop private query >"$reply" || true
-    proof_desktop_id="$(jq -er '
-        select(.type == "queried") | .result as $desktop
-        | $desktop.desktop_id | strings
-        | select(. as $id | any($desktop.desktops[]?; .id == $id and .kind == "private"))
-    ' "$reply")" || {
+    timeout 120 "$waldo_bin" send - <<<'{"type":"start_desktop","request_id":2}' >"$reply" || true
+    # Kept before anything is asked of the desktop, so that one which starts
+    # and then fails is ended too.
+    proof_desktop_id="$(jq -er 'select(.type == "desktop_started") | .result.desktop_id | strings' "$reply")" || {
         printf 'The private desktop to prove the agents on did not start: %s\n' \
+            "$(jq -r '.error.message // empty' "$reply" 2>/dev/null)" >&2
+        return 1
+    }
+    timeout 60 "$waldo_bin" --desktop "$proof_desktop_id" query >"$reply" || true
+    jq -e --arg id "$proof_desktop_id" '
+        .type == "queried" and .result.desktop_id == $id
+        and any(.result.desktops[]?; .id == $id and .kind == "private")
+    ' "$reply" >/dev/null || {
+        printf 'The private desktop %s to prove the agents on did not answer a query: %s\n' "$proof_desktop_id" \
             "$(jq -r '.error.message // empty' "$reply" 2>/dev/null)" >&2
         return 1
     }
@@ -1355,10 +1362,10 @@ jq \
         },
         profile: .result.profile,
         # The query these facts come from exercises Niri IPC on the live
-        # desktop. The proofs look at a private one, so every other positive
-        # report about the live desktop is what the controller found.
+        # desktop, and the proofs a private desktop. Every other positive
+        # report is only what the controller found of the live desktop.
         capabilities: (.result.capabilities | with_entries(
-            if .key == "niri_ipc" or .value.available != true then .
+            if .key == "niri_ipc" or (.key == "private_desktop" and $proved) or .value.available != true then .
             else .value = {available: false, version: null, limitation: "not exercised by the installer"}
             end
         )),

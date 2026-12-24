@@ -78,8 +78,8 @@ installer reports its exit status.
 
 The profile records the live desktop's outputs and keyboard layout as
 environment facts, from the installer's own `waldo query`, which takes no
-picture. It marks the Niri IPC capability that query exercises as available.
-Other capabilities that Query reports as available on the live desktop are
+picture. It marks as available the Niri IPC capability that query exercises
+and, where the proofs ran, the private desktop they ran on. Other capabilities that Query reports as available on the live desktop are
 marked as unexercised. Capabilities that Query reports as unavailable keep
 the limitation Query returned. Use Query to see what the controller
 currently offers.
