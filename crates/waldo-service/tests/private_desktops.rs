@@ -10,11 +10,11 @@ use std::{
         Arc, Condvar, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use waldo_action::{ActionExecution, ActionExecutionFailure, ActionExecutor};
 use waldo_controller::ExecutionToken;
 use waldo_niri::{NiriSnapshot, SessionInspector};
@@ -23,7 +23,7 @@ use waldo_protocol::{
     DesktopKind, DesktopSelector, EndDesktopRequest, ErrorCode, HandoverRequest, LaunchEnvironment,
     LogicalPoint, LogicalRect, Observation, ObserveRequest, OutputId, OutputState, OutputTransform,
     PrepareLaunchRequest, ProtocolError, QueryRequest, QueryResult, ReceiptStatus, RequestId,
-    ServerMessage, SourceSelector, StopRequest,
+    ServerMessage, SourceSelector, StopReason, StopRequest,
 };
 use waldo_screencopy::{Capture, CaptureError, ScreenCapturer};
 use waldo_service::{
@@ -108,6 +108,8 @@ struct CountingExecutor {
     actions: Mutex<Vec<Action>>,
     released: AtomicU64,
     overlap: Option<Arc<Overlap>>,
+    /// Told as an action begins that types until its batch is cancelled.
+    typing: Option<Arc<Notify>>,
 }
 
 #[derive(Default)]
@@ -120,7 +122,7 @@ impl ActionExecutor for CountingExecutor {
     fn execute(
         &self,
         action: &Action,
-        _cancellation: &ExecutionToken,
+        cancellation: &ExecutionToken,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
         self.actions.lock().unwrap().push(action.clone());
         if let Some(overlap) = &self.overlap {
@@ -136,6 +138,16 @@ impl ActionExecutor for CountingExecutor {
                     ProtocolError::internal("three batches did not reach their executors together"),
                 ));
             }
+        }
+        if let Some(typing) = &self.typing {
+            typing.notify_one();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !cancellation.is_cancelled() {
+                assert!(Instant::now() < deadline, "nothing cut the typing short");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Its last keys were already sent.
+            return Ok(ActionRoute::VirtualKeyboard.into());
         }
         Ok(ActionRoute::NiriIpc.into())
     }
@@ -160,6 +172,7 @@ fn backends(output: &str, executor: Arc<CountingExecutor>) -> DesktopBackends {
 struct HostRecord {
     desktops: Mutex<Vec<Arc<PrivateRecord>>>,
     overlap: Option<Arc<Overlap>>,
+    typing: Option<Arc<Notify>>,
 }
 
 struct PrivateRecord {
@@ -192,6 +205,7 @@ impl PrivateDesktopHost for FakeHost {
             number: desktops.len() + 1,
             executor: Arc::new(CountingExecutor {
                 overlap: self.0.overlap.clone(),
+                typing: self.0.typing.clone(),
                 ..CountingExecutor::default()
             }),
             launched: Mutex::default(),
@@ -801,6 +815,61 @@ async fn three_private_desktop_batches_reach_their_own_executors_together() {
 
     drop((first, second, third, bystander));
     served.stop().await;
+}
+
+#[tokio::test]
+async fn a_batch_whose_desktop_is_closed_under_it_says_the_desktop_ended() {
+    let typing = Arc::new(Notify::new());
+    let served = Served::with_host(HostRecord {
+        typing: Some(Arc::clone(&typing)),
+        ..HostRecord::default()
+    });
+    let mut owner = served.connect().await;
+    let mut operator = served.connect().await;
+    let seen = observe(&mut owner, "PRIVATE-1", None).await.unwrap();
+
+    let (acted, ended) = tokio::join!(act(&mut owner, &seen), async {
+        typing.notified().await;
+        operator
+            .request(&ClientMessage::EndDesktop {
+                request_id: RequestId::new(14),
+                request: EndDesktopRequest {
+                    desktop_id: seen.desktop_id,
+                },
+            })
+            .await
+            .unwrap()
+    });
+    assert!(matches!(ended, ServerMessage::DesktopEnded { .. }));
+    let ServerMessage::Acted { result, .. } = acted else {
+        panic!("the batch lost its receipts: {acted:?}");
+    };
+    assert_eq!(result.stop_reason, StopReason::Cancelled);
+    assert_told_closed(&result.completion_error.unwrap(), seen.desktop_id);
+    let receipt = &result.receipts[0];
+    assert_eq!(receipt.status, ReceiptStatus::Indeterminate);
+    let error = receipt.error.as_ref().unwrap();
+    assert_eq!(error.code, ErrorCode::UnknownDesktop);
+    assert!(!error.retryable);
+
+    // So does a later request that names it.
+    let gone = observe(&mut owner, "PRIVATE-1", existing(seen.desktop_id))
+        .await
+        .unwrap_err();
+    assert_told_closed(&gone, seen.desktop_id);
+
+    drop((owner, operator));
+    served.stop().await;
+}
+
+fn assert_told_closed(error: &ProtocolError, desktop: DesktopId) {
+    assert_eq!(error.code, ErrorCode::UnknownDesktop);
+    assert!(!error.retryable);
+    assert!(
+        error.message.contains(&desktop.to_string()) && error.message.contains("waldo end-desktop"),
+        "{}",
+        error.message
+    );
 }
 
 #[tokio::test]

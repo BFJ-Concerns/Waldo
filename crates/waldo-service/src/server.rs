@@ -31,7 +31,7 @@ use waldo_socket::{TransportError, read_frame, write_message};
 use crate::{
     ServiceError,
     desktop::{
-        Desktop, DesktopBackends, Desktops, NestedDesktops, NoPrivateDesktops,
+        Desktop, DesktopBackends, DesktopEnd, Desktops, NestedDesktops, NoPrivateDesktops,
         PRIVATE_DESKTOP_IDLE_TIMEOUT, PrivateDesktopHost,
     },
     dispatch::{Reply, answer},
@@ -439,7 +439,11 @@ impl ControllerService {
             if desktop.id == live.id {
                 continue;
             }
-            if let Ok(unended) = self.state.end_private_desktop(desktop.id).await {
+            if let Ok(unended) = self
+                .state
+                .end_private_desktop(desktop.id, DesktopEnd::Shutdown)
+                .await
+            {
                 // No private desktop outlives the controller that serves it.
                 report_unfinished_cleanup("controller shutdown", unended);
             }

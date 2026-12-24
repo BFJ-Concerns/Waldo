@@ -295,7 +295,7 @@ pub(crate) async fn record_sampled_frame(
     );
     // A desktop whose end began while it was being captured grounds nothing.
     let Ok(observation_id) = observation_id else {
-        return Err(crate::desktop::unknown_desktop(desktop.id));
+        return Err(state.desktops.gone(desktop.id));
     };
     let pixel_size = waldo_protocol::PixelSize {
         width: capture.width,

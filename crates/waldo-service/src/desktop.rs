@@ -27,8 +27,8 @@ use waldo_endpoints::DesktopEndpoints;
 use waldo_niri::{NiriInspector, SessionInspector};
 use waldo_private_desktop::{DesktopSpec, PrivateDesktop, Readiness};
 use waldo_protocol::{
-    BackendCapability, Capabilities, ConnectionId, DesktopId, DesktopSelector, ErrorCode,
-    LaunchEnvironment, ProtocolError,
+    ActionRoute, BackendCapability, Capabilities, ConnectionId, DesktopId, DesktopSelector,
+    ErrorCode, LaunchEnvironment, ProtocolError, ReceiptStatus, ServerMessage, StopReason,
 };
 use waldo_screencopy::{ScreenCapturer, Screencopy, UnavailableCapturer};
 use waldo_virtual_keyboard::{ActiveLayout, ActiveLayoutSource};
@@ -472,6 +472,37 @@ impl Drop for DesktopUse {
 // does not keep its processes for the rest of the working day.
 pub(crate) const PRIVATE_DESKTOP_IDLE_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 
+/// What ended a private desktop, for whoever is told that it has gone.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DesktopEnd {
+    /// A request for its end, which `waldo end-desktop` sends.
+    Requested,
+    /// Its compositor or another process it needs stopped.
+    Stopped,
+    /// Nothing used it for the idle timeout.
+    Unused,
+    /// The controller is shutting down.
+    Shutdown,
+}
+
+impl DesktopEnd {
+    fn told_of(self, desktop: DesktopId) -> ProtocolError {
+        let how = match self {
+            Self::Requested => "it was closed on request, with `waldo end-desktop`",
+            Self::Stopped => "its compositor, or another process it needs, stopped running",
+            Self::Unused => "Waldo closed it after a long time unused",
+            Self::Shutdown => "Waldo is shutting down",
+        };
+        ProtocolError {
+            code: ErrorCode::UnknownDesktop,
+            message: format!(
+                "private desktop {desktop} has ended, with everything open in it: {how}"
+            ),
+            retryable: false,
+        }
+    }
+}
+
 /// The live desktop and every private desktop currently served.
 pub(crate) struct Desktops {
     live: Arc<Desktop>,
@@ -479,6 +510,9 @@ pub(crate) struct Desktops {
     /// Private desktops whose end has begun: no request resolves them, but
     /// an ending of their lease still reaches their backends.
     ending: Mutex<BTreeMap<DesktopId, Arc<Desktop>>>,
+    /// What ended each private desktop whose end has begun. Kept for the
+    /// controller's life, as its code is, which names no later desktop.
+    ended: Mutex<BTreeMap<DesktopId, DesktopEnd>>,
     host: Arc<dyn PrivateDesktopHost>,
 }
 
@@ -492,6 +526,7 @@ impl Desktops {
             live: Arc::new(Desktop::new(live_id, live, None)),
             private: Mutex::new(BTreeMap::new()),
             ending: Mutex::new(BTreeMap::new()),
+            ended: Mutex::new(BTreeMap::new()),
             host,
         }
     }
@@ -526,7 +561,8 @@ impl Desktops {
     /// Moves a private desktop to those ending, so no request resolves it.
     /// Both lists are held for the move, so the ending of a lease that looks
     /// the desktop up meanwhile finds it in one or the other and restores it.
-    fn begin_end(&self, desktop: DesktopId) -> Option<Arc<Desktop>> {
+    fn begin_end(&self, desktop: DesktopId, end: DesktopEnd) -> Option<Arc<Desktop>> {
+        self.ended_desktops().insert(desktop, end);
         let mut private = self.private_desktops();
         let mut ending = self.ending_desktops();
         let ended = private.remove(&desktop)?;
@@ -548,12 +584,19 @@ impl Desktops {
             // last_used. This protects against idle expiry. A stopped
             // desktop begins ending even with an active batch, which the
             // ordered end cancels before cleaning up.
-            let ready_to_end = !desktop.is_running()
+            let stopped = !desktop.is_running();
+            let ready_to_end = stopped
                 || (Arc::strong_count(desktop) == 1
                     && now.saturating_duration_since(*desktop.last_used()) >= timeout);
             if ready_to_end {
                 ended.push(Arc::clone(desktop));
                 ending.insert(desktop.id, Arc::clone(desktop));
+                let end = if stopped {
+                    DesktopEnd::Stopped
+                } else {
+                    DesktopEnd::Unused
+                };
+                self.ended_desktops().insert(desktop.id, end);
             }
             !ready_to_end
         });
@@ -583,6 +626,78 @@ impl Desktops {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Why a request about a desktop is refused when nothing serves it:
+    /// how it ended, where it did.
+    pub(crate) fn gone(&self, desktop: DesktopId) -> ProtocolError {
+        self.end_of(desktop)
+            .unwrap_or_else(|| unknown_desktop(desktop))
+    }
+
+    /// How a desktop ended, where this controller ended it or finds it
+    /// stopped.
+    fn end_of(&self, desktop: DesktopId) -> Option<ProtocolError> {
+        let begun = self.ended_desktops().get(&desktop).copied();
+        let end = begun.or_else(|| {
+            self.serving(desktop)
+                .is_some_and(|desktop| !desktop.is_running())
+                .then_some(DesktopEnd::Stopped)
+        })?;
+        Some(end.told_of(desktop))
+    }
+
+    /// The answer to a request about `desktop` that failed or was cut short,
+    /// saying that the desktop has ended where it has, in place of what its
+    /// end made fail.
+    ///
+    /// A batch the end cut short keeps its receipts and carries the end as
+    /// its `completion_error`. Input it had sent is no longer `executed`:
+    /// the window it went to closed with what it had not yet taken in, and
+    /// nothing can show how much that was.
+    pub(crate) fn tell_of_end(&self, desktop: DesktopId, answer: ServerMessage) -> ServerMessage {
+        let cut_short = match &answer {
+            ServerMessage::Error { .. } => true,
+            ServerMessage::Acted { result, .. } => result.stop_reason != StopReason::Completed,
+            _ => false,
+        };
+        let Some(ended) = cut_short.then(|| self.end_of(desktop)).flatten() else {
+            return answer;
+        };
+        match answer {
+            ServerMessage::Error { request_id, .. } => ServerMessage::Error {
+                request_id,
+                error: ended,
+            },
+            ServerMessage::Acted {
+                request_id,
+                mut result,
+            } => {
+                for receipt in &mut result.receipts {
+                    if receipt.status == ReceiptStatus::Executed
+                        && matches!(
+                            receipt.route,
+                            Some(ActionRoute::VirtualKeyboard | ActionRoute::VirtualPointer)
+                        )
+                    {
+                        receipt.status = ReceiptStatus::Indeterminate;
+                        receipt.error = Some(ProtocolError {
+                            message: "the input was sent, but its desktop ended before the application was seen to take it all in".to_owned(),
+                            ..ended.clone()
+                        });
+                    }
+                }
+                result.completion_error = Some(ended);
+                ServerMessage::Acted { request_id, result }
+            }
+            answer => answer,
+        }
+    }
+
+    fn ended_desktops(&self) -> std::sync::MutexGuard<'_, BTreeMap<DesktopId, DesktopEnd>> {
+        self.ended
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn ending_desktops(&self) -> std::sync::MutexGuard<'_, BTreeMap<DesktopId, Arc<Desktop>>> {
         self.ending
             .lock()
@@ -590,7 +705,7 @@ impl Desktops {
     }
 }
 
-pub(crate) fn unknown_desktop(desktop: DesktopId) -> ProtocolError {
+fn unknown_desktop(desktop: DesktopId) -> ProtocolError {
     ProtocolError {
         code: ErrorCode::UnknownDesktop,
         message: LeaseError::UnknownDesktop(desktop).to_string(),
@@ -619,7 +734,7 @@ impl ServiceState {
     pub(crate) fn served_desktop(&self, desktop: DesktopId) -> Result<DesktopUse, ProtocolError> {
         self.desktops
             .use_desktop(desktop)
-            .ok_or_else(|| unknown_desktop(desktop))
+            .ok_or_else(|| self.desktops.gone(desktop))
     }
 
     /// The private desktop stood up for this connection, standing one up
@@ -698,7 +813,7 @@ impl ServiceState {
                 "Waldo controller could not end a private desktop ended as it started: {unended}"
             );
         }
-        Err(unknown_desktop(id))
+        Err(self.desktops.gone(id))
     }
 
     /// Ends a private desktop with every application launched in it.
@@ -713,6 +828,7 @@ impl ServiceState {
     pub(crate) async fn end_private_desktop(
         &self,
         desktop: DesktopId,
+        end: DesktopEnd,
     ) -> Result<Option<String>, ProtocolError> {
         let (ended, ending) = {
             let mut controller = self.controller.lock().await;
@@ -720,9 +836,9 @@ impl ServiceState {
                 .begin_desktop_end(desktop)
                 .map_err(|error| match error {
                     LeaseError::LiveDesktop => ProtocolError::invalid_request(error.to_string()),
-                    _ => unknown_desktop(desktop),
+                    _ => self.desktops.gone(desktop),
                 })?;
-            (self.desktops.begin_end(desktop), ending)
+            (self.desktops.begin_end(desktop, end), ending)
         };
         Ok(self.finish_desktop(desktop, ended, ending).await)
     }
@@ -809,8 +925,8 @@ mod tests {
     use waldo_protocol::{DesktopId, ErrorCode, LaunchEnvironment};
 
     use super::{
-        Desktop, DesktopBackends, Desktops, NoPrivateDesktops, PRIVATE_DESKTOP_IDLE_TIMEOUT,
-        RunningPrivateDesktop,
+        Desktop, DesktopBackends, DesktopEnd, Desktops, NoPrivateDesktops,
+        PRIVATE_DESKTOP_IDLE_TIMEOUT, RunningPrivateDesktop,
     };
 
     struct StoppableDesktop(Arc<AtomicBool>);
@@ -859,8 +975,11 @@ mod tests {
         let in_use = desktops.use_desktop(private).unwrap();
         running.store(false, Ordering::Relaxed);
         assert!(desktops.use_desktop(private).is_none());
+        let found_stopped = desktops.gone(private);
+        assert!(found_stopped.message.contains("stopped running"));
         let ended = desktops.take_unused(Instant::now(), PRIVATE_DESKTOP_IDLE_TIMEOUT);
         assert_eq!(ended.len(), 1);
+        assert_eq!(desktops.gone(private), found_stopped);
         drop(in_use);
         assert_eq!(ended[0].id, private);
         assert_eq!(*ended[0].last_used(), first_use);
@@ -891,7 +1010,8 @@ mod tests {
 
         std::thread::scope(|scope| {
             let ending = desktops.ending_desktops();
-            let begun = scope.spawn(|| desktops.begin_end(private).is_some());
+            let begun =
+                scope.spawn(|| desktops.begin_end(private, DesktopEnd::Requested).is_some());
             let deadline = Instant::now() + Duration::from_secs(5);
             // The end has reached its second step once it holds the list of
             // served desktops, or has taken the desktop out of it.
@@ -936,7 +1056,7 @@ mod tests {
         );
 
         let resolved = desktops.use_desktop(private).unwrap();
-        let ended = desktops.begin_end(private).unwrap();
+        let ended = desktops.begin_end(private, DesktopEnd::Requested).unwrap();
         drop(ended.running().take());
         let error = resolved.prepare_launch(1).unwrap_err();
         assert_eq!(error.code, ErrorCode::UnknownDesktop);
@@ -999,5 +1119,11 @@ mod tests {
         desktops.finish_end(private);
         assert!(desktops.get(private).is_none());
         assert!(desktops.get(live).is_some());
+        assert!(
+            desktops
+                .gone(private)
+                .message
+                .contains("after a long time unused")
+        );
     }
 }

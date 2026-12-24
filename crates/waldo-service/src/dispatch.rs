@@ -7,6 +7,7 @@ use waldo_protocol::{
 
 use crate::{
     act::act,
+    desktop::DesktopEnd,
     observe::{observe, validate_observe_shape},
     server::{ServiceState, enable_capture_capability},
 };
@@ -93,10 +94,20 @@ async fn dispatch(
                 Ok(desktop) => desktop,
                 Err(error) => return error_response(request_id, error),
             };
-            observe(request_id, request, state, &desktop, connection_id).await
+            let answer = observe(request_id, request, state, &desktop, connection_id).await;
+            state.desktops.tell_of_end(desktop.id, answer)
         }
         ClientMessage::Act { request, .. } => {
-            act(request_id, request, state, connection_id, act_ready).await
+            let desktop = state
+                .controller
+                .lock()
+                .await
+                .observation_desktop(connection_id, request.observation_id);
+            let answer = act(request_id, request, state, connection_id, act_ready).await;
+            match desktop {
+                Some(desktop) => state.desktops.tell_of_end(desktop, answer),
+                None => answer,
+            }
         }
         ClientMessage::Query { request, .. } => {
             let desktop = match state.select_desktop(request.desktop, connection_id).await {
@@ -105,6 +116,11 @@ async fn dispatch(
             };
             let inspector = std::sync::Arc::clone(&desktop.inspector);
             let live = desktop.id == state.desktops.live().id;
+            let failed = |message| {
+                state
+                    .desktops
+                    .tell_of_end(desktop.id, inspection_error(request_id, message))
+            };
             let mut snapshot = match tokio::task::spawn_blocking(move || {
                 if live {
                     inspector.inspect_for_query(request.include_windows)
@@ -115,8 +131,8 @@ async fn dispatch(
             .await
             {
                 Ok(Ok(snapshot)) => snapshot,
-                Ok(Err(error)) => return inspection_error(request_id, error.to_string()),
-                Err(error) => return inspection_error(request_id, error.to_string()),
+                Ok(Err(error)) => return failed(error.to_string()),
+                Err(error) => return failed(error.to_string()),
             };
             enable_capture_capability(&mut snapshot.capabilities, desktop.capturer.as_ref());
             crate::server::enable_action_capabilities(
@@ -239,7 +255,10 @@ async fn dispatch(
             }
         }
         ClientMessage::EndDesktop { request, .. } => {
-            match state.end_private_desktop(request.desktop_id).await {
+            match state
+                .end_private_desktop(request.desktop_id, DesktopEnd::Requested)
+                .await
+            {
                 Ok(cleanup_limitation) => ServerMessage::DesktopEnded {
                     request_id,
                     result: EndDesktopResult {

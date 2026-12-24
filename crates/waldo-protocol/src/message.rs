@@ -290,7 +290,8 @@ pub struct ActResult {
     /// Consult `completion_evidence` to determine whether the application settled.
     #[serde(default)]
     pub observation: Option<Observation>,
-    /// Failure after ordered execution which could not be attached to one action receipt.
+    /// Failure after ordered execution which could not be attached to one action receipt,
+    /// or the end of the private desktop the batch ran on, which cut it short.
     #[serde(default)]
     pub completion_error: Option<ProtocolError>,
     pub verification: Vec<bool>,
