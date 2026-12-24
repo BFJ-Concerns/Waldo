@@ -3,6 +3,8 @@
 mod focused_field;
 mod introspection;
 mod paste;
+#[cfg(any(test, feature = "scripted-bus"))]
+pub mod scripted;
 mod text_entry;
 
 pub use paste::{FocusedPaste, PasteReadback};
@@ -3659,5 +3661,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod field_tests;
 #[cfg(test)]
 mod read_tests;

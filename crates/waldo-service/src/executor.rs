@@ -846,6 +846,8 @@ fn restore_after_failure<C: PasteClipboard>(
 
 #[cfg(test)]
 mod tests {
+    mod scripted_field;
+
     use std::{
         cell::Cell,
         sync::{

@@ -645,6 +645,23 @@ mod tests {
         current
     }
 
+    /// A desktop that changes once it has first been read.
+    struct Changing {
+        read: AtomicUsize,
+        first: NiriSnapshot,
+        then: NiriSnapshot,
+    }
+
+    impl SessionInspector for Changing {
+        fn inspect(&self, _: bool) -> Result<NiriSnapshot, InspectionError> {
+            Ok(if self.read.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.first.clone()
+            } else {
+                self.then.clone()
+            })
+        }
+    }
+
     /// The refusal code of one operation on an element of `window`, or
     /// `None` where it was sent.
     fn act_on_element(
@@ -652,6 +669,15 @@ mod tests {
         named: Option<&str>,
         operation: AccessibilityOperation,
         current: NiriSnapshot,
+    ) -> Option<ErrorCode> {
+        act_on_element_while(window, named, operation, Arc::new(FixedInspector(current)))
+    }
+
+    fn act_on_element_while(
+        window: &str,
+        named: Option<&str>,
+        operation: AccessibilityOperation,
+        inspector: Arc<dyn SessionInspector>,
     ) -> Option<ErrorCode> {
         let desktop = Arc::new(ElementIn {
             window: WindowId(window.into()),
@@ -661,7 +687,7 @@ mod tests {
         recorded.accessibility_window = named.map(|id| WindowId(id.into()));
         let executor = BatchActionExecutor::new(
             desktop.clone(),
-            Arc::new(FixedInspector(current)),
+            inspector,
             Arc::new(UnavailableCapturer),
             None,
             recorded,
@@ -723,6 +749,26 @@ mod tests {
             assert_eq!(
                 act_on_element("18", Some("18"), press(), current),
                 Some(ErrorCode::TargetLost)
+            );
+        }
+    }
+
+    #[test]
+    fn focus_that_moves_once_the_batch_was_checked_sends_no_element_action() {
+        for (named, operation) in [
+            (None, press()),
+            (Some("17"), AccessibilityOperation::Focus {}),
+        ] {
+            let mut moved = side_by_side();
+            moved.focused_window = Some(WindowId("18".into()));
+            let changing = Changing {
+                read: AtomicUsize::new(0),
+                first: side_by_side(),
+                then: moved,
+            };
+            assert_eq!(
+                act_on_element_while("17", named, operation, Arc::new(changing)),
+                Some(ErrorCode::FocusChanged)
             );
         }
     }
@@ -806,6 +852,73 @@ mod tests {
             assert_eq!(failure.error().code, ErrorCode::Cancelled);
             assert_eq!(desktop.sent.load(Ordering::Relaxed), 0);
             drop(release);
+        }
+    }
+
+    #[test]
+    fn a_stop_while_an_element_is_read_ends_the_wait_as_cancelled() {
+        use waldo_accessibility::scripted::{Answer, ScriptedBus};
+
+        // The application answers the read the Stop comes behind, or never
+        // does. The predicate holds, so only the Stop fails the wait.
+        for answered in [true, false] {
+            for state in [false, true] {
+                let stopping = Arc::new(Mutex::new(None::<ExecutionToken>));
+                let bus = ScriptedBus::start("", (0, 0), {
+                    let stopping = stopping.clone();
+                    move |_, _| match &*stopping.lock().unwrap() {
+                        Some(cancellation) => {
+                            cancellation.cancel();
+                            if answered {
+                                Answer::AsUsual
+                            } else {
+                                Answer::Never
+                            }
+                        }
+                        None => Answer::AsUsual,
+                    }
+                });
+                let accessibility =
+                    Arc::new(AccessibilityBackend::initialise(&bus.endpoints()).unwrap());
+                let window = bus.window("17");
+                let cancellation = test_token();
+                let element = accessibility
+                    .focused_element(&window, std::slice::from_ref(&window), &cancellation)
+                    .unwrap()
+                    .unwrap();
+                let executor = BatchActionExecutor::new(
+                    Arc::new(CountingExecutor::default()),
+                    Arc::new(FixedInspector(snapshot())),
+                    Arc::new(UnavailableCapturer),
+                    Some(accessibility),
+                    grounding(),
+                    BTreeMap::new(),
+                );
+                let wait = Action::Wait {
+                    predicate: if state {
+                        Predicate::ElementState {
+                            element,
+                            state: "focused".into(),
+                            present: true,
+                        }
+                    } else {
+                        Predicate::ElementExists { element }
+                    },
+                    timeout_ms: 0,
+                };
+                assert!(executor.execute(&wait, &cancellation).is_ok());
+
+                *stopping.lock().unwrap() = Some(cancellation.clone());
+                let started = Instant::now();
+                let failure = executor.execute(&wait, &cancellation).unwrap_err();
+                assert!(matches!(
+                    failure,
+                    ActionExecutionFailure::NotExecuted { .. }
+                ));
+                assert_eq!(failure.error().code, ErrorCode::Cancelled);
+                // Unanswered, the call itself would end after two seconds.
+                assert!(started.elapsed() < Duration::from_millis(1900));
+            }
         }
     }
 
