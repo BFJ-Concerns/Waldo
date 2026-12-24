@@ -1,7 +1,7 @@
 //! Pinned live tests: inside a Niri session a virtual keyboard initialises
 //! and reports an active layout its keymap lacks as a distinct mismatch.
 //! That the keymap it types with is the compositor's own, and not the XKB
-//! environment's, is held by `live_dispatch_honours_refusal_and_recovers_the_keymap`
+//! environment's, is held by `live_dispatch_types_with_the_compositors_keymap_and_honours_refusal`
 //! inside the crate, which can read the keymap in use. The gate opts into
 //! these tests when a live Niri session is available.
 

@@ -12,6 +12,10 @@
 //! [`DesktopEndpoints::from_process_environment`], which describes the live
 //! desktop. A test in this crate fails when any other backend source reads
 //! it.
+//!
+//! The waits on those connections that end at a deadline are here too, one
+//! for the backends to share: [`deadline`] for any descriptor, and
+//! [`wayland_wait`] and [`X11DeadlineStream`] on top of it.
 
 use std::{
     env,
@@ -27,6 +31,7 @@ use std::{
 use nix::sys::socket::{AddressFamily, SockFlag, SockType, UnixAddr, connect, socket};
 use wayland_client::Connection;
 
+pub mod deadline;
 #[cfg(feature = "scripted-compositor")]
 pub mod scripted_compositor;
 pub mod wayland_wait;
@@ -230,13 +235,7 @@ pub fn connect_local_socket_while(
                 "local socket connect cancelled",
             ));
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "local socket connect deadline elapsed",
-            ));
-        }
+        let remaining = deadline::time_left(deadline, "local socket connect deadline elapsed")?;
         match connect(fd.as_raw_fd(), &address) {
             Ok(()) => break,
             Err(nix::errno::Errno::EAGAIN) => {

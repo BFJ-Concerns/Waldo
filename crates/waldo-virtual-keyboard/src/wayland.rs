@@ -45,6 +45,7 @@ use protocol::client::{
 };
 
 const SETUP_TIMEOUT: Duration = Duration::from_secs(1);
+const CONFIRM_TIMEOUT: Duration = Duration::from_secs(1);
 const KEYMAP_FORMAT_XKB_V1: u32 = 1;
 const KEY_RELEASED: u32 = 0;
 const KEY_PRESSED: u32 = 1;
@@ -69,8 +70,6 @@ pub(crate) struct WaylandState {
     has_keyboard: bool,
     /// The most recent keymap the seat reported, not yet taken.
     pending_keymap: Option<Result<String, ProtocolError>>,
-    #[cfg(test)]
-    injected_keymap: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl Device {
@@ -185,10 +184,6 @@ impl Device {
             .map_err(|error| {
                 ProtocolError::backend_failure(format!("dispatch Wayland events: {error}"), true)
             })?;
-        #[cfg(test)]
-        if let Some(text) = self.state.injected_keymap.lock().unwrap().take() {
-            self.state.pending_keymap = Some(Ok(text));
-        }
         Ok(self.state.pending_keymap.take())
     }
 
@@ -208,12 +203,6 @@ impl Device {
         self.keyboard.modifiers(depressed, latched, locked, group);
     }
 
-    #[cfg(test)]
-    pub(crate) fn keymap_injector_for_test(&self) -> impl Fn(String) + use<> {
-        let pending = self.state.injected_keymap.clone();
-        move |text| *pending.lock().unwrap() = Some(text)
-    }
-
     #[cfg(any(test, feature = "scripted-compositor"))]
     pub(crate) fn disconnect_for_test(&self) {
         use std::os::fd::AsRawFd;
@@ -224,15 +213,19 @@ impl Device {
         .unwrap();
     }
 
-    #[cfg(test)]
-    pub(crate) fn checkpoint_for_test(&mut self) -> Result<(), ProtocolError> {
+    /// Waits for the compositor to have read everything sent to it. A flush
+    /// alone leaves requests unread where the connection closes before the
+    /// compositor comes to it.
+    pub(crate) fn confirm(&mut self) -> Result<(), ProtocolError> {
         roundtrip(
             &self.connection,
             &mut self.queue,
             &mut self.state,
-            Instant::now() + SETUP_TIMEOUT,
+            Instant::now() + CONFIRM_TIMEOUT,
         )
-        .map_err(|error| ProtocolError::backend_failure(error.to_string(), false))
+        .map_err(|error| {
+            ProtocolError::backend_failure(format!("confirm virtual-keyboard input: {error}"), true)
+        })
     }
 
     /// Flushes and dispatches after an action; failure means the action's

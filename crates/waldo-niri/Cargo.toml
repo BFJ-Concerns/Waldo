@@ -17,6 +17,7 @@ waldo-endpoints = { path = "../waldo-endpoints" }
 waldo-protocol = { path = "../waldo-protocol" }
 
 [dev-dependencies]
+waldo-endpoints = { path = "../waldo-endpoints", features = ["scripted-compositor"] }
 nix.workspace = true
 
 [lib]

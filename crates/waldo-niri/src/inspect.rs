@@ -385,20 +385,59 @@ mod capability_tests {
 
 #[cfg(test)]
 mod ipc_tests {
-    use std::io::{self, Write};
+    use std::{
+        io::{self, BufRead, Write},
+        os::unix::net::UnixListener,
+    };
+
+    use waldo_endpoints::scripted_compositor::ScriptedCompositor;
 
     use super::*;
 
+    const VERSION_REPLY: &[u8] = b"{\"Ok\":{\"Version\":\"fixture\"}}\n";
+    const OUTPUTS_REPLY: &[u8] = b"{\"Ok\":{\"Outputs\":{}}}\n";
+
+    /// How long after its deadline a reply that must be refused comes: past
+    /// the kernel's own lateness in ending a read, and halfway to the end of
+    /// a budget begun again at half time.
+    const LATE: Duration = Duration::from_millis(500);
+
+    /// Reads one request, and answers it with `reply` at `answer_at`.
+    fn answer(peer: &mut BufReader<UnixStream>, reply: &[u8], answer_at: Instant) {
+        let mut request = String::new();
+        peer.read_line(&mut request).unwrap();
+        assert!(!request.is_empty(), "the client sent no request");
+        std::thread::sleep(answer_at.saturating_duration_since(Instant::now()));
+        // A client that has given up may have closed its end.
+        let _ = peer.get_mut().write_all(reply);
+    }
+
+    fn assert_ipc_deadline<T: std::fmt::Debug>(result: Result<T, InspectionError>) {
+        assert!(
+            matches!(
+                &result,
+                Err(InspectionError::NiriIo(error)) if error.kind() == io::ErrorKind::TimedOut
+            ),
+            "{result:?}"
+        );
+    }
+
     #[test]
     fn a_later_reply_cannot_restart_the_inspection_deadline() {
-        let (client, mut server) = UnixStream::pair().unwrap();
-        // Queue both replies before starting the budget. The second can
-        // succeed immediately if the inspection accidentally starts a
-        // fresh deadline for that exchange.
-        server
-            .write_all(b"{\"Ok\":{\"Version\":\"fixture\"}}\n{\"Ok\":{\"Outputs\":{}}}\n")
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let (client, server) = UnixStream::pair().unwrap();
+        let deadline = Instant::now() + INSPECTION_TIMEOUT;
+        // The first answer takes half the budget. The second request goes
+        // out in what is left and is answered after it, but within a budget
+        // begun again for that reply.
+        let peer = std::thread::spawn(move || {
+            let mut server = BufReader::new(server);
+            answer(
+                &mut server,
+                VERSION_REPLY,
+                deadline - INSPECTION_TIMEOUT / 2,
+            );
+            answer(&mut server, OUTPUTS_REPLY, deadline + LATE);
+        });
         let mut socket = InspectSocket {
             stream: BufReader::new(client),
             deadline,
@@ -407,18 +446,52 @@ mod ipc_tests {
             response_version(socket.send(Request::Version).unwrap()).unwrap(),
             "fixture"
         );
-        while Instant::now() < deadline {
-            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-        }
+        assert_ipc_deadline(socket.send(Request::Outputs));
+        drop(socket);
+        peer.join().unwrap();
+    }
 
-        let result = socket.send(Request::Outputs);
-        assert!(
-            matches!(
-                &result,
-                Err(InspectionError::NiriIo(error)) if error.kind() == io::ErrorKind::TimedOut
-            ),
-            "{result:?}"
-        );
+    #[test]
+    fn an_inspection_has_one_budget_for_the_registry_the_connection_and_every_reply() {
+        let directory =
+            nix::unistd::mkdtemp(&std::env::temp_dir().join("waldo-inspect-XXXXXX")).unwrap();
+        let (display, niri) = (directory.join("wayland-0"), directory.join("niri.sock"));
+        let wayland = UnixListener::bind(&display).unwrap();
+        let ipc = UnixListener::bind(&niri).unwrap();
+        let peer = std::thread::spawn(move || {
+            let patience = Duration::from_secs(30);
+            let (stream, _) = wayland.accept().unwrap();
+            // The budget began before the client connected, so it has ended
+            // by the later of these answers. One begun after the registry
+            // was read would have half of it left.
+            let connected = Instant::now();
+            let mut compositor = ScriptedCompositor::on(stream, patience).unwrap();
+            let registry = compositor.read_until_sync().unwrap();
+            std::thread::sleep(INSPECTION_TIMEOUT / 2);
+            compositor.done(&registry).unwrap();
+            let (stream, _) = ipc.accept().unwrap();
+            stream.set_read_timeout(Some(patience)).unwrap();
+            let mut server = BufReader::new(stream);
+            answer(&mut server, VERSION_REPLY, Instant::now());
+            answer(
+                &mut server,
+                OUTPUTS_REPLY,
+                connected + INSPECTION_TIMEOUT + LATE,
+            );
+        });
+        let result = NiriInspector::new(DesktopEndpoints::new(
+            display.clone(),
+            niri.clone(),
+            String::new(),
+        ))
+        .inspect(false);
+        // Ends an accept the client never came to, so that the peer reports
+        // it rather than waits on.
+        drop((UnixStream::connect(&display), UnixStream::connect(&niri)));
+        let answered = peer.join();
+        std::fs::remove_dir_all(directory).unwrap();
+        assert_ipc_deadline(result);
+        answered.unwrap();
     }
 
     #[test]

@@ -782,6 +782,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_write_ends_the_connection_while_the_controller_stays_silent() {
+        use std::time::Duration;
+        use tokio::io::Interest;
+        use waldo_protocol::{Capabilities, ClientId, ConnectionId, ServerMessage};
+
+        let directory =
+            std::env::temp_dir().join(format!("waldo-failed-write-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("controller.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let (refusing_tx, refusing) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let hello: super::ClientMessage = read_message(&mut stream).await.unwrap();
+            write_message(
+                &mut stream,
+                &ServerMessage::Connected {
+                    request_id: hello.request_id(),
+                    connection_id: ConnectionId::new(1),
+                    capabilities: Capabilities::unavailable(),
+                    live_desktop: None,
+                },
+            )
+            .await
+            .unwrap();
+            let first: super::ClientMessage = read_message(&mut stream).await.unwrap();
+            assert_eq!(first, query(2));
+            // The client's next write fails, and its reader is told nothing:
+            // this end stays open for writing and never writes.
+            let stream = stream.into_std().unwrap();
+            stream.shutdown(std::net::Shutdown::Read).unwrap();
+            let stream = tokio::net::UnixStream::from_std(stream).unwrap();
+            refusing_tx.send(()).unwrap();
+            while !stream
+                .ready(Interest::WRITABLE)
+                .await
+                .unwrap()
+                .is_write_closed()
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let client = super::PipelinedControllerClient::connect(
+            &path,
+            ClientId::new("failed-write").unwrap(),
+        )
+        .await
+        .unwrap();
+        let deadline = Duration::from_secs(10);
+        let first = client.send(query(2)).await;
+        refusing.await.unwrap();
+
+        let unsent = tokio::time::timeout(deadline, client.request(query(3)))
+            .await
+            .expect("a request that could not be written must be answered")
+            .unwrap_err();
+        assert!(
+            matches!(unsent, TransportError::ConnectionFailed(_)),
+            "{unsent}"
+        );
+        let lost = tokio::time::timeout(deadline, first.response())
+            .await
+            .expect("a request already written must not wait on a silent controller")
+            .unwrap_err();
+        assert!(
+            matches!(lost, TransportError::OutcomeUnknown { .. }),
+            "{lost}"
+        );
+        assert!(client.has_failed());
+        tokio::time::timeout(deadline, peer)
+            .await
+            .expect("the reader held the failed connection open")
+            .unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
     async fn a_duplicate_in_flight_request_id_is_refused_alone() {
         // The controller never answers request 2, so it stays in flight, and
         // answers any other. It counts the request 2s that reach it.
