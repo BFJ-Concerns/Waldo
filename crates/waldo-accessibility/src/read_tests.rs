@@ -785,6 +785,14 @@ fn a_stop_leaves_a_change_already_sent_indeterminate_and_one_not_sent_undone() {
     }
 }
 
+/// A Stop between the last read and the change gives the call up unsent.
+#[test]
+fn a_change_a_stop_kept_from_being_sent_is_not_executed() {
+    let unsent = action_error("invoke accessibility action", bus::abandoned(false));
+    assert!(matches!(unsent, ActionExecutionFailure::NotExecuted { .. }));
+    assert_eq!(unsent.error().code, ErrorCode::Cancelled);
+}
+
 /// The calls of a selection as far as the parent accepting it.
 fn selection_script() -> Script {
     let select = dispatches().pop().unwrap();

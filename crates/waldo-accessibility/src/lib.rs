@@ -1411,18 +1411,33 @@ fn select_window_root(
         } else {
             may_be_named(node, other)
         };
-        // A window of exactly the observed one's size is not taken for a
-        // smaller one with a shadow. One of the title but another size is
-        // the observed window only while no other window has that title.
+        let only_other_titled = is_only_window_titled(other, window, others);
+        // Extents of exactly the observed window's size may still be a
+        // smaller window's with its shadow, unless another accessible window
+        // could be that one. A tree of the title but another size is the
+        // observed window's only while no other window has that title, and
+        // one named by a title only the other has is not the observed one's.
         let sized_as_other = match size_fit(node, other) {
             None | Some(SizeFit::Exact) => true,
-            Some(SizeFit::Shadowed) => fit != Some(SizeFit::Exact),
-            Some(SizeFit::Other) => fit == Some(SizeFit::Other),
+            Some(SizeFit::Shadowed) => {
+                fit != Some(SizeFit::Exact)
+                    || !candidates.iter().enumerate().any(|(index, (_, node))| {
+                        index != picked
+                            && may_be_named(node, other)
+                            && matches!(
+                                size_fit(node, other),
+                                Some(SizeFit::Exact | SizeFit::Shadowed)
+                            )
+                    })
+            }
+            Some(SizeFit::Other) => {
+                fit == Some(SizeFit::Other) || (only_other_titled && carries_title(node, other))
+            }
         };
         if !named_as_other || !sized_as_other {
             continue;
         }
-        let has_own_tree = is_only_window_titled(other, window, others)
+        let has_own_tree = only_other_titled
             && candidates
                 .iter()
                 .enumerate()
@@ -3553,10 +3568,19 @@ mod tests {
             &snapshot_beside(&shadowed, &window, std::slice::from_ref(&alike)),
             MAY_BE_ANOTHER,
         );
-        // Where the extents are the window's own, they are no smaller
-        // window's shadow.
-        let slightly_smaller = another("8", None, rect(0.0, 0.0, 560.0, 360.0));
-        assert!(taken(&unnamed(frame), &[slightly_smaller]));
+        // Extents of the window's own size may be a slightly smaller
+        // window's with its shadow, until a tree is there for that one too.
+        let size = rect(0.0, 0.0, 560.0, 360.0);
+        let slightly_smaller = [another("8", None, size)];
+        assert_not_found(
+            &snapshot_beside(&unnamed(frame), &window, &slightly_smaller),
+            MAY_BE_ANOTHER,
+        );
+        let mut each = FakeDesktop::new();
+        each.application(":1.1", Some(42), &[("", frame), ("", size)]);
+        each.unname(":1.1", 0);
+        each.unname(":1.1", 1);
+        assert!(taken(&each, &slightly_smaller));
 
         // A tree of unknown size may be any of the process's windows.
         let mut unsized_tree = unnamed(frame);
@@ -3596,6 +3620,16 @@ mod tests {
             snapshot_beside(&titled(frame), &window, &same_title(small)).coverage,
             TreeCoverage::Whole
         );
+        // Nor does an untitled window of the tree's size take it from the
+        // only window that has the title.
+        assert_not_found(
+            &snapshot_beside(
+                &titled(small),
+                &observed(42, None, Some(small)),
+                &[another("8", Some("Document"), frame)],
+            ),
+            MAY_BE_ANOTHER,
+        );
         // A title no other window has is enough, whatever the size.
         assert_eq!(
             snapshot_beside(
@@ -3616,10 +3650,13 @@ mod tests {
         let frame = rect(0.0, 0.0, 600.0, 400.0);
         let mut desktop = FakeDesktop::new();
         // Niri lists both X11 windows under their bridge, process 42.
-        desktop.application(":1.1", Some(7), &[("Untitled", frame)]);
+        // The X server tells them apart by size, and the extents, a shadow
+        // included, could be either's.
+        let extents = rect(0.0, 0.0, 652.0, 452.0);
+        desktop.application(":1.1", Some(7), &[("Untitled", extents)]);
         desktop.x11 = X11Owner::Process(7);
         let window = observed(42, Some("Untitled"), Some(frame));
-        let others = [another("8", Some("Untitled"), frame)];
+        let others = [another("8", Some("Untitled"), rect(0.0, 0.0, 630.0, 430.0))];
 
         desktop.x11_by_window.insert("8", X11Owner::Process(9));
         assert_eq!(

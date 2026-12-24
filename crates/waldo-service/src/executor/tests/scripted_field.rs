@@ -226,21 +226,22 @@ fn automatic_types_where_the_application_does_not_answer() {
 
 #[test]
 fn a_stop_ends_the_search_for_the_field_text_goes_into() {
-    let cancellation = token();
-    let stop = cancellation.clone();
-    // The application receives the first call and answers none.
-    let desktop = Desktop::new(
-        move |_, _| {
-            stop.cancel();
-            Answer::Never
-        },
-        |_| vec![],
-    );
     for route in [
         TextRoutePreference::Accessibility,
         TextRoutePreference::Automatic,
         TextRoutePreference::ClipboardPaste,
     ] {
+        let cancellation = token();
+        let stop = cancellation.clone();
+        // The application receives the first call and answers none.
+        let desktop = Desktop::new(
+            move |_, _| {
+                stop.cancel();
+                Answer::Never
+            },
+            |_| vec![],
+        );
+        assert!(!cancellation.is_cancelled());
         let failure = desktop.text(route, &cancellation).unwrap_err();
         assert!(matches!(
             failure,
@@ -255,8 +256,8 @@ fn a_stop_ends_the_search_for_the_field_text_goes_into() {
                 .contains("search for the focused element"),
             "{failure:?}"
         );
+        assert_eq!(desktop.sent_keys(), 0);
     }
-    assert_eq!(desktop.sent_keys(), 0);
 }
 
 #[test]
