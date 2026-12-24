@@ -39,6 +39,12 @@ request is right.
   shows; and a scroll, a button press or a relative movement where nothing
   places the pointer, neither the cited observation nor a pointer action
   earlier in the batch. Put an absolute pointer movement before it.
+- `permission_needed`: the request is about the operator's live desktop,
+  and no yes of theirs for it stands. Nothing was looked at or done. The
+  message says why: they said no, the question their app put was closed
+  without an answer, or the app cannot put it, which alone leaves you to ask
+  in the conversation. `references/asking-permission.md` says what each asks
+  of you. Once a yes is recorded, send the same request again.
 - `unsupported_capability`: the desktop, the source or the route cannot do
   what was asked. Where the cause is the desktop's or a backend's, a
   limitation in Query gives the same reason; where it is the request's own
@@ -217,3 +223,8 @@ not put back. Read the one that applies instead of inferring the cause.
   be delivered. It comes on an Act that stopped early as well as on one
   that ran to its end. Its receipts stand and say which actions ran, so
   send nothing again on that account: Observe for an image.
+- **`limitation` on a `permission` result, or `permission_limitation` on
+  another.** An answer of the operator's could not be kept, taken back or
+  read. A request whose result has `permission_limitation` was let through,
+  on a yes that holds as `once`. `references/asking-permission.md` says what holds in
+  the other cases.

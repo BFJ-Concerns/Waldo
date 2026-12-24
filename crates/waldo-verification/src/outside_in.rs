@@ -548,6 +548,15 @@ impl McpClient {
             }),
         )?;
         client.notify("notifications/initialized")?;
+        // The live desktop is the verifier's subject, and whoever runs the
+        // verifier has said so.
+        let permitted = client.call(
+            "tools/call",
+            json!({"name": "permission", "arguments": {"live_desktop": "once"}}),
+        )?;
+        if !tool_succeeded(&permitted, "permission") {
+            return Err(format!("waldo-mcp did not take the permission: {permitted}").into());
+        }
         Ok(client)
     }
 

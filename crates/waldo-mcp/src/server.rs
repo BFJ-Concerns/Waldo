@@ -1,8 +1,8 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex as StdMutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -15,23 +15,27 @@ use tokio::{
     task::JoinSet,
 };
 use waldo_protocol::{
-    ClientId, ClientMessage, DesktopId, DesktopSelector, EndDesktopRequest, ProtocolError,
-    RequestId, ServerMessage, StopRequest,
+    ClientId, ClientMessage, DesktopId, DesktopSelector, EndDesktopRequest, ObservationId,
+    ProtocolError, RequestId, ServerMessage, StopRequest,
 };
+use waldo_settings::{Permission, StandingPermissions};
 use waldo_socket::{PipelinedControllerClient, TransportError};
 
 use crate::{
     McpError,
     jsonrpc::{
-        INVALID_REQUEST, JsonRpcMessage, METHOD_NOT_FOUND, RpcFailure, parse_message, rpc_error,
+        INVALID_REQUEST, Incoming, JsonRpcMessage, METHOD_NOT_FOUND, RpcFailure, parse_message,
+        rpc_error,
     },
+    permission::{Asked, Outcome, Permissions, Told},
+    question::{Channel, Questions},
     resources,
-    result::{ImagePresentation, tool_failure, tool_response},
+    result::{ImagePresentation, note_permission_limitation, tool_failure, tool_response},
     revision::{
         Era, Handshake, check_modern_request, discover, discovery_needs_metadata,
-        no_revision_established,
+        modern_question_form, no_revision_established,
     },
-    tools::{Tool, ToolCall, tools},
+    tools::{ControllerTool, Tool, ToolCall, tools},
 };
 
 /// One MCP process and its persistent connection to the session controller.
@@ -55,6 +59,11 @@ pub struct McpServer {
     /// Stop read during an Act's wait for queue space is sent after it
     /// and cancels it at the controller if it is still pending or running.
     sending: Arc<Mutex<()>>,
+    permissions: Arc<Permissions>,
+    /// The observations of the live desktop made on the present controller
+    /// connection. An Act names no desktop, so this is how one that would
+    /// work on the live desktop is known.
+    live_observations: Arc<StdMutex<HashSet<ObservationId>>>,
 }
 
 /// Where a tool call stands in the order of Acts and Stops, fixed as its
@@ -185,7 +194,15 @@ struct Served {
 /// served alongside later input.
 enum Answer {
     Now(Result<Value, RpcFailure>),
-    Call(ToolCall),
+    Call(ControllerTool, Value),
+    /// A `permission` call for something the person may have to be asked for.
+    Ask(Told),
+}
+
+/// A call served alongside later input.
+enum Work {
+    Controller(ClientMessage, Place),
+    Permission(Told),
 }
 
 impl McpServer {
@@ -213,7 +230,17 @@ impl McpServer {
             stops_read: Arc::new(AtomicU64::new(0)),
             stops_sent: Arc::new(watch::Sender::new(0)),
             sending: Arc::new(Mutex::new(())),
+            permissions: Arc::new(Permissions::new(StandingPermissions::none())),
+            live_observations: Arc::default(),
         }
+    }
+
+    /// Goes by the permissions the person has given for good, and keeps
+    /// there those they give from now on. Without this the server has none
+    /// and keeps none, so each session's agent asks.
+    pub fn with_standing_permissions(mut self, standing: StandingPermissions) -> Self {
+        self.permissions = Arc::new(Permissions::new(standing));
+        self
     }
 
     /// Serves newline-delimited JSON-RPC until the client closes stdin.
@@ -231,6 +258,9 @@ impl McpServer {
     /// calls still running are dropped and the controller connection is
     /// closed, which ends any batch it was running; responses already made
     /// are then written for at most [`SHUTDOWN_DRAIN`].
+    ///
+    /// Under the revisions opened by `initialize` the server may send a
+    /// request of its own, a question for the person, while a call waits.
     pub async fn run<R, W>(&self, reader: R, writer: W) -> Result<(), McpError>
     where
         R: AsyncRead + Unpin,
@@ -239,6 +269,7 @@ impl McpServer {
         let mut lines = BufReader::new(reader).lines();
         let mut writer = BufWriter::new(writer);
         let (responses, outgoing) = mpsc::unbounded_channel();
+        let questions = Arc::new(Questions::new(responses.clone()));
         let output = write_responses(&mut writer, outgoing);
         tokio::pin!(output);
         let mut handshake = Handshake::default();
@@ -251,7 +282,7 @@ impl McpServer {
                 line = lines.next_line() => match line? {
                     Some(line) => {
                         if let Some(response) =
-                            self.receive(&line, &mut handshake, &mut tasks, &mut in_flight, &mut acts)
+                            self.receive(&line, &mut handshake, &questions, &mut tasks, &mut in_flight, &mut acts)
                         {
                             queue(&responses, response);
                         }
@@ -284,7 +315,7 @@ impl McpServer {
 
         tasks.shutdown().await;
         self.controller.lock().await.take();
-        drop(responses);
+        drop((responses, questions));
         match tokio::time::timeout(SHUTDOWN_DRAIN, output).await {
             Ok(written) => written,
             Err(_) => {
@@ -300,15 +331,19 @@ impl McpServer {
         &self,
         line: &str,
         handshake: &mut Handshake,
+        questions: &Arc<Questions>,
         tasks: &mut JoinSet<Completion>,
         in_flight: &mut HashMap<String, InFlight>,
         acts: &mut ActLine,
     ) -> Option<Value> {
-        let message = match parse_message(line) {
-            Ok(message) => message,
+        let JsonRpcMessage { id, method, params } = match parse_message(line) {
+            Ok(Incoming::Message(message)) => message,
+            Ok(Incoming::Response { id, result }) => {
+                questions.answered(&id, result);
+                return None;
+            }
             Err(response) => return Some(response),
         };
-        let JsonRpcMessage { id, method, params } = message;
         let Some(id) = id else {
             // A notification's params, where present, are an object in every
             // revision. One that is malformed is ignored, as notifications
@@ -325,21 +360,36 @@ impl McpServer {
         };
 
         let era = Era::of(params.as_ref());
-        match self.answer(era, &method, params.as_ref(), handshake) {
+        let answer = match self.answer(era, &method, params.as_ref(), handshake) {
             Answer::Now(Ok(result)) => {
-                Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+                return Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
             }
-            Answer::Now(Err(failure)) => Some(failure.into_response(id)),
-            Answer::Call(call) => {
-                let key = id.to_string();
-                if in_flight.contains_key(&key) {
-                    return Some(rpc_error(
-                        id,
-                        INVALID_REQUEST,
-                        "this id belongs to a request that is still being served",
-                    ));
-                }
-                let message = match self.tool_message(call) {
+            Answer::Now(Err(failure)) => return Some(failure.into_response(id)),
+            answer => answer,
+        };
+        let key = id.to_string();
+        if in_flight.contains_key(&key) {
+            return Some(rpc_error(
+                id,
+                INVALID_REQUEST,
+                "this id belongs to a request that is still being served",
+            ));
+        }
+        let form = match era {
+            Era::Modern => modern_question_form(params.as_ref()),
+            Era::Handshake => handshake.question_form(),
+        };
+        let channel = match (form, era) {
+            (None, _) => Channel::Unavailable,
+            (Some(form), Era::Modern) => Channel::Retry(
+                form,
+                params.and_then(|mut params| params.get_mut("inputResponses").map(Value::take)),
+            ),
+            (Some(form), Era::Handshake) => Channel::Session(form, Arc::clone(questions)),
+        };
+        let work = match answer {
+            Answer::Call(tool, arguments) => {
+                let message = match self.tool_message(tool, arguments) {
                     Ok(message) => message,
                     Err(failure) => {
                         return Some(
@@ -362,24 +412,37 @@ impl McpServer {
                     }
                     _ => Place::Unordered,
                 };
-                let server = self.clone();
-                let answers = key.clone();
-                let (cancel, cancelled) = watch::channel(false);
-                tasks.spawn(async move {
-                    let (result, started) = server
-                        .call_tool(message, place, era, Cancellation(cancelled))
-                        .await?;
-                    let result = era.complete(result);
-                    Some(Served {
-                        key: answers,
-                        response: json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                        started,
-                    })
-                });
-                in_flight.insert(key, InFlight { cancel });
-                None
+                Work::Controller(message, place)
             }
-        }
+            Answer::Ask(told) => Work::Permission(told),
+            Answer::Now(_) => unreachable!("answered above"),
+        };
+        let server = self.clone();
+        let answers = key.clone();
+        let (cancel, cancelled) = watch::channel(false);
+        tasks.spawn(async move {
+            let mut cancelled = Cancellation(cancelled);
+            let (result, started) = match work {
+                Work::Controller(message, place) => {
+                    server
+                        .call_tool(message, place, era, &channel, cancelled)
+                        .await?
+                }
+                Work::Permission(told) => tokio::select! {
+                    biased;
+                    () = cancelled.requested() => return None,
+                    result = server.permissions.ask_as_told(told, &channel) => (result, None),
+                },
+            };
+            let result = era.complete(result);
+            Some(Served {
+                key: answers,
+                response: json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                started,
+            })
+        });
+        in_flight.insert(key, InFlight { cancel });
+        None
     }
 
     fn answer(
@@ -424,7 +487,22 @@ impl McpServer {
             }
             "resources/read" => Answer::Now(resources::read(era, params)),
             "tools/call" => match ToolCall::from_params(params) {
-                Ok(call) => Answer::Call(call),
+                // What it records is recorded as its line is read, so that
+                // the requests sent after it go by that.
+                Ok(ToolCall {
+                    tool: Tool::Permission,
+                    arguments,
+                }) => match self.permissions.tell(arguments) {
+                    Ok(told) if told.needed.is_empty() => {
+                        Answer::Now(Ok(era.complete(self.permissions.report(told, None))))
+                    }
+                    Ok(told) => Answer::Ask(told),
+                    Err(failure) => Answer::Now(Ok(era.complete(failure))),
+                },
+                Ok(ToolCall {
+                    tool: Tool::Controller(tool),
+                    arguments,
+                }) => Answer::Call(tool, arguments),
                 Err(failure) => Answer::Now(Err(failure)),
             },
             _ => Answer::Now(Err(RpcFailure::new(METHOD_NOT_FOUND, "method not found"))),
@@ -465,11 +543,16 @@ impl McpServer {
     /// a cancelled Act is stopped at the controller as the `stop` tool would
     /// stop it, before the next Act takes its turn, and a desktop stood up
     /// for a cancelled call is ended.
+    ///
+    /// A request about the live desktop with no yes standing for it has the
+    /// person asked first, through `channel`. A Stop read while they are
+    /// being asked for an Act withdraws the Act and the question.
     async fn call_tool(
         &self,
         mut message: ClientMessage,
         place: Place,
         era: Era,
+        channel: &Channel,
         mut cancel: Cancellation,
     ) -> Option<ToolOutcome> {
         let (turn, mut stop) = match place {
@@ -496,6 +579,28 @@ impl McpServer {
             }
             Err(error) => return Some((crate::result::transport_failure(error), None)),
         };
+        let mut permission_limitations = Vec::new();
+        if self.is_about_the_live_desktop(&controller, &message) {
+            let asked = tokio::select! {
+                biased;
+                () = cancel.requested() => return None,
+                () = self.withdrawal(turn.as_ref()) => {
+                    return Some((tool_failure(withdrawn_by_stop()), None));
+                }
+                asked = self.permissions.ask(&[Permission::LiveDesktop], channel) => asked,
+            };
+            match asked {
+                Asked::PutByClient(result) => return Some((result, None)),
+                Asked::Settled {
+                    outcome: Outcome::Permitted,
+                    limitations,
+                } => permission_limitations = limitations,
+                Asked::Settled { outcome, .. } => {
+                    let refusal = self.permissions.live_desktop_refusal(outcome);
+                    return Some((tool_failure(refusal), None));
+                }
+            }
+        }
         let started = match era {
             Era::Modern => match self
                 .name_a_new_private_desktop(&controller, &mut message)
@@ -528,6 +633,9 @@ impl McpServer {
         let presentation = self.presentation;
         let answered = async {
             let response = pending.response().await;
+            if let Ok(response) = &response {
+                self.note_live_observation(&controller, response);
+            }
             let failed = matches!(response, Ok(ServerMessage::Error { .. }) | Err(_));
             let result = match response {
                 // Encoding a picture takes long enough to hold up a Stop
@@ -541,7 +649,7 @@ impl McpServer {
             };
             (result, failed)
         };
-        let (result, failed) = tokio::select! {
+        let (mut result, failed) = tokio::select! {
             biased;
             () = cancel.requested() => {
                 if act {
@@ -563,33 +671,78 @@ impl McpServer {
             }
             started => started,
         };
+        if !permission_limitations.is_empty() {
+            note_permission_limitation(&mut result, &permission_limitations.join(" "));
+        }
         Some((result, started))
+    }
+
+    /// Whether a request would look at or work on the live desktop. A Stop
+    /// only ends what this server is doing, so it never needs permission.
+    fn is_about_the_live_desktop(
+        &self,
+        controller: &PipelinedControllerClient,
+        message: &ClientMessage,
+    ) -> bool {
+        let selector = match message {
+            ClientMessage::Query { request, .. } => request.desktop,
+            ClientMessage::Observe { request, .. } => request.desktop,
+            ClientMessage::Act { request, .. } => {
+                return self.live_observations().contains(&request.observation_id);
+            }
+            _ => return false,
+        };
+        match selector {
+            None | Some(DesktopSelector::Private {}) => false,
+            Some(DesktopSelector::Live {}) => true,
+            Some(DesktopSelector::Existing { desktop_id }) => controller.is_live(desktop_id),
+        }
+    }
+
+    fn note_live_observation(
+        &self,
+        controller: &PipelinedControllerClient,
+        response: &ServerMessage,
+    ) {
+        let observation = match response {
+            ServerMessage::Observed { observation, .. } => Some(observation),
+            ServerMessage::Acted { result, .. } => result.observation.as_ref(),
+            _ => None,
+        };
+        if let Some(observation) = observation
+            && controller.is_live(observation.desktop_id)
+        {
+            self.live_observations().insert(observation.id);
+        }
+    }
+
+    fn live_observations(&self) -> std::sync::MutexGuard<'_, HashSet<ObservationId>> {
+        self.live_observations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The controller request a tool call makes, or the tool result to
     /// answer with when its arguments do not decode.
-    fn tool_message(&self, call: ToolCall) -> Result<ClientMessage, Value> {
+    fn tool_message(&self, tool: ControllerTool, arguments: Value) -> Result<ClientMessage, Value> {
         let request_id = self.next_controller_request_id();
-        Ok(match call.tool {
-            Tool::Observe => ClientMessage::Observe {
+        Ok(match tool {
+            ControllerTool::Observe => ClientMessage::Observe {
                 request_id,
-                request: decode_tool_arguments(call.arguments, "ObserveRequest")
+                request: decode_tool_arguments(arguments, "ObserveRequest")
                     .map_err(tool_failure)?,
             },
-            Tool::Act => ClientMessage::Act {
+            ControllerTool::Act => ClientMessage::Act {
                 request_id,
-                request: decode_tool_arguments(call.arguments, "ActRequest")
-                    .map_err(tool_failure)?,
+                request: decode_tool_arguments(arguments, "ActRequest").map_err(tool_failure)?,
             },
-            Tool::Query => ClientMessage::Query {
+            ControllerTool::Query => ClientMessage::Query {
                 request_id,
-                request: decode_tool_arguments(call.arguments, "QueryRequest")
-                    .map_err(tool_failure)?,
+                request: decode_tool_arguments(arguments, "QueryRequest").map_err(tool_failure)?,
             },
-            Tool::Stop => ClientMessage::Stop {
+            ControllerTool::Stop => ClientMessage::Stop {
                 request_id,
-                request: decode_tool_arguments(call.arguments, "StopRequest")
-                    .map_err(tool_failure)?,
+                request: decode_tool_arguments(arguments, "StopRequest").map_err(tool_failure)?,
             },
         })
     }
@@ -651,6 +804,15 @@ impl McpServer {
         turn.stops_read != self.stops_read.load(Ordering::SeqCst)
     }
 
+    /// Resolves once a Stop read after this Act has been queued or has
+    /// ended, and never for a request that is no Act.
+    async fn withdrawal(&self, turn: Option<&ActTurnHeld>) {
+        match turn {
+            Some(turn) => self.stops_sent_reach(turn.stops_read + 1).await,
+            None => std::future::pending().await,
+        }
+    }
+
     /// Resolves once `stops` Stops have been queued or have ended.
     async fn stops_sent_reach(&self, stops: u64) {
         let mut sent = self.stops_sent.subscribe();
@@ -668,6 +830,7 @@ impl McpServer {
         {
             // Drop the failed connection before awaiting the replacement.
             *controller = None;
+            self.live_observations().clear();
             *controller = Some(
                 PipelinedControllerClient::connect(
                     Path::new(self.socket.as_ref()),
@@ -744,7 +907,7 @@ fn withdrawn_by_stop() -> ProtocolError {
     }
 }
 
-fn decode_tool_arguments<T: serde::de::DeserializeOwned>(
+pub(crate) fn decode_tool_arguments<T: serde::de::DeserializeOwned>(
     value: Value,
     schema: &str,
 ) -> Result<T, waldo_protocol::ProtocolError> {
@@ -927,7 +1090,7 @@ mod tests {
         assert_eq!(initialized["result"]["protocolVersion"], "2025-06-18");
         let instructions = initialized["result"]["instructions"].as_str().unwrap();
         assert!(instructions.contains("load the desktop-control skill"));
-        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 4);
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 5);
         assert!(listed["result"].get("resultType").is_none());
     }
 
@@ -957,7 +1120,7 @@ mod tests {
             listed["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
             "waldo"
         );
-        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 4);
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 5);
         // 2026-07-28 has no ping.
         assert_eq!(pinged["error"]["code"], -32601);
     }
@@ -1154,6 +1317,6 @@ mod tests {
         assert_eq!(refused["id"], 2);
         assert_eq!(refused["error"]["code"], -32602);
         assert_eq!(listed["id"], 3);
-        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 4);
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 5);
     }
 }

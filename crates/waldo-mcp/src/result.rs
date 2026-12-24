@@ -106,6 +106,13 @@ pub(crate) fn tool_response(mut response: ServerMessage, presentation: ImagePres
     .expect("tool result serialises")
 }
 
+/// Adds to a served call's result what of the person's answer could not be
+/// kept, which they gave to a question the call had put.
+pub(crate) fn note_permission_limitation(result: &mut Value, limitation: &str) {
+    result["structuredContent"]["permission_limitation"] = json!(limitation);
+    result["content"][0]["text"] = json!(result["structuredContent"].to_string());
+}
+
 /// Puts in place of an observation's image data what became of it: delivered
 /// beside the structured result, with where each part lies if it was cut, or
 /// withheld because it could not be presented.

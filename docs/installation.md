@@ -12,11 +12,12 @@ changed.
 Its settings are environment variables, listed under
 [Installer settings](configuration.md#installer-settings).
 
-Before you run it, clear anything sensitive from your screen. The
-installer proves the installation in each supported agent with a turn that
-sends a screenshot of one of your live outputs to that agent's service:
-Claude Code's to Anthropic, the Codex CLI's to OpenAI and the Antigravity
-CLI's to Google.
+The installer proves the installation in each supported agent with a turn
+that sends a screenshot to that agent's service: Claude Code's to Anthropic,
+the Codex CLI's to OpenAI and the Antigravity CLI's to Google. The
+screenshot is of an empty private desktop the installer starts for the
+purpose. No agent looks at your own desktop, because an agent needs
+[your permission](../README.md#giving-permission) for that.
 
 The installer:
 
@@ -31,7 +32,8 @@ The installer:
 3. installs and starts the `waldod` user service;
 4. copies the plugin to `~/.local/share/waldo/plugins/waldo`;
 5. for each supported agent on `PATH`, installs the plugin in that agent and
-   proves it with one real headless turn; and
+   proves it with one real headless turn on a private desktop, which ends
+   once every agent has been proved; and
 6. records what it found — outputs, scale, transforms, keyboard layout and
    capabilities — in
    `${XDG_STATE_HOME:-$HOME/.local/state}/waldo/environment.json`.
@@ -39,6 +41,14 @@ The installer:
 Every agent on `PATH` is installed and proved, even after another has
 failed, and the installation fails if any of them fails, naming each one
 and what went wrong.
+
+Where the machine lacks something a private desktop needs, such as Xvfb, the
+installer still installs Waldo and the plugin, but no agent is asked to try
+it. It says so and names what is missing, and the environment file has
+`plugin_loaded` and `mcp_image_delivery` false, with the reason in
+`proof_limitation`. Where the controller says it can run a private desktop
+and the one for the proofs does not start, the installation fails with the
+controller's reason.
 
 A successful installation records every supported agent under
 `installation.agents` in the environment file: an agent that is not on
@@ -55,10 +65,10 @@ marketplace manifest — leaves the file as it was.
 ## The proof turn
 
 Each agent's turn runs from an empty private directory and gets the same
-request to Query and then Observe your live desktop, naming it in both
-requests. The installer requires the transcript to show exactly one
-Observe call with an image of the live desktop, no Act or Stop call, and
-the completion marker `MCP_IMAGE_PROOF_OK`.
+request to Query and then Observe the private desktop started for the
+proofs, naming it in both requests. The installer requires the transcript to
+show exactly one Observe call with an image of that desktop, no Act or Stop
+call, and the completion marker `MCP_IMAGE_PROOF_OK`.
 
 If an agent's proof is still running after five minutes, the installer
 terminates the turn, allowing up to five seconds for it to shut down.
@@ -67,11 +77,12 @@ remaining agents. If an agent command fails before the deadline, the
 installer reports its exit status.
 
 The profile records the live desktop's outputs and keyboard layout as
-environment facts. It marks the Niri IPC and screencopy capabilities that
-Query and Observe exercise as available. Other capabilities that Query
-reports as available are marked as unexercised. Capabilities that Query
-reports as unavailable keep the limitation Query returned. Use Query to
-see what the controller currently offers.
+environment facts, from the installer's own `waldo query`, which takes no
+picture. It marks the Niri IPC capability that query exercises as available.
+Other capabilities that Query reports as available on the live desktop are
+marked as unexercised. Capabilities that Query reports as unavailable keep
+the limitation Query returned. Use Query to see what the controller
+currently offers.
 
 A new agent session starts the plugin's `waldo-mcp` by absolute path with
 the installation's runtime overrides. To query the controller from a
