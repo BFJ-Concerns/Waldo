@@ -65,11 +65,24 @@ use, with no question first.
 
 ## Saying yes in the request
 
-If you ask for work to be done on your own desktop, the agent takes that as a
-yes to your desktop, and it lasts as long as any other yes.
+Your app still asks you about your desktop where your request put the work
+there, as in "finish the letter I have open". Only your answer to that question
+counts, so an agent cannot take a request for a yes you did not mean. If you
+tell the agent that it may always use your desktop, your app asks you to
+confirm that too.
 
-If you tell it to use a particular login, as in "sign in to the wiki with my
-saved password", it takes that as a yes for that login, this once.
+An app that can't show Waldo's question leaves all this to the agent, which
+asks you in the conversation.
+
+If you tell the agent to use your own browser or a particular login, as in
+"look it up in my browser" or "sign in to the wiki with my saved password", it
+takes that as a yes for that browser or login, this once. It asks before it uses
+a browser, profile or password you did not mention. Where the browser is
+already open on your desktop, your app asks you about the desktop as well.
+
+To let an agent use your desktop while you are away, allow it beforehand with
+`waldo permission live-desktop always`. A request alone won't do, because
+nobody is there to answer the question.
 
 ## See or take back what you allowed
 

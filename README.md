@@ -110,7 +110,7 @@ tools.
 
 Some work can only be done on your own desktop, such as finishing a document
 you have open there. The agent asks you before it looks at your desktop or
-does anything on it, unless your request already put the work there. It also
+does anything on it, even where your request put the work there. It also
 asks before it uses your saved passwords or the accounts you are signed in to.
 A yes lasts until you quit the app the agent runs in or tell the agent to
 stop, or you can allow it for good.
