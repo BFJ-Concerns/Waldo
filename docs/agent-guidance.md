@@ -4,10 +4,20 @@ description: What an agent driving Waldo needs to be told, for anyone adapting W
 
 # Guidance for driving agents
 
-The desktop-control skill in `plugins/waldo/skills/desktop-control/` carries
-what an agent needs to drive Waldo well, and anyone adapting Waldo to
-another agent should carry the same facts. The skill is `SKILL.md`, which an
-agent loads whole, and the files under `references/`, each of which
+Most agents need nothing from this page. One that loads skills has all of this
+from the `desktop-control` skill, and one that doesn't is told by Waldo's MCP
+server where to read the same skill.
+[Connecting another agent](connecting-another-agent.md) sets up either.
+
+This page is for someone writing instructions for an agent that takes them in
+another form, such as one fixed prompt, or that cannot read what an MCP server
+serves. Carry over what your agent needs, in its own form. If you cannot carry it all, keep *Permission*,
+*Desktops, launches and windows*, *The control loop and actions* and *Safety,
+Stop and ownership*: they keep an agent off what it may not use, and from
+acting on a desktop that has changed.
+
+The skill itself is in `plugins/waldo/skills/desktop-control/`: `SKILL.md`,
+which an agent loads whole, and the files under `references/`, each of which
 `SKILL.md` names, by its path from the skill's directory, at the point an
 agent needs it.
 
@@ -374,59 +384,6 @@ needs to know this:
   what post-action evidence supports. A trustworthy non-visual check, such as
   a file, process state or accessibility value, belongs beside the screenshot
   when one exists.
-- **Errors and limitations.** An error is a `code`, a `message` giving the
-  cause and `retryable`, and where it stands says what ran. A call that fails
-  with an error and no receipts was refused whole and nothing ran, unless it
-  answers an Act with a `backend_failure` whose message says the action may
-  have executed, or with `internal`, where Waldo failed while the batch ran,
-  perhaps after some of its actions; after either the agent observes before
-  sending anything again. An Act sent again with the answer to a permission
-  question that Waldo has already taken is another exception: it is refused
-  `cancelled` and none of that copy ran, but an earlier copy may have, so the
-  agent goes by that copy's result or observes. A receipt's `error` belongs to
-  the action that stopped the batch: `failed` means it was not carried out,
-  `indeterminate` that it may have been, the actions before it ran, and those
-  after it are `not_executed`. MCP marks such a result as an error, and its
-  receipts still stand. After a dispatch refusal, Act attempts one fresh
-  observation with the receipts. If any action ran or may have run, Observe
-  again before planning from the desktop state, since the frame may precede
-  its effects. `completion_error` reports a problem after the actions. The
-  observation could not be taken, `verification` could not be measured, or the
-  condition was false. When `retryable` is true, the cause can pass. After
-  `focus_changed`, `geometry_changed`, `target_lost` or `stale_observation`
-  the agent observes again and plans the batch anew. A batch brings those on
-  itself where a pointer, key, text or accessibility action follows a window
-  or workspace action, so that action goes in a new batch. After
-  `stale_accessibility_target` from an accessibility action, the element is no
-  longer as the observation had it: Waldo does not know the handle, the
-  element no longer resolves or no longer resolves to one element, as when its
-  application has removed it, or the handle was retired or changed while Waldo
-  refreshed it. For a selection, the code also means the child at the
-  element's current index in its current parent is no longer the element. A
-  selection whose element has no parent, or gives no index in its parent,
-  yields `unsupported_capability`, as does a parent without selection support;
-  a fresh handle does not change either, so the agent uses the pointer or
-  keyboard instead. The stale target code also covers an element whose window
-  neither had focus in the observation the batch cites nor was named in its
-  `accessibility_window`, and a `focus` operation on an element of a window
-  that did not have focus. In those cases the message names the element's
-  window, and nothing is sent. The handle to act on comes from a new
-  observation with `include_accessibility`: one that names the window, or, for
-  `focus`, one taken once the window has focus. An element of a named window
-  that the observed output no longer shows is refused with `target_lost`; one
-  of a named window that has closed, with either code. From a text action
-  `stale_accessibility_target` means what *Text entry that refuses* says. A
-  limitation says why something is unavailable, partial or not put back:
-  `limitation` on each backend under Query's `capabilities` and on a window's
-  `capture`, `accessibility_limitation` on an observation, and
-  `cleanup_limitation` on the result of a Stop, a handover or
-  `waldo end-desktop` that ended a lease, which the agent passes on to the
-  operator. A handover that fails after the clean-up puts the report in its
-  error's message. A lease that lapses or whose connection closes leaves it in
-  the controller's log and, once, in `previous_lease_limitation` on the next
-  Act result from that desktop; it reports the earlier lease, not a failure of
-  that batch. A private desktop that ends on its own leaves it only in the
-  log.
 - **An application that has stopped answering.** Each call on the
   accessibility bus ends within 2000 ms, and one left unanswered is
   reported as "the application did not answer its accessibility bus within
@@ -484,63 +441,42 @@ needs to know this:
   `process_exited` on the process itself. A `wait` is measured repeatedly
   until its predicate holds or its timeout passes.
 - **What the frame evidence compares.** `completion_evidence.frame_state`
-  describes the source the result's observation shows: the cited observation's
-  source, or the one the batch's last `capture` action named. When a batch
-  holds an action that can change the screen and either runs to its end or
-  stops at a `wait` with `wait_failed`, Act samples that source for a bounded
-  time and compares successive frames. Act starts no capture once that time
-  has passed, though the last one may end after it. The time is a second, and
-  it does not pass before one frame has been compared. Once the application's
-  pixels have changed it lasts as long as four of the slowest captures where
-  that is longer, and always long enough for two more captures after the first
-  change, so the change can be seen to hold still however slow capturing is.
-  `frames_compared` counts those comparisons. `settled` is a change that then
-  held still, `changing` one still under way when sampling stopped,
-  `cursor_only` a change in the pointer's image alone, and `unchanged` no
-  difference between two frames compared that was taken for a change: none, or
-  only one as narrow as a caret never shown to be a change. A field with the
-  focus blinks its caret for some seconds after its last input, so a
-  difference no wider than a text caret, and no taller than a line of large
-  text, is no change at once: it is a blink once its pixels have turned back
-  the way they came, and a change where they still go one way a second after
-  the first such difference, and at least six differences have gone so if any
-  two frames since came more than 250 ms apart, as a growing fill, text drawn
-  a sliver at a time or a thin line whose colour keeps moving do; until then
-  the frame is not `settled`, and Act goes on starting captures until a second
-  and one capture after the first such difference, or up to five captures
-  after it where frames come that far apart and go on differing, to see which
-  it is, and the last of them may end later. Typing then settles once the text
-  holds still, a key after which only the caret blinked leaves the frame
-  `unchanged`, and something wider that keeps changing, such as a terminal's
-  block cursor or a spinner, keeps it `changing`. Sampling stops when its time
-  runs out, which `settle_deadline_reached` reports; sooner, as usually
-  happens, once a frame that changed has held still for a short quiet period,
-  which `settled` reports; and sooner still where a Stop or a failed capture
-  ends it. A Stop leaves the result the last frame read whole before it, or
-  none where it came during the first, or where the cited observation asked
-  for accessibility state from a window's application, which is read once
-  sampling ends; a capture that fails after others leaves the result with no
-  observation, but with the count and `frame_state` of the frames before it.
-  After a dispatch refusal, Act attempts one capture with no settling period.
-  `frames_compared` is 0, `frame_state` is `unchanged` and
-  `settle_deadline_reached` is false. If the capture fails, the result has no
-  observation and `completion_error` gives the cause. A batch of only waits,
-  clipboard actions and captures also gets one frame. Whenever
-  `frames_compared` is 0, `unchanged` reports that nothing was compared. When
-  samples show the cited source, Act starts from the cited observation, so
-  `unchanged` means the application's pixels there were, at each sample, as
-  that observation showed them: the batch changed nothing visible, its effect
-  has yet to appear, or its effect came and went between samples. Where the
-  cited observation has lost its pixels, as once eight newer ones are kept, a
+  describes the source the result's observation shows: the cited
+  observation's source, or the one the batch's last `capture` action named.
+  Where a batch holds an action that can change the screen, and ran to its end
+  or stopped at a `wait` that timed out, Waldo then watches that source for
+  about a second, and longer where captures are slow, comparing each frame
+  with the one before.
+  - `settled`: the application's pixels changed and then held still. The agent
+    reads the image and can plan from it.
+  - `changing`: they were still changing when Waldo stopped watching. The
+    agent observes again, or waits for the condition it needs, before relying
+    on the image.
+  - `cursor_only`: only the pointer's own image changed. The agent treats it
+    as `unchanged`.
+  - `unchanged`: no change was seen. The batch changed nothing visible, its
+    effect has yet to appear, or it came and went between frames. The agent
+    does not take this as proof that nothing happened, and looks again or
+    checks some other way before it repeats anything.
+
+  A text caret's blink does not count as a change, so typing settles once the
+  text holds still. Something wider that keeps changing, such as a terminal's
+  block cursor or a spinner, keeps the frame `changing`. Where the cited
+  observation has lost its pixels, as once eight newer ones are kept, a
   caret's blink since then can count as a change, so `settled` does not show
-  that the batch changed anything. Where a `capture` made the result show
-  another source, the comparison starts from the first frame taken after the
-  batch: `unchanged` means only that the source held still while Act watched
-  it, `settled` that it was still changing after the batch and has stopped,
-  and neither says what the batch changed there. The agent judges that from
-  the image, from a non-visual check, or from a `frame_changed` verification
-  predicate naming an earlier observation of that same source. In no case does
-  `unchanged` show that the application finished, or that nothing happened.
+  that the batch changed anything.
+- **When no frames were compared.** Where `frames_compared` is 0, `unchanged`
+  says nothing about the screen. That is so after a batch of only waits,
+  clipboard actions and captures, after one that an action other than a
+  timed-out `wait` stopped, and where the first capture failed. The agent goes
+  by the image, where there is one, and observes where there is none.
+- **When a `capture` changed the source.** The cited observation shows another
+  source, so the comparison starts from the first frame taken after the batch.
+  `unchanged` then means only that the source held still while Waldo watched
+  it, and `settled` that it was still changing after the batch and has
+  stopped. Neither says what the batch changed there. The agent judges that
+  from the image, from a non-visual check, or from a `frame_changed`
+  verification predicate naming an earlier observation of that same source.
 - **Frame predicates.** A `frame_changed` predicate compares frames of its
   own, apart from `frame_state`, and like it does not count a change in the
   pointer's image alone; it holds only where the application's pixels
@@ -559,6 +495,92 @@ needs to know this:
   observation for the connection on the batch's desktop, because it was
   taken on another desktop or is no longer kept, or holds it without its
   pixels, which only the connection's eight newest observations keep.
+
+### Errors and limitations
+
+An error is a `code`, a `message` giving the cause and `retryable`, true where
+the cause can pass. Where it stands says what ran:
+
+- **A call that fails with no receipts** was refused whole and nothing ran.
+  After an Act there are three exceptions. A `backend_failure` whose message
+  says the action may have executed, and `internal`, can come after some of
+  the batch ran: the agent observes before sending anything again. An Act sent
+  again with the answer to a permission question that Waldo has already taken
+  is refused `cancelled`: none of that copy ran, but an earlier copy may have,
+  so the agent goes by that copy's result or observes.
+- **A `failed` receipt** means that action was not carried out, and **an
+  `indeterminate` one** that it may have been. The actions before it ran, and
+  those after it are `not_executed`. MCP marks such a result as an error, and
+  its receipts still stand. The observation returned with them may precede
+  their effects, so if any action ran or may have run, the agent observes
+  again before planning.
+- **`completion_error`** reports a problem after the actions. The observation
+  could not be taken, `verification` could not be measured, or its condition
+  was false. The receipts, not this error, say which actions ran.
+
+[Errors](usage.md#errors) says what every code means. These ask something of
+the agent:
+
+| Code | The agent's next step |
+| --- | --- |
+| `invalid_request` | Change the request as the message says. Sent unchanged, it is refused again |
+| `permission_needed` | Go by *When permission is refused* |
+| `unsupported_capability` | Use another route, or tell the operator. Sending it again does not help, except for text refused over a held key, which goes once the key is released |
+| `focus_changed`, `geometry_changed`, `target_lost`, `stale_observation` | Observe again and plan the batch anew. A pointer, key, text or accessibility action that follows a window or workspace action in one batch brings these on itself, so it goes in a new batch |
+| `stale_accessibility_target` | Take the handle from a new observation, as below. From a text action, go by *Text entry that refuses* |
+| `unknown_desktop` | Go by [When a private desktop ends](#when-a-private-desktop-ends) |
+| `lease_held` | Wait, then Query, whose `desktops` names the connection driving. Where it stays held, tell the operator |
+| `cancelled` | Do not send the Act again as a retry, and observe before planning (*Stop's scope*) |
+| `wait_failed` | Look for the change in the newest image, and wait again as *Gestures and waits longer than a minute* says |
+| `verification_failed` | In a receipt, look at the element before sending anything again. In `completion_error`, read the image and wait for an effect that is only late |
+| `backend_failure` | Send the request again only where `retryable` is true and no receipt is `indeterminate` |
+| `internal` | Observe before sending anything again |
+
+`stale_accessibility_target` from an accessibility action has three causes,
+and each needs its own observation with `include_accessibility`:
+
+- **The element is no longer as the observation had it.** Waldo does not know
+  the handle, or it no longer resolves to one element, as when the application
+  has removed it. For a selection, the child at the element's current index in
+  its current parent may no longer be the element. The agent observes again.
+- **The element is in another window**, one that neither had focus in the
+  cited observation nor was named in its `accessibility_window`. The message
+  names the element's window and nothing was sent. The agent observes with
+  that window named.
+- **A `focus` operation named an element of a window without focus.** The
+  agent focuses the window and then observes.
+
+An element of a named window that the observed output no longer shows is
+refused with `target_lost`, and one of a named window that has closed, with
+either code. A selection whose element has no parent, gives no index in its
+parent, or has a parent without selection support is refused with
+`unsupported_capability`. A new handle does not change that, so the agent uses
+the pointer or keyboard.
+
+A limitation is a sentence saying why something is unavailable, partial or not
+put back:
+
+- **`limitation`** on a backend under Query's `capabilities`, or on a window's
+  `capture`: why the desktop lacks it, or what limits it. The agent works
+  another way or tells the operator.
+- **`accessibility_limitation`** on an observation: what the element list lacks
+  and why. The agent does not take a missing element as absent.
+- **`cleanup_limitation`** on the result of a Stop, a handover or
+  `waldo end-desktop` that ended a lease: what could not be put back. The agent
+  tells the operator. A handover that fails after the clean-up puts the report
+  in its error's message.
+- **`previous_lease_limitation`** on an Act result: the same for an earlier
+  lease on that desktop that lapsed or lost its connection. It comes once and
+  is no failure of this batch. The agent tells the operator, and where it names
+  a key or button that may still be held, reads the image with that in mind. A
+  private desktop that ends on its own leaves its report only in the
+  controller's log.
+- **`presentation_error`** on an Observe or Act result: the image could not be
+  delivered. The receipts stand, so the agent sends nothing again on that
+  account and observes for an image.
+- **`permission_limitation`** on a result, or `limitation` on one from
+  `permission`: an answer of the operator's could not be kept, taken back or
+  read. The agent tells the operator.
 
 ## Text entry and the clipboard
 

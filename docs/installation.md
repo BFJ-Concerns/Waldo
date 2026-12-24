@@ -32,15 +32,18 @@ The installer:
    proves it with one real headless turn on a private desktop, which ends
    once every agent has been proved; and
 6. records the outputs, scale, transforms, keyboard layout and capabilities
-   it found in
+   it found in the *environment file*,
    `${XDG_STATE_HOME:-$HOME/.local/state}/waldo/environment.json`.
 
 Every agent on `PATH` is installed and proved, even after another has
 failed, and the installation fails if any of them fails, naming each one
-and what went wrong. With none on `PATH`, the installer
+and what went wrong
+([If the installation fails](#if-the-installation-fails)). With none on
+`PATH`, the installer
 [proves the MCP server itself](#without-a-supported-agent) in step 5.
 
-A canonical installation ends by printing how to
+A normal installation, as opposed to a [rehearsal](#rehearsal-installs), ends
+by printing how to
 [connect any other agent](connecting-another-agent.md) that speaks MCP,
 whether or not a supported one is present.
 
@@ -78,26 +81,57 @@ The installer names the agent that timed out and continues with the
 remaining agents. If an agent command fails before the deadline, the
 installer reports its exit status.
 
-The profile records the live desktop's outputs and keyboard layout as
-environment facts, from the installer's own `waldo query`, which takes no
-picture. It marks as available the Niri IPC capability that query exercises
-and, where the proofs ran, the private desktop they ran on. Other
-capabilities that Query reports as available on the live desktop are marked
-as unexercised. Capabilities that Query reports as unavailable keep the
-limitation Query returned. Use Query to see what the controller
-currently offers.
+The environment file records the live desktop's outputs and keyboard layout,
+from the installer's own `waldo query`, which takes no picture. It marks as
+available the Niri IPC capability that query exercises and, where the proofs
+ran, the private desktop they ran on. Other capabilities that Query reports as
+available on the live desktop are marked as unexercised. Capabilities that
+Query reports as unavailable keep the limitation Query returned. Use Query to
+see what the controller currently offers.
 
-A new agent session starts the plugin's `waldo-mcp` by absolute path with
-the installation's runtime overrides. To query the controller from a
-shell, use the command printed at the end of a successful canonical
-installation. It includes the installed `waldo` path, the configuration
-home and any explicit socket override. Add `--include-windows` to include
-the live desktop's window list. A rehearsal stops its temporary controller
-on exit.
+## Checking the installation
 
-Run `./install-local` again to upgrade after pulling new changes.
-Marketplace updates preserve other plugins' entries and replace the manifest
-atomically.
+A normal installation ends by printing a command that queries the controller
+from a shell. It includes the installed `waldo` path, the configuration home
+and any explicit socket override. Add `--include-windows` to include the live
+desktop's window list.
+
+A new agent session starts the plugin's `waldo-mcp` by absolute path with the
+installation's runtime overrides.
+
+## Upgrading
+
+1. Pull the new changes into your checkout.
+2. Run `./install-local` again from a terminal inside your Niri session. It
+   goes through every step above, and restarts the `waldod` service, which ends
+   any private desktop still running.
+3. Start a new session in each agent you use, so that it starts the new MCP
+   server.
+
+Other plugins in the marketplaces the installer writes to keep their entries.
+
+## If the installation fails
+
+The installer prints what went wrong and does not undo the steps already done.
+Put the cause right and run `./install-local` again: it starts from the first
+step. What you are left with until then depends on where it stopped:
+
+- **Before building**, as for a missing command or no Niri session: nothing has
+  changed.
+- **While building**: the programs already built have replaced the earlier
+  ones, and the service still runs the version it was started with.
+- **When the controller does not answer, or the private desktop for the proofs
+  does not start**: the new programs, the service and the copy of the plugin
+  are in place, but no agent has been given that copy. The service's log is in
+  `journalctl --user -u waldod`.
+- **When an agent's plugin installation or proof fails**: the programs, the
+  service and the plugin stay installed, and you can use Waldo in every agent
+  the installer did not name. The one it named may have the plugin, but has not
+  been shown to work. If you are not signed in to that agent, sign in before
+  you run the installer again.
+
+The steps for connecting another agent are printed only when the installation
+succeeds.
 
 ## Without a supported agent
 
@@ -141,24 +175,24 @@ turned off, so any other tool call is denied unless your own Claude Code
 settings (permission rules, hooks or permission mode) allow it. The turn
 passes only when its transcript shows the plugin loaded from the
 marketplace, its reported version, its manifest and MCP configuration
-matching the candidate byte for byte, every file of its skills matching the
-candidate's, and its MCP server connected.
+matching the installed copy byte for byte, every file of its skills matching
+the copy's, and its MCP server connected.
 
 ### Codex CLI
 
 The installer adds `waldo` from Codex's personal marketplace by default.
 With a custom `WALDO_MARKETPLACE`, it registers that marketplace in Codex
 first so later sessions can find it. The plugin Codex installs must have the
-candidate's exact version, matching plugin and MCP manifest bytes, and the
-candidate's skill files. The proof turn runs `codex exec` in a read-only
+exact version being installed, with matching plugin and MCP manifest bytes and
+skill files. The proof turn runs `codex exec` in a read-only
 sandbox.
 
 ### Antigravity CLI
 
 The installer installs the plugin with `agy plugin install`, which copies it
 to `~/.gemini/config/plugins/waldo`, replacing an earlier copy. `agy plugin
-list` must then show the candidate's exact version enabled, and the installed
-manifest, MCP configuration and every skill file must match the candidate. The
+list` must then show the exact version being installed as enabled, and the
+manifest, MCP configuration and every skill file it holds must match. The
 proof turn runs `agy -p` with its terminal sandboxed, Waldo's `query` and
 `observe` tools allowed and `act` and `stop` denied; any other tool asks for
 approval, which a headless turn cannot obtain. The CLI saves every tool
@@ -174,14 +208,14 @@ as any Antigravity CLI session's images do.
 
 Set `WALDO_INSTALL_ROOT` to a disposable directory to rehearse an installation
 without touching your real one. A rehearsal installs into that tree, uses its
-own controller socket, leaves the canonical service and your agents'
+own controller socket, leaves your installed service and your agents'
 configuration alone, and removes its temporary controller on exit. The
 private socket is used only when `WALDO_SOCKET_PATH` is not already set: a
 value inherited from your environment is used as given, so unset it first if
 it names your live controller's socket.
 
 Each agent is proved without changing its real configuration. Claude Code
-runs as you and loads the candidate plugin for the proof turn only, with
+runs as you and loads the plugin being tried for the proof turn only, with
 `claude --plugin-dir`. The Codex CLI and the Antigravity CLI run with the
 rehearsal's own home directory (and, for Codex, its own Codex home), where
 the plugin is installed and proved; your existing login for each is linked

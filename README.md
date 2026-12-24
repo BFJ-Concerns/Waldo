@@ -65,7 +65,7 @@ desktops, no agent is tried, and the installer says so.
 
 To upgrade, pull the new changes, run `./install-local` again and start a new
 session in your agent. [Installing Waldo](docs/installation.md) describes each
-step, what happens when one fails, and rehearsal installs into a disposable
+step, what to do when one fails, and rehearsal installs into a disposable
 directory.
 
 ### Connecting another agent
@@ -112,9 +112,10 @@ Some work can only be done on your own desktop, such as finishing a document
 you have open there. The agent asks you before it looks at your desktop or
 does anything on it, unless your request already put the work there. It also
 asks before it uses your saved passwords or the accounts you are signed in to.
-You can say yes for this once or for good, and take either back.
+A yes lasts until you quit the app the agent runs in or tell the agent to
+stop, or you can allow it for good.
 [Giving an agent permission](docs/permission.md) says what each answer covers
-and how long it lasts.
+and how to take it back.
 
 A browser on the private desktop starts signed out of everything. A job that
 needs your logins, such as finding an order in your webmail, is done in your
@@ -124,9 +125,9 @@ finds it still signed in.
 
 On your own desktop, the agent can press buttons and fill in fields in a
 window without taking your keyboard focus, where the application describes
-those parts to assistive technology. Some applications describe nothing,
-browsers among them, and there the agent works from the picture with your
-pointer and keyboard. Choose a moment when you can leave the computer to it.
+those parts to assistive technology. Some applications leave that turned off,
+and there the agent works from the picture with your pointer and keyboard.
+Choose a moment when you can leave the computer to it.
 
 ### Taking back control
 
@@ -217,7 +218,8 @@ machine it starts a disposable Niri session for the tests that need a desktop.
 [Building and testing Waldo](docs/development.md) covers what it needs and the
 other tests, and
 [Conformance fixtures on a headless builder](docs/headless-conformance.md)
-covers trying Waldo against GTK, Qt, Electron and X11 applications. [`AGENTS.md`](AGENTS.md) describes the crates.
+covers trying Waldo against GTK, Qt, Electron and X11 applications.
+[`AGENTS.md`](AGENTS.md) describes the crates.
 
 ## Reporting problems
 

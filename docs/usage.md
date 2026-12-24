@@ -9,13 +9,47 @@ and the results they return. The [README](../README.md#usage) covers everyday
 use, and [Giving an agent permission](permission.md) covers what a person is
 asked and what each answer does.
 
+## Terms
+
+- An **observation** is what `observe` returns: a picture of an output, a
+  window or a region, how it maps onto the desktop and, where asked for, the
+  elements of one window. It has an identifier, and belongs to the controller
+  connection that asked for it.
+- A **batch** is the ordered list of actions in one `act`. They run one after
+  another, and the batch stops at the first that fails or cannot be confirmed.
+- **Grounding** is the observation a batch cites, the one it was planned from.
+  Waldo checks the desktop against it before it sends an action's input, and
+  refuses the action where what it depends on has changed.
+- A **receipt** says what became of one action: `executed`, `failed`,
+  `indeterminate` where it may have run, or `not_executed` where the batch
+  stopped before it. It says what was sent, not what the application did with
+  it.
+
+### The driving lease
+
+Each desktop has one driver at a time. The connection that drives it holds its
+driving lease, which the first `act` on the desktop takes. While it is held an
+`act` from any other connection is refused with `lease_held`; leases on
+different desktops are independent. Looking takes no lease: any connection can
+send Query and Observe.
+
+A lease ends when its holder sends `stop` or disconnects, when it is handed
+over, when the desktop ends, or when it lapses. It lapses after an idle
+interval, 30 seconds unless
+[`WALDO_LEASE_IDLE_TIMEOUT_SECONDS`](configuration.md#runtime-settings) sets
+another. The interval starts when the lease is taken or handed over, and
+restarts when a batch ends and at each request from the holder for that
+desktop, a Query or an Observe included. A running batch keeps its lease. When
+a lease ends, Waldo releases the keys and buttons held under it and puts back,
+where it can, a clipboard it had saved.
+
 ## MCP tools
 
 | Tool | Request | Result |
 | --- | --- | --- |
 | `query` | `include_windows`, optional `desktop` | One desktop's outputs, workspaces, focus, keyboard layout and lease state, with capabilities and the list of every desktop the controller serves |
 | `observe` | `source`, `include_accessibility`, optional `accessibility_window`, `continue_from` and `desktop` | An observation identifier, coordinates, an image and any available accessibility state; where requested accessibility state is missing or partial, `accessibility_limitation` says what and why (see [Accessibility limitations](#accessibility-limitations)) |
-| `act` | `observation_id`, ordered `actions`, `verification` predicates | Per-action receipts, the application outcome and, when available, a resulting observation. Verification runs once the actions finish: a frame-change or element predicate is judged on that resulting observation, a window predicate on a fresh inspection of the desktop's windows, and `process_exited` on whether the process still exists. An element predicate cited against an observation made without `include_accessibility`, or a frame comparison against another source, is refused before any action. An element predicate whose resulting observation has no accessibility state, because it was unavailable, is reported in `completion_error` as not measured; that comes once the batch has ended, however far it got, and the receipts say which actions ran. A Stop or a cancellation that comes before verification begins skips it; one that arrives while the predicates are being evaluated leaves their results, or their error, in a result whose `stop_reason` is `cancelled` |
+| `act` | `observation_id`, ordered [`actions`](#actions), [`verification`](#verification) predicates | A receipt for each action, the application outcome and, when available, a resulting observation |
 | `stop` | Empty object | Cancels the client's batch, withdraws each `act` sent before it that has not begun, answered `cancelled`, and releases its driving lease and any held input on every desktop it drives, and touches no desktop the client does not drive; `released_sessions` lists each driving session it ended with its `desktop_id`, and `cleanup_limitation` says what cleanup could not restore, such as a preserved clipboard |
 
 A fifth tool, `permission`, takes optional `live_desktop`, `accounts` and
@@ -78,6 +112,76 @@ Actions are tagged by `type`, for example:
 MCP `tools/list` gives each tool's input schema. `waldo schema` prints the
 complete versioned protocol schema without connecting to a controller, and is
 the authority on every action and predicate variant.
+
+### Actions
+
+Each action in a batch is an object with a `type`. `waldo schema` gives the
+exact fields of each.
+
+| `type` | Does |
+| --- | --- |
+| `pointer_move_absolute`, `pointer_move_relative` | Moves the pointer to a position, or by an offset |
+| `pointer_button` | Presses a pointer button, which stays held until released, or releases it |
+| `pointer_click` | Clicks at a position, once or several times |
+| `pointer_drag` | Drags from one position to another, moving steadily |
+| `pointer_path` | Sends the pointer to each of a list of points in turn |
+| `scroll` | Scrolls where the pointer is |
+| `key` | Presses one key, which stays held until released, or releases it |
+| `key_chord` | Presses several keys together and releases them |
+| `text` | Enters text in the field that has focus ([Text entry](#text-entry)) |
+| `accessibility` | Acts on one element: `invoke` one of its own actions, `set_text`, `set_value`, `focus` or `select` |
+| `clipboard_read` | Reads the clipboard as one type ([Clipboard reads](#clipboard-reads)) |
+| `clipboard_write`, `clipboard_write_offer` | Puts data on the clipboard, as one type or as several at once |
+| `clipboard_preserve` | Saves what the clipboard holds, as a guard named by the `preservation_id` in its receipt. A driving session has one guard at a time |
+| `clipboard_restore` | Puts back what a guard saved, and ends the guard |
+| `clipboard_keep` | Ends a guard and leaves the clipboard as it is |
+| `window` | Focuses, closes or resizes a window, or moves it to a workspace or an output |
+| `workspace` | Focuses a workspace, or moves it to an output |
+| `wait` | Waits until a [predicate](#verification) holds or its timeout passes |
+| `capture` | Makes the batch's result show another source |
+
+A guard still held when the lease ends is put back then, as
+[Clipboard paste](#clipboard-paste) describes.
+
+### Verification
+
+`verification` lists predicates for Act to check once the actions have
+finished. A `wait` takes one of the same predicates and checks it repeatedly
+until it holds or its timeout passes.
+
+| Predicate | Holds when | Checked in `verification` against |
+| --- | --- | --- |
+| `frame_changed` | the application's pixels differ from an earlier observation by more than a text caret | the resulting observation |
+| `element_exists` | the element is there | the resulting observation |
+| `element_state` | the element has, or lacks, the named state | the resulting observation |
+| `window_exists` | the window is open | a fresh look at the desktop's windows |
+| `focused_window` | the window has focus | a fresh look at the desktop's windows |
+| `process_exited` | the process has ended | the process itself |
+
+In a `wait`, `frame_changed` captures the source of the observation it names,
+and an element predicate reads the element afresh, so the batch may cite any
+observation.
+
+A request whose predicate could never be checked is refused before any action
+runs:
+
+- An element predicate in `verification` needs the cited observation to have
+  been made with `include_accessibility`, and is otherwise refused with
+  `invalid_request`. On a desktop with no accessibility backend one is refused
+  in either place, with `unsupported_capability`.
+- A `frame_changed` in `verification` has to name an observation of the source
+  the result will show, and is otherwise refused with `invalid_request`. In
+  either place it is refused with `stale_observation` where Waldo no longer
+  holds the observation, or no longer keeps its pixels, which only the
+  connection's eight newest observations have.
+
+An element predicate whose resulting observation has no accessibility state is
+reported in `completion_error` as not measured. That error comes once the
+batch has ended, however far it got, so the receipts say which actions ran.
+
+A Stop or a cancellation that comes before verification begins skips it. One
+that arrives while the predicates are being checked leaves their results, or
+their error, in a result whose `stop_reason` is `cancelled`.
 
 ### Other MCP clients
 
@@ -493,19 +597,61 @@ supports. The outcome is `inconclusive` for a batch that did not run to
 its end, whether stopped or failed; for one whose every action ran but
 whose result observation could not be captured or whose verification could
 not be evaluated; for one whose application frame was still changing when
-sampling ended, however it ended; and for one with an action that changes the screen (a
-pointer, key, text, accessibility, window or workspace action) where no two
-frames were compared. Otherwise the batch's condition decides: its
+sampling ended, however it ended; and for one with an action that changes the
+screen (a pointer, key, text, accessibility, window or workspace action) where
+no two frames were compared. Otherwise the batch's condition decides: its
 `verification` predicates, or, where it declares none, a final wait. The
 outcome is `completed` when every verification predicate held, or, with
 none declared, when the last action is a wait whose predicate held;
 `failed` when every verification predicate was false; and `inconclusive`
 when they disagreed, or when the batch has neither verification nor a
 final wait that held.
+
 Batches stop at a failed or unverifiable execution boundary. Earlier actions
 keep their effects. After a dispatch refusal, Act attempts one fresh observation
 and returns its receipts. An indeterminate receipt means an action may have
 executed.
+
+### Errors
+
+An error has a `code`, a `message` that gives the cause, and `retryable`, true
+where the cause can pass. Where it stands says what ran:
+
+- An error with no receipts means the whole request was refused and nothing
+  ran, with two exceptions after an `act`: a `backend_failure` whose message
+  says the action may have executed, and `internal`. After either, observe
+  first.
+- An error in a receipt belongs to the action that stopped the batch. The
+  actions before it ran, and those after it did not.
+- `completion_error` reports a problem once the actions had finished or
+  stopped: the closing observation could not be taken, or `verification` could
+  not be measured or was false.
+
+| Code | Means |
+| --- | --- |
+| `invalid_request` | The request is malformed or asks for something Waldo does not do, as the message says. Change it before sending it again |
+| `unsupported_capability` | The desktop, the source or the route cannot do this. Query's `limitation` gives the reason where a backend is the cause |
+| `permission_needed` | The request is about the live desktop and the person has not said yes ([Permission](#permission)) |
+| `unknown_desktop` | The controller serves no desktop by that identifier, as once a private desktop has ended |
+| `stale_observation` | Waldo does not hold an observation the request names, for this connection on that desktop, or no longer keeps the pixels a comparison needs |
+| `focus_changed` | The focused window is not the one the cited observation recorded, or focus left the field text was going to |
+| `geometry_changed` | The observed window or its output has moved, changed size or been transformed since |
+| `target_lost` | A window, workspace or output the request needs has gone, or a window named in `accessibility_window` is no longer on the workspace the output shows |
+| `stale_accessibility_target` | The element is no longer as the observation had it, or is in a window the batch may not act on ([Reading a window beside the focused one](#reading-a-window-beside-the-focused-one)) |
+| `lease_held` | Another connection drives the desktop, a lease on it is still being released, or a batch of the caller's own is still running |
+| `not_lease_owner` | A handover came from a connection that does not hold the lease, or a clipboard guard belongs to another driving session |
+| `wait_failed` | A `wait` reached its timeout before its predicate held |
+| `verification_failed` | In a receipt, Waldo asked the application for something and did not then see it done. In `completion_error`, a `verification` predicate was false |
+| `cancelled` | A Stop, a cancellation or the controller's shutdown ended it or withdrew it, or it repeats an `act` already answered |
+| `backend_failure` | Something Waldo drives the desktop through failed |
+| `incompatible_schema` | The client and the controller come from different builds ([Schema majors](#schema-majors)) |
+| `unknown_connection` | The request names a connection the controller does not have, as in a handover |
+| `internal` | Waldo itself failed |
+
+After `focus_changed`, `geometry_changed`, `target_lost` or
+`stale_observation`, observe again and plan the batch from the new
+observation. [When text entry refuses](#when-text-entry-refuses) says what the
+codes mean for text.
 
 ### A batch a Stop interrupts
 
@@ -791,34 +937,38 @@ characters; the receipt says why readback was unavailable.
 
 ### When text entry refuses
 
-The accessibility and clipboard-paste routes refuse text with `focus_changed`,
-entering nothing, when they see focus leave the field or its window after the
-action found it, and with `stale_accessibility_target` when they can no longer
-read whether the field has focus. An accessibility edit checks the window
-before reading the caret or selection and checks field focus after reading the
-offsets. A paste checks the field and window before replacing the clipboard.
-Once its text is on offer, Waldo reads the caret and selection and probes
-ownership of the offer. It checks the field and window before and after the
-final layout and keymap read. Before sending the chord, it checks for
-ownership loss the clipboard worker has already observed. A refusal after the
-text was on offer puts the earlier clipboard back where the clipboard still
-holds the paste's offer, and leaves another program's offer where one has
-taken it; a restoration that fails makes the receipt indeterminate. The
-keyboard typing for `automatic` checks the field it found in the same way.
-Every text route, the virtual-keyboard route included, and every key and key
-chord, refuses with `focus_changed` when the focused window is no longer the
-one the batch's cited observation recorded. For keyboard input it checks focus
-on both sides of the final layout and keymap read. The virtual-keyboard route,
-named in the action, makes no check of the field: it types into whatever has
-focus in that window. A Stop during the search for the focused element, or
-during those checks, ends the action with nothing entered. Where it comes
-after a paste's text was on offer, the receipt is indeterminate, because the
-clipboard has not been put back yet: Waldo restores it when the Stop ends the
-lease, as [Clipboard paste](#clipboard-paste) describes. Its code is
-`cancelled` where the Stop itself ended the action. Where a check had already
-refused the chord, the receipt keeps that refusal's code and adds the
-restoration's error to its message, which is then the only sign that no chord
-was sent; the batch's `stop_reason` is `cancelled` either way.
+A text action that is `failed` entered nothing. One that is `indeterminate`
+may have: read the field before sending the text again.
+
+| Code | Comes from | Means | Next |
+| --- | --- | --- | --- |
+| `focus_changed` | Every route | The focused window is not the one the cited observation recorded or, by a route that checks the field, focus left the field after the action found it | Observe, put focus where the text belongs and send it again |
+| `stale_accessibility_target` | `accessibility`, `clipboard_paste`, `automatic` | Waldo could no longer read whether the field had focus | The same |
+| `unsupported_capability` | Every route | The route cannot enter this text here: no editable field for `accessibility`, text beyond ASCII by that route, or a [keyboard refusal](#keyboard-refusals) | Use another route, or release the key the message names |
+| `backend_failure`, `failed` | Every route | Something Waldo works through failed, or another program took the clipboard before the paste chord. `retryable` says whether the same request can succeed | Send it again where `retryable` is true |
+| `backend_failure`, `indeterminate` | `clipboard_paste`, `automatic` | The paste could not be confirmed in the field, or the clipboard could not be put back | Read the field first |
+| `verification_failed`, `indeterminate` | `accessibility`, `automatic` | The text was sent and not seen in the field | Read the field first |
+| `cancelled` | Every route | A Stop ended the action. `failed` where nothing had been sent, `indeterminate` where something may have been | Observe before sending anything again |
+
+The `accessibility` and `clipboard_paste` routes check the field they found as
+well as its window, and so does `automatic`, whichever route it takes.
+`virtual_keyboard`, named in the action, checks the window alone and types
+into whatever has focus there.
+
+A paste can be refused after its text was on offer, and a clipboard watcher
+may then have a copy. Waldo puts the earlier clipboard back where the
+clipboard still holds the paste's offer, and leaves another program's offer
+where one has taken it. A restoration that fails makes the receipt
+indeterminate.
+
+A Stop that comes once a paste's text is on offer also leaves the receipt
+indeterminate, because the clipboard has not been put back yet: Waldo restores
+it when the Stop ends the lease, as [Clipboard paste](#clipboard-paste)
+describes. Its code is `cancelled` where the Stop itself ended the action.
+Where a check had already refused the chord, the receipt keeps that refusal's
+code and adds the restoration's error to its message, which is then the only
+sign that no chord was sent. The batch's `stop_reason` is `cancelled` either
+way.
 
 ### Keyboard refusals
 
@@ -949,9 +1099,9 @@ reports which backends are available and, for each unavailable one, its
   exits without ending them, a separate supervisor for each desktop stops
   its processes and removes its runtime directory, the home directory
   launched applications used included.
-- On each desktop, operation is single-driver: one connection holds a
-  desktop's driving lease. Pointer and keyboard input, a paste's chord
-  included, land on that desktop's foreground. `clipboard_read`,
+- Each desktop has one driver at a time
+  ([The driving lease](#the-driving-lease)). Pointer and keyboard input, a
+  paste's chord included, land on that desktop's foreground. `clipboard_read`,
   `clipboard_write` and `clipboard_write_offer` act on the desktop's
   selection, which any program on the desktop can read, whichever window
   has focus. Window and workspace operations can target an unfocused

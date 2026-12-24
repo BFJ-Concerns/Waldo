@@ -10,15 +10,16 @@ keyboard layout is found, and the settings `./install-local` reads.
 ## Runtime settings
 
 Waldo's binaries read their settings from
-`${XDG_CONFIG_HOME:-$HOME/.config}/waldo/settings`, one `NAME=VALUE` per line.
-As the XDG base directory specification requires, a relative or empty
-`XDG_CONFIG_HOME` is ignored, and when neither it nor `HOME` is an absolute
-path no settings file is read:
+`${XDG_CONFIG_HOME:-$HOME/.config}/waldo/settings`, one `NAME=VALUE` per line:
 
 ```sh
 # Paste with Ctrl+Shift+V, as terminals expect
 WALDO_CLIPBOARD_PASTE_CHORD=ctrl+shift+v
 ```
+
+As the XDG base directory specification requires, a relative or empty
+`XDG_CONFIG_HOME` is ignored. When neither it nor `HOME` is an absolute path,
+no settings file is read.
 
 Blank lines and lines starting with `#` are ignored, values are not quoted,
 and a name that is not a setting is an error. A setting can also come from
@@ -30,7 +31,7 @@ launched. Restart `waldod` after changing a value it reads.
 | Setting | Default | Effect |
 | --- | --- | --- |
 | `WALDO_SOCKET_PATH` | `$XDG_RUNTIME_DIR/waldo/controller.sock` | The private controller socket `waldod` serves and both clients connect to. An absolute path; a relative one is refused, and a relative `XDG_RUNTIME_DIR` counts as unset. |
-| `WALDO_LEASE_IDLE_TIMEOUT_SECONDS` | `30` | Idle seconds before a desktop's driving lease lapses and Waldo releases its held input. The interval starts at acquisition or handover and restarts when a batch ends or Waldo handles a request from the holder for that desktop, including Query or Observe. The timeout takes a whole number of seconds, at least 1. |
+| `WALDO_LEASE_IDLE_TIMEOUT_SECONDS` | `30` | How many seconds an agent may be idle on a desktop before Waldo lets go of the keys and buttons it holds there and another agent can take over. [The driving lease](usage.md#the-driving-lease) says what counts as idle. A whole number of seconds, at least 1. |
 | `WALDO_CLIPBOARD_PASTE_CHORD` | `ctrl+v` | Clipboard-paste key names separated by `+`; whitespace around each name is trimmed and empty names are refused at start-up. Key names use the virtual keyboard vocabulary and are checked against the active layout at paste time; an unavailable key fails without a default-chord fallback. |
 | `WALDO_MODEL_IMAGE_MAX_EDGE` | `2048` | Maximum longest edge in pixels for MCP images. A positive whole number; smaller images are delivered unscaled. Restart the MCP process after changing it. |
 | `WALDO_MODEL_IMAGE_FORMAT` | `webp` | Format of MCP images: `webp`, or `png` for a client or model that cannot read WebP. PNGs are several times larger. Restart the MCP process after changing it. |
@@ -60,38 +61,23 @@ environment (`XKB_DEFAULT_LAYOUT`, and optionally `XKB_DEFAULT_VARIANT`,
 `waldod`'s environment; with neither, Query reports the keyboard route
 unavailable and says why.
 
-A keymap the compositor sends that xkbcommon cannot compile is not replaced
-by the XKB environment. Keys, typed text and a paste's chord are refused
-with `unsupported_capability`, saying the compositor's keymap cannot be
-used, until the compositor sends a keymap that compiles; sending the
-request again does not help, and a keyboard configuration the compositor
-can describe does. Where the active layout or the keymap changes between
-Waldo planning the keys and sending them, the action is refused with a
-retryable `backend_failure` and none of its keys are sent: send it again
-and it is planned on the layout then active. Where the keymap that
-replaced the planned one is one Waldo cannot use, the refusal is the
-`unsupported_capability` above instead, and sending the action again
-meets it for as long as that keymap stays. Taking up a replacement
-keymap releases keys that earlier actions were holding, so a retry that
-depended on a held key presses it again. Where the compositor's active layout is
-not one of the keymap's layouts, the action is refused before any keys are
-planned, also with a retryable `backend_failure`; the refusal lasts until
-the active layout and the keymap agree, so sending the action again can
-meet it again.
+A keymap the compositor sends that xkbcommon cannot compile is not replaced by
+the XKB environment. [Keyboard refusals](usage.md#keyboard-refusals) says what
+happens then, and when the layout changes while Waldo is typing.
 
 Waldo presses the dead key and then the base key; the character arrives
 only where the receiving application composes dead keys, which not every
 application does. The clipboard-paste route offers the string itself, so
-characters the layout cannot type arrive as they are. [Text entry](usage.md#text-entry)
-describes how the automatic route chooses between accessibility, paste and
+characters the layout cannot type arrive as they are.
+[Text entry](usage.md#text-entry) describes how the automatic route chooses between accessibility, paste and
 typing, and when each refuses.
 
 ## Installer settings
 
 Installer settings are read from the environment of the `./install-local`
 invocation only. The installer passes an explicit Cargo install root: the
-canonical default is `CARGO_INSTALL_ROOT`, then `CARGO_HOME`, then `~/.cargo`
-(the usual Cargo location); Cargo's `install.root` configuration is not used.
+default for a normal installation is `CARGO_INSTALL_ROOT`, then `CARGO_HOME`,
+then `~/.cargo` (the usual Cargo location); Cargo's `install.root` configuration is not used.
 Binaries land in `<root>/bin`, and that directory supplies the service and
 proof clients regardless of the caller's `PATH`.
 
@@ -109,14 +95,14 @@ beneath `WALDO_RUNTIME_DIR`.
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `WALDO_INSTALL_ROOT` | unset | Names a disposable installation tree for a rehearsal install that leaves the canonical service alone. In a rehearsal, the Cargo install root, plugin home, Codex marketplace manifest, service file, profile file and Codex home default beneath it; the other settings keep the defaults their rows give. |
+| `WALDO_INSTALL_ROOT` | unset | Names a disposable installation tree for a rehearsal install that leaves your installed service alone. In a rehearsal, the Cargo install root, plugin home, Codex marketplace manifest, service file, environment file and Codex home default beneath it; the other settings keep the defaults their rows give. |
 | `WALDO_CARGO_INSTALL_ROOT` | `${CARGO_INSTALL_ROOT:-${CARGO_HOME:-~/.cargo}}` | Cargo install root; binaries land in `<root>/bin`. Rehearsal default: `<install root>/cargo`. Relative paths are resolved from the invocation directory. |
 | `WALDO_MARKETPLACE_NAME` | `waldo` | Name given to a marketplace manifest the installer creates. New and existing marketplace names must match `^[A-Za-z0-9_-]+$`. An existing manifest keeps its own name and owner, and the plugin is registered under that name. If Claude Code already uses the name at a different root, choose that root's plugin directory, or set a new plugin parent and unused marketplace name. |
 | `WALDO_MARKETPLACE_OWNER` | your login name | Owner name given to a marketplace manifest the installer creates. |
 | `WALDO_PLUGIN_HOME` | `${XDG_DATA_HOME:-~/.local/share}/waldo/plugins/waldo` | Where the plugin source is copied for the agents' marketplaces. Each install replaces the directory's contents, so it must be absent, empty or an earlier Waldo plugin copy, and outside the checkout. Its parent directory is the Claude Code marketplace, whose manifest `<parent>/.claude-plugin/marketplace.json` keeps any other plugins it lists. |
 | `WALDO_MARKETPLACE` | `~/.agents/plugins/marketplace.json` | The Codex marketplace manifest. For a custom marketplace, use `<marketplace root>/.agents/plugins/marketplace.json`. The installer registers the root with Codex. If the plugin directory lives outside the root, the marketplace uses a link beneath it. Other plugin entries are kept. |
 | `WALDO_SERVICE_FILE` | `$XDG_CONFIG_HOME/systemd/user/waldod.service` where `XDG_CONFIG_HOME` is an absolute path, else `~/.config/systemd/user/waldod.service` | Where the user service file is written. Use the name `waldod.service`. If the user manager already loads a writable unit from a different path, use that path. For a read-only unit, choose a writable path earlier in the user manager's search order (`systemctl --user show -p UnitPath`). If the user manager reports a mask, run `systemctl --user unmask waldod.service` before retrying. If only the configured file resolves to `/dev/null`, choose a writable, unmasked path. When no unit already takes precedence, systemd can link the configured file into its search path. The file must be accessible whenever the user manager starts. |
-| `WALDO_PROFILE_FILE` | `${XDG_STATE_HOME:-~/.local/state}/waldo/environment.json` | Where the recorded installation environment is written. |
+| `WALDO_PROFILE_FILE` | `${XDG_STATE_HOME:-~/.local/state}/waldo/environment.json` | Where the installer writes the [environment file](installation.md), its record of the installation. |
 | `WALDO_CODEX_HOME` | `<install root>/codex` | Rehearsal installs with `codex` present only: the Codex home the plugin is installed and proved in. |
 | `WALDO_CODEX_AUTH_SOURCE` | `${CODEX_HOME:-~/.codex}/auth.json` | Rehearsal installs with `codex` present only: the existing Codex login linked into that home. |
 | `WALDO_ANTIGRAVITY_AUTH_SOURCE` | `~/.gemini/antigravity-cli/antigravity-oauth-token` | Rehearsal installs with `agy` present only: the existing Antigravity CLI login linked into `<install root>/home/.gemini/antigravity-cli`. The plugin is installed and proved under that home, in `<install root>/home/.gemini/config/plugins/waldo`. |
