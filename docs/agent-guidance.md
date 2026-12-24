@@ -55,8 +55,10 @@ agent needs it.
   it ends with the server. So where one the agent had earlier in the
   conversation, a request it had recorded included, no longer stands, the
   agent has the operator asked again and does not record it again itself. A
-  server that restarted within the app costs one more question. A yes for good
-  survives a restart, so one that no longer stands has been taken back.
+  new request that puts work on the live desktop is a new yes; being told to
+  carry on, as in a resumed conversation, is not. A server that restarted
+  within the app costs one more question. A yes for good survives a restart,
+  so one that no longer stands has been taken back.
 - **When permission is refused.** `permission_needed` means that nothing was
   looked at or done, and its message says which case it is. Where the operator
   said no, or the question was closed unanswered, the agent leaves the live
