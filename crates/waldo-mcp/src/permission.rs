@@ -193,3 +193,27 @@ impl Permissions {
 fn unreadable(error: &io::Error) -> String {
     format!("Waldo could not read whether the person gave permission for good: {error}.")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::PermissionRequest;
+    use crate::guidance::SKILL_FILES;
+
+    #[test]
+    fn every_permission_example_in_the_skill_is_one_the_tool_takes() {
+        for (path, text) in SKILL_FILES {
+            for span in text.split('`') {
+                // A fenced block's text follows its language.
+                let span = span.strip_prefix("json").unwrap_or(span).trim();
+                let shows_a_request = span.starts_with('{')
+                    && (span.contains("\"live_desktop\"") || span.contains("\"accounts\""))
+                    && !span.contains("\"type\"");
+                if shows_a_request
+                    && let Err(error) = serde_json::from_str::<PermissionRequest>(span)
+                {
+                    panic!("{path}: {error}: {span}");
+                }
+            }
+        }
+    }
+}
