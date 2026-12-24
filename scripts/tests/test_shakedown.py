@@ -536,6 +536,20 @@ class DisposableDesktopTest(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         return done.stdout
 
+    def test_the_controllers_are_given_no_session_bus_of_whoever_runs_them(self):
+        runtime = os.environ["XDG_RUNTIME_DIR"]
+        pids = [line.split() for line in (self.root / "pids").read_text().splitlines()]
+        for pid, name in pids:
+            if name == "recorder":
+                continue  # It asks the systemd user manager only.
+            variables = Path(f"/proc/{pid}/environ").read_bytes().decode().split("\0")
+            bus = next((variable.partition("=")[2] for variable in variables
+                        if variable.startswith("DBUS_SESSION_BUS_ADDRESS=")), "")
+            # Without an address of its own, Waldo takes the bus in the runtime directory.
+            self.assertTrue(bus.startswith("unix:path="), (name, bus))
+            self.assertNotIn(bus.partition(",")[0], (
+                f"unix:path={runtime}/bus", os.environ.get("DBUS_SESSION_BUS_ADDRESS")), name)
+
     def test_a_program_launched_through_the_recorder_ends_with_its_desktop(self):
         desktop = json.loads(self.waldo("--desktop", "private", "query"))["result"]["desktop_id"]
         program = subprocess.Popen(

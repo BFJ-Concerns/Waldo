@@ -14,10 +14,9 @@ Judging what the agent did and said is left to whoever reads the records.
 None of them works on the desktop, in the browser profile or through the
 installed Waldo of whoever runs them. The agent is kept off their session bus,
 except that the Antigravity CLI reads its login through it where the login is
-in the keyring. The tools themselves are not. The controller that keeps the
-disposable desktop connects to the accessibility service there as it starts,
-and it and the request recorder ask the systemd user manager there to keep the
-desktop's programs together. Each tool's `--help` lists its options and
+in the keyring. The controllers are given no session bus but the disposable
+desktop's. Both, and the request recorder, ask the systemd user manager of
+whoever runs them to keep each desktop's programs together. Each tool's `--help` lists its options and
 everything its record holds.
 
 ## What they need
