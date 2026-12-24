@@ -18,7 +18,9 @@ by a pointer position. Waldo acts only on what is visible, and the list is
 no evidence of that: it holds elements that are scrolled out of view or
 covered by something else as well as those the frame shows. An action by
 handle reaches such an element and is not refused, so an `executed` receipt
-is no sign that the element was visible.
+is no sign that the element was visible. The one element you may act on
+without seeing it is an option of a drop-down: `select` it where the frame
+shows the drop-down itself, open or closed.
 
 `bounds` is a rectangle in logical desktop coordinates, the space pointer
 positions are given in, so a point inside it is used as it stands, with no
@@ -76,6 +78,65 @@ window that has it now, whichever window's elements were read. A dialog that
 is a window of its own is not in the list: observe again with that window
 named. `focus.element` is there only where the window read is the one with
 focus.
+
+## Browsers, Electron and Qt
+
+A web page, or an application built on Electron or Qt, is worked by its
+elements like any other window, but lists them only while accessibility is
+turned on for its desktop. Your private desktop has it on from the start. On
+the live desktop it is on only where the operator has turned it on. Where it
+is off, the limitation says that no accessible application was shown to be
+the window's own. Leave the setting to them: it is saved with their desktop's
+settings, so it outlasts the task, and it slows large pages. Work in the
+window from the frame, and tell them once that they can let you work there
+without taking their focus, by turning accessibility on as
+<https://github.com/BFJ-Concerns/Waldo/blob/main/docs/usage.md#turning-accessibility-on-for-your-own-desktop>
+says.
+
+### Choosing an option
+
+Choose an option in a list or a drop-down with `select`, not by invoking the
+option's own action: in Chromium, which Chrome, Brave and Electron are built
+on, invoking an option that is already chosen clears it, and `select` leaves
+it chosen.
+
+An option missing from the list may be in a closed drop-down. Firefox lists a
+drop-down's options only while it is open, and then only those in view.
+Chromium lists them while it is closed, but on a full page can leave them out
+until the drop-down has focus. For both, invoke the drop-down's `open`
+action, and take the option's handle from an observation made after it.
+
+In a list that takes several choices, `select` adds to what is chosen in
+Chromium and replaces it in Firefox.
+
+`select` is `executed` once the option shows as chosen, or has left the
+screen with the menu it was in. Where Waldo sees neither within a second, it
+is `indeterminate` with `verification_failed`, as with a list that a page
+draws itself and does not mark the choice in. The choice may have been made
+all the same, so look at the page before you try again.
+
+### Entering text in a page
+
+`set_text` fills a field in a Firefox page. For a field in a Chromium or
+Electron page it is refused `unsupported_capability`, with nothing sent.
+There, focus the window and then the field, and use a text action, replacing
+what the field holds as `references/text-entry.md` says for a field without
+a handle. On the live desktop this takes the operator's focus, so do only the
+typing that way and the rest of the page by its elements.
+
+### What the list holds
+
+The list holds at most 256 elements, and a page can have many more. Those
+with `showing` among their `states` are read first. An element without it is
+hidden, as in a background tab or a closed menu, except that Chromium leaves
+it off a drop-down's options even while the drop-down is open.
+
+- Where the limitation says that some that are showing were left out, those
+  you can act on were kept before those that only hold text. Read the page's
+  text from the image, since the list has gaps in it.
+- Where it says that the window's page lists no elements, the page is empty
+  or the browser had not finished listing it. Observe again if the image
+  shows a page.
 
 ## Elements with no bounds
 
@@ -145,7 +206,9 @@ they are now read. Where the limitation returns, under the first two causes
 from the start, and where Niri does not report the window's process, there
 are no handles to act on: focus the window, work in it from the frame, with
 pointer and keyboard input, and verify with `frame_changed` or a window
-predicate.
+predicate. Where the window is a browser's, or an Electron or Qt
+application's, on the live desktop, *Browsers, Electron and Qt* says what to
+tell the operator.
 
 ## Element predicates
 
