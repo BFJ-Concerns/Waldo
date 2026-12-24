@@ -38,8 +38,18 @@ pub struct PrivacyScan {
 
 /// Publishes `value` as owner-only JSON at `path` atomically: written to
 /// a private temporary file beside it, synced, then renamed into place, so
-/// a reader sees the old contents or the new, never part of either.
+/// a reader sees the old contents or the new, never part of either. A
+/// symbolic link at `path` is refused rather than replaced.
 pub fn publish_private_json(path: &Path, value: &impl Serialize) -> Result<(), PrivateRootError> {
+    if path
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.file_type().is_symlink())
+    {
+        return Err(PrivateRootError(format!(
+            "refusing to replace symbolic link {}",
+            path.display()
+        )));
+    }
     let mut bytes = serde_json::to_vec_pretty(value)
         .map_err(|error| PrivateRootError(format!("failed to serialise evidence: {error}")))?;
     bytes.push(b'\n');
@@ -129,6 +139,12 @@ impl PrivateRoot {
     }
 
     pub fn create_scratch(prefix: &str) -> Result<Self, PrivateRootError> {
+        Self::create_scratch_in(&std::env::temp_dir(), prefix)
+    }
+
+    /// Creates a scratch root under `base`, for a caller that needs its path
+    /// kept short or on a particular filesystem.
+    pub fn create_scratch_in(base: &Path, prefix: &str) -> Result<Self, PrivateRootError> {
         validate_component("scratch prefix", prefix)?;
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -137,8 +153,7 @@ impl PrivateRoot {
             })?
             .as_nanos();
         for attempt in 0..100_u32 {
-            let path = std::env::temp_dir()
-                .join(format!("{prefix}-{}-{nonce}-{attempt}", std::process::id()));
+            let path = base.join(format!("{prefix}-{}-{nonce}-{attempt}", std::process::id()));
             match fs::create_dir(&path) {
                 Ok(()) => {
                     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).map_err(
@@ -190,15 +205,6 @@ impl PrivateRoot {
         value: &impl Serialize,
     ) -> Result<PathBuf, PrivateRootError> {
         let path = self.resolve(relative.as_ref())?;
-        if path
-            .symlink_metadata()
-            .is_ok_and(|metadata| metadata.file_type().is_symlink())
-        {
-            return Err(PrivateRootError(format!(
-                "refusing to replace symbolic link {}",
-                path.display()
-            )));
-        }
         let parent = path
             .parent()
             .ok_or_else(|| PrivateRootError(format!("{} has no parent", path.display())))?;

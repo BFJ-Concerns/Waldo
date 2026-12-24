@@ -31,10 +31,10 @@ use crate::{
         observe_targets, point, receipts_executed_in_order, wait_for_fixture_state,
     },
     outside_in::{
-        ChildGuard, RuntimeHarness, accessibility_action, focus_niri_window,
-        observe_window_with_accessibility, parse_observation, tool_succeeded,
-        write_redacted_response,
+        RuntimeHarness, accessibility_action, focus_niri_window, observe_window_with_accessibility,
+        parse_observation, stop_after_failure, tool_succeeded, write_redacted_response,
     },
+    owned_process::ChildGuard,
     toolkit_fixtures::{FixtureSpec, SPECS},
     toolkit_preflight::ToolkitPreflight,
 };
@@ -66,6 +66,20 @@ pub(crate) struct MixedApplicationTask {
     /// installed MCP binding, not an agent.
     driver: &'static str,
     steps: Vec<StepRecord>,
+}
+
+#[cfg(test)]
+impl MixedApplicationTask {
+    /// A task that ended so, with no steps to show.
+    pub(crate) fn of_outcome(outcome: CampaignOutcome) -> Self {
+        Self {
+            outcome,
+            reason: None,
+            unavailable_fixtures: Vec::new(),
+            driver: DRIVER,
+            steps: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -323,9 +337,10 @@ pub(crate) fn run(
     let mut steps = Vec::new();
     let result = launch_all(options, harness, &mut fixtures)
         .and_then(|()| run_steps(harness, &fixtures, &mut steps));
+    let result = stop_after_failure(result, &mut harness.mcp);
     let mut removed = true;
     for fixture in &mut fixtures {
-        let pid = fixture.child.0.id();
+        let pid = fixture.child.child.id();
         removed &= fixture.child.terminate_checked().is_ok()
             && !Path::new("/proc").join(pid.to_string()).exists();
         harness.evidence().write_json(
@@ -1014,37 +1029,48 @@ mod tests {
 
     #[test]
     fn a_successful_act_with_no_usable_image_fails_and_its_reply_is_linked() {
-        use super::{DIRECTORY, DRIVER, MixedApplicationTask, cell};
+        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+
+        use super::{DIRECTORY, MixedApplicationTask, cell};
 
         let root = PrivateRoot::create_scratch("mixed-unusable-image").unwrap();
         root.create_directory(DIRECTORY).unwrap();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(2, 1)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        // Everything but the image is as it should be.
         let mut response = acted_response(2);
-        response["result"]["structuredContent"]["result"]["observation"] = json!({"id": 2});
-        let task = MixedApplicationTask {
-            outcome: CampaignOutcome::Failed,
-            reason: None,
-            unavailable_fixtures: Vec::new(),
-            driver: DRIVER,
-            steps: Vec::new(),
-        };
-        let mut cell = cell(&task, Vec::new());
-        for (label, content) in [
-            ("missing", json!([])),
-            ("corrupt", json!([{"type": "image", "data": "YWJj"}])),
-        ] {
+        response["result"]["structuredContent"]["result"]["observation"] = json!({
+            "id": 2, "source": {"type": "output", "output_id": "TEST-1"}, "accessibility": [],
+            "coordinates": {
+                "source_pixels": {"width": 2, "height": 1},
+                "model_image_pixels": {"width": 2, "height": 1},
+                "logical_bounds": {"origin": {"x": 0.0, "y": 0.0}, "width": 2.0, "height": 1.0}
+            }
+        });
+        let image = |data: &str| json!([{"type": "image", "mimeType": "image/png", "data": data}]);
+        response["result"]["content"] = image(&BASE64.encode(png.into_inner()));
+        retain_act_response(root.path(), "usable", &response).unwrap();
+
+        for (label, content) in [("missing", json!([])), ("corrupt", image("YWJj"))] {
             response["result"]["content"] = content;
             assert!(retain_act_response(root.path(), label, &response).is_err());
         }
-        crate::final_campaign::link_failed_cell_replies(
+        let mut task = MixedApplicationTask::of_outcome(CampaignOutcome::Failed);
+        task.reason = Some("the image was unusable".to_owned());
+        let coverage = crate::final_campaign::finish_coverage(
             root.path(),
-            std::slice::from_mut(&mut cell),
+            vec![cell(&task, Vec::new())],
+            waldo_protocol::SCHEMA_MAJOR_VERSION,
         )
         .unwrap();
         assert_eq!(
-            cell.evidence,
+            coverage.cells[0].evidence,
             [
                 "mixed-application/corrupt-response.json",
-                "mixed-application/missing-response.json"
+                "mixed-application/missing-response.json",
+                "mixed-application/usable-response.json"
             ]
         );
     }

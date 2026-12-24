@@ -599,6 +599,18 @@ impl ClipboardExecutor {
         Ok(ActionRoute::Clipboard.into())
     }
 
+    /// Whether the clipboard's contents are still served by the offer this
+    /// executor published last. False once another owner has replaced it, the
+    /// compositor has gone or nothing was published.
+    pub fn is_serving(&self) -> bool {
+        self.preservation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .publication
+            .as_ref()
+            .is_some_and(stable_offer::Publication::is_serving)
+    }
+
     /// Restores a temporary-paste snapshot and retains it after uncertain failure.
     pub fn restore_temporary(&self, snapshot: ClipboardSnapshot) -> Result<(), ProtocolError> {
         match Self::restore_snapshot(&snapshot) {
@@ -1155,7 +1167,12 @@ mod tests {
             .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
             .unwrap();
         let token = authority.cancellation().clone();
-        super::stable_offer::ON_FULL_QUEUE.set(Some(Box::new(move || token.cancel())));
+        let retries = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = retries.clone();
+        super::stable_offer::ON_FULL_QUEUE.set(Some(Box::new(move || {
+            counted.set(counted.get() + 1);
+            token.cancel();
+        })));
 
         let result = executor.execute(
             &Action::ClipboardRead {
@@ -1174,6 +1191,8 @@ mod tests {
             ),
             "{result:?}"
         );
+        // A wait that went on to its deadline would also end cancelled.
+        assert_eq!(retries.get(), 1, "the wait went on after the Stop");
     }
 
     #[test]

@@ -52,7 +52,7 @@ class Container(unittest.TestCase):
 
     def test_options_after_the_separator_reach_the_campaign(self):
         options = tool.parse_options(["out", "--", "--skip-legacy", "--seed", "7"])
-        command = tool.campaign_command(Path("/out/e"), options.campaign_args)
+        command = tool.campaign_command(Path("/out/e"), Path("/home/e"), options.campaign_args)
         self.assertEqual(command[-3:], ["--skip-legacy", "--seed", "7"])
         self.assertEqual(command[2:5],
                          [str(tool.REPOSITORY / "target/debug/waldo-verification"),
@@ -71,7 +71,7 @@ class Build(unittest.TestCase):
         for command in tool.BUILD_COMMANDS:
             index = command.index("--target-dir")
             self.assertEqual(command[index + 1], str(tool.TARGET))
-        self.assertTrue(tool.campaign_command(Path("/e"), [])[0].startswith(str(tool.TARGET)))
+        self.assertTrue(tool.campaign_command(Path("/e"), Path("/e"), [])[0].startswith(str(tool.TARGET)))
 
     def test_every_binary_the_campaign_runs_is_built(self):
         packages = {command[index + 1] for command in tool.BUILD_COMMANDS
@@ -137,6 +137,9 @@ class Launch(unittest.TestCase):
         self.assertEqual(commands[:2], list(tool.BUILD_COMMANDS))
         campaign = next(command for command in commands if "final-campaign" in command)
         self.assertIn("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus", campaign)
+        # The verdict names the directory the caller will find, not the mount.
+        reported = campaign[campaign.index("--reported-evidence-directory") + 1]
+        self.assertEqual(reported, str(evidence))
         self.assertEqual(commands[-1][:3], ["docker", "rm", "--force"])
 
 

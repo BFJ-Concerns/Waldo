@@ -6,14 +6,14 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "Where one desktop's Wayland, Niri and D-Bus services are reached."
+description = "Where one desktop's Wayland, Niri and D-Bus services are reached, and the waits on them."
 
 [lib]
 path = "src/lib.rs"
 
 [features]
 # A compositor tests script by hand, for clients' set-up waits.
-scripted-compositor = []
+scripted-compositor = ["nix/uio"]
 
 [dependencies]
 nix.workspace = true

@@ -225,7 +225,14 @@ impl PointerState {
         let prepared = PreparedAction::from_action(action, endpoints)
             .map_err(ActionExecutionFailure::not_executed)?;
         cancelled_before_dispatch(cancellation)?;
+        self.dispatch(prepared, cancellation)
+    }
 
+    fn dispatch(
+        &mut self,
+        prepared: PreparedAction,
+        cancellation: &ExecutionToken,
+    ) -> Result<(), ActionExecutionFailure> {
         match prepared {
             PreparedAction::MoveAbsolute(point) => self.send_absolute(&point)?,
             PreparedAction::MoveRelative { x, y } => {
@@ -880,9 +887,21 @@ fn cancelled() -> ProtocolError {
 
 #[cfg(test)]
 mod tests {
-    use super::{DesktopEndpoints, DesktopGeometry, PreparedPoint, button_code};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    use waldo_action::ActionExecutor;
+    use waldo_endpoints::scripted_compositor::{Request, ScriptedCompositor};
+
+    use super::{DesktopEndpoints, DesktopGeometry, PreparedAction, PreparedPoint, button_code};
     use waldo_protocol::{
-        LogicalPoint, LogicalRect, OutputId, OutputState, OutputTransform, PointerButton,
+        Action, InputState, LogicalPoint, LogicalRect, OutputId, OutputState, OutputTransform,
+        PointerButton,
     };
 
     #[test]
@@ -914,12 +933,13 @@ mod tests {
 
     /// Answers the pointer's first round trip with a manager and one
     /// output, at `answer_at`, and then its output names where
-    /// `name_outputs` is set.
+    /// `name_outputs` is set. Returns the client's registry object and,
+    /// where the outputs were named, its manager's.
     fn answer_setup(
         compositor: &mut waldo_endpoints::scripted_compositor::ScriptedCompositor,
         name_outputs: bool,
         answer_at: std::time::Instant,
-    ) {
+    ) -> (u32, Option<u32>) {
         use std::time::Instant;
         use waldo_endpoints::scripted_compositor::push_string;
 
@@ -931,14 +951,246 @@ mod tests {
         compositor.global(id, 2, "wl_output", 4).unwrap();
         std::thread::sleep(answer_at.saturating_duration_since(Instant::now()));
         compositor.done(&registry).unwrap();
+        let mut manager = None;
         if name_outputs {
             let bound = compositor.read_until_sync().unwrap();
+            manager = bound.bound("zwlr_virtual_pointer_manager_v1");
             for output in bound.all_bound("wl_output") {
                 let mut name = Vec::new();
                 push_string(&mut name, "WL-1");
                 compositor.event(output, 4, &name).unwrap();
             }
             compositor.done(&bound).unwrap();
+        }
+        (id, manager)
+    }
+
+    /// `zwlr_virtual_pointer_v1` requests.
+    const MOTION: u16 = 0;
+    const MOTION_ABSOLUTE: u16 = 1;
+    const BUTTON: u16 = 2;
+
+    /// An executor whose pointer is bound to the output WL-1 of a compositor
+    /// that records what it is sent.
+    struct RecordedPointer {
+        executor: super::VirtualPointerExecutor,
+        compositor: ScriptedCompositor,
+        registry: u32,
+        answering: Arc<AtomicBool>,
+        recorder: std::thread::JoinHandle<Vec<Request>>,
+        controller: waldo_controller::Controller,
+        token: super::ExecutionToken,
+    }
+
+    impl RecordedPointer {
+        fn holding_primary() -> Self {
+            let (connection, mut compositor) =
+                ScriptedCompositor::pair(Duration::from_secs(30)).unwrap();
+            let sender = compositor.try_clone().unwrap();
+            let answering = Arc::new(AtomicBool::new(true));
+            let still_answering = Arc::clone(&answering);
+            let (registry_tx, registry_rx) = std::sync::mpsc::channel();
+            let recorder = std::thread::spawn(move || {
+                let (registry, manager) = answer_setup(&mut compositor, true, Instant::now());
+                registry_tx.send(registry).unwrap();
+                let mut sent = Vec::new();
+                // The client closing its end ends the record.
+                while let Ok(request) = compositor.read_request() {
+                    if request.object == 1 && request.opcode == 0 {
+                        if still_answering.load(Ordering::SeqCst) {
+                            compositor
+                                .event(request.word(0), 0, &0u32.to_ne_bytes())
+                                .unwrap();
+                        }
+                    } else if Some(request.object) != manager {
+                        sent.push(request);
+                    }
+                }
+                sent
+            });
+            let state = super::PointerState::connect_on(
+                connection,
+                Instant::now() + Duration::from_secs(30),
+            )
+            .unwrap();
+            let mut controller = waldo_controller::Controller::new(Duration::from_secs(30));
+            let owner = controller.connect();
+            let token = controller
+                .begin_execution(controller.live_desktop(), owner, Duration::ZERO)
+                .unwrap()
+                .cancellation()
+                .clone();
+            let pointer = Self {
+                // Nothing listens here, so a new device cannot be opened.
+                executor: super::VirtualPointerExecutor {
+                    endpoints: DesktopEndpoints::new(
+                        "/nonexistent/waldo-pointer-test/wayland-0".into(),
+                        "/nonexistent/waldo-pointer-test/niri.sock".into(),
+                        String::new(),
+                    ),
+                    state: std::sync::Mutex::new(Some(state)),
+                },
+                compositor: sender,
+                registry: registry_rx.recv().unwrap(),
+                answering,
+                recorder,
+                controller,
+                token,
+            };
+            pointer
+                .dispatch(PreparedAction::MoveAbsolute(point_on("WL-1", 10)))
+                .unwrap();
+            pointer
+                .execute(&primary(InputState::Pressed))
+                .expect("press the primary button");
+            pointer
+        }
+
+        fn execute(&self, action: &Action) -> Result<(), super::ActionExecutionFailure> {
+            self.executor.execute(action, &self.token).map(drop)
+        }
+
+        /// Dispatches an action already prepared, which leaves Niri's
+        /// geometry out of it.
+        fn dispatch(&self, prepared: PreparedAction) -> Result<(), super::ActionExecutionFailure> {
+            self.executor
+                .with_state(|state| state.dispatch(prepared, &self.token))
+        }
+
+        /// The motions and buttons the pointer sent before it closed.
+        fn finish(self) -> Vec<Sent> {
+            drop((self.executor, self.compositor, self.controller));
+            self.recorder
+                .join()
+                .unwrap()
+                .iter()
+                .filter_map(|request| match request.opcode {
+                    MOTION | MOTION_ABSOLUTE => Some(Sent::Motion),
+                    BUTTON => Some(Sent::Button {
+                        code: request.word(1),
+                        pressed: request.word(2) == 1,
+                    }),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Sent {
+        Motion,
+        Button { code: u32, pressed: bool },
+    }
+
+    const PRESSED: Sent = Sent::Button {
+        code: super::BTN_LEFT,
+        pressed: true,
+    };
+    const RELEASED: Sent = Sent::Button {
+        code: super::BTN_LEFT,
+        pressed: false,
+    };
+
+    fn point_on(output: &str, x: u32) -> PreparedPoint {
+        PreparedPoint {
+            output: output.into(),
+            x,
+            y: 10,
+            width: 100,
+            height: 100,
+        }
+    }
+
+    fn primary(state: InputState) -> Action {
+        Action::PointerButton {
+            button: PointerButton::Primary,
+            state,
+        }
+    }
+
+    #[test]
+    fn a_held_path_that_leaves_the_buttons_output_sends_none_of_its_points() {
+        let pointer = RecordedPointer::holding_primary();
+        let refused = pointer
+            .dispatch(PreparedAction::Path {
+                points: vec![point_on("WL-1", 20), point_on("WL-2", 20)],
+                delay: Duration::ZERO,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(
+                &refused,
+                super::ActionExecutionFailure::NotExecuted { error }
+                    if error.message.contains("cannot cross an output boundary")
+            ),
+            "{refused:?}"
+        );
+        pointer
+            .dispatch(PreparedAction::Path {
+                points: vec![point_on("WL-1", 20), point_on("WL-1", 30)],
+                delay: Duration::ZERO,
+            })
+            .expect("a path on the button's own output goes on");
+        assert_eq!(pointer.executor.release_all(), None);
+        assert_eq!(
+            pointer.finish(),
+            [Sent::Motion, PRESSED, Sent::Motion, Sent::Motion, RELEASED]
+        );
+    }
+
+    #[test]
+    fn an_output_change_while_a_button_is_held_refuses_motion_and_lets_the_button_go() {
+        for added in [true, false] {
+            let mut pointer = RecordedPointer::holding_primary();
+            if added {
+                pointer
+                    .compositor
+                    .global(pointer.registry, 9, "wl_output", 4)
+                    .unwrap();
+            } else {
+                // global_remove of the output the pointer is bound to.
+                pointer
+                    .compositor
+                    .event(pointer.registry, 1, &2u32.to_ne_bytes())
+                    .unwrap();
+            }
+            let refused = pointer
+                .execute(&Action::PointerMoveRelative {
+                    delta: waldo_protocol::LogicalDelta { x: 1.0, y: 0.0 },
+                })
+                .unwrap_err();
+            assert!(
+                matches!(
+                    &refused,
+                    super::ActionExecutionFailure::NotExecuted { error }
+                        if error.message.contains("while a pointer button was held")
+                ),
+                "added {added}: {refused:?}"
+            );
+            pointer
+                .execute(&primary(InputState::Released))
+                .unwrap_or_else(|error| panic!("added {added}: the release was lost: {error:?}"));
+            assert_eq!(pointer.finish(), [Sent::Motion, PRESSED, RELEASED]);
+        }
+    }
+
+    #[test]
+    fn a_button_is_reported_released_only_once_the_compositor_has_read_it() {
+        for answers in [true, false] {
+            let pointer = RecordedPointer::holding_primary();
+            pointer.answering.store(answers, Ordering::SeqCst);
+            let limitation = pointer.executor.release_all();
+            if answers {
+                assert_eq!(limitation, None);
+            } else {
+                let limitation = limitation.expect("an unread release was reported done");
+                assert!(
+                    limitation.contains("buttons may still be held")
+                        && limitation.contains("deadline elapsed"),
+                    "{limitation}"
+                );
+            }
+            assert_eq!(pointer.finish(), [Sent::Motion, PRESSED, RELEASED]);
         }
     }
 

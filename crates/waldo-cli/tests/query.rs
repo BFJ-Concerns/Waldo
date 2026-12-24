@@ -439,7 +439,12 @@ async fn binary_stop_during_execution_skips_post_action_capture_and_exits_succes
         .await
         .expect("CLI must return after Stop")
         .unwrap();
-    relay.await.unwrap();
+    // A CLI that exited before it connected, or before its Act ran, leaves
+    // the relay waiting for it.
+    tokio::time::timeout(Duration::from_secs(5), relay)
+        .await
+        .unwrap_or_else(|_| panic!("the CLI exited with its relay still waiting on it: {output:?}"))
+        .unwrap();
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(
         value["act"]["result"]["stop_reason"], "cancelled",
