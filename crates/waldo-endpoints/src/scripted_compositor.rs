@@ -3,15 +3,19 @@
 //! unanswered, late or out of order.
 //!
 //! It speaks only the Wayland wire format: it reads requests whole and
-//! writes events the test names by object and opcode. It passes no file
-//! descriptors.
+//! writes events the test names by object and opcode. It can send a file
+//! descriptor with an event, and drops those that come with a request.
 
 use std::{
-    io::{self, Read, Write},
-    os::unix::net::UnixStream,
+    io::{self, IoSlice, Read, Write},
+    os::{
+        fd::{AsRawFd, BorrowedFd},
+        unix::net::UnixStream,
+    },
     time::Duration,
 };
 
+use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
 use wayland_client::Connection;
 
 /// One request the client sent.
@@ -92,9 +96,22 @@ impl ScriptedCompositor {
     /// the test rather than holding it.
     pub fn pair(patience: Duration) -> io::Result<(Connection, Self)> {
         let (client, socket) = UnixStream::pair()?;
-        socket.set_read_timeout(Some(patience))?;
         let connection = Connection::from_socket(client).map_err(io::Error::other)?;
-        Ok((connection, Self { socket }))
+        Ok((connection, Self::on(socket, patience)?))
+    }
+
+    /// The compositor's end of a client connection a test accepted.
+    pub fn on(socket: UnixStream, patience: Duration) -> io::Result<Self> {
+        socket.set_read_timeout(Some(patience))?;
+        Ok(Self { socket })
+    }
+
+    /// Another handle on the compositor's end, so that a test can send an
+    /// event while its peer thread waits for the client's next request.
+    pub fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            socket: self.socket.try_clone()?,
+        })
     }
 
     /// Reads the next whole request.
@@ -144,12 +161,31 @@ impl ScriptedCompositor {
     pub fn events_together(&mut self, events: &[(u32, u16, &[u8])]) -> io::Result<()> {
         let mut message = Vec::new();
         for (object, opcode, words) in events {
-            let size = u32::try_from(8 + words.len()).map_err(io::Error::other)?;
-            message.extend_from_slice(&object.to_ne_bytes());
-            message.extend_from_slice(&((size << 16) | u32::from(*opcode)).to_ne_bytes());
-            message.extend_from_slice(words);
+            push_event(&mut message, *object, *opcode, words)?;
         }
         self.socket.write_all(&message)
+    }
+
+    /// Sends one event with a file descriptor. `words` leaves the
+    /// descriptor out, as the wire format does.
+    pub fn event_with_descriptor(
+        &mut self,
+        object: u32,
+        opcode: u16,
+        words: &[u8],
+        descriptor: BorrowedFd<'_>,
+    ) -> io::Result<()> {
+        let mut message = Vec::new();
+        push_event(&mut message, object, opcode, words)?;
+        let sent = sendmsg::<()>(
+            self.socket.as_raw_fd(),
+            &[IoSlice::new(&message)],
+            &[ControlMessage::ScmRights(&[descriptor.as_raw_fd()])],
+            MsgFlags::empty(),
+            None,
+        )?;
+        // The descriptor went with the first byte.
+        self.socket.write_all(&message[sent..])
     }
 
     /// Advertises a global on `registry`.
@@ -170,6 +206,14 @@ impl ScriptedCompositor {
     pub fn done(&mut self, sync: &Sync) -> io::Result<()> {
         self.event(sync.callback, 0, &0u32.to_ne_bytes())
     }
+}
+
+fn push_event(message: &mut Vec<u8>, object: u32, opcode: u16, words: &[u8]) -> io::Result<()> {
+    let size = u32::try_from(8 + words.len()).map_err(io::Error::other)?;
+    message.extend_from_slice(&object.to_ne_bytes());
+    message.extend_from_slice(&((size << 16) | u32::from(opcode)).to_ne_bytes());
+    message.extend_from_slice(words);
+    Ok(())
 }
 
 /// Appends a Wayland string argument: its length with the terminator, the

@@ -1167,7 +1167,12 @@ mod tests {
             .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
             .unwrap();
         let token = authority.cancellation().clone();
-        super::stable_offer::ON_FULL_QUEUE.set(Some(Box::new(move || token.cancel())));
+        let retries = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = retries.clone();
+        super::stable_offer::ON_FULL_QUEUE.set(Some(Box::new(move || {
+            counted.set(counted.get() + 1);
+            token.cancel();
+        })));
 
         let result = executor.execute(
             &Action::ClipboardRead {
@@ -1186,6 +1191,8 @@ mod tests {
             ),
             "{result:?}"
         );
+        // A wait that went on to its deadline would also end cancelled.
+        assert_eq!(retries.get(), 1, "the wait went on after the Stop");
     }
 
     #[test]

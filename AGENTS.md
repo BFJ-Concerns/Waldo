@@ -109,7 +109,9 @@ live desktop's profile, capabilities, outputs and keyboard layout.
 - `waldo-endpoints` names the sockets one desktop is reached through. A
   backend is built for the endpoints of the desktop it serves. The
   controller gets the live desktop's endpoints from its environment and
-  obtains each private desktop's endpoints from its runtime.
+  obtains each private desktop's endpoints from its runtime. Its `deadline`
+  module holds the wait on a descriptor that ends at a deadline, for the
+  backends to share.
 - `waldo-private-desktop` stands a private desktop up and ends it: its own
   compositor, display, session bus and runtime directory, and the
   environment that places a launched program on it.

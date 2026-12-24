@@ -682,14 +682,16 @@ mod tests {
     }
 
     thread_local! {
-        static ON_FULL_QUEUE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const {
+        static ON_FULL_QUEUE: std::cell::Cell<Option<Box<dyn FnMut()>>> = const {
             std::cell::Cell::new(None)
         };
     }
 
+    /// Called at each retry of a connection that a full queue holds up.
     pub(super) fn on_full_queue() {
-        if let Some(callback) = ON_FULL_QUEUE.take() {
+        if let Some(mut callback) = ON_FULL_QUEUE.take() {
             callback();
+            ON_FULL_QUEUE.set(Some(callback));
         }
     }
 
@@ -728,9 +730,12 @@ mod tests {
 
         let (directory, listener, queued, executor) = full_niri_queue();
         let queue = listener.try_clone().unwrap();
+        let mut queued = Some(queued);
         ON_FULL_QUEUE.set(Some(Box::new(move || {
-            let (_first, _) = queue.accept().unwrap();
-            drop(queued);
+            if let Some(queued) = queued.take() {
+                let (_first, _) = queue.accept().unwrap();
+                drop(queued);
+            }
         })));
         let failure = ActionExecutionFailure::not_executed(
             waldo_protocol::ProtocolError::backend_failure("grounding changed", false),
@@ -765,7 +770,12 @@ mod tests {
         let (directory, _listener, _queued, executor) = full_niri_queue();
         let token = test_token();
         let stopper = token.clone();
-        ON_FULL_QUEUE.set(Some(Box::new(move || stopper.cancel())));
+        let retries = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = retries.clone();
+        ON_FULL_QUEUE.set(Some(Box::new(move || {
+            counted.set(counted.get() + 1);
+            stopper.cancel();
+        })));
 
         let result = executor.execute_with_recheck(
             &window(WindowOperation::Focus {}),
@@ -782,6 +792,8 @@ mod tests {
             ),
             "{result:?}"
         );
+        // A wait that went on to its deadline would also end cancelled.
+        assert_eq!(retries.get(), 1, "the wait went on after the Stop");
     }
 
     #[test]
