@@ -52,10 +52,11 @@ Two things are the operator's to allow, for this once or always:
 Before you use either, call `permission` with `{}`. Where it answers `once`
 or `always`, go ahead and say nothing of it. A request of theirs that itself
 puts the work on their live desktop is a yes for this once: record
-`{"live_desktop":"once"}` and go ahead. Otherwise read
-`references/asking-permission.md` and ask them. After a no, or with nobody to
-answer, leave it alone, do what you can without it, and say what you could
-not do and why.
+`{"live_desktop":"once"}` and go ahead. One that itself tells you to use a
+password, profile or login of theirs is a yes for that alone, this once: go
+ahead, and record nothing. Otherwise read `references/asking-permission.md`
+and ask them. After a no, or with nobody to answer, leave it alone, do what
+you can without it, and say what you could not do and why.
 
 ## Naming the desktop
 
@@ -150,7 +151,7 @@ desktop ended before anything showed whether it took effect.
    A window or workspace action changes what the observation recorded, so a
    pointer, key, text or accessibility action after one in the same batch
    fails as stale without running: it too starts a new batch from a fresh
-   observation. Use the tagged shapes under *Action shapes* exactly.
+   observation.
 5. Inspect every receipt and the resulting image. An `executed` receipt
    confirms dispatch, not the application's completion; `application_outcome`
    and `completion_evidence` report what post-action evidence supports
@@ -342,7 +343,7 @@ running and report it. An application the operator already had open stays
 theirs: neither replaced nor closed.
 
 A private desktop is not yours to end: Waldo does that once it has long gone
-unused. Closing what you opened is still your part.
+unused.
 
 ## Defect reporting
 
