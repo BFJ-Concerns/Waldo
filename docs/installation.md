@@ -1,5 +1,5 @@
 ---
-description: What ./install-local does, how it proves the installation in each supported agent, and rehearsal installs
+description: What ./install-local does, how it proves the installation in each supported agent, upgrading, removing Waldo, and rehearsal installs
 ---
 
 # Installing Waldo
@@ -112,11 +112,54 @@ installation's runtime overrides.
 1. Pull the new changes into your checkout.
 2. Run `./install-local` again from a terminal inside your Niri session. It
    goes through every step above, and restarts the `waldod` service, which ends
-   any private desktop still running.
-3. Start a new session in each agent you use, so that it starts the new MCP
-   server.
+   any private desktop still running. If you set any
+   [installer settings](configuration.md#installer-settings) or an
+   `XDG_CONFIG_HOME` the first time, set them again.
+3. Quit each app you use an agent in, and open it again. Many apps keep Waldo's
+   server running from one session to the next, and go on with the old one
+   until you quit them.
 
 Other plugins in the marketplaces the installer writes to keep their entries.
+
+## Removing Waldo
+
+Run `./uninstall-local` in your checkout. It needs no settings, even if you
+installed with some: it goes by what the installer recorded, including the
+places it used before an upgrade with other settings. If you deleted the
+checkout, clone Waldo again and run it there. It does not have to be the same
+version.
+
+It removes:
+
+- the plugin from each supported agent, with the marketplace the installer made
+  for it;
+- the `waldod` service, which ends any private desktop still running;
+- `waldod`, `waldo` and `waldo-mcp`; and
+- the plugin copy, the environment file, the installer's own record, and the
+  directories the installer made, where nothing else is in them.
+
+It ends by listing what it left, and why:
+
+- **Your settings and the permissions you gave for good** are yours, and are
+  there if you install Waldo again. An agent you allowed always then goes ahead
+  without asking. To be asked again, delete `waldo/permissions` in your
+  configuration home, which is `~/.config` unless you set another.
+- **A marketplace file with other plugins in it, or one the installer did not
+  make**, keeps everything but Waldo's entry.
+- **Anything it cannot tell is Waldo's**, such as a `waldo` program that Cargo
+  has no record of installing.
+- **What you set up yourself in an agent**, such as an MCP server entry, a link
+  to the skill, or approvals for Waldo's tools, is for you to take out.
+
+If an agent's command is missing or fails, the rest is still removed. The
+uninstaller then names that agent, prints the command to run once it works, and
+exits with status 1. If the service cannot be stopped or Cargo cannot delete the
+programs, it stops there, and prints the command to run once you have put that
+right.
+
+An installation made before the installer kept a record is removed from the
+usual places, or from those your installer settings name. A marketplace file
+stays then, since nothing shows who made it.
 
 ## If the installation fails
 
@@ -238,3 +281,9 @@ before the service file is written. A directory shared with a binary
 installation destination is made private by the binary installation stage,
 so keep these paths separate. Cleanup removes only directories the
 rehearsal created.
+
+To rehearse the removal too, run `./uninstall-local` with the same
+`WALDO_INSTALL_ROOT`, and the same `WALDO_CARGO_INSTALL_ROOT` if you set one.
+It takes the rehearsal's programs, plugin and service file
+out of that tree, and leaves your installation and your agents alone. What is
+left of the directory is yours to delete.

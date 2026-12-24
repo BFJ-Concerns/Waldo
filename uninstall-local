@@ -1,0 +1,507 @@
+#!/usr/bin/env bash
+set -eEuo pipefail
+
+# The installer's own steps say where an installation is, so the two cannot
+# disagree about it.
+# shellcheck source=install-local
+source "$(dirname -- "${BASH_SOURCE[0]}")/install-local"
+
+read -r -d '' uninstall_usage <<'USAGE' || true
+Usage: ./uninstall-local
+
+Removes what ./install-local put in place: the Waldo plugin from each agent,
+the waldod user service, the waldod, waldo and waldo-mcp programs, and the
+files kept for them. Stopping the service ends any private desktop, with
+everything open on it. It then says what it left and why. Your settings and
+the permissions you gave for good stay.
+
+It takes no arguments and finds the installation by itself. With
+WALDO_INSTALL_ROOT set to the directory of a rehearsal, it removes that
+rehearsal and leaves your own installation alone.
+USAGE
+
+removed=()
+left=()
+unfinished=()
+
+print_once() {
+    local item
+    local -a seen=()
+    for item in "$@"; do
+        if ! contains "$item" "${seen[@]}"; then
+            printf '  - %s\n' "$item"
+            seen+=("$item")
+        fi
+    done
+}
+
+# Takes up the places in one entry of the record. An empty Claude Code
+# directory means its default, whatever this shell has set.
+use_places() {
+    local name value
+    for name in plugin_home marketplace service_file profile_file codex_home; do
+        value="$(jq -r --arg name "$name" '.[$name] // empty | strings' <<<"$1")" || return 1
+        [[ -z "$value" ]] || printf -v "$name" '%s' "$value"
+    done
+    value="$(jq -r '.claude_config_dir // empty | strings' <<<"$1")" || return 1
+    if [[ -n "$value" ]]; then
+        export CLAUDE_CONFIG_DIR="$value"
+    else
+        unset CLAUDE_CONFIG_DIR
+    fi
+    value="$(jq -r '.environment.XDG_CONFIG_HOME // empty | strings' <<<"$1")" || return 1
+    [[ -z "$value" ]] || export XDG_CONFIG_HOME="$value"
+    claude_marketplace_root="$(realpath -m -- "$(dirname -- "$plugin_home")")"
+    claude_marketplace="$claude_marketplace_root/.claude-plugin/marketplace.json"
+}
+
+# Runs a step for every set of places the installation has used, the present
+# one last. An upgrade with other settings leaves the earlier ones behind.
+in_each_place() {
+    local entry
+    if ((${#places[@]} == 0)); then
+        "$@"
+        return
+    fi
+    for entry in "${places[@]}"; do
+        use_places "$entry" || return 1
+        "$@" || return 1
+    done
+}
+
+# An installation whose directories were chosen by hand is found through the
+# service it runs, whatever this shell has set.
+find_installation() {
+    local command root
+    resolve_installation || return 1
+    if [[ ! -f "$installation_record" && "$install_mode" == canonical && ! -v WALDO_CARGO_INSTALL_ROOT ]]; then
+        command="$(systemctl --user show --property=ExecStart --value waldod.service 2>/dev/null)" || command=""
+        if [[ "$command" == *"path="*"/bin/waldod ;"* ]]; then
+            root="${command#*path=}"
+            root="${root%%/bin/waldod ;*}"
+            if [[ -f "$root/share/waldo/installation.json" ]]; then
+                WALDO_CARGO_INSTALL_ROOT="$root"
+                resolve_installation || return 1
+            fi
+        fi
+    fi
+    shell_claude_config_dir="${CLAUDE_CONFIG_DIR:-}"
+    created=()
+    recorded_agents=()
+    places=()
+    [[ -f "$installation_record" ]] || return 0
+    jq -es 'length == 1 and (.[0] | type == "object")' "$installation_record" >/dev/null 2>&1 || {
+        printf 'Could not read the record of the installation: %s. Nothing was removed. Run ./install-local again, or move the record aside to remove what is in the usual places.\n' \
+            "$installation_record" >&2
+        return 1
+    }
+    mapfile -t places < <(jq -c '(.earlier[]? | objects), del(.earlier)' "$installation_record")
+    mapfile -t created < <(jq -r '.created[]? | strings' "$installation_record")
+    mapfile -t recorded_agents < <(jq -r '.agents[]? | strings' "$installation_record")
+}
+
+contains() {
+    local wanted="$1" item
+    shift
+    for item in "$@"; do
+        [[ "$item" != "$wanted" ]] || return 0
+    done
+    return 1
+}
+
+# The entry an installation wrote for its own plugin copy. Another plugin
+# called waldo, from somewhere else, is not Waldo's to remove.
+has_waldo_entry() {
+    local manifest="$1" root="$2" source
+    source="$(jq -r '[.plugins[]? | select(.name == "waldo") | .source | (.path? // .) | strings] | first // empty' \
+        "$manifest" 2>/dev/null)" || return 1
+    [[ -n "$source" && "$(realpath -m -- "$root/$source")" == "$(realpath -m -- "$plugin_home")" ]]
+}
+
+# A marketplace the installer made goes once it holds nothing but Waldo and
+# what the installer wrote beside it.
+is_waldos_alone() {
+    contains "$1" "${created[@]}" && jq -e '
+        (.plugins | map(select(.name != "waldo")) | length == 0)
+        and (keys - ["interface", "name", "owner", "plugins"] == [])
+        and (.owner | keys == ["name"])
+        and (.interface == null or .interface == {"displayName": "Personal"})
+    ' "$1" >/dev/null 2>&1
+}
+
+remove_marketplace_entry() {
+    local manifest="$1" root="$2" target tmp
+    if [[ -f "$manifest" ]] && ! jq -e 'objects' "$manifest" >/dev/null 2>&1; then
+        left+=("$manifest, which could not be read. If it names Waldo, take that entry out.")
+        return 0
+    fi
+    has_waldo_entry "$manifest" "$root" || return 0
+    if is_waldos_alone "$manifest"; then
+        rm -f -- "$manifest"
+        return
+    fi
+    target="$(realpath -e -- "$manifest")" || return 1
+    tmp="$(mktemp "$(dirname -- "$target")/.waldo-marketplace.XXXXXX")" || return 1
+    if jq '.plugins |= map(select(.name != "waldo"))' "$target" >"$tmp" \
+        && chmod --reference="$target" -- "$tmp" && mv -f -- "$tmp" "$target"; then
+        left+=("$manifest, which lists plugins for your agents. Waldo's entry is gone from it. The rest is not Waldo's, or was there before Waldo.")
+        return
+    fi
+    rm -f -- "$tmp"
+    return 1
+}
+
+# What to run by hand where an agent did not let go of the plugin itself.
+unfinished_agent() {
+    unfinished+=("${agent_names[$1]} may still list the Waldo plugin. When its command works, run: $2")
+}
+
+# The start of a command run by hand, which has to reach the same directories
+# as this installation did. A bare one could reach another Waldo's.
+agent_command() {
+    local agent="$1" name
+    local -a settings=()
+    case "$agent" in
+        claude)
+            if [[ -n "${CLAUDE_CONFIG_DIR:-}" ]]; then
+                settings+=("CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR")
+            elif [[ -n "$shell_claude_config_dir" ]]; then
+                printf 'env -u CLAUDE_CONFIG_DIR '
+            fi
+            ;;
+        codex)
+            if [[ "$install_mode" == redirected || "$codex_home" != "$operator_home/.codex" \
+                || "$operator_codex_home" != "$operator_home/.codex" ]]; then
+                settings+=("CODEX_HOME=$codex_home")
+            fi
+            ;;
+    esac
+    if [[ "$install_mode" == redirected ]]; then
+        settings+=("HOME=$install_home")
+    fi
+    for name in "${settings[@]}"; do
+        printf '%s=%q ' "${name%%=*}" "${name#*=}"
+    done
+    printf '%s' "$agent"
+}
+
+remove_from_claude() {
+    # A rehearsal loads the plugin for one turn and registers nothing.
+    [[ "$install_mode" == canonical ]] || return 0
+    local name="" registered=unknown plugins by_hand alone=false claude
+    claude="$(agent_command claude)"
+    if is_waldos_alone "$claude_marketplace"; then
+        alone=true
+    fi
+    if command -v claude >/dev/null; then
+        if name="$(claude plugin marketplace list --json </dev/null | jq -r --arg root "$claude_marketplace_root" \
+            '[.[] | select(.installLocation == $root) | .name] | first // empty')"; then
+            registered=known
+        fi
+    fi
+    # What Claude Code has registered settles it. Only where that cannot be
+    # read does the manifest's name stand in, for the command to run by hand.
+    if [[ -z "$name" && "$registered" == unknown ]]; then
+        name="$(jq -r '.name // empty | strings' "$claude_marketplace" 2>/dev/null)" || name=""
+    fi
+    [[ -n "$name" ]] || return 0
+    by_hand="$claude plugin uninstall waldo@$name"
+    if [[ "$alone" == true ]]; then
+        by_hand+=" && $claude plugin marketplace remove $name"
+    fi
+    if ! command -v claude >/dev/null; then
+        if contains claude "${recorded_agents[@]}"; then
+            unfinished_agent claude "$by_hand"
+        fi
+    elif [[ "$registered" == unknown ]] || ! plugins="$(claude plugin list --json </dev/null)"; then
+        unfinished_agent claude "$by_hand"
+    else
+        if jq -e --arg id "waldo@$name" 'any(.[]; .id == $id and .scope == "user")' <<<"$plugins" >/dev/null; then
+            if claude plugin uninstall --scope user "waldo@$name" </dev/null >/dev/null; then
+                removed+=("the plugin from Claude Code")
+            else
+                unfinished_agent claude "$by_hand"
+                return 0
+            fi
+        fi
+        if [[ "$alone" == true ]] && ! claude plugin marketplace remove "$name" </dev/null >/dev/null; then
+            unfinished_agent claude "$claude plugin marketplace remove $name"
+        fi
+    fi
+}
+
+codex_here() {
+    env HOME="$install_home" CODEX_HOME="$codex_home" codex "$@" </dev/null
+}
+
+remove_from_codex() {
+    local root name registered plugins by_hand alone=false codex
+    codex="$(agent_command codex)"
+    root="${marketplace%/.agents/plugins/marketplace.json}"
+    has_waldo_entry "$marketplace" "${root:-/}" || return 0
+    name="$(jq -r '.name // empty | strings' "$marketplace")" || return 0
+    by_hand="$codex plugin remove waldo@$name"
+    if is_waldos_alone "$marketplace" && [[ "$(realpath -m -- "${root:-/}")" != "$(realpath -m -- "$install_home")" ]]; then
+        alone=true
+        by_hand+=" && $codex plugin marketplace remove $name"
+    fi
+    if ! command -v codex >/dev/null; then
+        if contains codex "${recorded_agents[@]}"; then
+            unfinished_agent codex "$by_hand"
+        fi
+    elif ! registered="$(codex_here plugin marketplace list --json \
+        | jq -r --arg name "$name" '[.marketplaces[] | select(.name == $name) | .root] | first // empty')"; then
+        unfinished_agent codex "$by_hand"
+    # The name can be another marketplace's, where this one was refused.
+    elif [[ -z "$registered" || "$(realpath -m -- "$registered")" != "$(realpath -m -- "${root:-/}")" ]]; then
+        return 0
+    elif ! plugins="$(codex_here plugin list --json)"; then
+        unfinished_agent codex "$by_hand"
+    else
+        # Codex reports success for a plugin it does not have.
+        if jq -e --arg id "waldo@$name" 'any(.installed[]?; .pluginId == $id)' <<<"$plugins" >/dev/null; then
+            if ! codex_here plugin remove "waldo@$name" >/dev/null; then
+                unfinished_agent codex "$by_hand"
+                return 0
+            fi
+            removed+=("the plugin from the Codex CLI")
+        fi
+        if [[ "$alone" == true ]] && ! codex_here plugin marketplace remove "$name" >/dev/null; then
+            unfinished_agent codex "$codex plugin marketplace remove $name"
+        fi
+    fi
+}
+
+agy_here() {
+    env HOME="$install_home" agy "$@" </dev/null
+}
+
+remove_from_agy() {
+    local plugins path by_hand
+    by_hand="$(agent_command agy) plugin uninstall waldo"
+    if ! command -v agy >/dev/null; then
+        if contains agy "${recorded_agents[@]}"; then
+            unfinished_agent agy "$by_hand"
+        fi
+        return 0
+    fi
+    if ! plugins="$(agy_here plugin list --json)" \
+        || ! path="$(jq -r '[.[]? | select(.name == "waldo") | .path | strings] | first // empty' <<<"$plugins")"; then
+        unfinished_agent agy "$by_hand"
+        return 0
+    fi
+    [[ -n "$path" ]] || return 0
+    # The copy names the server it starts, which says whose it is.
+    if ! jq -e --arg command "$mcp_bin" '.mcpServers.waldo.command == $command' "$path/mcp_config.json" >/dev/null 2>&1; then
+        left+=("the Antigravity CLI's plugin called waldo, which does not start this installation's server.")
+    elif agy_here plugin uninstall waldo >/dev/null; then
+        removed+=("the plugin from the Antigravity CLI")
+    else
+        unfinished_agent agy "$by_hand"
+    fi
+}
+
+remove_service() {
+    local managed
+    [[ -f "$service_file" ]] || return 0
+    if ! grep -qxF -- "ExecStart=$(systemd_argument "$waldod_bin")" "$service_file"; then
+        left+=("$service_file, which does not run this installation's waldod.")
+        return 0
+    fi
+    if [[ "$install_mode" == canonical ]]; then
+        managed="$(systemctl --user show --property=FragmentPath --value waldod.service)" || return 1
+        if [[ -n "$managed" && "$(realpath -m -- "$managed")" == "$service_file" ]]; then
+            systemctl --user disable --now waldod.service || return 1
+        fi
+    fi
+    rm -f -- "$service_file" || return 1
+    if [[ "$install_mode" == canonical ]]; then
+        systemctl --user daemon-reload || return 1
+    fi
+    removed+=("the waldod service")
+    if [[ -d "$service_file.d" ]]; then
+        left+=("$service_file.d, which holds changes to the service that Waldo did not write.")
+    fi
+}
+
+# Cargo keeps a list of what it installed, and removing through it keeps that
+# list true. A program of the same name that Cargo has from elsewhere stays.
+remove_programs() {
+    local package listed program
+    local -a packages=() programs=()
+    for program in "$waldod_bin" "$waldo_bin" "$mcp_bin"; do
+        [[ ! -f "$program" ]] || programs+=("$program")
+    done
+    ((${#programs[@]} > 0)) || return 0
+    # Without Cargo, the list it kept still says whose the programs are.
+    if ! command -v cargo >/dev/null; then
+        listed="$(cat -- "$cargo_root/.crates.toml" 2>/dev/null)" || listed=""
+        for package in waldo-service:waldod waldo-cli:waldo waldo-mcp:waldo-mcp; do
+            program="$bin_dir/${package#*:}"
+            if [[ -f "$program" ]] && grep -q "^\"${package%:*} .*\"${package#*:}\"" <<<"$listed"; then
+                rm -f -- "$program" || return 1
+                packages+=("$package")
+            fi
+        done
+    else
+        listed="$(cargo install --list --root "$cargo_root")" || return 1
+        for package in waldo-service waldo-cli waldo-mcp; do
+            if grep -q "^$package v" <<<"$listed"; then
+                packages+=("$package")
+            fi
+        done
+        if ((${#packages[@]} > 0)); then
+            cargo uninstall --quiet --root "$cargo_root" "${packages[@]}" || return 1
+        fi
+    fi
+    if ((${#packages[@]} > 0)); then
+        removed+=("Waldo's programs from $bin_dir")
+    fi
+    for program in "${programs[@]}"; do
+        [[ ! -f "$program" ]] || left+=("$program, which Cargo does not list as installed from Waldo.")
+    done
+}
+
+remove_plugin_copy() {
+    [[ -d "$plugin_home" && -n "$(ls -A -- "$plugin_home")" ]] || return 0
+    if check_plugin_home 2>/dev/null; then
+        find "$plugin_home" -mindepth 1 -delete || return 1
+        # An empty directory the person provided stays theirs.
+        if [[ ! -f "$installation_record" ]] || contains "$plugin_home" "${created[@]}"; then
+            rmdir -- "$plugin_home" || return 1
+        fi
+        removed+=("the plugin copy in $plugin_home")
+    else
+        left+=("$plugin_home, which holds something other than Waldo's plugin.")
+    fi
+}
+
+remove_profile() {
+    if [[ -f "$profile_file" ]] && jq -e '.installation.mode | strings' "$profile_file" >/dev/null 2>&1; then
+        rm -f -- "$profile_file" || return 1
+        removed+=("the record of your desktop in $profile_file")
+    fi
+}
+
+remove_records() {
+    local path
+    rm -f -- "$installation_record" || return 1
+    # Deepest first, and only what the installer made and nothing else uses.
+    while IFS= read -r path; do
+        if [[ -d "$path" && ! -L "$path" ]]; then
+            rmdir --ignore-fail-on-non-empty -- "$path" || return 1
+        fi
+    done < <(printf '%s\n' "${created[@]}" | LC_ALL=C sort -r)
+}
+
+note_what_is_the_persons() {
+    local kept="$XDG_CONFIG_HOME/waldo" allowed=()
+    if [[ -e "$kept/settings" ]]; then
+        left+=("your settings, in $kept/settings.")
+    fi
+    [[ ! -e "$kept/permissions/live-desktop" ]] || allowed+=("your desktop")
+    [[ ! -e "$kept/permissions/accounts" ]] || allowed+=("your passwords and accounts")
+    if ((${#allowed[@]} > 0)); then
+        left+=("your permission for agents to use $(joined_names "${allowed[@]}") without asking, in $kept/permissions. It holds again if you install Waldo again. Delete that directory to be asked.")
+    fi
+}
+
+stop_here() {
+    local again="./uninstall-local"
+    # With the service gone, nothing else leads to programs kept elsewhere.
+    if [[ -v WALDO_CARGO_INSTALL_ROOT ]]; then
+        printf -v again 'WALDO_CARGO_INSTALL_ROOT=%q %s' "$cargo_root" "$again"
+    fi
+    # Without it, the same command would remove the person's own installation.
+    if [[ "$install_mode" == redirected ]]; then
+        printf -v again 'WALDO_INSTALL_ROOT=%q %s' "$install_root" "$again"
+    fi
+    printf '%s Put that right and run this again:\n  %s\n' "$1" "$again" >&2
+    if ((${#removed[@]} > 0)); then
+        printf 'Removed so far:\n' >&2
+        print_once "${removed[@]}" >&2
+    fi
+    if ((${#unfinished[@]} > 0)); then
+        printf 'Not finished:\n' >&2
+        print_once "${unfinished[@]}" >&2
+    fi
+    exit 1
+}
+
+remove_marketplace_entries() {
+    local codex_root codex_link
+    codex_root="${marketplace%/.agents/plugins/marketplace.json}"
+    remove_marketplace_entry "$claude_marketplace" "$claude_marketplace_root" \
+        || stop_here "Waldo's entry could not be removed from $claude_marketplace."
+    remove_marketplace_entry "$marketplace" "${codex_root:-/}" \
+        || stop_here "Waldo's entry could not be removed from $marketplace."
+    # The installer resolves the root before it makes the link.
+    codex_link="$(realpath -m -- "${codex_root:-/}")/.agents/plugins/waldo-local"
+    if [[ -L "$codex_link" && "$(realpath -m -- "$codex_link")" == "$(realpath -m -- "$plugin_home")" ]]; then
+        if contains "$codex_link" "${created[@]}"; then
+            rm -f -- "$codex_link"
+        else
+            left+=("$codex_link, a link to the plugin copy that was not recorded as made by the installer.")
+        fi
+    fi
+}
+
+if (($# > 0)); then
+    if [[ $# -eq 1 && ( "$1" == --help || "$1" == -h ) ]]; then
+        printf '%s\n' "$uninstall_usage"
+        exit 0
+    fi
+    printf 'uninstall-local takes no arguments.\n\n%s\n' "$uninstall_usage" >&2
+    exit 2
+fi
+
+for command in find jq realpath systemctl; do
+    command -v "$command" >/dev/null || {
+        printf 'Removing Waldo requires %s on PATH.\n' "$command" >&2
+        exit 1
+    }
+done
+if [[ -z "${XDG_RUNTIME_DIR:-}" ]]; then
+    printf 'Run this from a terminal in your own login session. XDG_RUNTIME_DIR is not set here.\n' >&2
+    exit 1
+fi
+find_installation
+
+# Each agent is asked before the files it reads go. One that fails keeps
+# nobody from removing the rest, and is named at the end.
+for agent in "${supported_agents[@]}"; do
+    in_each_place "remove_from_$agent"
+done
+in_each_place remove_service || stop_here "The waldod service could not be stopped and removed."
+remove_programs || stop_here "Cargo could not remove Waldo's programs from $bin_dir."
+in_each_place remove_marketplace_entries
+in_each_place remove_plugin_copy || stop_here "The plugin copy in $plugin_home could not be removed."
+in_each_place remove_profile || stop_here "The record of your desktop in $profile_file could not be removed."
+remove_records || stop_here "Waldo's own records could not be removed."
+
+if ((${#removed[@]} == 0 && ${#unfinished[@]} == 0)); then
+    printf 'No installation of Waldo was found, so nothing was removed.\n'
+else
+    printf 'Removed:\n'
+    if ((${#removed[@]} > 0)); then
+        print_once "${removed[@]}"
+    fi
+fi
+in_each_place note_what_is_the_persons
+if [[ "$install_mode" == redirected ]]; then
+    left+=("the rest of the rehearsal's directory, $install_root, which you can delete.")
+else
+    left+=("this checkout, $repo_root, which you can delete.")
+fi
+printf 'Left, because it is yours or was not put there by Waldo:\n'
+print_once "${left[@]}"
+if [[ "$install_mode" == canonical ]]; then
+    printf 'In an agent you connected by hand, remove its waldo server entry and its link to the skill.\n'
+    printf 'Approvals you gave its tools stay in each agent, among its own settings.\n'
+    printf 'Quit any agent app that is running, so that it lets go of Waldo.\n'
+fi
+if ((${#unfinished[@]} > 0)); then
+    printf '\nNot finished:\n' >&2
+    print_once "${unfinished[@]}" >&2
+    exit 1
+fi

@@ -66,7 +66,7 @@ printing these steps with your own paths filled in.
 
 ## Try it
 
-Start a new session in your agent and ask:
+Quit your agent if it is running, open it again, and ask:
 
 ```text
 Use Waldo to open a calculator on a private desktop, work out 17 × 23 with its buttons, and tell me what it shows.
@@ -106,8 +106,15 @@ The pictures Waldo takes go to the service your agent uses.
 - **None of these helps.** Some agents don't pass a tool's pictures on to the
   model at all. Waldo needs one that does.
 
-After an upgrade, start a new session in your agent. The settings stay the
-same unless you installed with different ones.
+After an upgrade, quit your agent's app and open it again. A new session alone
+can go on with the old server. The settings stay the same unless you installed
+with different ones.
+
+## Removing it again
+
+`./uninstall-local` [removes Waldo](installation.md#removing-waldo) but does not
+know about an agent you connected yourself. Take the `waldo` entry out of its
+MCP servers and delete the link you made in its skills directory.
 
 ## Adapting Waldo further
 

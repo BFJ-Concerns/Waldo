@@ -59,6 +59,10 @@ resolve_installation() {
     # home would name a different place there.
     plugin_home="$(realpath -m -- "$plugin_home")"
     marketplace="$(realpath -ms -- "$marketplace")"
+    # These are recorded for ./uninstall-local, which may run from elsewhere.
+    profile_file="$(realpath -ms -- "$profile_file")"
+    codex_home="$(realpath -ms -- "$codex_home")"
+    claude_config_dir="${CLAUDE_CONFIG_DIR:+$(realpath -ms -- "$CLAUDE_CONFIG_DIR")}"
     # Check for a mask before resolving symlinks, which would turn the
     # configured service path into /dev/null.
     if [[ "$service_file" -ef /dev/null ]]; then
@@ -269,14 +273,15 @@ missing_paths() {
 # installation: what it was given, where it put things, which agents it went
 # into, and which of the shared files and directories it is about to make, so
 # that removing Waldo takes away those and no others. It is written before
-# anything else is, and an upgrade keeps what earlier installations made.
+# anything else is, and an upgrade keeps what earlier installations made and
+# the places they used.
 record_installation() {
     local previous='{}' environment record_tmp agent created
     local -a destinations=("$installation_record" "$waldod_bin" "$plugin_home" "$service_file" "$profile_file")
     for agent in "${present_agents[@]}"; do
         case "$agent" in
             claude) [[ "$install_mode" == redirected ]] || destinations+=("$claude_marketplace") ;;
-            codex) destinations+=("$marketplace") ;;
+            codex) destinations+=("$marketplace" ${codex_plugin_link:+"$codex_plugin_link"}) ;;
         esac
     done
     if [[ -e "$installation_record" ]]; then
@@ -293,7 +298,7 @@ record_installation() {
     jq -n --argjson previous "$previous" --argjson environment "$environment" \
         --arg plugin_home "$plugin_home" --arg marketplace "$marketplace" \
         --arg service_file "$service_file" --arg profile_file "$profile_file" \
-        --arg codex_home "$codex_home" --arg claude_config_dir "${CLAUDE_CONFIG_DIR:-}" \
+        --arg codex_home "$codex_home" --arg claude_config_dir "$claude_config_dir" \
         --arg created "$created" --args '{
             environment: $environment,
             plugin_home: $plugin_home,
@@ -303,6 +308,8 @@ record_installation() {
             codex_home: $codex_home,
             claude_config_dir: $claude_config_dir,
             agents: (($previous.agents // []) + $ARGS.positional | unique),
+            earlier: (($previous.earlier // [])
+                + [$previous | select(.plugin_home) | del(.agents, .created, .earlier)] | unique),
             created: (($previous.created // []) + ($created | split("\n") | map(select(. != ""))) | unique)
         }' "${present_agents[@]}" >"$record_tmp" && mv -f -- "$record_tmp" "$installation_record" || {
         rm -f -- "$record_tmp"
@@ -472,7 +479,7 @@ write_codex_marketplace() {
         "category": "Productivity"
     }')" || return 1
     write_marketplace "$marketplace" "$entry" "$codex_marketplace_name" \
-        '.interface = (.interface // {"displayName": "Personal"})'
+        'if $created then .interface = {"displayName": "Personal"} else . end'
 }
 
 write_claude_marketplace() {
@@ -1256,6 +1263,8 @@ connect any other agent that speaks MCP.
 It takes no arguments. Settings are environment variables, listed in
 docs/configuration.md under "Installer settings"; WALDO_INSTALL_ROOT
 rehearses an installation in a disposable directory.
+
+To take Waldo off again, run ./uninstall-local.
 USAGE
 
 print_usage() {
@@ -1647,5 +1656,6 @@ if [[ "$install_mode" == canonical ]]; then
         printf 'Put %s on the PATH your agents run with. They open applications with the waldo command there.\n' "$bin_dir"
     fi
     printf 'To query this installation from a shell:\n  %q --desktop live query\n' "$waldo_bin"
+    printf 'To remove Waldo, run ./uninstall-local in %q.\n' "$repo_root"
     print_connection
 fi

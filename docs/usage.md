@@ -1034,8 +1034,8 @@ connection with, and `waldo schema` prints the major as `schema_major`. The
 controller serves only a client that names the controller's own major; any
 other gets an `incompatible_schema` error that gives both numbers.
 `./install-local` installs both ends together, so that error means one of them
-is still running from an earlier build: start a new agent session, so that it
-launches the installed MCP server, or restart the controller with
+is still running from an earlier build: quit the app the agent runs in and open
+it again, so that it launches the installed MCP server, or restart the controller with
 `systemctl --user restart waldod`.
 
 A request document you kept under an earlier major may need changing before

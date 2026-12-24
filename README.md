@@ -63,10 +63,28 @@ With none of the three on `PATH`, the installer checks Waldo's own server
 instead and sends nothing to anyone. On a machine that cannot run private
 desktops, no agent is tried, and the installer says so.
 
-To upgrade, pull the new changes, run `./install-local` again and start a new
-session in your agent. [Installing Waldo](docs/installation.md) describes each
-step, what to do when one fails, and rehearsal installs into a disposable
-directory.
+[Installing Waldo](docs/installation.md) describes each step, what to do when
+one fails, and rehearsal installs into a disposable directory.
+
+### Upgrading and removing Waldo
+
+`waldo --version` says which Waldo you have.
+
+To upgrade, pull the new changes and run `./install-local` again. Then quit
+each app you use an agent in and open it again. A new session is not always
+enough, because many apps keep Waldo's server running from one session to the
+next.
+
+To remove Waldo, run this in the same checkout:
+
+```sh
+./uninstall-local
+```
+
+It takes Waldo out of each agent the installer put it in, stops the service,
+deletes the programs, and tells you what it left. Your settings and the
+permissions you gave for good stay.
+[Removing Waldo](docs/installation.md#removing-waldo) has the details.
 
 ### Connecting another agent
 

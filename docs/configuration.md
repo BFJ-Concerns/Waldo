@@ -96,6 +96,10 @@ binaries unless overridden.
 The installer sets `WALDO_SOURCE_REVISION` for Cargo to the commit it builds,
 for `waldo --version` to print. It is not yours to set.
 
+`./uninstall-local` finds an installation through the installer's record, and
+needs `WALDO_INSTALL_ROOT` only to remove a rehearsal. Where there is no record,
+it reads the settings below for where things are.
+
 Rehearsals use `<install root>/home/.config` and default to a private socket
 beneath `WALDO_RUNTIME_DIR`.
 
