@@ -354,8 +354,10 @@ needs to know this:
   typed text, a paste, pointer input or the accessibility `focus` operation.
 - **Pages in a browser.** The agent chooses an option with `select` and not
   by invoking the option's own action, which on an option already chosen can
-  clear it. An option missing from the list may be in a drop-down that has to
-  be opened first, with an observation after it. `set_text` is refused with
+  clear it. An option of a drop-down is the one element the agent may act on
+  without seeing it in the frame, where the drop-down itself is in view. An
+  option missing from the list may be in a drop-down that has to be opened
+  first, with an observation after it. `set_text` is refused with
   `unsupported_capability` for a field in the page of a Chromium browser or an
   Electron application, so there the agent focuses the window and the field
   and enters the text with a text action.
