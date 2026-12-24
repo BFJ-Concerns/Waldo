@@ -31,8 +31,9 @@ use crate::{
         observe_targets, point, receipts_executed_in_order, wait_for_fixture_state,
     },
     outside_in::{
-        RuntimeHarness, accessibility_action, focus_niri_window, observe_window_with_accessibility,
-        parse_observation, stop_after_failure, tool_succeeded, write_redacted_response,
+        RuntimeHarness, accessibility_action, act_failure, failure, focus_niri_window,
+        note_failure, observe_window_with_accessibility, parse_observation, stop_after_failure,
+        tool_succeeded, write_redacted_response,
     },
     owned_process::ChildGuard,
     toolkit_fixtures::{FixtureSpec, SPECS},
@@ -124,6 +125,8 @@ struct StepRecord {
 struct Dispatched {
     /// The error code when Waldo refused the Act as a whole.
     refused: Option<String>,
+    /// Why Waldo refused the Act or stopped it early, and at which action.
+    failure: Option<String>,
     stop_reason: Option<String>,
     application_outcome: Option<ApplicationOutcome>,
     tool_succeeded: bool,
@@ -144,7 +147,7 @@ struct Completed {
 }
 
 impl Dispatched {
-    fn from_response(response: &Value, actions: usize) -> Self {
+    fn from_response(response: &Value, actions: &Value) -> Self {
         let structured = &response["result"]["structuredContent"];
         let refused = (response.get("error").is_none()
             && response["result"]["isError"] == true
@@ -154,6 +157,7 @@ impl Dispatched {
         let result = &structured["result"];
         Self {
             refused,
+            failure: act_failure(response, actions),
             stop_reason: result["stop_reason"].as_str().map(str::to_owned),
             application_outcome: serde_json::from_value(result["application_outcome"].clone()).ok(),
             tool_succeeded: tool_succeeded(response, "acted"),
@@ -166,7 +170,10 @@ impl Dispatched {
                         .collect()
                 })
                 .unwrap_or_default(),
-            every_action_executed: receipts_executed_in_order(response, actions),
+            every_action_executed: receipts_executed_in_order(
+                response,
+                actions.as_array().map_or(0, Vec::len),
+            ),
         }
     }
 }
@@ -194,46 +201,57 @@ fn step_passed(step: Step, dispatched: &Dispatched, completed: &Completed) -> bo
 }
 
 /// The task's outcome from its steps: passed only when every step ran and
-/// passed, and otherwise failed with the first shortfall named.
-fn task_outcome(steps: &[StepRecord], error: Option<&str>) -> (CampaignOutcome, Option<String>) {
-    if let Some(error) = error {
-        return (CampaignOutcome::Failed, Some(error.to_owned()));
-    }
-    if let Some(step) = steps.iter().find(|step| !step.passed) {
-        let dispatch = &step.dispatched;
-        let reason = match step.step {
-            Step::StaleActRefused => format!(
-                "the Act on the moved XWayland window was not refused as geometry_changed with nothing reaching the fixture: refused {:?}, {}",
-                dispatch.refused, step.completed.account
-            ),
-            _ if !dispatch.tool_succeeded
-                || dispatch.stop_reason.as_deref() != Some("completed")
-                || !dispatch.every_action_executed =>
-            {
-                format!(
-                    "{:?} did not return a complete Act: refused {:?}, stop reason {:?}, receipts {:?}",
-                    step.step, dispatch.refused, dispatch.stop_reason, dispatch.receipts
-                )
-            }
-            _ if dispatch.application_outcome != Some(ApplicationOutcome::Inconclusive) => format!(
-                "{:?} reported application outcome {:?} without a completion predicate",
-                step.step, dispatch.application_outcome
-            ),
-            _ => format!(
-                "{:?} was dispatched but did not complete: {}",
-                step.step, step.completed.account
-            ),
-        };
-        return (CampaignOutcome::Failed, Some(reason));
-    }
+/// passed and nothing went wrong around them, and otherwise failed with
+/// every shortfall and error named.
+fn task_outcome(steps: &[StepRecord], errors: &[String]) -> (CampaignOutcome, Option<String>) {
+    let mut reasons: Vec<String> = steps
+        .iter()
+        .filter(|step| !step.passed)
+        .map(step_shortfall)
+        .collect();
     let ran: Vec<Step> = steps.iter().map(|step| step.step).collect();
-    if ran != STEPS {
-        return (
-            CampaignOutcome::Failed,
-            Some(format!("the task ran {ran:?}, not every step")),
-        );
+    if errors.is_empty() && ran != STEPS {
+        reasons.push(format!("the task ran {ran:?}, not every step"));
     }
-    (CampaignOutcome::Passed, None)
+    reasons.extend(errors.iter().cloned());
+    if reasons.is_empty() {
+        (CampaignOutcome::Passed, None)
+    } else {
+        (CampaignOutcome::Failed, Some(reasons.join("; ")))
+    }
+}
+
+/// Why a step that did not pass did not.
+fn step_shortfall(step: &StepRecord) -> String {
+    let dispatch = &step.dispatched;
+    match step.step {
+        Step::StaleActRefused => format!(
+            "the Act on the moved XWayland window was not refused as geometry_changed with nothing reaching the fixture: refused {:?}, {}",
+            dispatch.refused, step.completed.account
+        ),
+        _ if !dispatch.tool_succeeded
+            || dispatch.stop_reason.as_deref() != Some("completed")
+            || !dispatch.every_action_executed =>
+        {
+            format!(
+                "{:?} did not return a complete Act: {}, receipts {:?}",
+                step.step,
+                dispatch
+                    .failure
+                    .as_deref()
+                    .unwrap_or("Waldo reported no failure"),
+                dispatch.receipts
+            )
+        }
+        _ if dispatch.application_outcome != Some(ApplicationOutcome::Inconclusive) => format!(
+            "{:?} reported application outcome {:?} without a completion predicate",
+            step.step, dispatch.application_outcome
+        ),
+        _ => format!(
+            "{:?} was dispatched but did not complete: {}",
+            step.step, step.completed.account
+        ),
+    }
 }
 
 /// The toolkits among the four whose fixtures were not admitted, each with
@@ -338,18 +356,28 @@ pub(crate) fn run(
     let result = launch_all(options, harness, &mut fixtures)
         .and_then(|()| run_steps(harness, &fixtures, &mut steps));
     let result = stop_after_failure(result, &mut harness.mcp);
+    let mut errors: Vec<String> = failure(&result).into_iter().collect();
     let mut removed = true;
     for fixture in &mut fixtures {
         let pid = fixture.child.child.id();
-        removed &= fixture.child.terminate_checked().is_ok()
-            && !Path::new("/proc").join(pid.to_string()).exists();
+        let ended = fixture.child.terminate_checked().and_then(|()| {
+            if Path::new("/proc").join(pid.to_string()).exists() {
+                return Err(std::io::Error::other("its process is still there"));
+            }
+            Ok(())
+        });
+        removed &= ended.is_ok();
+        note_failure(
+            &mut errors,
+            &format!("ending the {} fixture", fixture.spec.name),
+            ended,
+        );
         harness.evidence().write_json(
             format!("{DIRECTORY}/{}-final-state.json", fixture.spec.name),
             &read_state(&fixture.paths.state),
         )?;
     }
-    let error = result.err().map(|error| error.to_string());
-    let (outcome, reason) = task_outcome(&steps, error.as_deref());
+    let (outcome, reason) = task_outcome(&steps, &errors);
     let task = MixedApplicationTask {
         outcome,
         reason,
@@ -738,9 +766,8 @@ fn act(
         )?
         .ok_or_else(|| format!("the {label} Act exceeded the 45-second campaign limit"))?;
     let response_path = retain_act_response(harness.evidence().path(), label, &response)?;
-    let actions = request["actions"].as_array().map_or(0, Vec::len);
     Ok((
-        Dispatched::from_response(&response, actions),
+        Dispatched::from_response(&response, &request["actions"]),
         vec![request_path, response_path],
     ))
 }
@@ -914,6 +941,10 @@ mod tests {
         task_outcome, unavailable_toolkits,
     };
 
+    fn actions(count: usize) -> Value {
+        vec![json!({"type": "text"}); count].into()
+    }
+
     fn acted_response(actions: usize) -> Value {
         let receipts: Vec<_> = (0..actions)
             .map(|index| json!({"index": index, "status": "executed"}))
@@ -928,7 +959,7 @@ mod tests {
             &json!({"result": {"isError": true, "structuredContent": {
                 "type": "error", "error": {"code": code}
             }}}),
-            2,
+            &actions(2),
         )
     }
 
@@ -945,13 +976,48 @@ mod tests {
 
     #[test]
     fn a_receipt_without_the_fixture_s_effect_is_dispatch_not_completion() {
-        let dispatched = Dispatched::from_response(&acted_response(2), 2);
+        let dispatched = Dispatched::from_response(&acted_response(2), &actions(2));
         assert!(step(Step::ClipboardHandOff, dispatched.clone(), true).passed);
         let incomplete = step(Step::ClipboardHandOff, dispatched, false);
         assert!(!incomplete.passed);
-        let (outcome, reason) = task_outcome(&[incomplete], None);
+        let (outcome, reason) = task_outcome(&[incomplete], &["stopped".to_owned()]);
         assert_eq!(outcome, CampaignOutcome::Failed);
-        assert!(reason.unwrap().contains("dispatched but did not complete"));
+        // An error after a step that failed hides neither.
+        let reason = reason.unwrap();
+        assert!(
+            reason.contains("dispatched but did not complete"),
+            "{reason}"
+        );
+        assert!(reason.ends_with("; stopped"), "{reason}");
+    }
+
+    #[test]
+    fn every_failed_step_is_named_with_the_action_that_failed_and_why() {
+        let mut response = acted_response(2);
+        response["result"]["isError"] = json!(true);
+        let result = &mut response["result"]["structuredContent"]["result"];
+        result["stop_reason"] = json!("execution_failed");
+        result["receipts"][1] = json!({"index": 1, "status": "failed", "error": {
+            "code": "unsupported_capability", "message": "no keyboard"
+        }});
+        let stopped = Dispatched::from_response(&response, &actions(2));
+        let unseen = Dispatched::from_response(&acted_response(2), &actions(2));
+        let (outcome, reason) = task_outcome(
+            &[
+                step(Step::VisualActionAndCopy, stopped, false),
+                step(Step::ClipboardHandOff, unseen, false),
+            ],
+            &["ending the qt fixture failed: still running".to_owned()],
+        );
+        assert_eq!(outcome, CampaignOutcome::Failed);
+        let reason = reason.unwrap();
+        for expected in [
+            "action 2 (text) was failed (unsupported_capability: no keyboard)",
+            "ClipboardHandOff was dispatched but did not complete",
+            "ending the qt fixture failed",
+        ] {
+            assert!(reason.contains(expected), "{reason}");
+        }
     }
 
     #[test]
@@ -963,19 +1029,19 @@ mod tests {
         ] {
             let mut response = acted_response(2);
             response["result"]["structuredContent"]["result"][field] = value;
-            let dispatched = Dispatched::from_response(&response, 2);
+            let dispatched = Dispatched::from_response(&response, &actions(2));
             assert!(!step(Step::VisualActionAndCopy, dispatched, true).passed);
         }
 
         let mut response = acted_response(2);
         response["result"]["isError"] = json!(true);
-        let dispatched = Dispatched::from_response(&response, 2);
+        let dispatched = Dispatched::from_response(&response, &actions(2));
         assert!(!step(Step::VisualActionAndCopy, dispatched, true).passed);
 
         let mut response = acted_response(2);
         response["result"]["structuredContent"]["result"]["receipts"][1]["status"] =
             json!("not_attempted");
-        let dispatched = Dispatched::from_response(&response, 2);
+        let dispatched = Dispatched::from_response(&response, &actions(2));
         assert!(!step(Step::VisualActionAndCopy, dispatched, true).passed);
     }
 
@@ -1113,24 +1179,35 @@ mod tests {
                 .iter()
                 .map(|&kind| match kind {
                     Step::StaleActRefused => step(kind, stale.clone(), false),
-                    _ => step(kind, Dispatched::from_response(&acted_response(1), 1), true),
+                    _ => step(
+                        kind,
+                        Dispatched::from_response(&acted_response(1), &actions(1)),
+                        true,
+                    ),
                 })
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            task_outcome(&all(refused("geometry_changed")), None),
+            task_outcome(&all(refused("geometry_changed")), &[]),
             (CampaignOutcome::Passed, None)
         );
         assert_eq!(
-            task_outcome(&all(Dispatched::from_response(&acted_response(2), 2)), None).0,
+            task_outcome(
+                &all(Dispatched::from_response(&acted_response(2), &actions(2))),
+                &[]
+            )
+            .0,
             CampaignOutcome::Failed
         );
         assert_eq!(
-            task_outcome(&all(refused("geometry_changed"))[..4], None).0,
+            task_outcome(&all(refused("geometry_changed"))[..4], &[]).0,
             CampaignOutcome::Failed
         );
         assert_eq!(
-            task_outcome(&all(refused("geometry_changed")), Some("fixture lost")),
+            task_outcome(
+                &all(refused("geometry_changed")),
+                &["fixture lost".to_owned()]
+            ),
             (CampaignOutcome::Failed, Some("fixture lost".to_owned()))
         );
     }

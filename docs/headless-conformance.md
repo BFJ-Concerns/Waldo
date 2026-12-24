@@ -71,13 +71,17 @@ also as `fixture-output.log`. Every fixture runs in English whatever the
 session's language, since the circuits find some controls by the names a
 toolkit gives them.
 
-A journey or coherent Act that finished but fell short names everything it
-lacked. One whose fixture never showed the typed text, the drag or another
-input the check waits for fails with a time limit instead, and names none of
-them. The fixture's last state and events are then under `failures/`.
+A journey or coherent Act that fell short names everything it lacked, judged
+from the fixture's last state where an input it waited for never came. An Act
+that stopped part-way is told first, with its stop reason, the action that
+failed and why. In the coherent Act that is how a wait that ran out is told,
+beside the awaited process not being seen to end. An Act that Waldo refused
+whole left nothing to judge, and the cell gives the refusal. A circuit that
+could not go on names the checks that had failed before that, and the
+coordinate circuits after it are told as not judged.
 
 A check that fails sends Stop, and every clean-up step then runs: one that
-also fails is reported beside the first failure. Interrupting the verifier,
+also fails is told by its name, beside everything the checks found. Interrupting the verifier,
 or sending it SIGTERM, asks its controller to end first, so that it releases
 held keys and gives back a clipboard it holds, and then ends the fixtures. That
 can take some 25 seconds. A
@@ -87,10 +91,9 @@ the reason under `controller_shutdown_error`.
 Each toolkit journey types a private text. The saved request holds a label
 in its place, and the campaign ends by looking for that text in everything
 it kept. That search shows nothing unless a fixture received the text.
-`private_marker_typed` in `summary.json` is true once a toolkit journey has
-run to its end with the text in its fixture. It stays false where every
-journey stopped early, even if one had received the text by then. The campaign
-fails where it is false.
+`private_marker_typed` in `summary.json` is true once a toolkit journey has put
+the text in its fixture, whatever became of the journey after that. The
+campaign fails where it is false.
 
 The toolkit journeys check the entry's journal for the explicit F6 press
 and release and Ctrl+F7 chord, including each transition. The typed marker
@@ -102,7 +105,8 @@ journey then focuses another workspace on the same output and returns to
 the fixture through a window focus Act. The workspace and window focus
 records give Niri's focused ID before and after each Act and the target
 ID. Each Act must have moved focus to its target, and the window must end
-on the workspace it began on, with that workspace focused.
+on the workspace it began on, with that workspace focused. A focus Act that
+stopped part-way is told, and Niri's focus is judged all the same.
 
 The coherent Act checks where the pointer ended on the GTK surface after the
 entry click. It also checks that the process named by its Wait was reaped
@@ -122,7 +126,7 @@ verdict names each that was missing. It is `failed` where the grid changed and
 the wait or the picture missed it, and `inconclusive` where the grid did not do
 its part in time. A wait that times out returns no picture and is judged the
 same way. Where the grid never changed at all, the circuit fails with that and
-the Act's stop reason, and writes no `summary.json`.
+what became of the Act, and writes no `summary.json`.
 
 ### The clipboard circuit
 
@@ -159,7 +163,7 @@ It drives the installed MCP binding through five steps:
 
 `mixed-application/task.json` records each step twice. The `dispatched`
 record holds Waldo's refusal code, stop reason, receipts and application
-outcome. The `completed` record holds what the fixture's own state
+outcome, with the action that failed and why under `failure`. The `completed` record holds what the fixture's own state
 showed. An action step needs a successful Act with every receipt
 executed and the intended effect seen by the fixture. The steps ask
 Waldo to dispatch actions without verifying their effects, so the
@@ -167,6 +171,9 @@ expected application outcome is `inconclusive`. The staleness step
 retains the XWayland fixture states from before and after the refusal.
 Fixture states retain text digests. Act responses retain image digests
 where the image data can be decoded.
+
+A task that fails names every step that did not pass, and any error that
+ended it or fixture that could not be ended.
 
 The task is unavailable when any of the four fixtures was not admitted;
 its reason names each fixture that could not run and why, and its

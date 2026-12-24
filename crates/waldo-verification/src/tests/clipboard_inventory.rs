@@ -263,6 +263,7 @@ fn passing_summary() -> ClipboardSummary {
             restore_after_keep_failed_without_mutation: true,
         },
         controller_socket_removed: true,
+        problems: Vec::new(),
         teardown_error: None,
         privacy_scan: PrivacyScan {
             files_scanned: 0,

@@ -18,9 +18,10 @@ use crate::{
     clipboard_holder::ClipboardHolder,
     outside_in::{
         McpClient, Options, RuntimeHarness, accessibility_action, accessibility_handle_with_role,
-        after_checks, check_stop_response, every_step, failure, focused_output,
+        act_failure, after_checks, check_stop_response, every_step, failure, focused_output,
         legacy_fixture_command, observe_accessibility, observe_accessibility_transient,
-        observe_without_accessibility, require_stop, stop_after_failure, write_json,
+        observe_without_accessibility, reached, require_stop, stop_after_failure, with_unpassed,
+        write_json,
     },
     owned_process::{ChildGuard, output_within},
 };
@@ -40,6 +41,8 @@ pub struct ClipboardSummary {
     cancellation: CancellationEvidence,
     cleanup: CleanupEvidence,
     keep: KeepEvidence,
+    /// What went wrong in a check that no field above explains.
+    problems: Vec<String>,
     controller_socket_removed: bool,
     /// What the circuit could not end or remove afterwards.
     teardown_error: Option<String>,
@@ -169,6 +172,7 @@ impl ClipboardSummary {
         .filter(|(passed, _)| !passed)
         .map(|(_, check)| check.to_owned())
         .collect::<Vec<_>>();
+        failures.extend(self.problems.iter().cloned());
         for (passed, check, error) in [
             (
                 self.keep.exact_after_cleanup,
@@ -423,12 +427,30 @@ fn record(
 type Findings = (ClipboardSummary, Vec<Vec<u8>>);
 
 /// Runs every check and gives the clipboard back. Returns what was found,
-/// for [`conclude`] to complete, and the payloads evidence must not hold.
+/// for [`conclude`] to complete, and the payloads evidence must not hold. A
+/// check that keeps the rest from running is an error, which also names those
+/// that had already failed.
 fn run_checks(
     options: &Options,
     harness: &mut RuntimeHarness,
     holder: &mut ClipboardHolder,
 ) -> Result<Findings, Box<dyn std::error::Error>> {
+    let mut unpassed = Vec::new();
+    find(options, harness, holder, &mut unpassed).map_err(|error| with_unpassed(error, &unpassed))
+}
+
+fn find(
+    options: &Options,
+    harness: &mut RuntimeHarness,
+    holder: &mut ClipboardHolder,
+    unpassed: &mut Vec<String>,
+) -> Result<Findings, Box<dyn std::error::Error>> {
+    let mut problems = Vec::new();
+    let mut check = |passed: bool, what: &str| {
+        if !passed {
+            unpassed.push(what.to_owned());
+        }
+    };
     let mut transient = TransientDirectory::create(options.seed)?;
     let state_path = transient.0.join("fixture-state.json");
     let control_path = transient.0.join("fixture-control.json");
@@ -504,6 +526,7 @@ fn run_checks(
         .iter()
         .map(String::as_str)
         .eq(requested_atomic_order);
+    check(requested_order_preserved, "offered types kept their order");
     let atomic_round_trip = read_representations(
         &mut harness.mcp,
         &mut clipboard_observation_id,
@@ -526,6 +549,10 @@ fn run_checks(
     )?;
     let invalid_refused =
         is_invalid_request(&invalid) && clipboard_inventory(&seat)? == atomic_inventory;
+    check(
+        invalid_refused,
+        "invalid type refused without changing the clipboard",
+    );
     if invalid_refused {
         write_stage(&options.evidence_directory, "invalid_offer_refused")?;
     }
@@ -552,6 +579,9 @@ fn run_checks(
         "application/x-waldo-empty",
         &empty,
     )?;
+    check(utf8_exact, "UTF-8 text exact");
+    check(nul_binary_exact, "binary data with NUL exact");
+    check(empty_exact, "empty value exact");
     write_stage(&options.evidence_directory, "direct_values_verified")?;
 
     let maximum = vec![b'Z'; MAX_CLIPBOARD_BYTES];
@@ -574,6 +604,11 @@ fn run_checks(
         Vec::new(),
     )?;
     let over_refused = is_invalid_request(&over) && clipboard_inventory(&seat)? == before_over;
+    check(maximum_exact, "largest value exact");
+    check(
+        over_refused,
+        "value over the limit refused without changing the clipboard",
+    );
     if maximum_exact && over_refused {
         write_stage(&options.evidence_directory, "size_boundary_verified")?;
     }
@@ -607,7 +642,9 @@ fn run_checks(
         Vec::new(),
     )?;
     require_receipt(&copied, "executed")?;
-    let copied_state = wait_for_fixture(&state_path, |state| state.copy_count >= 1)?;
+    let copied_state = reached("the copy", &copied, || {
+        wait_for_fixture(&state_path, |state| state.copy_count >= 1)
+    })?;
 
     let destination_observation = observe_accessibility(
         &mut harness.mcp,
@@ -632,7 +669,9 @@ fn run_checks(
             "present": true
         })],
     )?;
-    let pasted_state = wait_for_fixture(&state_path, |state| state.digest_matches)?;
+    let pasted_state = reached("the paste into the masked field", &pasted, || {
+        wait_for_fixture(&state_path, |state| state.digest_matches)
+    })?;
     let submit_observation = observe_accessibility_transient(
         &mut harness.mcp,
         &output_id,
@@ -658,7 +697,9 @@ fn run_checks(
             "present": true
         })],
     )?;
-    let submitted_state = wait_for_fixture(&state_path, |state| state.accepted)?;
+    let submitted_state = reached("the submission", &submitted, || {
+        wait_for_fixture(&state_path, |state| state.accepted)
+    })?;
 
     let restore_observation = observe_without_accessibility(
         &mut harness.mcp,
@@ -678,6 +719,10 @@ fn run_checks(
     )?;
     require_receipt(&restored, "executed")?;
     let after_explicit_restore = clipboard_inventory(&seat)?;
+    check(
+        before == after_explicit_restore,
+        "clipboard exact after Restore",
+    );
     write_stage(&options.evidence_directory, "explicit_restore_verified")?;
 
     let unpreservable_mime = "application/x-waldo-unpreservable";
@@ -768,8 +813,12 @@ fn run_checks(
                 "present": true
             })],
         )?;
-        let final_state = wait_for_fixture(&state_path, |state| {
-            state.control_sequence == index as u64 + 1 && state.key_chords > configured.key_chords
+        let action = format!("the paste into the {scenario} field");
+        let final_state = reached(&action, &response, || {
+            wait_for_fixture(&state_path, |state| {
+                state.control_sequence == index as u64 + 1
+                    && state.key_chords > configured.key_chords
+            })
         })?;
         let application_outcome = application_outcome(&response);
         text_routes.push(TextRouteEvidence {
@@ -789,7 +838,9 @@ fn run_checks(
             &evidence.application_outcome,
             evidence.destination_digest_matched,
         ) {
-            return Err(format!("{} destination: {contradiction}", evidence.scenario).into());
+            let problem = format!("{} destination: {contradiction}", evidence.scenario);
+            check(false, &problem);
+            problems.push(problem);
         }
     }
     write_stage(&options.evidence_directory, "text_routes_verified")?;
@@ -866,7 +917,9 @@ fn run_checks(
         &cancellation_outcome,
         cancellation_state.digest_matches,
     ) {
-        return Err(format!("cancelled destination: {contradiction}").into());
+        let problem = format!("cancelled destination: {contradiction}");
+        check(false, &problem);
+        problems.push(problem);
     }
     write_stage(&options.evidence_directory, "cancellation_cleanup_verified")?;
 
@@ -891,24 +944,27 @@ fn run_checks(
         seat: &seat,
         baseline: &before,
     };
-    let exact_after_success = cleanup.exercise(
-        &mut harness.mcp,
-        "success",
-        &success_payload,
-        CleanupExit::StopAfterSuccess,
-    )?;
-    let exact_after_failure = cleanup.exercise(
-        &mut harness.mcp,
-        "failure",
-        &failure_payload,
-        CleanupExit::StopAfterFailure,
-    )?;
-    let exact_after_disconnect = cleanup.exercise(
-        &mut harness.mcp,
-        "disconnect",
-        &disconnect_payload,
-        CleanupExit::Disconnect,
-    )?;
+    let mut exact_after = [true; 3];
+    for (exact, (label, payload, exit)) in exact_after.iter_mut().zip([
+        ("success", &success_payload, CleanupExit::StopAfterSuccess),
+        ("failure", &failure_payload, CleanupExit::StopAfterFailure),
+        ("disconnect", &disconnect_payload, CleanupExit::Disconnect),
+    ]) {
+        if let Err(error) = cleanup.exercise(&mut harness.mcp, label, payload, exit) {
+            *exact = false;
+            let problem = format!("the {label} clean-up: {error}");
+            check(false, &problem);
+            problems.push(problem);
+            // The next one starts from the clipboard this should have left.
+            holder.restore()?;
+            wait_for_clipboard(&seat, &before)?;
+        }
+    }
+    let [
+        exact_after_success,
+        exact_after_failure,
+        exact_after_disconnect,
+    ] = exact_after;
 
     let keep_html = format!("<i>kept-{:x}</i>", options.seed);
     let keep_plain = format!("kept-{:x}", options.seed);
@@ -1059,6 +1115,7 @@ fn run_checks(
             repeated_keep_failed_without_mutation,
             restore_after_keep_failed_without_mutation,
         },
+        problems,
         // Filled in once the controller has ended and the evidence is whole.
         controller_socket_removed: false,
         teardown_error: failure(&teardown),
@@ -1096,7 +1153,7 @@ impl CleanupContext<'_> {
         label: &str,
         payload: &[u8],
         exit: CleanupExit,
-    ) -> Result<bool, Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let observation = observe_without_accessibility(
             mcp,
             self.output_id,
@@ -1116,7 +1173,7 @@ impl CleanupContext<'_> {
         label: &str,
         payload: &[u8],
         exit: CleanupExit,
-    ) -> Result<bool, Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let checks = (|| {
             let preserve = act_chained(
                 mcp,
@@ -1182,8 +1239,7 @@ impl CleanupContext<'_> {
             }
             self.wait_for(self.baseline)
         })?;
-        write_stage(self.directory, &format!("{label}_cleanup_verified"))?;
-        Ok(true)
+        write_stage(self.directory, &format!("{label}_cleanup_verified"))
     }
 
     fn inventory(&self) -> Result<Vec<RepresentationEvidence>, Box<dyn std::error::Error>> {
@@ -1549,12 +1605,8 @@ fn negative_case_contradiction(
 
 fn require_receipt(response: &Value, expected: &str) -> Result<(), Box<dyn std::error::Error>> {
     if response["result"]["isError"].as_bool() == Some(true) {
-        let message = response["result"]["content"]
-            .as_array()
-            .and_then(|content| content.iter().find(|item| item["type"] == "text"))
-            .and_then(|item| item["text"].as_str())
-            .unwrap_or("MCP returned an unstructured tool failure");
-        return Err(format!("Waldo MCP Act failed: {message}").into());
+        let why = act_failure(response, &Value::Null).unwrap_or_default();
+        return Err(format!("Waldo MCP Act failed: {why}").into());
     }
     let actual = first_status(response);
     if actual == expected {
