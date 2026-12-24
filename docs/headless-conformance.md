@@ -89,12 +89,15 @@ in its place, and the campaign ends by looking for that text in everything
 it kept. That search shows nothing unless a fixture received the text.
 `private_marker_typed` in `summary.json` is true once a toolkit journey has
 run to its end with the text in its fixture. It stays false where every
-journey stopped early, even if one had received the text by then.
+journey stopped early, even if one had received the text by then. The campaign
+fails where it is false.
 
 The toolkit journeys check the entry's journal for the explicit F6 press
 and release and Ctrl+F7 chord, including each transition. The typed marker
 has its own digest check. The surface journal must show three presses of
 the primary button from the input Act, each released before the next. The
+first must land where the relative pointer move ends, and a move past the
+middle of the pointer path must follow the last release. The
 journey then focuses another workspace on the same output and returns to
 the fixture through a window focus Act. The workspace and window focus
 records give Niri's focused ID before and after each Act and the target
@@ -128,8 +131,11 @@ separate process holds what was there from before the first change. It goes
 on serving the clipboard after the verifier has exited, until something
 else is copied, and gives it back by itself if the verifier is killed. A
 clipboard that could not be given back fails the circuit, and so does any
-other check its summary names. Each is told, whichever others failed. A read that gets no answer fails with its
-time limit instead of holding the campaign.
+other check its summary names. Each is told, whichever others failed. A read
+that gets no answer fails with its time limit instead of holding the
+campaign. The cancelled paste counts only where the Stop came while it was
+waiting. On a machine so busy that the paste ran out its own second first,
+the check fails and says so.
 
 ### The mixed-application task
 

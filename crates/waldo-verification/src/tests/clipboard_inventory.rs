@@ -226,6 +226,7 @@ fn passing_summary() -> ClipboardSummary {
         },
         unpreservable_prior_offer: UnpreservableOfferEvidence {
             receipt_status: "failed".into(),
+            error_code: Some(UNPRESERVABLE_CODE.into()),
             key_chords_unchanged: true,
             clipboard_unchanged: true,
         },
@@ -241,6 +242,7 @@ fn passing_summary() -> ClipboardSummary {
         }],
         cancellation: CancellationEvidence {
             receipt_status: "indeterminate".into(),
+            error_code: Some("cancelled".into()),
             application_outcome: "inconclusive".into(),
             stop_released_session: true,
             destination_digest_matched: false,
@@ -282,6 +284,14 @@ fn each_failed_clipboard_check_is_named_alone() {
         (
             |summary| summary.unpreservable_prior_offer.receipt_status = "executed".into(),
             "paste over an unpreservable clipboard refused",
+        ),
+        (
+            |summary| summary.unpreservable_prior_offer.error_code = Some("internal".into()),
+            "paste over an unpreservable clipboard refused",
+        ),
+        (
+            |summary| summary.cancellation.error_code = Some("backend_failure".into()),
+            "Stop came while the paste was waiting",
         ),
         (
             |summary| summary.text_routes[0].destination_digest_matched = false,
@@ -347,6 +357,23 @@ fn a_clipboard_not_given_back_at_the_end_hides_no_failed_check() {
         error.contains("no fixture") && error.contains("no answer"),
         "{error}"
     );
+}
+
+#[test]
+fn a_refusal_counts_only_for_its_own_reason() {
+    let refused = |code: &str| {
+        json!({"result": {"structuredContent": {"result": {"receipts": [
+            {"status": "failed", "error": {"code": code}}
+        ]}}}})
+    };
+    assert!(first_refused_with(
+        &refused("invalid_request"),
+        "invalid_request"
+    ));
+    assert!(!first_refused_with(
+        &refused("backend_failure"),
+        "invalid_request"
+    ));
 }
 
 #[test]

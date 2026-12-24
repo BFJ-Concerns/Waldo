@@ -263,6 +263,8 @@ struct FixtureSegmentEvidence {
     state: FixtureState,
     explicit_keys_seen: bool,
     surface_buttons_seen: bool,
+    relative_move_seen: bool,
+    pointer_path_seen: bool,
     event_count: usize,
     /// The input Act returned one executed receipt per action, in action order.
     receipts_complete: bool,
@@ -514,6 +516,11 @@ impl FinalCampaignSummary {
             (
                 self.sensitive_payloads_retained,
                 "the evidence retained a private payload",
+            ),
+            (
+                !self.private_marker_typed,
+                "no toolkit journey ended with the private text in its fixture, so the search \
+                 of the evidence for that text shows nothing",
             ),
         ]
         .into_iter()
@@ -784,6 +791,14 @@ fn journey_shortfall(spec: FixtureSpec, segment: &FixtureSegmentEvidence) -> Opt
             segment.surface_buttons_seen,
             "exactly three presses of the primary button on the surface, each then released",
         ),
+        (
+            segment.relative_move_seen,
+            "the relative pointer move, by where the first press landed",
+        ),
+        (
+            segment.pointer_path_seen,
+            "the pointer path, by a move past its middle after the drag",
+        ),
         (counters.clicks >= 2, "two clicks"),
         (counters.entry_clicks >= 1, "a click on the text entry"),
         (counters.drags >= 1, "a drag"),
@@ -912,6 +927,48 @@ fn surface_buttons_seen(events: &[FixtureEvent]) -> bool {
         )
 }
 
+/// The journey's relative move, in logical pixels: from the surface's far
+/// corner towards its middle, and well over what a position may be out by.
+const RELATIVE_MOVE: (f64, f64) = (-24.0, -18.0);
+
+/// The first press is made where the relative move left the pointer. Its place
+/// is journalled with it, while a toolkit may merge the moves before it.
+fn relative_move_seen(events: &[FixtureEvent], targets: LogicalTargets) -> bool {
+    let landing = (
+        targets.boundary_b.0 + RELATIVE_MOVE.0,
+        targets.boundary_b.1 + RELATIVE_MOVE.1,
+    );
+    events
+        .iter()
+        .find(|event| event.control == "interaction-surface" && event.kind == "pointer_pressed")
+        .is_some_and(|press| near_target(press, landing, targets))
+}
+
+/// The path runs from the drag's end to the surface's centre, and nothing else
+/// moves the pointer there after the last release. A move past its middle shows
+/// it, since a toolkit may merge the last of them.
+fn pointer_path_seen(events: &[FixtureEvent], targets: LogicalTargets) -> bool {
+    let from = surface_position(targets.drag_to, targets);
+    let to = surface_position(targets.centre, targets);
+    let (run, rise) = (to.0 - from.0, to.1 - from.1);
+    let Some(released) = events.iter().rposition(|event| {
+        event.control == "interaction-surface" && event.kind == "pointer_released"
+    }) else {
+        return false;
+    };
+    events[released..]
+        .iter()
+        .filter(|event| event.control == "interaction-surface" && event.kind == "pointer_moved")
+        .filter_map(|event| event.x.zip(event.y))
+        .any(|(x, y)| {
+            // How far along the path the move is, and how far to its side.
+            let length = run.hypot(rise);
+            let along = ((x - from.0) * run + (y - from.1) * rise) / length;
+            let aside = ((x - from.0) * rise - (y - from.1) * run) / length;
+            (length / 2.0..=length + 3.0).contains(&along) && aside.abs() <= 3.0
+        })
+}
+
 fn run_fixture_checks(
     harness: &mut RuntimeHarness,
     spec: FixtureSpec,
@@ -939,7 +996,7 @@ fn run_fixture_checks(
         "actions": [
             {"type": "pointer_move_absolute", "position": point(targets.boundary_a)},
             {"type": "pointer_move_absolute", "position": point(targets.boundary_b)},
-            {"type": "pointer_move_relative", "delta": {"x": -4.0, "y": -3.0}},
+            {"type": "pointer_move_relative", "delta": {"x": RELATIVE_MOVE.0, "y": RELATIVE_MOVE.1}},
             {"type": "pointer_button", "button": "primary", "state": "pressed"},
             {"type": "pointer_button", "button": "primary", "state": "released"},
             {"type": "pointer_click", "position": point(targets.centre), "button": "primary", "count": 1},
@@ -1001,6 +1058,8 @@ fn run_fixture_checks(
         state,
         explicit_keys_seen: explicit_keys_seen(act_events)?,
         surface_buttons_seen: surface_buttons_seen(act_events),
+        relative_move_seen: relative_move_seen(act_events, targets),
+        pointer_path_seen: pointer_path_seen(act_events, targets),
         event_count: events.len(),
         receipts_complete: receipts_executed_in_order(
             &response,
@@ -1496,16 +1555,25 @@ fn confirmed_exit(
         && reaped_at.is_some_and(|reaped_at| sent_at < reaped_at && reaped_at < received_at)
 }
 
-/// GTK's journal uses the painted region as its origin, as do the
-/// target coordinates after conversion from desktop logical pixels.
+/// A desktop's logical point as the fixtures journal it, whose origin is the
+/// surface's painted region.
+fn surface_position(point: (f64, f64), targets: LogicalTargets) -> (f64, f64) {
+    (
+        (point.0 - targets.surface_origin.0) / targets.surface_scale.0,
+        (point.1 - targets.surface_origin.1) / targets.surface_scale.1,
+    )
+}
+
+/// Whether an event was journalled at `point`, a logical point of the desktop.
+fn near_target(event: &FixtureEvent, point: (f64, f64), targets: LogicalTargets) -> bool {
+    let (x, y) = surface_position(point, targets);
+    event.x.zip(event.y).is_some_and(|(actual_x, actual_y)| {
+        (actual_x - x).abs() <= 3.0 && (actual_y - y).abs() <= 3.0
+    })
+}
+
 fn standalone_move_seen(events: &[FixtureEvent], targets: LogicalTargets) -> bool {
-    let near = |event: &FixtureEvent, point: (f64, f64)| {
-        let x = (point.0 - targets.surface_origin.0) / targets.surface_scale.0;
-        let y = (point.1 - targets.surface_origin.1) / targets.surface_scale.1;
-        event.x.zip(event.y).is_some_and(|(actual_x, actual_y)| {
-            (actual_x - x).abs() <= 3.0 && (actual_y - y).abs() <= 3.0
-        })
-    };
+    let near = |event: &FixtureEvent, point| near_target(event, point, targets);
     let mut events = events.iter();
     let drag_started_at_target = events
         .find(|event| event.control == "interaction-surface" && event.kind == "pointer_pressed")
@@ -2455,6 +2523,63 @@ mod targeting_tests {
         assert!(!standalone_move_seen(&journal, planned));
     }
 
+    #[test]
+    fn the_relative_move_and_the_path_are_each_shown_by_where_the_pointer_was() {
+        let observation = observed_window();
+        let region = surface_region(&observation, 0).unwrap();
+        let geometry = FixtureTargetGeometry {
+            surface: rect(10.0, 10.0, 200.0, 100.0),
+            entry: rect(10.0, 120.0, 200.0, 30.0),
+        };
+        let planned = targets(&observation, region, &geometry).unwrap();
+        let surface = "interaction-surface";
+        let at = |kind: &str, point: (f64, f64)| {
+            let (x, y) = super::surface_position(point, planned);
+            event(kind, surface, Some(x), Some(y))
+        };
+        let corner = planned.boundary_b;
+        let landing = (
+            corner.0 + super::RELATIVE_MOVE.0,
+            corner.1 + super::RELATIVE_MOVE.1,
+        );
+        assert!(super::relative_move_seen(
+            &[at("pointer_moved", corner), at("pointer_pressed", landing)],
+            planned
+        ));
+        // Without the relative move the press lands on the corner.
+        assert!(!super::relative_move_seen(
+            &[at("pointer_moved", landing), at("pointer_pressed", corner)],
+            planned
+        ));
+
+        let part_way = |share: f64| {
+            (
+                planned.drag_to.0 + share * (planned.centre.0 - planned.drag_to.0),
+                planned.drag_to.1 + share * (planned.centre.1 - planned.drag_to.1),
+            )
+        };
+        let released = at("pointer_released", planned.drag_to);
+        for (point, shown) in [
+            (part_way(0.8), true),
+            (part_way(1.0), true),
+            (part_way(0.1), false),
+            (planned.drag_from, false),
+            (corner, false),
+        ] {
+            let journal = [released.clone(), at("pointer_moved", point)];
+            assert_eq!(
+                super::pointer_path_seen(&journal, planned),
+                shown,
+                "{point:?}"
+            );
+        }
+        // The same move before the drag's end is another action's.
+        assert!(!super::pointer_path_seen(
+            &[at("pointer_moved", part_way(0.8)), released],
+            planned
+        ));
+    }
+
     /// The surface's part of a journey's journal: three clicks of the primary
     /// button, with the entry's own click after them.
     fn surface_journal() -> Vec<FixtureEvent> {
@@ -2534,6 +2659,8 @@ mod targeting_tests {
             state,
             explicit_keys_seen: true,
             surface_buttons_seen: true,
+            relative_move_seen: true,
+            pointer_path_seen: true,
             event_count: 16,
             receipts_complete: true,
             focus: focus_moves(),
@@ -2551,6 +2678,8 @@ mod targeting_tests {
                 "pointer moves",
             ),
             (|segment| segment.surface_buttons_seen = false, "presses"),
+            (|segment| segment.relative_move_seen = false, "relative"),
+            (|segment| segment.pointer_path_seen = false, "path"),
             (|segment| segment.state.counters.clicks = 1, "two clicks"),
             (
                 |segment| segment.state.counters.entry_clicks = 0,
@@ -3188,6 +3317,10 @@ mod verdict_tests {
             (
                 |summary| summary.sensitive_payloads_retained = true,
                 "retained a private payload",
+            ),
+            (
+                |summary| summary.private_marker_typed = false,
+                "for that text shows nothing",
             ),
         ];
         for &(fail, expected) in failing {

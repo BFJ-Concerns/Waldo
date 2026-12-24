@@ -48,6 +48,10 @@ pub struct ClipboardSummary {
     sensitive_payloads_retained: bool,
 }
 
+/// How a paste is refused where the clipboard it would replace is too large to
+/// keep.
+const UNPRESERVABLE_CODE: &str = "unsupported_capability";
+
 impl ClipboardSummary {
     /// Every check this run did not pass; an empty list is its acceptance.
     pub fn failures(&self) -> Vec<String> {
@@ -94,7 +98,9 @@ impl ClipboardSummary {
                 "submission's application outcome",
             ),
             (
-                self.unpreservable_prior_offer.receipt_status == "failed",
+                self.unpreservable_prior_offer.receipt_status == "failed"
+                    && self.unpreservable_prior_offer.error_code.as_deref()
+                        == Some(UNPRESERVABLE_CODE),
                 "paste over an unpreservable clipboard refused",
             ),
             (
@@ -116,6 +122,10 @@ impl ClipboardSummary {
                         )
                 }),
                 "pasted text delivered to an accepting field",
+            ),
+            (
+                self.cancellation.error_code.as_deref() == Some("cancelled"),
+                "Stop came while the paste was waiting",
             ),
             (
                 self.cancellation.stop_released_session,
@@ -238,6 +248,9 @@ struct TextRouteEvidence {
 #[derive(Debug, Serialize)]
 struct CancellationEvidence {
     receipt_status: String,
+    /// `cancelled` where the Stop ended the paste, and another code where the
+    /// paste had run out its own time before the Stop came.
+    error_code: Option<String>,
     application_outcome: String,
     stop_released_session: bool,
     destination_digest_matched: bool,
@@ -247,6 +260,7 @@ struct CancellationEvidence {
 #[derive(Debug, Serialize)]
 struct UnpreservableOfferEvidence {
     receipt_status: String,
+    error_code: Option<String>,
     key_chords_unchanged: bool,
     clipboard_unchanged: bool,
 }
@@ -548,6 +562,7 @@ fn run_checks(
         "application/x-waldo-boundary",
         &maximum,
     )? == maximum_digest;
+    let before_over = clipboard_inventory(&seat)?;
     let over_maximum = vec![b'Y'; MAX_CLIPBOARD_BYTES + 1];
     let over = act_chained(
         &mut harness.mcp,
@@ -558,12 +573,7 @@ fn run_checks(
         )],
         Vec::new(),
     )?;
-    let over_refused = is_invalid_request(&over)
-        && read_digest(
-            &mut harness.mcp,
-            &mut clipboard_observation_id,
-            "application/x-waldo-boundary",
-        )? == maximum_digest;
+    let over_refused = is_invalid_request(&over) && clipboard_inventory(&seat)? == before_over;
     if maximum_exact && over_refused {
         write_stage(&options.evidence_directory, "size_boundary_verified")?;
     }
@@ -959,7 +969,8 @@ fn run_checks(
         Vec::new(),
     )?;
     let repeated_keep_failed_without_mutation =
-        first_status(&repeated_keep) == "failed" && clipboard_inventory(&seat)? == keep_expected;
+        first_refused_with(&repeated_keep, "invalid_request")
+            && clipboard_inventory(&seat)? == keep_expected;
     let restore_after_keep = act_chained(
         &mut harness.mcp,
         &mut keep_observation_id,
@@ -969,8 +980,9 @@ fn run_checks(
         })],
         Vec::new(),
     )?;
-    let restore_after_keep_failed_without_mutation = first_status(&restore_after_keep) == "failed"
-        && clipboard_inventory(&seat)? == keep_expected;
+    let restore_after_keep_failed_without_mutation =
+        first_refused_with(&restore_after_keep, "invalid_request")
+            && clipboard_inventory(&seat)? == keep_expected;
     let keep_cleanup: Result<(), Box<dyn std::error::Error>> = require_stop(&mut harness.mcp)
         .map_err(|error| format!("Keep cleanup: {error}").into())
         .and_then(|()| {
@@ -1017,12 +1029,14 @@ fn run_checks(
         },
         unpreservable_prior_offer: UnpreservableOfferEvidence {
             receipt_status: first_status(&unpreservable).into(),
+            error_code: first_error_code(&unpreservable),
             key_chords_unchanged: before_unpreservable.key_chords == after_unpreservable.key_chords,
             clipboard_unchanged: unpreservable_inventory == unpreservable_expected,
         },
         text_routes,
         cancellation: CancellationEvidence {
             receipt_status: first_status(&cancelled).into(),
+            error_code: first_error_code(&cancelled),
             application_outcome: cancellation_outcome,
             stop_released_session:
                 stop_response["result"]["structuredContent"]["result"]["released_sessions"]
@@ -1462,6 +1476,17 @@ fn first_status(response: &Value) -> &str {
     result(response)["receipts"][0]["status"]
         .as_str()
         .unwrap_or("missing")
+}
+
+fn first_error_code(response: &Value) -> Option<String> {
+    result(response)["receipts"][0]["error"]["code"]
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// Whether the first action failed for this reason and no other.
+fn first_refused_with(response: &Value, code: &str) -> bool {
+    first_status(response) == "failed" && first_error_code(response).as_deref() == Some(code)
 }
 
 fn first_route(response: &Value) -> Option<String> {
