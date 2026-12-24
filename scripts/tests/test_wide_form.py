@@ -1,12 +1,10 @@
 """Exercise the fixture's real GTK widgets on an isolated X display."""
 
-import os
 from pathlib import Path
-import subprocess
 import sys
 import unittest
 
-from fixture_window import require_fixture_window
+from fixture_window import require_fixture_window, run_in_window
 
 FIXTURES = Path(__file__).resolve().parents[2] / "crates/waldo-verification/fixtures"
 
@@ -14,12 +12,8 @@ FIXTURES = Path(__file__).resolve().parents[2] / "crates/waldo-verification/fixt
 class WideFormTest(unittest.TestCase):
     def test_reviews_can_only_be_submitted_while_wide(self):
         require_fixture_window(self)
-        result = subprocess.run(
-            ["xvfb-run", "-a", "-s", "-screen 0 1280x800x24", sys.executable,
-             str(Path(__file__).resolve()), "--gtk-check"],
-            env={**os.environ, "GDK_BACKEND": "x11", "GSK_RENDERER": "cairo", "GTK_A11Y": "none"},
-            capture_output=True, text=True, timeout=20,
-        )
+        result = run_in_window(
+            Path(__file__).resolve(), "--gtk-check", accessibility="none", timeout=20)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
