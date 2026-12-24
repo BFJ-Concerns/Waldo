@@ -15,6 +15,7 @@ use std::{
     io::{self, Write as _},
     os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _},
     path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use crate::config_directory;
@@ -86,7 +87,8 @@ impl StandingPermissions {
         file.try_exists().map_err(|error| at(&file, &error))
     }
 
-    /// Keeps this permission until it is taken back.
+    /// Keeps this permission until it is taken back. The file takes its name
+    /// only once it is whole, so one that could not be written permits nothing.
     pub fn give(&self, permission: Permission) -> io::Result<()> {
         let file = self.file(permission).ok_or_else(|| {
             io::Error::new(
@@ -101,14 +103,27 @@ impl StandingPermissions {
                 .create(directory)
                 .map_err(|error| at(directory, &error))?;
         }
+        // Two of this process's own writing at once would name one file.
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let unfinished = file.with_file_name(format!(
+            ".{}.{}-{}",
+            permission.file_name(),
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .mode(0o600)
-            .open(&file)
+            .open(&unfinished)
             .and_then(|mut opened| opened.write_all(permission.explanation().as_bytes()))
-            .map_err(|error| at(&file, &error))
+            .and_then(|()| fs::rename(&unfinished, &file))
+            .map_err(|error| {
+                // What is left of it permits nothing.
+                let _ = fs::remove_file(&unfinished);
+                at(&file, &error)
+            })
     }
 
     /// Takes this permission back. One never given is already so.
