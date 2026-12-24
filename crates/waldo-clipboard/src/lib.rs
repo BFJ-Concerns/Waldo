@@ -124,15 +124,21 @@ impl PreservationState {
                 "no clipboard preservation guard is active",
             ))
         })?;
-        if guard.id != preservation_id
-            || guard.owner != cancellation.owner()
-            || guard.session != cancellation.driving_session()
-        {
+        if guard.owner != cancellation.owner() || guard.session != cancellation.driving_session() {
             return Err(ActionExecutionFailure::not_executed(ProtocolError {
                 code: ErrorCode::NotLeaseOwner,
                 message: "clipboard preservation guard belongs to another driving session".into(),
                 retryable: false,
             }));
+        }
+        if guard.id != preservation_id {
+            return Err(ActionExecutionFailure::not_executed(
+                ProtocolError::invalid_request(format!(
+                    "clipboard preservation {} is not active: the guard this driving session holds is {}, whose identifier its clipboard_preserve receipt gave",
+                    preservation_id.get(),
+                    guard.id.get()
+                )),
+            ));
         }
         if cancellation.is_cancelled() {
             return Err(ActionExecutionFailure::not_executed(cancelled()));
@@ -2390,10 +2396,31 @@ mod tests {
         let guard_number = ClipboardPreservationId::new(1);
         let other_number = ClipboardPreservationId::new(2);
 
-        for (difference, guard_owner, guard_session, asked_number) in [
-            ("number", caller_owner, caller_session, other_number),
-            ("owner", other_owner, caller_session, guard_number),
-            ("session", caller_owner, other_session, guard_number),
+        for (difference, guard_owner, guard_session, asked_number, refusal, says) in [
+            (
+                "number",
+                caller_owner,
+                caller_session,
+                other_number,
+                ErrorCode::InvalidRequest,
+                "the guard this driving session holds is 1",
+            ),
+            (
+                "owner",
+                other_owner,
+                caller_session,
+                guard_number,
+                ErrorCode::NotLeaseOwner,
+                "another driving session",
+            ),
+            (
+                "session",
+                caller_owner,
+                other_session,
+                guard_number,
+                ErrorCode::NotLeaseOwner,
+                "another driving session",
+            ),
         ] {
             let executor = guarded_executor(guard_owner, guard_session);
             for action in [
@@ -2409,7 +2436,7 @@ mod tests {
                     matches!(
                         &result,
                         Err(ActionExecutionFailure::NotExecuted { error })
-                            if error.code == ErrorCode::NotLeaseOwner
+                            if error.code == refusal && error.message.contains(says)
                     ),
                     "{action:?} with a differing {difference}: {result:?}"
                 );
