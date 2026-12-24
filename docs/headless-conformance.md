@@ -78,7 +78,9 @@ them. The fixture's last state and events are then under `failures/`.
 
 A check that fails sends Stop, and every clean-up step then runs: one that
 also fails is reported beside the first failure. Interrupting the verifier,
-or sending it SIGTERM, ends its fixtures and its controller with it. A
+or sending it SIGTERM, asks its controller to end first, so that it releases
+held keys and gives back a clipboard it holds, and then ends the fixtures. That
+can take some 25 seconds. A
 campaign that could not end its controller still writes its summary, with
 the reason under `controller_shutdown_error`.
 

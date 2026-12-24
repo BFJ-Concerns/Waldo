@@ -906,9 +906,12 @@ impl RuntimeHarness {
         runtime.create_directory("waldo")?;
         let socket = runtime.path().join(SOCKET_NAME);
 
-        // In a group of its own, which an interrupted verifier ends.
-        let controller =
-            ChildGuard::spawn_group(&mut controller_command(&options.waldod, &socket)?)?;
+        // An interrupted verifier ends it too. It is asked to, so that it
+        // lets go of the keys and gives back the clipboard it may hold.
+        let controller = ChildGuard::spawn_group_asked_to_end(&mut controller_command(
+            &options.waldod,
+            &socket,
+        )?)?;
         wait_for_path(&socket, Duration::from_secs(5))?;
         let mcp = McpClient::start(&options.mcp, runtime.path())?;
         let current_exe = std::env::current_exe()?;

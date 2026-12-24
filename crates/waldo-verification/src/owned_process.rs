@@ -2,27 +2,53 @@
 //! started in turn, whatever became of the check it served.
 
 use std::{
-    collections::BTreeSet,
+    collections::BTreeMap,
     fs, io,
     io::Read,
     os::unix::process::CommandExt,
     process::{Child, Command, Output, Stdio},
-    sync::{Mutex, PoisonError},
+    sync::{Mutex, MutexGuard, PoisonError},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
 use nix::{
     errno::Errno,
-    sys::signal::{Signal, killpg},
+    sys::signal::{Signal, kill, killpg},
     unistd::Pid,
 };
 
 /// How long a killed process group may take to leave the process table.
 const GROUP_EXIT_LIMIT: Duration = Duration::from_secs(2);
 
+/// How long a process asked to end may take over it. A controller gives back
+/// each desktop it drives and ends its private ones first.
+const REQUESTED_EXIT_LIMIT: Duration = Duration::from_secs(20);
+
+/// How a group is ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Ending {
+    /// Killed at once.
+    Killed,
+    /// Its leader is asked to end first, and has something to give back.
+    Asked,
+}
+
 /// The groups still owned, for [`end_groups`].
-static GROUPS: Mutex<BTreeSet<i32>> = Mutex::new(BTreeSet::new());
+static GROUPS: Mutex<Groups> = Mutex::new(Groups {
+    owned: BTreeMap::new(),
+    interrupted: false,
+});
+
+struct Groups {
+    owned: BTreeMap<i32, Ending>,
+    /// Set once the verifier is ending on a signal and may start no more.
+    interrupted: bool,
+}
+
+fn groups() -> MutexGuard<'static, Groups> {
+    GROUPS.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// A child process that does not outlive its guard.
 #[derive(Debug)]
@@ -30,6 +56,7 @@ pub(crate) struct ChildGuard {
     pub(crate) child: Child,
     /// The process group the child leads, where it has one of its own.
     group: Option<i32>,
+    ending: Ending,
 }
 
 impl ChildGuard {
@@ -38,6 +65,7 @@ impl ChildGuard {
         Ok(Self {
             child: command.spawn()?,
             group: None,
+            ending: Ending::Killed,
         })
     }
 
@@ -45,22 +73,50 @@ impl ChildGuard {
     /// of its own. A fixture's launcher can leave the window to a
     /// descendant, which ending the launcher alone would leave open.
     pub(crate) fn spawn_group(command: &mut Command) -> io::Result<Self> {
+        Self::spawn_group_ending(command, Ending::Killed)
+    }
+
+    /// Like [`Self::spawn_group`], for a leader that is asked to end, so that
+    /// it can give back what it holds. It is killed only where it does not.
+    pub(crate) fn spawn_group_asked_to_end(command: &mut Command) -> io::Result<Self> {
+        Self::spawn_group_ending(command, Ending::Asked)
+    }
+
+    fn spawn_group_ending(command: &mut Command, ending: Ending) -> io::Result<Self> {
+        // Held across the start, so a signal finds the process either owned
+        // or never started.
+        let mut groups = groups();
+        if groups.interrupted {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "the verifier was interrupted",
+            ));
+        }
         let child = command.process_group(0).spawn()?;
         let group = i32::try_from(child.id()).map_err(io::Error::other)?;
-        GROUPS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(group);
+        groups.owned.insert(group, ending);
         Ok(Self {
             child,
             group: Some(group),
+            ending,
         })
     }
 
     /// Ends the process, and its group where it leads one. Succeeds only
-    /// once nothing it covers is still running.
+    /// once nothing it covers is still running, and only where a process that
+    /// was asked to end did so.
     pub(crate) fn terminate_checked(&mut self) -> io::Result<()> {
-        let running = self.child.try_wait()?.is_none();
+        let mut running = self.child.try_wait()?.is_none();
+        let mut refused = false;
+        if running && self.ending == Ending::Asked {
+            ask_to_end(self.child.id() as i32)?;
+            let deadline = Instant::now() + REQUESTED_EXIT_LIMIT;
+            while running && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+                running = self.child.try_wait()?.is_none();
+            }
+            refused = running;
+        }
         // The group is signalled even where its leader has gone, since what
         // the leader started may not have.
         match self.group {
@@ -74,10 +130,16 @@ impl ChildGuard {
         if let Some(group) = self.group {
             wait_for_empty_group(group)?;
             self.group = None;
-            GROUPS
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&group);
+            groups().owned.remove(&group);
+        }
+        if refused {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "it was killed, having not ended within {} seconds of being asked to",
+                    REQUESTED_EXIT_LIMIT.as_secs()
+                ),
+            ));
         }
         Ok(())
     }
@@ -89,11 +151,48 @@ impl Drop for ChildGuard {
     }
 }
 
-/// Kills every process group still owned. A terminal's interrupt reaches
-/// only the verifier's own group, so its signal handler calls this.
+/// Ends every process group still owned and lets no other start. A terminal's
+/// interrupt reaches only the verifier's own group, so its signal handler
+/// calls this. The leaders to be asked go first, while the fixtures and the
+/// desktop they give things back to are still there.
 pub(crate) fn end_groups() {
-    for group in GROUPS.lock().unwrap_or_else(PoisonError::into_inner).iter() {
+    let owned = {
+        let mut groups = groups();
+        groups.interrupted = true;
+        groups.owned.clone()
+    };
+    let asked: Vec<i32> = owned
+        .iter()
+        .filter(|(_, ending)| **ending == Ending::Asked)
+        .map(|(group, _)| *group)
+        .collect();
+    for leader in &asked {
+        let _ = ask_to_end(*leader);
+    }
+    let deadline = Instant::now() + REQUESTED_EXIT_LIMIT;
+    while Instant::now() < deadline
+        && asked
+            .iter()
+            .any(|leader| process_stat(*leader).is_some_and(|stat| !stat.exited))
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    // Those a guard has seen end meanwhile are gone from the list, and their
+    // numbers may be another's by now.
+    for group in groups().owned.keys() {
         let _ = kill_group(*group);
+    }
+}
+
+/// Whether the verifier is ending on a signal.
+pub(crate) fn interrupted() -> bool {
+    groups().interrupted
+}
+
+fn ask_to_end(process: i32) -> io::Result<()> {
+    match kill(Pid::from_raw(process), Signal::SIGTERM) {
+        Ok(()) | Err(Errno::ESRCH) => Ok(()),
+        Err(error) => Err(error.into()),
     }
 }
 
