@@ -32,18 +32,19 @@ This needs Rust 1.88 or later and the libxkbcommon development headers.
 - a check that every test Cargo ignored was run, omitted for a missing
   prerequisite or is listed as opt-in
 
-It stops at the first failure. `scripts/gate --all` continues through
-every stage after a failure, runs every test target though one before it
-failed, and names the stages that failed, and
+It stops at the first stage that fails. `scripts/gate --all` continues
+through every stage after a failure and names the stages that failed, and
 `scripts/gate --check` runs every stage except the tests. Individual
 ignored test invocations have five minutes, including any compilation.
 The Python suite has ten minutes and the disposable session stage has
 twenty minutes.
 
 The final test summary names each test left out and why: a missing
-prerequisite, a Python skip, or, in a full run that failed, an ignored test
-the gate never reached. It includes those recorded in the disposable
-session. The live clipboard tests are opt-in and are named separately.
+prerequisite, a Python skip, or a stage, a failed check or an interruption
+that ended the run before it. The workspace suite and the Python suite are
+each named as a whole where they never started. The summary includes what
+the disposable session left out. The live clipboard tests are opt-in and
+are named separately.
 
 `#[ignore]` a Rust test that needs something the machine may lack, and add
 it to `scripts/gate` with a check for what it needs, or to the script's
@@ -67,8 +68,8 @@ The Python suite runs with `python3`, or the interpreter
 its missing prerequisite. Set `WALDO_GATE_REQUIRE_FIXTURE_WINDOWS=1` and
 `WALDO_GATE_REQUIRE_PRIVATE_DESKTOPS=1` to make missing fixture window or
 private desktop prerequisites fail the gate. The first covers PySide6 for
-the Qt fixture test too. The hosted gate sets both
-flags, so missing prerequisites for those tests fail CI.
+the Qt fixture test too. The hosted gate sets both flags, so missing
+prerequisites for those tests fail CI.
 
 ## Tests that need a live desktop
 
