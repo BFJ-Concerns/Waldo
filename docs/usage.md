@@ -330,9 +330,10 @@ The agent records an answer given in conversation with `permission`:
 | `always` | A yes for good, for every agent that uses this configuration home |
 | `ask` | Any yes is taken back, and the person is asked first |
 
-`accounts` takes the same values, for the person's saved passwords and the
-accounts they are signed in to, on any desktop. Waldo cannot tell when an
-agent uses one of those, so it refuses nothing on that account and relies on
+`accounts` takes the same values, for using the person's saved passwords,
+signing in as them and opening a program with their own profile, on any
+desktop. What is already signed in on their live desktop comes under
+`live_desktop`. Waldo cannot tell when an agent does one of those, so it refuses nothing on that account and relies on
 the agent to say when it needs them. A call that names neither changes nothing.
 
 `needed` lists what the agent's task needs, `live_desktop`, `accounts` or both.
@@ -359,7 +360,8 @@ request, that request is served and its result says so in
 `permission_limitation`.
 
 A yes for good is a file, `live-desktop` or `accounts`, in
-`${XDG_CONFIG_HOME:-$HOME/.config}/waldo/permissions`. The file being there
+`${XDG_CONFIG_HOME:-$HOME/.config}/waldo/permissions`, by the
+`XDG_CONFIG_HOME` that Waldo was installed with. The file being there
 is the permission, whatever is in it. The server looks for it at each
 request, so one taken back holds from an agent's next request. An `act`
 already running is not interrupted: use `stop`. `waldo permission` shows and
@@ -372,7 +374,8 @@ as for a tool call, and has it before the command runs.
 ## Command-line client
 
 `waldo` speaks the same protocol as the MCP server. Run
-`waldo <command> --help` for a command's options.
+`waldo <command> --help` for a command's options, and `waldo --version` for the
+release and the commit it was built from.
 
 | Command | Does | Prints |
 | --- | --- | --- |
@@ -1111,8 +1114,8 @@ connection with, and `waldo schema` prints the major as `schema_major`. The
 controller serves only a client that names the controller's own major; any
 other gets an `incompatible_schema` error that gives both numbers.
 `./install-local` installs both ends together, so that error means one of them
-is still running from an earlier build: start a new agent session, so that it
-launches the installed MCP server, or restart the controller with
+is still running from an earlier build: quit the app the agent runs in and open
+it again, so that it launches the installed MCP server, or restart the controller with
 `systemctl --user restart waldod`.
 
 A request document you kept under an earlier major may need changing before

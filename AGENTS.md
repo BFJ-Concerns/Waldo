@@ -66,7 +66,12 @@ plugin, proves plugin loading and image delivery on a private desktop (with
 no supported agent on `PATH`, it checks `waldo-mcp` there itself), and
 records the live environment it found — outputs, scale, transforms, keyboard
 layout, capabilities — as the installation's profile. It needs the active
-Niri session. `plugins/waldo/` is the plugin source; never patch the installed
+Niri session. `./uninstall-local` takes an installation away again, and changes
+with the installer: whatever one puts in place, the other removes or names. The
+installer writes what it was given and where it put things to
+`share/waldo/installation.json` beside the installed `bin`. The uninstaller
+reads it, and so does each installed program, so that `waldo` in any shell
+goes by the agents' configuration home and socket. `plugins/waldo/` is the plugin source; never patch the installed
 copy. With the service running, `waldo --desktop live query` shows the
 live desktop's profile, capabilities, outputs and keyboard layout.
 
@@ -97,7 +102,8 @@ live desktop's profile, capabilities, outputs and keyboard layout.
   Codex CLI no field at all, because with approvals bypassed that is all it
   accepts by itself. An answer is recorded as its line is read, before the call
   that asked for it goes on. The controller and the `waldo` CLI ask nothing.
-  `waldo-settings` keeps the permissions given for good. Nothing here defends
+  `waldo-settings` keeps the permissions given for good, in the installation's
+  own configuration home. Nothing here defends
   against an agent that sets out to get round it.
 - `waldo-settings` declares every runtime setting once — each value that
   differs between machines or people — while `install-local` reads its own
