@@ -1475,6 +1475,7 @@ mod tests {
             first_released_at: Mutex<Option<Instant>>,
             input_failure: Option<&'static str>,
             first_restore_failure: Option<&'static str>,
+            second_restore_failure: Option<&'static str>,
         }
 
         impl ActionExecutor for ReleaseCount {
@@ -1495,7 +1496,10 @@ mod tests {
                         ..BackendCleanup::default()
                     }
                 } else {
-                    BackendCleanup::default()
+                    BackendCleanup {
+                        clipboard_restore: self.second_restore_failure.map(str::to_owned),
+                        ..BackendCleanup::default()
+                    }
                 }
             }
         }
@@ -1587,10 +1591,18 @@ mod tests {
             const INPUT: &str = "a pointer button may still be held";
             const CLIPBOARD: &str = "the clipboard could not be restored";
 
-            for desktop_closes in [false, true] {
+            const CLIPBOARD_AGAIN: &str = "the clipboard was refused a second time";
+
+            // Whether the desktop closes during the handover, which refuses
+            // it, and what the ending that takes over then meets as it tries
+            // the clipboard again.
+            for (desktop_closes, retry_failure) in
+                [(false, None), (true, None), (true, Some(CLIPBOARD_AGAIN))]
+            {
                 let releases = Arc::new(ReleaseCount {
                     input_failure: Some(INPUT),
                     first_restore_failure: Some(CLIPBOARD),
+                    second_restore_failure: retry_failure,
                     ..ReleaseCount::default()
                 });
                 let state = Arc::new(ServiceState::new(
@@ -1670,12 +1682,17 @@ mod tests {
                             if error.code == ErrorCode::UnknownDesktop
                             && error.message.contains(INPUT) && error.message.contains(CLIPBOARD)
                     ));
-                    assert!(matches!(
-                        ended,
-                        ServerMessage::DesktopEnded { result, .. }
-                            if result.desktop_id == desktop_id
-                            && result.cleanup_limitation.as_deref() == Some(INPUT)
-                    ));
+                    // The retry's own outcome replaces the first failure to
+                    // restore; the input nobody confirmed stays reported.
+                    let limitation = match retry_failure {
+                        Some(again) => format!("{INPUT}; {again}"),
+                        None => INPUT.to_owned(),
+                    };
+                    let ServerMessage::DesktopEnded { result, .. } = ended else {
+                        panic!("EndDesktop failed: {ended:?}");
+                    };
+                    assert_eq!(result.desktop_id, desktop_id);
+                    assert_eq!(result.cleanup_limitation, Some(limitation));
                     assert_eq!(releases.count.load(Ordering::Relaxed), 2);
                 } else {
                     let limitation = format!("{INPUT}; {CLIPBOARD}");
