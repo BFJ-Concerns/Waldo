@@ -518,6 +518,11 @@ the cause can pass. Where it stands says what ran:
   could not be taken, `verification` could not be measured, or its condition
   was false. The receipts, not this error, say which actions ran.
 
+`retryable` speaks of the cause, not of the batch. An Act runs its actions from
+the first one every time, so one that ran any action is not sent again: that
+would click or type twice. The agent observes and plans a new batch of only
+what is still to do.
+
 [Errors](usage.md#errors) says what every code means. These ask something of
 the agent:
 
@@ -525,16 +530,28 @@ the agent:
 | --- | --- |
 | `invalid_request` | Change the request as the message says. Sent unchanged, it is refused again |
 | `permission_needed` | Go by *When permission is refused* |
-| `unsupported_capability` | Use another route, or tell the operator. Sending it again does not help, except for text refused over a held key, which goes once the key is released |
-| `focus_changed`, `geometry_changed`, `target_lost`, `stale_observation` | Observe again and plan the batch anew. A pointer, key, text or accessibility action that follows a window or workspace action in one batch brings these on itself, so it goes in a new batch |
+| `unsupported_capability` | Use another route, or tell the operator. The same action can succeed later where `retryable` is true, as when the `accessibility` text route could not find the focused field, and where a keyboard refusal's cause has gone (*The keyboard's refusals*, *Text over held keys*) |
+| `focus_changed`, `geometry_changed`, `target_lost`, `stale_observation` | Observe again and plan the batch anew. A pointer, key, text or accessibility action that follows a window or workspace action in one batch brings these on itself, so it goes in a new batch. For an Observe refused with one of them, see below the table |
 | `stale_accessibility_target` | Take the handle from a new observation, as below. From a text action, go by *Text entry that refuses* |
 | `unknown_desktop` | Go by [When a private desktop ends](#when-a-private-desktop-ends) |
 | `lease_held` | Wait, then Query, whose `desktops` names the connection driving. Where it stays held, tell the operator |
 | `cancelled` | Do not send the Act again as a retry, and observe before planning (*Stop's scope*) |
 | `wait_failed` | Look for the change in the newest image, and wait again as *Gestures and waits longer than a minute* says |
 | `verification_failed` | In a receipt, look at the element before sending anything again. In `completion_error`, read the image and wait for an effect that is only late |
-| `backend_failure` | Send the request again only where `retryable` is true and no receipt is `indeterminate` |
+| `backend_failure` | Where nothing ran and `retryable` is true, send the request again. Where any action ran or may have run, observe and plan only what is still to do |
 | `internal` | Observe before sending anything again |
+
+An Observe can be refused too, and the same Observe is refused again until its
+cause changes:
+
+- **`focus_changed`**: the window named as its `source` does not have focus.
+  The agent observes the output instead, or focuses the window first.
+- **`target_lost`**: that window has closed or is on no workspace an output
+  shows, or a window named in `accessibility_window` is not on the workspace
+  the observed output shows. The agent finds it with Query, and focuses it if
+  it is still there.
+- **`stale_observation`**: Waldo no longer holds the observation named in
+  `continue_from`. The agent leaves that out.
 
 `stale_accessibility_target` from an accessibility action has three causes,
 and each needs its own observation with `include_accessibility`:

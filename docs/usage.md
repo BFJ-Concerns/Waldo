@@ -627,6 +627,10 @@ where the cause can pass. Where it stands says what ran:
   stopped: the closing observation could not be taken, or `verification` could
   not be measured or was false.
 
+`retryable` does not mean that a whole `act` can be sent again. Each `act` runs
+from its first action, so where any action ran, or may have run, sending the
+same one again can repeat it. Observe, and send only what is still to do.
+
 | Code | Means |
 | --- | --- |
 | `invalid_request` | The request is malformed or asks for something Waldo does not do, as the message says. Change it before sending it again |
@@ -634,9 +638,9 @@ where the cause can pass. Where it stands says what ran:
 | `permission_needed` | The request is about the live desktop and the person has not said yes ([Permission](#permission)) |
 | `unknown_desktop` | The controller serves no desktop by that identifier, as once a private desktop has ended |
 | `stale_observation` | Waldo does not hold an observation the request names, for this connection on that desktop, or no longer keeps the pixels a comparison needs |
-| `focus_changed` | The focused window is not the one the cited observation recorded, or focus left the field text was going to |
+| `focus_changed` | The focused window is not the one the cited observation recorded, or focus left the field text was going to. From an `observe`, the window named as its source does not have focus |
 | `geometry_changed` | The observed window or its output has moved, changed size or been transformed since |
-| `target_lost` | A window, workspace or output the request needs has gone, or a window named in `accessibility_window` is no longer on the workspace the output shows |
+| `target_lost` | A window, workspace or output the request needs has gone, a window to be observed is on no workspace an output shows, or a window named in `accessibility_window` is no longer on the workspace the output shows |
 | `stale_accessibility_target` | The element is no longer as the observation had it, or is in a window the batch may not act on ([Reading a window beside the focused one](#reading-a-window-beside-the-focused-one)) |
 | `lease_held` | Another connection drives the desktop, a lease on it is still being released, or a batch of the caller's own is still running |
 | `not_lease_owner` | A handover came from a connection that does not hold the lease, or a clipboard guard belongs to another driving session |
@@ -648,10 +652,14 @@ where the cause can pass. Where it stands says what ran:
 | `unknown_connection` | The request names a connection the controller does not have, as in a handover |
 | `internal` | Waldo itself failed |
 
-After `focus_changed`, `geometry_changed`, `target_lost` or
-`stale_observation`, observe again and plan the batch from the new
-observation. [When text entry refuses](#when-text-entry-refuses) says what the
-codes mean for text.
+After an `act` refused with `focus_changed`, `geometry_changed`, `target_lost`
+or `stale_observation`, observe again and plan the batch from the new
+observation. An `observe` refused with one of these is refused again until its
+cause changes. Focus the window or observe its output after `focus_changed`,
+bring the window back into view after `target_lost`, and leave out
+`continue_from` after `stale_observation`.
+[When text entry refuses](#when-text-entry-refuses) says what the codes mean
+for text.
 
 ### A batch a Stop interrupts
 
@@ -938,15 +946,16 @@ characters; the receipt says why readback was unavailable.
 ### When text entry refuses
 
 A text action that is `failed` entered nothing. One that is `indeterminate`
-may have: read the field before sending the text again.
+may have: read the field before sending the text again, whatever `retryable`
+says. Send the text by itself: the actions before it in the batch have run.
 
 | Code | Comes from | Means | Next |
 | --- | --- | --- | --- |
 | `focus_changed` | Every route | The focused window is not the one the cited observation recorded or, by a route that checks the field, focus left the field after the action found it | Observe, put focus where the text belongs and send it again |
 | `stale_accessibility_target` | `accessibility`, `clipboard_paste`, `automatic` | Waldo could no longer read whether the field had focus | The same |
-| `unsupported_capability` | Every route | The route cannot enter this text here: no editable field for `accessibility`, text beyond ASCII by that route, or a [keyboard refusal](#keyboard-refusals) | Use another route, or release the key the message names |
+| `unsupported_capability` | Every route | The route cannot enter this text here: no editable field for `accessibility`, text beyond ASCII by that route, or a [keyboard refusal](#keyboard-refusals). With `retryable` true, the `accessibility` route could not find the focused field | Use another route, or release the key the message names. Where `retryable` is true, the same route can work later |
 | `backend_failure`, `failed` | Every route | Something Waldo works through failed, or another program took the clipboard before the paste chord. `retryable` says whether the same request can succeed | Send it again where `retryable` is true |
-| `backend_failure`, `indeterminate` | `clipboard_paste`, `automatic` | The paste could not be confirmed in the field, or the clipboard could not be put back | Read the field first |
+| `backend_failure`, `indeterminate` | `clipboard_paste`, `virtual_keyboard`, `automatic` | The paste could not be confirmed in the field, the clipboard could not be put back, or the connection to the compositor failed after the keys were queued | Read the field first, even where `retryable` is true |
 | `verification_failed`, `indeterminate` | `accessibility`, `automatic` | The text was sent and not seen in the field | Read the field first |
 | `cancelled` | Every route | A Stop ended the action. `failed` where nothing had been sent, `indeterminate` where something may have been | Observe before sending anything again |
 
