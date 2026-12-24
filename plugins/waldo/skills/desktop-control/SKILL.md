@@ -15,10 +15,9 @@ Waldo lets you see and operate graphical applications through `query`,
   launched into it. Work here unless the task needs the live desktop.
 - **The live desktop** is the operator's own Niri session, where they may be
   working: your input there moves their pointer and focus, and the clipboard
-  is theirs. It needs their permission (below), and is for work they have
-  asked to have done there, or a task that your private desktop cannot serve
-  or that needs something they already have open: a window, a signed-in
-  application, a document in progress.
+  is theirs. It is for work they have asked to have done there, or a task
+  that your private desktop cannot serve or that needs something they already
+  have open: a window, a signed-in application, a document in progress.
 
 Waldo is for a machine the operator controls: do not represent it as fit for
 any other, a shared workstation included.
@@ -33,10 +32,9 @@ the operator has not already authorised — so the approval can be obtained
 before that step runs.
 
 Guidance needed only at a particular moment is in files beside this one,
-each named below, where it applies, by its path from this skill's directory:
-read it at that point, before you act. Where this skill reached you as an
-MCP resource and not as a file, each of them is a resource beside it: put
-its path in place of `SKILL.md` in this skill's URI.
+each named below where it applies, by its path from this skill's directory:
+read it then, before you act. Where this skill reached you as an MCP resource
+and not as a file, put that path in place of `SKILL.md` in this skill's URI.
 
 ## The operator's permission
 
@@ -44,19 +42,26 @@ Two things are the operator's to allow, for this once or always:
 
 - **Their live desktop**: looking at it, even with a Query, working on it,
   or launching a program onto it. A yes covers everything open there,
-  signed-in windows included.
+  signed-in windows included. Just send the request: where no yes stands,
+  their app asks them while it waits.
 - **Their accounts**, on either kind of desktop: using their saved passwords,
-  their own application profile or logins, or signing in as them. Waldo
-  cannot see you do this and refuses nothing, so asking rests on you.
+  their own application profile or logins, or signing in as them.
 
-Before you use either, call `permission` with `{}`. Where it answers `once`
-or `always`, go ahead and say nothing of it. A request of theirs that itself
-puts the work on their live desktop is a yes for this once: record
-`{"live_desktop":"once"}` and go ahead. One that itself tells you to use a
-password, profile or login of theirs is a yes for that alone, this once: go
-ahead, and record nothing. Otherwise read `references/asking-permission.md`
-and ask them. After a no, or with nobody to answer, leave it alone, do what
-you can without it, and say what you could not do and why.
+Waldo cannot see you launch onto the live desktop from the shell, or use
+their accounts. Before either, call `permission` with
+`{"needed":["live_desktop"]}`, `{"needed":["accounts"]}` or both in one list,
+and go ahead only on `permitted`. The app's question cannot say what you want
+it for: where that is not plain, tell them first.
+
+A request of theirs that itself puts the work on their live desktop is a yes
+for this once: record `{"live_desktop":"once"}` before you start there. One
+that itself tells you to use a password, profile or login of theirs is a yes
+for that alone: go ahead, with no call.
+
+After a no or an unanswered question, leave it alone, do what you can without
+it, say what you could not do and why, and do not ask again. Read
+`references/asking-permission.md` when told the app cannot ask, when they say
+always or take a yes back, and when a yes you had is gone.
 
 ## Naming the desktop
 
@@ -78,9 +83,8 @@ desktop.
 - `{"type":"live"}` is the operator's live desktop.
 
 Act names no desktop: a batch runs on the desktop its observation was taken
-on. Every Query result and observation carries the `desktop_id` it describes.
-Output, workspace, window and accessibility element identifiers belong to the
-desktop that reported them and mean nothing on another.
+on. Output, workspace, window and accessibility element identifiers belong to
+the desktop that reported them and mean nothing on another.
 
 ### When your private desktop cannot serve the task
 
@@ -89,7 +93,7 @@ desktop that is running can still lack something the task needs: X11, for a
 program that has no Wayland support, or the operator's settings and logins.
 
 In either case read `references/private-desktop-cannot-serve.md` before you
-ask the operator for anything or turn to their live desktop.
+turn to the live desktop or their accounts.
 
 ### When your private desktop ends
 
@@ -116,9 +120,8 @@ desktop ended before anything showed whether it took effect.
    lease state. `{"include_windows":true,"desktop":{"type":"private"}}`
    starts your private desktop and returns its `desktop_id` and the output
    and window identifiers the later steps rely on. Every tool takes its
-   request as this bare JSON object; there is no wrapper. `capabilities`
-   says which capture and action routes are available. A Query `request_id`
-   is transport correlation only and never grounds an Act.
+   request as this bare JSON object; there is no wrapper. A Query
+   `request_id` is transport correlation only and never grounds an Act.
 2. On a private desktop, launch the applications the task needs (below): it
    starts empty.
 3. Observe the relevant output:
@@ -175,15 +178,14 @@ desktop ended before anything showed whether it took effect.
    fresh observation rather than reusing old coordinates.
 7. When the task is done, abandoned or failed, close everything you opened
    (below), on a private desktop as much as on the live one; a graceful window
-   `close` is an Act and needs the lease. Then Stop when the desktop portion
-   of the task is finished, abandoned or handed back to the operator. Stop
-   cancels the active batch and releases the driving lease and any held
-   input on every desktop you were driving. It closes no applications,
-   removes no files and ends no desktop: a private desktop stays as you left
-   it. Stop overtakes Act on the same connection: an Act it withdraws is
-   answered `cancelled`, in a message that names the Stop, with none of its
-   actions run. That answer is the Stop taking effect, so do not send the
-   Act again as a retry.
+   `close` is an Act and needs the lease. Then Stop, as you also do to hand
+   back to the operator. Stop cancels the active batch and releases the
+   driving lease and any held input on every desktop you were driving. It
+   closes no applications, removes no files and ends no desktop. Stop
+   overtakes Act on the same connection: an Act it withdraws is answered
+   `cancelled`, in a message that names the Stop, with none of its actions
+   run. That answer is the Stop taking effect, so do not send the Act again
+   as a retry.
 
 ## What an Act result shows
 

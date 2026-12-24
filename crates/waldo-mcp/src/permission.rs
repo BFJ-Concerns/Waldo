@@ -45,8 +45,7 @@ use crate::{
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Answer {
-    /// No yes stands, so the operator is asked first. Sent when they take a
-    /// yes back.
+    /// No yes stands. Send it when the operator takes a yes back.
     Ask,
     /// Yes, until this server process ends, which is usually when the session
     /// does. Also for a yes that does not say how long.
@@ -56,24 +55,29 @@ pub(crate) enum Answer {
     Always,
 }
 
-/// What the operator has told you. A field left out changes nothing; with both
-/// left out the call only reports what stands.
+/// What the task needs permission for, and what the operator has told you in
+/// the conversation. An answer left out changes nothing; with every field left
+/// out the call only reports what stands.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PermissionRequest {
-    /// Looking at the operator's live desktop, working on it and launching
-    /// programs onto it, with everything open there.
+    /// The operator's answer on their live desktop: looking at it, working on
+    /// it and launching programs onto it, with everything open there.
     pub live_desktop: Option<Answer>,
-    /// Using the operator's saved passwords, their own application profiles or
-    /// logins, or signing in as them, on any desktop.
+    /// The operator's answer on their accounts: using their saved passwords,
+    /// their own application profiles or logins, or signing in as them, on any
+    /// desktop.
     pub accounts: Option<Answer>,
-    /// What your task needs of the two. Where no yes stands for it, the
-    /// operator is asked, and the outcome says what came of that.
+    /// What you are about to use. Where no yes stands for some of it, the
+    /// operator's app puts one question to them for all of that, and `outcome`
+    /// in the result says what came of it. Answers sent in the same call are
+    /// recorded first.
     #[serde(default)]
     pub needed: Vec<Needed>,
 }
 
-/// One of the two things that are the operator's to allow.
+/// One of the two things that are the operator's to allow, each as the field
+/// of the same name describes it.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Needed {
@@ -385,7 +389,7 @@ impl Permissions {
                 };
                 kept.err().map(|error| {
                     format!(
-                        "The operator's always could not be kept, and holds as once: {error}. Go ahead, and tell the operator that agents will ask again in later sessions."
+                        "The operator's always could not be kept, and holds as once: {error}. Go ahead, and tell the operator that they will be asked again in later sessions."
                     )
                 })
             }
@@ -412,7 +416,7 @@ impl Permissions {
 
 fn unreadable(error: &io::Error) -> String {
     format!(
-        "Waldo could not read whether the operator has already said always, and goes by ask until they answer: {error}."
+        "Waldo could not read whether the operator has already said always, and takes it that they have not: {error}. Tell the operator."
     )
 }
 
