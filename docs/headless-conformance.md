@@ -74,7 +74,8 @@ toolkit gives them.
 A journey or coherent Act that falls short names everything it lacked. A
 check that fails sends Stop before its fixture is ended, and every
 clean-up step then runs: one that also fails is reported beside the first
-failure. A campaign that could not end its controller still writes its
+failure. Interrupting the verifier, or sending it SIGTERM, ends its
+fixtures and its controller with it. A campaign that could not end its controller still writes its
 summary, with the reason under `controller_shutdown_error`.
 
 Each toolkit journey types a private text. The saved request holds a label
@@ -99,7 +100,6 @@ mixed-application, coherent Act and legacy circuit cells link to the replies
 they retained, including replies they could not use and the capability query
 the coordinate circuits begin with.
 
-### The clipboard circuit
 ### The delayed change
 
 The coordinate circuit's first step clicks a grid that shows nothing of the
@@ -109,6 +109,7 @@ wait reported a change and the returned picture shows it. It fails where the
 wait reported a change the picture lacks, or missed one the grid had made.
 `delayed_completion` in the circuit's `summary.json` records each part.
 
+### The clipboard circuit
 
 The clipboard circuit replaces the session's clipboard and gives it back. A
 separate process holds what was there from before the first change. It goes

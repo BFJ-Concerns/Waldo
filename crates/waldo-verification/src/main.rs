@@ -331,8 +331,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Ends the fixtures before an interrupt ends the verifier. They run in
-/// process groups of their own, which a terminal's interrupt does not reach.
+/// Ends the fixtures and the controller before a signal ends the verifier.
+/// They run in process groups of their own, which a terminal's interrupt does
+/// not reach.
 async fn end_when_signalled() {
     use tokio::signal::unix::{SignalKind, signal};
 
