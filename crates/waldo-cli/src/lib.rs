@@ -7,6 +7,7 @@ use std::{
     io::{self, Read},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
+    sync::LazyLock,
 };
 
 use base64::Engine;
@@ -26,9 +27,20 @@ mod permission;
 
 use permission::{Rule, Subject};
 
+/// The release, and the commit `install-local` built it from. A build made
+/// any other way has only the release to give.
+static VERSION: LazyLock<String> = LazyLock::new(|| {
+    let release = env!("CARGO_PKG_VERSION");
+    match option_env!("WALDO_SOURCE_REVISION") {
+        Some(revision) if !revision.is_empty() => format!("{release} ({revision})"),
+        _ => release.to_owned(),
+    }
+});
+
 #[derive(Debug, Parser)]
 #[command(
     name = "waldo",
+    version = VERSION.as_str(),
     about = "Observe and control the Niri desktop and the private desktops beside it"
 )]
 pub struct Arguments {
@@ -234,7 +246,8 @@ pub async fn execute(arguments: Arguments) -> Result<Value, CliError> {
         return Ok(serde_json::to_value(published_schema())?);
     }
     if let Command::Permission { subject, rule } = arguments.command {
-        let standing = StandingPermissions::from_environment();
+        let standing = StandingPermissions::load()
+            .map_err(|error| CliError::Permission(io::Error::other(error)))?;
         return permission::report(subject.zip(rule), &standing)
             .map(Value::String)
             .map_err(CliError::Permission);

@@ -17,16 +17,20 @@ Waldo's binaries read their settings from
 WALDO_CLIPBOARD_PASTE_CHORD=ctrl+shift+v
 ```
 
-As the XDG base directory specification requires, a relative or empty
-`XDG_CONFIG_HOME` is ignored. When neither it nor `HOME` is an absolute path,
-no settings file is read.
+Installed programs use the configuration home the installer was run with,
+whatever `XDG_CONFIG_HOME` says where they are started
+([Checking the installation](installation.md#checking-the-installation)). A
+build you run without installing it goes by its own environment. As the XDG base
+directory specification requires, a relative or empty `XDG_CONFIG_HOME` is then
+ignored, and when neither it nor `HOME` is an absolute path, no settings file is
+read.
 
 Blank lines and lines starting with `#` are ignored, values are not quoted,
 and a name that is not a setting is an error. A setting can also come from
 the process environment, and some have a command-line flag; the flag wins,
-then the environment, then the settings file, then the default. Every Waldo
-binary reads the file whenever it resolves a setting, however it was
-launched. Restart `waldod` after changing a value it reads.
+then the environment, then a value the installer was run with, then the
+settings file, then the default. Every Waldo binary reads the file whenever it
+resolves a setting, however it was launched. Restart `waldod` after changing a value it reads.
 
 | Setting | Default | Effect |
 | --- | --- | --- |
@@ -84,11 +88,13 @@ proof clients regardless of the caller's `PATH`.
 The installed service and MCP server use the configuration home and runtime
 environment overrides from the installation. A new agent session loads that
 configuration from the installed plugin, and any other agent from the
-settings the installer prints for it. For command-line diagnostics, use
-the command the installer prints. If you use `waldo` directly, put the
-installed binary on `PATH` and use the same configuration home and socket.
+settings the installer prints for it. The installed programs find both in the
+installer's record beside them, so `waldo` needs neither set in your shell.
 Settings in that configuration home's `waldo/settings` apply to all three
 binaries unless overridden.
+
+The installer sets `WALDO_SOURCE_REVISION` for Cargo to the commit it builds,
+for `waldo --version` to print. It is not yours to set.
 
 Rehearsals use `<install root>/home/.config` and default to a private socket
 beneath `WALDO_RUNTIME_DIR`.

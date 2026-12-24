@@ -18,7 +18,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use crate::config_directory;
+use crate::{SettingsError, config_directory, installation::Installation};
 
 /// Something of the person's an agent needs their permission to use.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -60,11 +60,14 @@ pub struct StandingPermissions {
 }
 
 impl StandingPermissions {
-    /// The permissions beside this process's settings file.
-    pub fn from_environment() -> Self {
-        Self {
-            directory: config_directory().map(|directory| directory.join("permissions")),
-        }
+    /// The permissions beside this process's settings file, which are the
+    /// ones every agent of the same installation goes by.
+    pub fn load() -> Result<Self, SettingsError> {
+        let installation = Installation::of_this_program()?;
+        Ok(Self {
+            directory: config_directory(installation.as_ref())
+                .map(|directory| directory.join("permissions")),
+        })
     }
 
     /// The permissions kept in `directory`, which need not exist yet.

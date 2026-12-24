@@ -91,10 +91,18 @@ see what the controller currently offers.
 
 ## Checking the installation
 
+`waldo --version` prints the release and the commit it was built from, with
+`-modified` after a commit whose checkout had changes of its own.
+
 A normal installation ends by printing a command that queries the controller
-from a shell. It includes the installed `waldo` path, the configuration home
-and any explicit socket override. Add `--include-windows` to include the live
-desktop's window list.
+from a shell. Add `--include-windows` to include the live desktop's window
+list.
+
+The installer records what it was given and where it put things in
+`share/waldo/installation.json`, beside the `bin` directory the programs are
+in. The programs read their configuration home and any overrides there, so
+`waldo` in any shell uses the same controller and the same permissions as your
+agents.
 
 A new agent session starts the plugin's `waldo-mcp` by absolute path with the
 installation's runtime overrides.

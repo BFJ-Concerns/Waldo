@@ -93,7 +93,8 @@ waldo permission live-desktop ask
 waldo permission accounts ask
 ```
 
-The change holds from an agent's next request. It does not end a plain yes,
+The command changes what the agents of the same installation go by, whichever
+shell you run it in. The change holds from an agent's next request. It does not end a plain yes,
 which holds until you quit the app or tell the agent to stop. Put `always` in
 place of `ask` to allow something for good.
 

@@ -90,6 +90,8 @@ resolve_installation() {
     waldod_bin="$bin_dir/waldod"
     waldo_bin="$bin_dir/waldo"
     mcp_bin="$bin_dir/waldo-mcp"
+    # Each installed program looks for this beside its own bin directory.
+    installation_record="$cargo_root/share/waldo/installation.json"
     # Claude Code registers a directory marketplace by its root, which carries
     # the manifest and the plugin directories it lists.
     claude_marketplace_root="$(realpath -m -- "$(dirname -- "$plugin_home")")"
@@ -245,6 +247,77 @@ run_proof() {
     return 1
 }
 
+# The configuration home and every override this installation was given, as a
+# JSON object. The service, the agents' servers and the installed programs all
+# go by the same ones.
+installation_environment() {
+    jq -n --args '
+        $ENV | with_entries(select(.key as $key | $ARGS.positional | index($key) != null))
+    ' XDG_CONFIG_HOME "${runtime_settings[@]}"
+}
+
+# Prints a path and each directory above it that does not exist yet.
+missing_paths() {
+    local path="$1"
+    while [[ "$path" != / && ! -e "$path" && ! -L "$path" ]]; do
+        printf '%s\n' "$path"
+        path="$(dirname -- "$path")"
+    done
+}
+
+# What the installed programs and ./uninstall-local need to know of this
+# installation: what it was given, where it put things, which agents it went
+# into, and which of the shared files and directories it is about to make, so
+# that removing Waldo takes away those and no others. It is written before
+# anything else is, and an upgrade keeps what earlier installations made.
+record_installation() {
+    local previous='{}' environment record_tmp agent created
+    local -a destinations=("$installation_record" "$waldod_bin" "$plugin_home" "$service_file" "$profile_file")
+    for agent in "${present_agents[@]}"; do
+        case "$agent" in
+            claude) [[ "$install_mode" == redirected ]] || destinations+=("$claude_marketplace") ;;
+            codex) destinations+=("$marketplace") ;;
+        esac
+    done
+    if [[ -e "$installation_record" ]]; then
+        previous="$(jq -es 'select(length == 1) | .[0] | objects' "$installation_record" 2>/dev/null)" || {
+            printf 'Could not read the record of the earlier installation: %s. Move it aside before retrying.\n' \
+                "$installation_record" >&2
+            return 1
+        }
+    fi
+    environment="$(installation_environment)" || return 1
+    created="$(for path in "${destinations[@]}"; do missing_paths "$path"; done)" || return 1
+    install -d -m 0755 "$(dirname -- "$installation_record")" || return 1
+    record_tmp="$(mktemp "$installation_record.XXXXXX")" || return 1
+    jq -n --argjson previous "$previous" --argjson environment "$environment" \
+        --arg plugin_home "$plugin_home" --arg marketplace "$marketplace" \
+        --arg service_file "$service_file" --arg profile_file "$profile_file" \
+        --arg codex_home "$codex_home" --arg claude_config_dir "${CLAUDE_CONFIG_DIR:-}" \
+        --arg created "$created" --args '{
+            environment: $environment,
+            plugin_home: $plugin_home,
+            marketplace: $marketplace,
+            service_file: $service_file,
+            profile_file: $profile_file,
+            codex_home: $codex_home,
+            claude_config_dir: $claude_config_dir,
+            agents: (($previous.agents // []) + $ARGS.positional | unique),
+            created: (($previous.created // []) + ($created | split("\n") | map(select(. != ""))) | unique)
+        }' "${present_agents[@]}" >"$record_tmp" && mv -f -- "$record_tmp" "$installation_record" || {
+        rm -f -- "$record_tmp"
+        return 1
+    }
+}
+
+# The commit the programs are built from, which waldo --version gives.
+source_revision() {
+    local revision status
+    revision="$(git -C "$repo_root" rev-parse --short=12 HEAD)" || return 0
+    status="$(git -C "$repo_root" status --porcelain)" || return 0
+    printf '%s%s\n' "$revision" "${status:+-modified}"
+}
+
 report_managed_mask() {
     printf 'waldod.service is masked in the user manager. Run systemctl --user unmask waldod.service before retrying.\n' >&2
 }
@@ -323,9 +396,7 @@ install_plugin_copy() {
     rsync -a --delete "$repo_root/plugins/waldo/" "$plugin_home/"
     # The service is given the same overrides, so agent sessions launched
     # without them still reach the controller this installation serves.
-    server_env="$(jq -n --args '
-        $ENV | with_entries(select(.key as $key | $ARGS.positional | index($key) != null))
-    ' XDG_CONFIG_HOME "${runtime_settings[@]}")"
+    server_env="$(installation_environment)"
     for manifest in .mcp.json .mcp.claude.json mcp_config.json; do
         manifest_tmp="$(mktemp)"
         jq --arg command "$mcp_bin" --argjson env "$server_env" \
@@ -660,9 +731,7 @@ prove_server() {
     return 1
 }
 
-# What a person does in an agent the installer does not set up itself. The
-# agent runs the waldo command from its own shell, which has nothing the
-# server alone was given.
+# What a person does in an agent the installer does not set up itself.
 print_connection() {
     local settings trial step=2
     settings="$(connection_settings)" || return 1
@@ -680,10 +749,11 @@ print_connection() {
     if [[ ! "$(command -v waldo || true)" -ef "$waldo_bin" ]]; then
         printf '%s. Put %s on the PATH your agent runs with. It opens\n   applications with the waldo command there.\n' "$((++step))" "$bin_dir"
     fi
-    if [[ -v WALDO_SOCKET_PATH ]]; then
-        printf '%s. Start your agent with this in its environment too, for the waldo command:\n     WALDO_SOCKET_PATH=%q\n' "$((++step))" "$WALDO_SOCKET_PATH"
+    printf '%s. Quit it if it is running, open it again, and ask:\n     %s\n' "$((++step))" "$trial"
+    if [[ -n "$proof_desktop_missing" ]]; then
+        printf '   Asking that is your yes to your desktop. The agent looks without asking\n'
+        printf '   first, and may use your desktop until you quit its app or tell it to stop.\n'
     fi
-    printf '%s. Start a new session in it, and ask:\n     %s\n' "$((++step))" "$trial"
     printf '\nThe pictures Waldo takes go to the service your agent uses.\n'
     printf '"Connecting another agent" in README.md says what to do if it does not work.\n'
 }
@@ -1373,6 +1443,7 @@ finish() {
 }
 trap finish EXIT
 
+record_installation
 record_unavailable "installation and installed-binding verification have not completed"
 
 failure_stage="binary installation"
@@ -1380,6 +1451,8 @@ cargo_install=(install --locked --force --root "$cargo_root")
 if [[ "$install_mode" == redirected ]]; then
     install -d -m 0700 "$install_root" "$install_home" "$cargo_root" "$codex_home"
 fi
+WALDO_SOURCE_REVISION="$(source_revision)"
+export WALDO_SOURCE_REVISION
 for package in waldo-service waldo-cli waldo-mcp; do
     cargo "${cargo_install[@]}" --path "$repo_root/crates/$package"
 done
@@ -1569,10 +1642,10 @@ else
         "$proof_desktop_missing"
 fi
 if [[ "$install_mode" == canonical ]]; then
-    printf 'To query this installation from a shell:\n  env -u WALDO_SOCKET_PATH XDG_CONFIG_HOME=%q %q' "$XDG_CONFIG_HOME" "$waldo_bin"
-    if [[ -v WALDO_SOCKET_PATH ]]; then
-        printf ' --socket %q' "$WALDO_SOCKET_PATH"
+    printf 'Quit any agent app that is running and open it again. Until then it goes on with the Waldo it started with, if any.\n'
+    if ((${#present_agents[@]} > 0)) && [[ ! "$(command -v waldo || true)" -ef "$waldo_bin" ]]; then
+        printf 'Put %s on the PATH your agents run with. They open applications with the waldo command there.\n' "$bin_dir"
     fi
-    printf ' --desktop live query\n'
+    printf 'To query this installation from a shell:\n  %q --desktop live query\n' "$waldo_bin"
     print_connection
 fi

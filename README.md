@@ -225,10 +225,10 @@ covers trying Waldo against GTK, Qt, Electron and X11 applications.
 
 ## Reporting problems
 
-Report bugs and other problems on the
-[issue tracker](https://github.com/BFJ-Concerns/Waldo/issues). Include what
-you or the agent attempted, what Waldo returned, and the output of
-`waldo --desktop live query`. That output includes your workspace names, so
+Report bugs and other problems on the [issue
+tracker](https://github.com/BFJ-Concerns/Waldo/issues). Include what you or
+the agent attempted, what Waldo returned, and the output of `waldo --version`
+and `waldo --desktop live query`. The second includes your workspace names, so
 review it and redact anything private before posting.
 
 ## Licence

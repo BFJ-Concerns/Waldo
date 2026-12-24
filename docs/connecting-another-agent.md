@@ -60,9 +60,9 @@ printing these steps with your own paths filled in.
    If it doesn't load skills, Waldo tells the agent where to read the same
    guidance from the MCP server.
 3. Make sure `~/.cargo/bin` is on the `PATH` your agent runs with. It opens
-   applications by running the `waldo` command there. If you installed with
-   `WALDO_SOCKET_PATH` or an `XDG_CONFIG_HOME` of your own set, start your
-   agent with the same, so that the command finds your controller.
+   applications by running the `waldo` command there. The command finds your
+   controller by itself, also where you installed with a `WALDO_SOCKET_PATH`
+   or an `XDG_CONFIG_HOME` of your own.
 
 ## Try it
 

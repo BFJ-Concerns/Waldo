@@ -359,7 +359,8 @@ request, that request is served and its result says so in
 `permission_limitation`.
 
 A yes for good is a file, `live-desktop` or `accounts`, in
-`${XDG_CONFIG_HOME:-$HOME/.config}/waldo/permissions`. The file being there
+`${XDG_CONFIG_HOME:-$HOME/.config}/waldo/permissions`, by the
+`XDG_CONFIG_HOME` that Waldo was installed with. The file being there
 is the permission, whatever is in it. The server looks for it at each
 request, so one taken back holds from an agent's next request. An `act`
 already running is not interrupted: use `stop`. `waldo permission` shows and
@@ -372,7 +373,8 @@ as for a tool call, and has it before the command runs.
 ## Command-line client
 
 `waldo` speaks the same protocol as the MCP server. Run
-`waldo <command> --help` for a command's options.
+`waldo <command> --help` for a command's options, and `waldo --version` for the
+release and the commit it was built from.
 
 | Command | Does | Prints |
 | --- | --- | --- |
