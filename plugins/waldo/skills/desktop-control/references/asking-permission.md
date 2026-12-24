@@ -1,8 +1,9 @@
 # Asking the operator's permission
 
 `SKILL.md` says what is the operator's to allow and how Waldo has their app
-ask them for it. This file says when you already have a yes, what each answer
-asks of you, how to ask where the app cannot, and what to record.
+ask them for it. This file says when you already have a yes, when the `waldo`
+command needs one, what each answer asks of you, how to ask where the app
+cannot, and what to record.
 
 ## A yes you already have
 
@@ -11,19 +12,21 @@ asks of you, how to ask where the app cannot, and what to record.
   there, is a yes for this once, and so is a standing instruction of theirs
   that allows it. Record `once` before your first request there, or their
   app asks them for what they have already said.
-- **The operator's own request, for what it names of their accounts.** One
-  that itself tells you to use a password, profile or login of theirs, or to
-  sign in as them, is a yes for that use, for this once: "sign in to the
-  wiki with my saved password", say, or "use my own browser profile", which
-  brings whatever that profile is already signed in to. Go ahead without
-  calling `permission`: a recorded `once` would stretch the yes to all their
-  accounts for the rest of the session, and `needed` would ask them for all
-  of those. Any other password, profile, login or sign-in still needs a yes,
-  and a task that merely turns out to need a login has not given one.
+- **A yes to one of their accounts.** Where their request itself tells you to
+  use a password, profile or login of theirs, or to sign in as them, or they
+  say yes in the conversation to one you named, that is a yes for that use,
+  for this once: "sign in to the wiki with my saved password", say, or "use
+  my own browser profile", which brings whatever that profile is already
+  signed in to. Go ahead without calling `permission`: a recorded `once`
+  would stretch the yes to all their accounts, and `needed` would ask them
+  for all of those. Any other password, profile, login or sign-in still
+  needs a yes, and a task that merely turns out to need a login has not given
+  one.
 - **A `once` that has been forgotten.** Waldo holds `once` in the memory of
-  its MCP server, so a server that restarts answers `ask` again. Where the
-  tool answered `once` earlier in this conversation, and the operator has
-  not taken it back, record `once` again without asking.
+  its MCP server. Many apps keep that server until the operator quits them,
+  so a `once` can outlast this session, but a server that restarts answers
+  `ask` again. Where the tool answered `once` earlier in this conversation,
+  and the operator has not taken it back, record `once` again without asking.
 
 An `always` is kept on disk and survives a restart. Where the tool answered
 `always` earlier and answers `ask` now, the operator has taken it back from
@@ -33,6 +36,16 @@ A yes for the live desktop lets you use an application they are already
 signed in to there. Having a password manager fill in a login, or signing in
 to anything new, is a use of their accounts, there too.
 
+## The `waldo` command
+
+The `waldo` command-line client is the operator's own tool, so it asks nobody
+and refuses nothing. Run on the live desktop, as in
+`waldo --desktop live query`, or with an `observe`, `act`, `screenshot` or
+`send` that reaches that desktop, it needs the same yes as a tool call. Get it
+as for a program you launch there, by calling `permission` with
+`{"needed":["live_desktop"]}` first. On your own private desktop the command
+needs none, `waldo launch` included.
+
 ## What came of the question
 
 A call of `permission` with `needed` says in `outcome` what came of it. A
@@ -41,10 +54,10 @@ request about the live desktop is served on a yes, and otherwise refused with
 
 - `permitted`: a yes stands for all you named. Go ahead, with no need to
   mention it.
-- `declined`: the operator said no, now or earlier in this session. Waldo
-  does not put the question again in this session unless something new is
-  recorded, so do not ask in the conversation either. If they reopen it
-  themselves, record what they say.
+- `declined`: the operator said no, now or earlier. Waldo does not put the
+  question again until something new is recorded, so do not ask in the
+  conversation either. If they reopen it themselves, as by a later request
+  that puts the work on their desktop, record what they say.
 - `dismissed`: the question was closed without an answer, as happens with
   nobody there. Where you already have a yes, as above, that was never
   recorded or was forgotten, act on that one. Otherwise do as after a no:
@@ -53,34 +66,44 @@ request about the live desktop is served on a yes, and otherwise refused with
 - `ask_in_conversation`: the app cannot put the question. Ask there yourself,
   as below.
 
-Where you named both, the result's `live_desktop` and `accounts` still say
-what stands for each, and one can be allowed where the other is not.
+The result's `live_desktop` and `accounts` say what stands for each: `once`
+or `always` for a yes, `ask` for none, and `declined` where the operator said
+no to that one when Waldo asked. One can be allowed where the other is not.
+`declined` is only ever reported: recording `ask`, `once` or `always` clears
+it.
 
 ## Asking in the conversation
 
 Only where the app cannot put the question, ask in your own conversation with
-the operator, once, for everything the task still needs: where it needs both
-their live desktop and their accounts, one question covers both. They need to
-know:
+the operator, once, for everything the task still needs that reads `ask`.
+Leave alone what reads `declined`. Where the task needs both their live
+desktop and their accounts, one question covers both. They need to know:
 
 - what you want it for, and what Waldo reported where that is the reason;
-- that for the live desktop the yes is for the whole of it, everything open
+- for the live desktop, that the yes is for the whole of it, everything open
   there included;
+- for their accounts, whether you mean one password, profile or login, which
+  you name, or all of them. Ask for the one where that is all the task
+  needs. A yes to it is for it alone and is not recorded;
 - that they can say yes for this once or always, and that always covers
-  every agent using Waldo on this computer;
+  every agent using Waldo on this computer. Waldo keeps no always for a
+  single login, so offer it only for their live desktop or for all their
+  accounts;
 - that they can take it back: by telling you, or, for an always, with
   `waldo permission` in a shell as well.
 
-Record a yes, then send the refused request again or go on with what you
-needed it for. After a no, or with nobody to answer, do as after a
-`declined`.
+Record a yes to their live desktop or to all their accounts. Then send the
+refused request again or go on with what you needed it for. After a no, or
+with nobody to answer, do as after a `declined`.
 
 ## Recording what the operator says
 
 An answer they give in the app is recorded for you. Record what they say in
 the conversation, whichever way they were asked, and only that. Some apps'
 question offers no always and has them tell you instead. A field you leave
-out keeps the answer it has.
+out keeps the answer it has. `accounts` always means all their saved
+passwords and accounts, so record it only for a yes that was plainly to all
+of them: where you asked, your question said so.
 
 - Yes for this once, or a yes that does not say how long:
   `{"live_desktop":"once"}`.
@@ -90,12 +113,13 @@ out keeps the answer it has.
 - An answer for one, where the task needs the other as well:
   `{"live_desktop":"always","needed":["accounts"]}`. The answer is recorded
   before anything is asked.
-- No: record nothing, since `ask` already stands. Do not put the question
-  again unless the operator reopens it.
+- No: record nothing, and do not put the question again unless the operator
+  reopens it.
 - A yes taken back: stop what you are doing with it, then record `ask`, as
   in `{"live_desktop":"ask"}`. Where it was for their live desktop, call
   Stop, which is never refused, and shut down what you launched there by its
-  process.
+  process. Telling you to stop takes a yes back too: Waldo's question
+  promises them so, and nothing ends the yes but your recording it.
 
 `{}` records nothing and asks nobody: it reports what stands.
 

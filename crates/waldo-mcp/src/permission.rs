@@ -45,10 +45,11 @@ use crate::{
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Answer {
-    /// No yes stands. Send it when the operator takes a yes back.
+    /// No yes stands. Send it when the operator takes a yes back, as by
+    /// telling you to stop.
     Ask,
-    /// Yes, until this server process ends, which is usually when the session
-    /// does. Also for a yes that does not say how long.
+    /// Yes, until this server process ends, often when the operator quits the
+    /// app. Also for a yes that does not say how long.
     Once,
     /// Yes, for every agent using Waldo on this computer, until the operator
     /// takes it back.
@@ -64,9 +65,9 @@ pub(crate) struct PermissionRequest {
     /// The operator's answer on their live desktop: looking at it, working on
     /// it and launching programs onto it, with everything open there.
     pub live_desktop: Option<Answer>,
-    /// The operator's answer on their accounts: using their saved passwords,
-    /// their own application profiles or logins, or signing in as them, on any
-    /// desktop.
+    /// The operator's answer on all their accounts: using any of their saved
+    /// passwords, application profiles or logins, or signing in as them, on
+    /// any desktop. A yes to one they or you named is not recorded.
     pub accounts: Option<Answer>,
     /// What you are about to use. Where no yes stands for some of it, the
     /// operator's app puts one question to them for all of that, and `outcome`
