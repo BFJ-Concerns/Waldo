@@ -130,6 +130,9 @@ enum Said {
     #[default]
     Nothing,
     Yes,
+    /// Yes for good, which could not be kept and so holds as [`Said::Yes`]
+    /// does. A call that wants a yes for good has had the person's.
+    AlwaysNotKept,
     /// No, to a question of Waldo's, which is not put again until the agent
     /// reports an answer.
     No,
@@ -309,7 +312,9 @@ impl Permissions {
     fn lacks(&self, want: Want) -> bool {
         match self.stands(want.permission) {
             Ok(Answer::Always) => false,
-            Ok(Answer::Once) => want.for_good,
+            Ok(Answer::Once) => {
+                want.for_good && *self.this_session().said(want.permission) != Said::AlwaysNotKept
+            }
             Ok(Answer::Ask) | Err(_) => true,
         }
     }
@@ -387,8 +392,15 @@ impl Permissions {
                     limitations.extend(self.record(permission, answer));
                 }
             } else if !matches!(made, Made::Repeated) {
-                if afresh && self.is_declined(permission) {
-                    *self.this_session().said(permission) = Said::Nothing;
+                if afresh {
+                    let mut session = self.this_session();
+                    let said = session.said(permission);
+                    *said = match *said {
+                        Said::No => Said::Nothing,
+                        // A new report of it is confirmed like the first.
+                        Said::AlwaysNotKept => Said::Yes,
+                        said => said,
+                    };
                 }
                 wanted.push(Want {
                     permission,
@@ -471,7 +483,7 @@ impl Permissions {
             Answer::Always => {
                 let kept = self.standing.give(permission);
                 *self.this_session().said(permission) = if kept.is_err() {
-                    Said::Yes
+                    Said::AlwaysNotKept
                 } else {
                     Said::Nothing
                 };
@@ -485,7 +497,10 @@ impl Permissions {
     }
 
     fn stands(&self, permission: Permission) -> io::Result<Answer> {
-        if *self.this_session().said(permission) == Said::Yes {
+        if matches!(
+            *self.this_session().said(permission),
+            Said::Yes | Said::AlwaysNotKept
+        ) {
             return Ok(Answer::Once);
         }
         Ok(if self.standing.is_given(permission)? {

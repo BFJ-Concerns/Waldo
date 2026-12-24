@@ -3395,6 +3395,42 @@ async fn a_yes_for_good_the_app_brings_that_cannot_be_kept_is_told_with_the_resu
 }
 
 #[tokio::test]
+async fn a_confirmed_always_that_cannot_be_kept_is_not_asked_for_again() {
+    let controller = WatchedController::start();
+    // A file where the directory would be made.
+    let standing = controller.standing();
+    fs::write(&standing, "").unwrap();
+    let always = json!({"live_desktop": "always"});
+    let holds_as_once = |result: &Value| {
+        let stands = &result["structuredContent"];
+        assert_eq!(result["isError"], true, "{result}");
+        assert_eq!(stands["live_desktop"], "once", "{result}");
+        assert_eq!(stands["outcome"], "permitted", "{result}");
+        assert_eq!(stands["asked_now"], true, "{result}");
+        let limitation = stands["limitation"].as_str().unwrap();
+        assert!(limitation.contains(standing.to_str().unwrap()), "{result}");
+    };
+
+    let mut client = QuestionedClient::open(controller.path.clone(), &standing).await;
+    // One question to a call, and another where it is reported again.
+    for id in [2, 3] {
+        client.call(id, "permission", always.clone()).await;
+        let (question, _) = client.question().await;
+        client.reply(question, json!({"action": "accept"})).await;
+        holds_as_once(&client.next().await["result"]);
+    }
+
+    let mut client = QuestionedClient::connect(controller.path.clone(), &standing);
+    let asked = client.modern(1, "permission", always.clone(), None).await;
+    let accept = json!({"always_live_desktop": {"action": "accept"}});
+    let given = client
+        .modern(2, "permission", always, Some((&asked, accept)))
+        .await;
+    holds_as_once(&given);
+    controller.end().await;
+}
+
+#[tokio::test]
 async fn under_2026_07_28_a_stop_while_the_person_is_asked_withdraws_the_act() {
     let controller = WatchedController::start();
     let mut client = QuestionedClient::connect(controller.path.clone(), &controller.standing());
