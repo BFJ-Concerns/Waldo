@@ -1420,9 +1420,15 @@ fn select_window_root(
 /// Within such a group only sizes can tell, and one that differs shows
 /// nothing: a shadow, a title bar and the application's own scale each part
 /// a window from its extents, the last by any amount. So sizes tell only
-/// where they pair off the whole group exactly. An application's extents are
-/// all larger than its windows or all smaller, so were any of those pairs
-/// wrong, some window or accessible window would be left over.
+/// where they give every window of the group just one accessible window
+/// exactly. An application's extents are all larger than its windows or all
+/// smaller, so were any of those pairs wrong, some window would have none.
+///
+/// An accessible window left over then is a popup, such as a menu, which
+/// Niri does not list, where it has no name and is not near the size of any
+/// of those windows. One that is near may be that window with its shadow, and
+/// one that is named may be a window the application has hidden, so that the
+/// exact size is another's by chance: neither leaves the pairs certain.
 ///
 /// The process's only window takes its only accessible window by less: there
 /// is no other to confuse them with, so a size near enough for a shadow or a
@@ -1465,12 +1471,16 @@ fn pick_window_root(
     let fits = |index: &usize, window: &WindowState| {
         may_be_named(nodes[*index], window) && has_size_of(nodes[*index], window)
     };
+    let is_popup = |index: &usize| {
+        let node = nodes[*index];
+        node.name.is_none() && !rivals.iter().any(|rival| is_near_size_of(node, rival))
+    };
     let paired_off = rivals
         .iter()
         .all(|rival| group.iter().filter(|index| fits(index, rival)).count() == 1)
-        && group
-            .iter()
-            .all(|index| rivals.iter().filter(|rival| fits(index, rival)).count() == 1);
+        && group.iter().all(|index| {
+            is_popup(index) || rivals.iter().filter(|rival| fits(index, rival)).count() == 1
+        });
     if paired_off && let Some(index) = group.iter().find(|index| fits(index, window)) {
         return Ok(*index);
     }
@@ -3209,6 +3219,35 @@ mod tests {
             &[unnamed, large, small],
             &[Some(0), Some(1), Some(2)],
         );
+        // A popup's is not near the size of any window that has none by its
+        // title, and takes nothing from those that have one by their size.
+        let (notes, menu, tip) = (
+            (Some("Notes"), 1920.0, 1080.0),
+            (None, 134.0, 78.0),
+            (None, 39.0, 19.0),
+        );
+        let maximised = (None, 1920.0, 1080.0);
+        for trees in [&[maximised, menu][..], &[maximised, menu, menu, tip]] {
+            assert_given(&[notes], trees, &[Some(0)]);
+            assert_given(&[maximised], trees, &[Some(0)]);
+        }
+        assert_given(
+            &[notes, editor],
+            &[menu, unnamed, maximised],
+            &[Some(2), Some(1)],
+        );
+        // One near a window's size may be that window with its shadow, and
+        // the one of its size a popup laid over it.
+        let shadowed = (None, 852.0, 652.0);
+        assert_given(&[editor], &[unnamed, shadowed], &[None]);
+        assert_given(
+            &[notes, editor],
+            &[maximised, unnamed, shadowed],
+            &[None, None],
+        );
+        // Nor is it a popup's where a window is left without its size.
+        assert_given(&[notes, editor], &[maximised, menu], &[None, None]);
+        assert_given(&[notes], &[menu], &[None]);
         // A name more trees have than windows may be an untitled window's.
         assert_given(&[unnamed, large], &[large, large], &[None, None]);
         assert_given(&[unnamed, small], &[small], &[None, Some(0)]);
@@ -3657,15 +3696,32 @@ mod tests {
                                 (owner, node(name, Some(rect(0.0, 0.0, side, side))))
                             })
                             .unzip();
+                        // A menu, and a popup that is near some of the sizes.
+                        let popups =
+                            [40.0, 500.0].map(|side| node(None, Some(rect(0.0, 0.0, side, side))));
                         let nodes: Vec<_> = trees.iter().collect();
+                        let [with_menu, with_near] = popups
+                            .each_ref()
+                            .map(|popup| [nodes.as_slice(), &[popup]].concat());
                         for asked in 0..3 {
                             let mut order = [0, 1, 2];
                             order.swap(0, asked);
                             let listed = order.map(|index| &windows[index]);
                             arranged += 1;
-                            if let Ok(taken) = super::pick_window_root(&nodes, &listed, false) {
+                            let taken = super::pick_window_root(&nodes, &listed, false).ok();
+                            if let Some(taken) = taken {
                                 given += 1;
                                 assert_eq!(owners[taken], asked, "{process:?}");
+                            }
+                            // An open menu changes nothing, and a popup of
+                            // any size is never taken.
+                            assert_eq!(
+                                super::pick_window_root(&with_menu, &listed, false).ok(),
+                                taken,
+                                "{process:?}"
+                            );
+                            if let Ok(near) = super::pick_window_root(&with_near, &listed, false) {
+                                assert_eq!(owners.get(near), Some(&asked), "{process:?}");
                             }
                         }
                     }
