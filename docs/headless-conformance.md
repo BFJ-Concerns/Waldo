@@ -112,9 +112,12 @@ The coordinate circuit's first step clicks a grid that shows nothing of the
 click and changes the colour of one cell two and a half seconds later. One
 Act clicks, waits for `frame_changed` and captures. It passes only where the
 wait reported a change and the returned picture shows it, and
-`delayed_completion` in the circuit's `summary.json` records each part. A
-wait that times out makes the Act an error. The circuit then fails with that
-error and writes no `summary.json`.
+`delayed_completion` in the circuit's `summary.json` records each part, and the
+verdict names each that was missing. It is `failed` where the grid changed and
+the wait or the picture missed it, and `inconclusive` where the grid did not do
+its part in time. A wait that times out returns no picture and is judged the
+same way. Where the grid never changed at all, the circuit fails with that and
+the Act's stop reason, and writes no `summary.json`.
 
 ### The clipboard circuit
 
@@ -123,7 +126,7 @@ separate process holds what was there from before the first change. It goes
 on serving the clipboard after the verifier has exited, until something
 else is copied, and gives it back by itself if the verifier is killed. A
 clipboard that could not be given back fails the circuit, and so does any
-other check its summary names. A read that gets no answer fails with its
+other check its summary names. Each is told, whichever others failed. A read that gets no answer fails with its
 time limit instead of holding the campaign.
 
 ### The mixed-application task
@@ -206,7 +209,8 @@ with its own display, session bus and AT-SPI bus. Use a short temporary
 path to leave room for the Unix sockets created inside it. The controller's
 socket goes under `TMPDIR`, or under `XDG_RUNTIME_DIR` where that path is
 too long for a socket. With neither short enough, the campaign stops and
-asks for a shorter `TMPDIR`.
+asks for a shorter `TMPDIR`. The verifier's MCP server is given that socket,
+whatever `WALDO_SOCKET_PATH` your settings or environment name.
 
 The examples use Arch's system Python and the default `electron` on
 `PATH`. Both verifier commands accept `--python` for a different

@@ -29,7 +29,7 @@ pub(crate) const CAPABILITY_SNAPSHOT: &str = "capability-snapshot.json";
 const SOCKET_PATH_LIMIT: usize = 107;
 
 /// Where the controller's socket goes under the runtime directory, which is
-/// where the MCP server looks for it.
+/// where the MCP server is told to find it.
 const SOCKET_NAME: &str = "waldo/controller.sock";
 
 /// Longer than any circuit, so that a clipboard given back after a client
@@ -59,6 +59,7 @@ pub struct OutsideInSummary {
     transparent_interception: Option<TransparentInterceptionResult>,
     contradictory_state: Option<ContradictoryStateResult>,
     controller_socket_removed: bool,
+    teardown_error: Option<String>,
     privacy_scan: PrivacyScan,
     sensitive_payloads_retained: bool,
 }
@@ -83,7 +84,7 @@ impl OutsideInSummary {
         );
         require(
             self.delayed_completion.outcome == "passed",
-            "delayed completion",
+            &self.delayed_completion.told(),
         );
         require(
             self.continuous_completion.outcome == "passed",
@@ -124,6 +125,7 @@ impl OutsideInSummary {
             !self.sensitive_payloads_retained,
             "no sensitive payloads retained",
         );
+        failures.extend(teardown_failure(self.teardown_error.as_deref()));
         failures
     }
 }
@@ -134,8 +136,14 @@ pub struct AccessibilitySummary {
     #[serde(flatten)]
     findings: AccessibilityFindings,
     controller_socket_removed: bool,
+    teardown_error: Option<String>,
     privacy_scan: PrivacyScan,
     sensitive_payloads_retained: bool,
+}
+
+/// How a summary's failures name a circuit that did not end cleanly.
+fn teardown_failure(error: Option<&str>) -> Option<String> {
+    error.map(|error| format!("circuit ended cleanly ({error})"))
 }
 
 /// What the accessibility fixture showed of each action.
@@ -189,6 +197,7 @@ impl AccessibilitySummary {
         .into_iter()
         .filter(|(passed, _)| !passed)
         .map(|(_, check)| check.to_owned())
+        .chain(teardown_failure(self.teardown_error.as_deref()))
         .collect()
     }
 }
@@ -253,7 +262,51 @@ struct DelayedCompletionEvidence {
     application_changed_after_response: bool,
 }
 
+impl DelayedCompletionResult {
+    /// The check, its outcome and everything that kept it from passing.
+    fn told(&self) -> String {
+        format!(
+            "delayed completion ({}: {})",
+            self.outcome,
+            self.evidence.shortfall().join("; ")
+        )
+    }
+}
+
 impl DelayedCompletionEvidence {
+    fn shortfall(&self) -> Vec<String> {
+        let mut missing: Vec<String> = [
+            (
+                self.click_reached_application,
+                "the click did not reach the grid before the Act returned",
+            ),
+            (
+                self.later_image_was_post_change,
+                "a later picture did not show the grid changed",
+            ),
+            (self.wait_reported_change, "the wait reported no change"),
+            (
+                !self.returned_before_application_change,
+                "the Act returned before the grid changed",
+            ),
+            (
+                self.returned_image_was_post_change,
+                "the Act returned no picture of the change",
+            ),
+        ]
+        .into_iter()
+        .filter(|(seen, _)| !seen)
+        .map(|(_, what)| what.to_owned())
+        .collect();
+        if self.product_stop_reason.as_deref() != Some("completed") {
+            missing.push(format!(
+                "the Act's stop reason was {}",
+                self.product_stop_reason.as_deref().unwrap_or("missing")
+            ));
+        }
+        missing
+    }
+
     /// Fails where the wait reported a change the returned picture lacks, or
     /// reported none though the grid had changed before the Act returned.
     fn outcome(&self) -> &'static str {
@@ -292,6 +345,24 @@ fn a_delayed_change_passes_only_where_the_wait_and_the_picture_both_show_it() {
         application_changed_after_response: false,
     };
     assert_eq!(shown.outcome(), "passed");
+    assert!(shown.shortfall().is_empty());
+    // What a wait that ran out leaves, the grid having changed meanwhile.
+    let timed_out = DelayedCompletionEvidence {
+        product_stop_reason: Some("wait_failed".into()),
+        wait_reported_change: false,
+        returned_image_was_post_change: false,
+        ..shown.clone()
+    };
+    let told = DelayedCompletionResult {
+        outcome: timed_out.outcome(),
+        evidence: timed_out,
+    }
+    .told();
+    assert_eq!(
+        told,
+        "delayed completion (failed: the wait reported no change; the Act returned no picture of \
+         the change; the Act's stop reason was wait_failed)"
+    );
     let judged = |change: fn(&mut DelayedCompletionEvidence)| {
         let mut evidence = shown.clone();
         change(&mut evidence);
@@ -578,6 +649,18 @@ pub(crate) fn after_checks<T>(
     }
 }
 
+/// What the checks found, with the error of a clean-up that failed after
+/// them, for a summary to report beside every check it holds.
+fn despite_cleanup<T>(
+    checks: Result<T, Box<dyn std::error::Error>>,
+    cleanup: Result<(), Box<dyn std::error::Error>>,
+) -> Result<(T, Option<String>), Box<dyn std::error::Error>> {
+    match checks {
+        Ok(found) => Ok((found, failure(&cleanup))),
+        Err(error) => after_checks(Err(error), "clean-up", || cleanup),
+    }
+}
+
 /// Reports every clean-up step that failed, each by its name. The steps have
 /// all run by the time this is asked, so one failure hides no other.
 pub(crate) fn every_step(
@@ -615,13 +698,9 @@ enum ReaderMessage {
 
 impl McpClient {
     fn start(binary: &Path, runtime: &Path) -> Result<Self, Box<dyn std::error::Error>> {
-        let child = ChildGuard::spawn(
-            Command::new(binary)
-                .env("XDG_RUNTIME_DIR", runtime)
-                // The evidence is read from each observation's one whole
-                // picture, whatever limit the operator's own settings give
-                // their client.
-                .env("WALDO_MODEL_IMAGE_MAX_BYTES", usize::MAX.to_string())
+        // In a group of its own, which an interrupted verifier ends.
+        let child = ChildGuard::spawn_group(
+            mcp_command(binary, runtime)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::inherit()),
@@ -930,6 +1009,20 @@ fn runtime_root(bases: &[PathBuf]) -> Result<PrivateRoot, Box<dyn std::error::Er
     .into())
 }
 
+/// The MCP server on the controller this verifier started under `runtime`.
+/// What is set here wins over the operator's settings file and environment,
+/// either of which can name a controller of theirs.
+fn mcp_command(binary: &Path, runtime: &Path) -> Command {
+    let mut command = Command::new(binary);
+    command
+        .env("XDG_RUNTIME_DIR", runtime)
+        .env("WALDO_SOCKET_PATH", runtime.join(SOCKET_NAME))
+        // The evidence is read from each observation's one whole picture,
+        // whatever limit the operator's own settings give their client.
+        .env("WALDO_MODEL_IMAGE_MAX_BYTES", usize::MAX.to_string());
+    command
+}
+
 fn controller_command(waldod: &Path, socket: &Path) -> Result<Command, Box<dyn std::error::Error>> {
     let mut command = Command::new(waldod);
     command
@@ -943,11 +1036,13 @@ pub fn run(options: Options) -> Result<OutsideInSummary, Box<dyn std::error::Err
     let mut harness = RuntimeHarness::start(&options)?;
     let found = coordinate_circuits(&options, &mut harness.mcp);
     let found = stop_after_failure(found, &mut harness.mcp);
+    let identity = harness.identity.clone();
     let shutdown = harness.shutdown();
-    let found = after_checks(found, "clean-up", || {
-        every_step(&[("ending the circuit", failure(&shutdown))])
-    })?;
-    let (identity, controller_socket_removed) = shutdown?;
+    let controller_socket_removed = shutdown.as_ref().is_ok_and(|(_, removed)| *removed);
+    let (found, teardown_error) = despite_cleanup(
+        found,
+        every_step(&[("ending the circuit", failure(&shutdown))]),
+    )?;
     let privacy_scan = scan_private_root(&options.evidence_directory, &[])?;
 
     let summary = OutsideInSummary {
@@ -959,6 +1054,7 @@ pub fn run(options: Options) -> Result<OutsideInSummary, Box<dyn std::error::Err
         transparent_interception: found.transparent_interception,
         contradictory_state: found.contradictory_state,
         controller_socket_removed,
+        teardown_error,
         privacy_scan: privacy_scan.clone(),
         sensitive_payloads_retained: !privacy_scan.leaks.is_empty(),
     };
@@ -1065,9 +1161,12 @@ pub fn run_accessibility(
         stop(&mut harness.mcp).map(drop)
     };
     let termination = fixture.terminate_checked();
+    let identity = harness.identity.clone();
     let shutdown = harness.shutdown();
+    let controller_socket_removed = shutdown.as_ref().is_ok_and(|(_, removed)| *removed);
     let privacy = prove_payload_free(&options.evidence_directory, &payloads);
-    let findings = after_checks(checks, "clean-up", || {
+    let (findings, teardown_error) = despite_cleanup(
+        checks,
         every_step(&[
             ("stopping the driving session", failure(&stop)),
             ("ending the fixture", failure(&termination)),
@@ -1076,14 +1175,14 @@ pub fn run_accessibility(
                 "proving the evidence free of entered text",
                 failure(&privacy),
             ),
-        ])
-    })?;
-    let (identity, controller_socket_removed) = shutdown?;
-    let privacy_scan = privacy?;
+        ]),
+    )?;
+    let privacy_scan = scan_private_root(&options.evidence_directory, &payloads)?;
     let summary = AccessibilitySummary {
         identity,
         findings,
         controller_socket_removed,
+        teardown_error,
         sensitive_payloads_retained: !privacy_scan.leaks.is_empty(),
         privacy_scan,
     };
@@ -1436,14 +1535,22 @@ fn run_delayed(
         .call_with_timeout("tools/call", act_request, Duration::from_secs(30))?
         .ok_or("delayed completion Act exceeded the 30-second verifier limit")?;
     let response_ns = unix_ns()?;
-    let acted = retain_observation(&directory, "act", &acted_response, &[])?;
+    let acted = retain_act_observation(&directory, &acted_response)?;
     let response_state = read_state(&state_path)?;
-    let changed = wait_for_state(&state_path, |state| state.phase >= 1)?;
+    // The Act has already said how its wait ended, which a grid that never
+    // changed would otherwise hide.
+    let unjudged = |error: Box<dyn std::error::Error>| {
+        format!(
+            "the delayed completion could not be judged: {error}; the Act's stop reason was {}",
+            stop_reason(&acted_response).unwrap_or_else(|| "missing".into())
+        )
+    };
+    let changed = wait_for_state(&state_path, |state| state.phase >= 1).map_err(unjudged)?;
     let later_request = json!({
         "name": "observe",
         "arguments": {
             "source": observed.source,
-            "continue_from": acted.id,
+            "continue_from": acted.as_ref().map(|acted| acted.id),
             "include_accessibility": false,
             "desktop": {"type": "live"}
         }
@@ -1451,7 +1558,7 @@ fn run_delayed(
     let later_response = mcp.call("tools/call", later_request)?;
     let later = retain_observation(&directory, "later-observe", &later_response, &[])?;
 
-    let release = wait_for_release(&events_path)?;
+    let release = wait_for_release(&events_path).map_err(unjudged)?;
     let expected_x =
         f64::from(target.x) * f64::from(initial.width) / f64::from(observed.model_pixels.width);
     let expected_y =
@@ -1473,10 +1580,19 @@ fn run_delayed(
         x: observed.model_pixels.width / 10,
         y: observed.model_pixels.height / 6,
     };
-    let returned_rgb = acted.image.get_pixel(cell_centre.x, cell_centre.y).0;
+    // An Act whose wait ran out returns no picture, which shows neither.
+    let returned_shows = |expected| {
+        acted.as_ref().is_some_and(|acted| {
+            rgb_near(
+                acted.image.get_pixel(cell_centre.x, cell_centre.y).0,
+                expected,
+                12,
+            )
+        })
+    };
     let later_rgb = later.image.get_pixel(cell_centre.x, cell_centre.y).0;
-    let returned_pre = rgb_near(returned_rgb, pre_change_rgb, 12);
-    let returned_post = rgb_near(returned_rgb, post_change_rgb, 12);
+    let returned_pre = returned_shows(pre_change_rgb);
+    let returned_post = returned_shows(post_change_rgb);
     let later_post = rgb_near(later_rgb, post_change_rgb, 12);
     let click_reached_application = release.recorded_at_unix_ns <= response_ns;
     let changed_after_response = changed.phase >= 1 && response_state.phase == 0;
@@ -2212,6 +2328,21 @@ fn retain_observation(
         payloads,
     )?;
     parse_observation(response, directory, label)
+}
+
+/// Saves an Act's reply, then reads its observation. `None` where the batch
+/// stopped before its end, which the reply says and the caller judges.
+fn retain_act_observation(
+    directory: &Path,
+    response: &Value,
+) -> Result<Option<ToolObservation>, Box<dyn std::error::Error>> {
+    let stopped = response["result"]["isError"] == true
+        && stop_reason(response).is_some_and(|reason| reason != "completed");
+    if stopped {
+        write_payload_free_response(directory.join("act-response.json"), response, &[])?;
+        return Ok(None);
+    }
+    retain_observation(directory, "act", response, &[]).map(Some)
 }
 
 pub(crate) fn focus_niri_window(title: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -3141,6 +3272,62 @@ mod tests {
             .to_string();
         assert!(error.contains("set TMPDIR"), "{error}");
         assert!(error.contains(&*long.to_string_lossy()), "{error}");
+    }
+
+    #[test]
+    fn the_mcp_server_is_given_the_verifiers_own_controller_by_name() {
+        let command = super::mcp_command(
+            std::path::Path::new("waldo-mcp"),
+            std::path::Path::new("/run/wv"),
+        );
+        // Named outright, since a runtime directory yields to a socket named
+        // in the operator's settings file.
+        let socket = command
+            .get_envs()
+            .find(|(name, _)| *name == "WALDO_SOCKET_PATH")
+            .and_then(|(_, value)| value);
+        assert_eq!(
+            socket,
+            Some(std::ffi::OsStr::new("/run/wv/waldo/controller.sock"))
+        );
+    }
+
+    #[test]
+    fn a_wait_that_ran_out_leaves_the_check_to_judge_it() {
+        let root = PrivateRoot::create_scratch("stopped-act").unwrap();
+        let stopped = serde_json::json!({"result": {"isError": true, "structuredContent": {
+            "type": "acted", "result": {"stop_reason": "wait_failed", "receipts": []}
+        }}});
+        assert!(
+            super::retain_act_observation(root.path(), &stopped)
+                .unwrap()
+                .is_none()
+        );
+        assert!(root.path().join("act-response.json").is_file());
+        // A refusal is no batch, and there is nothing in it to judge.
+        let refused = serde_json::json!({"result": {"isError": true, "structuredContent": {
+            "error": {"code": "stale_observation"}
+        }}});
+        let error = super::retain_act_observation(root.path(), &refused)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("stale_observation"), "{error}");
+    }
+
+    #[test]
+    fn a_failed_clean_up_is_told_beside_what_the_checks_found() {
+        let cleanup = || Err("the controller is still running".into());
+        let (found, error) = super::despite_cleanup(Ok(7), cleanup()).unwrap();
+        assert_eq!(found, 7);
+        assert_eq!(error.as_deref(), Some("the controller is still running"));
+        let error = super::despite_cleanup::<()>(Err("no picture".into()), cleanup())
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "no picture; clean-up also failed: the controller is still running"
+        );
     }
 
     #[test]

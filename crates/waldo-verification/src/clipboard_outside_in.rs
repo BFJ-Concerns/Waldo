@@ -327,10 +327,28 @@ impl Drop for TransientDirectory {
 
 pub fn run(options: Options) -> Result<ClipboardSummary, Box<dyn std::error::Error>> {
     let mut holder = ClipboardHolder::start()?;
+    let directory = options.evidence_directory.clone();
     let result = run_with_clipboard(options, &mut holder);
-    after_checks(result, "restoring the operator's clipboard", || {
-        holder.give_back()
-    })
+    with_clipboard_given_back(&directory, result, holder.give_back())
+}
+
+/// The circuit's result once the clipboard has been asked back for the last
+/// time. A failure of that joins the finished summary and hides no check in it.
+fn with_clipboard_given_back(
+    directory: &Path,
+    result: Result<ClipboardSummary, Box<dyn std::error::Error>>,
+    given_back: Result<(), Box<dyn std::error::Error>>,
+) -> Result<ClipboardSummary, Box<dyn std::error::Error>> {
+    const OPERATION: &str = "restoring the operator's clipboard";
+    let summary = match (result, given_back) {
+        (Ok(mut summary), Err(error)) => {
+            summary.record_teardown_error(Some(format!("{OPERATION}: {error}")));
+            summary
+        }
+        (result, given_back) => return after_checks(result, OPERATION, || given_back),
+    };
+    write_json(directory.join("summary.json"), &summary)?;
+    Ok(summary)
 }
 
 fn run_with_clipboard(

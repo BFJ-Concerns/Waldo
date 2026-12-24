@@ -319,6 +319,37 @@ fn each_failed_clipboard_check_is_named_alone() {
 }
 
 #[test]
+fn a_clipboard_not_given_back_at_the_end_hides_no_failed_check() {
+    let root = PrivateRoot::create_scratch("not-given-back").unwrap();
+    let mut summary = passing_summary();
+    summary.direct_values.utf8_exact = false;
+    let lost = || Err("no answer".into());
+
+    let told = with_clipboard_given_back(root.path(), Ok(summary), lost()).unwrap();
+
+    assert_eq!(
+        told.failures(),
+        [
+            "UTF-8 text exact",
+            "circuit ended cleanly (restoring the operator's clipboard: no answer)",
+        ]
+    );
+    let saved: Value =
+        serde_json::from_slice(&fs::read(root.path().join("summary.json")).unwrap()).unwrap();
+    assert_eq!(
+        saved["teardown_error"],
+        "restoring the operator's clipboard: no answer"
+    );
+    let error = with_clipboard_given_back(root.path(), Err("no fixture".into()), lost())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("no fixture") && error.contains("no answer"),
+        "{error}"
+    );
+}
+
+#[test]
 fn what_keep_showed_outlasts_a_failure_after_it() {
     let root = PrivateRoot::create_scratch("keep-result").unwrap();
     let mut summary = passing_summary();
