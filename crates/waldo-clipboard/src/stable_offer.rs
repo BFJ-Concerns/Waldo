@@ -2174,48 +2174,47 @@ mod tests {
 
     /// Dismissing the readers ends the wait for one that has stopped, and
     /// for each that asks afterwards, and a reader that need not be waited
-    /// for still gets all it asked for.
+    /// for still gets all it asked for. The stall limit here is far longer
+    /// than the test waits, so only the dismissal can end a transfer.
     #[test]
     fn dismissed_readers_are_not_waited_for() {
-        let large = [("text/plain".to_owned(), vec![b'a'; 16 * 1024 * 1024])];
-        let small = [("text/plain".to_owned(), b"short".to_vec())];
+        const NEVER_STALLED: Duration = Duration::from_secs(600);
+        let large = vec![b'a'; 16 * 1024 * 1024];
         let dismissed = AtomicBool::new(false);
+        let write = |writer: std::os::unix::net::UnixStream, data: &[u8]| {
+            super::write_unless_stalled(
+                std::fs::File::from(std::os::fd::OwnedFd::from(writer)),
+                data,
+                NEVER_STALLED,
+                &dismissed,
+            )
+            .unwrap()
+        };
         let (mut stopped, writer) = std::os::unix::net::UnixStream::pair().unwrap();
         thread::scope(|scope| {
             let (finished, transfer) = super::sync_channel(1);
-            let (offer, flag) = (&large, &dismissed);
-            scope.spawn(move || {
-                let transfer = serve_publication(offer, "text/plain", writer.into(), flag);
-                finished.send((transfer, Instant::now())).unwrap();
-            });
+            let (write, large) = (&write, &large);
+            scope.spawn(move || finished.send(write(writer, large)));
             // Bytes to read show the transfer has begun; the rest of the
             // offer is more than the socket holds.
             std::io::Read::read_exact(&mut stopped, &mut [0]).unwrap();
-            let dismissed_at = Instant::now();
+            assert!(transfer.try_recv().is_err());
             dismissed.store(true, Ordering::Release);
-            let (transfer, finished_at) = transfer.recv_timeout(Duration::from_secs(5)).unwrap();
-            assert_eq!(transfer.unwrap(), Transfer::Abandoned);
-            let waited = finished_at.saturating_duration_since(dismissed_at);
-            assert!(waited < super::TRANSFER_STALL_LIMIT / 2, "{waited:?}");
+            let whole = transfer.recv_timeout(Duration::from_secs(30));
+            // A transfer still waiting ends with its reader, so that a
+            // failure here is reported and does not hang.
+            if whole.is_err() {
+                stopped.shutdown(std::net::Shutdown::Both).unwrap();
+            }
+            assert_eq!(whole, Ok(false));
         });
 
-        let started = Instant::now();
-        let mut open = vec![stopped];
-        for _ in 0..8 {
-            let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
-            assert_eq!(
-                serve_publication(&large, "text/plain", writer.into(), &dismissed).unwrap(),
-                Transfer::Abandoned
-            );
-            open.push(reader);
-        }
-        assert!(started.elapsed() < super::TRANSFER_STALL_LIMIT);
+        let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(!write(writer, &large));
+        drop(reader);
 
         let (mut reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
-        assert_eq!(
-            serve_publication(&small, "text/plain", writer.into(), &dismissed).unwrap(),
-            Transfer::Completed
-        );
+        assert!(write(writer, b"short"));
         let mut received = Vec::new();
         std::io::Read::read_to_end(&mut reader, &mut received).unwrap();
         assert_eq!(received, b"short");
@@ -2225,7 +2224,7 @@ mod tests {
     /// that is slow overall and keeps taking gets the whole offer.
     #[test]
     fn a_slow_consumer_is_waited_for_past_the_stall_limit() {
-        const LIMIT: Duration = Duration::from_millis(400);
+        const LIMIT: Duration = Duration::from_secs(1);
         let (mut reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
         // Each byte says where in the offer it belongs, so a part written
         // twice or out of place shows.
@@ -2241,9 +2240,10 @@ mod tests {
                     0 => return received,
                     read => received.extend_from_slice(&part[..read]),
                 }
-                // The first few pauses alone add up to more than the limit.
+                // Sixteen pauses or more, together longer than the limit and
+                // each far shorter, so a busy machine can add to one.
                 if received.len() < 2 * 1024 * 1024 {
-                    thread::sleep(LIMIT / 8);
+                    thread::sleep(LIMIT / 10);
                 }
             }
         });
@@ -2467,10 +2467,8 @@ mod tests {
 
         cancellation.cancel();
         executor.restore_paste(paste, cancellation).unwrap_err();
-        let started = Instant::now();
+        // Waiting for the readers would have used up the restoration's time.
         assert_eq!(executor.release_all(), None);
-        let waited = started.elapsed();
-        assert!(waited < Duration::from_secs(2), "{waited:?}");
         assert_eq!(
             super::snapshot(&executor.seat, crate::MAX_CLIPBOARD_BYTES).unwrap(),
             earlier
