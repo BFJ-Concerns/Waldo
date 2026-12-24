@@ -113,6 +113,13 @@ pub(crate) fn note_permission_limitation(result: &mut Value, limitation: &str) {
     result["content"][0]["text"] = json!(result["structuredContent"].to_string());
 }
 
+/// Adds to a result what became of Acts cancelled before it, which it has
+/// nothing else to do with.
+pub(crate) fn note_cancelled_acts(result: &mut Value, reports: Vec<Value>) {
+    result["structuredContent"]["cancelled_acts"] = Value::Array(reports);
+    result["content"][0]["text"] = json!(result["structuredContent"].to_string());
+}
+
 /// Puts in place of an observation's image data what became of it: delivered
 /// beside the structured result, with where each part lies if it was cut, or
 /// withheld because it could not be presented.

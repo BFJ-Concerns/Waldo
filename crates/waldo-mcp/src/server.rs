@@ -15,8 +15,8 @@ use tokio::{
     task::JoinSet,
 };
 use waldo_protocol::{
-    ClientId, ClientMessage, DesktopId, DesktopKind, DesktopSelector, EndDesktopRequest,
-    ObservationId, ProtocolError, RequestId, ServerMessage, StopRequest,
+    ActionReceipt, ClientId, ClientMessage, DesktopId, DesktopKind, DesktopSelector,
+    EndDesktopRequest, ObservationId, ProtocolError, RequestId, ServerMessage, StopRequest,
 };
 use waldo_settings::{Permission, StandingPermissions};
 use waldo_socket::{PipelinedControllerClient, TransportError};
@@ -30,7 +30,10 @@ use crate::{
     permission::{Asked, Outcome, Permissions, SoFar, Told},
     question::{AnsweredCalls, Channel, Made, Questions},
     resources,
-    result::{ImagePresentation, note_permission_limitation, tool_failure, tool_response},
+    result::{
+        ImagePresentation, note_cancelled_acts, note_permission_limitation, tool_failure,
+        tool_response,
+    },
     revision::{
         Era, Handshake, check_modern_request, discover, discovery_needs_metadata,
         modern_question_form, no_revision_established,
@@ -62,6 +65,10 @@ pub struct McpServer {
     permissions: Arc<Permissions>,
     /// The calls answered with a question for the client to put.
     answered_calls: Arc<AnsweredCalls>,
+    /// What became of each running Act the client cancelled, until a result
+    /// carries it. A cancelled call is never answered, so nothing else tells
+    /// the agent that Waldo stopped its batch and let the desktop go.
+    cancelled_acts: Arc<StdMutex<Vec<Value>>>,
 }
 
 /// A connection to the controller, and what it has shown. An observation is
@@ -259,6 +266,7 @@ impl McpServer {
             sending: Arc::new(Mutex::new(())),
             permissions: Arc::new(Permissions::new(StandingPermissions::none())),
             answered_calls: Arc::default(),
+            cancelled_acts: Arc::default(),
         }
     }
 
@@ -325,7 +333,7 @@ impl McpServer {
                     // desktop stood up for it would never be named.
                     Ok(Some(served)) => {
                         if in_flight.remove(&served.key).is_some() {
-                            queue(&responses, served.response);
+                            queue(&responses, self.with_cancelled_acts(served.response));
                         } else if let Some(desktop_id) = served.started {
                             let server = self.clone();
                             tasks.spawn(async move {
@@ -402,7 +410,8 @@ impl McpServer {
             !matches!(made, Made::Afresh),
         ) {
             Answer::Now(Ok(result)) => {
-                return Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+                let response = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+                return Some(self.with_cancelled_acts(response));
             }
             Answer::Now(Err(failure)) => return Some(failure.into_response(id)),
             answer => answer,
@@ -582,14 +591,20 @@ impl McpServer {
         }
     }
 
-    /// Stops the batch a cancelled Act started. An Act that never reached
-    /// the controller leaves no connection to stop on.
-    async fn stop_cancelled_act(&self, controller: &PipelinedControllerClient) {
+    /// Stops the batch a cancelled Act started, and keeps what became of it
+    /// for the next result. `act` is how far the Act got, which the
+    /// controller answers before the Stop.
+    async fn stop_cancelled_act(
+        &self,
+        controller: &PipelinedControllerClient,
+        act: impl Future<Output = ActEnd>,
+    ) {
         let stop = ClientMessage::Stop {
             request_id: self.next_controller_request_id(),
             request: StopRequest {},
         };
-        match controller.request(stop).await {
+        let stopped = controller.request(stop).await;
+        match &stopped {
             Ok(ServerMessage::Error { error, .. }) => {
                 eprintln!(
                     "waldo-mcp: stopping a cancelled act was refused: {}",
@@ -599,6 +614,42 @@ impl McpServer {
             Ok(_) => {}
             Err(error) => eprintln!("waldo-mcp: stopping a cancelled act failed: {error}"),
         }
+        let report = cancelled_act_report(act.await, stopped);
+        self.cancelled_acts().push(report);
+    }
+
+    /// Undoes what a cancelled call began: stops its batch, where `act` says
+    /// it is an Act, and ends the desktop stood up for it.
+    async fn undo_cancelled(
+        &self,
+        controller: &PipelinedControllerClient,
+        act: Option<impl Future<Output = ActEnd>>,
+        started: Option<DesktopId>,
+    ) {
+        if let Some(act) = act {
+            self.stop_cancelled_act(controller, act).await;
+        }
+        if let Some(desktop_id) = started {
+            self.end_unclaimed_desktop(desktop_id).await;
+        }
+    }
+
+    fn cancelled_acts(&self) -> MutexGuard<'_, Vec<Value>> {
+        self.cancelled_acts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A response with what became of the Acts cancelled since the last one,
+    /// where it is a tool's result and so has somewhere to carry it.
+    fn with_cancelled_acts(&self, mut response: Value) -> Value {
+        if response["result"]["structuredContent"].is_object() {
+            let reports = std::mem::take(&mut *self.cancelled_acts());
+            if !reports.is_empty() {
+                note_cancelled_acts(&mut response["result"], reports);
+            }
+        }
+        response
     }
 
     /// Serves one tool call. Under 2026-07-28, which has no session, a Query
@@ -735,11 +786,21 @@ impl McpServer {
             pending
         };
         let presentation = self.presentation;
-        let answered = async {
-            let response = pending.response().await;
-            let seen = response.as_ref().ok().and_then(|it| controller.seen(it));
-            let failed = matches!(response, Ok(ServerMessage::Error { .. }) | Err(_));
-            let result = match response {
+        let mut answer = Box::pin(pending.response());
+        let response = tokio::select! {
+            biased;
+            () = cancel.requested() => {
+                let end = async { ActEnd::of(&answer.await) };
+                self.undo_cancelled(&controller.client, act.then_some(end), started).await;
+                return None;
+            }
+            response = &mut answer => response,
+        };
+        let end = act.then(|| std::future::ready(ActEnd::of(&response)));
+        let seen = response.as_ref().ok().and_then(|it| controller.seen(it));
+        let failed = matches!(response, Ok(ServerMessage::Error { .. }) | Err(_));
+        let rendered = async {
+            match response {
                 // Encoding a picture takes long enough to hold up a Stop
                 // read meanwhile, were it done on the runtime's own threads.
                 Ok(response) => {
@@ -748,27 +809,21 @@ impl McpServer {
                         .expect("rendering a tool result does not panic")
                 }
                 Err(error) => crate::result::transport_failure(error),
-            };
-            // Only now, since a call cancelled while its picture is encoded
-            // returns no observation.
-            if let Some((id, kind)) = seen {
-                controller.note(id, kind);
             }
-            (result, failed)
         };
-        let (mut result, failed) = tokio::select! {
+        let mut result = tokio::select! {
             biased;
             () = cancel.requested() => {
-                if act {
-                    self.stop_cancelled_act(&controller.client).await;
-                }
-                if let Some(desktop_id) = started {
-                    self.end_unclaimed_desktop(desktop_id).await;
-                }
+                self.undo_cancelled(&controller.client, end, started).await;
                 return None;
             }
-            answered = answered => answered,
+            result = rendered => result,
         };
+        // Only now, since a call cancelled while its picture is encoded
+        // returns no observation.
+        if let Some((id, kind)) = seen {
+            controller.note(id, kind);
+        }
         // A desktop stood up for a request that failed is one nobody was
         // told of, so nothing would ever name it again.
         let started = match started {
@@ -979,6 +1034,55 @@ fn cancel(params: Option<&Value>, in_flight: &mut HashMap<String, InFlight>) {
         // A call that has finished has no receiver left to tell.
         let _ = cancelled.cancel.send(true);
     }
+}
+
+/// How far an Act got, as the controller answered it.
+enum ActEnd {
+    Ran(Vec<ActionReceipt>),
+    Refused(ProtocolError),
+    Unknown,
+}
+
+impl ActEnd {
+    fn of(answer: &Result<ServerMessage, TransportError>) -> Self {
+        match answer {
+            Ok(ServerMessage::Acted { result, .. }) => Self::Ran(result.receipts.clone()),
+            Ok(ServerMessage::Error { error, .. }) => Self::Refused(error.clone()),
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// What the next result says of an Act the client cancelled before it was
+/// answered. `stop` is the controller's answer to the Stop sent after it.
+fn cancelled_act_report(act: ActEnd, stop: Result<ServerMessage, TransportError>) -> Value {
+    let released = match &stop {
+        Ok(ServerMessage::Stopped { .. }) => {
+            "Waldo stopped it and let go of every desktop this server was driving."
+        }
+        _ => "Waldo could not confirm that it stopped.",
+    };
+    let ran = match &act {
+        ActEnd::Ran(_) => "Its receipts say how far it got.",
+        ActEnd::Refused(_) => "`error` is what the controller answered it with.",
+        ActEnd::Unknown => "How far it got is not known.",
+    };
+    let mut report = json!({
+        "message": format!(
+            "An act sent earlier was cancelled before it was answered, as when the operator interrupts the agent. {released} {ran}"
+        ),
+    });
+    match act {
+        ActEnd::Ran(receipts) => report["receipts"] = json!(receipts),
+        ActEnd::Refused(error) => report["error"] = json!(error),
+        ActEnd::Unknown => {}
+    }
+    if let Ok(ServerMessage::Stopped { result, .. }) = stop
+        && let Some(limitation) = result.cleanup_limitation
+    {
+        report["cleanup_limitation"] = json!(limitation);
+    }
+    report
 }
 
 /// What standard error is told of the end of a private desktop nobody was

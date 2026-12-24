@@ -1208,6 +1208,31 @@ async fn a_cancelled_act_is_stopped_at_the_controller_and_never_answered() {
         Value::Null,
         "the cancellation released the driving lease as Stop does: {next}"
     );
+    let told = &next["result"]["structuredContent"]["cancelled_acts"];
+    assert_eq!(told.as_array().map(Vec::len), Some(1), "{next}");
+    let message = told[0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("was cancelled before it was answered")
+            && message.contains("let go of every desktop"),
+        "{message}"
+    );
+    assert_eq!(
+        told[0]["receipts"][0]["error"]["code"], "cancelled",
+        "the receipts say how far the Act got: {next}"
+    );
+
+    send(
+        &mut writer,
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{
+            "name":"query","arguments":{"include_windows":false,"desktop":{"type":"live"}}
+        }}),
+    )
+    .await;
+    let after = receive(&mut reader).await;
+    assert!(
+        after["result"]["structuredContent"]["cancelled_acts"].is_null(),
+        "a cancelled Act is told of once: {after}"
+    );
 
     drop(writer);
     mcp_task.await.unwrap().unwrap();
