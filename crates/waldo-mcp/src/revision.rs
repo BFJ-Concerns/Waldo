@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 use crate::{
     guidance::SERVER_INSTRUCTIONS,
     jsonrpc::{INVALID_REQUEST, RpcFailure},
+    question::Form,
 };
 
 /// The revision that carries version and capabilities on every request.
@@ -55,13 +56,16 @@ impl Era {
     }
 
     /// Completes a result for this era. A 2026-07-28 result says it is
-    /// complete and names the server; an earlier revision's result is left
-    /// as that revision defines it.
+    /// complete, unless it already says that it needs input, and names the
+    /// server; an earlier revision's result is left as that revision defines
+    /// it.
     pub(crate) fn complete(self, mut result: Value) -> Value {
         if self == Self::Modern
             && let Value::Object(result) = &mut result
         {
-            result.insert("resultType".into(), json!("complete"));
+            result
+                .entry("resultType")
+                .or_insert_with(|| json!("complete"));
             let meta = result
                 .entry("_meta")
                 .or_insert_with(|| Value::Object(Map::new()));
@@ -119,6 +123,13 @@ pub(crate) fn check_modern_request(params: Option<&Value>) -> Result<(), RpcFail
     Ok(())
 }
 
+/// The form of question the client of a 2026-07-28 request says it can put to
+/// the person, if any.
+pub(crate) fn modern_question_form(params: Option<&Value>) -> Option<Form> {
+    let meta = params?.get("_meta")?;
+    Form::for_client(meta.get(CLIENT_CAPABILITIES_KEY), meta.get(CLIENT_INFO_KEY))
+}
+
 /// The refusal for a request that names no 2026-07-28 version on a process
 /// whose `initialize` handshake has not completed.
 pub(crate) fn no_revision_established() -> RpcFailure {
@@ -153,14 +164,23 @@ pub(crate) enum Handshake {
     NotStarted,
     /// `initialize` has been answered; `notifications/initialized` has not
     /// arrived.
-    Answered,
+    Answered { question_form: Option<Form> },
     /// The client has confirmed initialisation, so its requests are served.
-    Established,
+    Established { question_form: Option<Form> },
 }
 
 impl Handshake {
     pub(crate) fn is_established(&self) -> bool {
-        matches!(self, Self::Established)
+        matches!(self, Self::Established { .. })
+    }
+
+    /// The form of question the client said, as it initialised, that it can
+    /// put to the person, if any.
+    pub(crate) fn question_form(&self) -> Option<Form> {
+        match self {
+            Self::Established { question_form } => *question_form,
+            _ => None,
+        }
     }
 
     /// Answers `initialize`: validates the client's required metadata and
@@ -193,7 +213,9 @@ impl Handshake {
         } else {
             LATEST_HANDSHAKE_PROTOCOL_VERSION
         };
-        *self = Self::Answered;
+        *self = Self::Answered {
+            question_form: Form::for_client(params.get("capabilities"), params.get("clientInfo")),
+        };
         Ok(json!({
             "protocolVersion": protocol_version,
             "capabilities": { "tools": {}, "resources": {} },
@@ -205,8 +227,8 @@ impl Handshake {
     /// Records `notifications/initialized`; before `initialize` has been
     /// answered it means nothing and is ignored.
     pub(crate) fn confirm(&mut self) {
-        if matches!(self, Self::Answered) {
-            *self = Self::Established;
+        if let Self::Answered { question_form } = *self {
+            *self = Self::Established { question_form };
         }
     }
 }

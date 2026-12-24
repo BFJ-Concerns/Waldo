@@ -516,6 +516,7 @@ async fn handle_connection(
             request_id,
             connection_id,
             capabilities,
+            live_desktop: Some(state.desktops.live().id),
         },
         &mut shutdown,
     )

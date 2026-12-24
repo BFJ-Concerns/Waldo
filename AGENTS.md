@@ -59,10 +59,10 @@ stage but the tests and starts no session, `--private-desktops` and
 Run `./install-local` only when a change is ready to replace your live
 installation (a rehearsal with `WALDO_INSTALL_ROOT` leaves it alone): it
 builds and installs the binaries, enables the user service, installs the
-plugin, proves plugin loading and image delivery, and records the environment
-that proof exercised — outputs, scale, transforms, keyboard layout,
-capabilities — as the installation's profile. It needs the active Niri
-session. `plugins/waldo/` is the plugin source; never patch the installed
+plugin, proves plugin loading and image delivery on a private desktop, and
+records the live environment it found — outputs, scale, transforms, keyboard
+layout, capabilities — as the installation's profile. It needs the active
+Niri session. `plugins/waldo/` is the plugin source; never patch the installed
 copy. With the service running, `waldo --desktop live query` shows the
 live desktop's profile, capabilities, outputs and keyboard layout.
 
@@ -85,6 +85,15 @@ live desktop's profile, capabilities, outputs and keyboard layout.
   sources to that one call.
 - `waldo-cli` and `waldo-mcp` are bindings over the same controller protocol;
   `waldo-socket` supplies their transport.
+- An agent needs the person's permission for their live desktop.
+  `waldo-mcp`, which every agent comes through, has the client put the
+  question and goes by its answer, and refuses the request without a yes. Where
+  the client cannot, the agent asks in its conversation and records the answer
+  with the `permission` tool. The question has no required field, and for the
+  Codex CLI no field at all, because with approvals bypassed that is all it
+  accepts by itself. The controller and the `waldo` CLI ask nothing.
+  `waldo-settings` keeps the permissions given for good. Nothing here defends
+  against an agent that sets out to get round it.
 - `waldo-settings` declares every runtime setting once — each value that
   differs between machines or people — while `install-local` reads its own
   installer settings from its environment. `docs/configuration.md`

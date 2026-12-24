@@ -19,7 +19,12 @@ use waldo_protocol::{
     ObserveRequest, OutputId, Predicate, PrepareLaunchRequest, ProtocolError, QueryRequest,
     RequestId, ServerMessage, SourceSelector, StopRequest, decode_error_detail, published_schema,
 };
+use waldo_settings::StandingPermissions;
 use waldo_socket::{PipelinedControllerClient, TransportError, default_socket_path};
+
+mod permission;
+
+use permission::{Rule, Subject};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -86,6 +91,18 @@ pub enum Command {
         /// JSON document path, or '-' for standard input.
         document: PathBuf,
     },
+    /// See or change what agents may use of yours without asking.
+    ///
+    /// With nothing after it, says what holds now. An agent asks before it
+    /// looks at or works on your desktop, and before it uses your saved
+    /// passwords or the accounts you are signed in to, unless you have told
+    /// one of them, or this command, that agents always may.
+    Permission {
+        #[arg(value_enum, requires = "rule")]
+        subject: Option<Subject>,
+        #[arg(value_enum)]
+        rule: Option<Rule>,
+    },
     /// List the private desktops, each with the connection it was stood up
     /// for and the connection driving it, if any.
     Desktops,
@@ -134,6 +151,7 @@ pub enum CliError {
     Launch { program: OsString, error: io::Error },
     Screenshot { path: PathBuf, error: io::Error },
     NoOutput(DesktopId),
+    Permission(io::Error),
     UnreadableImage(base64::DecodeError),
 }
 
@@ -158,6 +176,12 @@ impl fmt::Display for CliError {
             Self::NoOutput(desktop) => {
                 write!(formatter, "desktop {desktop} has no output to capture")
             }
+            Self::Permission(error) => {
+                write!(
+                    formatter,
+                    "could not read or change what agents may use: {error}"
+                )
+            }
             Self::UnreadableImage(error) => {
                 write!(
                     formatter,
@@ -171,7 +195,7 @@ impl fmt::Display for CliError {
 impl Error for CliError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Io(error) => Some(error),
+            Self::Io(error) | Self::Permission(error) => Some(error),
             Self::Json(error) => Some(error),
             Self::Transport(error) => Some(error),
             Self::Launch { error, .. } | Self::Screenshot { error, .. } => Some(error),
@@ -199,13 +223,20 @@ impl From<TransportError> for CliError {
     }
 }
 
-/// Executes one CLI invocation and returns its JSON value for rendering.
+/// Executes one CLI invocation and returns its result for rendering: a JSON
+/// document, or a string where the command speaks to a person in sentences.
 /// [`reports_failure`] says whether that value records a failed request.
 /// A launch that succeeds never returns: the process has become the
 /// launched program.
 pub async fn execute(arguments: Arguments) -> Result<Value, CliError> {
     if matches!(arguments.command, Command::Schema) {
         return Ok(serde_json::to_value(published_schema())?);
+    }
+    if let Command::Permission { subject, rule } = arguments.command {
+        let standing = StandingPermissions::from_environment();
+        return permission::report(subject.zip(rule), &standing)
+            .map(Value::String)
+            .map_err(CliError::Permission);
     }
 
     let socket = match arguments.socket {
@@ -315,6 +346,9 @@ pub async fn execute(arguments: Arguments) -> Result<Value, CliError> {
     }
     let message = match arguments.command {
         Command::Schema => unreachable!("schema returned before opening the controller socket"),
+        Command::Permission { .. } => {
+            unreachable!("permission returned before opening the controller socket")
+        }
         Command::Query { include_windows } => {
             let mut desktop = None;
             if let Err(refusal) = name_desktop(&mut desktop, arguments.desktop, request_id) {
