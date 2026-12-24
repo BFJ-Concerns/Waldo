@@ -249,6 +249,13 @@ fn checking_selection_does_not_request_a_transfer() {
         .transfers
         .recv_timeout(Duration::from_secs(2))
         .expect("the explicit read requested a transfer");
+    assert!(
+        owner
+            .transfers
+            .recv_timeout(Duration::from_millis(200))
+            .is_err(),
+        "one read asked for a second transfer"
+    );
     drop(owner);
     assert_eq!(desktop.end(), None);
 }
