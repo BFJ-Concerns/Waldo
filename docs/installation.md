@@ -8,8 +8,7 @@ Run `./install-local` from a terminal inside your Niri session; the
 [README](../README.md#requirements) lists what it needs. It takes no
 arguments: `./install-local --help` or `-h` alone prints how it is used, and
 any other argument is refused, in both cases before anything is built or
-changed.
-Its settings are environment variables, listed under
+changed. Its settings are environment variables, listed under
 [Installer settings](configuration.md#installer-settings).
 
 The installer proves the installation in each supported agent with a turn
@@ -17,16 +16,14 @@ that sends a screenshot to that agent's service: Claude Code's to Anthropic,
 the Codex CLI's to OpenAI and the Antigravity CLI's to Google. The
 screenshot is of an empty private desktop the installer starts for the
 purpose. No agent looks at your own desktop, because an agent needs
-[your permission](../README.md#giving-permission) for that.
+[your permission](permission.md) for that.
 
 The installer:
 
-1. looks on `PATH` for the supported agents — `claude`
-   (Claude Code), `codex` (the Codex CLI) and `agy` (the Antigravity CLI) —
-   and checks that each present agent's marketplace manifest, where it has one, is
-   a readable JSON manifest with a valid name. New and existing marketplace
-   names must consist of one or more ASCII letters, digits, underscores or
-   hyphens;
+1. looks on `PATH` for the supported agents, which are `claude`
+   (Claude Code), `codex` (the Codex CLI) and `agy` (the Antigravity CLI),
+   and checks that each present agent's marketplace manifest, where it has
+   one, is a readable JSON manifest with a valid name;
 2. builds and installs `waldod`, `waldo` and `waldo-mcp` with `cargo install`
    (into `~/.cargo/bin` by default);
 3. installs and starts the `waldod` user service;
@@ -34,8 +31,8 @@ The installer:
 5. for each supported agent on `PATH`, installs the plugin in that agent and
    proves it with one real headless turn on a private desktop, which ends
    once every agent has been proved; and
-6. records what it found — outputs, scale, transforms, keyboard layout and
-   capabilities — in
+6. records the outputs, scale, transforms, keyboard layout and capabilities
+   it found in
    `${XDG_STATE_HOME:-$HOME/.local/state}/waldo/environment.json`.
 
 Every agent on `PATH` is installed and proved, even after another has
@@ -44,8 +41,8 @@ and what went wrong. With none on `PATH`, the installer
 [proves the MCP server itself](#without-a-supported-agent) in step 5.
 
 A canonical installation ends by printing how to
-[connect any other agent](../README.md#connecting-another-agent) that speaks
-MCP, whether or not a supported one is present.
+[connect any other agent](connecting-another-agent.md) that speaks MCP,
+whether or not a supported one is present.
 
 Where the machine lacks something a private desktop needs, such as Xvfb, the
 installer still installs Waldo and the plugin, but no agent is asked to try
@@ -63,9 +60,9 @@ source revision and working-tree status to have been obtained. Once
 building has begun, a failure at any later step, a failed proof or a failed
 metadata probe included, replaces the file with one that records the
 installation as unavailable and names the step that failed; that file holds
-no agent records. A refusal before building — an argument, a missing
-command, no Niri session, an unsuitable setting or an unreadable
-marketplace manifest — leaves the file as it was.
+no agent records. A refusal before building leaves the file as it was, as for
+an argument, a missing command, no Niri session, an unsuitable setting or an
+unreadable marketplace manifest.
 
 ## The proof turn
 
@@ -85,8 +82,9 @@ The profile records the live desktop's outputs and keyboard layout as
 environment facts, from the installer's own `waldo query`, which takes no
 picture. It marks as available the Niri IPC capability that query exercises
 and, where the proofs ran, the private desktop they ran on. Other
-capabilities that Query reports as available on the live desktop are marked as unexercised. Capabilities that Query reports as unavailable keep
-the limitation Query returned. Use Query to see what the controller
+capabilities that Query reports as available on the live desktop are marked
+as unexercised. Capabilities that Query reports as unavailable keep the
+limitation Query returned. Use Query to see what the controller
 currently offers.
 
 A new agent session starts the plugin's `waldo-mcp` by absolute path with
@@ -125,10 +123,10 @@ result of the check under `installation.server_proof`, and what was missing,
 if anything, in `proof_limitation`. Where a supported agent is present,
 `server_proof` is null.
 
-No check shows that your agent passes a tool's pictures to its model. The
-request the installer suggests for your first session does. If the agent
-cannot see the picture, one of two settings may help:
-[Connecting another agent](../README.md#connecting-another-agent) names them.
+No check shows that your agent passes a tool's pictures to its model. If the
+agent says in your first session that it cannot see a picture,
+[Connecting another agent](connecting-another-agent.md#if-it-doesnt-work)
+says what may help.
 
 ## Supported agents
 
@@ -150,29 +148,27 @@ candidate's, and its MCP server connected.
 
 The installer adds `waldo` from Codex's personal marketplace by default.
 With a custom `WALDO_MARKETPLACE`, it registers that marketplace in Codex
-first so later sessions can find it. The plugin
-Codex installs must have the candidate's exact version, matching plugin and
-MCP manifest bytes, and the candidate's skill files. The proof turn runs `codex exec` in a read-only
+first so later sessions can find it. The plugin Codex installs must have the
+candidate's exact version, matching plugin and MCP manifest bytes, and the
+candidate's skill files. The proof turn runs `codex exec` in a read-only
 sandbox.
 
 ### Antigravity CLI
 
 The installer installs the plugin with `agy plugin install`, which copies it
 to `~/.gemini/config/plugins/waldo`, replacing an earlier copy. `agy plugin
-list` must then show the candidate's exact version enabled, and the
-installed manifest, MCP configuration and every skill file must match the
-candidate.
-The proof turn runs `agy -p` with its terminal sandboxed, Waldo's `query`
-and `observe` tools allowed and `act` and `stop` denied; any other tool
-asks for approval, which a headless turn cannot obtain. The CLI saves every
-tool result's image to a file beside the conversation, and its transcript
-names only that file. It also shows the model an image of 10,240 bytes or
-fewer in the turn; the model has to open the file of a larger one. The turn
-passes only where the Observe result names such a file and the file holds a
-WebP or a PNG, and the recorded summary counts these as `saved_images`. It
-does not show whether the model saw the image.
-That screenshot stays with the conversation, as any Antigravity CLI
-session's images do.
+list` must then show the candidate's exact version enabled, and the installed
+manifest, MCP configuration and every skill file must match the candidate. The
+proof turn runs `agy -p` with its terminal sandboxed, Waldo's `query` and
+`observe` tools allowed and `act` and `stop` denied; any other tool asks for
+approval, which a headless turn cannot obtain. The CLI saves every tool
+result's image to a file beside the conversation, and its transcript names
+only that file. It also shows the model an image of 10,240 bytes or fewer in
+the turn; the model has to open the file of a larger one. The turn passes only
+where the Observe result names such a file and the file holds a WebP or a PNG,
+and the recorded summary counts these as `saved_images`. It does not show
+whether the model saw the image. That screenshot stays with the conversation,
+as any Antigravity CLI session's images do.
 
 ## Rehearsal installs
 

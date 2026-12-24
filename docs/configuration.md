@@ -34,7 +34,7 @@ launched. Restart `waldod` after changing a value it reads.
 | `WALDO_CLIPBOARD_PASTE_CHORD` | `ctrl+v` | Clipboard-paste key names separated by `+`; whitespace around each name is trimmed and empty names are refused at start-up. Key names use the virtual keyboard vocabulary and are checked against the active layout at paste time; an unavailable key fails without a default-chord fallback. |
 | `WALDO_MODEL_IMAGE_MAX_EDGE` | `2048` | Maximum longest edge in pixels for MCP images. A positive whole number; smaller images are delivered unscaled. Restart the MCP process after changing it. |
 | `WALDO_MODEL_IMAGE_FORMAT` | `webp` | Format of MCP images: `webp`, or `png` for a client or model that cannot read WebP. PNGs are several times larger. Restart the MCP process after changing it. |
-| `WALDO_MODEL_IMAGE_MAX_BYTES` | unset | Bytes above which an MCP picture is cut into up to nine parts, each within this size, for a client that shows its model no larger picture. A positive whole number; unset, pictures are never cut. The Antigravity CLI plugin sets it to `10240` in the server's environment, which wins over the settings file. Restart the MCP process after changing it. |
+| `WALDO_MODEL_IMAGE_MAX_BYTES` | unset | Bytes above which an MCP picture is cut into up to nine parts, each within this size, for a client that shows its model no larger picture. A picture that cannot be cut so is sent whole ([Image coordinates and results](usage.md#image-coordinates-and-results)). A positive whole number; unset, pictures are never cut. The Antigravity CLI plugin sets it to `10240` in the server's environment, which wins over the settings file. Restart the MCP process after changing it. |
 
 ## What agents may use without asking
 
@@ -43,7 +43,8 @@ agents for good: a file named `live-desktop` for your desktop, and one named
 `accounts` for your saved passwords and the accounts you are signed in to.
 Neither is there until you say yes for good. The file being there is the
 permission, and deleting it takes the permission back. `waldo permission`
-shows and changes both ([Permission](usage.md#permission)).
+shows and changes both. [Giving an agent permission](permission.md) says what
+each covers.
 
 ## Keyboard layout
 
@@ -54,8 +55,8 @@ base key, using the Compose data for `waldod`'s locale (`LC_ALL`,
 unavailable, direct typing remains available; characters without a
 supported sequence are refused with the active layout named. Only when the
 session exposes no keymap does Waldo fall back to the standard XKB
-environment — `XKB_DEFAULT_LAYOUT`, and optionally `XKB_DEFAULT_VARIANT`,
-`XKB_DEFAULT_MODEL`, `XKB_DEFAULT_OPTIONS` and `XKB_DEFAULT_RULES` — in
+environment (`XKB_DEFAULT_LAYOUT`, and optionally `XKB_DEFAULT_VARIANT`,
+`XKB_DEFAULT_MODEL`, `XKB_DEFAULT_OPTIONS` and `XKB_DEFAULT_RULES`) in
 `waldod`'s environment; with neither, Query reports the keyboard route
 unavailable and says why.
 
