@@ -27,14 +27,36 @@ agent needs it.
   observation was taken on. Identifiers belong to the desktop that
   reported them.
 - **When the live desktop is used.** The private desktop is the default.
-  The agent chooses the live desktop when the task needs something the
-  operator already has open there, such as a window, a signed-in
-  application or a document in progress, which a private desktop cannot
-  reach, or when the operator has asked for the work to be done there.
-  Where a private desktop cannot do the work, the task moves to the live
-  desktop only on the operator's word: a request that puts the work there,
-  a standing instruction, or an answer when the agent asks. Input there
-  takes over the operator's own pointer, keyboard focus and clipboard.
+  The live desktop is for a task that needs something the operator already
+  has open there, such as a window, a signed-in application or a document
+  in progress, for one a private desktop cannot do, and for work the
+  operator has asked to have done there. Input there takes over the
+  operator's own pointer, keyboard focus and clipboard.
+- **Permission for the live desktop.** The agent looks at the live desktop
+  and works on it only with the operator's permission. It asks one question
+  for the whole desktop, whether it may use it for this once or always, and
+  says that always covers every agent that uses Waldo on the machine. A
+  request that puts the work on the operator's desktop has already given
+  permission for this once. The agent records the answer with the
+  `permission` tool, `{"live_desktop":"once"}` or
+  `{"live_desktop":"always"}`, and does not ask again while it stands.
+  Until then a request about the live desktop is refused with
+  `permission_needed`, a Query included. That refusal means that nothing
+  has been recorded: the operator may have said yes to an earlier session,
+  or to this one before its server restarted, and an agent that has a yes
+  in this conversation records it again without asking. Told no, or with
+  nobody to answer, the agent leaves the live desktop alone and says what
+  it could not do. Where the operator takes a yes back, the agent records
+  `ask`.
+- **Permission for passwords and accounts.** The agent also asks before it
+  uses the operator's saved passwords or an account they are signed in to,
+  on a private desktop as on the live one: launching an application at the
+  operator's own profile, letting a password manager fill in a login, or
+  signing in as them. Waldo cannot tell when an agent does this and refuses
+  nothing, so the agent looks up what stands with an empty `permission`
+  call, `{}`, asks where `accounts` is `ask`, and records the answer there.
+  A yes for the live desktop covers the windows already open on it, signed
+  in or not. It does not cover a saved password or a new sign-in.
 - **A private desktop outlasts its connection.** Stop leaves it open, and so
   does the end of the connection that started it, so the agent's
   `desktop_id` keeps naming it until it ends: `unknown_desktop` for a
@@ -114,11 +136,10 @@ agent needs it.
   observed again before work begins in it.
 - **Where no private desktop starts.** A request for one fails with the
   reason. Either the installation cannot run a private desktop, which
-  Query's `private_desktop` capability, read from the live desktop, also
-  reports, or the installation can run one and this desktop failed while
-  starting, which the capability does not show. In both cases the agent
-  tells the operator what Waldo reported, and acts on the live desktop only
-  on the operator's word.
+  Query's `private_desktop` capability also reports, or the installation can
+  run one and this desktop failed while starting, which the capability does
+  not show. In both cases the agent tells the operator what Waldo reported,
+  and uses the live desktop only with their permission.
 - **X11 on a private desktop.** A private desktop always runs Wayland
   applications, and runs X11 applications where the machine has what Niri
   needs to serve them. `capabilities.x11` in a Query of the private desktop
@@ -131,21 +152,16 @@ agent needs it.
   private desktop or the live one; whether it then exits or keeps running
   is its own behaviour, so the agent reads its output and Query's
   `windows`. A task that needs such a program is one the private desktop
-  cannot serve, and the live desktop is not offered for it unchecked: X11
-  on both desktops rests on the same programs on the machine, so the live
-  desktop may lack it too, and one desktop's capability does not answer
-  for the other. The agent first reads `capabilities.x11` in a Query of
-  the live desktop, which changes nothing there and so needs no word
-  from the operator. Where it is available, the agent tells the operator
-  what Waldo reported of the private desktop and that the task can be done
-  on the live one, and acts there only on their word, as where no private
-  desktop starts. Where it is not, or that Query fails, the agent reports
-  what Waldo said of each desktop and neither offers the live desktop nor
-  moves there on a word given in advance, because nothing shows the
-  program would run there: where the live desktop has no X11 it would
-  find no display it can open there either, and a failed Query shows
-  nothing either way. The same check comes before the live desktop
-  where no private desktop started and the task needs such a program.
+  cannot serve. The live desktop may lack X11 too, since X11 on both
+  desktops rests on the same programs on the machine, and one desktop's
+  capability does not answer for the other. So the agent tells the operator
+  what Waldo reported of the private desktop, that theirs may be able to run
+  the program, and asks whether it may use it. With permission it first
+  reads `capabilities.x11` in a Query of the live desktop. Where that is not
+  available, or the Query fails, the agent reports what Waldo said of each
+  desktop and does nothing there, because nothing shows the program would
+  run. The same check comes first where no private desktop started and the
+  task needs such a program.
 - **Where a private desktop ends.** The agent recognises the end, tells an
   ended desktop from a lost connection, and recovers as
   [When a private desktop ends](#when-a-private-desktop-ends) describes.
