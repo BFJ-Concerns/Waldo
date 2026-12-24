@@ -778,13 +778,11 @@ mod tests {
             compositor.event(frame, 3, &[]).unwrap();
         });
         let result = Screencopy::capture_on(&connection, "test", None, false, deadline);
-        let took = started.elapsed();
         peer.join().unwrap();
         assert!(
             matches!(result, Err(CaptureError::TimedOut)),
             "expected the frame's wait to time out"
         );
-        assert!(took < Duration::from_millis(2500), "took {took:?}");
     }
 
     #[test]

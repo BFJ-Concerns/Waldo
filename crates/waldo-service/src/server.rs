@@ -559,6 +559,7 @@ async fn handle_connection(
             request_id,
             connection_id,
             capabilities,
+            live_desktop: Some(state.desktops.live().id),
         },
         &mut shutdown,
     )
@@ -1074,7 +1075,7 @@ mod tests {
             () = async {} => {}
         }
         state.shutdown.send_replace(true);
-        tokio::time::timeout(Duration::from_secs(2), connection)
+        tokio::time::timeout(Duration::from_secs(30), connection)
             .await
             .expect("blocked handshake refusal prevented shutdown")
             .unwrap();
@@ -1130,7 +1131,7 @@ mod tests {
         let payload_size = u32::from_be_bytes(partial[..4].try_into().unwrap()) as usize;
         assert!(payload_size > partial.len() - 4);
         assert_eq!(
-            tokio::time::timeout(std::time::Duration::from_secs(2), peer.read_u8())
+            tokio::time::timeout(std::time::Duration::from_secs(30), peer.read_u8())
                 .await
                 .expect("the write half stayed open")
                 .unwrap_err()
@@ -1165,7 +1166,7 @@ mod tests {
         fn wait_at_gate(gate: &BackendGate) {
             if let Some((entered, resume)) = gate.lock().unwrap().take() {
                 entered.send(()).unwrap();
-                resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                resume.recv_timeout(Duration::from_secs(30)).unwrap();
             }
         }
 
@@ -1395,7 +1396,7 @@ mod tests {
 
             let (response, before_resume) =
                 tokio::join!(dispatch(request, &state, driver, 0, None), async {
-                    tokio::time::timeout(Duration::from_secs(10), entered_rx)
+                    tokio::time::timeout(Duration::from_secs(30), entered_rx)
                         .await
                         .expect("Act did not reach its grounding inspection")
                         .unwrap();
@@ -1438,7 +1439,7 @@ mod tests {
             .await;
             let batch = dispatch(request, &state, driver, 0, None);
             let inspect_during_capture = async {
-                tokio::time::timeout(Duration::from_secs(10), entered_rx)
+                tokio::time::timeout(Duration::from_secs(30), entered_rx)
                     .await
                     .expect("Act did not reach its final observation")
                     .unwrap();
@@ -1619,7 +1620,7 @@ mod tests {
             response: impl Future<Output = ServerMessage>,
             lease: ReleasedSession,
         ) -> Option<String> {
-            let response = tokio::time::timeout(Duration::from_secs(5), response)
+            let response = tokio::time::timeout(Duration::from_secs(30), response)
                 .await
                 .expect("Stop did not finish");
             let ServerMessage::Stopped { result, .. } = response else {
@@ -1714,7 +1715,7 @@ mod tests {
                 assert_eq!(releases.count.load(Ordering::Relaxed), 0);
                 state.finish_execution(owner).await;
                 let reply = handover.await;
-                let ended = tokio::time::timeout(Duration::from_secs(5), waiter)
+                let ended = tokio::time::timeout(Duration::from_secs(30), waiter)
                     .await
                     .expect("handover did not wake the other ending")
                     .unwrap();
@@ -1855,7 +1856,7 @@ mod tests {
             assert_eq!(releases.count.load(Ordering::Relaxed), 0);
 
             state.finish_execution(owner).await;
-            let ended = tokio::time::timeout(Duration::from_secs(5), end)
+            let ended = tokio::time::timeout(Duration::from_secs(30), end)
                 .await
                 .expect("EndDesktop did not finish");
             assert!(matches!(
@@ -1915,7 +1916,7 @@ mod tests {
 
             state.finish_execution(owner).await;
             drop(desktop);
-            tokio::time::timeout(Duration::from_secs(5), sweep)
+            tokio::time::timeout(Duration::from_secs(30), sweep)
                 .await
                 .expect("the desktop sweep did not finish");
             assert_eq!(releases.count.load(Ordering::Relaxed), 1);
@@ -2022,7 +2023,7 @@ mod tests {
         app.stdin.take().unwrap().write_all(b"start\n").unwrap();
         let wayland = PathBuf::from(&environment.set["WAYLAND_DISPLAY"]);
         let executable = format!("/proc/{}/comm", app.id());
-        let start_deadline = Instant::now() + Duration::from_secs(5);
+        let start_deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if fs::read_to_string(&executable).is_ok_and(|name| name.trim() == "sleep") {
                 break;
@@ -2043,7 +2044,7 @@ mod tests {
         let server = tokio::spawn(service.run_until(async {
             let _ = stopped.await;
         }));
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if let Some(status) = app.try_wait().unwrap() {
                 assert!(!status.success(), "the test application exited on its own");

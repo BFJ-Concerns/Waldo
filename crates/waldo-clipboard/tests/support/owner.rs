@@ -76,7 +76,7 @@ impl Owner {
             connection.flush().unwrap();
         });
         ready_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("Wayland owner must claim its selection");
         Self {
             stop,

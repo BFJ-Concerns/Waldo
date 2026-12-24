@@ -1,8 +1,12 @@
 # Action shapes beyond the everyday ones
 
 `SKILL.md` shows the click, absolute pointer movement, scroll, text, chord,
-window focus, close and resize, and wait actions. The other variants are
-here, each example a literal, valid action.
+window focus and close, and wait actions. The other variants are here, each
+example a literal, valid action. Every variant is a `type` tag with its own
+fields: there is no `focus_window` variant, no generic
+`pointer` action with a nested operation, no action that launches a program,
+and no `target`, `handle`, `condition`, `desktop` or `include_accessibility`
+field on an action.
 
 ## Pointer
 
@@ -38,6 +42,9 @@ is held, what a paste does with one, and when a new keymap is taken up.
 
 ## Windows and workspaces
 
+- a window is resized with `width` and `height`, in logical pixels, inside
+  the operation:
+  `{"type":"window","window_id":"20","operation":{"type":"set_size","width":420,"height":380}}`;
 - a window moves with
   `{"type":"window","window_id":"20","operation":{"type":"move_to_workspace","workspace_id":2}}`
   or `{"type":"window","window_id":"20","operation":{"type":"move_to_output","output":"DP-2"}}`;

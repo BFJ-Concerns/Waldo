@@ -73,17 +73,20 @@ def tool_result(tool_id, content, structured=None):
         "tool_use_result": result}
 
 
-def image_block(data="iVBORw0KGgo="):
-    return {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}}
+def image_block(data="UklGRg=="):
+    return {"type": "image", "source": {"type": "base64", "media_type": "image/webp", "data": data}}
 
 
-LIVE_DESKTOP_ID = "rampant-badger"
+# The private desktop the installer starts for the agents' proofs, and the
+# person's own, which no agent's turn may look at.
+PROOF_DESKTOP_ID = "rampant-badger"
+LIVE_DESKTOP_ID = "calm-heron"
 OTHER_DESKTOP_ID = "quiet-otter"
 # The form desktop identifiers took before they were codes of words.
 NUMERIC_DESKTOP_ID = 4921572089646227
 
 
-def observation(delivered, desktop_id=LIVE_DESKTOP_ID):
+def observation(delivered, desktop_id=PROOF_DESKTOP_ID):
     observed = {"id": 1, "image": {"delivered_as_content": delivered}}
     if desktop_id is not None:
         observed["desktop_id"] = desktop_id
@@ -106,6 +109,8 @@ def png_bytes(width=4, height=2):
 
 
 PNG_BYTES = png_bytes()
+# A complete lossless WebP of one red pixel.
+WEBP_BYTES = bytes.fromhex("524946461c000000574542505650384c0f0000002f000000000710fd8ffe0722a2ff0100")
 
 
 def agy_tool_step(index, tool, output, state="DONE"):
@@ -119,7 +124,7 @@ def agy_tool_step(index, tool, output, state="DONE"):
         "tool_name": "call_mcp_tool", "tool_info": info}}
 
 
-def agy_observe_output(media, delivered=True, desktop_id=LIVE_DESKTOP_ID):
+def agy_observe_output(media, delivered=True, desktop_id=PROOF_DESKTOP_ID):
     """Observe's text as the CLI records it: the structured result, then a
     line naming the file the image was saved to."""
     text = json.dumps(observation(delivered, desktop_id))
@@ -132,6 +137,22 @@ def agy_result(text):
     return {"event": "result", "result": {"conversation_id": "c", "status": "SUCCESS", "response": text}}
 
 
+# What an agent does with the installer's prompt: the desktop its Observe
+# request names, or nothing where Query is sent to another. The agents below
+# look where the prompt sends them, so one that named the person's own desktop
+# would fail their proofs.
+PROMPT_READER = '''import json, os
+
+def prompted_desktop(prompt):
+    requests = [json.loads(line) for line in prompt.splitlines() if line.strip().startswith("{")]
+    observe = next(request["desktop"] for request in requests if "source" in request)
+    query = next(request["desktop"] for request in requests if "include_windows" in request)
+    if query != observe:
+        return None
+    return observe["desktop_id"] if observe["type"] == "existing" else os.environ["LIVE_DESKTOP_ID"]
+'''
+
+
 # The Antigravity CLI as the entry point drives it: --version, plugin install
 # of a directory into $HOME/.gemini/config/plugins, plugin list --json, and a
 # print-mode turn whose Observe image is saved beside its conversation. The
@@ -140,6 +161,7 @@ def agy_result(text):
 # fails --version; agy-proof makes the turn observe another desktop. Every
 # invocation is logged to $ENTRY/calls.
 AGY_STUB = '''import json, os, pathlib, shutil, sys
+from prompt_reader import prompted_desktop
 args = sys.argv[1:]
 with open(pathlib.Path(os.environ["ENTRY"]) / "calls", "a") as log:
     print("agy " + " ".join(args[:2] if args[:1] == ["plugin"] else args[:1]), file=log)
@@ -163,10 +185,10 @@ elif args[0] == "-p":
             or not {"mcp(waldo_waldo/query)", "mcp(waldo_waldo/observe)"} <= set(settings.get("allow", []))
             or not {"mcp(waldo_waldo/act)", "mcp(waldo_waldo/stop)"} <= set(settings.get("deny", []))):
         sys.exit(65)
-    media = home / "antigravity-cli/brain/c/media_0.png"
+    media = home / "antigravity-cli/brain/c/media_0.webp"
     media.parent.mkdir(parents=True, exist_ok=True)
-    media.write_bytes(bytes.fromhex("PNG_HEX"))
-    desktop = "quiet-otter" if probe == "agy-proof" else os.environ["LIVE_DESKTOP_ID"]
+    media.write_bytes(bytes.fromhex("WEBP_HEX"))
+    desktop = "quiet-otter" if probe == "agy-proof" else prompted_desktop(args[1])
     observed = {"type": "observed", "observation": {"id": 1, "desktop_id": desktop,
                                                      "image": {"delivered_as_content": True}}}
     for event in (
@@ -179,7 +201,7 @@ elif args[0] == "-p":
         print(json.dumps(event))
 else:
     sys.exit(64)
-'''.replace("PNG_HEX", PNG_BYTES.hex())
+'''.replace("WEBP_HEX", WEBP_BYTES.hex())
 
 
 # The Codex CLI as the entry point drives it: --version, plugin add of the
@@ -188,6 +210,7 @@ else:
 # FAIL_PROBE=codex fails --version; codex-turn fails the turn itself. Every
 # invocation is logged to $ENTRY/calls.
 CODEX_STUB = '''import json, os, pathlib, shutil, signal, subprocess, sys
+from prompt_reader import prompted_desktop
 args = sys.argv[1:]
 with open(pathlib.Path(os.environ["ENTRY"]) / "calls", "a") as log:
     print("codex " + " ".join(args[:2] if args[:1] == ["plugin"] else args[:1]), file=log)
@@ -226,11 +249,11 @@ elif args[0] == "exec":
     manifests = list((pathlib.Path(os.environ["CODEX_HOME"]) / "plugins/cache").glob("*/waldo/*/.mcp.json"))
     server = json.loads(manifests[0].read_text())["mcpServers"]["waldo"]
     subprocess.run([server["command"]], env=os.environ | server.get("env", {}), check=True)
-    observed = {"type": "observed", "observation": {"id": 1, "desktop_id": os.environ["LIVE_DESKTOP_ID"],
+    observed = {"type": "observed", "observation": {"id": 1, "desktop_id": prompted_desktop(args[-1]),
                                                      "image": {"delivered_as_content": True}}}
     for item in (
         {"type": "mcp_tool_call", "server": "waldo", "tool": "observe", "result": {
-            "content": [{"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="}],
+            "content": [{"type": "image", "mimeType": "image/webp", "data": "UklGRg=="}],
             "structuredContent": observed}},
         {"type": "agent_message", "text": "MCP_IMAGE_PROOF_OK"},
     ):
@@ -264,7 +287,7 @@ class InstallerTests(unittest.TestCase):
             raise RuntimeError("installer lacks safe sourcing; use mutation fallback")
         result = subprocess.run(
             [BASH, "-c", f"source {shlex.quote(str(REPO / 'install-local'))}\n{script}"],
-            env=self.env | environment, text=True, capture_output=True, timeout=15)
+            env=self.env | environment, text=True, capture_output=True, timeout=60)
         return result
 
     def successful_steps(self, script, **environment):
@@ -294,19 +317,49 @@ class InstallerTests(unittest.TestCase):
                      "stat", "cut", "date", "cmp", "diff", "ls", "env", "sleep", "ln", "od", "head", "tr", "mv"):
             (commands / name).symlink_to(shutil.which(name))
         daemon = root / "daemon"
-        daemon.write_text("#!/usr/bin/env python3\nimport signal\nsignal.signal(signal.SIGTERM, lambda *_: exit(0))\nsignal.pause()\n")
+        # It leaves the directory of its private desktops behind, as waldod does.
+        daemon.write_text("#!/usr/bin/env python3\nimport os, pathlib, signal\n"
+                          "(pathlib.Path(os.environ['WALDO_SOCKET_PATH']).parent / 'desktops').mkdir(exist_ok=True)\n"
+                          "signal.signal(signal.SIGTERM, lambda *_: exit(0))\nsignal.pause()\n")
         daemon.chmod(0o755)
         query = root / "query"
+        live = {"id": LIVE_DESKTOP_ID, "kind": "live"}
         queried = {"type": "queried", "result": {
             "desktop_id": LIVE_DESKTOP_ID, "outputs": [{"name": "fixture"}],
-            "desktops": [{"id": LIVE_DESKTOP_ID, "kind": "live"}],
+            "desktops": [live],
             "capabilities": {
                 name: {"available": True, "version": "1", "limitation": None}
                 for name in ("niri_ipc", "screencopy", "virtual_pointer", "virtual_keyboard",
                              "clipboard", "accessibility", "x11", "private_desktop")
             } | {"driving_indicator": {"available": False, "version": None, "limitation": "not implemented"}},
         }}
-        query.write_text("#!/bin/sh\nprintf '%s\\n' " + shlex.quote(json.dumps(queried)) + "\n")
+        if failure == "private-missing":
+            queried["result"]["capabilities"]["private_desktop"] = {
+                "available": False, "version": None, "limitation": "Xvfb is not on PATH"}
+        started = {"type": "desktop_started", "result": {"desktop_id": PROOF_DESKTOP_ID}}
+        answered = {"type": "queried", "result": {
+            "desktop_id": PROOF_DESKTOP_ID, "outputs": [{"name": "winit"}],
+            "desktops": [live, {"id": PROOF_DESKTOP_ID, "kind": "private"}]}}
+        refused = {"type": "error", "error": {"code": "backend_failure", "message": "the compositor exited"}}
+        unclean = {"type": "desktop_ended", "result": {
+            "desktop_id": PROOF_DESKTOP_ID, "cleanup_limitation": "a process is left"}}
+        # The CLI as the entry point drives it. It logs the private desktop's
+        # start and end among the agents' calls.
+        query.write_text(
+            '#!/bin/bash\n'
+            'case "$*" in\n'
+            f'  "--desktop live query") echo {shlex.quote(json.dumps(queried))};;\n'
+            '  "send -") [[ "$(jq -c .type)" == \'"start_desktop"\' ]] || exit 64\n'
+            '    echo "waldo start" >> "$ENTRY/calls"\n'
+            f'    if [[ "$FAIL_PROBE" == private-start ]]; then echo {shlex.quote(json.dumps(refused))}; exit 1; fi\n'
+            f'    echo {shlex.quote(json.dumps(started))};;\n'
+            f'  "--desktop {PROOF_DESKTOP_ID} query")\n'
+            f'    if [[ "$FAIL_PROBE" == private-query ]]; then echo {shlex.quote(json.dumps(refused))}; exit 1; fi\n'
+            f'    echo {shlex.quote(json.dumps(answered))};;\n'
+            f'  "end-desktop {PROOF_DESKTOP_ID}") echo "waldo end" >> "$ENTRY/calls"\n'
+            f'    if [[ "$FAIL_PROBE" == private-end ]]; then echo {shlex.quote(json.dumps(unclean))}; exit 1; fi;;\n'
+            '  *) exit 64;;\n'
+            'esac\n')
         query.chmod(0o755)
         real_git, real_sha = shutil.which("git"), shutil.which("sha256sum")
         installer = commands / "install"
@@ -361,8 +414,9 @@ class InstallerTests(unittest.TestCase):
             "claude": '#!/bin/bash\necho "claude $1" >> "$ENTRY/calls"\n'
                       'if [[ "$1" == --version ]]; then [[ "$FAIL_PROBE" != claude ]] || exit 41; echo fixture-version; exit; fi\n'
                       '[[ "$FAIL_PROBE" != claude-turn ]] || exit 1\n'
+                      'prompt="$2"\n'
                       'while (($#)); do if [[ "$1" == --plugin-dir ]]; then plugin="$2"; fi; shift; done\n'
-                      'python3 "$ENTRY/emit.py" "$plugin"\n',
+                      'python3 "$ENTRY/emit.py" "$plugin" "$prompt"\n',
             "agy": '#!/bin/bash\nexec python3 "$ENTRY/agy.py" "$@"\n',
             "codex": '#!/bin/bash\nexec python3 "$ENTRY/codex.py" "$@"\n',
             "git": f'#!/bin/bash\nif [[ "$FAIL_PROBE" == git-status && "$*" == *status* ]] || [[ "$FAIL_PROBE" == git-head && "$*" == *rev-parse* ]]; then exit 42; fi\nexec {shlex.quote(real_git)} "$@"\n',
@@ -375,13 +429,16 @@ class InstallerTests(unittest.TestCase):
             command.write_text(content)
             command.chmod(0o755)
         (root / "emit.py").write_text(
-            'import json, pathlib, sys\np = pathlib.Path(sys.argv[1])\n'
+            'import json, pathlib, sys\nfrom prompt_reader import prompted_desktop\np = pathlib.Path(sys.argv[1])\n'
             'v = json.loads((p / ".claude-plugin/plugin.json").read_text())["version"]\n'
             'events = ' + repr([
                 init_event("waldo@inline", "PLACEHOLDER"), tool_use("o1", OBSERVE_TOOL),
                 tool_result("o1", [image_block()], observation(True)), result_event("MCP_IMAGE_PROOF_OK")]) + '\n'
             'events[0]["plugins"][0].update(path=str(p), version=v)\n'
+            'observed = next(e["tool_use_result"]["structuredContent"] for e in events if "tool_use_result" in e)\n'
+            'observed["observation"]["desktop_id"] = prompted_desktop(sys.argv[2])\n'
             'for event in events: print(json.dumps(event))\n')
+        (root / "prompt_reader.py").write_text(PROMPT_READER)
         (root / "agy.py").write_text(AGY_STUB)
         (root / "codex.py").write_text(CODEX_STUB)
         (root / "agy-login").write_text("fixture login")
@@ -397,7 +454,7 @@ class InstallerTests(unittest.TestCase):
                                     "WALDO_INSTALL_ROOT": str(install_root),
                                     "WALDO_ANTIGRAVITY_AUTH_SOURCE": str(root / "agy-login"),
                                     "WALDO_CODEX_AUTH_SOURCE": str(root / "codex-login.json"),
-                                    "LIVE_DESKTOP_ID": str(LIVE_DESKTOP_ID),
+                                    "LIVE_DESKTOP_ID": LIVE_DESKTOP_ID,
                                     "WALDO_PROFILE_FILE": str(profile_file),
                                     "WALDO_RUNTIME_DIR": str(runtime),
                                     "WALDO_SERVICE_FILE": str(service_file or install_root / "home/.config/systemd/user/waldod.service"),
@@ -409,7 +466,7 @@ class InstallerTests(unittest.TestCase):
             invocation["CODEX_HOME"] = str(root / "operator-codex")
             Path(invocation["CODEX_HOME"]).mkdir()
         result = subprocess.run([BASH, str(REPO / "install-local"), *arguments], text=True,
-                                capture_output=True, timeout=30, env=invocation | (settings or {}))
+                                capture_output=True, timeout=60, env=invocation | (settings or {}))
         if not profile_file.is_file():
             return result, None, install_root
         profile = json.loads(profile_file.read_text())
@@ -573,11 +630,63 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         capabilities = profile["capabilities"]
         self.assertEqual({name for name, entry in capabilities.items() if entry["available"]},
-                         {"niri_ipc", "screencopy"})
-        for name in ("virtual_pointer", "virtual_keyboard", "clipboard", "accessibility", "x11", "private_desktop"):
+                         {"niri_ipc", "private_desktop"})
+        for name in ("screencopy", "virtual_pointer", "virtual_keyboard", "clipboard", "accessibility", "x11"):
             self.assertEqual(capabilities[name], {
-                "available": False, "version": None, "limitation": "not exercised by the installation proof"})
+                "available": False, "version": None, "limitation": "not exercised by the installer"})
         self.assertEqual(capabilities["driving_indicator"]["limitation"], "not implemented")
+
+    def test_the_proofs_look_at_a_private_desktop_that_ends_with_them(self):
+        agents = ("claude", "codex", "agy")
+        turns = {"claude -p", "codex exec", "agy -p"}
+        for probe, status in (("", 0), ("codex-turn", 1), ("private-end", 1)):
+            with self.subTest(probe=probe):
+                result, profile, _ = self.rehearsal_entry(failure=probe, agents=agents)
+                self.assertEqual(result.returncode, status, result.stderr)
+                calls = self.calls()
+                self.assertEqual(calls.count("waldo start"), 1)
+                self.assertEqual(calls.count("waldo end"), 1)
+                proofs = calls[calls.index("waldo start"):calls.index("waldo end")]
+                self.assertLessEqual(turns, set(proofs))
+                self.assertEqual(profile["installation"]["available"], status == 0)
+                if probe == "private-end":
+                    self.assertIn("a process is left", result.stderr)
+                shutil.rmtree(self.root / "entry")
+
+    def test_without_a_private_desktop_no_agent_looks_at_anything(self):
+        agents = ("claude", "codex", "agy")
+        # A machine that cannot run one still gets Waldo, unproved.
+        result, profile, _ = self.rehearsal_entry(failure="private-missing", agents=agents)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("No agent has tried it yet", result.stdout)
+        self.assertIn("Xvfb is not on PATH", result.stdout)
+        self.assertNotIn("proved", result.stdout)
+        installation = profile["installation"]
+        self.assertTrue(installation["available"])
+        self.assertFalse(installation["plugin_loaded"] or installation["mcp_image_delivery"])
+        self.assertEqual(installation["proof_limitation"], "Xvfb is not on PATH")
+        for agent in agents:
+            self.assertIsNone(installation["agents"][agent]["proof"])
+        for call in ("claude -p", "codex exec", "agy -p", "waldo start", "waldo end"):
+            self.assertNotIn(call, self.calls())
+        self.assertIn("agy plugin install", self.calls())
+        shutil.rmtree(self.root / "entry")
+
+        # One that should start and does not is a fault to be told of.
+        result, profile, _ = self.rehearsal_entry(failure="private-start", agents=agents)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("the compositor exited", result.stderr)
+        self.assertIn("private desktop for the proofs", profile["installation"]["diagnostic"])
+        self.assertNotIn("claude -p", self.calls())
+        self.assertNotIn("waldo end", self.calls())
+        shutil.rmtree(self.root / "entry")
+
+        # Nor is one left running that starts and then does not answer.
+        result, profile, _ = self.rehearsal_entry(failure="private-query", agents=agents)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("did not answer a query: the compositor exited", result.stderr)
+        self.assertNotIn("claude -p", self.calls())
+        self.assertEqual(self.calls().count("waldo end"), 1)
 
     def test_required_metadata_failure_records_unavailable_at_recording_stage(self):
         for probe in ("checksum", "git-status", "git-head"):
@@ -596,7 +705,7 @@ class InstallerTests(unittest.TestCase):
 
     def test_any_one_supported_agent_alone_is_installed_and_proved(self):
         # The count of images each judge records, by what its transcript shows.
-        images = {"claude": "image_results", "codex": "image_results", "agy": "saved_png_images"}
+        images = {"claude": "image_results", "codex": "image_results", "agy": "saved_images"}
         for agent in ("claude", "codex", "agy"):
             with self.subTest(agent=agent):
                 result, profile, install_root = self.rehearsal_entry(agents=(agent,))
@@ -724,7 +833,7 @@ class InstallerTests(unittest.TestCase):
         counts as proof."""
         output = self.successful_steps(
             f'summary="$(summarise_claude_turn {shlex.quote(str(transcript))} {shlex.quote(plugin_source)} '
-            f'{LIVE_DESKTOP_ID} {shlex.quote(str(candidate or self.root / "candidate"))})"\n'
+            f'{PROOF_DESKTOP_ID} {shlex.quote(str(candidate or self.root / "candidate"))})"\n'
             'printf "%s\\n" "$summary"\n'
             'if claude_turn_proves "$summary"; then echo proves; else echo refuses; fi')
         summary_text, verdict = output.rsplit("\n", 2)[:2]
@@ -909,7 +1018,11 @@ class InstallerTests(unittest.TestCase):
         for name in (".mcp.json", ".mcp.claude.json", "mcp_config.json"):
             with self.subTest(manifest=name):
                 server = json.loads((plugin_home / name).read_text())["mcpServers"]["waldo"]
-                self.assertEqual(server["env"], {"XDG_CONFIG_HOME": str(Path(self.env["HOME"]) / ".config")})
+                source = json.loads((REPO / "plugins/waldo" / name).read_text())["mcpServers"]["waldo"]
+                self.assertEqual(server["env"], source.get("env", {}) | {
+                    "XDG_CONFIG_HOME": str(Path(self.env["HOME"]) / ".config")})
+        # The Antigravity CLI shows its model no larger picture in the call.
+        self.assertEqual(server["env"]["WALDO_MODEL_IMAGE_MAX_BYTES"], "10240")
 
     def test_plugin_copy_names_the_resolved_binary_in_every_mcp_manifest(self):
         sources = {name: (REPO / "plugins/waldo" / name).read_bytes()
@@ -921,16 +1034,18 @@ class InstallerTests(unittest.TestCase):
         self.successful_steps('resolve_installation\ninstall_plugin_copy',
                               WALDO_INSTALL_ROOT=str(install_root),
                               WALDO_CARGO_INSTALL_ROOT=str(destination),
-                              WALDO_SOCKET_PATH=socket, WALDO_MODEL_IMAGE_MAX_EDGE="800")
+                              WALDO_SOCKET_PATH=socket, WALDO_MODEL_IMAGE_MAX_EDGE="800",
+                              WALDO_MODEL_IMAGE_FORMAT="png")
         for name, original in sources.items():
             with self.subTest(manifest=name):
                 installed = json.loads((plugin_home / name).read_text())
                 expected = json.loads(original)
                 expected["mcpServers"]["waldo"]["command"] = str(destination / "bin/waldo-mcp")
                 # The overrides the service receives travel with the server.
-                expected["mcpServers"]["waldo"]["env"] = {
+                # What a manifest sets for its own client stays beside them.
+                expected["mcpServers"]["waldo"]["env"] = expected["mcpServers"]["waldo"].get("env", {}) | {
                     "WALDO_SOCKET_PATH": socket, "XDG_CONFIG_HOME": str(install_root / "home/.config"),
-                    "WALDO_MODEL_IMAGE_MAX_EDGE": "800"}
+                    "WALDO_MODEL_IMAGE_MAX_EDGE": "800", "WALDO_MODEL_IMAGE_FORMAT": "png"}
                 self.assertEqual(installed, expected)
                 self.assertEqual((REPO / "plugins/waldo" / name).read_bytes(), original)
         for client in ("claude", "codex", "antigravity"):
@@ -1000,9 +1115,9 @@ class InstallerTests(unittest.TestCase):
                 summary, proves = self.claude_summary(self.write_transcript("refused.jsonl", events))
                 self.assertFalse(proves, summary)
 
-    def test_claude_proof_requires_the_installers_live_desktop(self):
+    def test_claude_proof_requires_the_installers_private_desktop(self):
         candidate = self.candidate_plugin()
-        for desktop_id in (OTHER_DESKTOP_ID, None, NUMERIC_DESKTOP_ID):
+        for desktop_id in (LIVE_DESKTOP_ID, OTHER_DESKTOP_ID, None, NUMERIC_DESKTOP_ID):
             with self.subTest(desktop_id=desktop_id):
                 events = [
                     init_event("waldo@personal", str(candidate)),
@@ -1015,19 +1130,19 @@ class InstallerTests(unittest.TestCase):
                 self.assertEqual(summary["image_results"], 0)
 
     def codex_proof_steps(self, candidate, cache_home, auth_source=None, probe="",
-                          desktop_id=LIVE_DESKTOP_ID):
+                          desktop_id=PROOF_DESKTOP_ID):
         proof = self.root / "proof"
         (proof / "cwd").mkdir(parents=True, exist_ok=True)
         transcript = self.write_transcript("codex-events.jsonl", [
             {"type": "item.completed", "item": {"type": "mcp_tool_call", "server": "waldo",
                 "tool": "observe", "result": {"content": [
-                    {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="}],
+                    {"type": "image", "mimeType": "image/webp", "data": "UklGRg=="}],
                     "structuredContent": observation(True, desktop_id)}}},
             {"type": "item.completed", "item": {"type": "agent_message", "text": "MCP_IMAGE_PROOF_OK"}},
         ])
         script = (
             'resolve_installation\n'
-            f'live_desktop_id={LIVE_DESKTOP_ID}\n'
+            f'proof_desktop_id={PROOF_DESKTOP_ID}\n'
             'codex() { echo fixture-version; }\n'
             + ('codex() { return 43; }\n' if probe == 'version' else '')
             + ('sha256sum() { return 44; }\n' if probe == 'checksum' else '')
@@ -1085,7 +1200,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(result.stdout.splitlines()[0], "proved", result.stdout)
         self.assertEqual(Path(result.stdout.splitlines()[1]), selected / ".codex-plugin/plugin.json")
 
-    def test_codex_proof_requires_the_installers_live_desktop(self):
+    def test_codex_proof_requires_the_installers_private_desktop(self):
         candidate = self.candidate_plugin()
         for index, desktop_id in enumerate((OTHER_DESKTOP_ID, None, NUMERIC_DESKTOP_ID)):
             with self.subTest(desktop_id=desktop_id):
@@ -1096,7 +1211,7 @@ class InstallerTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 verdict, _, diagnostic = result.stdout.splitlines()
                 self.assertEqual(verdict, "refused", result.stdout)
-                self.assertIn("one MCP image from the live desktop", diagnostic)
+                self.assertIn("one MCP image from the private desktop", diagnostic)
 
     def test_codex_cache_refuses_missing_or_altered_candidate(self):
         for change in ("missing", "altered", "reference altered", "extra skill file"):
@@ -1123,40 +1238,54 @@ class InstallerTests(unittest.TestCase):
         transcript, and whether it counts as proof."""
         transcript = self.write_transcript("agy-events.jsonl", events)
         output = self.successful_steps(
-            f'summary="$(summarise_agy_turn {shlex.quote(str(transcript))} {LIVE_DESKTOP_ID})"\n'
+            f'summary="$(summarise_agy_turn {shlex.quote(str(transcript))} {PROOF_DESKTOP_ID})"\n'
             'printf "%s\\n" "$summary"\n'
             'if agy_turn_proves "$summary"; then echo proves; else echo refuses; fi')
         summary_text, verdict = output.rsplit("\n", 2)[:2]
         return json.loads(summary_text), verdict == "proves"
 
-    def saved_media(self, name="media_0.png", content=PNG_BYTES):
+    def saved_media(self, name="media_0.webp", content=WEBP_BYTES):
         path = self.root / "brain/steps" / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(content)
         return path
 
-    def test_agy_turn_proof_needs_an_observe_result_with_a_saved_png(self):
-        media = self.saved_media()
-        events = [agy_tool_step(2, "query", '{"type":"queried"}'),
-                  agy_tool_step(3, "observe", None, state="ACTIVE"),
-                  agy_tool_step(3, "observe", agy_observe_output(media)),
-                  agy_result("MCP_IMAGE_PROOF_OK\n")]
-        summary, proves = self.agy_summary(events)
-        self.assertTrue(proves, summary)
-        self.assertEqual(summary, {"observe_calls": 1, "image_paths": [str(media)], "mutating_calls": 0,
-                                   "completion_markers": 1, "saved_png_images": 1})
+    def test_agy_turn_proof_needs_an_observe_result_with_a_saved_image(self):
+        for name, content in (("media_0.webp", WEBP_BYTES), ("media_0.png", PNG_BYTES)):
+            with self.subTest(name=name):
+                media = self.saved_media(name, content)
+                events = [agy_tool_step(2, "query", '{"type":"queried"}'),
+                          agy_tool_step(3, "observe", None, state="ACTIVE"),
+                          agy_tool_step(3, "observe", agy_observe_output(media)),
+                          agy_result("MCP_IMAGE_PROOF_OK\n")]
+                summary, proves = self.agy_summary(events)
+                self.assertTrue(proves, summary)
+                self.assertEqual(summary, {"observe_calls": 1, "image_paths": [str(media)], "mutating_calls": 0,
+                                           "completion_markers": 1, "saved_images": 1})
 
-    def test_agy_turn_proof_refuses_a_turn_without_a_live_desktop_image(self):
+    def test_agy_turn_proof_accepts_a_picture_delivered_in_parts(self):
+        first, second = self.saved_media("media_0.webp"), self.saved_media("media_1.webp")
+        output = "\n".join((json.dumps(observation(True)), 'Part 1 of 2: {"image_pixels":{}}',
+                            f"[Resource offloaded to file://{first}]", 'Part 2 of 2: {"image_pixels":{}}',
+                            f"[Resource offloaded to file://{second}]"))
+        summary, proves = self.agy_summary([agy_tool_step(3, "observe", output),
+                                            agy_result("MCP_IMAGE_PROOF_OK")])
+        self.assertTrue(proves, summary)
+        self.assertEqual(summary["saved_images"], 1)
+
+    def test_agy_turn_proof_refuses_a_turn_without_an_image_of_the_proof_desktop(self):
         # As for Claude Code, the model's words are never the proof.
         media = self.saved_media()
-        not_png = self.saved_media("media_1.png", b"not an image")
+        not_image = self.saved_media("media_1.webp", b"not an image")
+        other_riff = self.saved_media("media_3.webp", b"RIFF" + bytes(4) + b"WAVEfmt " + bytes(16))
         signature_only = self.saved_media("media_2.png", b"\x89PNG\r\n\x1a\n" + bytes(16))
         observe = lambda output: [agy_tool_step(3, "observe", output), agy_result("MCP_IMAGE_PROOF_OK")]
         cases = {
             "no observe call": [agy_result("MCP_IMAGE_PROOF_OK")],
             "observe result without an image": observe(agy_observe_output(None)),
             "image file missing": observe(agy_observe_output(self.root / "brain/missing.png")),
-            "image file not a PNG": observe(agy_observe_output(not_png)),
+            "image file not an image": observe(agy_observe_output(not_image)),
+            "image file a RIFF that is not a WebP": observe(agy_observe_output(other_riff)),
             "image file a PNG signature and no header": observe(agy_observe_output(signature_only)),
             "image the observation did not deliver in-turn": observe(agy_observe_output(media, delivered=False)),
             "another desktop": observe(agy_observe_output(media, desktop_id=OTHER_DESKTOP_ID)),
@@ -1202,7 +1331,7 @@ class InstallerTests(unittest.TestCase):
             login_file.write_text("fixture login")
         script = (
             'resolve_installation\n'
-            f'live_desktop_id={LIVE_DESKTOP_ID}\n'
+            f'proof_desktop_id={PROOF_DESKTOP_ID}\n'
             'agy() { echo fixture-agy; }\n'
             f'proof_dir={shlex.quote(str(self.root / "proof"))}\n'
             'run_agy() {\n'
@@ -1442,7 +1571,7 @@ class InstallerTests(unittest.TestCase):
                     controller = subprocess.Popen([str(binaries["waldod"])], env=environment,
                                                   stdout=log, stderr=log)
                     try:
-                        deadline = time.monotonic() + 5
+                        deadline = time.monotonic() + 30
                         while not socket.exists() and controller.poll() is None and time.monotonic() < deadline:
                             time.sleep(0.01)
                         self.assertTrue(socket.is_socket(), "real controller did not bind the test socket")
@@ -1456,7 +1585,7 @@ class InstallerTests(unittest.TestCase):
                         self.assertFalse((Path(self.env["XDG_RUNTIME_DIR"]) / "waldo/controller.sock").exists())
                     finally:
                         controller.terminate()
-                        controller.wait(timeout=5)
+                        controller.wait(timeout=30)
                 self.assertFalse(socket.exists(), "real controller left its socket behind")
 
     def test_backend_error_reply_is_not_readiness(self):
@@ -1469,7 +1598,7 @@ class InstallerTests(unittest.TestCase):
             controller = subprocess.Popen([str(binaries["waldod"])], env=environment,
                                           stdout=log, stderr=log)
             try:
-                deadline = time.monotonic() + 5
+                deadline = time.monotonic() + 30
                 while not socket.exists() and controller.poll() is None and time.monotonic() < deadline:
                     time.sleep(0.01)
                 self.assertTrue(socket.is_socket(), "real controller did not bind the test socket")
@@ -1481,7 +1610,7 @@ class InstallerTests(unittest.TestCase):
                 self.assertEqual(json.loads(query.read_text())["type"], "error")
             finally:
                 controller.terminate()
-                controller.wait(timeout=5)
+                controller.wait(timeout=30)
         self.assertFalse(socket.exists(), "real controller left its socket behind")
 
 

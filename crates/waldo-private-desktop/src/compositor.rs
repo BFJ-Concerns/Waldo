@@ -60,7 +60,7 @@ impl Compositor {
 
     /// Ends the compositor if it still runs and reaps it, first removing
     /// the X11 files it left. `scope_stopped` says the desktop's scope was
-    /// stopped, which should already have ended it.
+    /// stopped, which should already have ended it and all it started.
     pub(super) fn finish(&mut self, scope_stopped: bool) -> io::Result<()> {
         self.finish_in(Path::new("/tmp"), scope_stopped)
     }
@@ -84,7 +84,10 @@ impl Compositor {
             WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT,
         )
         .map_err(io::Error::from)
-        .and_then(|_| remove_x11_files(x11_root, self.pid(), self.started));
+        .and_then(|_| {
+            let all_ended = scope_stopped && !running;
+            remove_x11_files(x11_root, self.pid(), self.started, all_ended)
+        });
         let cleanup = if running && scope_stopped {
             let error =
                 io::Error::other("the compositor was still running after its scope stopped");
@@ -100,7 +103,12 @@ impl Compositor {
     }
 }
 
-fn remove_x11_files(root: &Path, pid: Pid, started: SystemTime) -> io::Result<()> {
+/// Removes each lock naming the compositor, which must have exited and not
+/// been reaped, with the socket beside it. `all_ended` says nothing the
+/// compositor started is left either, so a socket still bound is another
+/// server's: an Xvfb that picks its own display goes by the socket and
+/// ignores the lock. That socket stays and only the lock goes.
+fn remove_x11_files(root: &Path, pid: Pid, started: SystemTime, all_ended: bool) -> io::Result<()> {
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -122,6 +130,10 @@ fn remove_x11_files(root: &Path, pid: Pid, started: SystemTime) -> io::Result<()
         // acquire this display during cleanup.
         let socket = root.join(".X11-unix").join(format!("X{display}"));
         if socket_is_bound(&socket)? {
+            if all_ended {
+                remove_if_present(&entry.path())?;
+                continue;
+            }
             return Err(io::Error::other("the private X11 socket is still bound"));
         }
         match socket.symlink_metadata() {
@@ -275,22 +287,28 @@ mod tests {
         let cutoff = fs::metadata(&own_lock).unwrap().modified().unwrap() + Duration::from_secs(1);
         assert!(!owns_lock(&own_lock, pid, cutoff).unwrap());
 
-        remove_x11_files(&root, pid, UNIX_EPOCH).unwrap();
+        remove_x11_files(&root, pid, UNIX_EPOCH, false).unwrap();
         assert!(!own_lock.exists());
         assert!(!own_socket.exists());
         assert!(live_lock.exists());
         assert!(live_socket.exists());
 
-        // A different live process can have a listener even if a stale
-        // lock elsewhere in the namespace names the compositor's PID.
+        // What the compositor started may still hold its socket, so the
+        // display stays taken until all of that is known to have ended.
         fs::write(&own_lock, format!("{:>10}\n", pid.as_raw())).unwrap();
         let _occupied_socket = UnixListener::bind(&own_socket).unwrap();
-        let error = remove_x11_files(&root, pid, UNIX_EPOCH).unwrap_err();
+        let error = remove_x11_files(&root, pid, UNIX_EPOCH, false).unwrap_err();
         assert_eq!(error.to_string(), "the private X11 socket is still bound");
         assert!(own_lock.exists());
         assert!(own_socket.exists());
 
-        compositor.child.wait().unwrap();
+        // Then the listener is another server's, and only the lock goes.
+        compositor.finish_in(&root, true).unwrap();
+        assert!(!own_lock.exists());
+        assert!(own_socket.exists());
+        assert!(live_lock.exists());
+        assert!(live_socket.exists());
+
         fs::remove_dir_all(root).unwrap();
     }
 }

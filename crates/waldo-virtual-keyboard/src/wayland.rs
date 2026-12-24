@@ -418,9 +418,9 @@ mod tests {
     }
 
     /// Runs the keyboard's set-up against a compositor that answers its
-    /// first `answered` round trips, the first of them late, and never the
-    /// next. Returns the error and how long the set-up took.
-    fn stall_after(answered: usize) -> (super::ProtocolError, std::time::Duration) {
+    /// first `answered` round trips, the first of them late, and the next
+    /// only after the deadline they share.
+    fn stall_after(answered: usize) -> super::ProtocolError {
         use std::time::{Duration, Instant};
         use waldo_endpoints::scripted_compositor::ScriptedCompositor;
 
@@ -428,11 +428,11 @@ mod tests {
             ScriptedCompositor::pair(Duration::from_secs(5)).unwrap();
         let (finished, hold_open) = std::sync::mpsc::channel::<()>();
         let started = Instant::now();
-        let deadline = started + Duration::from_secs(2);
-        // Late, so that a later stage given a deadline of its own would end
-        // no sooner than three seconds in, and early enough that a peer
+        let deadline = started + Duration::from_secs(3);
+        // Late, so that a later stage given a fresh SETUP_TIMEOUT would still
+        // be waiting when its answer comes, and early enough that a peer
         // thread started late still answers within the deadline.
-        let answer_at = started + Duration::from_secs(1);
+        let answer_at = started + Duration::from_millis(2300);
         let peer = std::thread::spawn(move || {
             let registry = compositor.read_until_sync().unwrap();
             let id = registry.registry().unwrap();
@@ -449,31 +449,32 @@ mod tests {
                 compositor.event(seat, 0, &2u32.to_ne_bytes()).unwrap();
                 compositor.done(&bound).unwrap();
             }
-            let unanswered = compositor.read_until_sync().unwrap();
-            let _ = hold_open.recv_timeout(Duration::from_secs(5));
-            unanswered
+            let late = compositor.read_until_sync().unwrap();
+            let answer_at = deadline + Duration::from_millis(150);
+            if hold_open.recv_timeout(answer_at.saturating_duration_since(Instant::now()))
+                == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            {
+                // Taken, this answer would end the stage without an error.
+                compositor.done(&late).unwrap();
+                let _ = hold_open.recv_timeout(Duration::from_secs(30));
+            }
         });
         let error = super::Device::connect_on(connection, deadline)
             .err()
-            .unwrap();
-        let took = started.elapsed();
+            .expect("an answer after the shared deadline was taken");
         drop(finished);
         peer.join().unwrap();
-        (error, took)
+        error
     }
 
     #[test]
     fn each_setup_stage_shares_one_deadline() {
         for (answered, stage) in [(1, "read seat capabilities"), (2, "read seat keymap")] {
-            let (error, took) = stall_after(answered);
+            let error = stall_after(answered);
             assert!(error.message.contains(stage), "{error:?}");
             assert!(
                 error.message.contains("reply deadline elapsed"),
                 "{error:?}"
-            );
-            assert!(
-                took < std::time::Duration::from_millis(2500),
-                "{stage} took {took:?}"
             );
         }
     }

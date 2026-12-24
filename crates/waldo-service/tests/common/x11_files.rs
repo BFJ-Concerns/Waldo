@@ -2,6 +2,8 @@ use std::{
     fs,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
 };
 use waldo_endpoints::DesktopEndpoints;
 
@@ -12,7 +14,15 @@ pub struct X11File {
 
 impl X11File {
     pub fn for_desktop(endpoints: &DesktopEndpoints) -> Vec<Self> {
-        let display = endpoints.niri_x11_display().expect("query the nested Niri");
+        // A busy Niri can miss the deadline of one query.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let display = loop {
+            match endpoints.niri_x11_display() {
+                Ok(display) => break display,
+                Err(error) => assert!(Instant::now() < deadline, "query the nested Niri: {error}"),
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
         if std::env::var("WALDO_TEST_REQUIRE_PRIVATE_X11").as_deref() == Ok("1") {
             assert!(display.is_some(), "nested Niri did not open an X11 display");
         }
@@ -26,11 +36,15 @@ impl X11File {
             PathBuf::from(format!("/tmp/.X{display}-lock")),
         ]
         .into_iter()
-        .map(|path| Self {
-            identity: Self::identity(&path).expect("private X11 file at startup"),
-            path,
-        })
+        .map(Self::at)
         .collect()
+    }
+
+    pub fn at(path: PathBuf) -> Self {
+        Self {
+            identity: Self::identity(&path).expect("an X11 file of a running server"),
+            path,
+        }
     }
 
     fn identity(path: &Path) -> Option<(u64, u64, i64, i64)> {

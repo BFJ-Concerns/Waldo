@@ -374,6 +374,11 @@ pub enum ServerMessage {
         request_id: RequestId,
         connection_id: ConnectionId,
         capabilities: Capabilities,
+        /// The live desktop's identifier, so that a binding knows a request
+        /// naming it as `existing` for one about the live desktop. Absent
+        /// where the controller that wrote the reply does not report it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        live_desktop: Option<DesktopId>,
     },
     Observed {
         request_id: RequestId,

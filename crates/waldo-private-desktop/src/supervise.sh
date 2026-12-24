@@ -152,6 +152,17 @@ else
     wait "$scope_process" 2>/dev/null
 fi
 
+# Whether a process has ended, be it reaped or not.
+exited() {
+    { while read -r key state _; do
+        if [ "$key" = State: ]; then
+            [ "$state" = Z ] || [ "$state" = X ]
+            return
+        fi
+    done <"/proc/$1/status"; } 2>/dev/null
+    [ ! -d "/proc/$1" ]
+}
+
 is_bound() {
     while read -r _ _ _ _ _ _ _ name; do
         if [ "$name" = "$1" ] || [ "$name" = "@$1" ]; then
@@ -162,12 +173,15 @@ is_bound() {
 }
 
 # Remove what a Niri that could not shut down left: each lock naming its
-# PID, written since it started and owned by this user, with its socket,
-# once nothing holds that socket. The socket goes first, so no other X
-# server can take the display before the lock is gone. A controller that
-# ends the desktop holds its Niri unreaped until this script has exited,
-# so the PID cannot have passed to another process; the controller then
-# removes anything still left and reports why.
+# PID, written since it started and owned by this user, with its socket.
+# The socket goes first, so no other X server can take the display before
+# the lock is gone. The scope has stopped, so once Niri has exited too, a
+# socket still bound is another server's: an Xvfb that picks its own
+# display goes by the socket and ignores the lock. That socket stays and
+# only the lock goes. A controller that ends the desktop holds its Niri
+# unreaped until this script has exited, so the PID cannot have passed to
+# another process; the controller then removes anything still left and
+# reports why.
 if [ -n "$compositor" ]; then
     for lock in /tmp/.X*-lock; do
         IFS=X- read -r _ display _ <<EOF
@@ -185,6 +199,10 @@ EOF
         [ "$owner" = "$compositor" ] || continue
         socket=/tmp/.X11-unix/X$display
         if is_bound "$socket"; then
+            if exited "$compositor"; then
+                rm -f -- "$lock"
+                continue
+            fi
             printf 'kept %s: its socket is still bound\n' "$lock" >&2
             continue
         fi

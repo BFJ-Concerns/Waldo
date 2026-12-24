@@ -14,6 +14,10 @@ use waldo_protocol::{
 use waldo_service::ControllerService;
 use waldo_socket::ControllerClient;
 
+#[path = "common/retrying.rs"]
+mod retrying;
+use retrying::request_retrying;
+
 static NEXT_PATH: AtomicU64 = AtomicU64::new(1);
 
 fn test_socket() -> PathBuf {
@@ -52,8 +56,9 @@ async fn observation_grounding_reaches_capture_and_fail_closed_target_checks() {
         .await
         .unwrap();
 
-    let response = client
-        .request(&ClientMessage::Observe {
+    let response = request_retrying(
+        &mut client,
+        &ClientMessage::Observe {
             request_id: RequestId::new(2),
             request: ObserveRequest {
                 source: SourceSelector::Output {
@@ -63,9 +68,9 @@ async fn observation_grounding_reaches_capture_and_fail_closed_target_checks() {
                 include_accessibility: false,
                 desktop: Some(DesktopSelector::Live {}),
             },
-        })
-        .await
-        .unwrap();
+        },
+    )
+    .await;
 
     let ServerMessage::Observed { observation, .. } = response else {
         panic!("controller did not return an observation");
