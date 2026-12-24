@@ -26,8 +26,8 @@ conversion from the image: its centre is `origin.x + width / 2`,
 `origin.y + height / 2`. Confirm in the frame that the element is shown
 there, uncovered, before clicking it.
 
-Where the limitation says the tree was too large to read whole, the list
-stops short: an element missing from it is not thereby absent from the
+Where the limitation says the window has more elements than are listed, the
+list stops short: an element missing from it is not thereby absent from the
 window.
 
 ## Working in a window without focus

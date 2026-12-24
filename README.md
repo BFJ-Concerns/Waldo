@@ -125,9 +125,12 @@ finds it still signed in.
 
 On your own desktop, the agent can press buttons and fill in fields in a
 window without taking your keyboard focus, where the application describes
-those parts to assistive technology. Some applications leave that turned off,
-and there the agent works from the picture with your pointer and keyboard.
-Choose a moment when you can leave the computer to it.
+those parts to assistive technology. Browsers and many other applications do
+so only while accessibility is turned on for your desktop, which it usually is
+not. Until you
+[turn it on](docs/usage.md#turning-accessibility-on-for-your-own-desktop), the
+agent works in them from the picture with your pointer and keyboard. Choose a
+moment when you can leave the computer to it.
 
 ### Taking back control
 

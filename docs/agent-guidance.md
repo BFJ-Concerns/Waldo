@@ -319,8 +319,8 @@ needs to know this:
   ordinary.
   `accessibility_available` says whether the elements were read, and
   `accessibility_limitation` what is missing and why; where it says the
-  tree was too large to read whole, an element missing from the list is not
-  thereby absent. Where the limitation says the application's coordinates
+  window has more elements than are listed, an element missing from the list
+  is not thereby absent. Where the limitation says the application's coordinates
   could not be anchored to the window's place on the screen, as is usual
   for a tiled window, the elements below the window carry no bounds while
   their handles, names, states and actions still hold. The agent finds
@@ -352,6 +352,13 @@ needs to know this:
   the pointer only where the elements cannot do the job or could not be read,
   where something has to be brought into view, or where the task needs keys,
   typed text, a paste, pointer input or the accessibility `focus` operation.
+- **Pages in a browser.** The agent chooses an option with `select` and not
+  by invoking the option's own action, which on an option already chosen can
+  clear it. An option missing from the list may be in a drop-down that has to
+  be opened first, with an observation after it. `set_text` is refused with
+  `unsupported_capability` for a field in the page of a Chromium browser or an
+  Electron application, so there the agent focuses the window and the field
+  and enters the text with a text action.
 - **Element predicates.** `element_exists` and `element_state` are measured
   on accessibility evidence. In `verification` that is the batch's
   resulting observation, taken after the actions the way the cited one was,
