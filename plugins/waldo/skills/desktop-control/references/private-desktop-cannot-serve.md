@@ -19,10 +19,7 @@ Where only the live desktop is left, tell the operator in the conversation
 what Waldo reported, that you are turning to theirs for the task, and that a
 yes covers everything open there, because the question their app puts to them
 may say none of it. Then send your request there without waiting for a reply:
-the app asks them if no yes stands. A request or a standing instruction of
-theirs that allows the live desktop where a private one cannot do the work is
-already a yes, which you record first, as `references/asking-permission.md`
-describes.
+the app asks them if no yes stands.
 
 ## A program that needs X11
 
