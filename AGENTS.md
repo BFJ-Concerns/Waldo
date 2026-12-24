@@ -86,11 +86,14 @@ live desktop's profile, capabilities, outputs and keyboard layout.
 - `waldo-cli` and `waldo-mcp` are bindings over the same controller protocol;
   `waldo-socket` supplies their transport.
 - An agent needs the person's permission for their live desktop.
-  `waldo-mcp`, which every agent comes through, refuses a request about it
-  until the agent has recorded a yes with the `permission` tool; the
-  controller and the `waldo` CLI ask nothing. `waldo-settings` keeps the
-  permissions given for good. Nothing here defends against an agent that
-  sets out to get round it.
+  `waldo-mcp`, which every agent comes through, has the client put the
+  question and goes by its answer, and refuses the request without a yes. Where
+  the client cannot, the agent asks in its conversation and records the answer
+  with the `permission` tool. The question has no required field, and for the
+  Codex CLI no field at all, because with approvals bypassed that is all it
+  accepts by itself. The controller and the `waldo` CLI ask nothing.
+  `waldo-settings` keeps the permissions given for good. Nothing here defends
+  against an agent that sets out to get round it.
 - `waldo-settings` declares every runtime setting once — each value that
   differs between machines or people — while `install-local` reads its own
   installer settings from its environment. `docs/configuration.md`

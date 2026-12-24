@@ -17,8 +17,8 @@ client and the results they return. The
 | `act` | `observation_id`, ordered `actions`, `verification` predicates | Per-action receipts, the application outcome and, when available, a resulting observation. Verification runs once the actions finish: a frame-change or element predicate is judged on that resulting observation, a window predicate on a fresh inspection of the desktop's windows, and `process_exited` on whether the process still exists. An element predicate cited against an observation made without `include_accessibility`, or a frame comparison against another source, is refused before any action. An element predicate whose resulting observation has no accessibility state, because it was unavailable, is reported in `completion_error` as not measured; that comes once the batch has ended, however far it got, and the receipts say which actions ran. A Stop or a cancellation that comes before verification begins skips it; one that arrives while the predicates are being evaluated leaves their results, or their error, in a result whose `stop_reason` is `cancelled` |
 | `stop` | Empty object | Cancels the client's batch, withdraws each `act` sent before it that has not begun, answered `cancelled`, and releases its driving lease and any held input on every desktop it drives, and touches no desktop the client does not drive; `released_sessions` lists each driving session it ended with its `desktop_id`, and `cleanup_limitation` says what cleanup could not restore, such as a preserved clipboard |
 
-A fifth tool, `permission`, takes optional `live_desktop` and `accounts` and
-returns what stands for both ([Permission](#permission)).
+A fifth tool, `permission`, takes optional `live_desktop`, `accounts` and
+`needed` and returns what stands for both ([Permission](#permission)).
 
 A tool result carries `isError` when the controller refuses the request,
 an `act` batch fails to complete, a `stop` leaves desktop state unrestored
@@ -146,16 +146,45 @@ still running.
 ### Permission
 
 An agent needs the person's permission before it looks at or works on their
-live desktop. Until the MCP server has been told of it, a Query or Observe
-that names the live desktop, as `live` or by its identifier, and an Act
-grounded on an observation of it, is refused with `permission_needed`, not
-retryable. Nothing has been looked at or done, and the message tells the
-agent to ask. Private desktops need no permission, and `stop` is never
+live desktop. A Query or Observe that names the live desktop, as `live` or by
+its identifier, and an Act grounded on an observation of it, is served only
+once there is a yes. Private desktops need no permission, and `stop` is never
 refused.
 
-Waldo does not put the question to the person itself, because some clients
-answer a server's question without showing it to anybody. The agent asks in
-its conversation and records the answer with `permission`:
+Where no yes stands, the MCP server has the client put a question to the
+person (an MCP elicitation), and goes by the client's answer, whoever or
+whatever gave it:
+
+| Answer | What follows |
+| --- | --- |
+| Accepted | A yes for this once, or for good where the optional "always" is set. The request is served |
+| Declined | The request is refused, and so is every later one in this session, without another question, until the agent records something new with `permission` |
+| Cancelled | The request is refused. The next one puts the question again |
+
+Under MCP 2026-07-28 the question comes as an `input_required` result, and the
+client makes the call again with the answer. Under the earlier revisions the
+server sends an `elicitation/create` request while the call waits.
+
+The question never has a required field. Clients differ in what they do with
+it, as tried with Claude Code 2.1.358, Codex CLI 0.180.0 and Antigravity CLI
+1.6.4:
+
+- Claude Code shows it with the "always" field. With nobody there it cancels,
+  with its permission checks skipped too.
+- The Codex CLI shows it. With approvals bypassed it accepts by itself, but
+  only a question with no fields at all, so it is sent one without "always",
+  which says to tell the agent instead. `codex exec` without the bypass
+  cancels.
+- The Antigravity CLI shows its own "Do you want to proceed?" in place of the
+  question. With its permissions skipped it accepts by itself.
+
+A client that does not declare form elicitation, or fails to put the question,
+leaves it to the agent: the request is refused, and the message tells the agent
+to ask in its conversation and record the answer. Every refusal has the code
+`permission_needed` and is not retryable, and nothing has been looked at or
+done.
+
+The agent records an answer given in conversation with `permission`:
 
 ```json
 {"live_desktop":"once"}
@@ -169,17 +198,29 @@ its conversation and records the answer with `permission`:
 
 `accounts` takes the same values, for the person's saved passwords and the
 accounts they are signed in to, on any desktop. Waldo cannot tell when an
-agent uses one of those, so it refuses nothing on that account: it keeps the
-answer for the agent to look up. A call that names neither changes nothing.
-The result gives what stands:
+agent uses one of those, so it refuses nothing on that account and relies on
+the agent to say when it needs them. A call that names neither changes nothing.
+
+`needed` lists what the agent's task needs, `live_desktop`, `accounts` or both.
+Where no yes stands for some of it, the person is asked, in one question:
 
 ```json
-{"type":"permission","live_desktop":"once","accounts":"ask"}
+{"needed":["accounts"]}
+```
+
+The result gives what stands, and with `needed` the `outcome`: `permitted`,
+`declined`, `dismissed`, or `ask_in_conversation` where the client cannot put
+the question.
+
+```json
+{"type":"permission","live_desktop":"ask","accounts":"once","outcome":"permitted"}
 ```
 
 Where a yes for good could not be kept, or one could not be taken back, the
 result carries `isError` and a `limitation` that says why. A yes that could
-not be kept for good holds as `once`.
+not be kept for good holds as `once`. Where the yes came with another tool's
+request, that request is served and its result says so in
+`permission_limitation`.
 
 A yes for good is a file, `live-desktop` or `accounts`, in
 `${XDG_CONFIG_HOME:-$HOME/.config}/waldo/permissions`. The file being there

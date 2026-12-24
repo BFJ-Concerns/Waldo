@@ -33,37 +33,42 @@ agent needs it.
   operator has asked to have done there. Input there takes over the
   operator's own pointer, keyboard focus and clipboard.
 - **Permission for the live desktop.** The agent looks at the live desktop
-  and works on it only with the operator's permission. It asks one question
-  for the whole desktop, whether it may use it for this once or always, and
-  says that always covers every agent that uses Waldo on the machine. A
-  request that puts the work on the operator's desktop has already given
-  permission for this once. The agent records the answer with the
-  `permission` tool, `{"live_desktop":"once"}` or
-  `{"live_desktop":"always"}`, and does not ask again while it stands.
-  Until then a request about the live desktop is refused with
-  `permission_needed`, a Query included. That refusal means that nothing
-  has been recorded, which is not always that nobody has said yes. A yes
-  for this once is lost when the server restarts, so an agent that had one
-  earlier in this conversation records it again without asking. A yes for
-  good survives a restart, so one that no longer stands has been taken back,
-  with `waldo permission` or through another agent, and the agent asks
-  afresh. Told no, or with nobody to answer, the agent leaves the live
-  desktop alone and says what it could not do. Where the operator takes a
-  yes back, the agent records `ask`.
-- **Permission for passwords and accounts.** The agent also asks before it
-  uses the operator's saved passwords or an account they are signed in to,
-  on a private desktop as on the live one: launching an application at the
-  operator's own profile, letting a password manager fill in a login, or
+  and works on it only with the operator's permission. It sends its request,
+  and where no yes stands Waldo has the agent's app put one question to the
+  operator, for the whole desktop. A yes holds for this once or, where the
+  operator says always, for every agent that uses Waldo on the machine. An
+  agent about to start a program there from its shell, which Waldo cannot see,
+  first calls `permission` with `{"needed":["live_desktop"]}`, which puts the
+  same question.
+- **A yes that is already given.** A request that puts the work on the
+  operator's desktop has given permission for this once, and the agent records
+  it with `{"live_desktop":"once"}` before its first request there. A yes for
+  this once is lost when the server restarts, so an agent that had one earlier
+  in this conversation records it again without asking. A yes for good survives
+  a restart, so one that no longer stands has been taken back.
+- **When permission is refused.** `permission_needed` means that nothing was
+  looked at or done, and its message says which case it is. Where the operator
+  said no, or the question was closed unanswered, the agent leaves the live
+  desktop alone, says what it could not do, and does not ask again itself.
+  Where the app cannot put the question, the agent asks in its conversation,
+  for this once or always, and records the answer with
+  `{"live_desktop":"once"}` or `{"live_desktop":"always"}`. Whenever the
+  operator says always in the conversation, the agent records that, and where
+  they take a yes back it records `ask`.
+- **Permission for passwords and accounts.** The agent also has permission
+  before it uses the operator's saved passwords or an account they are signed
+  in to, on a private desktop as on the live one: launching an application at
+  the operator's own profile, letting a password manager fill in a login, or
   signing in as them. Waldo cannot tell when an agent does this and refuses
-  nothing, so the agent looks up what stands with an empty `permission`
-  call, `{}`, asks where `accounts` is `ask`, and records the answer there.
-  A request that itself tells the agent to use a password, profile or login
-  has already given permission for what it names, for this once. The agent
-  goes ahead without asking and records nothing, because a recorded `once`
-  would cover every account until the session ends. A task that merely turns
-  out to need a login has not given it.
-  A yes for the live desktop covers the windows already open on it, signed
-  in or not. It does not cover a saved password or a new sign-in.
+  nothing, so the agent calls `permission` with `{"needed":["accounts"]}` first
+  and goes by the `outcome`. A task that needs the live desktop too names both,
+  so that one question covers them. A request that itself tells the agent to
+  use a password, profile or login has already given permission for what it
+  names, for this once. The agent goes ahead without asking and records
+  nothing, because a recorded `once` would cover every account until the
+  session ends. A task that merely turns out to need a login has not given it.
+  A yes for the live desktop covers the windows already open on it, signed in
+  or not. It does not cover a saved password or a new sign-in.
 - **A private desktop outlasts its connection.** Stop leaves it open, and so
   does the end of the connection that started it, so the agent's
   `desktop_id` keeps naming it until it ends: `unknown_desktop` for a
@@ -162,13 +167,13 @@ agent needs it.
   cannot serve. The live desktop may lack X11 too, since X11 on both
   desktops rests on the same programs on the machine, and one desktop's
   capability does not answer for the other. So the agent tells the operator
-  what Waldo reported of the private desktop, that theirs may be able to run
-  the program, and asks whether it may use it. With permission it first
-  reads `capabilities.x11` in a Query of the live desktop. Where that is not
-  available, or the Query fails, the agent reports what Waldo said of each
-  desktop and does nothing there, because nothing shows the program would
-  run. The same check comes first where no private desktop started and the
-  task needs such a program.
+  what Waldo reported of the private desktop and that theirs may be able to
+  run the program. It then sends a Query of the live desktop, which has them
+  asked, and reads `capabilities.x11` in the result before anything else.
+  Where that is not available, or the Query fails, the agent reports what
+  Waldo said of each desktop and does nothing there, because nothing shows
+  the program would run. The same check comes first where no private desktop
+  started and the task needs such a program.
 - **Where a private desktop ends.** The agent recognises the end, tells an
   ended desktop from a lost connection, and recovers as
   [When a private desktop ends](#when-a-private-desktop-ends) describes.

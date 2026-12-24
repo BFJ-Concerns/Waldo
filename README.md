@@ -143,22 +143,28 @@ agent's usual permission prompts apply to Waldo's tools.
 ### Giving permission
 
 Some tasks need your own desktop: a document you have open there, say, or
-something its private desktop cannot run. The agent asks you in the
-conversation before it looks at your desktop or does anything there. It asks
-once for the whole desktop. After a yes it can see and use anything you have
+something its private desktop cannot run. Before an agent looks at your
+desktop or does anything there, Waldo has its app ask you: one question, for
+the whole desktop. After a yes the agent can see and use anything you have
 open.
 
-- Say yes for this once, and it holds until the agent's session ends.
-- Say yes for good, and no agent that uses Waldo on this computer asks
-  again. Your screen may then be sent to the service of whichever agent you
-  use, without a question first.
+- Accept, and it holds until the agent's session ends.
+- Say always, and no agent that uses Waldo on this computer asks again. Your
+  screen may then be sent to the service of whichever agent you use, without
+  a question first. Claude Code offers this in the question. In the Codex CLI
+  and the Antigravity CLI, tell the agent "always".
 - Ask for the work to be done on your desktop in the first place, and the
   agent takes that as a yes for this once.
 
-It also asks before it uses your saved passwords or the accounts you are
-signed in to, on its private desktop as on yours. Tell it to use one in the
-first place, as in "sign in to the wiki with my saved password", and it takes
-that as a yes for that one, this once.
+You are also asked before an agent uses your saved passwords or the accounts
+you are signed in to, on its private desktop as on yours. Tell it to use one
+in the first place, as in "sign in to the wiki with my saved password", and it
+takes that as a yes for that one, this once.
+
+Waldo goes by what the app answers. The Codex CLI and the Antigravity CLI
+answer yes for you when you run them with approvals bypassed, so there an
+agent can use your desktop without your seeing a question. An app that cannot
+show the question leaves the agent to ask you in the conversation.
 
 If you say no, or nobody is there to answer, the agent leaves those things
 alone and tells you what it could not do.
@@ -175,7 +181,8 @@ The change holds from an agent's next request. An agent you told yes for this
 once can go on until its session ends, unless you tell it to stop.
 
 Waldo holds agents to this for your desktop, and refuses their requests until
-one says you agreed. For passwords and accounts it relies on the agent to ask.
+there is a yes. For passwords and accounts it relies on the agent to say when
+it needs them.
 Neither is a defence against an agent that sets out to get round it.
 
 ### Applications on a private desktop
