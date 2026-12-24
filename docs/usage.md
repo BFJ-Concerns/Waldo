@@ -245,8 +245,11 @@ none of its actions runs, so no `act` sent before a `stop` reaches the
 desktop after that `stop` has returned. An `act` sent after the `stop`
 runs in its turn. `notifications/cancelled` naming a running `act`
 stops its batch as `stop` does, releasing the server's driving lease, and
-that `act` is never answered. One naming an `act` still waiting its turn
-withdraws it unsent, and the running one carries on. A cancelled `observe`
+that `act` is never answered. The next tool result says what became of it
+instead, once, in `cancelled_acts`: a list with a `message` for each such
+`act`, and with its `receipts`, the `error` it was refused with and the
+`cleanup_limitation` of the stop where there are any. One naming an `act`
+still waiting its turn withdraws it unsent, and the running one carries on. A cancelled `observe`
 or `query` is not answered either, and a private desktop started for it is
 ended, or left to its idle timeout where the controller will not end it.
 When the client closes the server's standard input, the server answers
@@ -521,7 +524,8 @@ a machine with no graphical session.
 
 `waldo end-desktop DESKTOP_ID` ends a private desktop, with every
 application launched in it, whoever drives it: its batch is cancelled and
-its lease released first. The desktop leaves the list as soon as its ending
+its lease released first. A request it cuts short says that the desktop was
+closed this way. The desktop leaves the list as soon as its ending
 begins, and a repeated command for that identifier returns
 `unknown_desktop`, even while the ending is still under way. The live
 desktop cannot be ended.
@@ -636,7 +640,7 @@ same one again can repeat it. Observe, and send only what is still to do.
 | `invalid_request` | The request is malformed or asks for something Waldo does not do, as the message says. Change it before sending it again |
 | `unsupported_capability` | The desktop, the source or the route cannot do this. Query's `limitation` gives the reason where a backend is the cause |
 | `permission_needed` | The request is about the live desktop and the person has not said yes ([Permission](#permission)) |
-| `unknown_desktop` | The controller serves no desktop by that identifier, as once a private desktop has ended |
+| `unknown_desktop` | The controller serves no desktop by that identifier, or served one that has ended, and then the message says how: closed with `waldo end-desktop`, closed by Waldo after a long time unused or as it shuts down, or stopped with its compositor |
 | `stale_observation` | Waldo does not hold an observation the request names, for this connection on that desktop, or no longer keeps the pixels a comparison needs |
 | `focus_changed` | The focused window is not the one the cited observation recorded, or focus left the field text was going to. From an `observe`, the window named as its source does not have focus |
 | `geometry_changed` | The observed window or its output has moved, changed size or been transformed since |
@@ -702,6 +706,12 @@ it from a window's application, that state is read once sampling ends, and a
 Stop then or earlier in the closing observation leaves the result with no
 observation. Verification is skipped unless it had already begun; a Stop that comes
 during verification leaves the closing observation in the result.
+
+A batch cut short because its private desktop ended reads the same, with two
+differences. Its `completion_error` has the code `unknown_desktop` and says how
+the desktop ended. And keyboard and pointer input it had sent is
+`indeterminate` with that code, never `executed`, since the window it went to
+may have closed before taking it in.
 
 ## Reading a window beside the focused one
 
@@ -937,21 +947,24 @@ adds it to its error's message. A lease that lapses, whose connection
 closes, whose private desktop ends without `waldo end-desktop`, or that
 the controller's shutdown ends has no reply to carry the report, and the
 controller writes it to its log instead
-(`journalctl --user -u waldod`). Where the lease lapsed or its connection
-closed and the desktop is still served, the next `act` on that desktop to
+(`journalctl --user -u waldod`). So it does where the client of a Stop, a
+handover or `waldo end-desktop` has gone before the reply could be written.
+Where the desktop is still served, the next `act` on that desktop to
 return a result carries the report too, once, as
 `previous_lease_limitation`, whoever sends it. That batch did not fail for
 it: the field sets neither `isError` nor a failing exit status.
 
 Readback needs an editable field that is not a password
-field, with a readable selection or caret, and checks values up to 512
-characters; the receipt says why readback was unavailable.
+field, with a readable selection or caret; the receipt says why readback was
+unavailable. A field that will hold up to 512 characters is compared whole. A
+longer one is checked by its length and by the pasted text at its place, and
+Waldo waits longer for it, by a tenth of a second for each thousand characters.
 
 ### When text entry refuses
 
 A text action that is `failed` entered nothing. One that is `indeterminate`
-may have: read the field before sending the text again, whatever `retryable`
-says. Send the text by itself: the actions before it in the batch have run.
+may have, and is never `retryable`: read the field before sending the text
+again. Send the text by itself: the actions before it in the batch have run.
 
 | Code | Comes from | Means | Next |
 | --- | --- | --- | --- |
@@ -959,7 +972,7 @@ says. Send the text by itself: the actions before it in the batch have run.
 | `stale_accessibility_target` | `accessibility`, `clipboard_paste`, `automatic` | Waldo could no longer read whether the field had focus | The same |
 | `unsupported_capability` | Every route | The route cannot enter this text here: no editable field for `accessibility`, text beyond ASCII by that route, or a [keyboard refusal](#keyboard-refusals). With `retryable` true, the `accessibility` route could not find the focused field | Use another route, or release the key the message names. Where `retryable` is true, the same route can work later |
 | `backend_failure`, `failed` | Every route | Something Waldo works through failed, or another program took the clipboard before the paste chord. `retryable` says whether the same request can succeed | Send it again where `retryable` is true |
-| `backend_failure`, `indeterminate` | `clipboard_paste`, `virtual_keyboard`, `automatic` | The paste could not be confirmed in the field, the clipboard could not be put back, or the connection to the compositor failed after the keys were queued | Read the field first, even where `retryable` is true |
+| `backend_failure`, `indeterminate` | `clipboard_paste`, `virtual_keyboard`, `automatic` | The paste could not be confirmed in the field, the clipboard could not be put back, or the connection to the compositor failed after the keys were queued | Read the field first |
 | `verification_failed`, `indeterminate` | `accessibility`, `automatic` | The text was sent and not seen in the field | Read the field first |
 | `cancelled` | Every route | A Stop ended the action. `failed` where nothing had been sent, `indeterminate` where something may have been | Observe before sending anything again |
 
@@ -979,8 +992,9 @@ indeterminate, because the clipboard has not been put back yet: Waldo restores
 it when the Stop ends the lease, as [Clipboard paste](#clipboard-paste)
 describes. Its code is `cancelled` where the Stop itself ended the action.
 Where a check had already refused the chord, the receipt keeps that refusal's
-code and adds the restoration's error to its message, which is then the only
-sign that no chord was sent. The batch's `stop_reason` is `cancelled` either
+code, and its message says what the keys were refused for, which is then the
+only sign that no chord was sent. The message says that the clipboard is put
+back as the lease ends. The batch's `stop_reason` is `cancelled` either
 way.
 
 ### Keyboard refusals
@@ -1014,6 +1028,12 @@ text presses and releases every key it types with, so text that needs a
 key an earlier action is holding is refused with `unsupported_capability`
 before any key is sent, as text is while a modifier or lock is active;
 release the key first.
+
+Typed text goes out in short bursts, each once the compositor has read the one
+before, so text of any length waits for a compositor that falls behind and
+goes on as it catches up. One that reads nothing for ten seconds fails the
+action. `executed` says the keys were sent, not that the application has
+handled them: an application can take many seconds more over long text.
 
 A Stop during keyboard preparation leaves the action's keys unsent. If Stop
 interrupts dispatch after keyboard events have been queued, the receipt is

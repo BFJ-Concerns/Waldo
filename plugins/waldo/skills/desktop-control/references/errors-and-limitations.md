@@ -107,8 +107,9 @@ request is right.
   after a restart. The message then says that an earlier copy may have run.
   Go by that copy's result or, without one, Observe before you decide whether
   anything is still to be sent. A batch cut short while it ran returns a
-  result instead, with `stop_reason` `cancelled`, which does not say what
-  ended it: your own Stop does this, and so does the desktop ending. *A batch
+  result instead, with `stop_reason` `cancelled`: your own Stop does this, and
+  so does the desktop ending, which a `completion_error` with the code
+  `unknown_desktop` then says. *A batch
   cut short while it ran* says what its receipts then show.
 - `wait_failed`: `references/long-gestures-and-waits.md` says what it
   means and how the wait is repeated.
@@ -135,7 +136,8 @@ The result's `stop_reason` is `cancelled` wherever the batch was cut short,
 and each receipt says what became of its own action:
 
 - **An action that had finished** keeps the receipt it earned, `executed`
-  among them. A Stop that arrives after the last action, while Waldo
+  among them, except that keyboard and pointer input is `indeterminate` with
+  `unknown_desktop` where the desktop ended. A Stop that arrives after the last action, while Waldo
   watches the screen or takes the result's observation, changes no
   receipt: every one can be `executed`, and a final `wait` whose timeout
   had passed stays `failed` with `wait_failed`. The result may then have
@@ -240,7 +242,8 @@ not put back. Read the one that applies instead of inferring the cause.
   and what the limitation leaves unconfirmed.
 - **`previous_lease_limitation` on an Act's result.** An earlier driving
   lease on this desktop, another agent's or one of your own, sat idle too
-  long or lost its connection, and Waldo could not undo everything it had
+  long, lost its connection or was stopped by a client that had gone before
+  the answer, and Waldo could not undo everything it had
   left. This batch did not fail for it: its receipts and outcome stand, so
   send nothing again on that account. Tell the operator what it says.
   Waldo says it once, and has otherwise only written it to its service log.
