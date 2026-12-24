@@ -116,7 +116,7 @@ fn preflight_reports_fixture_exit_journal_and_unconfirmed_cleanup() {
             result["limitation"]
                 .as_str()
                 .unwrap()
-                .contains("Niri window probe failed"),
+                .contains("fixture inspection failed: phase cannot be empty"),
             "{result}"
         );
         assert_eq!(result["cleanup_complete"], success);

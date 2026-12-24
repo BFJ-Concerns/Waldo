@@ -387,13 +387,16 @@ fn record(
     Ok(summary)
 }
 
+/// What the checks found, and the payloads evidence must not hold.
+type Findings = (ClipboardSummary, Vec<Vec<u8>>);
+
 /// Runs every check and gives the clipboard back. Returns what was found,
 /// for [`conclude`] to complete, and the payloads evidence must not hold.
 fn run_checks(
     options: &Options,
     harness: &mut RuntimeHarness,
     holder: &mut ClipboardHolder,
-) -> Result<(ClipboardSummary, Vec<Vec<u8>>), Box<dyn std::error::Error>> {
+) -> Result<Findings, Box<dyn std::error::Error>> {
     let mut transient = TransientDirectory::create(options.seed)?;
     let state_path = transient.0.join("fixture-state.json");
     let control_path = transient.0.join("fixture-control.json");

@@ -1,7 +1,7 @@
 use std::os::unix::fs::symlink;
 
 use super::*;
-use crate::scripted_peer::{ScriptedPeer, stopped_reply};
+use crate::scripted_peer::{ScriptedPeer, Shortfall, stopped_reply};
 use waldo_verification::PrivateRoot;
 
 struct FakePaste {
@@ -274,7 +274,7 @@ fn passing_summary() -> ClipboardSummary {
 #[test]
 fn each_failed_clipboard_check_is_named_alone() {
     assert_eq!(passing_summary().failures(), Vec::<String>::new());
-    let failing: [(fn(&mut ClipboardSummary), &str); 8] = [
+    let failing: &[Shortfall<ClipboardSummary>] = &[
         (
             |summary| summary.atomic_offer.requested_order_preserved = false,
             "offered types kept their order",
@@ -311,7 +311,7 @@ fn each_failed_clipboard_check_is_named_alone() {
             "circuit ended cleanly (still running)",
         ),
     ];
-    for (fail, expected) in failing {
+    for &(fail, expected) in failing {
         let mut summary = passing_summary();
         fail(&mut summary);
         assert_eq!(summary.failures(), [expected]);

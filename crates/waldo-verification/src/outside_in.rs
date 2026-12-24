@@ -2522,39 +2522,6 @@ fn focused_window_id() -> Result<String, Box<dyn std::error::Error>> {
         .ok_or_else(|| "Niri has no focused window".into())
 }
 
-#[cfg(test)]
-fn prepare_evidence_directory(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    if path
-        .symlink_metadata()
-        .is_ok_and(|metadata| metadata.file_type().is_symlink())
-    {
-        return Err(format!(
-            "retained evidence directory cannot be a symbolic link: {}",
-            path.display()
-        )
-        .into());
-    }
-    fs::create_dir_all(path)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    let metadata = fs::metadata(path)?;
-    if !metadata.is_dir() {
-        return Err(format!(
-            "retained evidence path is not a directory: {}",
-            path.display()
-        )
-        .into());
-    }
-    let mode = metadata.permissions().mode() & 0o777;
-    if mode != 0o700 {
-        return Err(format!(
-            "retained evidence directory {} has mode {mode:o}, expected 700",
-            path.display()
-        )
-        .into());
-    }
-    Ok(())
-}
-
 fn prepare_private_subdirectory(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     if path
         .symlink_metadata()
@@ -2739,7 +2706,6 @@ mod tests {
     use std::{
         fs::{self, OpenOptions},
         io::Write,
-        os::unix::fs::PermissionsExt,
         path::PathBuf,
         thread,
         time::{Duration, Instant},
@@ -2751,8 +2717,7 @@ mod tests {
 
     use super::{
         FloatPoint, PixelSize, ToolObservation, accessibility_handle_with_role, model_to_logical,
-        prepare_evidence_directory, release_from_complete_jsonl, rgb_near, select_target, unix_ns,
-        wait_for_release,
+        release_from_complete_jsonl, rgb_near, select_target, unix_ns, wait_for_release,
     };
     use crate::scripted_peer::{ScriptedPeer, stopped_reply};
 
@@ -3282,20 +3247,5 @@ mod tests {
         assert_eq!(manifest[0]["raw_retained"], true);
         assert_eq!(manifest[0]["base64_retained"], false);
         assert!(root.path().join("privacy-scan.json").is_file());
-    }
-
-    #[test]
-    fn retained_evidence_directory_is_corrected_to_owner_only_permissions() {
-        let path = temporary_path("evidence-mode");
-        fs::create_dir(&path).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-
-        prepare_evidence_directory(&path).unwrap();
-
-        assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-        fs::remove_dir(path).unwrap();
     }
 }

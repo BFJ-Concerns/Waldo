@@ -2342,7 +2342,7 @@ mod targeting_tests {
         journey_shortfall, record_coherent_act, standalone_move_seen, surface_region, targets,
         verify_evidence_pointers,
     };
-    use crate::outside_in::ToolObservation;
+    use crate::{outside_in::ToolObservation, scripted_peer::Shortfall};
 
     fn rect(x: f64, y: f64, width: f64, height: f64) -> FixtureTargetRect {
         FixtureTargetRect {
@@ -2545,7 +2545,7 @@ mod targeting_tests {
         let [gtk, _, electron, _] = crate::toolkit_fixtures::SPECS;
         assert_eq!(journey_shortfall(gtk, &complete_segment()), None);
 
-        let failing: [(fn(&mut FixtureSegmentEvidence), &str); 11] = [
+        let failing: &[Shortfall<FixtureSegmentEvidence>] = &[
             (
                 |segment| segment.state.counters.pointer_moves = 3,
                 "pointer moves",
@@ -2570,7 +2570,7 @@ mod targeting_tests {
                 "focus moving to the fixture's window",
             ),
         ];
-        for (fail, expected) in failing {
+        for &(fail, expected) in failing {
             let mut segment = complete_segment();
             fail(&mut segment);
             let reason = journey_shortfall(gtk, &segment).unwrap();
@@ -2697,13 +2697,15 @@ mod targeting_tests {
         };
         let planned = targets(&observation, region, &geometry).unwrap();
         let surface = "interaction-surface";
-        let line = |event: FixtureEvent| serde_json::to_string(&event).unwrap() + "\n";
+        let line = |sequence, mut event: FixtureEvent| {
+            event.sequence = sequence;
+            serde_json::to_string(&event).unwrap() + "\n"
+        };
         let early = [
-            event("pointer_entered", surface, Some(5.0), Some(5.0)),
-            event("pointer_pressed", surface, Some(66.0), Some(49.0)),
-            event("pointer_pressed", "text-entry", None, None),
+            line(1, event("pointer_entered", surface, Some(5.0), Some(5.0))),
+            line(2, event("pointer_pressed", surface, Some(66.0), Some(49.0))),
+            line(3, event("pointer_pressed", "text-entry", None, None)),
         ]
-        .map(line)
         .concat();
         std::fs::write(&path, &early).unwrap();
 
@@ -2712,7 +2714,7 @@ mod targeting_tests {
             super::wait_for_standalone_move(&path, 1, planned, Duration::ZERO).unwrap();
         assert_eq!((events.len(), seen), (2, false));
 
-        let late = line(event("pointer_moved", surface, Some(5.0), Some(5.0)));
+        let late = line(4, event("pointer_moved", surface, Some(5.0), Some(5.0)));
         let writer_path = path.clone();
         let writer = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(150));
@@ -2918,7 +2920,7 @@ mod targeting_tests {
     #[test]
     fn each_thing_the_coherent_act_lacks_fails_it_by_name() {
         assert!(coherent_act_shortfall(&complete_coherent_act()).is_empty());
-        let failing: [(fn(&mut CoherentActEvidence), &str); 9] = [
+        let failing: &[Shortfall<CoherentActEvidence>] = &[
             (|act| act.pointer_move_distinctive = false, "pointer move"),
             (|act| act.drag_distinctive = false, "drag"),
             (|act| act.click_distinctive = false, "click"),
@@ -2929,7 +2931,7 @@ mod targeting_tests {
             (|act| act.ordered_receipts = false, "receipt"),
             (|act| act.fixture_process_removed = false, "removed"),
         ];
-        for (fail, expected) in failing {
+        for &(fail, expected) in failing {
             let mut evidence = complete_coherent_act();
             fail(&mut evidence);
             let missing = coherent_act_shortfall(&evidence);
@@ -3033,7 +3035,7 @@ mod verdict_tests {
     };
 
     use super::{FinalCampaignSummary, cell_toolkit, totals, verdict};
-    use crate::mixed_application::MixedApplicationTask;
+    use crate::{mixed_application::MixedApplicationTask, scripted_peer::Shortfall};
 
     fn cell(id: &str, outcome: CampaignOutcome, reason: Option<&str>) -> CampaignCell {
         CampaignCell {
@@ -3158,7 +3160,7 @@ mod verdict_tests {
         assert!(failed.conclusion().is_err());
         assert!(failed.verdict(evidence).contains("no drag"));
 
-        let failing: [(fn(&mut FinalCampaignSummary), &str); 7] = [
+        let failing: &[Shortfall<FinalCampaignSummary>] = &[
             (
                 |summary| summary.legacy_circuits_skipped = true,
                 "legacy circuits were skipped",
@@ -3188,7 +3190,7 @@ mod verdict_tests {
                 "retained a private payload",
             ),
         ];
-        for (fail, expected) in failing {
+        for &(fail, expected) in failing {
             let mut summary = summary(CampaignOutcome::Passed);
             fail(&mut summary);
             let summary = summary.settled();

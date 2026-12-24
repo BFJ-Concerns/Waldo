@@ -82,7 +82,7 @@ impl ClipboardHolder {
                 }
             }
         });
-        let mut holder = Self {
+        let holder = Self {
             process,
             input,
             replies,

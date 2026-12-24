@@ -11,6 +11,9 @@ use serde_json::{Value, json};
 
 use crate::{outside_in::McpClient, owned_process::ChildGuard};
 
+/// One way to spoil complete evidence, and what the verdict should then name.
+pub(crate) type Shortfall<T> = (fn(&mut T), &'static str);
+
 /// Answers each request with the next reply, once the request has arrived.
 /// With no reply left it goes on taking requests and answers none of them.
 const PEER: &str = r#"
