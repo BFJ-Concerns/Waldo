@@ -43,14 +43,10 @@ twenty minutes.
 The final test summary names each test left out and why: a missing
 prerequisite, a Python skip, or a stage, a failed check or an interruption
 that ended the run before it. The workspace suite and the Python suite are
-each named as a whole where they never started. The summary includes what
-the disposable session left out. The live clipboard tests are opt-in and
-are named separately.
-
-`#[ignore]` a Rust test that needs something the machine may lack, and add
-it to `scripts/gate` with a check for what it needs, or to the script's
-opt-in list. A full run fails, naming the test, where neither was done. A
-test that finds its prerequisite missing and returns is counted as passed.
+each named as a whole where they never started, and so is the rest of the
+workspace suite where it ran out of time. The summary includes what the
+disposable session left out. The live clipboard tests are opt-in and are
+named separately.
 
 On a machine without a Niri session, run `scripts/gate --all` from the
 repository root. The gate starts a disposable Niri on Xvfb with its own
