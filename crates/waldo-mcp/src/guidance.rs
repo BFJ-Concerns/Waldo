@@ -324,10 +324,11 @@ mod tests {
             // The live desktop is the exception, and why.
             "only where yours cannot serve the task or the operator wants it done there, as input there takes over their pointer, focus and clipboard",
             // What is the operator's to allow, and how a yes is had.
-            "Before you look at, work on or launch onto the live desktop, or on any desktop use the operator's saved passwords, profile or logins or sign in as them, call `permission` with {}: where it answers `ask`, ask them, for this once or always, and record their answer.",
-            "Their own request for work on the live desktop is already a yes for this once: record it.",
-            "One to use their password, profile or login is too, for that alone: do not record it.",
-            "On a no, or with nobody to answer, leave those things alone and say what you could not do.",
+            "To look at or use the live desktop, just send the request: the operator's app asks them if needed.",
+            r#"Before a shell launch there, or using their saved passwords, profile or logins on any desktop, call `permission` with {"needed":["live_desktop"]}, ["accounts"] or both; go ahead only on `permitted`."#,
+            "Their own request for work on the live desktop is a yes: record it first, as `once`.",
+            "One to use their password, profile or login is too, for that alone: make no call.",
+            "On a no or no answer, leave those alone, don't ask again and say what you could not do.",
             // A private desktop that ended is replaced by another.
             "Once a request naming your desktop answers `unknown_desktop`, it has ended with all launched in it: start another with `private`",
             "redo the lost work there, not on the live desktop",

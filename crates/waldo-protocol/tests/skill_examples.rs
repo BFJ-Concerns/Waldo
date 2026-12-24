@@ -185,8 +185,9 @@ fn every_json_example_in_the_skill_decodes_as_a_wire_type() {
             // The `permission` tool's request is the MCP server's own and no
             // wire type; a test beside that tool decodes these. An empty one
             // asks what stands.
-            None if value.get("live_desktop").is_some()
-                || value.get("accounts").is_some()
+            None if ["live_desktop", "accounts", "needed"]
+                .iter()
+                .any(|field| value.get(field).is_some())
                 || value.as_object().is_some_and(serde_json::Map::is_empty) =>
             {
                 Ok(())

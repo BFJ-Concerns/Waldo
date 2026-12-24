@@ -432,7 +432,9 @@ mod tests {
                 // A fenced block's text follows its language.
                 let span = span.strip_prefix("json").unwrap_or(span).trim();
                 let shows_a_request = span.starts_with('{')
-                    && (span.contains("\"live_desktop\"") || span.contains("\"accounts\""))
+                    && ["\"live_desktop\"", "\"accounts\"", "\"needed\""]
+                        .iter()
+                        .any(|field| span.contains(field))
                     && !span.contains("\"type\"");
                 if shows_a_request
                     && let Err(error) = serde_json::from_str::<PermissionRequest>(span)

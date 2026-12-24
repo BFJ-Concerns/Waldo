@@ -50,6 +50,9 @@ agent needs it.
   looked at or done, and its message says which case it is. Where the operator
   said no, or the question was closed unanswered, the agent leaves the live
   desktop alone, says what it could not do, and does not ask again itself.
+  After an unanswered question it first checks that it had no yes already, in
+  the operator's request or lost in a restart, which it had yet to record.
+  Any further request there puts the question again.
   Where the app cannot put the question, the agent asks in its conversation,
   for this once or always, and records the answer with
   `{"live_desktop":"once"}` or `{"live_desktop":"always"}`. Whenever the
