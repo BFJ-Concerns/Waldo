@@ -326,6 +326,76 @@ class PersonAtWorkTest(unittest.TestCase):
         self.assertEqual(person_at_work.find_frame([other * 6]), (None, 0))
 
 
+    def person(self):
+        """Somebody ready to type, in a window that takes each letter."""
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with (mock.patch.object(person_at_work, "Seat"),
+              mock.patch.object(person_at_work, "read_env",
+                                return_value={"DISPLAY": "", "XAUTHORITY": ""})):
+            person = person_at_work.Person(
+                directory, record_requests.Record(directory / "record"))
+        ours = bytes(reversed(person_at_work.FRAME_RGB)) + b"\0"
+        person._hands = mock.Mock()
+        person._eyes = mock.Mock(**{"picture.return_value": [ours * 4]})
+        person._frame, person._whole = person_at_work.find_frame([ours * 4])
+        person._beside, person._id = [], "1"
+        person._keys = {letter: letter for letter in "abcdefghijklmnopqrstuvwxyz "}
+        person._focused.set()
+
+        def arrive(letter):
+            if person._focused.is_set():
+                person._entered.append((time.time(), letter))
+
+        person._hands.press.side_effect = arrive
+        return person, directory / "record"
+
+    def test_a_watch_that_failed_does_not_say_the_person_was_undisturbed(self):
+        person, _ = self.person()
+        self.assertIs(person.work(1, lambda: None)["undisturbed"], True)
+
+        person, record = self.person()
+        looks = iter([person._eyes.picture()] * 3)
+        person._eyes.picture.side_effect = lambda: next(looks)
+        summary = person.work(30, lambda: None)
+        self.assertIsNone(summary["undisturbed"], summary)
+        self.assertIn("StopIteration", summary["watch_failed"])
+        self.assertIn("watch_failed", [line["event"] for line in read_record(record)])
+
+        person, _ = self.person()
+        person._eyes.picture.side_effect = RuntimeError("the X server gave no picture")
+        person._hands.press.side_effect = None
+        self.assertIs(person.work(30, lambda: None)["undisturbed"], False)
+
+    def test_a_person_kept_from_their_window_does_not_type_into_another(self):
+        for tries_needed, expected in [(3, ["kept_out", "took_back"]), (10**6, ["kept_out"])]:
+            with self.subTest(expected):
+                person, path = self.person()
+                tries = []
+
+                def take_the_focus():
+                    person._focused.clear()
+                    person._lost_at = time.monotonic() - person_at_work.NOTICES_AFTER
+
+                def ask_niri(*_):
+                    tries.append(time.time())
+                    if len(tries) >= tries_needed:
+                        person._lost_at = None
+                        person._focused.set()
+
+                person._niri = ask_niri
+                wait = person._focused.wait
+                person._focused.wait = lambda _: wait(0.1)
+                summary = person.work(2, take_the_focus)
+                record = read_record(path)
+                self.assertEqual([line["event"] for line in record
+                                  if line["event"] in ("kept_out", "took_back")], expected)
+                back = next((line["time"] for line in record
+                             if line["event"] == "took_back"), float("inf"))
+                typed = [line["time"] for line in record if line["event"] == "typed"]
+                self.assertFalse([at for at in typed if at < back])
+                self.assertEqual(summary["lost"], "")
+
+
 class DisposableDesktopTest(unittest.TestCase):
     """The built controllers, a disposable desktop and a person working on it."""
 

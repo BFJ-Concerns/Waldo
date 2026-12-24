@@ -146,10 +146,13 @@ beside it, and `at work` means that they are typing. Start the agent then, and
 `kill "$person"` once it has finished. The summary says what they lost: the
 keyboard focus, letters that went elsewhere, a pointer that moved, a view that
 changed, or text they never typed. `undisturbed` is true where there was none
-of it. The times in the record say which request each one followed.
+of it, and null where the tool lost sight of the screen or the window, which
+also makes it exit 1: that run shows nothing, so make it again. The times in the record say which request each one followed.
 
 A second after losing the focus the person notices, stops typing and goes back
-to their window, as people do. That can cut the agent's own work short.
+to their window, as people do. That can cut the agent's own work short. Where
+something keeps the focus from them, the record says `kept_out`, and they type
+nothing until they have it back.
 
 ## What an agent is kept from
 
