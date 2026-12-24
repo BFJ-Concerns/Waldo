@@ -1,28 +1,31 @@
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard, PoisonError,
         mpsc::{self, RecvTimeoutError},
     },
     thread,
     time::{Duration, Instant},
 };
 
-use waldo_accessibility::AccessibilityBackend;
+use waldo_accessibility::{AccessibilityBackend, FocusView};
 use waldo_action::{
     ActionExecution, ActionExecutionFailure, ActionExecutor, GroundingFailure, cursor_after,
     validate_grounding,
 };
 use waldo_controller::{ExecutionToken, ObservationGrounding};
-use waldo_niri::{InspectionError, SessionInspector};
+use waldo_niri::{InspectionError, NiriSnapshot, SessionInspector};
 use waldo_protocol::{
-    AccessibilityOperation, Action, ActionRoute, ErrorCode, LogicalPoint, ObservationId, Predicate,
-    ProtocolError, SourceSelector, WindowId, WindowOperation, WorkspaceOperation,
+    AccessibilityOperation, Action, ActionRoute, ElementHandle, ErrorCode, LogicalPoint,
+    LogicalRect, ObservationId, Predicate, ProtocolError, SourceSelector, WindowId,
+    WindowOperation, WindowState, WorkspaceOperation,
 };
 use waldo_screencopy::ScreenCapturer;
 
 use crate::{
     caret::changed_beyond_caret,
+    executor::require_same_window,
+    focus_trail::{FocusSight, FocusTrail},
     observe::capture_frame,
     verification::{frame_change_pixels, process_exited, window_exists, window_focused},
 };
@@ -41,6 +44,7 @@ pub(crate) struct BatchActionExecutor {
     referenced_frames: BTreeMap<ObservationId, ObservationGrounding>,
     invalidated_grounding: Mutex<Option<GroundingFailure>>,
     cursor_position: Mutex<Option<LogicalPoint>>,
+    focus_trail: Mutex<FocusTrail>,
 }
 
 impl BatchActionExecutor {
@@ -62,7 +66,34 @@ impl BatchActionExecutor {
             referenced_frames,
             invalidated_grounding: Mutex::new(None),
             cursor_position: Mutex::new(cursor_position),
+            focus_trail: Mutex::new(FocusTrail::new(usize::MAX)),
         }
+    }
+
+    /// Says which actions the batch holds, so that the focus is looked at
+    /// only where text is still to follow.
+    pub(crate) fn sending(mut self, actions: &[Action]) -> Self {
+        let texts = actions
+            .iter()
+            .filter(|action| matches!(action, Action::Text { .. }))
+            .count();
+        self.focus_trail = Mutex::new(FocusTrail::new(texts));
+        self
+    }
+
+    fn focus_trail(&self) -> MutexGuard<'_, FocusTrail> {
+        // One batch runs its actions one after another, and the trail is
+        // whole between them.
+        self.focus_trail
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn pointer(&self) -> Option<LogicalPoint> {
+        *self
+            .cursor_position
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn wait(
@@ -353,7 +384,11 @@ impl ActionExecutor for BatchActionExecutor {
             Action::Wait {
                 predicate,
                 timeout_ms,
-            } => self.wait(predicate, *timeout_ms, cancellation),
+            } => {
+                let execution = self.wait(predicate, *timeout_ms, cancellation)?;
+                self.focus_trail().after(action, &execution, None);
+                Ok(execution)
+            }
             Action::Capture { source } => {
                 if cancellation.is_cancelled() {
                     Err(ActionExecutionFailure::not_executed(
@@ -366,12 +401,25 @@ impl ActionExecutor for BatchActionExecutor {
                 }
             }
             _ => {
+                let window = InputWindow {
+                    batch: self,
+                    cancellation,
+                };
+                self.focus_trail().before(action, &window, cancellation)?;
+                // After any wait for the input before it, which leaves time
+                // for the desktop to change.
                 self.validate_before_dispatch(action)?;
                 let execution = if let Action::Accessibility { operation, .. } = action {
                     self.desktop.execute_on_element(
                         action,
                         &self.element_windows(operation),
                         &|window| self.element_window_held(operation, window, cancellation),
+                        cancellation,
+                    )?
+                } else if matches!(action, Action::Text { .. }) && self.focus_trail().input_sent() {
+                    self.desktop.execute_behind_input(
+                        action,
+                        self.grounding.focused_window.as_ref(),
                         cancellation,
                     )?
                 } else if matches!(
@@ -394,10 +442,83 @@ impl ActionExecutor for BatchActionExecutor {
                 };
                 self.record_pointer_position(action)?;
                 self.record_grounding_invalidation(action)?;
+                self.focus_trail().after(action, &execution, self.pointer());
                 Ok(execution)
             }
         }
     }
+}
+
+/// The window that had focus in the observation the batch cites, which its
+/// keyboard input goes to.
+struct InputWindow<'a> {
+    batch: &'a BatchActionExecutor,
+    cancellation: &'a ExecutionToken,
+}
+
+impl InputWindow<'_> {
+    fn find(&self) -> Result<Option<(WindowState, NiriSnapshot)>, ProtocolError> {
+        let Some(id) = &self.batch.grounding.focused_window else {
+            return Ok(None);
+        };
+        let snapshot = self.batch.snapshot_windows()?;
+        let window = snapshot.windows.iter().find(|window| window.id == *id);
+        Ok(window.cloned().map(|window| (window, snapshot)))
+    }
+}
+
+impl FocusSight for InputWindow<'_> {
+    fn view(&self, known: Option<&ElementHandle>) -> Result<FocusView, ProtocolError> {
+        let Some(accessibility) = &self.batch.accessibility else {
+            return Ok(FocusView::Unseen(
+                "this desktop has no accessibility backend".to_owned(),
+            ));
+        };
+        let Some((window, desktop)) = self.find()? else {
+            return Ok(FocusView::Unseen("no window has focus".to_owned()));
+        };
+        accessibility.focus_view(&window, &desktop.windows, known, self.cancellation)
+    }
+
+    fn under(&self, element: &ElementHandle, point: LogicalPoint) -> Result<bool, ProtocolError> {
+        let Some(accessibility) = &self.batch.accessibility else {
+            return Ok(false);
+        };
+        let place = self
+            .find()?
+            .and_then(|(window, desktop)| place_on_screen(&window, &desktop));
+        place.map_or(Ok(false), |place| {
+            accessibility.element_under(element, place, point, self.cancellation)
+        })
+    }
+
+    fn held(&self) -> Result<(), ActionExecutionFailure> {
+        let focused = self.batch.inspector.focused_window().map_err(|error| {
+            ActionExecutionFailure::not_executed(ProtocolError::backend_failure(
+                format!("could not read Niri's focused window before input dispatch: {error}"),
+                true,
+            ))
+        })?;
+        require_same_window(
+            self.batch.grounding.focused_window.as_ref(),
+            focused.as_ref(),
+        )
+    }
+}
+
+/// Where the focused `window` is on the screen: where Niri says it is or,
+/// as Niri does not say for a tiled window, the whole of its output where it
+/// is as large as that.
+fn place_on_screen(window: &WindowState, desktop: &NiriSnapshot) -> Option<LogicalRect> {
+    window.logical_bounds.or_else(|| {
+        let output = desktop
+            .outputs
+            .iter()
+            .find(|output| Some(&output.id) == window.output_id.as_ref())?
+            .logical_bounds;
+        let size = window.logical_size?;
+        (size.width == output.width && size.height == output.height).then_some(output)
+    })
 }
 
 /// What `ask` answers, or a refusal as soon as `cancellation` is cancelled:
@@ -481,7 +602,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use waldo_action::execute_batch;
-    use waldo_niri::NiriSnapshot;
     use waldo_protocol::{
         InputState, LogicalDelta, LogicalPoint, LogicalRect, OutputId, OutputState,
         OutputTransform, PointerButton, ReceiptStatus, WindowState, WorkspaceId, WorkspaceState,

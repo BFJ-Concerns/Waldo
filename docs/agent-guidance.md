@@ -403,7 +403,8 @@ needs to know this:
   read back where the keyboard refuses before sending anything, as for a
   character the layout cannot type; `clipboard_paste` has nothing to read
   back; and the accessibility route refuses with
-  `unsupported_capability`. Pointer, keyboard and window actions are still
+  `unsupported_capability`. Text that follows other input in its batch is
+  refused by every route with this `backend_failure`. Pointer, keyboard and window actions are still
   sent, and the application may handle them all once it answers again, so
   the agent does not repeat input because the frame did not change: it
   observes until the application answers and repeats an action only where
@@ -541,7 +542,7 @@ the agent:
 | `unknown_desktop` | Go by [When a private desktop ends](#when-a-private-desktop-ends) |
 | `lease_held` | Wait, then Query, whose `desktops` names the connection driving. Where it stays held, tell the operator |
 | `cancelled` | Do not send the Act again as a retry, and observe before planning (*Stop's scope*) |
-| `wait_failed` | Look for the change in the newest image, and wait again as *Gestures and waits longer than a minute* says |
+| `wait_failed` | From a wait, look for the change in the newest image, and wait again as *Gestures and waits longer than a minute* says. From a text action, go by *Where entered text lands* |
 | `verification_failed` | In a receipt, look at the element before sending anything again. In `completion_error`, read the image and wait for an effect that is only late |
 | `backend_failure` | Where nothing ran and `retryable` is true, send the request again. Where any action ran or may have run, observe and plan only what is still to do |
 | `internal` | Observe before sending anything again |
@@ -664,14 +665,26 @@ put back:
 - **Where entered text lands.** Waldo finds the field, and reads its caret
   and selection, as the text action runs, in the window that has focus
   then, so the agent need not observe with `include_accessibility` first.
-  Input sent earlier in the same batch counts only once the application has
-  handled it: text straight after a click can find the field that had focus
-  before the click, be entered there and be receipted `executed`, and a
-  chord that selects can still be unhandled when the selection is read. The
-  agent reads in the result where the text went. Where text in the wrong
-  field would be hard to put right, it puts a wait for the field's
-  `focused` state between the click and the text, or sends the click in a
-  batch of its own and the text in the next.
+  The agent can fill in a form in one batch: click, text, Tab, text. Text
+  after a click or a key waits until the window shows that it handled that
+  input, by moving the focus or changing the focused field's length, caret
+  or selection, and is then typed or pasted behind it. Where the window
+  shows nothing for two seconds, or the focus is on something that takes no
+  text, the text is refused with `wait_failed` and none of it is entered:
+  the agent looks at the returned picture and sends the text as the first
+  action of the next batch. An input with nothing to change is refused the
+  same way, so the agent leaves out a `ctrl+a` in an empty field, or puts a
+  wait for the field's `focused` state after it. It uses that wait too
+  before text for a canvas or anything else that is no text field. The
+  `accessibility` route is refused after other input, since it could
+  overtake it.
+- **Text after input that opens a window.** Text after a click or a key that
+  opened another window is refused with `focus_changed`. A window that lists
+  no focused element gives Waldo nothing to wait for, so its text follows the
+  input at once: right for moving between fields, but a dialog that opens
+  later than the text was sent does not receive it. The agent sends a click
+  or key that may open a window in a batch of its own, and the text in the
+  next, once the picture shows where the focus is.
 - **What a text receipt means.** A receipt that is `executed` or
   `indeterminate` names in `route` the route that acted, and `executed`
   means what that route could check, for `automatic` as for a named route.
@@ -695,7 +708,9 @@ put back:
   the field: named in the action it comes back `failed` for such text, and
   `automatic` goes on to paste or type it. It receipts `indeterminate`
   every entry into a password field, and one the field does not show within
-  a second. `automatic` tries the accessibility route first; where that is
+  a second. `automatic` tries the accessibility route first, except after
+  other input in the same batch, where it types ASCII text and pastes other
+  text where it can check the paste; where the accessibility route is
   unavailable, it pastes if it could read the focused field, and so can
   check the paste afterwards, and otherwise types with the keyboard, trying
   the other of the two only where the first refused before sending

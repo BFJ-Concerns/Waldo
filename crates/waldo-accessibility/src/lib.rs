@@ -1,5 +1,6 @@
 //! AT-SPI observation of one window and deterministic element actions.
 
+mod focus_view;
 mod focused_field;
 mod introspection;
 mod paste;
@@ -7,6 +8,7 @@ mod paste;
 pub mod scripted;
 mod text_entry;
 
+pub use focus_view::{FocusView, FocusedElement, TextPlace};
 pub use paste::{FocusedPaste, PasteReadback};
 
 use std::{
@@ -250,6 +252,17 @@ impl AccessibilityBackend {
         desktop_windows: &[WindowState],
         cancellation: &ExecutionToken,
     ) -> Result<Result<ElementHandle, String>, ProtocolError> {
+        Ok(self
+            .search_focus(window, desktop_windows, cancellation)?
+            .map_err(|no_focus| no_focus.to_string()))
+    }
+
+    fn search_focus(
+        &self,
+        window: &WindowState,
+        desktop_windows: &[WindowState],
+        cancellation: &ExecutionToken,
+    ) -> Result<Result<ElementHandle, NoFocus>, ProtocolError> {
         let mut state = self.state.lock().map_err(|_| {
             ProtocolError::backend_failure(
                 "accessibility handle registry is poisoned".to_owned(),
@@ -978,6 +991,24 @@ impl From<RawNode> for FocusNode {
     }
 }
 
+/// Why a search of a window found no element with focus.
+#[derive(Debug, PartialEq)]
+enum NoFocus {
+    /// The window's whole tree was read, and no element in it has focus.
+    Nowhere,
+    /// The tree was not found, or not read whole, for the reason given.
+    Unseen(String),
+}
+
+impl std::fmt::Display for NoFocus {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Nowhere => "no element of the focused window has focus",
+            Self::Unseen(reason) => reason,
+        })
+    }
+}
+
 /// How long text entry searches the focused window's tree for the element
 /// that has focus before entering the text without it.
 pub const FOCUS_SEARCH_DEADLINE: Duration = Duration::from_secs(1);
@@ -994,7 +1025,7 @@ fn find_focus(
     desktop_windows: &[WindowState],
     deadline: Instant,
     cancelled: &dyn Fn() -> bool,
-) -> Result<Result<ElementHandle, String>, ProtocolError> {
+) -> Result<Result<ElementHandle, NoFocus>, ProtocolError> {
     let out_of_time = std::cell::Cell::new(false);
     let check = || {
         if cancelled() {
@@ -1013,10 +1044,10 @@ fn find_focus(
     };
     let result = find_focus_until(source, registry, window, desktop_windows, &check);
     if out_of_time.get() {
-        return Ok(Err(format!(
+        return Ok(Err(NoFocus::Unseen(format!(
             "the focused window's accessibility tree was not searched whole within {} ms",
             FOCUS_SEARCH_DEADLINE.as_millis()
-        )));
+        ))));
     }
     result
 }
@@ -1027,10 +1058,14 @@ fn find_focus_until(
     window: &WindowState,
     desktop_windows: &[WindowState],
     check: &dyn Fn() -> Result<(), ProtocolError>,
-) -> Result<Result<ElementHandle, String>, ProtocolError> {
+) -> Result<Result<ElementHandle, NoFocus>, ProtocolError> {
     let (root, root_node) = match find_window_tree(source, window, desktop_windows, check)? {
         Ok(found) => found,
-        Err(not_found) => return Ok(Err(format!("{TREE_NOT_FOUND}: {not_found}"))),
+        Err(not_found) => {
+            return Ok(Err(NoFocus::Unseen(format!(
+                "{TREE_NOT_FOUND}: {not_found}"
+            ))));
+        }
     };
     let mut focused = None;
     let unanswered = std::cell::Cell::new(false);
@@ -1066,10 +1101,10 @@ fn find_focus_until(
     let complete = walked?;
     Ok(match focused {
         Some((key, accessible_id)) => Ok(registry.handle_for(key, root, &window.id, accessible_id)),
-        None if complete => Err("no element of the focused window has focus".to_owned()),
-        None => Err(format!(
+        None if complete => Err(NoFocus::Nowhere),
+        None => Err(NoFocus::Unseen(format!(
             "no element among the first {MAX_NODES} of the focused window's accessibility tree has focus, and the rest were not inspected"
-        )),
+        ))),
     })
 }
 
@@ -1795,25 +1830,10 @@ fn read_node(bus: &Bus<'_>, key: &ObjectKey) -> Result<RawNode, ReadError> {
     )?
     .and_then(non_empty);
     let bounds = if interfaces.contains(Interface::Component) {
-        optional(
-            &accessible,
-            proxy(bus, key, COMPONENT)?
-                .call::<_, _, (i32, i32, i32, i32)>("GetExtents", &CoordType::Window),
-            "read accessibility bounds",
-        )?
+        read_extents(bus, key)?
     } else {
         None
-    }
-    .and_then(|(x, y, width, height)| {
-        (width > 0 && height > 0).then_some(LogicalRect {
-            origin: LogicalPoint {
-                x: f64::from(x),
-                y: f64::from(y),
-            },
-            width: f64::from(width),
-            height: f64::from(height),
-        })
-    });
+    };
     let text = if interfaces.contains(Interface::Text) {
         optional(
             &accessible,
@@ -1862,6 +1882,27 @@ fn read_node(bus: &Bus<'_>, key: &ObjectKey) -> Result<RawNode, ReadError> {
         children,
         focused,
     })
+}
+
+/// The extents of an object that offers `Component`, relative to its window;
+/// `None` where it gives none.
+fn read_extents(bus: &Bus<'_>, key: &ObjectKey) -> Result<Option<LogicalRect>, ReadError> {
+    let component = proxy(bus, key, COMPONENT)?;
+    let extents: Option<(i32, i32, i32, i32)> = optional(
+        &component,
+        component.call("GetExtents", &CoordType::Window),
+        "read accessibility bounds",
+    )?;
+    Ok(extents.and_then(|(x, y, width, height)| {
+        (width > 0 && height > 0).then_some(LogicalRect {
+            origin: LogicalPoint {
+                x: f64::from(x),
+                y: f64::from(y),
+            },
+            width: f64::from(width),
+            height: f64::from(height),
+        })
+    }))
 }
 
 fn read_focus_node(bus: &Bus<'_>, key: &ObjectKey) -> Result<FocusNode, ReadError> {
@@ -2812,7 +2853,7 @@ mod tests {
 
         assert_eq!(
             super::find_focus(&desktop, &mut registry, &window, &[], far(), &|| false).unwrap(),
-            Err("no element of the focused window has focus".to_owned())
+            Err(super::NoFocus::Nowhere)
         );
 
         let Some(Some(node)) = desktop.objects.get_mut(&button) else {
@@ -2838,7 +2879,8 @@ mod tests {
         let not_found =
             super::find_focus(&desktop, &mut registry, &elsewhere, &[], far(), &|| false)
                 .unwrap()
-                .unwrap_err();
+                .unwrap_err()
+                .to_string();
         assert!(
             not_found.starts_with("the window's accessibility tree was not found: "),
             "{not_found}"
@@ -2856,7 +2898,8 @@ mod tests {
         let past = std::time::Instant::now();
         let out_of_time = super::find_focus(&desktop, &mut registry, &window, &[], past, &|| false)
             .unwrap()
-            .unwrap_err();
+            .unwrap_err()
+            .to_string();
         assert!(out_of_time.contains("not searched whole"), "{out_of_time}");
         assert_eq!(desktop.process_lookups.get(), 0);
         assert_eq!(desktop.reads.get(), 0);

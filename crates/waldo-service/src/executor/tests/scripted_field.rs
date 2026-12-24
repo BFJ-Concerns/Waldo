@@ -283,3 +283,33 @@ fn text_never_goes_into_a_field_that_may_be_in_another_window() {
         .unwrap();
     assert_eq!(alone.bus.field().text, "beforeXY");
 }
+
+#[test]
+fn text_behind_other_input_is_keyboard_input_and_never_set_on_the_field() {
+    let behind = |desktop: &Desktop, text: &str, route| {
+        let _runtime = desktop.runtime.enter();
+        desktop.executor.execute_behind_input(
+            &Action::Text {
+                text: text.into(),
+                route,
+            },
+            Some(&WindowId("17".into())),
+            &token(),
+        )
+    };
+
+    let desktop = Desktop::new(|_, _| Answer::AsUsual, |_| vec![]);
+    let typed = behind(&desktop, "XY", TextRoutePreference::Automatic).unwrap();
+    assert_eq!(typed.route, ActionRoute::VirtualKeyboard);
+    assert_eq!(desktop.sent_keys(), 1);
+    assert_eq!(desktop.bus.field().text, "before");
+
+    let failure = behind(&desktop, "XY", TextRoutePreference::Accessibility).unwrap_err();
+    assert!(
+        matches!(failure, ActionExecutionFailure::NotExecuted { .. }),
+        "{failure:?}"
+    );
+    assert_eq!(failure.error().code, ErrorCode::UnsupportedCapability);
+    assert_eq!(desktop.sent_keys(), 1);
+    assert_eq!(desktop.bus.field().text, "before");
+}

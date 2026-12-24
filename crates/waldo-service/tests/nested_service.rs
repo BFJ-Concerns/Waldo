@@ -1236,9 +1236,8 @@ async fn text_entry_finds_the_focus_input_gave_without_observing_it() {
         })
     };
 
-    // The text action looks for the focus as it runs, which can be before
-    // the application has handled the key that moves it. So each text here
-    // waits for the element the key leads to, as an agent is told to.
+    // Text goes to an element that takes none, as the key sink is, only
+    // where the batch waited for that element to have the focus.
     let handle = |what: &str, is_it: fn(&AccessibilityNode) -> bool| {
         let found = ready.accessibility.iter().find(|node| is_it(node));
         let node = found.unwrap_or_else(|| panic!("no {what} in {:?}", ready.accessibility));
@@ -1259,8 +1258,9 @@ async fn text_entry_finds_the_focus_input_gave_without_observing_it() {
         },
         timeout_ms: MAX_ACTION_DURATION_MS,
     };
-    // A caret or a selection has no such wait, so the text that depends on
-    // one goes in the next batch, once the application has recorded it.
+    // Text that is to go by the accessibility route is the first action of
+    // its batch, sent once the application has recorded the caret or the
+    // selection that the keys before it made.
     let selected = async |start: usize, end: usize| {
         eventually("the caret or selection the keys gave field B", || {
             (recorded()["b_selection"] == serde_json::json!([start, end])).then_some(())
@@ -1271,7 +1271,6 @@ async fn text_entry_finds_the_focus_input_gave_without_observing_it() {
     // Tab moves focus to field B, which no observation has seen focused,
     // and the text lands there and nowhere else.
     let mut actions = press("Tab").to_vec();
-    actions.push(wait_for_focus(&field_b));
     actions.push(Action::Text {
         text: "Waldo 42!".into(),
         route: waldo_protocol::TextRoutePreference::Automatic,
@@ -1279,10 +1278,10 @@ async fn text_entry_finds_the_focus_input_gave_without_observing_it() {
     actions.extend(press("Return"));
     let entered = act(&mut client, &ready, actions).await;
     assert_eq!(
-        entered.receipts[3].route,
-        Some(waldo_protocol::ActionRoute::Accessibility),
+        entered.receipts[2].route,
+        Some(waldo_protocol::ActionRoute::VirtualKeyboard),
         "{:?}",
-        entered.receipts[3]
+        entered.receipts[2]
     );
     let after = eventually("field B activated", || {
         let after = recorded();
@@ -1472,6 +1471,182 @@ fn launch_text_entry(ambient: &PrivateDesktop, record: &Path) -> Process {
     }
     command.envs(environment.set).env("GTK_A11Y", "atspi");
     Process(command.spawn().unwrap())
+}
+
+/// Opens the login form that handles each key and button `delay` late, and in
+/// order, answering questions about its elements at once meanwhile.
+fn launch_slow_form(ambient: &PrivateDesktop, record: &Path, delay: Duration) -> Process {
+    let environment = ambient.launch_environment();
+    let mut command = Command::new("python3");
+    command
+        .arg(
+            Path::new("tests/fixtures/slow_form.py")
+                .canonicalize()
+                .unwrap(),
+        )
+        .arg(record)
+        .arg(delay.as_millis().to_string());
+    for name in environment.unset {
+        command.env_remove(name);
+    }
+    command.envs(environment.set).env("GTK_A11Y", "atspi");
+    Process(command.spawn().unwrap())
+}
+
+/// The slow login form, alone on a desktop, as an agent first sees it: the
+/// empty name field has the focus. The daemon and the application go before
+/// the desktop they are on, and that before its directory.
+struct SlowForm {
+    client: ControllerClient,
+    ready: Observation,
+    record: PathBuf,
+    _app: Process,
+    _daemon: Process,
+    _ambient: PrivateDesktop,
+    _root: TestDirectory,
+}
+
+impl SlowForm {
+    async fn open(test: &str, delay: Duration) -> Self {
+        let root = TestDirectory::new(test);
+        let ambient =
+            PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+        let socket = root.0.join("controller.sock");
+        let daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
+        let mut client = connect_daemon(&socket, test).await;
+        let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
+        let record = root.0.join("slow-form.json");
+        let mut app = launch_slow_form(&ambient, &record, delay);
+        let probe = test_probe(&root, "Waldo slow form");
+        wait_for_window(&mut client, &desktop, &probe, &mut app).await;
+        let deadline = Instant::now() + FIXTURE_DEADLINE;
+        let ready = loop {
+            let frame = observe(&mut client, &desktop).await;
+            if frame.focus.element.is_some() {
+                break frame;
+            }
+            assert!(Instant::now() < deadline, "the form never had focus");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        };
+        Self {
+            client,
+            ready,
+            record,
+            _app: app,
+            _daemon: daemon,
+            _ambient: ambient,
+            _root: root,
+        }
+    }
+
+    /// Checks that the last of `actions`, a text, was refused, and that no
+    /// field holds any of it once the form has handled `events` events.
+    async fn refuses_the_last(mut self, actions: Vec<Action>, events: u64, codes: &[ErrorCode]) {
+        let last = actions.len() - 1;
+        let result = send_act(&mut self.client, &self.ready, actions).await;
+        let receipt = &result.receipts[last];
+        assert_eq!(receipt.status, ReceiptStatus::Failed, "{result:?}");
+        let error = receipt.error.as_ref().unwrap();
+        assert!(codes.contains(&error.code), "{error:?}");
+        let after = eventually("the form to handle its input", || {
+            let recorded = recorded_fields(&self.record);
+            (recorded["handled"].as_u64() >= Some(events)).then_some(recorded)
+        })
+        .await;
+        for field in ["name", "password", "note"] {
+            assert_eq!(after[field], "", "{after}");
+        }
+    }
+}
+
+fn typed(text: &str, route: waldo_protocol::TextRoutePreference) -> Action {
+    Action::Text {
+        text: text.into(),
+        route,
+    }
+}
+
+fn pressed(keys: &[&str]) -> Action {
+    Action::KeyChord {
+        keys: keys.iter().map(|key| (*key).to_owned()).collect(),
+    }
+}
+
+/// A click in the slow form, whose window fills its output, this far down it.
+fn clicked(y: f64) -> Action {
+    Action::PointerClick {
+        position: LogicalPoint { x: 300.0, y },
+        button: PointerButton::Primary,
+        count: 1,
+    }
+}
+
+const NAME_FIELD: f64 = 65.0;
+const OPEN_BUTTON: f64 = 185.0;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
+async fn a_login_filled_in_by_one_act_reaches_its_fields_however_late_they_take_the_focus() {
+    let mut form = SlowForm::open("wdlogin", Duration::from_millis(100)).await;
+    let automatic = waldo_protocol::TextRoutePreference::Automatic;
+    let actions = vec![
+        clicked(NAME_FIELD),
+        typed("alice", automatic),
+        pressed(&["Tab"]),
+        typed("secret", automatic),
+        pressed(&["Return"]),
+    ];
+    act(&mut form.client, &form.ready, actions).await;
+    let after = eventually("the form submitted", || {
+        let recorded = recorded_fields(&form.record);
+        (recorded["submitted"] == 1).then_some(recorded)
+    })
+    .await;
+    assert_eq!(after["name"], "alice", "{after}");
+    assert_eq!(after["password"], "secret", "{after}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
+async fn text_sent_after_a_late_tab_never_enters_the_field_being_left() {
+    use waldo_protocol::TextRoutePreference::{Accessibility, ClipboardPaste, VirtualKeyboard};
+    let delay = Duration::from_millis(300);
+    for route in [VirtualKeyboard, ClipboardPaste] {
+        let mut form = SlowForm::open("wdtab", delay).await;
+        let actions = vec![pressed(&["Tab"]), typed("secret", route)];
+        // A password field gives no text to confirm a paste by.
+        let result = send_act(&mut form.client, &form.ready, actions).await;
+        assert_ne!(result.receipts[1].status, ReceiptStatus::Failed);
+        let after = eventually("the password entered", || {
+            let recorded = recorded_fields(&form.record);
+            (recorded["password"] == "secret").then_some(recorded)
+        })
+        .await;
+        assert_eq!(after["name"], "", "{after}");
+    }
+    // This route would reach the application ahead of the Tab.
+    let form = SlowForm::open("wdtab", delay).await;
+    let actions = vec![pressed(&["Tab"]), typed("secret", Accessibility)];
+    form.refuses_the_last(actions, 2, &[ErrorCode::UnsupportedCapability])
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
+async fn text_is_refused_while_the_input_before_it_may_yet_open_a_window() {
+    use waldo_protocol::TextRoutePreference::{Automatic, ClipboardPaste, VirtualKeyboard};
+    // The window opens while the text waits, or long after it was refused.
+    let soon = (Duration::from_millis(300), ErrorCode::FocusChanged);
+    let late = (Duration::from_secs(4), ErrorCode::WaitFailed);
+    for (input, route, (delay, code)) in [
+        (clicked(OPEN_BUTTON), Automatic, soon),
+        (pressed(&["ctrl", "n"]), VirtualKeyboard, late),
+        (pressed(&["ctrl", "n"]), ClipboardPaste, soon),
+    ] {
+        let form = SlowForm::open("wdopen", delay).await;
+        form.refuses_the_last(vec![input, typed("note", route)], 2, &[code])
+            .await;
+    }
 }
 
 /// What the fields of the window opened with `record` hold.

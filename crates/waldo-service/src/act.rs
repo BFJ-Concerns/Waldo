@@ -202,7 +202,8 @@ pub(crate) async fn act(
         desktop.accessibility.as_ref().map(Arc::clone),
         grounding.clone(),
         referenced_frames,
-    );
+    )
+    .sending(&actions);
     let execution_token = cancellation.clone();
     let execution = tokio::task::spawn_blocking(move || {
         execute_batch(&batch_executor, &actions, &execution_token)

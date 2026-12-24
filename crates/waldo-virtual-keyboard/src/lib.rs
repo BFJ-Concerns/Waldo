@@ -16,6 +16,8 @@ mod names;
 pub mod scripted;
 mod wayland;
 
+pub use names::is_modifier;
+
 use std::{env, fmt, sync::Arc, sync::Mutex};
 
 use crate::{

@@ -37,6 +37,12 @@ pub(crate) fn named_keysym(name: &str) -> Option<xkb::Keysym> {
     (keysym != xkb::Keysym::NoSymbol).then_some(keysym)
 }
 
+/// Whether a key name an action document may use names a modifier or a lock,
+/// which types nothing and moves nothing by itself.
+pub fn is_modifier(name: &str) -> bool {
+    named_keysym(name).is_some_and(|keysym| keysym.is_modifier_key())
+}
+
 /// The keysym a text character is typed through.
 pub(crate) fn text_keysym(character: char) -> xkb::Keysym {
     match character {
@@ -50,6 +56,16 @@ pub(crate) fn text_keysym(character: char) -> xkb::Keysym {
 mod tests {
     use super::{named_keysym, text_keysym};
     use xkbcommon::xkb;
+
+    #[test]
+    fn modifiers_are_told_from_keys_that_act_by_themselves() {
+        for name in ["shift", "ctrl", "Alt_R", "altgr", "super", "capslock"] {
+            assert!(super::is_modifier(name), "{name}");
+        }
+        for name in ["tab", "Return", "a", "F5", "no such key"] {
+            assert!(!super::is_modifier(name), "{name}");
+        }
+    }
 
     #[test]
     fn aliases_and_keysym_names_resolve() {

@@ -268,6 +268,46 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
         }
     }
 
+    /// Enters `text` behind the input the batch sent before it, by the
+    /// keyboard or a paste: the application comes to either after that
+    /// input. The accessibility route asks the application at once and can
+    /// overtake it, so it is not used.
+    fn execute_text_behind_input(
+        &self,
+        text: &str,
+        route: TextRoutePreference,
+        window: Option<&WindowId>,
+        cancellation: &ExecutionToken,
+    ) -> Result<ActionExecution, ActionExecutionFailure> {
+        match route {
+            TextRoutePreference::Accessibility => Err(ActionExecutionFailure::not_executed(
+                ProtocolError::unsupported_capability(
+                    "text sent after other input in the same batch is entered as keyboard input, which the accessibility route is not; no text was entered. Send it by the automatic route, or as the first action of the next batch",
+                ),
+            )),
+            TextRoutePreference::Automatic if text.is_ascii() => {
+                let typed = self.execute_text(
+                    text,
+                    TextRoutePreference::VirtualKeyboard,
+                    Some(window),
+                    cancellation,
+                );
+                match typed {
+                    Err(failure) if may_fall_through(&failure) => self.execute_text(
+                        text,
+                        TextRoutePreference::ClipboardPaste,
+                        Some(window),
+                        cancellation,
+                    ),
+                    result => result,
+                }
+            }
+            // The accessibility route takes no text beyond ASCII, so what is
+            // left of the automatic choice is between the other two.
+            route => self.execute_text(text, route, Some(window), cancellation),
+        }
+    }
+
     fn inspect_text_focus(&self) -> Result<waldo_niri::NiriSnapshot, ActionExecutionFailure> {
         self.inspector.inspect(true).map_err(|error| {
             ActionExecutionFailure::not_executed(ProtocolError::backend_failure(
@@ -512,7 +552,7 @@ struct TextFocus {
     element: Result<ElementHandle, String>,
 }
 
-fn require_same_window(
+pub(crate) fn require_same_window(
     expected: Option<&WindowId>,
     current: Option<&WindowId>,
 ) -> Result<(), ActionExecutionFailure> {
@@ -678,6 +718,20 @@ impl<C: PasteClipboard, K: PasteKeyboard> ActionExecutor for DesktopActionExecut
                 || Ok(()),
             ),
             _ => self.execute(action, cancellation),
+        }
+    }
+
+    fn execute_behind_input(
+        &self,
+        action: &Action,
+        window: Option<&WindowId>,
+        cancellation: &ExecutionToken,
+    ) -> Result<ActionExecution, ActionExecutionFailure> {
+        match action {
+            Action::Text { text, route } => {
+                self.execute_text_behind_input(text, *route, window, cancellation)
+            }
+            _ => self.execute_with_focus(action, window, cancellation),
         }
     }
 
