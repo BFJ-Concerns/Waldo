@@ -57,6 +57,7 @@ fn independent_desktops_have_a_seat_output_and_buses_and_end_their_applications(
         let address = accessibility_address(desktop);
         assert!(accessibility_buses.insert(address.clone()));
         assert!(accessible_applications(&bus(&address)).is_empty());
+        assert!(accessibility_switch(desktop));
     }
 
     let mut gtk = launch_gtk(&first);
@@ -154,6 +155,15 @@ fn accessibility_address(desktop: &PrivateDesktop) -> String {
     Proxy::new(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus")
         .unwrap()
         .call("GetAddress", &())
+        .unwrap()
+}
+
+/// Whether the desktop's session tells programs to list their elements.
+fn accessibility_switch(desktop: &PrivateDesktop) -> bool {
+    let session = bus(desktop.endpoints().session_bus().unwrap());
+    Proxy::new(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Status")
+        .unwrap()
+        .get_property("IsEnabled")
         .unwrap()
 }
 

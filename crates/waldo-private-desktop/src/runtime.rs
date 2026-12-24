@@ -236,7 +236,8 @@ impl Runtime {
     }
 
     /// Starts the desktop's session bus and returns its address once the
-    /// accessibility bus answers through it. `config` replaces the
+    /// accessibility bus answers through it and accessibility is switched on
+    /// there. `config` replaces the
     /// standard session configuration, for a check that needs a bus
     /// offering other services.
     fn start_session_bus(
@@ -271,7 +272,7 @@ impl Runtime {
                     .map(str::to_owned)
             }))
         })?;
-        check_accessibility(&bus).map_err(|error| process_error(ACCESSIBILITY_BUS, error))?;
+        turn_accessibility_on(&bus).map_err(|error| process_error(ACCESSIBILITY_BUS, error))?;
         Ok(bus)
     }
 
@@ -862,7 +863,15 @@ fn process_error(program: &'static str, error: impl std::fmt::Display) -> StartE
     }
 }
 
-fn check_accessibility(session_address: &str) -> zbus::Result<()> {
+/// Checks that the accessibility bus answers through the session bus at
+/// `session_address`, and turns on that session's accessibility switch.
+///
+/// Browsers, Qt and Electron list their elements only in a session whose
+/// switch is on, and Chromium looks at it only as it starts, so it is on
+/// before anything is launched. The launcher keeps the switch in the
+/// session's settings, which on a private desktop lie in the desktop's own
+/// home directory.
+fn turn_accessibility_on(session_address: &str) -> zbus::Result<()> {
     let timeout = Duration::from_secs(5);
     let session = BusBuilder::address(session_address)?
         .method_timeout(timeout)
@@ -878,7 +887,10 @@ fn check_accessibility(session_address: &str) -> zbus::Result<()> {
         "/org/a11y/atspi/accessible/root",
         "org.freedesktop.DBus.Peer",
     )?;
-    registry.call("Ping", &())
+    registry.call::<_, _, ()>("Ping", &())?;
+    Proxy::new(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Status")?
+        .set_property("IsEnabled", true)?;
+    Ok(())
 }
 
 #[cfg(test)]
