@@ -11,16 +11,17 @@ use std::{
     time::Instant,
 };
 
-use nix::{
-    errno::Errno,
-    poll::{PollFd, PollFlags, poll},
-};
+use nix::poll::PollFlags;
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle,
     backend::{Backend, ObjectData, ObjectId, WaylandError, protocol::Message},
     globals::Global,
     protocol::{wl_display, wl_registry},
 };
+
+use crate::deadline::{time_left, wait_ready};
+
+const ELAPSED: &str = "Wayland reply deadline elapsed";
 
 /// Read the initial registry, including the compositor's acknowledgement
 /// that it has sent all initial globals.
@@ -133,9 +134,7 @@ pub fn dispatch_until<State>(
     done: impl Fn(&State) -> bool,
 ) -> io::Result<()> {
     loop {
-        if Instant::now() >= deadline {
-            return Err(deadline_elapsed());
-        }
+        time_left(deadline, ELAPSED)?;
         queue.dispatch_pending(state).map_err(io::Error::other)?;
         if done(state) {
             return Ok(());
@@ -144,7 +143,7 @@ pub fn dispatch_until<State>(
         if let Err(error) = queue.flush() {
             match error {
                 WaylandError::Io(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    wait_for(queue.as_fd(), PollFlags::POLLOUT, deadline)?;
+                    wait_ready(queue.as_fd(), PollFlags::POLLOUT, deadline, ELAPSED)?;
                     continue;
                 }
                 error => return Err(io::Error::other(error)),
@@ -153,37 +152,13 @@ pub fn dispatch_until<State>(
         let Some(guard) = queue.prepare_read() else {
             continue;
         };
-        wait_for(guard.connection_fd(), PollFlags::POLLIN, deadline)?;
+        wait_ready(guard.connection_fd(), PollFlags::POLLIN, deadline, ELAPSED)?;
         match guard.read() {
             Ok(_) => {}
             Err(WaylandError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {}
             Err(error) => return Err(io::Error::other(error)),
         }
     }
-}
-
-fn wait_for(
-    fd: std::os::fd::BorrowedFd<'_>,
-    events: PollFlags,
-    deadline: Instant,
-) -> io::Result<()> {
-    let mut descriptors = [PollFd::new(fd, events)];
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(deadline_elapsed());
-        }
-        let timeout = remaining.as_millis().clamp(1, u128::from(u16::MAX)) as u16;
-        match poll(&mut descriptors, timeout) {
-            Ok(0) | Err(Errno::EINTR) => continue,
-            Ok(_) => return Ok(()),
-            Err(error) => return Err(error.into()),
-        }
-    }
-}
-
-fn deadline_elapsed() -> io::Error {
-    io::Error::new(io::ErrorKind::TimedOut, "Wayland reply deadline elapsed")
 }
 
 #[derive(Default)]

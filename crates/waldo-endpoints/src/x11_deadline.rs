@@ -1,17 +1,14 @@
-use std::{
-    io,
-    os::fd::AsFd,
-    time::{Duration, Instant},
-};
+use std::{io, os::fd::AsFd, time::Instant};
 
-use nix::{
-    errno::Errno,
-    poll::{PollFd, PollFlags, poll},
-};
+use nix::poll::PollFlags;
 use x11rb::{
     rust_connection::{DefaultStream, PollMode, Stream},
     utils::RawFdContainer,
 };
+
+use crate::deadline::{time_left, wait_ready};
+
+const ELAPSED: &str = "X11 reply deadline elapsed";
 
 /// One deadline for X11 setup and its requests. x11rb's
 /// non-blocking stream still handles ancillary data and request buffering.
@@ -25,17 +22,6 @@ impl X11DeadlineStream {
     pub fn new(stream: DefaultStream, deadline: Instant) -> Self {
         Self { stream, deadline }
     }
-
-    fn remaining(&self) -> io::Result<Duration> {
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "X11 reply deadline elapsed",
-            ));
-        }
-        Ok(remaining)
-    }
 }
 
 impl Stream for X11DeadlineStream {
@@ -45,24 +31,16 @@ impl Stream for X11DeadlineStream {
             PollMode::Writable => PollFlags::POLLOUT,
             PollMode::ReadAndWritable => PollFlags::POLLIN | PollFlags::POLLOUT,
         };
-        let mut descriptors = [PollFd::new(self.stream.as_fd(), flags)];
-        loop {
-            let timeout = self.remaining()?.as_millis().clamp(1, u128::from(u16::MAX)) as u16;
-            match poll(&mut descriptors, timeout) {
-                Ok(0) | Err(Errno::EINTR) => continue,
-                Ok(_) => return Ok(()),
-                Err(error) => return Err(error.into()),
-            }
-        }
+        wait_ready(self.stream.as_fd(), flags, self.deadline, ELAPSED)
     }
 
     fn read(&self, buf: &mut [u8], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
-        self.remaining()?;
+        time_left(self.deadline, ELAPSED)?;
         self.stream.read(buf, fds)
     }
 
     fn write(&self, buf: &[u8], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
-        self.remaining()?;
+        time_left(self.deadline, ELAPSED)?;
         self.stream.write(buf, fds)
     }
 
@@ -71,7 +49,7 @@ impl Stream for X11DeadlineStream {
         bufs: &[io::IoSlice<'_>],
         fds: &mut Vec<RawFdContainer>,
     ) -> io::Result<usize> {
-        self.remaining()?;
+        time_left(self.deadline, ELAPSED)?;
         self.stream.write_vectored(bufs, fds)
     }
 }
