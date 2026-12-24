@@ -98,8 +98,9 @@ path. In applying the rules `SKILL.md` gives:
   the operator's settings or logins, that, or an option on its command line,
   is a way to give them, except to an application that keeps one instance
   per profile. Pointing it at a profile of theirs, or at anything that holds
-  a login, uses their accounts: have permission for that first. Where the
-  task does not need them, or you have no permission, launch with the
+  a login, uses their accounts: call `permission` with
+  `{"needed":["accounts"]}` first, unless their own request told you to use
+  it. Where the task does not need them, or you have no yes, launch with the
   variable removed, as in `waldo launch <desktop_id> -- env -u <variable>
   <program>`. A task that needs the operator's settings or logins in an
   application that cannot be given them this way is one your private
