@@ -1897,9 +1897,9 @@ async fn an_act_cancelled_before_it_is_sent_never_reaches_the_controller() {
     let _ = fs::remove_dir_all(controller.path.parent().unwrap());
 }
 
-/// A completed Act whose result shows a full screen of fine grain, which
-/// takes far longer to encode for the model than a message takes to arrive.
-fn acted_with_a_slow_picture(request_id: waldo_protocol::RequestId) -> Reply {
+/// An observation of a full screen of fine grain, which takes far longer to
+/// encode for the model than a message takes to arrive.
+fn slow_observation() -> Value {
     let png = encoded_image(1920, 1080, |x, y| {
         let mixed = (x + y * 1920).wrapping_mul(2_654_435_761);
         let grain = (mixed ^ (mixed >> 15)).wrapping_mul(2_246_822_519);
@@ -1907,16 +1907,7 @@ fn acted_with_a_slow_picture(request_id: waldo_protocol::RequestId) -> Reply {
         Rgba([shade, shade, shade, 255])
     });
     let pixels = json!({"width": 1920, "height": 1080});
-    Reply::Answer(Box::new(
-        serde_json::from_value(json!({
-            "type": "acted",
-            "request_id": request_id,
-            "result": {
-                "driving_session": 1,
-                "receipts": [],
-                "first_not_executed": null,
-                "stop_reason": "completed",
-                "observation": {
+    json!({
                     "id": 7,
                     "desktop_id": "rampant-badger",
                     "captured_at_unix_ms": 1,
@@ -1936,7 +1927,21 @@ fn acted_with_a_slow_picture(request_id: waldo_protocol::RequestId) -> Reply {
                     "focus": {"window_id": null, "element": null},
                     "accessibility": [],
                     "accessibility_available": false
-                },
+    })
+}
+
+/// A completed Act whose result shows [`slow_observation`].
+fn acted_with_a_slow_picture(request_id: waldo_protocol::RequestId) -> Reply {
+    Reply::Answer(Box::new(
+        serde_json::from_value(json!({
+            "type": "acted",
+            "request_id": request_id,
+            "result": {
+                "driving_session": 1,
+                "receipts": [],
+                "first_not_executed": null,
+                "stop_reason": "completed",
+                "observation": slow_observation(),
                 "completion_error": null,
                 "verification": [],
                 "application_outcome": "inconclusive",
@@ -1976,6 +1981,58 @@ async fn an_act_cancelled_while_its_picture_is_encoded_is_stopped_and_never_answ
     send(&mut writer, stop_call(4)).await;
     let next = receive_within(&mut reader).await;
     assert_eq!(next["id"], 4, "the cancelled act was answered");
+
+    drop(writer);
+    mcp_task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(controller.path.parent().unwrap());
+}
+
+#[tokio::test]
+async fn an_observe_cancelled_while_its_picture_is_encoded_leaves_nothing_to_act_on() {
+    let mut controller = ScriptedController::start(|message| match message {
+        waldo_protocol::ClientMessage::Observe { request_id, .. } => Reply::Answer(Box::new(
+            serde_json::from_value(json!({
+                "type": "observed",
+                "request_id": request_id,
+                "observation": slow_observation()
+            }))
+            .unwrap(),
+        )),
+        other => scripted_stop_answer(other),
+    });
+    let (mut writer, mut reader, mcp_task) = start_test_mcp(controller.path.clone()).await;
+    let call = |id: u64, name: &str, arguments: Value| {
+        json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+            "name": name, "arguments": arguments
+        }})
+    };
+
+    send(&mut writer, call(3, "observe", observe_live())).await;
+    controller.received(1).await;
+    // Long enough for the controller's answer to arrive, and short beside
+    // the encoding of its picture.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    send(
+        &mut writer,
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3}}),
+    )
+    .await;
+    let ask = json!({"live_desktop": "ask"});
+    send(&mut writer, call(4, "permission", ask)).await;
+    let next = receive_within(&mut reader).await;
+    assert_eq!(next["id"], 4, "the cancelled observe was answered");
+
+    let act = json!({
+        "observation_id": 7,
+        "actions": [{"type": "key_chord", "keys": ["a"]}],
+        "verification": []
+    });
+    send(&mut writer, call(5, "act", act)).await;
+    let refused = receive_within(&mut reader).await;
+    assert_eq!(
+        refused["result"]["structuredContent"]["error"]["code"], "stale_observation",
+        "{refused}"
+    );
 
     drop(writer);
     mcp_task.await.unwrap().unwrap();
@@ -2276,7 +2333,55 @@ async fn a_stop_withdraws_an_act_whose_handshake_is_still_pending() {
     fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
-/// A live desktop that counts how often anything looks at it or works on it.
+#[tokio::test]
+async fn an_act_withdrawn_during_a_handshake_that_then_succeeds_is_cancelled_not_stale() {
+    let path = test_socket();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let (mut writer, mut reader, task) = start_test_mcp(path.clone()).await;
+    // With no yes standing, an Act on an observation the new connection does
+    // not know is refused before it is ready to send.
+    send(
+        &mut writer,
+        json!({"jsonrpc":"2.0","id":"back","method":"tools/call","params":{
+            "name":"permission","arguments":{"live_desktop":"ask"}
+        }}),
+    )
+    .await;
+    assert_eq!(receive_within(&mut reader).await["id"], "back");
+    send(&mut writer, act_pressing(3, "a")).await;
+    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(30), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let hello: waldo_protocol::ClientMessage =
+        waldo_socket::read_message(&mut stream).await.unwrap();
+    send(&mut writer, stop_call(4)).await;
+    send(&mut writer, json!({"jsonrpc":"2.0","id":5,"method":"ping"})).await;
+    assert_eq!(receive_within(&mut reader).await["id"], 5);
+    waldo_socket::write_message(
+        &mut stream,
+        &waldo_protocol::ServerMessage::Connected {
+            request_id: hello.request_id(),
+            connection_id: waldo_protocol::ConnectionId::new(1),
+            capabilities: waldo_protocol::Capabilities::unavailable(),
+            live_desktop: None,
+        },
+    )
+    .await
+    .unwrap();
+    let act = receive_within(&mut reader).await;
+    assert_eq!(act["id"], 3, "{act}");
+    assert_eq!(
+        act["result"]["structuredContent"]["error"]["code"], "cancelled",
+        "{act}"
+    );
+    drop(writer);
+    task.await.unwrap().unwrap();
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+/// A desktop that counts how often anything looks at it or works on it.
 #[derive(Clone, Default)]
 struct WatchedDesktop {
     touched: Arc<AtomicUsize>,
