@@ -75,6 +75,12 @@ jobs:
           key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-
 
+      # Cargo goes by timestamps, and another commit's build output can be
+      # newer than this checkout. Sources touched now are newer than any of it,
+      # so Cargo builds every workspace crate from this commit.
+      - name: Have Cargo build the checked-out sources
+        run: git ls-files -z | xargs -0 touch --no-create --
+
       - name: Run the gate
         env:
           WALDO_GATE_PYTHON: /usr/bin/python3
