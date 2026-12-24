@@ -22,7 +22,9 @@ from gi.repository import Gdk, Gio, GLib, Gtk
 
 record = Path(sys.argv[1])
 delay = int(sys.argv[2])
-state = {"name": "", "password": "", "note": "", "submitted": 0, "opened": 0, "handled": 0}
+state = {"name": "", "password": "", "note": "", "submitted": 0, "opened": 0}
+# How many of the events held back came, and how many of them were handled.
+state.update(arrived=0, handled=0)
 
 HELD_BACK = (
     Gdk.EventType.KEY_PRESS,
@@ -58,6 +60,8 @@ class LateInput:
             GLib.idle_add(self.handled)
             return False
         self.waiting.append(event)
+        state["arrived"] += 1
+        save()
         if len(self.waiting) == 1:
             GLib.timeout_add(delay, self.give_back)
         return True

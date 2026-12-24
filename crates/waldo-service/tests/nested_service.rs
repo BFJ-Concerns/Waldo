@@ -1551,28 +1551,9 @@ fn launch_gtk(ambient: &PrivateDesktop, fixture: &str, arguments: &[&OsStr]) -> 
     Process(command.spawn().unwrap())
 }
 
-/// Opens the login form that handles each key and button `delay` late, and in
-/// order, answering questions about its elements at once meanwhile.
-fn launch_slow_form(ambient: &PrivateDesktop, record: &Path, delay: Duration) -> Process {
-    let environment = ambient.launch_environment();
-    let mut command = Command::new("python3");
-    command
-        .arg(
-            Path::new("tests/fixtures/slow_form.py")
-                .canonicalize()
-                .unwrap(),
-        )
-        .arg(record)
-        .arg(delay.as_millis().to_string());
-    for name in environment.unset {
-        command.env_remove(name);
-    }
-    command.envs(environment.set).env("GTK_A11Y", "atspi");
-    Process(command.spawn().unwrap())
-}
-
-/// The slow login form, alone on a desktop, as an agent first sees it: the
-/// empty name field has the focus. The daemon and the application go before
+/// The login form that handles each key and button late, and in order,
+/// answering questions about its elements at once meanwhile. It is alone on a
+/// desktop, as an agent first sees it: the empty name field has the focus. The daemon and the application go before
 /// the desktop they are on, and that before its directory.
 struct SlowForm {
     client: ControllerClient,
@@ -1594,7 +1575,12 @@ impl SlowForm {
         let mut client = connect_daemon(&socket, test).await;
         let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
         let record = root.0.join("slow-form.json");
-        let mut app = launch_slow_form(&ambient, &record, delay);
+        let delay = delay.as_millis().to_string();
+        let mut app = launch_gtk(
+            &ambient,
+            "slow_form.py",
+            &[record.as_os_str(), OsStr::new(&delay)],
+        );
         let probe = test_probe(&root, "Waldo slow form");
         wait_for_window(&mut client, &desktop, &probe, &mut app).await;
         let deadline = Instant::now() + FIXTURE_DEADLINE;
@@ -1617,8 +1603,9 @@ impl SlowForm {
         }
     }
 
-    /// Checks that the last of `actions`, a text, was refused, and that no
-    /// field holds any of it once the form has handled `events` events.
+    /// Checks that the last of `actions`, a text, was refused, that the form
+    /// was sent the `events` events of the actions before it and no more, and
+    /// that no field holds anything once it handled the first of those.
     async fn refuses_the_last(mut self, actions: Vec<Action>, events: u64, codes: &[ErrorCode]) {
         let last = actions.len() - 1;
         let result = send_act(&mut self.client, &self.ready, actions).await;
@@ -1628,9 +1615,10 @@ impl SlowForm {
         assert!(codes.contains(&error.code), "{error:?}");
         let after = eventually("the form to handle its input", || {
             let recorded = recorded_fields(&self.record);
-            (recorded["handled"].as_u64() >= Some(events)).then_some(recorded)
+            (recorded["handled"].as_u64() >= Some(2)).then_some(recorded)
         })
         .await;
+        assert_eq!(after["arrived"], events, "{after}");
         for field in ["name", "password", "note"] {
             assert_eq!(after[field], "", "{after}");
         }
@@ -1689,12 +1677,19 @@ async fn a_login_filled_in_by_one_act_reaches_its_fields_however_late_they_take_
 async fn text_sent_after_a_late_tab_never_enters_the_field_being_left() {
     use waldo_protocol::TextRoutePreference::{Accessibility, ClipboardPaste, VirtualKeyboard};
     let delay = Duration::from_millis(300);
-    for route in [VirtualKeyboard, ClipboardPaste] {
+    for (route, taken) in [
+        (
+            VirtualKeyboard,
+            waldo_protocol::ActionRoute::VirtualKeyboard,
+        ),
+        (ClipboardPaste, waldo_protocol::ActionRoute::ClipboardPaste),
+    ] {
         let mut form = SlowForm::open("wdtab", delay).await;
         let actions = vec![pressed(&["Tab"]), typed("secret", route)];
         // A password field gives no text to confirm a paste by.
         let result = send_act(&mut form.client, &form.ready, actions).await;
         assert_ne!(result.receipts[1].status, ReceiptStatus::Failed);
+        assert_eq!(result.receipts[1].route, Some(taken));
         let after = eventually("the password entered", || {
             let recorded = recorded_fields(&form.record);
             (recorded["password"] == "secret").then_some(recorded)
@@ -1716,13 +1711,13 @@ async fn text_is_refused_while_the_input_before_it_may_yet_open_a_window() {
     // The window opens while the text waits, or long after it was refused.
     let soon = (Duration::from_millis(300), ErrorCode::FocusChanged);
     let late = (Duration::from_secs(4), ErrorCode::WaitFailed);
-    for (input, route, (delay, code)) in [
-        (clicked(OPEN_BUTTON), Automatic, soon),
-        (pressed(&["ctrl", "n"]), VirtualKeyboard, late),
-        (pressed(&["ctrl", "n"]), ClipboardPaste, soon),
+    for (input, events, route, (delay, code)) in [
+        (clicked(OPEN_BUTTON), 2, Automatic, soon),
+        (pressed(&["ctrl", "n"]), 4, VirtualKeyboard, late),
+        (pressed(&["ctrl", "n"]), 4, ClipboardPaste, soon),
     ] {
         let form = SlowForm::open("wdopen", delay).await;
-        form.refuses_the_last(vec![input, typed("note", route)], 2, &[code])
+        form.refuses_the_last(vec![input, typed("note", route)], events, &[code])
             .await;
     }
 }
