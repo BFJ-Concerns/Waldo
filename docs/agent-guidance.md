@@ -39,7 +39,14 @@ agent needs it.
   operator says always, for every agent that uses Waldo on the machine. An
   agent about to start a program there from its shell, which Waldo cannot see,
   first calls `permission` with `{"needed":["live_desktop"]}`, which puts the
-  same question.
+  same question. So does one about to run the `waldo` command on the live
+  desktop, a `query` or a `screenshot` of it included, because that command
+  asks nobody.
+- **What the yes covers.** Some apps, the Antigravity CLI among them, show a
+  question of their own that says only which tool wants to run. So before the
+  question is put, the agent tells the operator in its conversation what it
+  covers: the whole of their desktop with everything open there, or all their
+  saved passwords and accounts.
 - **A yes that is already given.** A request that puts the work on the
   operator's desktop has given permission for this once, and the agent records
   it with `{"live_desktop":"once"}` before its first request there. A yes for
@@ -54,7 +61,8 @@ agent needs it.
   the operator's request or lost in a restart, which it had yet to record.
   Any further request there puts the question again.
   Where the app cannot put the question, the agent asks in its conversation,
-  for this once or always, and records the answer with
+  for this once or always, leaving out whatever the result of `permission`
+  shows as `declined`, and records the answer with
   `{"live_desktop":"once"}` or `{"live_desktop":"always"}`. Whenever the
   operator says always in the conversation, the agent records that, and where
   they take a yes back it records `ask`.
@@ -69,7 +77,9 @@ agent needs it.
   use a password, profile or login has already given permission for what it
   names, for this once. The agent goes ahead without asking and records
   nothing, because a recorded `once` would cover every account until the
-  session ends. A task that merely turns out to need a login has not given it.
+  server ends. The same holds where the agent asks in its conversation: a yes
+  to one login is for that login and is not recorded, and `accounts` is
+  recorded only where the agent asked about all of them. A task that merely turns out to need a login has not given it.
   A yes for the live desktop covers the windows already open on it, signed in
   or not. It does not cover a saved password or a new sign-in.
 - **A private desktop outlasts its connection.** Stop leaves it open, and so

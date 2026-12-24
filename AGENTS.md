@@ -91,7 +91,8 @@ live desktop's profile, capabilities, outputs and keyboard layout.
   the client cannot, the agent asks in its conversation and records the answer
   with the `permission` tool. The question has no required field, and for the
   Codex CLI no field at all, because with approvals bypassed that is all it
-  accepts by itself. The controller and the `waldo` CLI ask nothing.
+  accepts by itself. An answer is recorded as its line is read, before the call
+  that asked for it goes on. The controller and the `waldo` CLI ask nothing.
   `waldo-settings` keeps the permissions given for good. Nothing here defends
   against an agent that sets out to get round it.
 - `waldo-settings` declares every runtime setting once — each value that

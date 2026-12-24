@@ -20,7 +20,7 @@
 //! nobody gave.
 //!
 //! A yes for this once lasts as long as this process, which a client starts
-//! for a session of its agent. One given for good is a [`StandingPermissions`]
+//! for its agent and may keep for more than one session. One given for good is a [`StandingPermissions`]
 //! file, looked for at each request.
 
 use std::{
@@ -36,7 +36,7 @@ use waldo_settings::{Permission, StandingPermissions};
 
 use crate::{
     guidance,
-    question::{Channel, Question, Reply},
+    question::{Channel, Form, Question, Reply},
     result::tool_failure,
     tools::ToolResult,
 };
@@ -134,31 +134,34 @@ pub(crate) enum Outcome {
     AskInConversation,
 }
 
+/// What a call has of the person's answers so far.
+#[derive(Debug, Default)]
+pub(crate) struct SoFar {
+    /// What came of a question that ended in anything but a yes.
+    pub outcome: Option<Outcome>,
+    /// What of the answers could not be kept.
+    pub limitations: Vec<String>,
+}
+
 /// What asking for permission came to.
 pub(crate) enum Asked {
     Settled {
         outcome: Outcome,
-        /// What of the person's answer could not be kept.
         limitations: Vec<String>,
     },
-    /// The call is to be answered with this result, which has the client put
-    /// the question and make the call again.
-    PutByClient(Value),
-}
-
-impl Asked {
-    fn settled(outcome: Outcome, limitations: Vec<String>) -> Self {
-        Self::Settled {
-            outcome,
-            limitations,
-        }
-    }
+    /// The call is to be answered with this question, which has the client
+    /// put it and make the call again.
+    PutByClient {
+        question: &'static Question,
+        form: Form,
+        limitations: Vec<String>,
+    },
 }
 
 /// A call of the `permission` tool, with what it had to record recorded.
 pub(crate) struct Told {
     pub needed: Vec<Permission>,
-    limitations: Vec<String>,
+    pub limitations: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -178,56 +181,61 @@ impl Permissions {
     /// Has the person asked for whatever of `wanted` no yes stands for, and
     /// says what came of it. Nobody is asked for what stands already, or
     /// again for what they have said no to in this session.
-    pub(crate) async fn ask(&self, wanted: &[Permission], channel: &Channel) -> Asked {
-        let mut limitations = Vec::new();
-        if let Some((question, reply)) = channel.brought(wanted)
-            && let Some(outcome) = self.settle(question, reply, &mut limitations)
-        {
-            return Asked::settled(outcome, limitations);
-        }
+    pub(crate) async fn ask(
+        &self,
+        wanted: &[Permission],
+        channel: &Channel,
+        so_far: SoFar,
+    ) -> Asked {
+        let SoFar {
+            mut outcome,
+            mut limitations,
+        } = so_far;
         loop {
-            let missing = self.missing(wanted);
-            if missing.is_empty() {
-                return Asked::settled(Outcome::Permitted, limitations);
+            if let Some(outcome) = outcome {
+                return Asked::Settled {
+                    outcome,
+                    limitations,
+                };
             }
-            let open = self.open(&missing);
+            let open = self.open(wanted);
             if open.is_empty() {
-                return Asked::settled(Outcome::Declined, limitations);
+                outcome = Some(if self.missing(wanted).is_empty() {
+                    Outcome::Permitted
+                } else {
+                    Outcome::Declined
+                });
+                continue;
             }
             let question = Question::about(&open);
-            // The turn is held until the answer is recorded, so that a call
-            // waiting for it goes by that answer.
-            let (reply, _turn) = match channel {
-                Channel::Unavailable => {
-                    return Asked::settled(Outcome::AskInConversation, limitations);
-                }
-                Channel::Retry(form, _) => {
-                    return Asked::PutByClient(question.input_required(*form));
+            match channel {
+                Channel::Unavailable => outcome = Some(Outcome::AskInConversation),
+                Channel::Retry(form) => {
+                    return Asked::PutByClient {
+                        question,
+                        form: *form,
+                        limitations,
+                    };
                 }
                 Channel::Session(form, questions) => {
-                    let turn = questions.turn().await;
+                    let _turn = questions.turn().await;
                     // The answer to a question that was out meanwhile may
                     // have settled this one.
-                    if self.open(&self.missing(wanted)) != open {
+                    if self.open(wanted) != open {
                         continue;
                     }
-                    (questions.put(question, *form).await, turn)
+                    let answered = questions.put(question, *form).await;
+                    outcome = answered.outcome;
+                    limitations.extend(answered.limitations);
                 }
-            };
-            if let Some(outcome) = self.settle(question, reply, &mut limitations) {
-                return Asked::settled(outcome, limitations);
             }
         }
     }
 
-    /// Records the reply to a question. Returns the outcome of anything but
-    /// a yes, which may leave something still to ask for.
-    fn settle(
-        &self,
-        question: &Question,
-        reply: Reply,
-        limitations: &mut Vec<String>,
-    ) -> Option<Outcome> {
+    /// Records the reply to a question. A yes has no outcome yet, since it
+    /// may leave something still to ask for.
+    pub(crate) fn settle(&self, question: &Question, reply: Reply) -> SoFar {
+        let mut so_far = SoFar::default();
         match reply {
             Reply::Accepted { always } => {
                 for &permission in question.about {
@@ -236,19 +244,19 @@ impl Permissions {
                     } else {
                         Answer::Once
                     };
-                    limitations.extend(self.record(permission, answer));
+                    so_far.limitations.extend(self.record(permission, answer));
                 }
-                None
             }
             Reply::Declined => {
                 for &permission in question.about {
                     *self.this_session().said(permission) = Said::No;
                 }
-                Some(Outcome::Declined)
+                so_far.outcome = Some(Outcome::Declined);
             }
-            Reply::Dismissed => Some(Outcome::Dismissed),
-            Reply::Unusable => Some(Outcome::AskInConversation),
+            Reply::Dismissed => so_far.outcome = Some(Outcome::Dismissed),
+            Reply::Unusable => so_far.outcome = Some(Outcome::AskInConversation),
         }
+        so_far
     }
 
     /// What of `wanted` no yes stands for. One that cannot be read is not
@@ -261,13 +269,21 @@ impl Permissions {
             .collect()
     }
 
-    /// What of `missing` the person has not said no to.
-    fn open(&self, missing: &[Permission]) -> Vec<Permission> {
-        missing
-            .iter()
-            .copied()
-            .filter(|&permission| *self.this_session().said(permission) != Said::No)
-            .collect()
+    /// What of `wanted` is still to be asked for: no yes stands for it, and
+    /// the person has not said no to it.
+    fn open(&self, wanted: &[Permission]) -> Vec<Permission> {
+        let mut open = self.missing(wanted);
+        open.retain(|&permission| !self.is_declined(permission));
+        open
+    }
+
+    fn is_declined(&self, permission: Permission) -> bool {
+        *self.this_session().said(permission) == Said::No
+    }
+
+    /// Whether a yes stands for the live desktop.
+    pub(crate) fn live_desktop_is_permitted(&self) -> bool {
+        self.missing(&[Permission::LiveDesktop]).is_empty()
     }
 
     /// The refusal a request on the live desktop gets where asking for it
@@ -290,8 +306,10 @@ impl Permissions {
     }
 
     /// Records what a call of the `permission` tool says the person has
-    /// said, or returns the tool result to refuse it with.
-    pub(crate) fn tell(&self, arguments: Value) -> Result<Told, Value> {
+    /// said, or returns the tool result to refuse it with. A call made again
+    /// with the reply to a question had its answers recorded when it was first
+    /// made, and the person may have changed one since.
+    pub(crate) fn tell(&self, arguments: Value, made_again: bool) -> Result<Told, Value> {
         let request: PermissionRequest =
             crate::server::decode_tool_arguments(arguments, "PermissionRequest")
                 .map_err(tool_failure)?;
@@ -300,7 +318,9 @@ impl Permissions {
             (Permission::LiveDesktop, request.live_desktop),
             (Permission::Accounts, request.accounts),
         ] {
-            if let Some(answer) = answer {
+            if let Some(answer) = answer
+                && !made_again
+            {
                 limitations.extend(self.record(permission, answer));
             }
         }
@@ -316,30 +336,18 @@ impl Permissions {
         })
     }
 
-    /// Serves the rest of a `permission` call that needs something.
-    pub(crate) async fn ask_as_told(&self, told: Told, channel: &Channel) -> Value {
-        match self.ask(&told.needed, channel).await {
-            Asked::PutByClient(result) => result,
-            Asked::Settled {
-                outcome,
-                limitations,
-            } => {
-                let mut told = told;
-                told.limitations.extend(limitations);
-                self.report(told, Some(outcome))
-            }
-        }
-    }
-
     /// The `permission` tool's result: what stands now, and what came of
-    /// asking where the call had anybody asked.
-    pub(crate) fn report(&self, told: Told, outcome: Option<Outcome>) -> Value {
-        let mut limitations = told.limitations;
-        let mut stands = |permission| {
-            self.stands(permission).unwrap_or_else(|error| {
+    /// asking where the call had anybody asked. `declined` stands for a no the
+    /// person has given in this session, so that an agent left to ask in its
+    /// conversation does not ask for that as well.
+    pub(crate) fn report(&self, mut limitations: Vec<String>, outcome: Option<Outcome>) -> Value {
+        let mut stands = |permission| match self.stands(permission) {
+            Ok(Answer::Ask) if self.is_declined(permission) => json!("declined"),
+            Ok(answer) => json!(answer),
+            Err(error) => {
                 limitations.push(unreadable(&error));
-                Answer::Ask
-            })
+                json!(Answer::Ask)
+            }
         };
         let mut structured = json!({
             "type": "permission",
@@ -391,7 +399,7 @@ impl Permissions {
                 };
                 kept.err().map(|error| {
                     format!(
-                        "The operator's always could not be kept, and holds as once: {error}. Go ahead, and tell the operator that they will be asked again in later sessions."
+                        "The operator's always could not be kept, and holds as once: {error}. Go ahead, and tell the operator that they will be asked again later."
                     )
                 })
             }
@@ -424,77 +432,147 @@ fn unreadable(error: &io::Error) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::sync::Arc;
 
-    use serde_json::json;
+    use serde_json::{Value, json};
     use tokio::sync::mpsc;
     use waldo_settings::{Permission, StandingPermissions};
 
-    use super::{Asked, Outcome, PermissionRequest, Permissions};
+    use super::{PermissionRequest, Permissions, SoFar};
     use crate::{
-        guidance::SKILL_FILES,
-        question::{Channel, Form, Questions},
+        guidance::{
+            LIVE_DESKTOP_DECLINED, LIVE_DESKTOP_DISMISSED, LIVE_DESKTOP_REFUSAL, PERMISSION_TOOL,
+            SKILL_FILES,
+        },
+        question::{AnsweredCalls, Channel, Form, Question, Questions},
     };
 
-    /// A call waiting to ask looks at what stands once it has the turn, so
-    /// having it before the answer is recorded would put the question again.
-    #[test]
-    fn no_other_question_has_its_turn_until_the_answer_is_recorded() {
-        let asker = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .build()
-            .unwrap();
-        // Has a timer of its own, as the asker's thread is held up below.
-        let waiter = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap();
-        let nothing_given = std::env::temp_dir().join("waldo-no-permission-given");
-        let permissions = Arc::new(Permissions::new(StandingPermissions::in_directory(
-            nothing_given,
-        )));
-        let (outgoing, mut sent) = mpsc::unbounded_channel();
-        let questions = Arc::new(Questions::new(outgoing));
-        let asking = asker.spawn({
-            let permissions = Arc::clone(&permissions);
-            let channel = Channel::Session(Form::WithAlways, Arc::clone(&questions));
-            async move { permissions.ask(&[Permission::Accounts], &channel).await }
-        });
-        let question = waiter.block_on(sent.recv()).unwrap();
+    /// What stands for the person's accounts, as the tool reports it.
+    fn accounts(permissions: &Permissions) -> Value {
+        permissions.report(Vec::new(), None)["structuredContent"]["accounts"].clone()
+    }
 
-        // Holds the answer up on its way to being recorded.
-        let unrecorded = permissions.this_session();
-        questions.answered(&question["id"], Some(json!({"action": "accept"})));
-        let turn = waiter.block_on(async {
-            tokio::time::timeout(Duration::from_millis(200), questions.turn()).await
-        });
-        assert!(turn.is_err(), "the turn was free before the answer stood");
-        drop(unrecorded);
+    #[tokio::test]
+    async fn an_answer_stands_as_it_arrives_whatever_becomes_of_the_call() {
+        for (action, stands) in [("accept", "once"), ("decline", "declined")] {
+            let permissions = Arc::new(Permissions::new(StandingPermissions::none()));
+            let (outgoing, mut sent) = mpsc::unbounded_channel();
+            let questions = Arc::new(Questions::new(outgoing, Arc::clone(&permissions)));
+            let asking = tokio::spawn({
+                let permissions = Arc::clone(&permissions);
+                let channel = Channel::Session(Form::WithAlways, Arc::clone(&questions));
+                async move {
+                    permissions
+                        .ask(&[Permission::Accounts], &channel, SoFar::default())
+                        .await
+                }
+            });
+            let question = sent.recv().await.unwrap();
 
-        assert!(matches!(
-            waiter.block_on(asking).unwrap(),
-            Asked::Settled {
-                outcome: Outcome::Permitted,
-                ..
-            }
-        ));
+            // The call ends before it has looked at its answer: nothing else
+            // runs on this thread between the two.
+            questions.answered(&question["id"], Some(json!({"action": action})));
+            asking.abort();
+            assert!(asking.await.is_err_and(|ended| ended.is_cancelled()));
+
+            assert_eq!(accounts(&permissions), stands);
+            assert!(
+                sent.try_recv().is_err(),
+                "an answered question was withdrawn"
+            );
+        }
     }
 
     #[test]
-    fn every_permission_example_in_the_skill_is_one_the_tool_takes() {
+    fn a_reply_counts_once_and_only_for_the_question_that_was_put() {
+        let permissions = Permissions::new(StandingPermissions::none());
+        let calls = AnsweredCalls::default();
+        let put = || {
+            calls.answer_with(
+                Question::about(&[Permission::Accounts]),
+                Form::WithAlways,
+                vec!["an earlier limitation".into()],
+                3,
+            )["requestState"]
+                .clone()
+        };
+
+        let other = json!({
+            "requestState": put(),
+            "inputResponses": {"live_desktop": {"action": "accept"}}
+        });
+        let call = calls.made_again(Some(&other)).unwrap();
+        assert_eq!(call.stops_read, 3);
+        let so_far = call.settle(Some(&other), &permissions);
+        assert!(so_far.outcome.is_none());
+        assert_eq!(so_far.limitations, ["an earlier limitation"]);
+        assert_eq!(accounts(&permissions), "ask");
+
+        let mut accepted = json!({
+            "requestState": put(),
+            "inputResponses": {"accounts": {"action": "accept"}}
+        });
+        let call = calls.made_again(Some(&accepted)).unwrap();
+        call.settle(Some(&accepted), &permissions);
+        assert_eq!(accounts(&permissions), "once");
+        assert!(
+            calls.made_again(Some(&accepted)).is_none(),
+            "it counted twice"
+        );
+        accepted.as_object_mut().unwrap().remove("requestState");
+        assert!(calls.made_again(Some(&accepted)).is_none());
+    }
+
+    /// The JSON objects in a text the server gives a model as it stands.
+    fn objects_in(text: &str) -> impl Iterator<Item = Result<Value, serde_json::Error>> {
+        text.match_indices('{').map(|(start, _)| {
+            serde_json::Deserializer::from_str(&text[start..])
+                .into_iter()
+                .next()
+                .unwrap()
+        })
+    }
+
+    /// A span with only one of its braces, or with a field's name wrong, is
+    /// still an example an agent would copy, so any span with a brace at
+    /// either end counts, wherever its lines break. A request of the
+    /// controller's carries a field that no `permission` request has, and the
+    /// protocol crate's tests decode those.
+    #[test]
+    fn every_permission_example_an_agent_is_shown_is_one_the_tool_takes() {
+        let mut shown = 0;
         for (path, text) in SKILL_FILES {
             for span in text.split('`') {
                 // A fenced block's text follows its language.
                 let span = span.strip_prefix("json").unwrap_or(span).trim();
-                let shows_a_request = span.starts_with('{')
-                    && ["\"live_desktop\"", "\"accounts\"", "\"needed\""]
-                        .iter()
-                        .any(|field| span.contains(field))
-                    && !span.contains("\"type\"");
-                if shows_a_request
-                    && let Err(error) = serde_json::from_str::<PermissionRequest>(span)
+                if !span.starts_with('{') && !span.ends_with('}') {
+                    continue;
+                }
+                let example: Value = serde_json::from_str(span)
+                    .unwrap_or_else(|error| panic!("{path}: {error}: {span}"));
+                if ["type", "source", "observation_id", "include_windows"]
+                    .iter()
+                    .all(|field| example.get(field).is_none())
                 {
-                    panic!("{path}: {error}: {span}");
+                    shown += 1;
+                    if let Err(error) = serde_json::from_value::<PermissionRequest>(example) {
+                        panic!("{path}: {error}: {span}");
+                    }
+                }
+            }
+        }
+        assert!(shown > 0, "the skill shows no permission request");
+
+        for text in [
+            PERMISSION_TOOL,
+            LIVE_DESKTOP_REFUSAL,
+            LIVE_DESKTOP_DECLINED,
+            LIVE_DESKTOP_DISMISSED,
+        ] {
+            for example in objects_in(text) {
+                let example = example.unwrap_or_else(|error| panic!("{error}: {text}"));
+                if let Err(error) = serde_json::from_value::<PermissionRequest>(example.clone()) {
+                    panic!("{error}: {example}");
                 }
             }
         }

@@ -162,8 +162,16 @@ whatever gave it:
 | Cancelled | The request is refused. The next one puts the question again |
 
 Under MCP 2026-07-28 the question comes as an `input_required` result, and the
-client makes the call again with the answer. Under the earlier revisions the
-server sends an `elicitation/create` request while the call waits.
+client makes the call again with the answer and the result's `requestState`.
+Without that value the call counts as a new one, and the question is put
+again. Under the earlier revisions the server sends an `elicitation/create`
+request while the call waits. Under any of them:
+
+- An answer is kept as soon as it arrives, even where the call that asked for
+  it is cancelled.
+- A `stop` sent while the person is being asked withdraws the `act` that
+  asked. Accepting afterwards allows what the agent does next, and does not
+  run that `act`.
 
 The question never has a required field. Clients differ in what they do with
 it, as tried with Claude Code 2.1.358, Codex CLI 0.180.0 and Antigravity CLI
@@ -176,13 +184,19 @@ it, as tried with Claude Code 2.1.358, Codex CLI 0.180.0 and Antigravity CLI
   which says to tell the agent instead. `codex exec` without the bypass
   cancels.
 - The Antigravity CLI shows its own "Do you want to proceed?" in place of the
-  question. With its permissions skipped it accepts by itself.
+  question, with the tool's name, so the person does not see there that a yes
+  covers the whole desktop, or all their accounts. With its permissions
+  skipped it accepts by itself.
 
 A client that does not declare form elicitation, or fails to put the question,
 leaves it to the agent: the request is refused, and the message tells the agent
 to ask in its conversation and record the answer. Every refusal has the code
 `permission_needed` and is not retryable, and nothing has been looked at or
 done.
+
+An `act` that cites an observation this server never returned, such as that of
+a cancelled `observe`, may be about the live desktop. Without a yes for that
+desktop it is refused with `stale_observation`, and nobody is asked.
 
 The agent records an answer given in conversation with `permission`:
 
@@ -192,7 +206,7 @@ The agent records an answer given in conversation with `permission`:
 
 | Value | Means |
 | --- | --- |
-| `once` | A yes that holds until this `waldo-mcp` process ends, which for most clients is the end of the agent's session. Where a yes for good already stands, it changes nothing |
+| `once` | A yes that holds until this `waldo-mcp` process ends. The client decides when that is: many keep the process until the person quits the app, through more than one session. Where a yes for good already stands, it changes nothing |
 | `always` | A yes for good, for every agent that uses this configuration home |
 | `ask` | Any yes is taken back, and the person is asked first |
 
@@ -210,7 +224,9 @@ Where no yes stands for some of it, the person is asked, in one question:
 
 The result gives what stands, and with `needed` the `outcome`: `permitted`,
 `declined`, `dismissed`, or `ask_in_conversation` where the client cannot put
-the question.
+the question. Beside the values above, a permission reads `declined` where the
+person has said no to it in this session. An agent left to ask in its
+conversation does not ask for that one again.
 
 ```json
 {"type":"permission","live_desktop":"ask","accounts":"once","outcome":"permitted"}
@@ -229,7 +245,9 @@ request, so one taken back holds from an agent's next request. An `act`
 already running is not interrupted: use `stop`. `waldo permission` shows and
 changes both.
 
-The `waldo` command is the person's own and needs no permission.
+The `waldo` command is the person's own, so it asks nothing and refuses
+nothing. An agent that runs it on the live desktop needs the same permission
+as for a tool call, and has it before the command runs.
 
 ## Command-line client
 

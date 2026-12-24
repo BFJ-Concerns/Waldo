@@ -2422,8 +2422,16 @@ impl AskingSession {
         let result = self.call("permission", said).await;
         assert!(result.get("isError").is_none(), "{result}");
         let stands = &result["structuredContent"];
+        assert_eq!(stands["type"], "permission", "{result}");
         (stands["live_desktop"].clone(), stands["accounts"].clone())
     }
+}
+
+/// Whether an answer is a result of this type and no failure. A JSON-RPC error
+/// has no result, and so no `isError` either.
+fn served(answer: &Value, result: &str) -> bool {
+    answer["result"]["structuredContent"]["type"] == result
+        && answer["result"].get("isError").is_none()
 }
 
 fn needs_permission(result: &Value) -> bool {
@@ -2470,6 +2478,8 @@ async fn the_live_desktop_is_left_alone_until_the_person_has_said_yes() {
         .observe(json!({"type": "existing", "desktop_id": own_id}))
         .await;
     assert_eq!(observed["content"][1]["type"], "image", "{observed}");
+    let acted = session.press(&observed).await;
+    assert_eq!(acted["structuredContent"]["type"], "acted", "{acted}");
 
     let before = live.touched();
     for desktop in [
@@ -2513,6 +2523,18 @@ async fn the_live_desktop_is_left_alone_until_the_person_has_said_yes() {
     assert_eq!(live.touched(), before, "the live desktop was worked on");
     let stopped = session.call("stop", json!({})).await;
     assert_eq!(stopped["structuredContent"]["type"], "stopped", "{stopped}");
+
+    // Nor does it work on what an observation it was never given may show,
+    // as it might cite after cancelling an Observe.
+    let never_returned = json!({"structuredContent": {"observation": {"id": 4242}}});
+    let refused = session.press(&never_returned).await;
+    let error = &refused["structuredContent"]["error"];
+    assert_eq!(error["code"], "stale_observation", "{refused}");
+    assert!(
+        error["message"].as_str().unwrap().contains("which desktop"),
+        "{refused}"
+    );
+    assert_eq!(live.touched(), before, "the live desktop was worked on");
 
     // A yes for this once is not the next session's.
     let mut next = AskingSession::start(path.clone(), &standing).await;
@@ -2682,20 +2704,22 @@ impl QuestionedClient {
             .await;
     }
 
-    /// Makes a 2026-07-28 call, with the replies to a question where it is
-    /// made again, and returns its result.
+    /// Makes a 2026-07-28 call and returns its result. One made again brings
+    /// the result that asked for that, and the replies.
     async fn modern(
         &mut self,
         id: u64,
         name: &str,
         arguments: Value,
-        replies: Option<Value>,
+        again: Option<(&Value, Value)>,
     ) -> Value {
         let mut call = modern_call(id, name, arguments);
         call["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"] =
             json!({"elicitation": {"form": {}}});
-        if let Some(replies) = replies {
+        if let Some((asked, replies)) = again {
+            assert_eq!(asked["resultType"], "input_required", "{asked}");
             call["params"]["inputResponses"] = replies;
+            call["params"]["requestState"] = asked["requestState"].clone();
         }
         self.send(call).await;
         let answer = self.next().await;
@@ -2791,9 +2815,9 @@ async fn a_live_request_has_the_app_ask_and_an_empty_acceptance_is_a_yes_for_thi
     );
     client.reply(question, json!({"action": "accept"})).await;
     let answers = [client.next().await, client.next().await];
-    for id in [2, 3] {
+    for (id, result) in [(2, "queried"), (3, "observed")] {
         let answer = answers.iter().find(|answer| answer["id"] == id).unwrap();
-        assert!(answer["result"].get("isError").is_none(), "{answer}");
+        assert!(served(answer, result), "{answer}");
     }
 
     client.call(4, "permission", json!({})).await;
@@ -2818,7 +2842,8 @@ async fn a_yes_for_good_in_the_app_covers_the_next_session_unasked() {
             json!({"action": "accept", "content": {"always_live_desktop": true}}),
         )
         .await;
-    assert!(client.next().await["result"].get("isError").is_none());
+    let answer = client.next().await;
+    assert!(served(&answer, "queried"), "{answer}");
 
     let mut next = QuestionedClient::open(controller.path.clone(), &standing).await;
     next.call(2, "observe", observe_live()).await;
@@ -2857,7 +2882,7 @@ async fn a_no_or_no_answer_in_the_app_leaves_the_live_desktop_alone() {
         .await;
     let stands = client.next().await["result"]["structuredContent"].clone();
     assert_eq!(stands["outcome"], "declined", "{stands}");
-    assert_eq!(stands["live_desktop"], "ask");
+    assert_eq!(stands["live_desktop"], "declined");
     assert_eq!(
         controller.live.touched(),
         INSPECTED_AT_START,
@@ -2869,7 +2894,8 @@ async fn a_no_or_no_answer_in_the_app_leaves_the_live_desktop_alone() {
         .await;
     client.next().await;
     client.call(7, "query", query_live()).await;
-    assert!(client.next().await["result"].get("isError").is_none());
+    let answer = client.next().await;
+    assert!(served(&answer, "queried"), "{answer}");
     controller.end().await;
 }
 
@@ -3027,31 +3053,25 @@ async fn under_2026_07_28_the_question_comes_as_the_result_and_the_call_made_aga
             .is_none()
     );
     // A reply to some other question is no reply to this one.
-    let asked = client
-        .modern(
-            2,
-            "query",
-            query_live(),
-            Some(json!({"accounts": {"action": "accept"}})),
-        )
+    let other = json!({"accounts": {"action": "accept"}});
+    let mut asked = client
+        .modern(2, "query", query_live(), Some((&asked, other)))
         .await;
-    assert_eq!(asked["resultType"], "input_required", "{asked}");
     for (id, action, words) in [
         (3, "cancel", "without an answer"),
         (4, "decline", "said no"),
     ] {
+        let reply = json!({"live_desktop": {"action": action}});
         let refused = client
-            .modern(
-                id,
-                "query",
-                query_live(),
-                Some(json!({"live_desktop": {"action": action}})),
-            )
+            .modern(id, "query", query_live(), Some((&asked, reply)))
             .await;
         assert_eq!(refused["resultType"], "complete");
         assert!(needs_permission(&refused));
         let message = &refused["structuredContent"]["error"]["message"];
         assert!(message.as_str().unwrap().contains(words), "{message}");
+        if action == "cancel" {
+            asked = client.modern(30, "query", query_live(), None).await;
+        }
     }
     let refused = client.modern(5, "query", query_live(), None).await;
     assert!(needs_permission(&refused), "asked again after a no");
@@ -3069,7 +3089,10 @@ async fn under_2026_07_28_the_question_comes_as_the_result_and_the_call_made_aga
             7,
             "permission",
             needed,
-            Some(json!({"live_desktop_and_accounts": {"action": "accept"}})),
+            Some((
+                &asked,
+                json!({"live_desktop_and_accounts": {"action": "accept"}}),
+            )),
         )
         .await;
     assert_eq!(
@@ -3109,5 +3132,96 @@ async fn a_yes_for_good_the_app_brings_that_cannot_be_kept_is_told_with_the_resu
     assert!(limitation.contains(standing.to_str().unwrap()));
     let text = queried["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("permission_limitation"), "{text}");
+    controller.end().await;
+}
+
+#[tokio::test]
+async fn under_2026_07_28_a_stop_while_the_person_is_asked_withdraws_the_act() {
+    let controller = WatchedController::start();
+    let mut client = QuestionedClient::connect(controller.path.clone(), &controller.standing());
+    let once = json!({"live_desktop": "once"});
+    client.modern(1, "permission", once, None).await;
+    let seen = client.modern(2, "observe", observe_live(), None).await;
+    let ask = json!({"live_desktop": "ask"});
+    client.modern(3, "permission", ask, None).await;
+    let act = json!({
+        "observation_id": seen["structuredContent"]["observation"]["id"],
+        "actions": [{"type": "key_chord", "keys": ["Return"]}],
+        "verification": []
+    });
+    let accept = json!({"live_desktop": {"action": "accept"}});
+
+    let asked = client.modern(4, "act", act.clone(), None).await;
+    client.modern(5, "stop", json!({}), None).await;
+    let touched = controller.live.touched();
+    let withdrawn = client
+        .modern(6, "act", act.clone(), Some((&asked, accept)))
+        .await;
+    assert_eq!(
+        withdrawn["structuredContent"]["error"]["code"], "cancelled",
+        "{withdrawn}"
+    );
+    assert_eq!(controller.live.touched(), touched, "it was worked on");
+
+    // The person's yes stands for what the agent does from then on.
+    let acted = client.modern(7, "act", act, None).await;
+    assert_eq!(acted["structuredContent"]["type"], "acted", "{acted}");
+    controller.end().await;
+}
+
+#[tokio::test]
+async fn under_2026_07_28_a_call_made_again_records_its_answers_once() {
+    let controller = WatchedController::start();
+    let standing = controller.standing();
+    let mut client = QuestionedClient::connect(controller.path.clone(), &standing);
+    let told = json!({"live_desktop": "always", "needed": ["accounts"]});
+
+    let asked = client.modern(1, "permission", told.clone(), None).await;
+    let kept = waldo_settings::StandingPermissions::in_directory(&standing);
+    let live_desktop = waldo_settings::Permission::LiveDesktop;
+    assert!(kept.is_given(live_desktop).unwrap());
+    kept.take_back(live_desktop).unwrap();
+    let accept = json!({"accounts": {"action": "accept"}});
+    let given = client
+        .modern(2, "permission", told, Some((&asked, accept)))
+        .await;
+    assert_eq!(
+        given["structuredContent"],
+        json!({
+            "type": "permission",
+            "live_desktop": "ask",
+            "accounts": "once",
+            "outcome": "permitted"
+        })
+    );
+    assert!(!kept.is_given(live_desktop).unwrap());
+    controller.end().await;
+}
+
+#[tokio::test]
+async fn a_no_is_still_told_where_the_app_then_fails_to_ask_for_the_rest() {
+    let controller = WatchedController::start();
+    let mut client = QuestionedClient::open(controller.path.clone(), &controller.standing()).await;
+    client.call(2, "query", query_live()).await;
+    let (question, _) = client.question().await;
+    client.reply(question, json!({"action": "decline"})).await;
+    client.next().await;
+
+    let both = json!({"needed": ["live_desktop", "accounts"]});
+    client.call(3, "permission", both).await;
+    let (question, asked) = client.question().await;
+    assert_eq!(offered_for_good(&asked), ["always_accounts"]);
+    client
+        .send(json!({"jsonrpc":"2.0","id":question,"error":{"code":-32601,"message":"no"}}))
+        .await;
+    assert_eq!(
+        client.next().await["result"]["structuredContent"],
+        json!({
+            "type": "permission",
+            "live_desktop": "declined",
+            "accounts": "ask",
+            "outcome": "ask_in_conversation"
+        })
+    );
     controller.end().await;
 }

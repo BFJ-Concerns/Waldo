@@ -62,7 +62,7 @@ pub(crate) fn report(
     }
     report.push_str(match change {
         Some((_, Rule::Ask)) => {
-            "An agent you have already told yes for this once can go on until its session ends. Tell it to stop, or end its session, if you want it to.\n"
+            "An agent you have already told yes for this once can go on until you quit the app it runs in. Tell it to stop, or quit that app, if you want it to.\n"
         }
         Some((_, Rule::Always)) => "",
         None => {
