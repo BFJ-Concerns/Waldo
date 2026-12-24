@@ -209,13 +209,14 @@ agent needs it.
   `WALDO_MODEL_IMAGE_MAX_EDGE` leaves Waldo unscaled. Waldo never enlarges a
   picture, so where a small unscaled region is still unclear the agent reads
   the text through accessibility or uses the application's own zoom.
-- **Pictures saved to a file.** Some clients save a larger picture to a file
-  that the model has to open, as the Antigravity CLI does with one over
-  10,240 bytes. The rest of the result stands, receipts included. The agent
-  observes a region where it knows which part matters, and opens the file
-  where it does not, or where the region's picture was saved too. It goes by
-  whether it can see the picture: the Antigravity CLI's
-  `[Resource offloaded to file://` line can accompany one it was shown.
+- **Pictures saved to a file.** Some clients save a picture they do not show
+  to a file that the model has to open. With Waldo's Antigravity CLI plugin
+  that is left only for a picture that would need more than nine parts. The
+  rest of the result stands, receipts included. The agent observes a region
+  where it knows which part matters, and opens the file where it does not,
+  or where the region's picture was saved too. It goes by whether it can see
+  the picture: the CLI's `[Resource offloaded to file://` line accompanies
+  every image, so one the agent was shown needs no file opened.
 - **Working within a region.** An Act's result shows the source of the
   observation it cited, so a batch citing a region returns a picture of that
   region, which can ground the next. The region holds every point the actions
@@ -225,6 +226,7 @@ agent needs it.
   observes the whole output again when the work moves or the expected effect
   does not appear. A closing `capture` action changes the source without a
   separate Observe.
+
 ## Accessibility elements
 
 - **Accessibility elements.** An observation taken with
