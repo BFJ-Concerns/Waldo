@@ -113,10 +113,10 @@ pub(crate) fn note_permission_limitation(result: &mut Value, limitation: &str) {
     result["content"][0]["text"] = json!(result["structuredContent"].to_string());
 }
 
-/// Adds to a result what became of Acts cancelled before it, which it has
-/// nothing else to do with.
-pub(crate) fn note_cancelled_acts(result: &mut Value, reports: Vec<Value>) {
-    result["structuredContent"]["cancelled_acts"] = Value::Array(reports);
+/// Adds to a result, as `field`, what became of calls cancelled before it,
+/// which it has nothing else to do with.
+pub(crate) fn note_cancelled(result: &mut Value, field: &str, reports: Vec<Value>) {
+    result["structuredContent"][field] = Value::Array(reports);
     result["content"][0]["text"] = json!(result["structuredContent"].to_string());
 }
 

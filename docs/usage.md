@@ -247,8 +247,10 @@ runs in its turn. `notifications/cancelled` naming a running `act`
 stops its batch as `stop` does, releasing the server's driving lease, and
 that `act` is never answered. The next tool result says what became of it
 instead, once, in `cancelled_acts`: a list with a `message` for each such
-`act`, and with its `receipts`, the `error` it was refused with and the
-`cleanup_limitation` of the stop where there are any. One naming an `act`
+`act`, and with its `receipts`, the `error` it was refused with, its
+`previous_lease_limitation` and the `cleanup_limitation` of the stop where
+there are any. A cancelled `stop` that had been sent takes effect all the same
+and is told of in the same way, in `cancelled_stops`. One naming an `act`
 still waiting its turn withdraws it unsent, and the running one carries on. A cancelled `observe`
 or `query` is not answered either, and a private desktop started for it is
 ended, or left to its idle timeout where the controller will not end it.
@@ -948,7 +950,8 @@ closes, whose private desktop ends without `waldo end-desktop`, or that
 the controller's shutdown ends has no reply to carry the report, and the
 controller writes it to its log instead
 (`journalctl --user -u waldod`). So it does where the client of a Stop, a
-handover or `waldo end-desktop` has gone before the reply could be written.
+handover or `waldo end-desktop`, or of an `act` whose result carries such a
+report, has gone before the reply could be written.
 Where the desktop is still served, the next `act` on that desktop to
 return a result carries the report too, once, as
 `previous_lease_limitation`, whoever sends it. That batch did not fail for

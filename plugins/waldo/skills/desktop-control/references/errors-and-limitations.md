@@ -191,7 +191,8 @@ Then Observe, and plan from what the desktop shows now: the operator may have
 changed it since. Input that may have gone in is not sent again on a guess.
 The next Act takes the desktop again by itself.
 
-An interruption that comes while no Act is running releases nothing. If you
+An interruption that comes while neither an Act nor a Stop is running releases
+nothing. If you
 were driving a desktop then, you still are: Stop to hand it back.
 
 ## An application that has stopped answering
