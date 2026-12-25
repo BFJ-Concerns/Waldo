@@ -1223,8 +1223,8 @@ field's text to read, and Waldo must be able to tell that the field is under the
 click, for which it has to know where the window is. Niri says that of a
 floating window, and a tiled window as large as its output leaves no doubt. Any
 other tiled window Waldo looks for in a picture of the output, by what surrounds
-it: a focus ring, a border or a gap, of one plain colour on every side. It does
-not find a window that has a wallpaper or most gradients straight round it, that
+it: a focus ring, a border or a gap, of one plain colour on every side, past any
+thin outline the application draws round its own window. It does not find a window that has a wallpaper or most gradients straight round it, that
 touches another of the same colour, or that lies partly outside the output. Nor
 does it find one that reaches the edge of the output and shows only one of its
 sides, as a window of full height in a layout without gaps, since a line inside
