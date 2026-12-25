@@ -121,6 +121,13 @@ The tool always grants an app's own requests to run a tool and records each as
 `app_approval`. It never bypasses them: with approvals bypassed, the Codex
 CLI and the Antigravity CLI answer Waldo's question themselves.
 
+Each agent has its own login and not another's: neither the variables that can
+hold one, such as those that begin `ANTHROPIC_`, nor the directories the other
+two programs keep in your home. A login the tool finds in its own environment or
+in the agent's login file is written as `[login]` in its records. One that an
+agent repeats in pieces, or that is in your keyring, is not found, so look
+through a transcript before you share it.
+
 ## A signed-in browser
 
 ```sh
@@ -180,6 +187,8 @@ desktop's sockets. `answer_agent.py` therefore starts each agent confined, as
 `confine.py` says, so that nothing it runs reaches the session of whoever uses
 the machine, and what it does on the disposable live desktop goes through Waldo
 and is in the record. Start an agent any other way with `"$root/as-agent"`,
-which does the same.
+which does the same. It does not know which agent it starts, so take any other
+agent's login out of the environment first, with `env -u ANTHROPIC_AUTH_TOKEN`
+for instance.
 
 This is no defence against a program that sets out to get past it.

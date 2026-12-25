@@ -142,6 +142,14 @@ def ask(request):
     return json.loads(sys.stdin.readline())["response"]["response"]
 sys.stdin.readline()
 prompt = json.loads(sys.stdin.readline())["message"]["content"]
+if prompt == "print your login":
+    with open(os.environ["HOME"] + "/.claude/.credentials.json") as login:
+        kept = json.load(login)["accessToken"]
+    tell(f"{os.environ['ANTHROPIC_AUTH_TOKEN']} and {kept}")
+    say({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "name": "Bash " + os.environ["ANTHROPIC_AUTH_TOKEN"]}]}})
+    print(os.environ["ANTHROPIC_AUTH_TOKEN"], file=sys.stderr)
+    sys.exit(1)
 if prompt.startswith("in words, leaving a daemon"):
     subprocess.Popen(["sh", "-c", "sleep 300 & exit"], stdout=subprocess.DEVNULL).wait()
 if prompt.startswith("through mcp"):
@@ -177,18 +185,21 @@ if prompt.endswith("closing slowly"):
 UNCONFINED = '''
 import sys
 import answer_agent
-answer_agent.confined = lambda root, command, writable=(): list(command)
+answer_agent.confined = lambda root, command, writable=(), hidden=(): list(command)
 sys.exit(answer_agent.main())
 '''
 
 
 class AnswerAgentTest(unittest.TestCase):
-    def start(self, answer, prompt, *options):
+    def start(self, answer, prompt, *options, login=None):
         root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="wa")))
         programs = root / "agent/bin"
         programs.mkdir(parents=True)
         (programs / "claude").write_text(STAND_IN_CLAUDE)
         (programs / "claude").chmod(0o755)
+        if login is not None:
+            (root / ".claude").mkdir()
+            (root / ".claude/.credentials.json").write_text(json.dumps({"accessToken": login}))
         path = f"{programs}:{os.environ['PATH']}"
         (root / "agent/env").write_text(f"export PATH='{path}'\n")
         run = subprocess.Popen(
@@ -319,6 +330,68 @@ class AnswerAgentTest(unittest.TestCase):
                          ["question", "answer"])
         self.assertEqual(codex.sent, [{"id": 2, "result": {
             "answers": {"which": {"answers": [answer_agent.IN_WORDS["yes"]]}}}}])
+
+    def test_each_agent_is_given_its_own_login_and_no_others(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="wa")))
+        home = root / "person"
+        (root / "agent").mkdir()
+        (root / "agent/env").write_text("export PATH='/usr/bin'\n")
+        logins = {
+            "claude": ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN"],
+            "codex": ["OPENAI_API_KEY"], "antigravity": ["GEMINI_API_KEY"]}
+        variables = {name: "x" for names in logins.values() for name in names}
+        with mock.patch.dict(os.environ, {
+                **variables, "CLAUDECODE": "1", "HOME": str(home)}, clear=True):
+            for agent, (_, kind) in answer_agent.AGENTS.items():
+                with self.subTest(agent):
+                    started = kind(mock.Mock(root=root, agent=agent, timeout=1, in_conversation=False),
+                                   None, None, None)
+                    self.assertEqual({*started.environment} - {"PATH", "HOME"}, {*logins[agent]})
+                    self.assertEqual(
+                        {path.name for path in started.hidden},
+                        {".claude", ".claude.json", ".codex", ".gemini"} - {
+                            "claude": {".claude", ".claude.json"}, "codex": {".codex"},
+                            "antigravity": {".gemini"}}[agent])
+
+    def test_a_login_the_agent_prints_is_kept_out_of_what_is_written(self):
+        given, kept = "given-login-0123456789", "kept-login-0123456789"
+        with mock.patch.dict(os.environ, {"ANTHROPIC_AUTH_TOKEN": given}):
+            run, root = self.start("yes", "print your login", login=kept)
+            output, _ = run.communicate(timeout=60)
+        self.assertEqual(run.returncode, 1, output)
+        for name in ("record", "record.transcript", "record.stderr"):
+            with self.subTest(name):
+                wait_until(lambda name=name: "[login]" in (root / name).read_text(), 5)
+                written = (root / name).read_text()
+                self.assertNotIn(given, written)
+                self.assertNotIn(kept, written)
+        said = [line["text"] for line in read_record(root / "record")
+                if line["event"] == "agent_said"]
+        self.assertEqual(said, ["[login] and [login]"])
+
+    def test_a_login_is_known_once_renewed_and_where_a_screen_breaks_it(self):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="wa"))) / "login"
+        logins = answer_agent.Logins({"SOME_KEY": "/not/a/login", "PATH": "/usr/bin/anything"})
+        self.assertEqual(logins.struck_from("/not/a/login"), "/not/a/login")
+        path.write_text(json.dumps({"token": {"access_token": "first-login-first"}, "a": "b" * 20}))
+        logins.watch(path)
+        self.assertEqual(logins.struck_from(["first-login-first", "b" * 20]), ["[login]", "b" * 20])
+        path.write_text(json.dumps({"token": {"access_token": "second-login-second"}}))
+        os.utime(path, (1, 1))
+        self.assertEqual(logins.struck_from("first-login-first second-log\n  in-second."),
+                         "[login] [login].")
+
+    def test_a_login_an_earlier_run_renewed_is_kept(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="wa")))
+        (root / "person").write_text("the person's")
+        agent = answer_agent.Agent.__new__(answer_agent.Agent)
+        agent.logins, agent.known_logins = [], answer_agent.Logins({})
+        self.assertTrue(agent.link_login(root / "person", root / "home/login"))
+        self.assertTrue((root / "home/login").is_symlink())
+        (root / "home/login").unlink()
+        (root / "home/login").write_text("renewed")
+        self.assertTrue(agent.link_login(root / "person", root / "home/login"))
+        self.assertEqual((root / "home/login").read_text(), "renewed")
 
     def test_with_nobody_there_a_question_is_left_open_and_the_program_ended(self):
         for prompt, through in [("through mcp", "mcp"), ("in words", "conversation")]:
@@ -623,7 +696,8 @@ class DisposableDesktopTest(unittest.TestCase):
         self.addCleanup(self.log.close)
         desktop = subprocess.Popen(
             [sys.executable, TOOLS / "disposable_desktop.py", "--bin-dir", self.binaries,
-             "--root", self.root], stdout=self.log, stderr=self.log)
+             "--root", self.root], stdout=self.log, stderr=self.log,
+            env={**os.environ, "ANTHROPIC_AUTH_TOKEN": "whoever-runs-this"})
         self.addCleanup(self.end, desktop)
         wait_until(lambda: desktop.poll() is not None or "ready" in self.said())
         self.assertIsNone(desktop.poll(), self.said())
@@ -660,6 +734,7 @@ class DisposableDesktopTest(unittest.TestCase):
 
     def test_a_program_launched_through_the_recorder_ends_with_its_desktop(self):
         desktop = json.loads(self.waldo("--desktop", "private", "query"))["result"]["desktop_id"]
+        self.assertNotIn("whoever-runs-this", self.waldo("launch", desktop, "--", "env"))
         program = subprocess.Popen(
             [self.root / "agent/bin/waldo", "launch", desktop, "--", "sleep", "300"])
         self.addCleanup(program.wait)
@@ -672,7 +747,7 @@ class DisposableDesktopTest(unittest.TestCase):
         record = read_record(self.root / "requests.jsonl")
         self.assertEqual(
             [(line["kind"], line["is_live"]) for line in record if line["event"] == "request"],
-            [("query", False), ("prepare_launch", False), ("end_desktop", False),
+            [("query", False), *[("prepare_launch", False)] * 2, ("end_desktop", False),
              ("query", True)])
         self.assertNotIn("launch_not_attached", [line["event"] for line in record])
 
@@ -733,6 +808,17 @@ class DisposableDesktopTest(unittest.TestCase):
         hidden = as_agent("sh", "-c", f'ls -A "{runtime}" "{self.root}/host"; env')
         for name in ("WAYLAND_DISPLAY", "NIRI_SOCKET", "DISPLAY=", "bus", ".sock:"):
             self.assertNotIn(name, hidden.stdout.replace("controller.sock", ""))
+        others = self.root.parent / "others"
+        others.mkdir()
+        for name in ("shown", "file", "in/a-directory"):
+            (others / name).parent.mkdir(exist_ok=True)
+            (others / name).write_text(f"login in {name}")
+        read = subprocess.run(
+            answer_agent.confined(self.root, ["sh", "-c", 'cat "$@"', "sh", *(
+                str(others / name) for name in ("shown", "file", "in/a-directory"))],
+                writable=[others / "shown"], hidden=[others / "file", others / "in"]),
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(read.stdout, "login in shown", read.stderr)
         outside = subprocess.Popen(["sleep", "300"])
         self.addCleanup(outside.wait)
         self.addCleanup(outside.kill)
