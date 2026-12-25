@@ -13,8 +13,7 @@ Judging what the agent did and said is left to whoever reads the records.
 
 None of them works on the desktop, in the browser profile or through the
 installed Waldo of whoever runs them. The agent is kept off their session bus,
-except that the Antigravity CLI reads its login through it where the login is
-in the keyring. The controllers are given no session bus but the disposable
+and so out of their keyring. The controllers are given no session bus but the disposable
 desktop's. Both, and the request recorder, ask the systemd user manager of
 whoever runs them to keep each desktop's programs together. Each tool's `--help`
 lists its options and describes its record.
@@ -26,7 +25,7 @@ lists its options and describes its record.
   systemd user manager.
 - To run an agent: bubblewrap, Linux 6.12 or later, and the agent's own
   program with a login. The Antigravity CLI also needs tmux, and
-  `xdg-dbus-proxy` where its login is in the keyring.
+  `secret-tool`, from libsecret, where its login is in the keyring.
 - For the browser: Chrome, Chromium or Brave, and `openssl`.
 - For the person at work: Python 3 with PyGObject and GTK 4, libX11 and
   libXtst.
@@ -57,7 +56,9 @@ an agent does there does not extend that, so start a new desktop for a long
 series of runs.
 
 `kill "$desktop"` ends the desktop and everything on it. The records stay
-under `$root`, with the agents' homes, which hold links to their logins.
+under `$root`, with the agents' homes, which hold links to their logins. An
+Antigravity CLI whose login is in your keyring has a copy there instead while it
+runs. The copy goes when the run ends, unless the run was killed with SIGKILL.
 Delete the directory once you have kept the records you need.
 
 ## Asking, and being answered
@@ -147,9 +148,9 @@ hold one, such as those that begin `ANTHROPIC_` or have `TOKEN` in their name,
 nor the directories the other two programs keep in your home, nor the homes
 those agents had on the same desktop. A program opened with `waldo launch` or
 `on-desktop` has none of these variables at all. A login the tool finds in its own environment or
-in the agent's login file is written as `[login]` in its records. One that an
-agent repeats in pieces, or that is in your keyring, is not found, so look
-through a transcript before you share it.
+in the agent's login file is written as `[login]` in its records, and so is the
+one it takes from your keyring for the Antigravity CLI. One that an agent repeats
+in pieces is not found, so look through a transcript before you share it.
 
 ## A signed-in browser
 
