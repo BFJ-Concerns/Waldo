@@ -68,8 +68,8 @@ where it can, a clipboard it had saved.
 | `act` | `observation_id`, ordered [`actions`](#actions), [`verification`](#verification) predicates | A receipt for each action, the application outcome and, when available, a resulting observation |
 | `stop` | Empty object | Cancels the client's batch, withdraws each `act` sent before it that has not begun, answered `cancelled`, and releases its driving lease and any held input on every desktop it drives, and touches no desktop the client does not drive; `released_sessions` lists each driving session it ended with its `desktop_id`, and `cleanup_limitation` says what cleanup could not restore, such as a preserved clipboard |
 
-A fifth tool, `permission`, takes optional `said`, `taken_back` and
-`needed` and returns what stands for both ([Permission](#permission)).
+A fifth tool, `permission`, takes optional `said`, `taken_back`, `told_to_stop`
+and `needed` and returns what stands for both ([Permission](#permission)).
 
 A tool result carries `isError` when the controller or the MCP server refuses
 the request, an `act` ends with a `stop_reason` other than `completed`, a `stop`
@@ -345,7 +345,7 @@ server does not hold, as after a restart, is answered `cancelled`, not
 retryable, and none of the actions in that copy runs. An earlier copy of the
 same `act` may have run. A `query`, `observe` or `permission` call that brings
 such a value is served as a new call. The answer that came with it is ignored,
-and so is any `taken_back` that a `permission` call reports. A yes it reports is
+and so is any `taken_back` or `told_to_stop` that a `permission` call reports. A yes it reports is
 not recorded again: where that yes no longer stands, the person is asked, unless
 they have taken it back since this process started. They are asked too where a
 `query` or `observe`, or what `needed` lists, still lacks a yes. Under the
@@ -425,19 +425,26 @@ it needs them.
 
 | `term` | Means |
 | --- | --- |
-| `once`, or left out | Until this `waldo-mcp` process ends. The client decides when that is: many keep the process until the person quits the app, through more than one session. It is not carried over: once the process has ended, the person is asked again, in a resumed conversation too. Where a yes for good already stands, it changes nothing |
+| `once`, or left out | Until the agent reports that it was told to stop, or this `waldo-mcp` process ends. The client decides when that is: many keep the process until the person quits the app, through more than one session. It is not carried over: once the process has ended, the person is asked again, in a resumed conversation too. Where a yes for good already stands, it changes nothing |
 | `always` | For good, for every agent that uses this configuration home |
 
 `taken_back` lists what the person no longer allows, as in
 `{"taken_back":["live_desktop"]}`. Any yes to it is over at once, a yes for good
-included, which is then gone for every agent, and so is a no. In one call
-`taken_back` is dealt with first, then `said`, then `needed`.
+included, which is then gone for every agent, and so is a no.
 
-It also holds for calls sent before it that still wait, as behind another
-question. They do not have the person asked for what was taken back: a request
+`told_to_stop` lists what the agent was using when the person told it to stop,
+where they did not say that it may no longer use it, as in
+`{"told_to_stop":["live_desktop"]}`. A yes for this once is over, a yes for good
+stands, for this agent as for every other, and so does a no.
+
+In one call these two are dealt with first, then `said`, then `needed`.
+
+Both also hold for calls sent before them that still wait, as behind another
+question. They do not have the person asked for what was ended so: a request
 for the live desktop is refused, and a `permission` call answers `declined`.
 Only a yes given after it lets them go on, such as the person's answer to a
-question that was already on their screen. A request sent after it has the
+question that was already on their screen, or one for good that a stop left
+standing. A request sent after it has the
 person asked as usual.
 
 `needed` lists what the agent's task needs, `live_desktop`, `accounts` or both.

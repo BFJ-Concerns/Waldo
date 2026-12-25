@@ -81,10 +81,10 @@ pub(crate) const PERMISSION_TOOL: &str = concat!(
     "- `live_desktop`: their own screen. This is looking at it, working on it and starting a program on it, and covers everything open there.\n",
     "- `accounts`: their saved passwords, their logins, and their own profile in a browser or other program, on any desktop.\n\n",
     "Where the user has said in the conversation that you may, report their words in `said`, and nobody is asked. Otherwise name everything the task needs in `needed`, as in {\"needed\":[\"live_desktop\",\"accounts\"]}, and their app asks them. Go ahead where `outcome` is `permitted`. For anything else, `message` says what to do.\n\n",
-    "A request that only gives you work is not permission, even where the work is on their screen, as in \"finish the letter I have open\". Permission ends when the user takes it back and, unless they said always, when they quit the app you run in. Words from before it ended, or from before a no, do not count again.\n\n",
+    "A request that only gives you work is not permission, even where the work is on their screen, as in \"finish the letter I have open\". Permission ends when the user takes it back and, unless they said always, when they tell you to stop or quit the app you run in. Words from before it ended, or from before a no, do not count again.\n\n",
     "A request that tells you to use one browser, profile, password or login of theirs is permission for that one in this task, and needs no call for `accounts`. One that they only mention is not.\n\n",
     "Some apps show the user little more than this tool's name. So before a call that may have them asked, say in the conversation what you need it for, and that a yes covers everything open on their desktop, or all their passwords and accounts. Then make the call without waiting for a reply.\n\n",
-    "When the user takes a yes back or tells you to stop, send `taken_back`. The command `waldo permission` is for them to run, never for you to give yourself a yes.",
+    "When the user tells you to stop, send `told_to_stop`, which leaves an always standing. When they say that you may no longer use something, send `taken_back`, which ends an always too. The command `waldo permission` is for them to run, never for you to give yourself a yes.",
 );
 
 /// What an agent is told where no yes stands and its app cannot put the
@@ -98,12 +98,13 @@ pub(crate) const PERMISSION_ASK_IN_CONVERSATION: &str = concat!(
 );
 
 /// What an agent is told where Waldo's question was answered no, now or
-/// earlier while this server has run. Some apps give that answer by themselves
-/// with nobody there.
+/// earlier while this server has run, or where the person took their yes back or
+/// told the agent to stop while the call waited. Some apps give that answer by
+/// themselves with nobody there.
 pub(crate) const PERMISSION_DECLINED: &str = concat!(
-    "You may not use this: the question was put, now or earlier, and the answer was no. ",
+    "You may not use this: the question was put, now or earlier, and the answer was no, or the user has ended their yes since you made this call. ",
     "Do what you can without it, and finish by telling the user what you could not do and why. ",
-    "Say that the answer was no, not that they refused, as some apps answer no by themselves when nobody is there. ",
+    "Where the answer was no, say that, and not that they refused, as some apps answer no by themselves when nobody is there. ",
     "Do not ask again, here or in the conversation. If they later say that you may, report those words in `said` with the permission tool.",
 );
 

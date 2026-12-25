@@ -4123,6 +4123,90 @@ async fn a_no_is_still_told_where_the_app_then_fails_to_ask_for_the_rest() {
     controller.end().await;
 }
 
+/// Telling an agent to stop is about what it is doing. An always was given for
+/// every agent and every session, and only the person's word that agents may no
+/// longer use something ends it.
+#[tokio::test]
+async fn an_always_outlasts_a_stop_and_a_yes_for_once_does_not() {
+    let controller = WatchedController::start();
+    let standing = controller.standing();
+    let mut client = QuestionedClient::open(controller.path.clone(), &standing).await;
+    let stop = json!({"told_to_stop": ["live_desktop", "accounts"]});
+    client
+        .call(2, "permission", told_it_may("live_desktop", "always"))
+        .await;
+    client.next().await;
+    client
+        .call(3, "permission", told_it_may("accounts", "once"))
+        .await;
+    client.next().await;
+    client.call(4, "permission", stop.clone()).await;
+    assert_eq!(
+        client.next().await["result"]["structuredContent"],
+        json!({"type": "permission", "live_desktop": "always", "accounts": "ask"})
+    );
+
+    // This agent, the next session and every other go ahead unasked.
+    let mut next = QuestionedClient::open(controller.path.clone(), &standing).await;
+    for client in [&mut client, &mut next] {
+        client.call(5, "query", query_live()).await;
+        let answer = client.next().await;
+        assert!(served(&answer, "queried"), "{answer}");
+    }
+
+    // Taken back, it is over for all of them.
+    client
+        .call(6, "permission", json!({"taken_back": ["live_desktop"]}))
+        .await;
+    assert_eq!(
+        client.next().await["result"]["structuredContent"]["live_desktop"],
+        "ask"
+    );
+    for client in [&mut client, &mut next] {
+        client.call(7, "query", query_live()).await;
+        let (question, _) = client.question().await;
+        client.reply(question, json!({"action": "decline"})).await;
+        assert!(needs_permission(&client.next().await["result"]));
+    }
+
+    // A no is no yes to be ended: a stop does not have the app ask again.
+    client.call(8, "permission", stop).await;
+    assert_eq!(
+        client.next().await["result"]["structuredContent"]["live_desktop"],
+        "declined"
+    );
+    client.call(9, "query", query_live()).await;
+    assert!(needs_permission(&client.next().await["result"]));
+    controller.end().await;
+}
+
+/// What waits as the person tells the agent to stop goes by that, as it does by
+/// a yes taken back.
+#[tokio::test]
+async fn a_request_waiting_as_the_agent_is_told_to_stop_is_refused_unless_always_stands() {
+    for (term, goes_on) in [("once", false), ("always", true)] {
+        let controller = WatchedController::start();
+        let mut client =
+            QuestionedClient::open(controller.path.clone(), &controller.standing()).await;
+        let mut told = told_it_may("live_desktop", term);
+        told["needed"] = json!(["accounts"]);
+        client.call(2, "permission", told).await;
+        let (question, _) = client.question().await;
+        client
+            .call(3, "permission", json!({"told_to_stop": ["live_desktop"]}))
+            .await;
+        assert_eq!(client.next().await["id"], 3);
+        client.reply(question, json!({"action": "accept"})).await;
+        let answer = client.next().await;
+        assert_eq!(
+            told_what_stands(&answer["result"])["outcome"],
+            if goes_on { "permitted" } else { "declined" },
+            "{answer}"
+        );
+        controller.end().await;
+    }
+}
+
 /// The Codex CLI offers "Always allow" for a question with no field that asks for
 /// it in `_meta`, keeps nothing itself, and says in the reply that the person
 /// picked it.

@@ -32,6 +32,11 @@
 //! A yes for this once lasts as long as this process, which a client starts
 //! for its agent and may keep for more than one session. One given for good is a [`StandingPermissions`]
 //! file, looked for at each request.
+//!
+//! A person who tells an agent to stop wants what it is doing to end, and may
+//! have said always long before. So a stop ends a yes for this once and leaves
+//! one for good, and only their saying that agents may no longer use something
+//! ends that. The two have a field each, `told_to_stop` and `taken_back`.
 
 use std::{
     io,
@@ -51,8 +56,8 @@ use crate::{
     tools::ToolResult,
 };
 
-/// `taken_back` is dealt with first, then `said`, then `needed`. With no field
-/// at all, the call only reports what stands.
+/// `taken_back` and `told_to_stop` are dealt with first, then `said`, then
+/// `needed`. With no field at all, the call only reports what stands.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PermissionRequest {
@@ -64,10 +69,15 @@ pub(crate) struct PermissionRequest {
     /// entry for each thing they said.
     #[serde(default)]
     pub said: Vec<Statement>,
-    /// What the user no longer lets you use. Any yes to it ends at once, an
+    /// What the user says you may no longer use. Any yes to it ends at once, an
     /// always for every agent on this computer, and nobody is asked.
     #[serde(default)]
     pub taken_back: Vec<Subject>,
+    /// What you were using when the user told you to stop, where they did not
+    /// say that you may no longer use it. A yes that is not an always ends, and
+    /// nobody is asked.
+    #[serde(default)]
+    pub told_to_stop: Vec<Subject>,
 }
 
 /// Something the user said in the conversation, and what it does.
@@ -104,8 +114,9 @@ pub(crate) enum Meaning {
     /// They say what to do, and perhaps where, but not that you may, as in
     /// "finish the letter I have open". The user is asked, as with `needed`.
     OnlyGivesWork,
-    /// They said that you may, but it has ended: they said no or stop
-    /// afterwards, or an earlier result showed the yes and it now reads `ask`.
+    /// They said that you may, but it has ended: they said no afterwards, or
+    /// stop where they had not said always, or an earlier result showed the yes
+    /// and it now reads `ask`.
     /// The user is asked, as with `needed`.
     NoLongerHolds,
 }
@@ -114,8 +125,8 @@ pub(crate) enum Meaning {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Term {
-    /// Until the user quits the app you run in. Also for words that do not say
-    /// how long.
+    /// Until the user quits the app you run in or tells you to stop. Also for
+    /// words that do not say how long.
     #[default]
     Once,
     /// For good, because they said so. Tell them that it lets in every agent
@@ -203,9 +214,10 @@ impl ThisSession {
     }
 }
 
-/// How often each permission has been taken back in this session. A call that
-/// was read before the last time goes by that and asks for it no more: only a
-/// yes given since lets it go on.
+/// How often the person has ended each permission in this session, by taking it
+/// back or by telling the agent to stop. A call that was read before the last
+/// time goes by that and asks for it no more: only a yes given since, or one
+/// for good that a stop left standing, lets it go on.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct TakenBack {
     live_desktop: u64,
@@ -491,6 +503,9 @@ impl Permissions {
             for subject in request.taken_back {
                 limitations.extend(self.take_back(subject.into()));
             }
+            for subject in request.told_to_stop {
+                self.stop(subject.into());
+            }
         }
         let mut taken_back = self.taken_back();
         for statement in request.said {
@@ -572,6 +587,16 @@ impl Permissions {
                 "The user's always could not be taken back, and still stands for every agent: {error}. Act as though it were taken back, and tell the user."
             )
         })
+    }
+
+    /// Records that the person has told the agent to stop using this. A yes for
+    /// this once is over. One for good stands, and so does a no.
+    fn stop(&self, permission: Permission) {
+        let mut session = self.this_session();
+        if *session.said(permission) == Said::Yes {
+            *session.said(permission) = Said::Nothing;
+        }
+        *session.taken_back.times(permission) += 1;
     }
 
     /// Records a yes, and says what of it could not be kept.

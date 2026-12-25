@@ -106,7 +106,11 @@ live desktop's profile, capabilities, outputs and keyboard layout.
   put the question and goes by its answer, and where the client cannot put it,
   the agent asks in its conversation. The
   question has no required field, and for the Codex CLI no field at all, because
-  with approvals bypassed that is all it accepts by itself. An answer is
+  with approvals bypassed that is all it accepts by itself. How a person picks an
+  always in the app's own prompt differs for each, and `Form` in `question.rs`
+  says how. An always lasts until the person says that agents may no longer use
+  the thing: telling an agent to stop ends a yes for once and leaves an always.
+  An answer is
   recorded as its line is read, before the call that asked for it goes on, save
   a yes that comes after a Stop has withdrawn that call. The controller and the
   `waldo` CLI ask nothing. `waldo-settings` keeps the permissions given for
