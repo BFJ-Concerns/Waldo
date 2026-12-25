@@ -16,6 +16,9 @@ use waldo_protocol::{
     ObservationId, OutputId, OutputTransform, SourceSelector, WindowId,
 };
 
+#[cfg(feature = "test-batch")]
+pub mod test_batch;
+
 const MAX_RETAINED_OBSERVATIONS: usize = 256;
 /// How many of each connection's newest retained observations keep their
 /// frame's pixels, whatever other connections observe.
@@ -1267,15 +1270,29 @@ impl Controller {
 mod tests {
     use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
-    use waldo_protocol::{ConnectionId, DesktopId, DesktopKind};
+    use waldo_protocol::{ConnectionId, DesktopId};
 
     use super::{
-        BackendCleanup, Controller, DesktopCodes, DesktopSlot, FramePixels, LeaseEnding,
+        BackendCleanup, Controller, DesktopCodes, ExecutionAuthority, FramePixels, LeaseEnding,
         LeaseError, MAX_RETAINED_OBSERVATIONS, OBSERVATIONS_WITH_PIXELS, ObservationGrounding,
         SessionCleanup,
     };
 
     const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+    fn controller() -> Controller {
+        Controller::new(IDLE_TIMEOUT)
+    }
+
+    /// Asks for a batch, as every test here that needs one does.
+    fn begin(
+        controller: &mut Controller,
+        desktop: DesktopId,
+        connection: ConnectionId,
+        now: Duration,
+    ) -> Result<ExecutionAuthority, LeaseError> {
+        controller.begin_execution(desktop, connection, now)
+    }
 
     fn granted(ending: LeaseEnding) -> SessionCleanup {
         match ending {
@@ -1337,7 +1354,7 @@ mod tests {
     #[test]
     fn desktop_codes_vary_between_controllers() {
         let sequence = || {
-            let mut controller = Controller::new(IDLE_TIMEOUT);
+            let mut controller = controller();
             let owner = controller.connect();
             [
                 controller.live_desktop(),
@@ -1351,32 +1368,28 @@ mod tests {
 
     #[test]
     fn desktops_are_listed_in_opening_order_and_the_first_private_one_is_selected() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let owner = controller.connect();
         let live = controller.live_desktop();
-        // Install a fixture whose opening order disagrees with its code order.
-        let later = (0..DesktopId::CODES)
-            .map(|n| DesktopId::from_index(n).unwrap())
-            .find(|id| *id != live)
-            .unwrap();
-        let first = (0..DesktopId::CODES)
-            .map(|n| DesktopId::from_index(n).unwrap())
-            .find(|id| *id != live && *id > later)
-            .unwrap();
-        controller.desktops.insert(
-            first,
-            DesktopSlot::new(1, DesktopKind::Private, Some(owner)),
-        );
-        controller.desktops.insert(
-            later,
-            DesktopSlot::new(2, DesktopKind::Private, Some(owner)),
-        );
+        // Codes are drawn at random, so leave one free at a time, and have the
+        // desktop opened first take the later code.
+        let mut codes = (0..DesktopId::CODES).filter(|n| DesktopId::from_index(*n) != Some(live));
+        let (earlier_code, later_code) = (codes.next().unwrap(), codes.next().unwrap());
+        let mut open_with_code = |code: u32| {
+            let issued = &mut controller.desktop_codes.issued;
+            issued.fill(u64::MAX);
+            issued[(code / 64) as usize] &= !(1 << (code % 64));
+            controller.open_private_desktop(owner).unwrap()
+        };
+        let first = open_with_code(later_code);
+        let second = open_with_code(earlier_code);
+        assert!(second < first, "the codes agree with the opening order");
         let listed: Vec<_> = controller
             .desktop_states()
             .iter()
             .map(|state| state.id)
             .collect();
-        assert_eq!(listed, [live, first, later]);
+        assert_eq!(listed, [live, first, second]);
         assert_eq!(controller.private_desktop_of(owner), Some(first));
     }
 
@@ -1393,7 +1406,7 @@ mod tests {
 
     #[test]
     fn read_only_connections_coexist_without_a_driving_lease() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let live = controller.live_desktop();
 
         let first = controller.connect();
@@ -1406,7 +1419,7 @@ mod tests {
 
     #[test]
     fn first_mutating_connection_acquires_the_exclusive_lease() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let live = controller.live_desktop();
         let mcp = controller.connect();
         let cli = controller.connect();
@@ -1425,7 +1438,7 @@ mod tests {
 
     #[test]
     fn disconnect_releases_the_driving_lease() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let live = controller.live_desktop();
         let mcp = controller.connect();
         controller
@@ -1439,7 +1452,7 @@ mod tests {
 
     #[test]
     fn reconnecting_the_same_client_does_not_restore_its_lease() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let live = controller.live_desktop();
         let original = controller.connect();
         controller
@@ -1455,7 +1468,7 @@ mod tests {
 
     #[test]
     fn idle_expiry_releases_the_lease_at_the_timeout_boundary() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let live = controller.live_desktop();
         let mcp = controller.connect();
         controller
@@ -1477,12 +1490,10 @@ mod tests {
 
     #[test]
     fn a_long_batch_gets_the_full_idle_timeout_after_finishing() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let live = controller.live_desktop();
         let owner = controller.connect();
-        let authority = controller
-            .begin_execution(live, owner, Duration::ZERO)
-            .unwrap();
+        let authority = begin(&mut controller, live, owner, Duration::ZERO).unwrap();
 
         let finished_at = IDLE_TIMEOUT * 2;
         assert!(controller.begin_idle_cleanup(finished_at).is_none());
@@ -1508,7 +1519,7 @@ mod tests {
 
     #[test]
     fn only_the_owner_can_stop_the_driving_session() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let live = controller.live_desktop();
         let mcp = controller.connect();
         let observer = controller.connect();
@@ -1530,7 +1541,7 @@ mod tests {
 
     #[test]
     fn explicit_handover_transfers_the_lease_to_a_connected_client() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let live = controller.live_desktop();
         let mcp = controller.connect();
         let cli = controller.connect();
@@ -1567,7 +1578,7 @@ mod tests {
 
     #[test]
     fn repeated_actions_refresh_the_existing_session() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let live = controller.live_desktop();
         let mcp = controller.connect();
         let original = controller
@@ -1592,12 +1603,10 @@ mod tests {
 
     #[test]
     fn stop_cancels_the_owners_in_flight_execution() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let live = controller.live_desktop();
         let owner = controller.connect();
-        let authority = controller
-            .begin_execution(live, owner, Duration::ZERO)
-            .unwrap();
+        let authority = begin(&mut controller, live, owner, Duration::ZERO).unwrap();
         let token = authority.cancellation().clone();
 
         stop(&mut controller, owner).unwrap();
@@ -1608,41 +1617,35 @@ mod tests {
 
     #[test]
     fn session_cleanup_retains_exclusion_until_backend_restoration_finishes() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let live = controller.live_desktop();
         let owner = controller.connect();
         let competitor = controller.connect();
-        let authority = controller
-            .begin_execution(live, owner, Duration::ZERO)
-            .unwrap();
+        let authority = begin(&mut controller, live, owner, Duration::ZERO).unwrap();
 
         let cleanup = controller.begin_session_cleanup(live, owner).unwrap();
 
         assert!(authority.cancellation().is_cancelled());
         assert!(matches!(
-            controller.begin_execution(live, competitor, Duration::from_secs(1)),
+            begin(&mut controller, live, competitor, Duration::from_secs(1)),
             Err(LeaseError::ExecutionInProgress | LeaseError::HeldBy(_))
         ));
         controller.finish_execution(owner, Duration::from_secs(1));
         assert!(matches!(
-            controller.begin_execution(live, competitor, Duration::from_secs(1)),
+            begin(&mut controller, live, competitor, Duration::from_secs(1)),
             Err(LeaseError::CleanupInProgress)
         ));
         assert!(matches!(
-            controller.begin_execution(live, owner, Duration::from_secs(1)),
+            begin(&mut controller, live, owner, Duration::from_secs(1)),
             Err(LeaseError::CleanupInProgress)
         ));
         controller.end_lease(cleanup);
-        assert!(
-            controller
-                .begin_execution(live, competitor, Duration::from_secs(1))
-                .is_ok()
-        );
+        assert!(begin(&mut controller, live, competitor, Duration::from_secs(1)).is_ok());
     }
 
     #[test]
     fn stop_is_granted_cleanup_of_the_callers_own_leases_and_no_other() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let live = controller.live_desktop();
         let driver = controller.connect();
         let reader = controller.connect();
@@ -1650,9 +1653,7 @@ mod tests {
         let session = controller
             .acquire_driving_lease(live, driver, Duration::ZERO)
             .unwrap();
-        let batch = controller
-            .begin_execution(private, driver, Duration::ZERO)
-            .unwrap();
+        let batch = begin(&mut controller, private, driver, Duration::ZERO).unwrap();
 
         // A connection that drives nothing has nothing it may restore, and
         // its Stop disturbs neither the lease nor the batch of another.
@@ -1688,7 +1689,7 @@ mod tests {
 
     #[test]
     fn an_undriven_desktop_grants_no_cleanup() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let live = controller.live_desktop();
         let reader = controller.connect();
 
@@ -1706,7 +1707,7 @@ mod tests {
 
     #[test]
     fn idle_expiry_can_be_detected_without_releasing_cleanup_exclusion() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let live = controller.live_desktop();
         let owner = controller.connect();
         let competitor = controller.connect();
@@ -1717,11 +1718,11 @@ mod tests {
         let cleanup = controller.begin_idle_cleanup(IDLE_TIMEOUT).unwrap();
         assert_eq!((cleanup.desktop(), cleanup.owner()), (live, owner));
         assert!(matches!(
-            controller.begin_execution(live, competitor, IDLE_TIMEOUT),
+            begin(&mut controller, live, competitor, IDLE_TIMEOUT),
             Err(LeaseError::CleanupInProgress)
         ));
         assert!(matches!(
-            controller.begin_execution(live, owner, IDLE_TIMEOUT),
+            begin(&mut controller, live, owner, IDLE_TIMEOUT),
             Err(LeaseError::CleanupInProgress)
         ));
         controller.end_lease(cleanup);
@@ -1734,7 +1735,7 @@ mod tests {
 
     #[test]
     fn handover_cannot_authorise_the_target_until_old_session_cleanup_finishes() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let live = controller.live_desktop();
         let owner = controller.connect();
         let target = controller.connect();
@@ -1745,27 +1746,23 @@ mod tests {
         let cleanup = controller.begin_session_cleanup(live, owner).unwrap();
 
         assert!(matches!(
-            controller.begin_execution(live, owner, Duration::from_secs(1)),
+            begin(&mut controller, live, owner, Duration::from_secs(1)),
             Err(LeaseError::CleanupInProgress)
         ));
         assert!(matches!(
-            controller.begin_execution(live, target, Duration::from_secs(1)),
+            begin(&mut controller, live, target, Duration::from_secs(1)),
             Err(LeaseError::CleanupInProgress)
         ));
 
         controller
             .handover(cleanup, target, Duration::from_secs(1))
             .unwrap();
-        assert!(
-            controller
-                .begin_execution(live, target, Duration::from_secs(1))
-                .is_ok()
-        );
+        assert!(begin(&mut controller, live, target, Duration::from_secs(1)).is_ok());
     }
 
     #[test]
     fn abandoned_cleanup_lets_the_retained_lease_execute_and_expire() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let live = controller.live_desktop();
         let owner = controller.connect();
         let other = controller.connect();
@@ -1775,51 +1772,39 @@ mod tests {
         let cleanup = controller.begin_session_cleanup(live, owner).unwrap();
         assert!(!controller.idle_lease_expired(live, IDLE_TIMEOUT));
         assert!(matches!(
-            controller.begin_execution(live, other, Duration::ZERO),
+            begin(&mut controller, live, other, Duration::ZERO),
             Err(LeaseError::CleanupInProgress)
         ));
 
         controller.abandon_session_cleanup(cleanup);
         assert!(controller.idle_lease_expired(live, IDLE_TIMEOUT));
-        assert!(
-            controller
-                .begin_execution(live, owner, Duration::ZERO)
-                .is_ok()
-        );
+        assert!(begin(&mut controller, live, owner, Duration::ZERO).is_ok());
     }
 
     #[test]
     fn cancelled_execution_must_quiesce_before_another_batch_begins() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let live = controller.live_desktop();
         let owner = controller.connect();
         let next = controller.connect();
-        controller
-            .begin_execution(live, owner, Duration::ZERO)
-            .unwrap();
+        begin(&mut controller, live, owner, Duration::ZERO).unwrap();
         stop(&mut controller, owner).unwrap();
 
         assert!(matches!(
-            controller.begin_execution(live, next, Duration::from_secs(1)),
+            begin(&mut controller, live, next, Duration::from_secs(1)),
             Err(LeaseError::ExecutionInProgress)
         ));
 
         controller.finish_execution(owner, Duration::from_secs(1));
-        assert!(
-            controller
-                .begin_execution(live, next, Duration::from_secs(2))
-                .is_ok()
-        );
+        assert!(begin(&mut controller, live, next, Duration::from_secs(2)).is_ok());
     }
 
     #[test]
     fn termination_cancels_execution_and_forgets_all_connections() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let live = controller.live_desktop();
         let owner = controller.connect();
-        let authority = controller
-            .begin_execution(live, owner, Duration::ZERO)
-            .unwrap();
+        let authority = begin(&mut controller, live, owner, Duration::ZERO).unwrap();
         let token = authority.cancellation().clone();
 
         controller.terminate();
@@ -1831,27 +1816,23 @@ mod tests {
 
     #[test]
     fn a_second_batch_cannot_interleave_with_the_first() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let live = controller.live_desktop();
         let owner = controller.connect();
-        controller
-            .begin_execution(live, owner, Duration::ZERO)
-            .unwrap();
+        begin(&mut controller, live, owner, Duration::ZERO).unwrap();
 
         assert!(matches!(
-            controller.begin_execution(live, owner, Duration::from_secs(1)),
+            begin(&mut controller, live, owner, Duration::from_secs(1)),
             Err(LeaseError::ExecutionInProgress)
         ));
     }
 
     #[test]
     fn failed_validation_rolls_back_only_a_newly_acquired_lease() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let live = controller.live_desktop();
         let owner = controller.connect();
-        let authority = controller
-            .begin_execution(live, owner, Duration::ZERO)
-            .unwrap();
+        let authority = begin(&mut controller, live, owner, Duration::ZERO).unwrap();
         assert!(authority.acquired_lease());
 
         controller.abort_execution(owner, authority.acquired_lease(), Duration::ZERO);
@@ -1864,9 +1845,7 @@ mod tests {
         controller
             .acquire_driving_lease(live, owner, Duration::from_secs(1))
             .unwrap();
-        let authority = controller
-            .begin_execution(live, owner, Duration::from_secs(2))
-            .unwrap();
+        let authority = begin(&mut controller, live, owner, Duration::from_secs(2)).unwrap();
         assert!(!authority.acquired_lease());
         let aborted_at = Duration::from_secs(3);
         controller.abort_execution(owner, authority.acquired_lease(), aborted_at);
@@ -1881,7 +1860,7 @@ mod tests {
 
     #[test]
     fn disconnected_clients_cannot_mutate_or_stop() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let live = controller.live_desktop();
         let missing = ConnectionId::new(99);
 
@@ -1901,7 +1880,7 @@ mod tests {
 
     #[test]
     fn handover_requires_an_owner_an_active_lease_and_a_connected_target() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let live = controller.live_desktop();
         let mcp = controller.connect();
         let cli = controller.connect();
@@ -1926,16 +1905,12 @@ mod tests {
         // The refused handover abandoned its cleanup: the old session keeps
         // the lease and can drive again.
         assert_eq!(controller.driving_session(live), Some(session));
-        assert!(
-            controller
-                .begin_execution(live, mcp, Duration::ZERO)
-                .is_ok()
-        );
+        assert!(begin(&mut controller, live, mcp, Duration::ZERO).is_ok());
     }
 
     #[test]
     fn each_desktop_admits_one_driver_and_the_leases_do_not_interact() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let live = controller.live_desktop();
         let first = controller.connect();
         let second = controller.connect();
@@ -1960,7 +1935,7 @@ mod tests {
 
     #[test]
     fn a_private_desktop_outlives_its_owner_and_keeps_no_lease_for_it() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let owner = controller.connect();
         let private = controller.open_private_desktop(owner).unwrap();
         controller
@@ -1983,7 +1958,7 @@ mod tests {
 
     #[test]
     fn closing_a_private_desktop_ends_its_batch_and_its_grounding() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let live = controller.live_desktop();
         let owner = controller.connect();
         let private = controller.open_private_desktop(owner).unwrap();
@@ -1993,9 +1968,7 @@ mod tests {
         let kept = controller
             .record_observation(owner, live, grounding("DP-1"))
             .unwrap();
-        let authority = controller
-            .begin_execution(private, owner, Duration::ZERO)
-            .unwrap();
+        let authority = begin(&mut controller, private, owner, Duration::ZERO).unwrap();
         assert_eq!(
             controller.observation_desktop(owner, observed),
             Some(private)
@@ -2019,13 +1992,11 @@ mod tests {
 
     #[test]
     fn a_stop_overlapping_a_batch_refused_in_validation_leaves_the_desktop_drivable() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let live = controller.live_desktop();
         let driver = controller.connect();
         let next = controller.connect();
-        let authority = controller
-            .begin_execution(live, driver, Duration::ZERO)
-            .unwrap();
+        let authority = begin(&mut controller, live, driver, Duration::ZERO).unwrap();
         assert!(authority.acquired_lease());
 
         // Stop begins while the batch is still validating its grounding,
@@ -2037,16 +2008,12 @@ mod tests {
         assert_eq!(controller.driving_session(live), Some(authority.session()));
         controller.end_lease(ending);
         assert_eq!(controller.driving_session(live), None);
-        assert!(
-            controller
-                .begin_execution(live, next, Duration::ZERO)
-                .is_ok()
-        );
+        assert!(begin(&mut controller, live, next, Duration::ZERO).is_ok());
     }
 
     #[test]
     fn a_lease_has_one_ending_and_any_other_waits_for_it() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let live = controller.live_desktop();
         let driver = controller.connect();
         let later = controller.connect();
@@ -2093,7 +2060,7 @@ mod tests {
 
     #[test]
     fn the_end_of_a_desktop_refuses_a_batch_that_resolved_it_earlier() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let owner = controller.connect();
         let private = controller.open_private_desktop(owner).unwrap();
 
@@ -2101,9 +2068,7 @@ mod tests {
         // controller only afterwards.
         assert!(controller.begin_desktop_end(private).unwrap().is_none());
         assert_eq!(
-            controller
-                .begin_execution(private, owner, Duration::ZERO)
-                .unwrap_err(),
+            begin(&mut controller, private, owner, Duration::ZERO).unwrap_err(),
             LeaseError::UnknownDesktop(private)
         );
         assert_eq!(
@@ -2132,13 +2097,11 @@ mod tests {
 
     #[test]
     fn the_end_of_a_driven_desktop_ends_its_lease_first() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let owner = controller.connect();
         let target = controller.connect();
         let private = controller.open_private_desktop(owner).unwrap();
-        let authority = controller
-            .begin_execution(private, owner, Duration::ZERO)
-            .unwrap();
+        let authority = begin(&mut controller, private, owner, Duration::ZERO).unwrap();
 
         let ending = granted(controller.begin_desktop_end(private).unwrap().unwrap());
         assert!(authority.cancellation().is_cancelled());
@@ -2195,7 +2158,7 @@ mod tests {
     /// is as much the agent's to hear as that of the first.
     #[test]
     fn a_retained_lease_reports_each_failure_of_the_same_backend() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let live = controller.live_desktop();
         let owner = controller.connect();
         controller
@@ -2243,7 +2206,7 @@ mod tests {
 
     #[test]
     fn what_a_lapsed_lease_left_is_told_once_and_on_its_own_desktop() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let live = controller.live_desktop();
         let owner = controller.connect();
         let private = controller.open_private_desktop(owner).unwrap();
@@ -2283,7 +2246,7 @@ mod tests {
 
     #[test]
     fn an_observation_finished_after_its_desktop_ended_is_not_recorded() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let owner = controller.connect();
         let private = controller.open_private_desktop(owner).unwrap();
 
@@ -2302,14 +2265,12 @@ mod tests {
 
     #[test]
     fn shutdown_cancels_every_batch_and_starts_no_driving() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let live = controller.live_desktop();
         let driver = controller.connect();
         let latecomer = controller.connect();
         let private = controller.open_private_desktop(latecomer).unwrap();
-        let authority = controller
-            .begin_execution(live, driver, Duration::ZERO)
-            .unwrap();
+        let authority = begin(&mut controller, live, driver, Duration::ZERO).unwrap();
 
         controller.begin_shutdown();
 
@@ -2328,7 +2289,7 @@ mod tests {
 
     #[test]
     fn observation_identifiers_are_unique_within_the_controller_session() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let live = controller.live_desktop();
         let owner = controller.connect();
 
@@ -2354,7 +2315,7 @@ mod tests {
 
     #[test]
     fn another_connection_cannot_authorise_actions_from_a_guessed_observation_id() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let live = controller.live_desktop();
         let observer = controller.connect();
         let other = controller.connect();
@@ -2371,7 +2332,7 @@ mod tests {
 
     #[test]
     fn observation_ledger_evicts_oldest_grounding_at_its_fixed_bound() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let live = controller.live_desktop();
         let owner = controller.connect();
         let oldest = controller
@@ -2389,7 +2350,7 @@ mod tests {
 
     #[test]
     fn only_the_newest_observations_keep_their_pixels() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let live = controller.live_desktop();
         let owner = controller.connect();
         let observations: Vec<_> = (0..=OBSERVATIONS_WITH_PIXELS)
@@ -2417,7 +2378,7 @@ mod tests {
 
     #[test]
     fn each_connection_keeps_the_pixels_of_its_own_newest_observations() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let live = controller.live_desktop();
         let (first, second) = (controller.connect(), controller.connect());
         let private = controller.open_private_desktop(second).unwrap();
@@ -2441,7 +2402,7 @@ mod tests {
 
     #[test]
     fn a_gone_connections_observations_lose_their_pixels() {
-        let mut controller = Controller::new(IDLE_TIMEOUT);
+        let mut controller = controller();
         let live = controller.live_desktop();
         let (gone, staying) = (controller.connect(), controller.connect());
         let id = controller

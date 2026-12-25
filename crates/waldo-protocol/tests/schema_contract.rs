@@ -1,22 +1,21 @@
 use waldo_protocol::{
     ActRequest, Action, ClientMessage, ClipboardPreservationId, ClipboardRepresentation,
-    LogicalPoint, LogicalSize, ObservationId, PointerButton, RequestId, ServerMessage, StopResult,
-    WindowId, published_schema,
+    LogicalPoint, LogicalSize, ObservationId, PointerButton, PublishedSchema, RequestId,
+    ServerMessage, StopResult, WindowId, published_schema,
 };
 
 #[test]
 fn action_documents_round_trip_through_the_shared_wire_types() {
     let message = ClientMessage::Act {
         request_id: RequestId::new(7),
-        request: ActRequest {
-            observation_id: ObservationId::new(12),
-            actions: vec![Action::PointerClick {
+        request: ActRequest::new(
+            ObservationId::new(12),
+            vec![Action::PointerClick {
                 position: LogicalPoint { x: 120.5, y: 42.0 },
                 button: PointerButton::Primary,
                 count: 1,
             }],
-            verification: Vec::new(),
-        },
+        ),
     };
 
     let json = serde_json::to_string(&message).unwrap();
@@ -281,6 +280,17 @@ fn published_schema_names_every_top_level_operation() {
     }
     let client = value["client_messages"].to_string();
     assert!(client.contains("Reserved for wire compatibility; unread by the controller"));
+}
+
+/// A program that depends on this crate reads what `waldo schema` prints.
+#[test]
+fn a_published_schema_is_read_back_as_it_was_written() {
+    let schema = published_schema();
+    let printed = serde_json::to_string_pretty(&schema).unwrap();
+    assert_eq!(
+        serde_json::from_str::<PublishedSchema>(&printed).unwrap(),
+        schema
+    );
 }
 
 #[test]

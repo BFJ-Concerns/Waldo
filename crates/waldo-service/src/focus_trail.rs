@@ -588,7 +588,6 @@ impl Sent {
 mod tests {
     use std::cell::{Cell, RefCell};
 
-    use waldo_controller::Controller;
     use waldo_protocol::{Predicate, TextRoutePreference};
 
     use super::*;
@@ -705,20 +704,14 @@ mod tests {
     /// Sends `action` as the next of the batch `trail` follows, or says why
     /// it was refused.
     fn send(trail: &mut FocusTrail, sight: &Shows, action: &Action) -> Result<(), ErrorCode> {
-        let mut controller = Controller::new(Duration::from_secs(30));
-        let connection = controller.connect();
-        let authority = controller
-            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
-            .unwrap();
-        trail
-            .before(action, sight, authority.cancellation())
-            .map_err(|failure| {
-                assert!(matches!(
-                    failure,
-                    ActionExecutionFailure::NotExecuted { .. }
-                ));
-                failure.error().code
-            })?;
+        let token = waldo_controller::test_batch::token();
+        trail.before(action, sight, &token).map_err(|failure| {
+            assert!(matches!(
+                failure,
+                ActionExecutionFailure::NotExecuted { .. }
+            ));
+            failure.error().code
+        })?;
         trail.after(action, &ActionRoute::VirtualKeyboard.into(), None);
         Ok(())
     }

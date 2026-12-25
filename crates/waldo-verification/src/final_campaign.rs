@@ -223,37 +223,39 @@ impl CoherentActTemplate {
     ) -> Result<ActRequest, serde_json::Error> {
         let position = |(x, y)| LogicalPoint { x, y };
         Ok(ActRequest {
-            observation_id: ObservationId::new(observation.id),
-            actions: vec![
-                Action::PointerDrag {
-                    from: position(targets.drag_from),
-                    to: position(targets.drag_to),
-                    button: self.drag_button,
-                    duration_ms: self.drag_duration_ms,
-                },
-                Action::PointerClick {
-                    position: position(targets.entry),
-                    button: self.click_button,
-                    count: self.click_count,
-                },
-                // Leave the pointer here for the rest of the batch so the
-                // compositor and GTK can deliver this position.
-                Action::PointerMoveAbsolute {
-                    position: position(targets.boundary_a),
-                },
-                Action::Text {
-                    text: self.text.clone(),
-                    route: self.text_route,
-                },
-                Action::Wait {
-                    predicate: Predicate::ProcessExited { pid: wait_pid },
-                    timeout_ms: 5000,
-                },
-                Action::Capture {
-                    source: serde_json::from_value(observation.source.clone())?,
-                },
-            ],
             verification: self.verification.clone(),
+            ..ActRequest::new(
+                ObservationId::new(observation.id),
+                vec![
+                    Action::PointerDrag {
+                        from: position(targets.drag_from),
+                        to: position(targets.drag_to),
+                        button: self.drag_button,
+                        duration_ms: self.drag_duration_ms,
+                    },
+                    Action::PointerClick {
+                        position: position(targets.entry),
+                        button: self.click_button,
+                        count: self.click_count,
+                    },
+                    // Leave the pointer here for the rest of the batch so the
+                    // compositor and GTK can deliver this position.
+                    Action::PointerMoveAbsolute {
+                        position: position(targets.boundary_a),
+                    },
+                    Action::Text {
+                        text: self.text.clone(),
+                        route: self.text_route,
+                    },
+                    Action::Wait {
+                        predicate: Predicate::ProcessExited { pid: wait_pid },
+                        timeout_ms: 5000,
+                    },
+                    Action::Capture {
+                        source: serde_json::from_value(observation.source.clone())?,
+                    },
+                ],
+            )
         })
     }
 }

@@ -60,15 +60,12 @@ async fn observation_grounding_reaches_capture_and_fail_closed_target_checks() {
         &mut client,
         &ClientMessage::Observe {
             request_id: RequestId::new(2),
-            request: ObserveRequest {
-                source: SourceSelector::Output {
+            request: ObserveRequest::new(
+                SourceSelector::Output {
                     output_id: OutputId(output.name.clone()),
                 },
-                continue_from: None,
-                include_accessibility: false,
-                accessibility_window: None,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+                Some(DesktopSelector::Live {}),
+            ),
         },
     )
     .await;
@@ -90,11 +87,7 @@ async fn observation_grounding_reaches_capture_and_fail_closed_target_checks() {
     let response = client
         .request(&ClientMessage::Act {
             request_id: RequestId::new(3),
-            request: ActRequest {
-                observation_id,
-                actions: vec![Action::Capture { source }],
-                verification: Vec::new(),
-            },
+            request: ActRequest::new(observation_id, vec![Action::Capture { source }]),
         })
         .await
         .unwrap();
@@ -124,14 +117,13 @@ async fn observation_grounding_reaches_capture_and_fail_closed_target_checks() {
     let response = client
         .request(&ClientMessage::Act {
             request_id: RequestId::new(4),
-            request: ActRequest {
-                observation_id: resulting_observation.id,
-                actions: vec![Action::Window {
+            request: ActRequest::new(
+                resulting_observation.id,
+                vec![Action::Window {
                     window_id: WindowId(u64::MAX.to_string()),
                     operation: WindowOperation::Focus {},
                 }],
-                verification: Vec::new(),
-            },
+            ),
         })
         .await
         .unwrap();

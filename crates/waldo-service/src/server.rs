@@ -1336,11 +1336,7 @@ mod tests {
             drop(controller);
             let request = ClientMessage::Act {
                 request_id: RequestId::new(1),
-                request: ActRequest {
-                    observation_id,
-                    actions: Vec::new(),
-                    verification: Vec::new(),
-                },
+                request: ActRequest::new(observation_id, Vec::new()),
             };
             (state, driver, desktop, request)
         }
@@ -1355,15 +1351,12 @@ mod tests {
                 cited_act(Some(capturer), "present", gate.clone()).await;
             let observe = ClientMessage::Observe {
                 request_id: RequestId::new(2),
-                request: ObserveRequest {
-                    source: SourceSelector::Output {
+                request: ObserveRequest::new(
+                    SourceSelector::Output {
                         output_id: OutputId("present".into()),
                     },
-                    continue_from: None,
-                    include_accessibility: false,
-                    accessibility_window: None,
-                    desktop: Some(DesktopSelector::Live {}),
-                },
+                    Some(DesktopSelector::Live {}),
+                ),
             };
 
             for (request, is_observe) in [(observe, true), (live_query(), false)] {
@@ -1455,22 +1448,16 @@ mod tests {
             for desktop in [None, Some(DesktopSelector::Private {}), named] {
                 requests.push(ClientMessage::Query {
                     request_id,
-                    request: QueryRequest {
-                        include_windows: false,
-                        desktop,
-                    },
+                    request: QueryRequest::new(desktop),
                 });
                 requests.push(ClientMessage::Observe {
                     request_id,
-                    request: ObserveRequest {
-                        source: SourceSelector::Output {
+                    request: ObserveRequest::new(
+                        SourceSelector::Output {
                             output_id: OutputId("absent".into()),
                         },
-                        continue_from: None,
-                        include_accessibility: false,
-                        accessibility_window: None,
                         desktop,
-                    },
+                    ),
                 });
             }
             requests.push(ClientMessage::PrepareLaunch {
@@ -1485,8 +1472,8 @@ mod tests {
                 requests.push(ClientMessage::Handover {
                     request_id,
                     request: HandoverRequest {
-                        target: ConnectionId::new(99),
                         desktop,
+                        ..HandoverRequest::new(ConnectionId::new(99))
                     },
                 });
             }
@@ -1580,10 +1567,7 @@ mod tests {
         fn live_query() -> ClientMessage {
             ClientMessage::Query {
                 request_id: RequestId::new(3),
-                request: QueryRequest {
-                    include_windows: false,
-                    desktop: Some(DesktopSelector::Live {}),
-                },
+                request: QueryRequest::new(Some(DesktopSelector::Live {})),
             }
         }
 
@@ -1697,12 +1681,12 @@ mod tests {
 
         use tokio::sync::oneshot;
         use waldo_action::{ActionExecution, ActionExecutionFailure, ActionExecutor};
-        use waldo_controller::{BackendCleanup, ExecutionToken};
+        use waldo_controller::{BackendCleanup, ExecutionAuthority, ExecutionToken};
         use waldo_niri::UnavailableInspector;
         use waldo_protocol::{
-            Action, BackendCapability, ClientMessage, DesktopSelector, EndDesktopRequest,
-            ErrorCode, HandoverRequest, LaunchEnvironment, ProtocolError, ReleasedSession,
-            RequestId, ServerMessage, StopRequest,
+            Action, BackendCapability, ClientMessage, ConnectionId, DesktopId, DesktopSelector,
+            EndDesktopRequest, ErrorCode, HandoverRequest, LaunchEnvironment, ProtocolError,
+            ReleasedSession, RequestId, ServerMessage, StopRequest,
         };
 
         use super::super::{
@@ -1821,6 +1805,20 @@ mod tests {
             }
         }
 
+        /// Has `owner` begin an Act on `desktop`.
+        async fn begin_act(
+            state: &ServiceState,
+            desktop: DesktopId,
+            owner: ConnectionId,
+        ) -> ExecutionAuthority {
+            state
+                .controller
+                .lock()
+                .await
+                .begin_execution(desktop, owner, state.elapsed())
+                .unwrap()
+        }
+
         async fn assert_pending(mut operation: Pin<&mut impl Future>) {
             poll_fn(|cx| {
                 assert!(
@@ -1883,20 +1881,12 @@ mod tests {
                     .await
                     .unwrap()
                     .id;
-                let act = state
-                    .controller
-                    .lock()
-                    .await
-                    .begin_execution(desktop_id, owner, state.elapsed())
-                    .unwrap();
+                let act = begin_act(&state, desktop_id, owner).await;
 
                 let mut handover = pin!(dispatch(
                     ClientMessage::Handover {
                         request_id: RequestId::new(2),
-                        request: HandoverRequest {
-                            target,
-                            desktop: None
-                        },
+                        request: HandoverRequest::new(target),
                     },
                     &state,
                     owner,
@@ -2015,12 +2005,7 @@ mod tests {
                 .await
                 .unwrap()
                 .id;
-            let act = state
-                .controller
-                .lock()
-                .await
-                .begin_execution(desktop_id, owner, state.elapsed())
-                .unwrap();
+            let act = begin_act(&state, desktop_id, owner).await;
 
             let mut end = pin!(dispatch(
                 ClientMessage::EndDesktop {
@@ -2116,12 +2101,7 @@ mod tests {
                 .select_desktop(Some(DesktopSelector::Private {}), owner)
                 .await
                 .unwrap();
-            let act = state
-                .controller
-                .lock()
-                .await
-                .begin_execution(desktop.id, owner, state.elapsed())
-                .unwrap();
+            let act = begin_act(&state, desktop.id, owner).await;
 
             running.store(false, Ordering::Relaxed);
             let mut sweep = pin!(state.reap_unused_desktops(PRIVATE_DESKTOP_IDLE_TIMEOUT));
@@ -2146,15 +2126,13 @@ mod tests {
                 backends(&releases),
                 Arc::new(NoPrivateDesktops::new("test only")),
             );
-            let (owner, desktop_id, act) = {
+            let (owner, desktop_id) = {
                 let mut controller = state.controller.lock().await;
                 let owner = controller.connect();
                 let desktop_id = controller.live_desktop();
-                let act = controller
-                    .begin_execution(desktop_id, owner, state.elapsed())
-                    .unwrap();
-                (owner, desktop_id, act)
+                (owner, desktop_id)
             };
+            let act = begin_act(&state, desktop_id, owner).await;
             let mut stop = pin!(dispatch(stop_request(), &state, owner, 0, None));
             assert_pending(stop.as_mut()).await;
             assert!(act.cancellation().is_cancelled());
@@ -2172,13 +2150,9 @@ mod tests {
             .await;
             assert_eq!(limitation, None);
             assert_eq!(releases.count.load(Ordering::Relaxed), 1);
-            let mut controller = state.controller.lock().await;
-            assert!(controller.driving_session(desktop_id).is_none());
-            assert!(
-                controller
-                    .begin_execution(desktop_id, owner, state.elapsed())
-                    .is_ok()
-            );
+            let undriven = state.controller.lock().await.driving_session(desktop_id);
+            assert!(undriven.is_none());
+            begin_act(&state, desktop_id, owner).await;
         }
     }
 

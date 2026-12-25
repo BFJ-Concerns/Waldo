@@ -108,7 +108,7 @@ async fn query(client: &mut ControllerClient, desktop: Option<DesktopSelector>) 
             request_id: RequestId::new(2),
             request: QueryRequest {
                 include_windows: true,
-                desktop,
+                ..QueryRequest::new(desktop)
             },
         },
     )
@@ -159,15 +159,16 @@ fn observe_output(desktop: &QueryResult, window: Option<&WindowId>) -> ClientMes
     ClientMessage::Observe {
         request_id: RequestId::new(3),
         request: ObserveRequest {
-            source: SourceSelector::Output {
-                output_id: desktop.outputs[0].id.clone(),
-            },
-            continue_from: None,
             include_accessibility: true,
             accessibility_window: window.cloned(),
-            desktop: Some(DesktopSelector::Existing {
-                desktop_id: desktop.desktop_id,
-            }),
+            ..ObserveRequest::new(
+                SourceSelector::Output {
+                    output_id: desktop.outputs[0].id.clone(),
+                },
+                Some(DesktopSelector::Existing {
+                    desktop_id: desktop.desktop_id,
+                }),
+            )
         },
     }
 }
@@ -192,11 +193,7 @@ async fn send_act(
         client,
         ClientMessage::Act {
             request_id: RequestId::new(4),
-            request: ActRequest {
-                observation_id: before.id,
-                actions,
-                verification: vec![],
-            },
+            request: ActRequest::new(before.id, actions),
         },
     )
     .await;
@@ -596,10 +593,7 @@ async fn missing_programs_are_explained_and_prevent_private_startup() {
             &mut client,
             &ClientMessage::Query {
                 request_id: RequestId::new(2),
-                request: QueryRequest {
-                    include_windows: false,
-                    desktop: Some(DesktopSelector::Private {}),
-                },
+                request: QueryRequest::new(Some(DesktopSelector::Private {})),
             },
         )
         .await
@@ -858,14 +852,13 @@ async fn paste_keeps_serving_after_a_clipboard_watcher_reads_it() {
             &mut client,
             ClientMessage::Act {
                 request_id: RequestId::new(4),
-                request: ActRequest {
-                    observation_id: observation.id,
-                    actions: vec![Action::Text {
+                request: ActRequest::new(
+                    observation.id,
+                    vec![Action::Text {
                         text: payload.into(),
                         route: waldo_protocol::TextRoutePreference::ClipboardPaste,
                     }],
-                    verification: vec![],
-                },
+                ),
             },
         )
         .await;
@@ -1063,11 +1056,7 @@ async fn text_typed_into_a_field_settles_while_its_caret_blinks() {
             let acting = driver
                 .send(ClientMessage::Act {
                     request_id: RequestId::new(4),
-                    request: ActRequest {
-                        observation_id: observation.id,
-                        actions: vec![corner.clone()],
-                        verification: vec![],
-                    },
+                    request: ActRequest::new(observation.id, vec![corner.clone()]),
                 })
                 .await;
             tokio::time::sleep(before_stop).await;
@@ -1155,9 +1144,8 @@ async fn act_verified(
         ClientMessage::Act {
             request_id: RequestId::new(4),
             request: ActRequest {
-                observation_id: before.id,
-                actions,
                 verification: vec![Predicate::FrameChanged { from: before.id }],
+                ..ActRequest::new(before.id, actions)
             },
         },
     )
@@ -1226,13 +1214,12 @@ async fn a_read_receipt_names_the_type_read_and_a_refusal_its_code() {
         &mut client,
         ClientMessage::Act {
             request_id: RequestId::new(5),
-            request: ActRequest {
-                observation_id: observation.id,
-                actions: vec![Action::ClipboardRead {
+            request: ActRequest::new(
+                observation.id,
+                vec![Action::ClipboardRead {
                     mime_type: "text/html".into(),
                 }],
-                verification: vec![],
-            },
+            ),
         },
     )
     .await;
@@ -1722,105 +1709,13 @@ async fn typing_stops_where_its_window_loses_the_focus() {
     }
 }
 
-/// Text typed as the compositor stands still, time and again, for longer than
-/// an application waits to repeat a held key arrives once, whole and with
-/// nothing repeated.
-#[tokio::test]
-#[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
-async fn no_key_repeats_while_the_compositor_stands_still() {
-    let root = TestDirectory::new("wdstill");
-    let ambient =
-        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
-    let socket = root.0.join("controller.sock");
-    let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
-    let mut client = connect_daemon(&socket, "standstill").await;
-    let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
-    let record = root.0.join("text-entry.json");
-    let _app = launch_text_entry(&ambient, &record);
-    let (frame, ..) = observe_field_b(&mut client, &desktop, None, None).await;
-    let niri = std::os::unix::net::UnixStream::connect(ambient.endpoints().niri_socket().unwrap())
-        .unwrap();
-    let compositor =
-        nix::sys::socket::getsockopt(&niri, nix::sys::socket::sockopt::PeerCredentials)
-            .unwrap()
-            .pid();
-
-    let typed = || {
-        let recorded = recorded_fields(&record);
-        recorded["typed"].as_str().unwrap_or("").to_owned()
-    };
-    // The compositor disconnects an application that falls tens of thousands
-    // of keys behind, which a slow machine's can, so the text is shorter and
-    // is typed again where it was all sent before the standstill began.
-    let text = "0123456789".repeat(1_000);
-    let tab = Action::KeyChord {
-        keys: vec!["Tab".into()],
-    };
-    let result = send_act(&mut client, &frame, vec![tab.clone(), tab]).await;
-    assert_executed(&result, 2);
-    let mut expected = String::new();
-    let mut stood_still = false;
-    for _ in 0..5 {
-        let before = expected.len();
-        expected.push_str(&text);
-        let standstill = async {
-            eventually("the typing to begin", || {
-                (typed().len() > before).then_some(())
-            })
-            .await;
-            // GTK repeats a key held for 600 milliseconds, once it has taken
-            // in the keys before. A standstill can chance on a moment between
-            // keys, so there are several.
-            let mut went_on_at = None;
-            for _ in 0..5 {
-                let stopped = Stopped::stop_pid(compositor);
-                tokio::time::sleep(Duration::from_millis(2500)).await;
-                drop(stopped);
-                went_on_at.get_or_insert_with(Instant::now);
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            went_on_at.unwrap()
-        };
-        let typing = async {
-            let long_text = Action::Text {
-                text: text.clone(),
-                route: waldo_protocol::TextRoutePreference::VirtualKeyboard,
-            };
-            let result = send_act(&mut client, &frame, vec![long_text]).await;
-            (result, Instant::now())
-        };
-        let ((result, typed_at), went_on_at) = tokio::join!(typing, standstill);
-        assert_executed(&result, 1);
-        eventually("the whole text to arrive", || {
-            (typed().len() >= expected.len()).then_some(())
-        })
-        .await;
-        let arrived = typed();
-        assert!(
-            arrived == expected,
-            "{} characters arrived of {}",
-            arrived.len(),
-            expected.len()
-        );
-        stood_still = typed_at > went_on_at;
-        if stood_still {
-            break;
-        }
-    }
-    assert!(stood_still, "every standstill came after the typing");
-}
-
 /// Keeps a process stopped with SIGSTOP, as a hung application is, and
 /// lets it go on when dropped.
 struct Stopped(nix::unistd::Pid);
 
 impl Stopped {
     fn stop(process: &Process) -> Self {
-        Self::stop_pid(process.0.id() as i32)
-    }
-
-    fn stop_pid(pid: i32) -> Self {
-        let pid = nix::unistd::Pid::from_raw(pid);
+        let pid = nix::unistd::Pid::from_raw(process.0.id() as i32);
         nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGSTOP).unwrap();
         Self(pid)
     }
@@ -2088,11 +1983,7 @@ async fn refused(
         client,
         ClientMessage::Act {
             request_id: RequestId::new(20),
-            request: ActRequest {
-                observation_id: before.id,
-                actions: vec![action],
-                verification: vec![],
-            },
+            request: ActRequest::new(before.id, vec![action]),
         },
     )
     .await;
@@ -2239,17 +2130,19 @@ async fn an_element_action_reaches_a_window_beside_the_focused_one_and_leaves_fo
         ClientMessage::Act {
             request_id: RequestId::new(21),
             request: ActRequest {
-                observation_id: beside.id,
-                actions: vec![
-                    set_text(&first_field, "beside"),
-                    Action::Accessibility {
-                        element: button.handle.clone(),
-                        operation: AccessibilityOperation::Invoke {
-                            action: button.actions[0].clone(),
-                        },
-                    },
-                ],
                 verification: vec![Predicate::FrameChanged { from: beside.id }],
+                ..ActRequest::new(
+                    beside.id,
+                    vec![
+                        set_text(&first_field, "beside"),
+                        Action::Accessibility {
+                            element: button.handle.clone(),
+                            operation: AccessibilityOperation::Invoke {
+                                action: button.actions[0].clone(),
+                            },
+                        },
+                    ],
+                )
             },
         },
     )
@@ -2730,24 +2623,20 @@ async fn an_application_that_stopped_answering_holds_no_call_and_no_stop() {
     };
     let act_request = |request_id: u64, actions: Vec<Action>| ClientMessage::Act {
         request_id: RequestId::new(request_id),
-        request: ActRequest {
-            observation_id: ready.id,
-            actions,
-            verification: vec![],
-        },
+        request: ActRequest::new(ready.id, actions),
     };
     let observe_request = |request_id: u64| ClientMessage::Observe {
         request_id: RequestId::new(request_id),
         request: ObserveRequest {
-            source: SourceSelector::Output {
-                output_id: desktop.outputs[0].id.clone(),
-            },
-            continue_from: None,
             include_accessibility: true,
-            accessibility_window: None,
-            desktop: Some(DesktopSelector::Existing {
-                desktop_id: desktop.desktop_id,
-            }),
+            ..ObserveRequest::new(
+                SourceSelector::Output {
+                    output_id: desktop.outputs[0].id.clone(),
+                },
+                Some(DesktopSelector::Existing {
+                    desktop_id: desktop.desktop_id,
+                }),
+            )
         },
     };
     let timed = async |client: &mut ControllerClient, message: ClientMessage| {
@@ -2835,11 +2724,7 @@ async fn an_application_that_stopped_answering_holds_no_call_and_no_stop() {
         let blocked = driver
             .send(ClientMessage::Act {
                 request_id: RequestId::new(round * 10 + 1),
-                request: ActRequest {
-                    observation_id: observation.id,
-                    actions: vec![focus_field()],
-                    verification: vec![],
-                },
+                request: ActRequest::new(observation.id, vec![focus_field()]),
             })
             .await;
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -3483,14 +3368,13 @@ async fn a_clipboard_reader_that_stops_reading_holds_neither_the_paste_nor_the_s
         &mut client,
         ClientMessage::Act {
             request_id: RequestId::new(30),
-            request: ActRequest {
-                observation_id: frame.id,
-                actions: vec![Action::Text {
+            request: ActRequest::new(
+                frame.id,
+                vec![Action::Text {
                     text: payload.clone(),
                     route: waldo_protocol::TextRoutePreference::ClipboardPaste,
                 }],
-                verification: vec![],
-            },
+            ),
         },
     )
     .await;

@@ -12,5 +12,8 @@ description = "Grounds Waldo's ordered actions in the observation they were plan
 waldo-controller = { path = "../waldo-controller" }
 waldo-protocol = { path = "../waldo-protocol" }
 
+[dev-dependencies]
+waldo-controller = { path = "../waldo-controller", features = ["test-batch"] }
+
 [lib]
 path = "src/lib.rs"

@@ -147,13 +147,13 @@ impl Served {
             .request(ClientMessage::Observe {
                 request_id: RequestId::new(1),
                 request: ObserveRequest {
-                    source: SourceSelector::Output {
-                        output_id: OutputId("DP-1".into()),
-                    },
-                    continue_from: None,
                     include_accessibility: true,
-                    accessibility_window: None,
-                    desktop: Some(DesktopSelector::Live {}),
+                    ..ObserveRequest::new(
+                        SourceSelector::Output {
+                            output_id: OutputId("DP-1".into()),
+                        },
+                        Some(DesktopSelector::Live {}),
+                    )
                 },
             })
             .await
@@ -220,13 +220,12 @@ async fn a_stop_ends_an_acts_closing_read_of_the_elements() {
         .client
         .send(ClientMessage::Act {
             request_id: RequestId::new(2),
-            request: ActRequest {
-                observation_id: observed.id,
-                actions: vec![Action::KeyChord {
+            request: ActRequest::new(
+                observed.id,
+                vec![Action::KeyChord {
                     keys: vec!["Return".into()],
                 }],
-                verification: vec![],
-            },
+            ),
         })
         .await;
     // The closing observation has asked the application, which is silent.

@@ -35,10 +35,7 @@ async fn empty_clipboard_preservation_returns_through_the_service() {
     let queried = client
         .request(&ClientMessage::Query {
             request_id: RequestId::new(2),
-            request: QueryRequest {
-                include_windows: false,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+            request: QueryRequest::new(Some(DesktopSelector::Live {})),
         })
         .await
         .unwrap();
@@ -55,13 +52,10 @@ async fn empty_clipboard_preservation_returns_through_the_service() {
     let observed = client
         .request(&ClientMessage::Observe {
             request_id: RequestId::new(3),
-            request: ObserveRequest {
-                source: SourceSelector::Output { output_id: output },
-                continue_from: None,
-                include_accessibility: false,
-                accessibility_window: None,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+            request: ObserveRequest::new(
+                SourceSelector::Output { output_id: output },
+                Some(DesktopSelector::Live {}),
+            ),
         })
         .await
         .unwrap();
@@ -73,11 +67,7 @@ async fn empty_clipboard_preservation_returns_through_the_service() {
     let preserved = client
         .request(&ClientMessage::Act {
             request_id: RequestId::new(4),
-            request: ActRequest {
-                observation_id: observation.id,
-                actions: vec![Action::ClipboardPreserve {}],
-                verification: Vec::new(),
-            },
+            request: ActRequest::new(observation.id, vec![Action::ClipboardPreserve {}]),
         })
         .await
         .unwrap();

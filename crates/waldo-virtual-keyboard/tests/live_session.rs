@@ -70,22 +70,14 @@ fn an_active_layout_outside_the_keymap_is_a_distinct_mismatch_report() {
         }),
     )
     .unwrap();
-    let mut controller = waldo_controller::Controller::new(std::time::Duration::from_secs(30));
-    let connection = controller.connect();
-    let authority = controller
-        .begin_execution(
-            controller.live_desktop(),
-            connection,
-            std::time::Duration::ZERO,
-        )
-        .unwrap();
+    let token = waldo_controller::test_batch::token();
     let attempt = || {
         execute_batch(
             &executor,
             &[Action::KeyChord {
                 keys: vec!["shift".into()],
             }],
-            authority.cancellation(),
+            &token,
         )
         .receipts
         .remove(0)
@@ -109,7 +101,7 @@ fn an_active_layout_outside_the_keymap_is_a_distinct_mismatch_report() {
     let changed = executor
         .execute_after_refresh(
             &chord,
-            authority.cancellation(),
+            &token,
             || {
                 layout.store(99, Ordering::Relaxed);
                 Ok(())
@@ -132,9 +124,9 @@ fn an_active_layout_outside_the_keymap_is_a_distinct_mismatch_report() {
     let stopped = executor
         .execute_after_refresh(
             &chord,
-            authority.cancellation(),
+            &token,
             || {
-                authority.cancellation().cancel();
+                token.cancel();
                 Ok(())
             },
             || panic!("a Stop during preparation must prevent the target check"),
@@ -159,22 +151,14 @@ fn live_modifier_cleanup_reports_no_limitation_on_a_healthy_connection() {
         }),
     )
     .unwrap();
-    let mut controller = waldo_controller::Controller::new(std::time::Duration::from_secs(30));
-    let connection = controller.connect();
-    let authority = controller
-        .begin_execution(
-            controller.live_desktop(),
-            connection,
-            std::time::Duration::ZERO,
-        )
-        .unwrap();
+    let token = waldo_controller::test_batch::token();
     executor
         .execute(
             &Action::Key {
                 key: "shift".into(),
                 state: InputState::Pressed,
             },
-            authority.cancellation(),
+            &token,
         )
         .unwrap();
     assert_eq!(executor.release_all(), None);

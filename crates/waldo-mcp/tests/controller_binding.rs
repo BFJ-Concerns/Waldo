@@ -809,46 +809,42 @@ fn act_call() -> Value {
     }})
 }
 
+/// Accepts the server's next connection and completes its handshake.
+async fn accept_connection(
+    listener: &tokio::net::UnixListener,
+    connection: u64,
+) -> tokio::net::UnixStream {
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let hello: waldo_protocol::ClientMessage =
+        waldo_socket::read_message(&mut stream).await.unwrap();
+    waldo_socket::write_message(
+        &mut stream,
+        &waldo_protocol::ServerMessage::Connected {
+            request_id: hello.request_id(),
+            connection_id: waldo_protocol::ConnectionId::new(connection),
+            capabilities: waldo_protocol::Capabilities::unavailable(),
+            live_desktop: None,
+        },
+    )
+    .await
+    .unwrap();
+    stream
+}
+
 #[tokio::test]
 async fn stdio_lost_act_reply_requires_observation_before_replay() {
     let path = test_socket();
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let peer = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let hello: waldo_protocol::ClientMessage =
-            waldo_socket::read_message(&mut stream).await.unwrap();
-        waldo_socket::write_message(
-            &mut stream,
-            &waldo_protocol::ServerMessage::Connected {
-                request_id: hello.request_id(),
-                connection_id: waldo_protocol::ConnectionId::new(1),
-                capabilities: waldo_protocol::Capabilities::unavailable(),
-                live_desktop: None,
-            },
-        )
-        .await
-        .unwrap();
+        let mut stream = accept_connection(&listener, 1).await;
         // Consume the first Act, then lose its reply before accepting a
         // new connection. The second Act must reach that new connection.
         let first = waldo_socket::read_message::<_, waldo_protocol::ClientMessage>(&mut stream)
             .await
             .unwrap();
         drop(stream);
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let hello: waldo_protocol::ClientMessage =
-            waldo_socket::read_message(&mut stream).await.unwrap();
-        waldo_socket::write_message(
-            &mut stream,
-            &waldo_protocol::ServerMessage::Connected {
-                request_id: hello.request_id(),
-                connection_id: waldo_protocol::ConnectionId::new(2),
-                capabilities: waldo_protocol::Capabilities::unavailable(),
-                live_desktop: None,
-            },
-        )
-        .await
-        .unwrap();
+        let mut stream = accept_connection(&listener, 2).await;
         let second = waldo_socket::read_message::<_, waldo_protocol::ClientMessage>(&mut stream)
             .await
             .unwrap();
@@ -1661,6 +1657,80 @@ async fn under_2026_07_28_each_private_request_starts_a_desktop_named_by_its_id_
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }
 
+/// The server names the desktop it stands up for such a request, and the
+/// controller calls a named desktop that ended over for good.
+#[tokio::test]
+async fn under_2026_07_28_a_request_whose_new_desktop_ends_under_it_is_told_to_ask_again() {
+    use waldo_protocol::{ClientMessage, ErrorCode, ServerMessage};
+    let mut controller = ScriptedController::start(|message| {
+        let desktop_id = waldo_protocol::DesktopId::from_index(1).unwrap();
+        Reply::Answer(Box::new(match message {
+            ClientMessage::StartDesktop { request_id } => ServerMessage::DesktopStarted {
+                request_id: *request_id,
+                result: waldo_protocol::StartDesktopResult { desktop_id },
+            },
+            other => ServerMessage::Error {
+                request_id: Some(other.request_id()),
+                error: ProtocolError {
+                    code: ErrorCode::UnknownDesktop,
+                    message: "its compositor stopped running".into(),
+                    retryable: false,
+                },
+            },
+        }))
+    });
+    let (mut writer, server_reader) = tokio::io::duplex(64 * 1024);
+    let (server_writer, reader) = tokio::io::duplex(512 * 1024);
+    let server = McpServer::new(controller.path.clone());
+    let mcp_task = tokio::spawn(async move { server.run(server_reader, server_writer).await });
+    let mut reader = BufReader::new(reader).lines();
+
+    // This controller does not say which desktop is the live one, so one named
+    // needs a yes.
+    let yes = json!({"live_desktop": "once"});
+    send(&mut writer, modern_call(90, "permission", yes)).await;
+    assert_eq!(receive_within(&mut reader).await["id"], 90);
+    let source = json!({"type": "output", "output_id": "DP-1"});
+    let existing = json!({
+        "type": "existing",
+        "desktop_id": waldo_protocol::DesktopId::from_index(1).unwrap()
+    });
+    let calls = [
+        (
+            "query",
+            json!({"include_windows": false, "desktop": {"type": "private"}}),
+            true,
+        ),
+        ("query", json!({"include_windows": false}), true),
+        (
+            "observe",
+            json!({"source": source, "include_accessibility": false, "desktop": {"type": "private"}}),
+            true,
+        ),
+        (
+            "query",
+            json!({"include_windows": false, "desktop": existing}),
+            false,
+        ),
+    ];
+    for (id, (name, arguments, retryable)) in (1..).zip(calls) {
+        send(&mut writer, modern_call(id, name, arguments.clone())).await;
+        let answer = receive_within(&mut reader).await;
+        let error = &answer["result"]["structuredContent"]["error"];
+        assert_eq!(error["code"], "unknown_desktop", "{answer}");
+        assert_eq!(
+            error["retryable"], retryable,
+            "{name} {arguments}: {answer}"
+        );
+    }
+    // Each of the first three is a start, the request and the desktop's end.
+    assert_eq!(controller.received(10).await.len(), 10);
+
+    drop(writer);
+    mcp_task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(controller.path.parent().unwrap());
+}
+
 /// Private desktops whose start waits until the test lets it finish, so a
 /// request can be cancelled while its desktop starts.
 struct HeldDesktops {
@@ -2111,6 +2181,91 @@ async fn an_act_cancelled_while_its_picture_is_encoded_is_stopped_and_never_answ
     let _ = fs::remove_dir_all(controller.path.parent().unwrap());
 }
 
+/// A Stop ends all that its connection drives, so one sent on the connection
+/// that replaced the cancelled Act's would end work the Act had no part in.
+#[tokio::test]
+async fn an_act_cancelled_after_its_connection_was_replaced_stops_nothing_on_the_new_one() {
+    let path = test_socket();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let (record, on_the_new_one) = tokio::sync::watch::channel(Vec::new());
+    let peer = tokio::spawn(async move {
+        let mut stream = accept_connection(&listener, 1).await;
+        let act: waldo_protocol::ClientMessage =
+            waldo_socket::read_message(&mut stream).await.unwrap();
+        let Reply::Answer(acted) = acted_with_a_slow_picture(act.request_id()) else {
+            unreachable!("the act is answered");
+        };
+        waldo_socket::write_message(&mut stream, &*acted)
+            .await
+            .unwrap();
+        drop(stream);
+        let mut stream = accept_connection(&listener, 2).await;
+        while let Ok(request) =
+            waldo_socket::read_message::<_, waldo_protocol::ClientMessage>(&mut stream).await
+        {
+            let Reply::Answer(answer) = scripted_stop_answer(&request) else {
+                unreachable!("every request is answered");
+            };
+            record.send_modify(|requests| requests.push(request));
+            waldo_socket::write_message(&mut stream, &*answer)
+                .await
+                .unwrap();
+        }
+    });
+    let (mut writer, mut reader, mcp_task) = start_test_mcp(path.clone()).await;
+    let query = |id: u64| {
+        json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+            "name":"query","arguments":{"include_windows":false,"desktop":{"type":"private"}}
+        }})
+    };
+
+    send(&mut writer, act_pressing(3, "a")).await;
+    // The Act's picture is still being encoded once a query is answered on
+    // the new connection. One sent before the old one was seen to have
+    // failed goes unanswered with it.
+    let mut id = 100;
+    while on_the_new_one.borrow().is_empty() {
+        id += 1;
+        send(&mut writer, query(id)).await;
+        let answer = receive_within(&mut reader).await;
+        assert_eq!(answer["id"], id, "the act was answered too soon to cancel");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    send(
+        &mut writer,
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3}}),
+    )
+    .await;
+    // The cancellation has been dealt with once a result tells of it.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            id += 1;
+            send(&mut writer, query(id)).await;
+            let answer = receive(&mut reader).await;
+            assert_eq!(answer["id"], id, "the cancelled act was answered");
+            if answer["result"]["structuredContent"]["cancelled_acts"].is_array() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("a result says what became of the act");
+    let requests = on_the_new_one.borrow().clone();
+    assert!(
+        requests
+            .iter()
+            .all(|request| matches!(request, waldo_protocol::ClientMessage::Query { .. })),
+        "{requests:?}"
+    );
+
+    drop(writer);
+    mcp_task.await.unwrap().unwrap();
+    peer.await.unwrap();
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
 #[tokio::test]
 async fn an_observe_cancelled_while_its_picture_is_encoded_leaves_nothing_to_act_on() {
     let mut controller = ScriptedController::start(|message| match message {
@@ -2457,18 +2612,26 @@ async fn a_stop_withdraws_an_act_whose_handshake_is_still_pending() {
     fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
+/// With no yes standing, an Act on an observation the new connection does not
+/// know is refused before it is ready to send; with one, it is sent.
 #[tokio::test]
 async fn an_act_withdrawn_during_a_handshake_that_then_succeeds_is_cancelled_not_stale() {
+    for said in ["ask", "once"] {
+        withdraw_an_act_during_a_handshake(said).await;
+    }
+}
+
+/// Withdraws an Act with a Stop while its connection is being made, `said`
+/// being what the agent reported of permission for the live desktop.
+async fn withdraw_an_act_during_a_handshake(said: &str) {
     let path = test_socket();
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let (mut writer, mut reader, task) = start_test_mcp(path.clone()).await;
-    // With no yes standing, an Act on an observation the new connection does
-    // not know is refused before it is ready to send.
     send(
         &mut writer,
         json!({"jsonrpc":"2.0","id":"back","method":"tools/call","params":{
-            "name":"permission","arguments":{"live_desktop":"ask"}
+            "name":"permission","arguments":{"live_desktop":said}
         }}),
     )
     .await;

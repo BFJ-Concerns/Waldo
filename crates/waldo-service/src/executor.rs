@@ -1149,15 +1149,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let mut controller = waldo_controller::Controller::new(std::time::Duration::from_secs(30));
-        let connection = controller.connect();
-        let authority = controller
-            .begin_execution(
-                controller.live_desktop(),
-                connection,
-                std::time::Duration::ZERO,
-            )
-            .unwrap();
+        let token = waldo_controller::test_batch::token();
         let refusal = ActionExecutionFailure::not_executed(ProtocolError::unsupported_capability(
             "key Insert is absent from active layout",
         ));
@@ -1186,7 +1178,7 @@ mod tests {
                     text: "paste me".into(),
                     route: waldo_protocol::TextRoutePreference::ClipboardPaste,
                 },
-                authority.cancellation(),
+                &token,
             );
             assert_eq!(
                 *observed.lock().unwrap(),
@@ -1225,15 +1217,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let mut controller = waldo_controller::Controller::new(std::time::Duration::from_secs(30));
-        let connection = controller.connect();
-        let authority = controller
-            .begin_execution(
-                controller.live_desktop(),
-                connection,
-                std::time::Duration::ZERO,
-            )
-            .unwrap();
+        let token = waldo_controller::test_batch::token();
         for initial_error in [
             ProtocolError::backend_failure("active layout is outside the keymap", true),
             ProtocolError::unsupported_capability("the compositor's keymap cannot be used"),
@@ -1278,13 +1262,9 @@ mod tests {
                 )
                 .unwrap();
                 let attempt = || {
-                    execute_batch(
-                        &executor,
-                        std::slice::from_ref(&action),
-                        authority.cancellation(),
-                    )
-                    .receipts
-                    .remove(0)
+                    execute_batch(&executor, std::slice::from_ref(&action), &token)
+                        .receipts
+                        .remove(0)
                 };
                 let clipboard = executor.clipboard.as_ref().unwrap();
                 let first = attempt();
@@ -1320,15 +1300,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let mut controller = waldo_controller::Controller::new(std::time::Duration::from_secs(30));
-        let connection = controller.connect();
-        let authority = controller
-            .begin_execution(
-                controller.live_desktop(),
-                connection,
-                std::time::Duration::ZERO,
-            )
-            .unwrap();
+        let token = waldo_controller::test_batch::token();
         let executor = super::DesktopActionExecutor::with_backends(
             waldo_endpoints::DesktopEndpoints::from_process_environment(),
             focused_on("17"),
@@ -1356,7 +1328,7 @@ mod tests {
                 text: "enter me".into(),
                 route,
             },
-            authority.cancellation(),
+            &token,
         );
         let Err(ActionExecutionFailure::Indeterminate { route, error }) = result else {
             panic!("the text or the clipboard may have changed: {result:?}")
@@ -1546,15 +1518,7 @@ mod tests {
         use waldo_protocol::{Action, TextRoutePreference};
 
         let settings = waldo_settings::Settings::from_sources(None, [], None).unwrap();
-        let mut controller = waldo_controller::Controller::new(std::time::Duration::from_secs(30));
-        let connection = controller.connect();
-        let authority = controller
-            .begin_execution(
-                controller.live_desktop(),
-                connection,
-                std::time::Duration::ZERO,
-            )
-            .unwrap();
+        let token = waldo_controller::test_batch::token();
         let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
         let executor = super::DesktopActionExecutor::with_backends(
             waldo_endpoints::DesktopEndpoints::from_process_environment(),
@@ -1580,7 +1544,7 @@ mod tests {
                 text: "temporary".into(),
                 route: TextRoutePreference::ClipboardPaste,
             },
-            authority.cancellation(),
+            &token,
         );
         let Err(ActionExecutionFailure::NotExecuted { error }) = result else {
             panic!("late ownership loss must refuse dispatch: {result:?}");
@@ -1598,15 +1562,7 @@ mod tests {
         use waldo_protocol::{Action, TextRoutePreference};
 
         let settings = waldo_settings::Settings::from_sources(None, [], None).unwrap();
-        let mut controller = waldo_controller::Controller::new(std::time::Duration::from_secs(30));
-        let connection = controller.connect();
-        let authority = controller
-            .begin_execution(
-                controller.live_desktop(),
-                connection,
-                std::time::Duration::ZERO,
-            )
-            .unwrap();
+        let token = waldo_controller::test_batch::token();
         let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
         // How the clipboard refuses a paste whose snapshot another owner
         // has replaced: it published nothing, so there is nothing of
@@ -1639,7 +1595,7 @@ mod tests {
                 text: "temporary".into(),
                 route: TextRoutePreference::ClipboardPaste,
             },
-            authority.cancellation(),
+            &token,
         );
 
         assert_eq!(result.unwrap_err(), refusal);
@@ -1671,11 +1627,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let mut controller = waldo_controller::Controller::new(Duration::from_secs(30));
-        let connection = controller.connect();
-        let authority = controller
-            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
-            .unwrap();
+        let token = waldo_controller::test_batch::token();
         let focus = waldo_protocol::Action::Window {
             window_id: waldo_protocol::WindowId("17".into()),
             operation: waldo_protocol::WindowOperation::Focus {},
@@ -1720,7 +1672,7 @@ mod tests {
                         rechecked.store(true, Ordering::Relaxed);
                         Err(refusal.clone())
                     },
-                    authority.cancellation(),
+                    &token,
                 )
             });
             std::fs::remove_dir_all(directory).unwrap();
@@ -1742,15 +1694,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let mut controller = waldo_controller::Controller::new(std::time::Duration::from_secs(30));
-        let connection = controller.connect();
-        let authority = controller
-            .begin_execution(
-                controller.live_desktop(),
-                connection,
-                std::time::Duration::ZERO,
-            )
-            .unwrap();
+        let token = waldo_controller::test_batch::token();
         use waldo_protocol::{TextRoutePreference, WindowId};
 
         let earlier = WindowId("16".into());
@@ -1794,9 +1738,9 @@ mod tests {
                 route,
             };
             let result = if earlier.is_some() {
-                executor.execute_with_focus(&text, earlier, authority.cancellation())
+                executor.execute_with_focus(&text, earlier, &token)
             } else {
-                executor.execute(&text, authority.cancellation())
+                executor.execute(&text, &token)
             };
 
             let Err(ActionExecutionFailure::NotExecuted { error }) = result else {
@@ -1823,15 +1767,7 @@ mod tests {
         use waldo_protocol::{Action, InputState};
 
         let settings = waldo_settings::Settings::from_sources(None, [], None).unwrap();
-        let mut controller = waldo_controller::Controller::new(std::time::Duration::from_secs(30));
-        let connection = controller.connect();
-        let authority = controller
-            .begin_execution(
-                controller.live_desktop(),
-                connection,
-                std::time::Duration::ZERO,
-            )
-            .unwrap();
+        let token = waldo_controller::test_batch::token();
         let original_window = waldo_protocol::WindowId("17".into());
         for action in [
             Action::Key {
@@ -1865,13 +1801,9 @@ mod tests {
                 .unwrap();
 
                 let result = if grounded {
-                    executor.execute_with_focus(
-                        &action,
-                        Some(&original_window),
-                        authority.cancellation(),
-                    )
+                    executor.execute_with_focus(&action, Some(&original_window), &token)
                 } else {
-                    executor.execute(&action, authority.cancellation())
+                    executor.execute(&action, &token)
                 };
                 let failure = result.unwrap_err();
                 assert_eq!(failure.error().code, ErrorCode::FocusChanged);
@@ -1897,7 +1829,7 @@ mod tests {
     #[test]
     #[ignore = "requires Niri, Xvfb, AT-SPI and a systemd user manager"]
     fn a_paste_replaced_after_publication_sends_no_keys_and_leaves_the_new_owner() {
-        use std::{sync::atomic::AtomicUsize, time::Duration};
+        use std::sync::atomic::AtomicUsize;
         use waldo_action::ActionExecutor;
         use waldo_clipboard::ClipboardExecutor;
         use waldo_private_desktop::{DesktopSpec, PrivateDesktop};
@@ -1914,12 +1846,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let mut controller = waldo_controller::Controller::new(Duration::from_secs(30));
-        let connection = controller.connect();
-        let authority = controller
-            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
-            .unwrap();
-        let cancellation = authority.cancellation();
+        let cancellation = &waldo_controller::test_batch::token();
         let owner = ClipboardExecutor::initialise(endpoints).unwrap();
         owner
             .execute(
@@ -2067,12 +1994,7 @@ mod tests {
         let accessibility = Arc::new(AccessibilityBackend::initialise(endpoints).unwrap());
         let inspector = Arc::new(NiriInspector::new(endpoints.clone()));
         let settings = waldo_settings::Settings::from_sources(None, [], None).unwrap();
-        let mut controller = waldo_controller::Controller::new(Duration::from_secs(30));
-        let connection = controller.connect();
-        let authority = controller
-            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
-            .unwrap();
-        let cancellation = authority.cancellation();
+        let cancellation = &waldo_controller::test_batch::token();
         let read_layout = || {
             Ok(ActiveLayout {
                 index: 0,

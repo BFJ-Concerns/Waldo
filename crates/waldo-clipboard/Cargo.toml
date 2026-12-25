@@ -20,6 +20,7 @@ wayland-protocols = { workspace = true, features = ["staging"] }
 wayland-protocols-wlr.workspace = true
 
 [dev-dependencies]
+waldo-controller = { path = "../waldo-controller", features = ["test-batch"] }
 waldo-private-desktop = { path = "../waldo-private-desktop" }
 
 [lib]

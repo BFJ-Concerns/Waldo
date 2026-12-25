@@ -1,11 +1,8 @@
 //! Text sent into a window whose one field answers as the test decides.
 
-use std::{
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Duration,
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
 };
 
 use waldo_accessibility::{
@@ -13,7 +10,7 @@ use waldo_accessibility::{
     scripted::{Answer, Field, ScriptedBus},
 };
 use waldo_action::{ActionExecution, ActionExecutionFailure, ActionExecutor};
-use waldo_controller::{Controller, ExecutionToken};
+use waldo_controller::{ExecutionToken, test_batch::token};
 use waldo_niri::{InspectionError, NiriSnapshot, SessionInspector};
 use waldo_protocol::{
     Action, ActionRoute, ErrorCode, ProtocolError, TextRoutePreference, WindowId, WindowState,
@@ -103,16 +100,6 @@ impl Desktop {
     fn sent_keys(&self) -> usize {
         self.keys.lock().unwrap().len()
     }
-}
-
-fn token() -> ExecutionToken {
-    let mut controller = Controller::new(Duration::from_secs(30));
-    let connection = controller.connect();
-    controller
-        .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
-        .unwrap()
-        .cancellation()
-        .clone()
 }
 
 /// A script under which whether the field has focus cannot be read once

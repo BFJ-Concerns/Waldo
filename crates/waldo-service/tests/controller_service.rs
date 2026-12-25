@@ -636,15 +636,12 @@ async fn start_act_verified(
         &mut stream,
         &ClientMessage::Observe {
             request_id: RequestId::new(2),
-            request: ObserveRequest {
-                source: SourceSelector::Output {
+            request: ObserveRequest::new(
+                SourceSelector::Output {
                     output_id: OutputId("DP-1".into()),
                 },
-                continue_from: None,
-                include_accessibility: false,
-                accessibility_window: None,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+                Some(DesktopSelector::Live {}),
+            ),
         },
     )
     .await
@@ -658,9 +655,8 @@ async fn start_act_verified(
         &ClientMessage::Act {
             request_id: RequestId::new(3),
             request: waldo_protocol::ActRequest {
-                observation_id: observation.id,
-                actions: actions(observation.id),
                 verification: verification(observation.id),
+                ..waldo_protocol::ActRequest::new(observation.id, actions(observation.id))
             },
         },
     )
@@ -729,10 +725,7 @@ async fn private_socket_accepts_a_query_from_the_current_user() {
     let response = client
         .request(&ClientMessage::Query {
             request_id: RequestId::new(2),
-            request: QueryRequest {
-                include_windows: false,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+            request: QueryRequest::new(Some(DesktopSelector::Live {})),
         })
         .await
         .unwrap();
@@ -829,10 +822,7 @@ async fn recoverably_framed_invalid_requests_keep_the_connection_and_lease_uncha
         &mut stream,
         &ClientMessage::Query {
             request_id: RequestId::new(13),
-            request: QueryRequest {
-                include_windows: false,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+            request: QueryRequest::new(Some(DesktopSelector::Live {})),
         },
     )
     .await
@@ -849,15 +839,12 @@ async fn recoverably_framed_invalid_requests_keep_the_connection_and_lease_uncha
         &mut stream,
         &ClientMessage::Observe {
             request_id: RequestId::new(14),
-            request: ObserveRequest {
-                source: SourceSelector::Output {
+            request: ObserveRequest::new(
+                SourceSelector::Output {
                     output_id: OutputId("DP-1".into()),
                 },
-                continue_from: None,
-                include_accessibility: false,
-                accessibility_window: None,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+                Some(DesktopSelector::Live {}),
+            ),
         },
     )
     .await
@@ -870,13 +857,12 @@ async fn recoverably_framed_invalid_requests_keep_the_connection_and_lease_uncha
         &mut stream,
         &ClientMessage::Act {
             request_id: RequestId::new(15),
-            request: waldo_protocol::ActRequest {
-                observation_id: observation.id,
-                actions: vec![Action::Capture {
+            request: waldo_protocol::ActRequest::new(
+                observation.id,
+                vec![Action::Capture {
                     source: observation.source,
                 }],
-                verification: Vec::new(),
-            },
+            ),
         },
     )
     .await
@@ -912,10 +898,7 @@ async fn recoverably_framed_invalid_requests_keep_the_connection_and_lease_uncha
         &mut stream,
         &ClientMessage::Query {
             request_id: RequestId::new(17),
-            request: QueryRequest {
-                include_windows: false,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+            request: QueryRequest::new(Some(DesktopSelector::Live {})),
         },
     )
     .await
@@ -1049,13 +1032,7 @@ async fn continued_observation_reports_real_frame_continuity_and_rejects_other_s
     let first = client
         .request(&ClientMessage::Observe {
             request_id: RequestId::new(2),
-            request: ObserveRequest {
-                source: source.clone(),
-                continue_from: None,
-                include_accessibility: false,
-                accessibility_window: None,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+            request: ObserveRequest::new(source.clone(), Some(DesktopSelector::Live {})),
         })
         .await
         .unwrap();
@@ -1070,11 +1047,8 @@ async fn continued_observation_reports_real_frame_continuity_and_rejects_other_s
         .request(&ClientMessage::Observe {
             request_id: RequestId::new(3),
             request: ObserveRequest {
-                source: source.clone(),
                 continue_from: Some(first.id),
-                include_accessibility: false,
-                accessibility_window: None,
-                desktop: Some(DesktopSelector::Live {}),
+                ..ObserveRequest::new(source.clone(), Some(DesktopSelector::Live {}))
             },
         })
         .await
@@ -1105,18 +1079,18 @@ async fn continued_observation_reports_real_frame_continuity_and_rejects_other_s
         .request(&ClientMessage::Observe {
             request_id: RequestId::new(4),
             request: ObserveRequest {
-                source: SourceSelector::Region {
-                    output_id: OutputId("DP-1".into()),
-                    region: LogicalRect {
-                        origin: LogicalPoint { x: 0.0, y: 0.0 },
-                        width: 100.0,
-                        height: 100.0,
-                    },
-                },
                 continue_from: Some(first.id),
-                include_accessibility: false,
-                accessibility_window: None,
-                desktop: Some(DesktopSelector::Live {}),
+                ..ObserveRequest::new(
+                    SourceSelector::Region {
+                        output_id: OutputId("DP-1".into()),
+                        region: LogicalRect {
+                            origin: LogicalPoint { x: 0.0, y: 0.0 },
+                            width: 100.0,
+                            height: 100.0,
+                        },
+                    },
+                    Some(DesktopSelector::Live {}),
+                )
             },
         })
         .await
@@ -1161,13 +1135,13 @@ async fn naming_a_window_to_read_without_asking_for_accessibility_is_an_invalid_
         .request(&ClientMessage::Observe {
             request_id: RequestId::new(2),
             request: ObserveRequest {
-                source: SourceSelector::Output {
-                    output_id: OutputId("DP-1".into()),
-                },
-                continue_from: None,
-                include_accessibility: false,
                 accessibility_window: Some(WindowId("7".into())),
-                desktop: Some(DesktopSelector::Live {}),
+                ..ObserveRequest::new(
+                    SourceSelector::Output {
+                        output_id: OutputId("DP-1".into()),
+                    },
+                    Some(DesktopSelector::Live {}),
+                )
             },
         })
         .await
@@ -1213,8 +1187,8 @@ async fn a_region_the_client_placed_outside_its_output_is_an_invalid_request() {
     let response = client
         .request(&ClientMessage::Observe {
             request_id: RequestId::new(2),
-            request: ObserveRequest {
-                source: SourceSelector::Region {
+            request: ObserveRequest::new(
+                SourceSelector::Region {
                     output_id: OutputId("DP-1".into()),
                     region: LogicalRect {
                         origin: LogicalPoint {
@@ -1225,11 +1199,8 @@ async fn a_region_the_client_placed_outside_its_output_is_an_invalid_request() {
                         height: 100.0,
                     },
                 },
-                continue_from: None,
-                include_accessibility: false,
-                accessibility_window: None,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+                Some(DesktopSelector::Live {}),
+            ),
         })
         .await
         .unwrap();
@@ -1294,7 +1265,7 @@ async fn tiled_window_limit_is_queryable_and_refused_before_screencopy() {
             request_id: RequestId::new(2),
             request: QueryRequest {
                 include_windows: true,
-                desktop: Some(DesktopSelector::Live {}),
+                ..QueryRequest::new(Some(DesktopSelector::Live {}))
             },
         })
         .await
@@ -1314,15 +1285,12 @@ async fn tiled_window_limit_is_queryable_and_refused_before_screencopy() {
     let refused = client
         .request(&ClientMessage::Observe {
             request_id: RequestId::new(3),
-            request: ObserveRequest {
-                source: SourceSelector::Window {
+            request: ObserveRequest::new(
+                SourceSelector::Window {
                     window_id: WindowId("41".into()),
                 },
-                continue_from: None,
-                include_accessibility: false,
-                accessibility_window: None,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+                Some(DesktopSelector::Live {}),
+            ),
         })
         .await
         .unwrap();
@@ -1393,15 +1361,12 @@ async fn floating_window_reports_the_exact_output_crop_consumed_by_screencopy() 
     let observed = client
         .request(&ClientMessage::Observe {
             request_id: RequestId::new(2),
-            request: ObserveRequest {
-                source: SourceSelector::Window {
+            request: ObserveRequest::new(
+                SourceSelector::Window {
                     window_id: WindowId("41".into()),
                 },
-                continue_from: None,
-                include_accessibility: false,
-                accessibility_window: None,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+                Some(DesktopSelector::Live {}),
+            ),
         })
         .await
         .unwrap();
@@ -1482,15 +1447,12 @@ async fn topology_mutation_refreshes_query_observe_grounding_and_final_dispatch(
     let before = client
         .request(&ClientMessage::Observe {
             request_id: RequestId::new(2),
-            request: ObserveRequest {
-                source: SourceSelector::Output {
+            request: ObserveRequest::new(
+                SourceSelector::Output {
                     output_id: OutputId("DP-1".into()),
                 },
-                continue_from: None,
-                include_accessibility: false,
-                accessibility_window: None,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+                Some(DesktopSelector::Live {}),
+            ),
         })
         .await
         .unwrap();
@@ -1512,10 +1474,7 @@ async fn topology_mutation_refreshes_query_observe_grounding_and_final_dispatch(
     let queried = client
         .request(&ClientMessage::Query {
             request_id: RequestId::new(3),
-            request: QueryRequest {
-                include_windows: false,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+            request: QueryRequest::new(Some(DesktopSelector::Live {})),
         })
         .await
         .unwrap();
@@ -1527,13 +1486,12 @@ async fn topology_mutation_refreshes_query_observe_grounding_and_final_dispatch(
     let stale = client
         .request(&ClientMessage::Act {
             request_id: RequestId::new(4),
-            request: waldo_protocol::ActRequest {
-                observation_id: before.id,
-                actions: vec![Action::PointerMoveAbsolute {
+            request: waldo_protocol::ActRequest::new(
+                before.id,
+                vec![Action::PointerMoveAbsolute {
                     position: LogicalPoint { x: 100.0, y: 100.0 },
                 }],
-                verification: Vec::new(),
-            },
+            ),
         })
         .await
         .unwrap();
@@ -1552,15 +1510,12 @@ async fn topology_mutation_refreshes_query_observe_grounding_and_final_dispatch(
     let refreshed = client
         .request(&ClientMessage::Observe {
             request_id: RequestId::new(5),
-            request: ObserveRequest {
-                source: SourceSelector::Output {
+            request: ObserveRequest::new(
+                SourceSelector::Output {
                     output_id: OutputId("DP-2".into()),
                 },
-                continue_from: None,
-                include_accessibility: false,
-                accessibility_window: None,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+                Some(DesktopSelector::Live {}),
+            ),
         })
         .await
         .unwrap();
@@ -1578,11 +1533,10 @@ async fn topology_mutation_refreshes_query_observe_grounding_and_final_dispatch(
     let acted = client
         .request(&ClientMessage::Act {
             request_id: RequestId::new(6),
-            request: waldo_protocol::ActRequest {
-                observation_id: refreshed.id,
-                actions: vec![Action::PointerMoveAbsolute { position: target }],
-                verification: Vec::new(),
-            },
+            request: waldo_protocol::ActRequest::new(
+                refreshed.id,
+                vec![Action::PointerMoveAbsolute { position: target }],
+            ),
         })
         .await
         .unwrap();
@@ -1631,15 +1585,12 @@ async fn cross_output_drag_refusal_reaches_no_input_consumer_and_leaves_no_lease
     let observed = client
         .request(&ClientMessage::Observe {
             request_id: RequestId::new(2),
-            request: ObserveRequest {
-                source: SourceSelector::Output {
+            request: ObserveRequest::new(
+                SourceSelector::Output {
                     output_id: OutputId("DP-1".into()),
                 },
-                continue_from: None,
-                include_accessibility: false,
-                accessibility_window: None,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+                Some(DesktopSelector::Live {}),
+            ),
         })
         .await
         .unwrap();
@@ -1649,9 +1600,9 @@ async fn cross_output_drag_refusal_reaches_no_input_consumer_and_leaves_no_lease
     let refused = client
         .request(&ClientMessage::Act {
             request_id: RequestId::new(3),
-            request: waldo_protocol::ActRequest {
-                observation_id: observation.id,
-                actions: vec![Action::PointerDrag {
+            request: waldo_protocol::ActRequest::new(
+                observation.id,
+                vec![Action::PointerDrag {
                     from: LogicalPoint {
                         x: 1800.0,
                         y: 500.0,
@@ -1663,8 +1614,7 @@ async fn cross_output_drag_refusal_reaches_no_input_consumer_and_leaves_no_lease
                     button: waldo_protocol::PointerButton::Primary,
                     duration_ms: 250,
                 }],
-                verification: Vec::new(),
-            },
+            ),
         })
         .await
         .unwrap();
@@ -1682,10 +1632,7 @@ async fn cross_output_drag_refusal_reaches_no_input_consumer_and_leaves_no_lease
     let queried = client
         .request(&ClientMessage::Query {
             request_id: RequestId::new(4),
-            request: QueryRequest {
-                include_windows: false,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+            request: QueryRequest::new(Some(DesktopSelector::Live {})),
         })
         .await
         .unwrap();
@@ -1716,11 +1663,10 @@ async fn actions_against_unknown_observations_fail_stale() {
     let response = client
         .request(&ClientMessage::Act {
             request_id: RequestId::new(2),
-            request: waldo_protocol::ActRequest {
-                observation_id: waldo_protocol::ObservationId::new(1),
-                actions: Vec::new(),
-                verification: Vec::new(),
-            },
+            request: waldo_protocol::ActRequest::new(
+                waldo_protocol::ObservationId::new(1),
+                Vec::new(),
+            ),
         })
         .await
         .unwrap();
@@ -1738,10 +1684,7 @@ async fn actions_against_unknown_observations_fail_stale() {
     let response = client
         .request(&ClientMessage::Query {
             request_id: RequestId::new(3),
-            request: QueryRequest {
-                include_windows: false,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+            request: QueryRequest::new(Some(DesktopSelector::Live {})),
         })
         .await
         .unwrap();
@@ -1791,15 +1734,12 @@ async fn pipelined_act_then_stop_never_executes_after_stop_completion() {
         &mut stream,
         &ClientMessage::Observe {
             request_id: RequestId::new(2),
-            request: ObserveRequest {
-                source: SourceSelector::Output {
+            request: ObserveRequest::new(
+                SourceSelector::Output {
                     output_id: OutputId("DP-1".into()),
                 },
-                continue_from: None,
-                include_accessibility: false,
-                accessibility_window: None,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+                Some(DesktopSelector::Live {}),
+            ),
         },
     )
     .await
@@ -1812,13 +1752,12 @@ async fn pipelined_act_then_stop_never_executes_after_stop_completion() {
         &mut stream,
         &ClientMessage::Act {
             request_id: RequestId::new(3),
-            request: waldo_protocol::ActRequest {
-                observation_id: observation.id,
-                actions: vec![Action::KeyChord {
+            request: waldo_protocol::ActRequest::new(
+                observation.id,
+                vec![Action::KeyChord {
                     keys: vec!["Return".into()],
                 }],
-                verification: Vec::new(),
-            },
+            ),
         },
     )
     .await
@@ -1900,15 +1839,12 @@ async fn a_stop_withdraws_the_acts_queued_behind_the_running_one() {
         &mut stream,
         &ClientMessage::Observe {
             request_id: RequestId::new(2),
-            request: ObserveRequest {
-                source: SourceSelector::Output {
+            request: ObserveRequest::new(
+                SourceSelector::Output {
                     output_id: OutputId("DP-1".into()),
                 },
-                continue_from: None,
-                include_accessibility: false,
-                accessibility_window: None,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+                Some(DesktopSelector::Live {}),
+            ),
         },
     )
     .await
@@ -1919,13 +1855,12 @@ async fn a_stop_withdraws_the_acts_queued_behind_the_running_one() {
     };
     let act = |id| ClientMessage::Act {
         request_id: RequestId::new(id),
-        request: waldo_protocol::ActRequest {
-            observation_id: observation.id,
-            actions: vec![Action::KeyChord {
+        request: waldo_protocol::ActRequest::new(
+            observation.id,
+            vec![Action::KeyChord {
                 keys: vec!["Return".into()],
             }],
-            verification: Vec::new(),
-        },
+        ),
     };
     write_message(&mut stream, &act(3)).await.unwrap();
     let started_rx = tokio::task::spawn_blocking(move || {
@@ -2017,10 +1952,7 @@ async fn a_request_split_across_batch_completion_is_read_whole() {
 
     let payload = serde_json::to_vec(&ClientMessage::Query {
         request_id: RequestId::new(4),
-        request: QueryRequest {
-            include_windows: false,
-            desktop: Some(DesktopSelector::Live {}),
-        },
+        request: QueryRequest::new(Some(DesktopSelector::Live {})),
     })
     .unwrap();
     let (head, tail) = payload.split_at(payload.len() / 2);
@@ -2448,10 +2380,7 @@ async fn handover_response_waits_for_the_old_executor_to_quiesce() {
         &mut owner,
         &ClientMessage::Handover {
             request_id: RequestId::new(4),
-            request: HandoverRequest {
-                target: target.connection_id(),
-                desktop: None,
-            },
+            request: HandoverRequest::new(target.connection_id()),
         },
     )
     .await
@@ -2602,7 +2531,7 @@ async fn service_shutdown_abandons_blocked_query_and_act_replies() {
             request_id: RequestId::new(2),
             request: QueryRequest {
                 include_windows: true,
-                desktop: Some(DesktopSelector::Live {}),
+                ..QueryRequest::new(Some(DesktopSelector::Live {}))
             },
         },
     )
@@ -3571,15 +3500,12 @@ async fn observe_live_output(
     let observed = client
         .request(&ClientMessage::Observe {
             request_id: RequestId::new(request_id),
-            request: ObserveRequest {
-                source: SourceSelector::Output {
+            request: ObserveRequest::new(
+                SourceSelector::Output {
                     output_id: OutputId("DP-1".into()),
                 },
-                continue_from: None,
-                include_accessibility: false,
-                accessibility_window: None,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+                Some(DesktopSelector::Live {}),
+            ),
         })
         .await
         .unwrap();
@@ -3619,9 +3545,8 @@ async fn a_frame_change_is_refused_against_an_observation_too_old_to_keep_its_pi
         .request(&ClientMessage::Act {
             request_id: RequestId::new(29),
             request: waldo_protocol::ActRequest {
-                observation_id: oldest,
-                actions: Vec::new(),
                 verification: vec![Predicate::FrameChanged { from: oldest }],
+                ..waldo_protocol::ActRequest::new(oldest, Vec::new())
             },
         })
         .await
@@ -3637,18 +3562,20 @@ async fn a_frame_change_is_refused_against_an_observation_too_old_to_keep_its_pi
         newest = observe_live_output(&mut client, 40 + request).await;
     }
     let verified = waldo_protocol::ActRequest {
-        observation_id: newest,
-        actions: vec![Action::Key {
-            key: "a".into(),
-            state: waldo_protocol::InputState::Pressed,
-        }],
         verification: vec![Predicate::FrameChanged { from: oldest }],
+        ..waldo_protocol::ActRequest::new(
+            newest,
+            vec![Action::Key {
+                key: "a".into(),
+                state: waldo_protocol::InputState::Pressed,
+            }],
+        )
     };
     // An action before the wait: a refusal that came only once it had run
     // would be an Acted result, not an error.
-    let waited = waldo_protocol::ActRequest {
-        observation_id: newest,
-        actions: vec![
+    let waited = waldo_protocol::ActRequest::new(
+        newest,
+        vec![
             Action::Key {
                 key: "a".into(),
                 state: waldo_protocol::InputState::Pressed,
@@ -3658,8 +3585,7 @@ async fn a_frame_change_is_refused_against_an_observation_too_old_to_keep_its_pi
                 timeout_ms: 100,
             },
         ],
-        verification: Vec::new(),
-    };
+    );
 
     for (request, act) in [verified, waited].into_iter().enumerate() {
         let refused = client
@@ -3709,15 +3635,12 @@ async fn wait_and_capture_batch(
     let observed = client
         .request(&ClientMessage::Observe {
             request_id: RequestId::new(2),
-            request: ObserveRequest {
-                source: SourceSelector::Output {
+            request: ObserveRequest::new(
+                SourceSelector::Output {
                     output_id: OutputId("DP-1".into()),
                 },
-                continue_from: None,
-                include_accessibility: false,
-                accessibility_window: None,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+                Some(DesktopSelector::Live {}),
+            ),
         })
         .await
         .unwrap();
@@ -3733,23 +3656,25 @@ async fn wait_and_capture_batch(
         .request(&ClientMessage::Act {
             request_id: RequestId::new(3),
             request: waldo_protocol::ActRequest {
-                observation_id: observation.id,
-                actions: vec![
-                    Action::KeyChord {
-                        keys: vec!["Return".into()],
-                    },
-                    Action::Wait {
-                        predicate: Predicate::ProcessExited { pid: u32::MAX },
-                        timeout_ms: 0,
-                    },
-                    Action::Capture {
-                        source: SourceSelector::Region {
-                            output_id: OutputId("DP-1".into()),
-                            region,
-                        },
-                    },
-                ],
                 verification,
+                ..waldo_protocol::ActRequest::new(
+                    observation.id,
+                    vec![
+                        Action::KeyChord {
+                            keys: vec!["Return".into()],
+                        },
+                        Action::Wait {
+                            predicate: Predicate::ProcessExited { pid: u32::MAX },
+                            timeout_ms: 0,
+                        },
+                        Action::Capture {
+                            source: SourceSelector::Region {
+                                output_id: OutputId("DP-1".into()),
+                                region,
+                            },
+                        },
+                    ],
+                )
             },
         })
         .await
@@ -3805,15 +3730,12 @@ async fn final_wait_reports_its_receipt_and_explicit_verification_still_runs() {
     let observed = client
         .request(&ClientMessage::Observe {
             request_id: RequestId::new(2),
-            request: ObserveRequest {
-                source: SourceSelector::Output {
+            request: ObserveRequest::new(
+                SourceSelector::Output {
                     output_id: OutputId("DP-1".into()),
                 },
-                continue_from: None,
-                include_accessibility: false,
-                accessibility_window: None,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+                Some(DesktopSelector::Live {}),
+            ),
         })
         .await
         .unwrap();
@@ -3823,16 +3745,15 @@ async fn final_wait_reports_its_receipt_and_explicit_verification_still_runs() {
     let acted = client
         .request(&ClientMessage::Act {
             request_id: RequestId::new(3),
-            request: waldo_protocol::ActRequest {
-                observation_id: observation.id,
-                actions: vec![Action::Wait {
+            request: waldo_protocol::ActRequest::new(
+                observation.id,
+                vec![Action::Wait {
                     predicate: Predicate::ProcessExited {
                         pid: std::process::id(),
                     },
                     timeout_ms: 0,
                 }],
-                verification: Vec::new(),
-            },
+            ),
         })
         .await
         .unwrap();
@@ -3851,16 +3772,15 @@ async fn final_wait_reports_its_receipt_and_explicit_verification_still_runs() {
     let acted = client
         .request(&ClientMessage::Act {
             request_id: RequestId::new(4),
-            request: waldo_protocol::ActRequest {
-                observation_id: observation.id,
-                actions: vec![Action::Wait {
+            request: waldo_protocol::ActRequest::new(
+                observation.id,
+                vec![Action::Wait {
                     predicate: Predicate::FocusedWindow {
                         window_id: WindowId("41".into()),
                     },
                     timeout_ms: 0,
                 }],
-                verification: Vec::new(),
-            },
+            ),
         })
         .await
         .unwrap();
@@ -3877,16 +3797,18 @@ async fn final_wait_reports_its_receipt_and_explicit_verification_still_runs() {
         .request(&ClientMessage::Act {
             request_id: RequestId::new(5),
             request: waldo_protocol::ActRequest {
-                observation_id: observation.id,
-                actions: vec![Action::Wait {
-                    predicate: Predicate::FocusedWindow {
-                        window_id: WindowId("41".into()),
-                    },
-                    timeout_ms: 0,
-                }],
                 verification: vec![Predicate::WindowExists {
                     window_id: WindowId("missing-window".into()),
                 }],
+                ..waldo_protocol::ActRequest::new(
+                    observation.id,
+                    vec![Action::Wait {
+                        predicate: Predicate::FocusedWindow {
+                            window_id: WindowId("41".into()),
+                        },
+                        timeout_ms: 0,
+                    }],
+                )
             },
         })
         .await
@@ -4077,15 +3999,12 @@ async fn final_capture_failure_preserves_receipts_for_executed_actions() {
     let observed = client
         .request(&ClientMessage::Observe {
             request_id: RequestId::new(2),
-            request: ObserveRequest {
-                source: SourceSelector::Output {
+            request: ObserveRequest::new(
+                SourceSelector::Output {
                     output_id: OutputId("DP-1".into()),
                 },
-                continue_from: None,
-                include_accessibility: false,
-                accessibility_window: None,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+                Some(DesktopSelector::Live {}),
+            ),
         })
         .await
         .unwrap();
@@ -4095,13 +4014,12 @@ async fn final_capture_failure_preserves_receipts_for_executed_actions() {
     let acted = client
         .request(&ClientMessage::Act {
             request_id: RequestId::new(3),
-            request: waldo_protocol::ActRequest {
-                observation_id: observation.id,
-                actions: vec![Action::Capture {
+            request: waldo_protocol::ActRequest::new(
+                observation.id,
+                vec![Action::Capture {
                     source: observation.source,
                 }],
-                verification: Vec::new(),
-            },
+            ),
         })
         .await
         .unwrap();
@@ -4150,15 +4068,12 @@ async fn service_queries_enforce_the_configured_idle_lease_expiry() {
     let observed = client
         .request(&ClientMessage::Observe {
             request_id: RequestId::new(2),
-            request: ObserveRequest {
-                source: SourceSelector::Output {
+            request: ObserveRequest::new(
+                SourceSelector::Output {
                     output_id: OutputId("DP-1".into()),
                 },
-                continue_from: None,
-                include_accessibility: false,
-                accessibility_window: None,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+                Some(DesktopSelector::Live {}),
+            ),
         })
         .await
         .unwrap();
@@ -4168,11 +4083,7 @@ async fn service_queries_enforce_the_configured_idle_lease_expiry() {
     let acted = client
         .request(&ClientMessage::Act {
             request_id: RequestId::new(3),
-            request: waldo_protocol::ActRequest {
-                observation_id: observation.id,
-                actions: Vec::new(),
-                verification: Vec::new(),
-            },
+            request: waldo_protocol::ActRequest::new(observation.id, Vec::new()),
         })
         .await
         .unwrap();
@@ -4181,10 +4092,7 @@ async fn service_queries_enforce_the_configured_idle_lease_expiry() {
     let queried = client
         .request(&ClientMessage::Query {
             request_id: RequestId::new(4),
-            request: QueryRequest {
-                include_windows: false,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+            request: QueryRequest::new(Some(DesktopSelector::Live {})),
         })
         .await
         .unwrap();
@@ -4308,10 +4216,7 @@ async fn a_failed_handover_leaves_the_session_executable_and_reports_its_cleanup
         &mut owner,
         &ClientMessage::Handover {
             request_id: RequestId::new(4),
-            request: HandoverRequest {
-                target: target_id,
-                desktop: None,
-            },
+            request: HandoverRequest::new(target_id),
         },
     )
     .await
@@ -4361,15 +4266,12 @@ async fn a_failed_handover_leaves_the_session_executable_and_reports_its_cleanup
         &mut owner,
         &ClientMessage::Observe {
             request_id: RequestId::new(5),
-            request: ObserveRequest {
-                source: SourceSelector::Output {
+            request: ObserveRequest::new(
+                SourceSelector::Output {
                     output_id: OutputId("DP-1".into()),
                 },
-                continue_from: None,
-                include_accessibility: false,
-                accessibility_window: None,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+                Some(DesktopSelector::Live {}),
+            ),
         },
     )
     .await
@@ -4382,11 +4284,7 @@ async fn a_failed_handover_leaves_the_session_executable_and_reports_its_cleanup
         &mut owner,
         &ClientMessage::Act {
             request_id: RequestId::new(6),
-            request: waldo_protocol::ActRequest {
-                observation_id: observation.id,
-                actions: Vec::new(),
-                verification: Vec::new(),
-            },
+            request: waldo_protocol::ActRequest::new(observation.id, Vec::new()),
         },
     )
     .await
@@ -4469,15 +4367,12 @@ async fn stop_after_holding_shift(
     let ServerMessage::Observed { observation, .. } = client
         .request(&ClientMessage::Observe {
             request_id: RequestId::new(2),
-            request: ObserveRequest {
-                source: SourceSelector::Output {
+            request: ObserveRequest::new(
+                SourceSelector::Output {
                     output_id: OutputId("DP-1".into()),
                 },
-                continue_from: None,
-                include_accessibility: false,
-                accessibility_window: None,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+                Some(DesktopSelector::Live {}),
+            ),
         })
         .await
         .unwrap()
@@ -4487,14 +4382,13 @@ async fn stop_after_holding_shift(
     let acted = client
         .request(&ClientMessage::Act {
             request_id: RequestId::new(3),
-            request: waldo_protocol::ActRequest {
-                observation_id: observation.id,
-                actions: vec![Action::Key {
+            request: waldo_protocol::ActRequest::new(
+                observation.id,
+                vec![Action::Key {
                     key: "shift".into(),
                     state: waldo_protocol::InputState::Pressed,
                 }],
-                verification: Vec::new(),
-            },
+            ),
         })
         .await
         .unwrap();
@@ -4585,15 +4479,12 @@ async fn stop_reports_cleanup_that_left_state_unrestored() {
     let observed = client
         .request(&ClientMessage::Observe {
             request_id: RequestId::new(2),
-            request: ObserveRequest {
-                source: SourceSelector::Output {
+            request: ObserveRequest::new(
+                SourceSelector::Output {
                     output_id: OutputId("DP-1".into()),
                 },
-                continue_from: None,
-                include_accessibility: false,
-                accessibility_window: None,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+                Some(DesktopSelector::Live {}),
+            ),
         })
         .await
         .unwrap();
@@ -4603,11 +4494,7 @@ async fn stop_reports_cleanup_that_left_state_unrestored() {
     let acted = client
         .request(&ClientMessage::Act {
             request_id: RequestId::new(3),
-            request: waldo_protocol::ActRequest {
-                observation_id: observation.id,
-                actions: Vec::new(),
-                verification: Vec::new(),
-            },
+            request: waldo_protocol::ActRequest::new(observation.id, Vec::new()),
         })
         .await
         .unwrap();
@@ -4661,11 +4548,7 @@ async fn observe_and_act(client: &mut ControllerClient, actions: Vec<Action>) ->
     client
         .request(&ClientMessage::Act {
             request_id: RequestId::new(21),
-            request: waldo_protocol::ActRequest {
-                observation_id,
-                actions,
-                verification: Vec::new(),
-            },
+            request: waldo_protocol::ActRequest::new(observation_id, actions),
         })
         .await
         .unwrap()
@@ -4721,10 +4604,7 @@ async fn until_undriven(client: &mut ControllerClient) {
             let queried = client
                 .request(&ClientMessage::Query {
                     request_id: RequestId::new(10),
-                    request: QueryRequest {
-                        include_windows: false,
-                        desktop: Some(DesktopSelector::Live {}),
-                    },
+                    request: QueryRequest::new(Some(DesktopSelector::Live {})),
                 })
                 .await
                 .unwrap();
@@ -5003,15 +4883,12 @@ async fn stop_from_a_connection_that_drives_nothing_reaches_no_backend() {
     let observed = driver
         .request(&ClientMessage::Observe {
             request_id: RequestId::new(2),
-            request: ObserveRequest {
-                source: SourceSelector::Output {
+            request: ObserveRequest::new(
+                SourceSelector::Output {
                     output_id: OutputId("DP-1".into()),
                 },
-                continue_from: None,
-                include_accessibility: false,
-                accessibility_window: None,
-                desktop: live,
-            },
+                live,
+            ),
         })
         .await
         .unwrap();
@@ -5021,11 +4898,7 @@ async fn stop_from_a_connection_that_drives_nothing_reaches_no_backend() {
     let acted = driver
         .request(&ClientMessage::Act {
             request_id: RequestId::new(3),
-            request: waldo_protocol::ActRequest {
-                observation_id: observation.id,
-                actions: Vec::new(),
-                verification: Vec::new(),
-            },
+            request: waldo_protocol::ActRequest::new(observation.id, Vec::new()),
         })
         .await
         .unwrap();
@@ -5049,10 +4922,7 @@ async fn stop_from_a_connection_that_drives_nothing_reaches_no_backend() {
     let queried = reader
         .request(&ClientMessage::Query {
             request_id: RequestId::new(3),
-            request: QueryRequest {
-                include_windows: false,
-                desktop: live,
-            },
+            request: QueryRequest::new(live),
         })
         .await
         .unwrap();
@@ -5105,15 +4975,12 @@ async fn act_returns_mechanical_post_action_verification_results() {
     let observed = client
         .request(&ClientMessage::Observe {
             request_id: RequestId::new(2),
-            request: ObserveRequest {
-                source: SourceSelector::Output {
+            request: ObserveRequest::new(
+                SourceSelector::Output {
                     output_id: OutputId("DP-1".into()),
                 },
-                continue_from: None,
-                include_accessibility: false,
-                accessibility_window: None,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+                Some(DesktopSelector::Live {}),
+            ),
         })
         .await
         .unwrap();
@@ -5125,11 +4992,10 @@ async fn act_returns_mechanical_post_action_verification_results() {
         .request(&ClientMessage::Act {
             request_id: RequestId::new(3),
             request: waldo_protocol::ActRequest {
-                observation_id: observation.id,
-                actions: Vec::new(),
                 verification: vec![Predicate::FocusedWindow {
                     window_id: WindowId("41".into()),
                 }],
+                ..waldo_protocol::ActRequest::new(observation.id, Vec::new())
             },
         })
         .await
@@ -5176,15 +5042,12 @@ async fn act_refuses_invalid_actions_and_unmeasurable_verification_before_dispat
     let observed = client
         .request(&ClientMessage::Observe {
             request_id: RequestId::new(2),
-            request: ObserveRequest {
-                source: SourceSelector::Output {
+            request: ObserveRequest::new(
+                SourceSelector::Output {
                     output_id: OutputId("DP-1".into()),
                 },
-                continue_from: None,
-                include_accessibility: false,
-                accessibility_window: None,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+                Some(DesktopSelector::Live {}),
+            ),
         })
         .await
         .unwrap();
@@ -5227,9 +5090,8 @@ async fn act_refuses_invalid_actions_and_unmeasurable_verification_before_dispat
             .request(&ClientMessage::Act {
                 request_id: RequestId::new(3 + index as u64),
                 request: waldo_protocol::ActRequest {
-                    observation_id: observation.id,
-                    actions,
                     verification: vec![predicate.clone()],
+                    ..waldo_protocol::ActRequest::new(observation.id, actions)
                 },
             })
             .await
@@ -5319,11 +5181,10 @@ async fn act_refuses_invalid_actions_and_unmeasurable_verification_before_dispat
         let response = client
             .request(&ClientMessage::Act {
                 request_id: RequestId::new(10 + index as u64),
-                request: waldo_protocol::ActRequest {
-                    observation_id: observation.id,
-                    actions: vec![window.clone(), invalid.clone()],
-                    verification: Vec::new(),
-                },
+                request: waldo_protocol::ActRequest::new(
+                    observation.id,
+                    vec![window.clone(), invalid.clone()],
+                ),
             })
             .await
             .unwrap();
@@ -5335,9 +5196,9 @@ async fn act_refuses_invalid_actions_and_unmeasurable_verification_before_dispat
     let response = client
         .request(&ClientMessage::Act {
             request_id: RequestId::new(30),
-            request: waldo_protocol::ActRequest {
-                observation_id: observation.id,
-                actions: vec![
+            request: waldo_protocol::ActRequest::new(
+                observation.id,
+                vec![
                     window,
                     Action::Text {
                         // The text fits alone, but the complete clipboard offer exceeds 16 MiB.
@@ -5345,8 +5206,7 @@ async fn act_refuses_invalid_actions_and_unmeasurable_verification_before_dispat
                         route: waldo_protocol::TextRoutePreference::ClipboardPaste,
                     },
                 ],
-                verification: Vec::new(),
-            },
+            ),
         })
         .await
         .unwrap();
@@ -5390,13 +5250,13 @@ async fn element_verification_on_a_desktop_without_accessibility_is_refused_befo
         .request(&ClientMessage::Observe {
             request_id: RequestId::new(2),
             request: ObserveRequest {
-                source: SourceSelector::Output {
-                    output_id: OutputId("DP-1".into()),
-                },
-                continue_from: None,
                 include_accessibility: true,
-                accessibility_window: None,
-                desktop: Some(DesktopSelector::Live {}),
+                ..ObserveRequest::new(
+                    SourceSelector::Output {
+                        output_id: OutputId("DP-1".into()),
+                    },
+                    Some(DesktopSelector::Live {}),
+                )
             },
         })
         .await
@@ -5414,14 +5274,16 @@ async fn element_verification_on_a_desktop_without_accessibility_is_refused_befo
         .request(&ClientMessage::Act {
             request_id: RequestId::new(3),
             request: waldo_protocol::ActRequest {
-                observation_id: observation.id,
-                actions: vec![Action::Window {
-                    window_id: WindowId("41".into()),
-                    operation: waldo_protocol::WindowOperation::Focus {},
-                }],
                 verification: vec![Predicate::ElementExists {
                     element: waldo_protocol::ElementHandle("element-1".into()),
                 }],
+                ..waldo_protocol::ActRequest::new(
+                    observation.id,
+                    vec![Action::Window {
+                        window_id: WindowId("41".into()),
+                        operation: waldo_protocol::WindowOperation::Focus {},
+                    }],
+                )
             },
         })
         .await
@@ -5435,9 +5297,9 @@ async fn element_verification_on_a_desktop_without_accessibility_is_refused_befo
     let waited = client
         .request(&ClientMessage::Act {
             request_id: RequestId::new(4),
-            request: waldo_protocol::ActRequest {
-                observation_id: observation.id,
-                actions: vec![
+            request: waldo_protocol::ActRequest::new(
+                observation.id,
+                vec![
                     Action::Window {
                         window_id: WindowId("41".into()),
                         operation: waldo_protocol::WindowOperation::Focus {},
@@ -5451,8 +5313,7 @@ async fn element_verification_on_a_desktop_without_accessibility_is_refused_befo
                         timeout_ms: 500,
                     },
                 ],
-                verification: Vec::new(),
-            },
+            ),
         })
         .await
         .unwrap();
@@ -5495,15 +5356,12 @@ async fn a_pointer_path_waits_for_and_verifies_its_resulting_frame() {
     let observed = client
         .request(&ClientMessage::Observe {
             request_id: RequestId::new(2),
-            request: ObserveRequest {
-                source: SourceSelector::Output {
+            request: ObserveRequest::new(
+                SourceSelector::Output {
                     output_id: OutputId("DP-1".into()),
                 },
-                continue_from: None,
-                include_accessibility: false,
-                accessibility_window: None,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+                Some(DesktopSelector::Live {}),
+            ),
         })
         .await
         .unwrap();
@@ -5516,17 +5374,19 @@ async fn a_pointer_path_waits_for_and_verifies_its_resulting_frame() {
         .request(&ClientMessage::Act {
             request_id: RequestId::new(3),
             request: waldo_protocol::ActRequest {
-                observation_id: observation.id,
-                actions: vec![Action::PointerPath {
-                    points: vec![
-                        LogicalPoint { x: 10.0, y: 10.0 },
-                        LogicalPoint { x: 40.0, y: 30.0 },
-                    ],
-                    duration_ms: 0,
-                }],
                 verification: vec![Predicate::FrameChanged {
                     from: observation.id,
                 }],
+                ..waldo_protocol::ActRequest::new(
+                    observation.id,
+                    vec![Action::PointerPath {
+                        points: vec![
+                            LogicalPoint { x: 10.0, y: 10.0 },
+                            LogicalPoint { x: 40.0, y: 30.0 },
+                        ],
+                        duration_ms: 0,
+                    }],
+                )
             },
         })
         .await
@@ -5573,15 +5433,12 @@ async fn act_waits_past_transient_changes_for_a_quiet_post_action_frame() {
     let observed = client
         .request(&ClientMessage::Observe {
             request_id: RequestId::new(2),
-            request: ObserveRequest {
-                source: SourceSelector::Output {
+            request: ObserveRequest::new(
+                SourceSelector::Output {
                     output_id: OutputId("DP-1".into()),
                 },
-                continue_from: None,
-                include_accessibility: false,
-                accessibility_window: None,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+                Some(DesktopSelector::Live {}),
+            ),
         })
         .await
         .unwrap();
@@ -5593,14 +5450,13 @@ async fn act_waits_past_transient_changes_for_a_quiet_post_action_frame() {
     let acted = client
         .request(&ClientMessage::Act {
             request_id: RequestId::new(3),
-            request: waldo_protocol::ActRequest {
-                observation_id: observation.id,
-                actions: vec![Action::Text {
+            request: waldo_protocol::ActRequest::new(
+                observation.id,
+                vec![Action::Text {
                     text: "changed".into(),
                     route: waldo_protocol::TextRoutePreference::VirtualKeyboard,
                 }],
-                verification: Vec::new(),
-            },
+            ),
         })
         .await
         .unwrap();
@@ -5646,15 +5502,12 @@ async fn cursor_only_damage_cannot_satisfy_application_frame_change() {
     let observed = client
         .request(&ClientMessage::Observe {
             request_id: RequestId::new(2),
-            request: ObserveRequest {
-                source: SourceSelector::Output {
+            request: ObserveRequest::new(
+                SourceSelector::Output {
                     output_id: OutputId("DP-1".into()),
                 },
-                continue_from: None,
-                include_accessibility: false,
-                accessibility_window: None,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+                Some(DesktopSelector::Live {}),
+            ),
         })
         .await
         .unwrap();
@@ -5664,9 +5517,9 @@ async fn cursor_only_damage_cannot_satisfy_application_frame_change() {
     let acted = client
         .request(&ClientMessage::Act {
             request_id: RequestId::new(3),
-            request: waldo_protocol::ActRequest {
-                observation_id: observation.id,
-                actions: vec![
+            request: waldo_protocol::ActRequest::new(
+                observation.id,
+                vec![
                     Action::PointerClick {
                         position: LogicalPoint { x: 20.0, y: 20.0 },
                         button: waldo_protocol::PointerButton::Primary,
@@ -5679,8 +5532,7 @@ async fn cursor_only_damage_cannot_satisfy_application_frame_change() {
                         timeout_ms: 50,
                     },
                 ],
-                verification: Vec::new(),
-            },
+            ),
         })
         .await
         .unwrap();
@@ -5733,15 +5585,12 @@ async fn application_frame_change_satisfies_wait_at_the_final_consumer() {
     let observed = client
         .request(&ClientMessage::Observe {
             request_id: RequestId::new(2),
-            request: ObserveRequest {
-                source: SourceSelector::Output {
+            request: ObserveRequest::new(
+                SourceSelector::Output {
                     output_id: OutputId("DP-1".into()),
                 },
-                continue_from: None,
-                include_accessibility: false,
-                accessibility_window: None,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+                Some(DesktopSelector::Live {}),
+            ),
         })
         .await
         .unwrap();
@@ -5751,9 +5600,9 @@ async fn application_frame_change_satisfies_wait_at_the_final_consumer() {
     let acted = client
         .request(&ClientMessage::Act {
             request_id: RequestId::new(3),
-            request: waldo_protocol::ActRequest {
-                observation_id: observation.id,
-                actions: vec![
+            request: waldo_protocol::ActRequest::new(
+                observation.id,
+                vec![
                     Action::PointerClick {
                         position: LogicalPoint { x: 20.0, y: 20.0 },
                         button: waldo_protocol::PointerButton::Primary,
@@ -5766,8 +5615,7 @@ async fn application_frame_change_satisfies_wait_at_the_final_consumer() {
                         timeout_ms: 50,
                     },
                 ],
-                verification: Vec::new(),
-            },
+            ),
         })
         .await
         .unwrap();
@@ -5842,15 +5690,12 @@ async fn continuous_repaint_is_changing_at_an_explicit_settle_deadline() {
         let observed = client
             .request(&ClientMessage::Observe {
                 request_id: RequestId::new(2),
-                request: ObserveRequest {
-                    source: SourceSelector::Output {
+                request: ObserveRequest::new(
+                    SourceSelector::Output {
                         output_id: OutputId("DP-1".into()),
                     },
-                    continue_from: None,
-                    include_accessibility: false,
-                    accessibility_window: None,
-                    desktop: Some(DesktopSelector::Live {}),
-                },
+                    Some(DesktopSelector::Live {}),
+                ),
             })
             .await
             .unwrap();
@@ -5876,11 +5721,10 @@ async fn continuous_repaint_is_changing_at_an_explicit_settle_deadline() {
             .request(&ClientMessage::Act {
                 request_id: RequestId::new(3),
                 request: waldo_protocol::ActRequest {
-                    observation_id: observation.id,
-                    actions,
                     verification: vec![Predicate::FocusedWindow {
                         window_id: WindowId("41".into()),
                     }],
+                    ..waldo_protocol::ActRequest::new(observation.id, actions)
                 },
             })
             .await
@@ -5937,15 +5781,12 @@ async fn contradictory_final_evidence_is_inconclusive_not_completed() {
     let observed = client
         .request(&ClientMessage::Observe {
             request_id: RequestId::new(2),
-            request: ObserveRequest {
-                source: SourceSelector::Output {
+            request: ObserveRequest::new(
+                SourceSelector::Output {
                     output_id: OutputId("DP-1".into()),
                 },
-                continue_from: None,
-                include_accessibility: false,
-                accessibility_window: None,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+                Some(DesktopSelector::Live {}),
+            ),
         })
         .await
         .unwrap();
@@ -5956,8 +5797,6 @@ async fn contradictory_final_evidence_is_inconclusive_not_completed() {
         .request(&ClientMessage::Act {
             request_id: RequestId::new(3),
             request: waldo_protocol::ActRequest {
-                observation_id: observation.id,
-                actions: Vec::new(),
                 verification: vec![
                     Predicate::FocusedWindow {
                         window_id: WindowId("41".into()),
@@ -5966,6 +5805,7 @@ async fn contradictory_final_evidence_is_inconclusive_not_completed() {
                         from: observation.id,
                     },
                 ],
+                ..waldo_protocol::ActRequest::new(observation.id, Vec::new())
             },
         })
         .await
@@ -5985,8 +5825,6 @@ async fn contradictory_final_evidence_is_inconclusive_not_completed() {
         .request(&ClientMessage::Act {
             request_id: RequestId::new(4),
             request: waldo_protocol::ActRequest {
-                observation_id: observation.id,
-                actions: Vec::new(),
                 verification: vec![
                     Predicate::FocusedWindow {
                         window_id: WindowId("missing-window".into()),
@@ -5995,6 +5833,7 @@ async fn contradictory_final_evidence_is_inconclusive_not_completed() {
                         from: observation.id,
                     },
                 ],
+                ..waldo_protocol::ActRequest::new(observation.id, Vec::new())
             },
         })
         .await
@@ -6038,15 +5877,12 @@ async fn intercepted_rejected_and_blocked_input_remains_only_dispatched() {
     let observed = client
         .request(&ClientMessage::Observe {
             request_id: RequestId::new(2),
-            request: ObserveRequest {
-                source: SourceSelector::Output {
+            request: ObserveRequest::new(
+                SourceSelector::Output {
                     output_id: OutputId("DP-1".into()),
                 },
-                continue_from: None,
-                include_accessibility: false,
-                accessibility_window: None,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+                Some(DesktopSelector::Live {}),
+            ),
         })
         .await
         .unwrap();
@@ -6057,9 +5893,9 @@ async fn intercepted_rejected_and_blocked_input_remains_only_dispatched() {
     let acted = client
         .request(&ClientMessage::Act {
             request_id: RequestId::new(3),
-            request: waldo_protocol::ActRequest {
-                observation_id: observation.id,
-                actions: vec![
+            request: waldo_protocol::ActRequest::new(
+                observation.id,
+                vec![
                     Action::PointerClick {
                         position: LogicalPoint { x: 20.0, y: 20.0 },
                         button: waldo_protocol::PointerButton::Primary,
@@ -6073,8 +5909,7 @@ async fn intercepted_rejected_and_blocked_input_remains_only_dispatched() {
                         keys: vec!["Control".into(), "v".into()],
                     },
                 ],
-                verification: Vec::new(),
-            },
+            ),
         })
         .await
         .unwrap();
@@ -6128,15 +5963,12 @@ async fn failed_grounding_validation_rolls_back_new_driving_authority() {
     let observed = client
         .request(&ClientMessage::Observe {
             request_id: RequestId::new(2),
-            request: ObserveRequest {
-                source: SourceSelector::Output {
+            request: ObserveRequest::new(
+                SourceSelector::Output {
                     output_id: OutputId("DP-1".into()),
                 },
-                continue_from: None,
-                include_accessibility: false,
-                accessibility_window: None,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+                Some(DesktopSelector::Live {}),
+            ),
         })
         .await
         .unwrap();
@@ -6146,11 +5978,7 @@ async fn failed_grounding_validation_rolls_back_new_driving_authority() {
     let rejected = client
         .request(&ClientMessage::Act {
             request_id: RequestId::new(3),
-            request: waldo_protocol::ActRequest {
-                observation_id: observation.id,
-                actions: Vec::new(),
-                verification: Vec::new(),
-            },
+            request: waldo_protocol::ActRequest::new(observation.id, Vec::new()),
         })
         .await
         .unwrap();
@@ -6168,10 +5996,7 @@ async fn failed_grounding_validation_rolls_back_new_driving_authority() {
     let queried = client
         .request(&ClientMessage::Query {
             request_id: RequestId::new(4),
-            request: QueryRequest {
-                include_windows: false,
-                desktop: Some(DesktopSelector::Live {}),
-            },
+            request: QueryRequest::new(Some(DesktopSelector::Live {})),
         })
         .await
         .unwrap();
