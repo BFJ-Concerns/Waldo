@@ -11,10 +11,18 @@
 //! to another field or open another window. The exceptions are a click that
 //! can do no more than place the caret in the field that has the focus
 //! already, the keys that select all a text field holds, and those that go to
-//! a browser's address bar from the address bar. A window that does not show its focus at all leaves the order of the
-//! input to rely on; one that has yet to show it does not.
+//! a browser's address bar from the address bar.
+//!
+//! Such a click also makes up for input before it that showed nothing. The
+//! application comes to that input first, then to the click, which puts the
+//! focus in its field wherever the earlier input took it, and then to the
+//! text. That holds only for text sent straight after the click.
+//!
+//! A window that does not show its focus at all leaves the order of the input
+//! to rely on; one that has yet to show it does not.
 
 use std::{
+    cell::Cell,
     collections::BTreeSet,
     thread,
     time::{Duration, Instant},
@@ -25,7 +33,7 @@ use waldo_action::{ActionExecution, ActionExecutionFailure};
 use waldo_controller::ExecutionToken;
 use waldo_protocol::{
     AccessibilityOperation, Action, ActionRoute, ElementHandle, ErrorCode, InputState,
-    LogicalPoint, PointerButton, ProtocolError,
+    LogicalPoint, LogicalRect, PointerButton, ProtocolError,
 };
 
 /// How long a window may show nothing new before the input sent to it counts
@@ -48,8 +56,17 @@ const POLL: Duration = Duration::from_millis(20);
 /// The window a batch sends its input to, as the trail looks at it.
 pub(crate) trait FocusSight {
     fn view(&self, known: Option<&ElementHandle>) -> Result<FocusView, ProtocolError>;
-    /// Whether `element` is shown to lie under `point`.
-    fn under(&self, element: &ElementHandle, point: LogicalPoint) -> Result<bool, ProtocolError>;
+    /// Where the window is on the screen now, given a point of it, or `None`
+    /// where nothing shows that.
+    fn place(&self, point: LogicalPoint) -> Result<Option<LogicalRect>, ProtocolError>;
+    /// Whether `element` is shown to lie under `point`, given where its
+    /// window is.
+    fn under(
+        &self,
+        element: &ElementHandle,
+        window: LogicalRect,
+        point: LogicalPoint,
+    ) -> Result<bool, ProtocolError>;
     /// Refuses where the window no longer has the keyboard focus.
     fn held(&self) -> Result<(), ActionExecutionFailure>;
 }
@@ -64,6 +81,9 @@ pub(crate) struct FocusTrail {
     input_sent: bool,
     /// The keys the batch has pressed and not let go.
     held: BTreeSet<String>,
+    /// Where the window was just before the click now sent, where that was
+    /// looked for and shown.
+    place: Option<LogicalRect>,
 }
 
 #[derive(Debug)]
@@ -78,7 +98,9 @@ enum Standing {
     /// The window does not show its focus.
     Unseen,
     /// Input was sent that was never seen to be handled, as the error says.
-    Lost(ProtocolError),
+    /// A click that may show where the focus then is has a view from just
+    /// before it.
+    Lost(ProtocolError, Option<FocusView>),
 }
 
 /// What an input that was taken as handled may still do, which is then no
@@ -112,6 +134,15 @@ struct Sent {
     /// for as one: a selection made in the element that had the focus shows
     /// that the click was handled and did not take the focus from it.
     then_select_all: bool,
+    /// Where the window was just before this click, where that was shown.
+    place: Option<LogicalRect>,
+    /// Whether the window has been seen in that place since the click too.
+    stayed: Cell<bool>,
+    /// Why text was refused behind the input before this click, where that
+    /// was never seen to be handled. Only that the focus is in the field
+    /// clicked then lets text follow: whatever the earlier input does, the
+    /// application does it before it comes to the click.
+    behind_unseen: Option<ProtocolError>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -215,6 +246,7 @@ impl FocusTrail {
             },
             input_sent: false,
             held: BTreeSet::new(),
+            place: None,
         }
     }
 
@@ -226,30 +258,35 @@ impl FocusTrail {
     /// Waits for the window to show what the input before `action` did, and
     /// notes the focus as it is before `action`. Text is refused where the
     /// input before it was not seen to be handled, or left the focus on
-    /// something that takes no text.
+    /// something that takes no text. The pointer is at `pointer`.
     pub(crate) fn before(
         &mut self,
         action: &Action,
+        pointer: Option<LogicalPoint>,
         sight: &dyn FocusSight,
         cancellation: &ExecutionToken,
     ) -> Result<(), ActionExecutionFailure> {
         let is_text = matches!(action, Action::Text { .. });
-        let input = Input::of(action, None, &self.held);
+        let input = Input::of(action, pointer, &self.held);
         if input.is_none() || self.texts == 0 || self.click_before(input).is_some() {
             return Ok(());
         }
         self.texts -= usize::from(is_text);
         let text_follows = self.texts > 0;
         if let Standing::Sent(sent) = &self.standing {
-            self.standing = match settle(sent, is_text, sight, cancellation) {
-                Ok(standing) => standing,
-                Err(failure) if failure.error().code == ErrorCode::Cancelled => {
-                    return Err(failure);
+            self.standing = if let Some(error) = sent.behind_unseen.clone().filter(|_| !is_text) {
+                Standing::Lost(error, None)
+            } else {
+                match settle(sent, is_text, sight, cancellation) {
+                    Ok(standing) => standing,
+                    Err(failure) if failure.error().code == ErrorCode::Cancelled => {
+                        return Err(failure);
+                    }
+                    Err(failure) => Standing::Lost(failure.error().clone(), None),
                 }
-                Err(failure) => Standing::Lost(failure.error().clone()),
             };
         }
-        if is_text && let Standing::Lost(error) = &self.standing {
+        if is_text && let Standing::Lost(error, _) = &self.standing {
             return Err(ActionExecutionFailure::not_executed(error.clone()));
         }
         if text_follows && matches!(self.standing, Standing::Seen { view: None, .. }) {
@@ -262,9 +299,40 @@ impl FocusTrail {
                 Err(error) if error.code == ErrorCode::Cancelled => {
                     return Err(ActionExecutionFailure::not_executed(error));
                 }
-                Err(error) => Standing::Lost(unanswered(&error)),
+                Err(error) => Standing::Lost(unanswered(&error), None),
             };
         }
+        if text_follows && let Some(Input::Click { at: Some(at), .. }) = input {
+            self.before_click(at, sight)
+                .or_else(|error| match error.code {
+                    ErrorCode::Cancelled => Err(ActionExecutionFailure::not_executed(error)),
+                    // The click is then judged by what the window shows of it.
+                    _ => Ok(()),
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Notes what tells afterwards whether a click `at` this place was on the
+    /// field that then has the focus.
+    fn before_click(
+        &mut self,
+        at: LogicalPoint,
+        sight: &dyn FocusSight,
+    ) -> Result<(), ProtocolError> {
+        self.place = None;
+        match &mut self.standing {
+            Standing::Seen { .. } => {}
+            Standing::Lost(error, before) if error.code == ErrorCode::WaitFailed => {
+                let view = first_view(sight)?;
+                if !matches!(view, FocusView::On(_) | FocusView::Nowhere) {
+                    return Ok(());
+                }
+                *before = Some(view);
+            }
+            Standing::Lost(..) | Standing::Sent(_) | Standing::Unseen => return Ok(()),
+        }
+        self.place = sight.place(at)?;
         Ok(())
     }
 
@@ -318,10 +386,13 @@ impl FocusTrail {
             click.then_select_all = true;
             return;
         }
-        let Standing::Seen { view, owed } = &mut self.standing else {
-            return;
+        let (before, owed, behind_unseen) = match &mut self.standing {
+            Standing::Seen { view, owed } => (view.take(), *owed, None),
+            Standing::Lost(error, before @ Some(_)) => {
+                (before.take(), Owed::Nothing, Some(error.clone()))
+            }
+            Standing::Lost(_, None) | Standing::Sent(_) | Standing::Unseen => return,
         };
-        let (before, owed) = (view.take(), *owed);
         let before = if confirmed { None } else { before };
         self.standing = if before.is_some() || (confirmed && self.input_sent) {
             Standing::Sent(Sent {
@@ -330,6 +401,9 @@ impl FocusTrail {
                 input,
                 awaited: None,
                 then_select_all: false,
+                place: self.place.take(),
+                stayed: Cell::new(false),
+                behind_unseen,
             })
         } else {
             Standing::Seen { view: None, owed }
@@ -532,6 +606,9 @@ impl Sent {
         let Some(before) = &self.before else {
             return Ok(Effect::Whole);
         };
+        if self.behind_unseen.is_some() {
+            return self.effect_behind_unseen(view, sight);
+        }
         let (before, now) = match (before, view) {
             (FocusView::On(before), FocusView::On(now)) => (before, now),
             // On its way from one element to another it is on neither.
@@ -639,18 +716,58 @@ impl Sent {
         })
     }
 
-    /// Whether a click `at` this place is shown to be on `element`.
+    /// What `view` shows of a click behind input that was never seen to be
+    /// handled. Focus that moved, or a caret, may be the earlier input's
+    /// doing, so only where the click was tells: in the text field that has
+    /// the focus, where it leaves the focus whenever it is handled.
+    fn effect_behind_unseen(
+        &self,
+        view: &FocusView,
+        sight: &dyn FocusSight,
+    ) -> Result<Effect, ActionExecutionFailure> {
+        let (FocusView::On(now), Input::Click { at, count }) = (view, self.input) else {
+            return Ok(Effect::None);
+        };
+        let places_the_caret = now
+            .place
+            .is_some_and(|place| count == 1 || place.characters == 0);
+        Ok(
+            if places_the_caret && now.takes_text && self.lands_on(&now.handle, at, sight)? {
+                Effect::Partial(if self.then_select_all {
+                    Owed::CaretAndSelection
+                } else {
+                    Owed::Caret
+                })
+            } else {
+                Effect::None
+            },
+        )
+    }
+
+    /// Whether a click `at` this place is shown to be on `element`: the
+    /// window was in one place just before the click and has been seen there
+    /// since, and `element` lies under the click there.
     fn lands_on(
         &self,
         element: &ElementHandle,
         at: Option<LogicalPoint>,
         sight: &dyn FocusSight,
     ) -> Result<bool, ActionExecutionFailure> {
-        at.map_or(Ok(false), |at| {
-            sight
-                .under(element, at)
-                .map_err(ActionExecutionFailure::not_executed)
-        })
+        let (Some(at), Some(place)) = (at, self.place) else {
+            return Ok(false);
+        };
+        if !self.stayed.get() {
+            let now = sight
+                .place(at)
+                .map_err(ActionExecutionFailure::not_executed)?;
+            if now != Some(place) {
+                return Ok(false);
+            }
+            self.stayed.set(true);
+        }
+        sight
+            .under(element, place, at)
+            .map_err(ActionExecutionFailure::not_executed)
     }
 
     /// Whether the element holds as many characters more as were typed, less
@@ -679,6 +796,9 @@ mod tests {
         looks: Cell<usize>,
         /// The element that lies under every point.
         under: Option<&'static str>,
+        /// Where the window is at each look for its place, and the last of
+        /// them from then on.
+        places: RefCell<Vec<Option<LogicalRect>>>,
         /// How many looks the window keeps the focus for.
         held_for: usize,
     }
@@ -689,23 +809,46 @@ mod tests {
                 views: RefCell::new(views.into_iter().collect()),
                 looks: Cell::new(0),
                 under: None,
+                places: RefCell::new(vec![Some(whole_screen())]),
                 held_for: usize::MAX,
             }
+        }
+    }
+
+    /// What is shown next: each in turn, and the last from then on.
+    fn next<T: Clone>(shown: &RefCell<Vec<T>>) -> T {
+        let mut shown = shown.borrow_mut();
+        if shown.len() > 1 {
+            shown.remove(0)
+        } else {
+            shown[0].clone()
+        }
+    }
+
+    fn whole_screen() -> LogicalRect {
+        LogicalRect {
+            origin: LogicalPoint { x: 0.0, y: 0.0 },
+            width: 800.0,
+            height: 600.0,
         }
     }
 
     impl FocusSight for Shows {
         fn view(&self, _: Option<&ElementHandle>) -> Result<FocusView, ProtocolError> {
             self.looks.set(self.looks.get() + 1);
-            let mut views = self.views.borrow_mut();
-            Ok(if views.len() > 1 {
-                views.remove(0)
-            } else {
-                views[0].clone()
-            })
+            Ok(next(&self.views))
         }
 
-        fn under(&self, element: &ElementHandle, _: LogicalPoint) -> Result<bool, ProtocolError> {
+        fn place(&self, _: LogicalPoint) -> Result<Option<LogicalRect>, ProtocolError> {
+            Ok(next(&self.places))
+        }
+
+        fn under(
+            &self,
+            element: &ElementHandle,
+            _: LogicalRect,
+            _: LogicalPoint,
+        ) -> Result<bool, ProtocolError> {
             Ok(self.under == Some(element.0.as_str()))
         }
 
@@ -786,13 +929,15 @@ mod tests {
     /// it was refused.
     fn send(trail: &mut FocusTrail, sight: &Shows, action: &Action) -> Result<(), ErrorCode> {
         let token = waldo_controller::test_batch::token();
-        trail.before(action, sight, &token).map_err(|failure| {
-            assert!(matches!(
-                failure,
-                ActionExecutionFailure::NotExecuted { .. }
-            ));
-            failure.error().code
-        })?;
+        trail
+            .before(action, None, sight, &token)
+            .map_err(|failure| {
+                assert!(matches!(
+                    failure,
+                    ActionExecutionFailure::NotExecuted { .. }
+                ));
+                failure.error().code
+            })?;
         trail.after(action, &ActionRoute::VirtualKeyboard.into(), None);
         Ok(())
     }
@@ -854,6 +999,100 @@ mod tests {
             run(&elsewhere, &[click(), text("alice")]).unwrap_err(),
             (1, ErrorCode::WaitFailed)
         );
+    }
+
+    #[test]
+    fn a_press_is_on_the_field_only_where_the_window_stayed_in_a_known_place() {
+        let moved = LogicalRect {
+            width: 400.0,
+            ..whole_screen()
+        };
+        for (places, entered) in [
+            (vec![Some(whole_screen())], true),
+            (vec![None], false),
+            (vec![Some(whole_screen()), None], false),
+            (vec![Some(whole_screen()), Some(moved)], false),
+            (vec![None, Some(whole_screen())], false),
+            // It is over the window for a moment that something else lies.
+            (vec![Some(moved), None, None, Some(moved)], true),
+        ] {
+            let mut sight = Shows::new([field("name", 0)]);
+            sight.under = Some("name");
+            sight.places = RefCell::new(places.clone());
+            let result = run(&sight, &[click(), text("alice")]);
+            assert_eq!(result.is_ok(), entered, "{places:?}");
+        }
+    }
+
+    fn drag() -> Action {
+        Action::PointerDrag {
+            from: LogicalPoint { x: 5.0, y: 5.0 },
+            to: LogicalPoint { x: 9.0, y: 9.0 },
+            button: PointerButton::Primary,
+            duration_ms: 1,
+        }
+    }
+
+    #[test]
+    fn a_click_in_a_field_takes_the_text_there_whatever_input_before_it_went_unseen() {
+        let on_name = |views: Vec<FocusView>, actions: &[Action]| {
+            let mut sight = Shows::new(views);
+            sight.under = Some("name");
+            run(&sight, actions).map(|_| ())
+        };
+        let clicked = [drag(), click(), text("alice")];
+        for held in [field("name", 0), field("name", 5)] {
+            on_name(vec![held], &clicked).unwrap();
+        }
+        // The click may be what moves the focus there, and the keys to select
+        // all may follow it.
+        let mut moved = vec![field("other", 3); 130];
+        moved.push(field("name", 5));
+        on_name(moved, &clicked).unwrap();
+        let replaced = [drag(), click(), chord(&ALL), text("alice")];
+        on_name(vec![field("name", 5)], &replaced).unwrap();
+        // The text that then shows is behind all of it, so what follows is
+        // judged as ever.
+        let filled = [&clicked[..], &[chord(&["tab"]), text("secret")]].concat();
+        let shown = |last| [vec![field("name", 0); 140], vec![field("name", 5); 5], last].concat();
+        on_name(shown(vec![field("password", 0)]), &filled).unwrap();
+        assert_eq!(
+            on_name(shown(vec![]), &filled),
+            Err((4, ErrorCode::WaitFailed))
+        );
+    }
+
+    #[test]
+    fn input_that_went_unseen_still_holds_text_back_without_a_click_in_a_field() {
+        let refused = |under, focus: FocusView, actions: &[Action]| {
+            let mut sight = Shows::new([focus]);
+            sight.under = under;
+            assert_eq!(
+                run(&sight, actions).unwrap_err(),
+                (actions.len() - 1, ErrorCode::WaitFailed),
+                "{actions:?}"
+            );
+        };
+        // Nothing shows that the click was on the field with the focus.
+        refused(None, field("name", 0), &[drag(), click(), text("x")]);
+        // What it was on takes no text.
+        let button = element("open", false, 0, 0);
+        refused(Some("open"), button, &[drag(), click(), text("x")]);
+        // The input after it may still move the focus.
+        let then_key = [drag(), click(), chord(&["F8"]), text("x")];
+        refused(Some("name"), field("name", 0), &then_key);
+
+        // A window that took the focus keeps it from the text.
+        let mut left = Shows::new([field("name", 0)]);
+        left.under = Some("name");
+        left.held_for = 2;
+        let token = waldo_controller::test_batch::token();
+        let mut trail = FocusTrail::new(1);
+        send(&mut trail, &left, &drag()).unwrap();
+        send(&mut trail, &left, &click()).unwrap();
+        left.held_for = usize::MAX;
+        let refusal = trail.before(&text("x"), None, &left, &token).unwrap_err();
+        assert_eq!(refusal.error().code, ErrorCode::FocusChanged);
     }
 
     #[test]
@@ -953,7 +1192,7 @@ mod tests {
 
     #[test]
     fn a_selection_made_after_a_click_shows_that_the_click_left_the_focus() {
-        // Nothing shows where the click was, as in most tiled windows.
+        // Nothing shows where the click was, as in a window whose place is not known.
         let actions = [click(), chord(&ALL), text("bob")];
         let held = || vec![field("name", 5); 20];
         let mut views = held();
@@ -1136,6 +1375,9 @@ mod tests {
             input,
             awaited: None,
             then_select_all: false,
+            place: None,
+            stayed: Cell::new(false),
+            behind_unseen: None,
         };
         let typed = Input::Text(19);
         let patience = |sent: Sent| sent.patience().as_millis();

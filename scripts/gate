@@ -699,6 +699,8 @@ test_private_desktops() {
         "$gtk_runtime" -p waldo-service --test nested_service
     test_with_prerequisites text_is_refused_while_the_input_before_it_may_yet_open_a_window \
         "$gtk_runtime" -p waldo-service --test nested_service
+    test_with_prerequisites a_click_in_the_field_that_has_the_focus_takes_text_in_a_window_niri_does_not_place \
+        "$gtk_runtime" -p waldo-service --test nested_service
     test_with_prerequisites an_accessibility_action_reaches_only_the_window_its_observation_had_focused \
         "$gtk_runtime" -p waldo-service --test nested_service
     test_with_prerequisites an_element_action_reaches_a_window_beside_the_focused_one_and_leaves_focus_alone \

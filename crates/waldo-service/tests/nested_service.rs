@@ -1827,6 +1827,7 @@ fn launch_gtk(ambient: &PrivateDesktop, fixture: &str, arguments: &[&OsStr]) -> 
 /// the desktop they are on, and that before its directory.
 struct SlowForm {
     client: ControllerClient,
+    desktop: QueryResult,
     ready: Observation,
     record: PathBuf,
     _app: Process,
@@ -1864,6 +1865,7 @@ impl SlowForm {
         };
         Self {
             client,
+            desktop,
             ready,
             record,
             _app: app,
@@ -1994,6 +1996,51 @@ async fn text_is_refused_while_the_input_before_it_may_yet_open_a_window() {
         form.refuses_the_last(vec![input, typed("note", route)], events, &[code])
             .await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
+async fn a_click_in_the_field_that_has_the_focus_takes_text_in_a_window_niri_does_not_place() {
+    let automatic = waldo_protocol::TextRoutePreference::Automatic;
+    let mut form = SlowForm::open("wdtiled", Duration::from_millis(100)).await;
+    let window_id = form.ready.focus.window_id.clone().unwrap();
+    let narrow = Action::Window {
+        window_id,
+        operation: WindowOperation::SetSize {
+            width: 800,
+            height: 700,
+        },
+    };
+    act(&mut form.client, &form.ready, vec![narrow]).await;
+    let ready = observe(&mut form.client, &form.desktop).await;
+    let window = &query(&mut form.client, Some(DesktopSelector::Live {}))
+        .await
+        .windows[0];
+    let size = window.logical_size.unwrap();
+    assert_eq!((size.width, size.height), (800.0, 700.0));
+    assert_eq!(window.logical_bounds, None);
+
+    // The field is empty, then holds text with the caret already at its end.
+    // A drag over the empty part of the form shows nothing either.
+    let drag = Action::PointerDrag {
+        from: LogicalPoint { x: 300.0, y: 400.0 },
+        to: LogicalPoint { x: 340.0, y: 420.0 },
+        button: PointerButton::Primary,
+        duration_ms: 100,
+    };
+    for actions in [
+        vec![clicked(NAME_FIELD), typed("al", automatic)],
+        vec![clicked(NAME_FIELD), typed("ic", automatic)],
+        vec![drag, clicked(NAME_FIELD), typed("e", automatic)],
+    ] {
+        act(&mut form.client, &ready, actions).await;
+    }
+    let after = eventually("the text in the field", || {
+        let recorded = recorded_fields(&form.record);
+        (recorded["name"] == "alice").then_some(recorded)
+    })
+    .await;
+    assert_eq!(after["password"], "", "{after}");
 }
 
 /// What the fields of the window opened with `record` hold.
@@ -3883,7 +3930,7 @@ async fn a_login_page_is_filled_in(name: &str, browser: fn(&TestDirectory) -> Co
     };
     let (name_field, password_field) = (0.35, 0.75);
     let text = |text: &str| typed(text, Automatic);
-    let slow = page_address("login.html", "?slow=150&arrived");
+    let slow = page_address("login.html", "?slow=150&leaves=6000&arrived");
     let all = || pressed(&["ctrl", "a"]);
     let acts = [
         // The empty fields have nothing for the keys to select.
@@ -3928,6 +3975,17 @@ async fn a_login_page_is_filled_in(name: &str, browser: fn(&TestDirectory) -> Co
             ],
             "Waldo login: carol changed.",
         ),
+        // The key will take the focus to the password, long after the text is
+        // sent. The page comes to the click after that, and then to the text.
+        (
+            vec![
+                pressed(&["F8"]),
+                click(name_field),
+                text("ine"),
+                pressed(&["Return"]),
+            ],
+            "Waldo login: caroline changed.",
+        ),
     ];
     for (actions, title) in acts {
         page.act(actions).await;
@@ -3940,8 +3998,8 @@ async fn a_login_page_is_filled_in(name: &str, browser: fn(&TestDirectory) -> Co
     }
     page.titled("Waldo login: al@x.orgbb changed.").await;
 
-    // Niri does not say where a tiled window smaller than its output is, so
-    // only the selection shows that the click left the focus in the name.
+    // Niri does not say where a tiled window smaller than its output is, and
+    // the field that has the focus shows nothing of a click in it.
     let window = page.desktop.windows[0].id.clone();
     let operation = WindowOperation::SetSize {
         width: (screen.width * 0.6) as u32,
@@ -3971,6 +4029,17 @@ async fn a_login_page_is_filled_in(name: &str, browser: fn(&TestDirectory) -> Co
     ])
     .await;
     page.titled("Waldo login: dora moved.").await;
+    page.act(vec![
+        click_in(password_field),
+        text("on"),
+        click_in(name_field),
+        text("s"),
+        click_in(name_field),
+        text("x"),
+        pressed(&["Return"]),
+    ])
+    .await;
+    page.titled("Waldo login: dorasx movedon.").await;
 
     // Rich text takes text where the caret is, and keeps the rest of the
     // paragraph. A paste into one cannot be read back.
