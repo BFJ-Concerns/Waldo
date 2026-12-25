@@ -1270,12 +1270,12 @@ impl Controller {
 mod tests {
     use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
-    use waldo_protocol::{ConnectionId, DesktopId, DesktopKind};
+    use waldo_protocol::{ConnectionId, DesktopId};
 
     use super::{
-        BackendCleanup, Controller, DesktopCodes, DesktopSlot, ExecutionAuthority, FramePixels,
-        LeaseEnding, LeaseError, MAX_RETAINED_OBSERVATIONS, OBSERVATIONS_WITH_PIXELS,
-        ObservationGrounding, SessionCleanup,
+        BackendCleanup, Controller, DesktopCodes, ExecutionAuthority, FramePixels, LeaseEnding,
+        LeaseError, MAX_RETAINED_OBSERVATIONS, OBSERVATIONS_WITH_PIXELS, ObservationGrounding,
+        SessionCleanup,
     };
 
     const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1371,29 +1371,25 @@ mod tests {
         let mut controller = controller();
         let owner = controller.connect();
         let live = controller.live_desktop();
-        // Install a fixture whose opening order disagrees with its code order.
-        let later = (0..DesktopId::CODES)
-            .map(|n| DesktopId::from_index(n).unwrap())
-            .find(|id| *id != live)
-            .unwrap();
-        let first = (0..DesktopId::CODES)
-            .map(|n| DesktopId::from_index(n).unwrap())
-            .find(|id| *id != live && *id > later)
-            .unwrap();
-        controller.desktops.insert(
-            first,
-            DesktopSlot::new(1, DesktopKind::Private, Some(owner)),
-        );
-        controller.desktops.insert(
-            later,
-            DesktopSlot::new(2, DesktopKind::Private, Some(owner)),
-        );
+        // Codes are drawn at random, so leave one free at a time, and have the
+        // desktop opened first take the later code.
+        let mut codes = (0..DesktopId::CODES).filter(|n| DesktopId::from_index(*n) != Some(live));
+        let (earlier_code, later_code) = (codes.next().unwrap(), codes.next().unwrap());
+        let mut open_with_code = |code: u32| {
+            let issued = &mut controller.desktop_codes.issued;
+            issued.fill(u64::MAX);
+            issued[(code / 64) as usize] &= !(1 << (code % 64));
+            controller.open_private_desktop(owner).unwrap()
+        };
+        let first = open_with_code(later_code);
+        let second = open_with_code(earlier_code);
+        assert!(second < first, "the codes agree with the opening order");
         let listed: Vec<_> = controller
             .desktop_states()
             .iter()
             .map(|state| state.id)
             .collect();
-        assert_eq!(listed, [live, first, later]);
+        assert_eq!(listed, [live, first, second]);
         assert_eq!(controller.private_desktop_of(owner), Some(first));
     }
 
