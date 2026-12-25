@@ -16,10 +16,11 @@ permission for their accounts. One they are already signed in to on their
 live desktop needs permission for that desktop.
 
 Where only the live desktop is left, tell the operator in the conversation
-what Waldo reported, that you are turning to theirs for the task, and that a
-yes covers everything open there, because the question their app puts to them
-may say none of it. Then send your request there without waiting for a reply:
-the app asks them if no yes stands.
+what Waldo reported and that you are turning to theirs for the task. Where
+they have said that you may use it, report that to `permission`, as `SKILL.md`
+says, and go on. Otherwise say as well that a yes covers everything open
+there, because the question their app puts to them may not, and send your
+request there without waiting for a reply: the app asks them if no yes stands.
 
 ## A program that needs X11
 
