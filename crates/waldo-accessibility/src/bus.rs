@@ -38,7 +38,7 @@ pub(crate) fn connect(address: &str) -> zbus::Result<Connection> {
 #[derive(Clone, Copy)]
 pub(crate) struct Bus<'a> {
     pub(crate) connection: &'a Connection,
-    cancelled: Option<&'a dyn Fn() -> bool>,
+    cancelled: Option<&'a (dyn Fn() -> bool + Sync)>,
 }
 
 impl<'a> Bus<'a> {
@@ -52,7 +52,10 @@ impl<'a> Bus<'a> {
 
     /// The bus for a request whose calls are given up once `cancelled`
     /// says so.
-    pub(crate) fn cancellable(connection: &'a Connection, cancelled: &'a dyn Fn() -> bool) -> Self {
+    pub(crate) fn cancellable(
+        connection: &'a Connection,
+        cancelled: &'a (dyn Fn() -> bool + Sync),
+    ) -> Self {
         Self {
             connection,
             cancelled: Some(cancelled),
@@ -93,7 +96,7 @@ impl<'a> Bus<'a> {
 /// as the [`Bus`] it came from says.
 pub(crate) struct Object<'a> {
     proxy: Proxy<'a>,
-    cancelled: Option<&'a dyn Fn() -> bool>,
+    cancelled: Option<&'a (dyn Fn() -> bool + Sync)>,
 }
 
 impl Object<'_> {

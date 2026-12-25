@@ -18,7 +18,10 @@ pub use paste::{FocusedPaste, PasteReadback};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     ops::ControlFlow,
-    sync::{Mutex, MutexGuard},
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -53,6 +56,11 @@ const MAX_APPLICATIONS: usize = 128;
 /// How many top-level windows of the window's applications a snapshot reads.
 const MAX_TOP_LEVELS: usize = 64;
 const MAX_TEXT_CHARACTERS: usize = 512;
+/// How many elements a snapshot has asked for at a time, and how many of them
+/// at once. Reading one takes some twelve calls, each needing the answer of the
+/// one before, and most of the time goes in passing them back and forth.
+const READ_AHEAD: usize = 128;
+const READERS: usize = 8;
 /// How long a field set through `SetTextContents` has to show its text.
 const SET_TEXT_READBACK_DEADLINE: Duration = Duration::from_secs(1);
 const SET_TEXT_READBACK_POLL: Duration = Duration::from_millis(20);
@@ -654,6 +662,11 @@ trait AccessibilitySource {
     /// application has left the bus.
     fn application_process(&self, application: &ObjectKey) -> Result<Option<u32>, ProtocolError>;
     fn read(&self, key: &ObjectKey) -> Result<RawNode, ReadError>;
+    /// Reads each of `keys`, answering in their order with `None` for one
+    /// that has gone. Any other failure ends the reading.
+    fn read_each(&self, keys: &[ObjectKey]) -> Result<Vec<Option<RawNode>>, ProtocolError> {
+        keys.iter().map(|key| self.read(key).or_gone()).collect()
+    }
     /// What a search for the focused element needs of an object: whether it
     /// has focus, its identity where it does, and its children.
     fn read_focus(&self, key: &ObjectKey) -> Result<FocusNode, ReadError>;
@@ -691,6 +704,10 @@ impl AccessibilitySource for BusSource<'_> {
 
     fn read(&self, key: &ObjectKey) -> Result<RawNode, ReadError> {
         read_node(&self.bus, key)
+    }
+
+    fn read_each(&self, keys: &[ObjectKey]) -> Result<Vec<Option<RawNode>>, ProtocolError> {
+        read_nodes(&self.bus, keys)
     }
 
     fn read_focus(&self, key: &ObjectKey) -> Result<FocusNode, ReadError> {
@@ -879,6 +896,10 @@ fn read_tree(
         check()?;
         source.read(key).or_gone()
     };
+    let read_each = |keys: &[ObjectKey]| {
+        check()?;
+        source.read_each(keys)
+    };
     check()?;
     let lists_when_asked = source.ask_for_page(root)?;
     let deadline = Instant::now() + PAGE_DEADLINE;
@@ -896,7 +917,8 @@ fn read_tree(
         let left_out = walk(
             root.clone(),
             root_node.clone(),
-            read,
+            READ_AHEAD,
+            read_each,
             |node: &RawNode| (node.reach_of_children(), &node.children),
             |key, node, reach| {
                 visited.push((key, node, reach));
@@ -1141,9 +1163,10 @@ fn find_focus_until(
     let walked = walk(
         root.clone(),
         FocusNode::from(root_node),
-        |key| {
+        1,
+        |keys| {
             check()?;
-            let read = source.read_focus(key);
+            let read = source.read_focus(&keys[0]);
             // An application that did not answer is reported as such, not
             // as a search that ran out of time waiting for it.
             if let Err(ReadError::Unanswered(error)) = read {
@@ -1151,7 +1174,7 @@ fn find_focus_until(
                 return Err(error);
             }
             check()?;
-            read.or_gone()
+            Ok(vec![read.or_gone()?])
         },
         |node: &FocusNode| (node.reach_of_children, &node.children),
         |key, node, _| {
@@ -1901,6 +1924,48 @@ pub fn require_known_state(name: &str) -> Result<(), ProtocolError> {
             "{name:?} is not an AT-SPI state name"
         )))
     }
+}
+
+/// Reads each of `keys`, [`READERS`] of them at once, as
+/// [`AccessibilitySource::read_each`] says.
+fn read_nodes(bus: &Bus<'_>, keys: &[ObjectKey]) -> Result<Vec<Option<RawNode>>, ProtocolError> {
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    // Reads the next element nobody has taken until none is left or a read
+    // has failed: an application that does not answer is waited for once.
+    let read = || {
+        let mut nodes = Vec::new();
+        while !failed.load(Ordering::Relaxed) {
+            let place = next.fetch_add(1, Ordering::Relaxed);
+            let Some(key) = keys.get(place) else { break };
+            match read_node(bus, key).or_gone() {
+                Ok(node) => nodes.push((place, node)),
+                Err(error) => {
+                    failed.store(true, Ordering::Relaxed);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(nodes)
+    };
+    let mut nodes = vec![None; keys.len()];
+    let read_by_each = thread::scope(|scope| {
+        let readers: Vec<_> = (0..READERS.min(keys.len()))
+            .map(|_| scope.spawn(read))
+            .collect();
+        readers
+            .into_iter()
+            .map(|reader| {
+                reader
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect::<Result<Vec<_>, _>>()
+    })?;
+    for (place, node) in read_by_each.into_iter().flatten() {
+        nodes[place] = node;
+    }
+    Ok(nodes)
 }
 
 fn read_node(bus: &Bus<'_>, key: &ObjectKey) -> Result<RawNode, ReadError> {

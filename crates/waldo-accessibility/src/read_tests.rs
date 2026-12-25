@@ -11,7 +11,11 @@ use zbus::{
 };
 
 use super::*;
-use crate::{bus::CALL_LIMIT, handles::ElementOwners as _};
+use crate::{
+    bus::CALL_LIMIT,
+    handles::ElementOwners as _,
+    scripted::{Answer, ScriptedBus},
+};
 
 mod gtk;
 
@@ -1467,5 +1471,67 @@ fn set_text_is_read_back_until_the_field_holds_it_counted_in_characters() {
         };
         let execution = carry_out(connection, &set, &token()).unwrap();
         assert_eq!(execution.route, ActionRoute::Accessibility);
+    });
+}
+
+/// The window and the field of a scripted bus, over and over.
+fn many_elements() -> Vec<ObjectKey> {
+    let named = |path: &str| ObjectKey {
+        name: ":1.9".into(),
+        path: path.into(),
+    };
+    (0..40)
+        .map(|place| named(["/window", "/field", "/field"][place % 3]))
+        .collect()
+}
+
+#[test]
+fn elements_read_together_are_answered_for_in_their_order() {
+    let bus = ScriptedBus::start("words", (0, 0), |_, _| Answer::AsUsual);
+    let connection = bus::connect(bus.endpoints().session_bus().unwrap()).unwrap();
+    let nodes = read_nodes(&Bus::uncancelled(&connection), &many_elements()).unwrap();
+    let texts: Vec<_> = nodes
+        .iter()
+        .map(|node| node.as_ref().unwrap().text.as_deref())
+        .collect();
+    let expected: Vec<_> = (0..40)
+        .map(|place| (place % 3 != 0).then_some("words"))
+        .collect();
+    assert_eq!(texts, expected);
+}
+
+#[test]
+fn an_application_that_stops_answering_is_waited_for_once_however_much_is_read() {
+    let answered = std::sync::atomic::AtomicUsize::new(0);
+    let bus = ScriptedBus::start("words", (0, 0), move |_, _| {
+        if answered.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 50 {
+            Answer::AsUsual
+        } else {
+            Answer::Never
+        }
+    });
+    let connection = bus::connect(bus.endpoints().session_bus().unwrap()).unwrap();
+    let started = Instant::now();
+    let error = read_nodes(&Bus::uncancelled(&connection), &many_elements()).unwrap_err();
+    assert!(error.message.contains("did not answer"), "{error:?}");
+    assert!(started.elapsed() < CALL_LIMIT * 2);
+
+    // A Stop ends the wait of every one of them.
+    let cancellation = token();
+    let cancelled = || cancellation.is_cancelled();
+    let asked = bus.calls().len();
+    thread::scope(|scope| {
+        let reading = scope.spawn(|| {
+            let started = Instant::now();
+            let bus = Bus::cancellable(&connection, &cancelled);
+            (read_nodes(&bus, &many_elements()), started.elapsed())
+        });
+        while bus.calls().len() == asked {
+            thread::sleep(Duration::from_millis(1));
+        }
+        cancellation.cancel();
+        let (read, took) = reading.join().unwrap();
+        assert_eq!(read.unwrap_err().code, ErrorCode::Cancelled);
+        assert!(took < CALL_LIMIT);
     });
 }

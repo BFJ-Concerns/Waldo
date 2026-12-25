@@ -83,24 +83,31 @@ impl LeftOut {
     }
 }
 
-/// Visits a tree from its prefetched root, reading each later node with
+/// A node waiting in a walk, by its key, with what reading it gave once it has
+/// been read.
+type Waiting<K, N> = (K, Option<Option<N>>);
+
+/// Visits a tree from its prefetched root, reading the later nodes with
 /// `read`: breadth-first through what is showing, then through what is not.
 /// `children` gives a node's children and how soon they are read. Neither
 /// the visits nor the nodes waiting to be read grow past [`MAX_READS`], and
 /// nothing hidden is read once [`MAX_NODES`] have been, save the choices of a
 /// drop-down that has focus. Returns what was left
 /// out, or, where `visit` breaks the walk off, what had been by then.
+/// `read` is given up to `at_once` nodes that are next in one queue, and
+/// answers for each in turn. The visits are the same however many that is.
 /// A node `read` reports gone is skipped: an element that vanished mid-walk
 /// is simply no longer there. Any other read failure ends the walk as an
 /// error.
 pub(crate) fn walk<K: Clone, N>(
     root: K,
     root_node: N,
-    mut read: impl FnMut(&K) -> Result<Option<N>, ProtocolError>,
+    at_once: usize,
+    mut read: impl FnMut(&[K]) -> Result<Vec<Option<N>>, ProtocolError>,
     children: impl Fn(&N) -> (Reach, &[K]),
     mut visit: impl FnMut(K, N, Reach) -> ControlFlow<()>,
 ) -> Result<LeftOut, ProtocolError> {
-    let mut waiting: [VecDeque<K>; 4] = Default::default();
+    let mut waiting: [VecDeque<Waiting<K, N>>; 4] = Default::default();
     let mut left_out = LeftOut::default();
     let mut admitted = 1;
     let mut next = Some((root, root_node, Reach::Showing));
@@ -117,7 +124,7 @@ pub(crate) fn walk<K: Clone, N>(
             if found.len() > room {
                 left_out.note(below);
             }
-            queue.extend(found.iter().take(room).cloned());
+            queue.extend(found.iter().take(room).map(|key| (key.clone(), None)));
             if visit(key, node, reach).is_break() {
                 return Ok(left_out);
             }
@@ -133,11 +140,21 @@ pub(crate) fn walk<K: Clone, N>(
             waiting[reach as usize].clear();
             continue;
         }
-        let key = waiting[reach as usize]
-            .pop_front()
-            .expect("a queue found to hold a node");
+        let queue = &mut waiting[reach as usize];
+        if let Some((_, None)) = queue.front() {
+            let many = at_once.min(reach.limit() - admitted).min(queue.len());
+            let keys: Vec<K> = queue
+                .iter()
+                .take(many)
+                .map(|(key, _)| key.clone())
+                .collect();
+            for ((_, read), node) in queue.iter_mut().zip(read(&keys)?) {
+                *read = Some(node);
+            }
+        }
+        let (key, node) = queue.pop_front().expect("a queue found to hold a node");
         admitted += 1;
-        next = read(&key)?.map(|node| (key, node, reach));
+        next = node.flatten().map(|node| (key, node, reach));
     }
 }
 
@@ -206,14 +223,29 @@ mod tests {
     /// A tree given as each node's reach and children, and what a walk of it
     /// visited, read and left out.
     fn walked(tree: &[(Reach, Vec<usize>)]) -> (Vec<usize>, usize, LeftOut) {
+        let one_by_one = walked_reading(tree, 1);
+        for at_once in [2, 7, MAX_READS] {
+            let (visited, reads, left_out) = walked_reading(tree, at_once);
+            assert_eq!((&visited, left_out), (&one_by_one.0, one_by_one.2));
+            assert_eq!(reads, one_by_one.1, "{at_once} at once");
+        }
+        one_by_one
+    }
+
+    fn walked_reading(
+        tree: &[(Reach, Vec<usize>)],
+        at_once: usize,
+    ) -> (Vec<usize>, usize, LeftOut) {
         let mut visited = Vec::new();
         let mut reads = 0;
         let left_out = walk(
             0_usize,
             tree[0].clone(),
-            |key| {
-                reads += 1;
-                Ok(Some(tree[*key].clone()))
+            at_once,
+            |keys| {
+                assert!(keys.len() <= at_once);
+                reads += keys.len();
+                Ok(keys.iter().map(|key| Some(tree[*key].clone())).collect())
             },
             |node: &(Reach, Vec<usize>)| (node.0, node.1.as_slice()),
             |key, _, _| {
@@ -316,9 +348,10 @@ mod tests {
         let left_out = walk(
             0_usize,
             (1..=10).collect::<Vec<_>>(),
+            1,
             |_| {
                 reads += 1;
-                Ok(Some(Vec::new()))
+                Ok(vec![Some(Vec::new())])
             },
             |children: &Vec<usize>| (Reach::Showing, children.as_slice()),
             |key, _, _| {
@@ -352,6 +385,21 @@ mod tests {
         );
         assert_eq!(reach(&["showing"]), Reach::Showing);
         assert_eq!(reach(&["expandable", "focused"]), Reach::Hidden);
+    }
+
+    #[test]
+    fn what_is_showing_beneath_a_hidden_element_is_visited_at_once_however_many_are_read_together()
+    {
+        let tree = [
+            (Reach::Showing, vec![1, 2, 3]),
+            (Reach::Hidden, vec![4, 5]),
+            (Reach::Showing, Vec::new()),
+            (Reach::Showing, Vec::new()),
+            (Reach::Showing, vec![6]),
+            (Reach::Showing, Vec::new()),
+            (Reach::Showing, Vec::new()),
+        ];
+        assert_eq!(walked(&tree).0, [0, 1, 2, 3, 4, 6, 5]);
     }
 
     #[test]
