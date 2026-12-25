@@ -428,16 +428,22 @@ impl AccessibilityBackend {
         window_held: &dyn Fn(&WindowId) -> Result<(), ActionExecutionFailure>,
         cancellation: &ExecutionToken,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
-        let state = self.state.lock().map_err(|_| {
-            ActionExecutionFailure::not_executed(ProtocolError::backend_failure(
-                "accessibility handle registry is poisoned".to_owned(),
-                false,
-            ))
-        })?;
-        let observed = state
-            .registry
-            .observed_for_action(element, windows, operation)
-            .map_err(ActionExecutionFailure::not_executed)?;
+        let observed = || {
+            self.state()
+                .and_then(|state| {
+                    state
+                        .registry
+                        .observed_for_action(element, windows, operation)
+                })
+                .map_err(ActionExecutionFailure::not_executed)
+        };
+        // What the last press did may put another element in this one's place,
+        // so which element it is, is read only once the button has let go. The
+        // application answers every read below after it has.
+        if matches!(operation, AccessibilityOperation::Invoke { .. }) {
+            self.presses.wait_let_go(&observed()?.key, cancellation)?;
+        }
+        let observed = observed()?;
         let window = observed.window.clone();
         // A Stop that comes while Niri is asked is the reason nothing was
         // sent, whatever Niri then answers.
@@ -452,8 +458,9 @@ impl AccessibilityBackend {
             }
             held
         };
-        let connection = state.connection.clone();
-        drop(state);
+        let connection = self
+            .connection()
+            .map_err(ActionExecutionFailure::not_executed)?;
         let cancelled = || cancellation.is_cancelled();
         let bus = Bus::cancellable(&connection, &cancelled);
         let key = self.resolve_action_element(
@@ -462,10 +469,6 @@ impl AccessibilityBackend {
             observed,
             matches!(operation, AccessibilityOperation::SetValue { .. }),
         )?;
-        // The application answers the reads below after it has let go.
-        if matches!(operation, AccessibilityOperation::Invoke { .. }) {
-            self.presses.wait_let_go(&key, cancellation)?;
-        }
         let accessible =
             proxy(&bus, &key, ACCESSIBLE).map_err(ActionExecutionFailure::not_executed)?;
         read_before_action(required(

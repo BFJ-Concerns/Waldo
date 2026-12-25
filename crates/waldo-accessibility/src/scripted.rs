@@ -53,6 +53,8 @@ pub struct Field {
     /// Whether the field offers `EditableText`.
     pub editable_text: bool,
     pub password: bool,
+    /// The identity its toolkit gives it, empty where it gives none.
+    pub accessible_id: String,
     /// What is embedded in the field, for each `\u{fffc}` in its text.
     pub embedded: Vec<Embedded>,
 }
@@ -125,6 +127,7 @@ impl ScriptedBus {
                 toolkit: "Scripted",
                 editable_text: true,
                 password: false,
+                accessible_id: String::new(),
                 embedded: Vec::new(),
             }),
             script: Box::new(script),
@@ -333,6 +336,7 @@ async fn reply(
             }
             if path == FIELD {
                 interfaces.insert(Interface::Text);
+                interfaces.insert(Interface::Action);
                 if field.editable_text {
                     interfaces.insert(Interface::EditableText);
                 }
@@ -377,7 +381,18 @@ async fn reply(
         ("Application", "ToolkitName") => {
             connection.reply(&header, &Value::from(field.toolkit)).await
         }
-        ("Accessible", "AccessibleId") => connection.reply(&header, &Value::from("")).await,
+        ("Accessible", "AccessibleId") => {
+            let id = if path == FIELD {
+                field.accessible_id.as_str()
+            } else {
+                ""
+            };
+            connection.reply(&header, &Value::from(id)).await
+        }
+        ("Action", "GetActions") => {
+            let actions = [("activate", "Activates the field", "")];
+            connection.reply(&header, &actions.as_slice()).await
+        }
         ("Component", "GetExtents") => {
             connection
                 .reply(&header, &(0_i32, 0_i32, SIZE.0, SIZE.1))
@@ -403,7 +418,8 @@ async fn reply(
         (
             "Component" | "Text" | "EditableText",
             "GrabFocus" | "SetCaretOffset" | "InsertText" | "DeleteText" | "SetTextContents",
-        ) => connection.reply(&header, &true).await,
+        )
+        | ("Action", "DoAction") => connection.reply(&header, &true).await,
         _ => {
             connection
                 .reply_dbus_error(&header, fdo::Error::NotSupported(call))

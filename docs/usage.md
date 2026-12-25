@@ -827,7 +827,8 @@ the `accessibility` route, then says depends on how far the action had got:
   `indeterminate` with `verification_failed`.
 - An `invoke` of the element invoked just before waits up to 0.3 seconds for the
   button to let go of that press. A Stop meanwhile leaves it `failed` with
-  `cancelled`, not sent.
+  `cancelled`, not sent. Where another element has taken its place by then, it is
+  `failed` with `stale_accessibility_target`, and nothing is pressed.
 - `invoke` and `set_value` read nothing back, so a Stop that comes after the
   application's answer leaves them `executed`.
 - Text that replaces a selection is two requests, one to remove the selection and
