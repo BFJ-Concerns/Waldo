@@ -86,11 +86,18 @@ impl Reading {
         } else if pointer_moved && self.state == ApplicationFrameState::Unchanged {
             self.state = ApplicationFrameState::CursorOnly;
         }
-        if self.state == ApplicationFrameState::Changing
-            && self.caret.undecided_since().is_none()
-            && now.saturating_duration_since(self.last_change) >= SETTLE_QUIET_PERIOD
-        {
-            self.state = ApplicationFrameState::Settled;
+        // A frame that had settled is changing again while a narrow difference
+        // begun since is undecided.
+        if matches!(
+            self.state,
+            ApplicationFrameState::Changing | ApplicationFrameState::Settled
+        ) {
+            let quiet = now.saturating_duration_since(self.last_change) >= SETTLE_QUIET_PERIOD;
+            self.state = if quiet && self.caret.undecided_since().is_none() {
+                ApplicationFrameState::Settled
+            } else {
+                ApplicationFrameState::Changing
+            };
         }
     }
 
@@ -1141,6 +1148,32 @@ mod tests {
 
         assert_eq!(settling.frame_state, ApplicationFrameState::Settled);
         assert_eq!(settling.frames_compared, 7);
+    }
+
+    #[test]
+    fn a_narrow_change_begun_after_the_frame_settled_is_followed_too() {
+        // The bar grows at 50 milliseconds and has held still for long enough
+        // at 200. The cursor goes off at 150, which keeps the look going, and a
+        // thin line appears at 250.
+        let run = |line_until| {
+            Scripts::default().run(30, true, |at| {
+                let width = if at < 50 { 10 } else { 60 };
+                (
+                    width,
+                    !(150..600).contains(&at),
+                    (250..line_until).contains(&at),
+                )
+            })
+        };
+
+        let stays = run(u64::MAX);
+        assert_eq!(stays.frame_state, ApplicationFrameState::Changing);
+        assert!(stays.deadline_reached);
+        // One that turns back, as a caret does, leaves the bar's change
+        // settled.
+        let blinks = run(800);
+        assert_eq!(blinks.frame_state, ApplicationFrameState::Settled);
+        assert!(!blinks.deadline_reached);
     }
 
     #[test]
