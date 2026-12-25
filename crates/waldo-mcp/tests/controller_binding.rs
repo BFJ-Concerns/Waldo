@@ -1657,6 +1657,80 @@ async fn under_2026_07_28_each_private_request_starts_a_desktop_named_by_its_id_
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }
 
+/// The server names the desktop it stands up for such a request, and the
+/// controller calls a named desktop that ended over for good.
+#[tokio::test]
+async fn under_2026_07_28_a_request_whose_new_desktop_ends_under_it_is_told_to_ask_again() {
+    use waldo_protocol::{ClientMessage, ErrorCode, ServerMessage};
+    let mut controller = ScriptedController::start(|message| {
+        let desktop_id = waldo_protocol::DesktopId::from_index(1).unwrap();
+        Reply::Answer(Box::new(match message {
+            ClientMessage::StartDesktop { request_id } => ServerMessage::DesktopStarted {
+                request_id: *request_id,
+                result: waldo_protocol::StartDesktopResult { desktop_id },
+            },
+            other => ServerMessage::Error {
+                request_id: Some(other.request_id()),
+                error: ProtocolError {
+                    code: ErrorCode::UnknownDesktop,
+                    message: "its compositor stopped running".into(),
+                    retryable: false,
+                },
+            },
+        }))
+    });
+    let (mut writer, server_reader) = tokio::io::duplex(64 * 1024);
+    let (server_writer, reader) = tokio::io::duplex(512 * 1024);
+    let server = McpServer::new(controller.path.clone());
+    let mcp_task = tokio::spawn(async move { server.run(server_reader, server_writer).await });
+    let mut reader = BufReader::new(reader).lines();
+
+    // This controller does not say which desktop is the live one, so one named
+    // needs a yes.
+    let yes = json!({"live_desktop": "once"});
+    send(&mut writer, modern_call(90, "permission", yes)).await;
+    assert_eq!(receive_within(&mut reader).await["id"], 90);
+    let source = json!({"type": "output", "output_id": "DP-1"});
+    let existing = json!({
+        "type": "existing",
+        "desktop_id": waldo_protocol::DesktopId::from_index(1).unwrap()
+    });
+    let calls = [
+        (
+            "query",
+            json!({"include_windows": false, "desktop": {"type": "private"}}),
+            true,
+        ),
+        ("query", json!({"include_windows": false}), true),
+        (
+            "observe",
+            json!({"source": source, "include_accessibility": false, "desktop": {"type": "private"}}),
+            true,
+        ),
+        (
+            "query",
+            json!({"include_windows": false, "desktop": existing}),
+            false,
+        ),
+    ];
+    for (id, (name, arguments, retryable)) in (1..).zip(calls) {
+        send(&mut writer, modern_call(id, name, arguments.clone())).await;
+        let answer = receive_within(&mut reader).await;
+        let error = &answer["result"]["structuredContent"]["error"];
+        assert_eq!(error["code"], "unknown_desktop", "{answer}");
+        assert_eq!(
+            error["retryable"], retryable,
+            "{name} {arguments}: {answer}"
+        );
+    }
+    // Each of the first three is a start, the request and the desktop's end.
+    assert_eq!(controller.received(10).await.len(), 10);
+
+    drop(writer);
+    mcp_task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(controller.path.parent().unwrap());
+}
+
 /// Private desktops whose start waits until the test lets it finish, so a
 /// request can be cancelled while its desktop starts.
 struct HeldDesktops {
