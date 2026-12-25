@@ -382,8 +382,12 @@ impl ControllerService {
         let mut connections = JoinSet::new();
         let mut lease_reaper = tokio::time::interval(Duration::from_millis(100));
         let desktop_timeout = self.private_desktop_idle_timeout;
+        // The first sweep waits its turn too: there is no private desktop yet
+        // for one to find, and one due at once would run at no certain moment
+        // among the first requests.
+        let sweep_every = Duration::from_secs(30).min(desktop_timeout / 4);
         let mut desktop_reaper =
-            tokio::time::interval(Duration::from_secs(30).min(desktop_timeout / 4));
+            tokio::time::interval_at(tokio::time::Instant::now() + sweep_every, sweep_every);
 
         let result = loop {
             tokio::select! {
@@ -2184,6 +2188,7 @@ mod tests {
         use std::{
             fs,
             io::Write,
+            num::NonZeroU64,
             os::unix::fs::DirBuilderExt,
             path::PathBuf,
             process::{Command, Stdio},
@@ -2215,7 +2220,9 @@ mod tests {
             ))),
             Arc::new(NestedDesktops::new(settings, root.0.join("desktops"))),
         )
-        .unwrap();
+        .unwrap()
+        // The sweep comes round four times in each timeout: here, every second.
+        .with_private_desktop_idle_timeout(NonZeroU64::new(4).unwrap());
         let state = Arc::clone(&service.state);
         let owner = state.controller.lock().await.connect();
         let id = state
@@ -2249,8 +2256,8 @@ mod tests {
         }
         assert!(std::os::unix::net::UnixStream::connect(&wayland).is_ok());
 
-        // The reaper ticks when the service starts. Advance the last-use
-        // timestamp to its deadline before the tick, without waiting hours.
+        // The sweep starts with the service. Put the last use past any
+        // deadline first, so that the first one finds the desktop unused.
         state.desktops.get(id).unwrap().age_to_idle_deadline();
         let (shutdown, stopped) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(service.run_until(async {
