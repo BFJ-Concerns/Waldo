@@ -40,12 +40,49 @@
 //! or deleted moves the caret along with the glyphs, so its difference
 //! spans both of the caret's places and is wider than a caret.
 //!
+//! A terminal's cursor is a block the size of a character cell, too wide for
+//! that rule, and a cell of that size also holds what a program draws: a
+//! spinner turns back just as a blink does. What tells a cursor over an empty
+//! cell is that the whole cell goes from one flat colour to another, which no
+//! character does. kitty and Alacritty both blink so, every pixel of the cell
+//! at once about each half second. Two frames that differ only in a
+//! rectangle that is one colour in each, no larger than [`BLOCK_MAX_WIDTH`]
+//! by [`CARET_MAX_HEIGHT`] and taller than it is wide, as a cell is, are
+//! judged as a caret's are, by whether the pixels turn back. A cursor that
+//! moves on by a cell fills two, neither flat across both, and is a change.
+//! Unlike a narrow difference, a block that has not turned back when a second
+//! has passed is a change even where it holds still, since a cursor would
+//! have turned. So something flat that an application draws once, a cell of a
+//! bar say, still settles. Turning back is showing the look it had before, so
+//! a cursor that fades is followed only where a frame catches it whole.
+//! [`crate::settle`] weighs each block both ways until it is known which it is.
+//! Captures slower than a cursor blinks can catch it in the same look for a
+//! whole second, and it is then taken for a change.
+//!
+//! Two frames alone cannot say whether a block is a blink, so whether a frame
+//! has changed since an earlier one is answered, where they differ in a block,
+//! by watching that cell on: [`Block::watch`] says it changed unless the cell
+//! turns back.
+//!
+//! A cursor seen to blink where the earlier frame shows an empty cell may have
+//! blinked in place or have come there, as it does when a space is typed: the
+//! earlier frame does not show where it was. That is told as undecided and not
+//! as no change, which leaves the frame `changing`. Where the earlier frame
+//! shows the cursor, one that moves changes two cells and is a change.
+//!
+//! Two things a cursor does are not told so. One that blinks over a
+//! character differs from the cell without it in some of the character's
+//! pixels and not in others, as one character replacing another does, so it
+//! counts as a change. So does an underline, which looks no different from a
+//! step of a progress bar.
+//!
 //! The comparison is of decoded pixels. Frames that cannot be decoded, or
 //! that differ in size, are taken to differ by more than a caret.
 
 use std::{
     cmp::Ordering,
     collections::BTreeMap,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -55,6 +92,9 @@ use image::RgbaImage;
 const CARET_MAX_WIDTH: f64 = 3.0;
 /// The tallest caret, in logical pixels: a line of large text.
 const CARET_MAX_HEIGHT: f64 = 64.0;
+/// The widest block cursor, in logical pixels: a cell of large text is about
+/// half as wide as it is tall.
+const BLOCK_MAX_WIDTH: f64 = 32.0;
 /// The longest a caret shows one look before it turns back: GTK's default
 /// shows it for 0.8 seconds of each 1.2, and Qt and Chromium for half of a
 /// second.
@@ -63,6 +103,8 @@ pub(crate) const CARET_TURN: Duration = Duration::from_secs(1);
 /// turn again unseen: GTK holds its caret solid, and then off, for 0.3 seconds
 /// of each blink.
 const CARET_UNSEEN_TURN: Duration = Duration::from_millis(250);
+/// The pause between two looks at a block being watched.
+const BLOCK_WATCH_INTERVAL: Duration = Duration::from_millis(20);
 /// How many narrow differences, none of which turns back, a change takes where
 /// frames came further apart than [`CARET_UNSEEN_TURN`]. Each frame can then
 /// catch a fading caret further on in a different blink, and a few in a row do
@@ -76,13 +118,78 @@ pub(crate) enum Difference {
     None,
     /// Only in these pixels, which a caret could fill.
     CaretSized(ChangedPixels),
-    /// By more than a caret could, or in a way that could not be measured.
+    /// Only in these pixels, a cell that went from one flat colour to
+    /// another, as a terminal's block cursor blinks.
+    Block(Block),
+    /// By more than either could, or in a way that could not be measured.
     Wider,
 }
 
 /// The pixels in which two frames differ.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ChangedPixels(Vec<ChangedPixel>);
+
+/// A cell that is one flat colour in each of two frames, and not the same.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Block {
+    pub(crate) pixels: ChangedPixels,
+    /// Whether the earlier frame shows the cell as empty, the colour of what
+    /// surrounds it, so that a cursor there now was not seen there before.
+    appeared: bool,
+}
+
+/// What watching a block showed it to be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Watched {
+    /// It stood for as long as no cursor does.
+    Change,
+    /// It turned back, as a cursor that stayed where it was does.
+    Blink,
+    /// It turned back, and the earlier frame does not show whether the cursor
+    /// was there.
+    UnplacedBlink,
+}
+
+impl Block {
+    /// Watches the cell in frames `capture` returns as PNGs, until it turns
+    /// back to its earlier look or a cursor would have.
+    pub(crate) fn watch<E>(
+        &self,
+        mut capture: impl FnMut() -> Result<Arc<[u8]>, E>,
+    ) -> Result<Watched, E> {
+        let mut first_look = None;
+        let mut last_frame: Option<Arc<[u8]>> = None;
+        loop {
+            let frame = capture()?;
+            let now = Instant::now();
+            if last_frame.as_ref() != Some(&frame) && self.turned_back(&frame) {
+                return Ok(if self.appeared {
+                    Watched::UnplacedBlink
+                } else {
+                    Watched::Blink
+                });
+            }
+            let since = *first_look.get_or_insert(now);
+            if now.saturating_duration_since(since) >= CARET_TURN {
+                return Ok(Watched::Change);
+            }
+            last_frame = Some(frame);
+            std::thread::sleep(BLOCK_WATCH_INTERVAL);
+        }
+    }
+
+    /// Whether the PNG `frame` shows every pixel of the cell as it was in the
+    /// earlier frame.
+    fn turned_back(&self, frame: &[u8]) -> bool {
+        decode(frame).is_some_and(|image| {
+            self.pixels.0.iter().all(|pixel| {
+                image
+                    .get_pixel_checked(pixel.at.0, pixel.at.1)
+                    .is_some_and(|now| now.0 == pixel.before)
+            })
+        })
+    }
+}
 
 /// A pixel, by column and row in physical pixels, and its value in each of
 /// two frames.
@@ -118,27 +225,42 @@ pub(crate) fn difference(
     }
     Some(match changed_region(&previous, &current) {
         None => Difference::None,
-        Some(region)
-            if region.right - region.left < physical(CARET_MAX_WIDTH, scale)
-                && region.bottom - region.top < physical(CARET_MAX_HEIGHT, scale) =>
-        {
+        Some(region) if region.fits(CARET_MAX_WIDTH, CARET_MAX_HEIGHT, scale) => {
             Difference::CaretSized(changed_pixels(&previous, &current, region))
+        }
+        Some(region)
+            if region.fits(BLOCK_MAX_WIDTH, CARET_MAX_HEIGHT, scale)
+                && region.bottom - region.top > region.right - region.left
+                && is_flat(&previous, region)
+                && is_flat(&current, region) =>
+        {
+            Difference::Block(Block {
+                pixels: changed_pixels(&previous, &current, region),
+                appeared: is_empty(&previous, region),
+            })
         }
         Some(_) => Difference::Wider,
     })
 }
 
-/// Whether the PNG frame `later` differs from `earlier`, both captured at
-/// `scale`, by more than a caret could: the test of whether an application's
-/// frame has changed since an earlier observation of it. `None` where
-/// `interrupted` answered true between the steps of the comparison.
-pub(crate) fn changed_beyond_caret(
+/// Whether an application's frame has changed since an earlier observation of
+/// it, by more than a caret or a block cursor could change it. `later` and
+/// `earlier` are PNG frames captured at `scale`; `capture` takes another frame
+/// of the same source, and is called only where they differ in a block. `None`
+/// where `interrupted` answered true between the steps of the comparison.
+pub(crate) fn changed_beyond_caret<E>(
     earlier: &[u8],
     later: &[u8],
     scale: f64,
     interrupted: impl Fn() -> bool,
-) -> Option<bool> {
-    difference(earlier, later, scale, interrupted).map(|difference| difference == Difference::Wider)
+    capture: impl FnMut() -> Result<Arc<[u8]>, E>,
+) -> Result<Option<Watched>, E> {
+    Ok(match difference(earlier, later, scale, interrupted) {
+        None => None,
+        Some(Difference::Wider) => Some(Watched::Change),
+        Some(Difference::None | Difference::CaretSized(_)) => Some(Watched::Blink),
+        Some(Difference::Block(block)) => Some(block.watch(capture)?),
+    })
 }
 
 /// What a difference between a frame and the one before it is.
@@ -153,8 +275,9 @@ pub(crate) enum Verdict {
 }
 
 /// Follows the differences between successive frames, telling which are a
-/// change to what the application shows and which a caret's blink.
-#[derive(Debug, Default)]
+/// change to what the application shows and which a caret's blink. A block is
+/// a change here: [`StandingBlock`] follows one that may be a cursor's.
+#[derive(Clone, Debug, Default)]
 pub(crate) struct CaretBlinks {
     /// What each pixel a narrow difference changed has done since the last
     /// wider difference.
@@ -205,7 +328,7 @@ impl CaretBlinks {
         }
         match difference {
             Difference::None => Verdict::NoChange,
-            Difference::Wider => {
+            Difference::Block(_) | Difference::Wider => {
                 self.pixels.clear();
                 self.undecided = None;
                 Verdict::Change
@@ -315,6 +438,65 @@ impl CaretBlinks {
     }
 }
 
+/// A block that changed and has not turned back since.
+#[derive(Clone, Debug)]
+pub(crate) struct StandingBlock {
+    /// When it was first seen changed.
+    since: Instant,
+    /// Whether it appeared in a cell that was empty before, so that a cursor
+    /// blinking there may have come there.
+    appeared: bool,
+    /// The look each of its pixels had before, and has now.
+    pixels: BTreeMap<(u32, u32), ([u8; 4], [u8; 4])>,
+}
+
+impl StandingBlock {
+    /// Follows what `block`, first seen at `since`, changed that none of
+    /// `others` holds, or nothing where they hold all of it.
+    pub(crate) fn new<'a>(
+        block: &Block,
+        since: Instant,
+        others: impl Iterator<Item = &'a Self> + Clone,
+    ) -> Option<Self> {
+        let pixels: BTreeMap<_, _> = block
+            .pixels
+            .0
+            .iter()
+            .filter(|pixel| {
+                others
+                    .clone()
+                    .all(|other| !other.pixels.contains_key(&pixel.at))
+            })
+            .map(|pixel| (pixel.at, (pixel.before, pixel.after)))
+            .collect();
+        (!pixels.is_empty()).then_some(Self {
+            since,
+            appeared: block.appeared && pixels.len() == block.pixels.0.len(),
+            pixels,
+        })
+    }
+
+    /// Records what `changed` does to it, and says whether it still stands: it
+    /// has turned back once every pixel of it is as it was before.
+    pub(crate) fn stands_after(&mut self, changed: &ChangedPixels) -> bool {
+        for pixel in &changed.0 {
+            if let Some((_, now)) = self.pixels.get_mut(&pixel.at) {
+                *now = pixel.after;
+            }
+        }
+        self.pixels.values().any(|(before, now)| before != now)
+    }
+
+    pub(crate) fn appeared(&self) -> bool {
+        self.appeared
+    }
+
+    /// Whether it has stood at `at` for longer than a cursor would.
+    pub(crate) fn outlasts_a_cursor(&self, at: Instant) -> bool {
+        at.saturating_duration_since(self.since) >= CARET_TURN
+    }
+}
+
 impl PixelHistory {
     /// Whether every channel that has moved has turned back the way it came:
     /// one that has only ever moved one way is no caret's, whichever other
@@ -341,6 +523,44 @@ struct Region {
     top: u32,
     right: u32,
     bottom: u32,
+}
+
+impl Region {
+    /// Whether it is no larger than `width` by `height` logical pixels.
+    fn fits(self, width: f64, height: f64, scale: f64) -> bool {
+        self.right - self.left < physical(width, scale)
+            && self.bottom - self.top < physical(height, scale)
+    }
+}
+
+/// Whether every pixel of `region` is the same colour.
+fn is_flat(image: &RgbaImage, region: Region) -> bool {
+    let colour = image.get_pixel(region.left, region.top);
+    (region.top..=region.bottom)
+        .all(|y| (region.left..=region.right).all(|x| image.get_pixel(x, y) == colour))
+}
+
+/// Whether `region` is the colour of most of the pixels just outside it, as an
+/// empty cell is and a cursor's is not.
+fn is_empty(image: &RgbaImage, region: Region) -> bool {
+    let colour = image.get_pixel(region.left, region.top);
+    let (left, right) = (region.left.saturating_sub(1), region.right + 1);
+    let (top, bottom) = (region.top.saturating_sub(1), region.bottom + 1);
+    let (mut around, mut same) = (0, 0);
+    for y in top..=bottom {
+        for x in left..=right {
+            let inside = (region.left..=region.right).contains(&x)
+                && (region.top..=region.bottom).contains(&y);
+            if inside {
+                continue;
+            }
+            if let Some(pixel) = image.get_pixel_checked(x, y) {
+                around += 1;
+                same += u32::from(pixel == colour);
+            }
+        }
+    }
+    same * 2 > around
 }
 
 /// The smallest rectangle holding every pixel that differs between two
@@ -404,7 +624,30 @@ mod tests {
 
     use image::{ImageFormat, Rgba, RgbaImage};
 
-    use super::{CARET_TURN, CaretBlinks, Difference, Verdict, changed_beyond_caret, difference};
+    use super::{CARET_TURN, CaretBlinks, Difference, Verdict, Watched, difference};
+
+    /// What the frames after `later`, taken as they are asked for, show of a
+    /// frame since `earlier`. The last of them stays.
+    fn changed_beyond_caret(
+        earlier: &RgbaImage,
+        later: &RgbaImage,
+        after: &[RgbaImage],
+    ) -> Watched {
+        let mut after = after.iter();
+        let mut shown = later;
+        super::changed_beyond_caret(
+            &png(earlier),
+            &png(later),
+            1.0,
+            || false,
+            || {
+                shown = after.next().unwrap_or(shown);
+                Ok::<_, ()>(png(shown).into())
+            },
+        )
+        .unwrap()
+        .unwrap()
+    }
 
     const BACKGROUND: Rgba<u8> = Rgba([250, 250, 250, 255]);
     const INK: Rgba<u8> = Rgba([20, 20, 20, 255]);
@@ -493,6 +736,77 @@ mod tests {
         assert!(!caret_sized(&before, &tall, 1.0));
     }
 
+    /// A terminal's line of cells, 9 by 20 pixels each, light on dark, with
+    /// a block cursor in the cell `cursor` where there is one.
+    fn terminal(cursor: Option<u32>) -> RgbaImage {
+        let mut image = RgbaImage::from_pixel(200, 60, Rgba([0, 0, 0, 255]));
+        if let Some(cell) = cursor {
+            fill_cell(&mut image, cell, |_, _| true);
+        }
+        image
+    }
+
+    /// Draws in light those pixels of a cell that `drawn` answers true for.
+    fn fill_cell(image: &mut RgbaImage, cell: u32, drawn: impl Fn(u32, u32) -> bool) {
+        for x in 0..9 {
+            for y in 0..20 {
+                if drawn(x, y) {
+                    image.put_pixel(9 * cell + x, 20 + y, Rgba([204, 204, 204, 255]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_whole_cell_changing_colour_is_a_block() {
+        let empty = terminal(None);
+        let cell = |drawn: fn(u32, u32) -> bool| {
+            let mut image = terminal(None);
+            fill_cell(&mut image, 4, drawn);
+            image
+        };
+        let block = |before: &RgbaImage, after: &RgbaImage| {
+            matches!(measure(before, after, 1.0), Difference::Block(_))
+        };
+
+        assert!(block(&empty, &terminal(Some(4))));
+        assert!(block(&terminal(Some(4)), &empty));
+        // Two looks of a spinner, which turn back as a cursor does.
+        let (rising, falling) = (cell(|x, y| x == y / 2), cell(|x, y| x == 9 - y / 2));
+        assert!(!block(&rising, &falling));
+        // Part of the cell, which another character's strokes would be.
+        assert!(!block(&empty, &cell(|x, y| y > 2 || x > 2)));
+        // The cursor moving on to the next cell fills both.
+        assert!(!block(&terminal(Some(4)), &terminal(Some(5))));
+        // A flat square, as an indicator light is, and a larger panel.
+        assert!(!block(&empty, &cell(|_, y| y < 9)));
+        let mut panel = terminal(None);
+        for x in 0..40 {
+            for y in 0..60 {
+                panel.put_pixel(x, y, INK);
+            }
+        }
+        assert!(!block(&empty, &panel));
+    }
+
+    #[test]
+    fn a_block_counts_as_a_change_since_an_earlier_frame_unless_it_turns_back() {
+        let (on, off) = (terminal(Some(4)), terminal(None));
+
+        // Drawn or cleared once, it stays.
+        assert_eq!(changed_beyond_caret(&off, &on, &[]), Watched::Change);
+        assert_eq!(changed_beyond_caret(&on, &off, &[]), Watched::Change);
+        // A cursor turns back. Where the earlier frame shows it, it was there.
+        assert_eq!(
+            changed_beyond_caret(&on, &off, &[off.clone(), on.clone()]),
+            Watched::Blink
+        );
+        assert_eq!(
+            changed_beyond_caret(&off, &on, &[on.clone(), off.clone()]),
+            Watched::UnplacedBlink
+        );
+    }
+
     #[test]
     fn frames_that_cannot_be_compared_differ_by_more_than_a_caret() {
         let frame = png(&field(50, 230));
@@ -521,16 +835,21 @@ mod tests {
 
     #[test]
     fn only_a_difference_wider_than_a_caret_is_a_change_since_an_earlier_frame() {
-        let earlier = png(&field(50, 230));
+        let earlier = field(50, 230);
+        let changed = |later: &RgbaImage| changed_beyond_caret(&earlier, later, &[]);
 
-        let changed = |later: &[u8]| changed_beyond_caret(&earlier, later, 1.0, || false);
-
-        assert_eq!(changed(&earlier), Some(false));
-        assert_eq!(changed(&png(&field(50, 0))), Some(false));
-        assert_eq!(changed(&png(&field(53, 230))), Some(true));
+        assert_eq!(changed(&earlier), Watched::Blink);
+        assert_eq!(changed(&field(50, 0)), Watched::Blink);
+        assert_eq!(changed(&field(53, 230)), Watched::Change);
         assert_eq!(
-            changed_beyond_caret(&earlier, &png(&field(53, 230)), 1.0, || true),
-            None
+            super::changed_beyond_caret(
+                &png(&earlier),
+                &png(&field(53, 230)),
+                1.0,
+                || true,
+                || Err(())
+            ),
+            Ok(None)
         );
     }
 

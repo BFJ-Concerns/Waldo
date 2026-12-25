@@ -106,10 +106,13 @@ pub(crate) fn tool_response(mut response: ServerMessage, presentation: ImagePres
     .expect("tool result serialises")
 }
 
-/// Adds to a served call's result what of the person's answer could not be
-/// kept, which they gave to a question the call had put.
-pub(crate) fn note_permission_limitation(result: &mut Value, limitation: &str) {
-    result["structuredContent"]["permission_limitation"] = json!(limitation);
+/// Adds to the result of a call the person was asked for that they were asked
+/// just now, and what of their answer could not be kept.
+pub(crate) fn note_permission_asked(result: &mut Value, limitations: &[String]) {
+    result["structuredContent"]["permission_asked_now"] = json!(true);
+    if !limitations.is_empty() {
+        result["structuredContent"]["permission_limitation"] = json!(limitations.join(" "));
+    }
     result["content"][0]["text"] = json!(result["structuredContent"].to_string());
 }
 

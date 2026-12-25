@@ -2,15 +2,17 @@
 //!
 //! Every such value is declared once here as a [`SettingSpec`], read from one
 //! precedence chain — a command-line flag where the binary offers one, then
-//! the process environment, then the settings file, then the declared
-//! default — and named in the configuration reference,
+//! the process environment, then what the installer recorded for the
+//! installation the binary belongs to, then the settings file, then the
+//! declared default — and named in the configuration reference,
 //! `docs/configuration.md`, which a test in this crate enforces. Tuning internals (poll intervals, quiet periods,
 //! deadlines, resource caps) are not settings and do not belong here.
 //!
 //! The settings file is `${XDG_CONFIG_HOME:-$HOME/.config}/waldo/settings`,
 //! where a relative or empty base directory is ignored, as the XDG base
 //! directory specification requires, and no file is read when neither base
-//! is usable:
+//! is usable. An installed binary uses the configuration home its installation
+//! recorded instead, so that every one of them reads the same file:
 //! one `NAME=VALUE` per line, `#` comments, no quoting or expansion. It
 //! exists so the operator sets a value once for every Waldo binary, however
 //! each is launched — the controller under systemd, the MCP server under the
@@ -28,7 +30,10 @@ use std::{
     time::Duration,
 };
 
+mod installation;
 mod permission;
+
+use installation::Installation;
 
 pub use permission::{Permission, StandingPermissions};
 
@@ -147,11 +152,7 @@ impl fmt::Display for SettingsError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnreadableFile { path, error } => {
-                write!(
-                    formatter,
-                    "cannot read settings file {}: {error}",
-                    path.display()
-                )
+                write!(formatter, "cannot read {}: {error}", path.display())
             }
             Self::MalformedLine { path, line } => {
                 write!(formatter, "{}:{line}: expected NAME=VALUE", path.display())
@@ -196,9 +197,13 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// Reads the settings file (when present) and the process environment.
+    /// Reads the installation's record and the settings file, where there are
+    /// any, and the process environment.
     pub fn load() -> Result<Self, SettingsError> {
-        let file = match settings_file_path() {
+        let installation = Installation::of_this_program()?;
+        let file = match config_directory(installation.as_ref())
+            .map(|directory| directory.join("settings"))
+        {
             Some(path) => match fs::read_to_string(&path) {
                 Ok(contents) => Some((path, contents)),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -206,9 +211,10 @@ impl Settings {
             },
             None => None,
         };
-        Self::from_sources(
+        Self::resolve(
             file.as_ref()
                 .map(|(path, contents)| (path.as_path(), contents.as_str())),
+            installation.as_ref(),
             env::vars_os(),
             absolute_directory(env::var_os("XDG_RUNTIME_DIR")),
         )
@@ -217,6 +223,15 @@ impl Settings {
     /// Resolves from explicit sources; the environment wins over the file.
     pub fn from_sources(
         file: Option<(&Path, &str)>,
+        environment: impl IntoIterator<Item = (OsString, OsString)>,
+        runtime_directory: Option<PathBuf>,
+    ) -> Result<Self, SettingsError> {
+        Self::resolve(file, None, environment, runtime_directory)
+    }
+
+    fn resolve(
+        file: Option<(&Path, &str)>,
+        installation: Option<&Installation>,
         environment: impl IntoIterator<Item = (OsString, OsString)>,
         runtime_directory: Option<PathBuf>,
     ) -> Result<Self, SettingsError> {
@@ -244,6 +259,16 @@ impl Settings {
                     spec.name,
                     (OsString::from(value.trim()), Source::File(path.to_owned())),
                 );
+            }
+        }
+        if let Some(installation) = installation {
+            for (name, value) in installation.environment() {
+                if let Some(spec) = declared(name) {
+                    values.insert(
+                        spec.name,
+                        (value.into(), Source::File(installation.path.clone())),
+                    );
+                }
             }
         }
         for (name, value) in environment {
@@ -419,16 +444,16 @@ impl Settings {
     }
 }
 
-/// `${XDG_CONFIG_HOME:-$HOME/.config}/waldo/settings`, or `None` when
-/// neither base is an absolute path, so the file is never looked for
+/// Waldo's own directory in the configuration home: the installation's, or
+/// for a program that was not installed `${XDG_CONFIG_HOME:-$HOME/.config}/waldo`.
+/// `None` when no base is an absolute path, so nothing is ever looked for
 /// relative to the working directory.
-pub fn settings_file_path() -> Option<PathBuf> {
-    config_directory().map(|directory| directory.join("settings"))
-}
-
-/// Waldo's own directory in the configuration home, by the same rule.
-fn config_directory() -> Option<PathBuf> {
-    config_directory_from(env::var_os("XDG_CONFIG_HOME"), env::var_os("HOME"))
+fn config_directory(installation: Option<&Installation>) -> Option<PathBuf> {
+    let config_home = installation
+        .and_then(Installation::config_home)
+        .map(OsString::from)
+        .or_else(|| env::var_os("XDG_CONFIG_HOME"));
+    config_directory_from(config_home, env::var_os("HOME"))
 }
 
 fn config_directory_from(config_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
