@@ -9,6 +9,22 @@ and the results they return. The [README](../README.md#usage) covers everyday
 use, and [Giving an agent permission](permission.md) covers what a person is
 asked and what each answer does.
 
+- [MCP tools](#mcp-tools): what an agent can call, the actions of an `act`, how
+  results are checked, how a client connects, and how permission is asked for
+- [Command-line client](#command-line-client): the `waldo` command
+- [Launching onto a private desktop](#launching-onto-a-private-desktop) and
+  [Private desktops from the command line](#private-desktops-from-the-command-line):
+  opening applications there, and listing, looking at and ending desktops
+- [Image coordinates and results](#image-coordinates-and-results) and
+  [Errors](#errors): what comes back, and what to do about a refusal
+- [Reading a window beside the focused one](#reading-a-window-beside-the-focused-one),
+  [Accessibility limitations](#accessibility-limitations) and
+  [Browsers and other applications that wait to be asked](#browsers-and-other-applications-that-wait-to-be-asked):
+  working with elements, and why some are missing
+- [Text entry](#text-entry): how text goes in, by typing, pasting or
+  accessibility, and why it is refused
+- [Scope and limits](#scope-and-limits): what Waldo works on and what it does not
+
 ## Terms
 
 - An **observation** is what `observe` returns: a picture of an output, a
@@ -129,7 +145,7 @@ exact fields of each.
 | `key` | Presses one key, which stays held until released, or releases it |
 | `key_chord` | Presses several keys together and releases them |
 | `text` | Enters text in the field that has focus ([Text entry](#text-entry)) |
-| `accessibility` | Acts on one element: `invoke` one of its own actions, `set_text`, `set_value`, `focus` or `select` |
+| `accessibility` | Acts on one element: `invoke` one of its own actions, `set_text`, `set_value`, `focus` or `select` ([Choosing an option](#choosing-an-option)) |
 | `clipboard_read` | Reads the clipboard as one type ([Clipboard reads](#clipboard-reads)) |
 | `clipboard_write`, `clipboard_write_offer` | Puts data on the clipboard, as one type or as several at once |
 | `clipboard_preserve` | Saves what the clipboard holds, as a guard named by the `preservation_id` in its receipt. A driving session has one guard at a time |
@@ -276,21 +292,30 @@ and is still waiting its turn: each is answered with `cancelled`, not
 retryable, even where the controller connection has since been lost, and
 none of its actions runs, so no `act` sent before a `stop` reaches the
 desktop after that `stop` has returned. An `act` sent after the `stop`
-runs in its turn. `notifications/cancelled` naming a running `act`
-stops its batch as `stop` does, releasing the server's driving lease, and
-that `act` is never answered. The next tool result says what became of it
-instead, once, in `cancelled_acts`: a list with a `message` for each such
-`act`, and with its `receipts`, its `completion_error`, the `error` it was
-refused with, its `previous_lease_limitation` and the `cleanup_limitation` of the stop where
-there are any. The receipts leave out what a `clipboard_read` returned, and of
-one that failed they give the error's code but not what the clipboard offered,
-since whoever interrupts an `act` may be taking back their permission. A
-cancelled `stop` that had been sent takes effect all the same and is told of in
-the same way, in `cancelled_stops`. One naming an `act`
-still waiting its turn withdraws it unsent, and the running one carries on. A cancelled `observe`
-or `query` is not answered either. Under 2026-07-28 a private desktop started
-for it is ended, or left to its idle timeout where the controller will not end
-it; under the earlier revisions it stays as the session's own.
+runs in its turn.
+
+A client cancels a call with `notifications/cancelled`. What that does depends
+on the call:
+
+| Cancelled call | What happens |
+| --- | --- |
+| An `act` that is running | Its batch is stopped as by `stop`, which releases the server's driving lease. The `act` is never answered. The next tool result reports it, in `cancelled_acts` |
+| An `act` still waiting its turn | It is withdrawn unsent, and the running one carries on |
+| A `stop` already sent | It takes effect all the same. The next tool result reports it, in `cancelled_stops` |
+| An `observe` or a `query` | It is not answered. Under 2026-07-28 a private desktop started for it is ended, or left to its idle timeout where the controller will not end it. Under the earlier revisions the desktop stays as the session's own |
+
+`cancelled_acts` reports each `act` once. An entry has a `message`, and where
+there are any:
+
+- its `receipts` and its `completion_error`;
+- the `error` it was refused with;
+- its `previous_lease_limitation`; and
+- the `cleanup_limitation` of the stop.
+
+The receipts leave out what a `clipboard_read` returned, and of one that failed
+they give the error's code but not what the clipboard offered, since whoever
+interrupts an `act` may be taking back their permission.
+
 When the client closes the server's standard input, the server answers
 nothing more and closes its controller connection, which ends any batch
 still running.
@@ -319,9 +344,11 @@ Without that value the call counts as a new one, and the question is put
 again. A value serves once. An `act` that brings one already used, or one the
 server does not hold, as after a restart, is answered `cancelled`, not
 retryable, and none of the actions in that copy runs. An earlier copy of the
-same `act` may have run. Any other call that does is served as
-a new one, and nothing it reports of the person's answers counts. Under the
-earlier revisions the server sends an `elicitation/create` request while the
+same `act` may have run. A `query`, `observe` or `permission` call that brings
+such a value is served as a new call. The answer that came with it is ignored,
+and so is any that a `permission` call reports. The person is asked again only
+where a `query` or `observe`, or what `needed` lists, still lacks a yes. Under
+the earlier revisions the server sends an `elicitation/create` request while the
 call waits.
 
 Under all of them an answer is kept as soon as it arrives. The exception is an
@@ -799,7 +826,8 @@ describes.
 
 The result of a batch the Stop interrupted carries no observation. One
 whose closing observation the Stop interrupted carries the last frame Waldo had
-read and compared before it, or none where there was none yet. Where
+finished with before it, or none where there was none yet. A frame that Waldo
+was still reading, or comparing with an earlier one, is dropped. Where
 the cited observation asked for accessibility state and Waldo was to read
 it from a window's application, that state is read once sampling ends, and a
 Stop then or earlier in the closing observation leaves the result with no
@@ -852,12 +880,18 @@ Waldo reads the elements an application publishes on its accessibility bus
 and lists up to 256 of them, with up to 512 characters of a text. Those the
 application marks as showing are read before hidden ones, such as background
 tabs and closed menus, up to 1,024 of them, from the window inwards. Where more
-than 256 were read, the choices of a drop-down list that has the focus are kept
-first, then elements marked as taking the focus, a selection, a tick, text or
-unfolding, and then those that only hold text. In a window with more than 1,024
-elements showing, a button deep inside it can be missing. Where an application
-publishes nothing, no elements are listed, and an agent works in its window
-from the picture, with pointer and keyboard.
+than 256 were read, Waldo fills the list in this order, where a usable element
+is one marked as taking the focus, a selection, a tick, text or unfolding:
+
+1. the window itself and the element that has the focus;
+2. the usable choices of a drop-down list that has the focus, shown or not;
+3. other usable elements that are showing;
+4. elements that are showing and have a name or text; and
+5. the rest.
+
+In a window with more than 1,024 elements showing, a button deep inside it can
+be missing. Where an application publishes nothing, no elements are listed, and
+an agent works in its window from the picture, with pointer and keyboard.
 
 Many applications publish their elements only while accessibility is turned on
 for the desktop they run on:
@@ -919,26 +953,29 @@ anything is launched there. On your own desktop Waldo leaves the switch as it
 finds it, and reads whatever is published.
 
 In a browser's page an agent can press buttons and links, tick boxes and
-choose options, tabs, tree items and rows while another window has focus. These differ between browsers:
+choose options, tabs, tree items and rows while another window has focus. Text
+and closed drop-down lists differ between browsers:
 
 - **Text.** `set_text` fills a field in a Firefox page. Chromium browsers and
   Electron take no text for a page's fields that way, so it is refused with
   `unsupported_capability`, and typing there needs the window in front.
 - **Drop-down lists.** Chromium lists the options of a closed one. Firefox
   lists them once it is open, and then those in view.
-- **Lists that take several choices.** `select` adds to the choice in Chromium
-  and replaces it in Firefox.
 
-`select` is `executed` once the option shows as chosen, or has left the screen
-with the menu it was in. It leaves an option that is already chosen as it is.
-Where neither is seen within a second it is `indeterminate`, as with a list a
-page draws itself without marking what is chosen.
+### Choosing an option
+
+`select` chooses an option, tab, tree item or row. It is `executed` once the
+option shows as chosen, or has left the screen with the menu it was in. It leaves
+an option that is already chosen as it is. Where neither is seen within a second
+it is `indeterminate`, as with a list a page draws itself without marking what is
+chosen.
 
 In a browser or an Electron application, `select` does what a click on the
 element would, so a page that opens a row when it is clicked opens it. A row
-that is already selected is sent nothing, so it does not open. An element the
-browser does not list as one that can be selected, such as a button, is refused
-with `unsupported_capability` and nothing is sent.
+that is already selected is sent nothing, so it does not open. In a list that
+takes several choices, it adds to the choice in Chromium and replaces it in
+Firefox. An element the browser does not list as one that can be selected, such
+as a button, is refused with `unsupported_capability` and nothing is sent.
 
 Outside a browser, `select` works in lists, trees and tabs. In a drop-down or a
 menu, Qt and GTK applications only highlight what is selected that way and keep
@@ -1098,7 +1135,7 @@ was pasted or entered through accessibility.
 
 Some input can leave everything as it was. Text may follow three kinds of it
 with nothing shown: at once where the field is empty, and after half a second
-where it holds text.
+where it holds text or gives Waldo none to read.
 
 The first is a click in the field that already has the focus. This holds only
 for the primary button with no key held in the same batch, and only for a
@@ -1333,6 +1370,12 @@ key an earlier action is holding is refused with `unsupported_capability`
 before any key is sent, as text is while a modifier or lock is active;
 release the key first.
 
+### Typing long text
+
+Paste long text into an application that may stand still for several seconds.
+The compositor disconnects an application that leaves too many keys unread, and
+the application ends with whatever was open in it.
+
 Typed text goes out in short bursts, each once the compositor has read the one
 before, so long text waits for a compositor that falls behind and goes on as it
 catches up. No key is down between bursts, so nothing repeats during a wait. A
@@ -1346,11 +1389,6 @@ rate it needs just over half a minute. A character that needs a press of Shift o
 AltGr to itself takes four times as long, so the longest text can take over two
 minutes, and over four where each character is a dead key and a letter that both
 need one.
-
-The compositor disconnects an application that leaves too many keys unread, and
-the application ends with whatever was open in it. One that stands still for
-several seconds while long text is typed can end this way, so paste long text
-into an application that may.
 
 Before each burst, and once more after the last, Waldo looks whether the window
 the text began in still has the focus, and types no more once it has lost it.
