@@ -1225,10 +1225,18 @@ before any key is sent, as text is while a modifier or lock is active;
 release the key first.
 
 Typed text goes out in bursts of about eight characters, each once the
-compositor has read the one before, so text of any length waits for a
+compositor has read the one before, so long text waits for a
 compositor that falls behind and goes on as it catches up. No key is down
 between bursts, so nothing repeats during a wait. A compositor that reads
 nothing for ten seconds fails the action.
+
+The bursts are at least four milliseconds apart, which makes some 2,000
+characters a second, so the longest text the keyboard takes, 65,536
+characters, needs about half a minute. The compositor disconnects an
+application that leaves too many keys unread, and the application ends with
+whatever was open in it. At this pace one can stand still for about five
+seconds and still take in the whole text. For an application that may stand
+still for longer, paste long text instead.
 
 Before each burst, and once more after the last, Waldo looks whether the window
 the text began in still has the focus, and types no more once it has lost it.

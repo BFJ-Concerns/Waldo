@@ -1608,6 +1608,54 @@ async fn long_text_goes_in_whole_and_its_receipt_says_so() {
     }
 }
 
+/// An application that stands still for some seconds as long text is typed
+/// into it, as a busy one does, is still connected when it goes on, and takes
+/// in the whole text.
+#[tokio::test]
+#[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
+async fn an_application_that_stands_still_as_text_is_typed_gets_it_all() {
+    let root = TestDirectory::new("wdfroze");
+    let ambient =
+        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+    let socket = root.0.join("controller.sock");
+    let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
+    let mut client = connect_daemon(&socket, "frozen-window").await;
+    let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
+    let record = root.record("text-entry.json");
+    let app = launch_text_entry(&ambient, &record);
+    let (frame, ..) = observe_field_b(&mut client, &desktop, None, None).await;
+    // The key sink, two Tabs on, takes keys in faster than a field does.
+    let tab = pressed(&["Tab"]);
+    let result = send_act(&mut client, &frame, vec![tab.clone(), tab]).await;
+    assert_executed(&result, 2);
+
+    // Sent as fast as the compositor takes it, all of this would be waiting
+    // for the application long before it went on.
+    let text = "0123456789".repeat(3_000);
+    let arrived = || {
+        let recorded = recorded_fields(&record);
+        recorded["typed"].as_str().unwrap_or("").to_owned()
+    };
+    let standstill = async {
+        eventually("the typing to begin", || {
+            (!arrived().is_empty()).then_some(())
+        })
+        .await;
+        let stopped = Stopped::stop(&app);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        drop(stopped);
+    };
+    let long_text = typed(&text, waldo_protocol::TextRoutePreference::VirtualKeyboard);
+    let typing = send_act(&mut client, &frame, vec![long_text]);
+    let (result, ()) = tokio::join!(typing, standstill);
+    assert_executed(&result, 1);
+    eventually("the whole text to arrive", || {
+        (arrived().len() >= text.len()).then_some(())
+    })
+    .await;
+    assert!(arrived() == text, "the text arrived changed");
+}
+
 /// What a person does to the windows of their desktop as an agent types.
 #[derive(Clone, Copy, Debug)]
 enum Turn {

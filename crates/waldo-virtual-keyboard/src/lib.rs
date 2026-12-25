@@ -18,7 +18,7 @@ mod wayland;
 
 pub use names::{is_chord, is_modifier};
 
-use std::{env, fmt, sync::Arc, sync::Mutex};
+use std::{env, fmt, sync::Arc, sync::Mutex, time::Instant};
 
 use crate::{
     keymap::{CompiledKeymap, GroupTable, KeySequence, KeymapError},
@@ -204,7 +204,9 @@ impl VirtualKeyboardExecutor {
     ///
     /// Text goes out in bursts of a few characters, with no key down between
     /// them, for as long as the window the target check passed keeps the
-    /// focus. Where it loses it, the failure says how much was sent.
+    /// focus. Where it loses it, the failure says how much was sent. The
+    /// bursts keep to a pace that an application can fall behind for some
+    /// seconds and come through.
     pub fn execute_after_refresh(
         &self,
         action: &Action,
@@ -452,11 +454,15 @@ impl KeyboardState {
         // The characters typed as the window was last seen to have the focus.
         let mut in_place = 0;
         let mut pending = bursts.iter();
+        let mut burst_sent = None::<Instant>;
         let outcome = loop {
             let burst = pending.next();
             // Nor is there anything to look after where no character was typed.
             if burst.is_none() && (!watching || *ends_a_line || typed == 0) {
                 break self.device.settle(&stopped);
+            }
+            if let (Some(sent_at), Some(_)) = (burst_sent, burst) {
+                std::thread::sleep(self.device.burst_interval.saturating_sub(sent_at.elapsed()));
             }
             if sent > 0 || watching {
                 match self.device.catch_up_with_focus(&stopped) {
@@ -476,6 +482,7 @@ impl KeyboardState {
             let queued = emit_until_cancelled(events, cancellation, |event| emit(self, event));
             sent += queued.err().unwrap_or(events.len());
             typed = burst.characters;
+            burst_sent = Some(Instant::now());
             self.unconfirmed |= sent > 0;
             if queued.is_err() {
                 break Ok(false);
@@ -928,7 +935,7 @@ mod recorded_dispatch_tests {
             atomic::{AtomicU32, Ordering},
             mpsc,
         },
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     use waldo_action::{ActionExecutionFailure, ActionExecutor};
@@ -1441,6 +1448,13 @@ mod recorded_dispatch_tests {
         let keyboard = ScriptedKeyboard::start("us");
         let (a, b) = (keyboard.keycode("a"), keyboard.keycode("b"));
         let text = "ab".repeat(10_000);
+        keyboard
+            .executor()
+            .with_state(|state| {
+                state.device.burst_interval = Duration::ZERO;
+                Ok(())
+            })
+            .unwrap();
         let mut controller = Controller::new(Duration::from_secs(30));
         let stop = token(&mut controller);
         let (queued, burst_queued) = mpsc::channel();
@@ -1467,6 +1481,20 @@ mod recorded_dispatch_tests {
         let sent = keys(&keyboard.checkpoint());
         assert_eq!(sent.len(), 40_000);
         assert!(sent.chunks(4).all(|pair| pair == expected));
+    }
+
+    #[test]
+    fn long_text_goes_out_no_faster_than_its_pace() {
+        let keyboard = ScriptedKeyboard::start("us");
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let began = Instant::now();
+        keyboard
+            .executor()
+            .execute(&typed(&"a".repeat(800)), &token(&mut controller))
+            .unwrap();
+        // The layout is announced in the first burst, so there are 101.
+        assert!(began.elapsed() >= crate::wayland::BURST_INTERVAL * 100);
+        assert_eq!(keys(&keyboard.finish()).len(), 1_600);
     }
 
     #[test]
@@ -1719,7 +1747,7 @@ mod recorded_dispatch_tests {
             burst_queued.recv().unwrap();
             // On into the wait, which nothing slow comes before.
             std::thread::sleep(Duration::from_millis(50));
-            let stopped = std::time::Instant::now();
+            let stopped = Instant::now();
             stop.cancel();
             let interrupted = typing.join().unwrap().unwrap_err();
             assert!(
