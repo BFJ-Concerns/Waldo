@@ -525,7 +525,9 @@ runs in the desktop's environment:
   draw in software, as the private desktop itself does, whatever graphics
   card the computer has. `LIBGL_ALWAYS_SOFTWARE` and `GBM_ALWAYS_SOFTWARE`
   are set for this, and `__EGL_VENDOR_LIBRARY_FILENAMES` where the file that
-  names Mesa's EGL driver is found. `GBM_BACKEND`,
+  names Mesa's EGL driver is found. Chrome, Brave and other programs built on
+  Chromium, Electron's included, have no WebGL then, so a page that draws with
+  it shows an empty space or an error there. Firefox has it. `GBM_BACKEND`,
   `GALLIUM_DRIVER`, `MESA_LOADER_DRIVER_OVERRIDE` and
   `__GLX_VENDOR_LIBRARY_NAME` are removed.
 - The variables that would lead the program to the live desktop are
