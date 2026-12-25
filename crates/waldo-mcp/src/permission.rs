@@ -141,12 +141,13 @@ pub(crate) enum Term {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Subject {
-    /// The user's own screen, with everything open there. Needed as well to
-    /// start a program on a profile of theirs that is already in use, since it
-    /// opens in the copy they are running.
+    /// The user's own screen, with everything open and signed in there. Needed
+    /// as well to start a program on a profile of theirs that is already in
+    /// use, since it opens in the copy they are running.
     LiveDesktop,
-    /// All the user's saved passwords, logins and program profiles, on any
-    /// desktop.
+    /// The user's saved passwords, signing in as them, and programs opened on
+    /// their own profile, on either kind of desktop. What they are already
+    /// signed in to on their screen is `live_desktop`.
     Accounts,
 }
 

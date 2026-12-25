@@ -32,11 +32,16 @@ at it.
 
 ## Permission
 
-Call `permission` before you first touch the live desktop, and before you use a
-password, login or browser profile of the user's, on either kind of desktop,
-that they did not tell you to use. Its description says what counts as a yes.
-Waldo cannot see what you start from the shell or which login you use, so for
-those the call is the only check there is.
+Call `permission` before you first touch the live desktop. A yes to it covers
+everything open there, with whatever the user is signed in to.
+
+On either kind of desktop, call it for `accounts` before you use a saved
+password of the user's, sign in to anything else as them or open a program on
+their own profile, unless they told you to use that one.
+
+The tool's description says what counts as a yes. Waldo cannot see what you
+start from the shell or which login you use, so for those the call is the only
+check there is.
 
 Without a yes, do what you can, and finish by telling the user what you could
 not do and why.
