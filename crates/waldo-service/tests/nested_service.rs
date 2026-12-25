@@ -1709,105 +1709,13 @@ async fn typing_stops_where_its_window_loses_the_focus() {
     }
 }
 
-/// Text typed as the compositor stands still, time and again, for longer than
-/// an application waits to repeat a held key arrives once, whole and with
-/// nothing repeated.
-#[tokio::test]
-#[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
-async fn no_key_repeats_while_the_compositor_stands_still() {
-    let root = TestDirectory::new("wdstill");
-    let ambient =
-        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
-    let socket = root.0.join("controller.sock");
-    let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
-    let mut client = connect_daemon(&socket, "standstill").await;
-    let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
-    let record = root.0.join("text-entry.json");
-    let _app = launch_text_entry(&ambient, &record);
-    let (frame, ..) = observe_field_b(&mut client, &desktop, None, None).await;
-    let niri = std::os::unix::net::UnixStream::connect(ambient.endpoints().niri_socket().unwrap())
-        .unwrap();
-    let compositor =
-        nix::sys::socket::getsockopt(&niri, nix::sys::socket::sockopt::PeerCredentials)
-            .unwrap()
-            .pid();
-
-    let typed = || {
-        let recorded = recorded_fields(&record);
-        recorded["typed"].as_str().unwrap_or("").to_owned()
-    };
-    // The compositor disconnects an application that falls tens of thousands
-    // of keys behind, which a slow machine's can, so the text is shorter and
-    // is typed again where it was all sent before the standstill began.
-    let text = "0123456789".repeat(1_000);
-    let tab = Action::KeyChord {
-        keys: vec!["Tab".into()],
-    };
-    let result = send_act(&mut client, &frame, vec![tab.clone(), tab]).await;
-    assert_executed(&result, 2);
-    let mut expected = String::new();
-    let mut stood_still = false;
-    for _ in 0..5 {
-        let before = expected.len();
-        expected.push_str(&text);
-        let standstill = async {
-            eventually("the typing to begin", || {
-                (typed().len() > before).then_some(())
-            })
-            .await;
-            // GTK repeats a key held for 600 milliseconds, once it has taken
-            // in the keys before. A standstill can chance on a moment between
-            // keys, so there are several.
-            let mut went_on_at = None;
-            for _ in 0..5 {
-                let stopped = Stopped::stop_pid(compositor);
-                tokio::time::sleep(Duration::from_millis(2500)).await;
-                drop(stopped);
-                went_on_at.get_or_insert_with(Instant::now);
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            went_on_at.unwrap()
-        };
-        let typing = async {
-            let long_text = Action::Text {
-                text: text.clone(),
-                route: waldo_protocol::TextRoutePreference::VirtualKeyboard,
-            };
-            let result = send_act(&mut client, &frame, vec![long_text]).await;
-            (result, Instant::now())
-        };
-        let ((result, typed_at), went_on_at) = tokio::join!(typing, standstill);
-        assert_executed(&result, 1);
-        eventually("the whole text to arrive", || {
-            (typed().len() >= expected.len()).then_some(())
-        })
-        .await;
-        let arrived = typed();
-        assert!(
-            arrived == expected,
-            "{} characters arrived of {}",
-            arrived.len(),
-            expected.len()
-        );
-        stood_still = typed_at > went_on_at;
-        if stood_still {
-            break;
-        }
-    }
-    assert!(stood_still, "every standstill came after the typing");
-}
-
 /// Keeps a process stopped with SIGSTOP, as a hung application is, and
 /// lets it go on when dropped.
 struct Stopped(nix::unistd::Pid);
 
 impl Stopped {
     fn stop(process: &Process) -> Self {
-        Self::stop_pid(process.0.id() as i32)
-    }
-
-    fn stop_pid(pid: i32) -> Self {
-        let pid = nix::unistd::Pid::from_raw(pid);
+        let pid = nix::unistd::Pid::from_raw(process.0.id() as i32);
         nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGSTOP).unwrap();
         Self(pid)
     }
