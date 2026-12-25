@@ -104,29 +104,31 @@ impl ChildGuard {
 
     /// Ends the process, and its group where it leads one. Succeeds only
     /// once nothing it covers is still running, and only where a process that
-    /// was asked to end did so.
+    /// is asked to end did so by itself and without a failure. One that had
+    /// ended already is judged by how it ended all the same.
     pub(crate) fn terminate_checked(&mut self) -> io::Result<()> {
-        let mut running = self.child.try_wait()?.is_none();
+        let mut status = self.child.try_wait()?;
         let mut refused = false;
-        if running && self.ending == Ending::Asked {
+        if status.is_none() && self.ending == Ending::Asked {
             ask_to_end(self.child.id() as i32)?;
             let deadline = Instant::now() + REQUESTED_EXIT_LIMIT;
-            while running && Instant::now() < deadline {
+            while status.is_none() && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(10));
-                running = self.child.try_wait()?.is_none();
+                status = self.child.try_wait()?;
             }
-            refused = running;
+            refused = status.is_none();
         }
         // The group is signalled even where its leader has gone, since what
         // the leader started may not have.
         match self.group {
             Some(group) => kill_group(group)?,
-            None if running => self.child.kill()?,
+            None if status.is_none() => self.child.kill()?,
             None => {}
         }
-        if running {
-            self.child.wait()?;
-        }
+        let status = match status {
+            Some(status) => status,
+            None => self.child.wait()?,
+        };
         if let Some(group) = self.group {
             wait_for_empty_group(group)?;
             self.group = None;
@@ -140,6 +142,11 @@ impl ChildGuard {
                     REQUESTED_EXIT_LIMIT.as_secs()
                 ),
             ));
+        }
+        if self.ending == Ending::Asked && !status.success() {
+            return Err(io::Error::other(format!(
+                "it ended with a failure: {status}"
+            )));
         }
         Ok(())
     }
@@ -338,6 +345,50 @@ mod tests {
 
             assert!(process_stat(descendant).is_none_or(|stat| stat.exited));
         }
+    }
+
+    /// Starts a leader that is asked to end, and gives the line it prints first.
+    fn asked_to_end(script: &str) -> (ChildGuard, String) {
+        let mut guard = ChildGuard::spawn_group_asked_to_end(
+            Command::new("sh")
+                .args(["-c", script])
+                .stdout(Stdio::piped()),
+        )
+        .unwrap();
+        let mut line = String::new();
+        BufReader::new(guard.child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        (guard, line)
+    }
+
+    #[test]
+    fn a_process_asked_to_end_is_judged_by_how_it_ended() {
+        let waiting = "echo ready; while :; do sleep 0.01; done";
+        asked_to_end(&format!("trap 'exit 0' TERM; {waiting}"))
+            .0
+            .terminate_checked()
+            .unwrap();
+
+        for (script, told) in [
+            (format!("trap 'exit 3' TERM; {waiting}"), "exit status: 3"),
+            (format!("trap 'kill -ABRT $$' TERM; {waiting}"), "signal: 6"),
+        ] {
+            let error = asked_to_end(&script).0.terminate_checked().unwrap_err();
+            assert!(error.to_string().contains(told), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_process_that_failed_before_it_was_asked_fails_and_leaves_nothing_running() {
+        let (mut guard, line) = asked_to_end("sleep 30 >/dev/null & echo $!; exit 4");
+        let descendant: i32 = line.trim().parse().unwrap();
+        guard.child.wait().unwrap();
+
+        let error = guard.terminate_checked().unwrap_err();
+
+        assert!(error.to_string().contains("exit status: 4"), "{error}");
+        assert!(process_stat(descendant).is_none_or(|stat| stat.exited));
     }
 
     #[test]
