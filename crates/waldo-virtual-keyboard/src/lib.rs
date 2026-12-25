@@ -462,6 +462,12 @@ impl KeyboardState {
                 break self.device.settle(&stopped);
             }
             if let (Some(sent_at), Some(_)) = (burst_sent, burst) {
+                // On its way before the wait, while what the last look at the
+                // focus showed is still fresh.
+                match self.device.settle(&stopped) {
+                    Ok(true) => {}
+                    ended => break ended,
+                }
                 std::thread::sleep(self.device.burst_interval.saturating_sub(sent_at.elapsed()));
             }
             if sent > 0 || watching {
