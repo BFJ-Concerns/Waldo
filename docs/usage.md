@@ -999,7 +999,8 @@ enters ASCII text only, since toolkits count the length of other text
 differently, and is unavailable for text holding any other character. It reads
 the field back and receipts the entry `indeterminate` when it cannot: in a
 password field, when the field does not show the text before the deadline, or
-when it does not answer the edit within a second and so may not have taken it.
+when it does not answer the edit within two seconds and so may not have taken
+it. It is given two seconds to show the text, too.
 Setting a whole field is the accessibility action's `set_text` operation
 instead. It too reads the field back, and receipts the operation
 `indeterminate` where the field gives no text to read, or does not hold the

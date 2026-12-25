@@ -13,6 +13,8 @@ use super::{
 };
 
 pub(crate) const UNREADABLE: &str = "the focused field could not be read";
+pub(crate) const MASKED: &str =
+    "the focused field is a password field, which does not give its text";
 
 /// Where text entered into the focused field goes, and what the field held
 /// there, read while it had focus.
@@ -76,7 +78,7 @@ pub(crate) async fn read_place(
     let characters: i32 = text.get_property("CharacterCount").await.map_err(unread)?;
     let password = role == Role::PasswordText;
     let value = if password {
-        Err("the focused field is a password field, which does not give its text")
+        Err(MASKED)
     } else {
         read_whole_text(&text, characters).await
     };
@@ -223,7 +225,7 @@ pub(crate) async fn holds_at(
         return Ok(false);
     }
     let end = start + text.chars().count() as i32;
-    Ok(read_range(field, start, end).await? == text)
+    Ok(read_as_it_is(field, start, end).await? == text)
 }
 
 /// The characters from `start` to `end` of a Text proxy.
@@ -232,15 +234,25 @@ pub(crate) async fn read_range(
     start: i32,
     end: i32,
 ) -> Result<String, &'static str> {
-    let text: String = proxy
-        .call("GetText", &(start, end))
-        .await
-        .map_err(|_| UNREADABLE)?;
+    let text = read_as_it_is(proxy, start, end).await?;
     if i32::try_from(text.chars().count()) == Ok(end - start) {
         Ok(text)
     } else {
         Err(UNREADABLE)
     }
+}
+
+/// What a Text proxy holds from `start` to `end`, which is less where the
+/// field has come to hold fewer characters than when it was last asked.
+pub(crate) async fn read_as_it_is(
+    proxy: &Proxy<'_>,
+    start: i32,
+    end: i32,
+) -> Result<String, &'static str> {
+    proxy
+        .call("GetText", &(start, end))
+        .await
+        .map_err(|_| UNREADABLE)
 }
 
 /// The value `before` takes when `insertion` replaces its characters from
