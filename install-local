@@ -5,9 +5,155 @@ repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # These steps can be sourced to inspect configuration, generate artefacts and
 # judge proof transcripts without installing binaries or changing a running
 # service.
+
+# The Waldo this person already has, as a JSON object in the shape of the
+# installer's record, or {} where there is none. Only find_installed fills it
+# in, so a sourced step never reaches a real installation by itself.
+installed='{}'
+
+installed_place() {
+    jq -r --arg name "$1" '.[$name] // empty | strings' <<<"$installed"
+}
+
+# The directory whose bin holds the waldod that the person's service runs.
+service_root() {
+    local command
+    command="$(systemctl --user show --property=ExecStart --value waldod.service 2>/dev/null)" || return 0
+    if [[ "$command" == *"path="*"/bin/waldod ;"* ]]; then
+        command="${command#*path=}"
+        realpath -m -- "${command%%/bin/waldod ;*}"
+    fi
+}
+
+# Whether a marketplace manifest, whose plugin sources are relative to a root,
+# lists the plugin copy in a directory as waldo.
+lists_plugin_copy() {
+    local manifest="$1" root="$2" copy="$3" source
+    source="$(jq -r '[.plugins[]? | select(.name == "waldo") | .source | (.path? // .) | strings] | first // empty' \
+        "$manifest" 2>/dev/null)" || return 1
+    [[ -n "$source" && "$(realpath -m -- "$root/$source")" == "$(realpath -m -- "$copy")" ]]
+}
+
+# Whether a directory is the plugin copy that starts a given server.
+is_plugin_copy() {
+    jq -e --arg command "$2" '.mcpServers.waldo.command == $command' "$1/.mcp.json" >/dev/null 2>&1
+}
+
+# An installation made before the installer kept a record, put together from
+# what it left: the service file holds what it was given, the environment file
+# or an agent's marketplace leads to the plugin copy, and the copy names the
+# server it starts. What nothing shows is left out, and is then looked for in
+# the usual places.
+describe_unrecorded() {
+    local root="$1" mcp="$1/bin/waldo-mcp" unit="" environment='{}' plugin="" market="" profile="" candidate
+    for candidate in "${XDG_STATE_HOME:-$HOME/.local/state}/waldo/environment.json" \
+        "$HOME/.local/state/waldo/environment.json" "${WALDO_PROFILE_FILE:-}"; do
+        if [[ -f "$candidate" ]]; then
+            profile="$(realpath -ms -- "$candidate")"
+            break
+        fi
+    done
+    if [[ "$(service_root)" == "$root" ]]; then
+        unit="$(systemctl --user show --property=FragmentPath --value waldod.service 2>/dev/null)" || unit=""
+    fi
+    if [[ -f "$unit" ]]; then
+        unit="$(realpath -- "$unit")"
+        # systemd_argument wrote these, and escapes as JSON does but for %.
+        environment="$(jq -Rn --args '
+            [inputs | capture("^Environment=(?<argument>\".*\")$") | .argument | fromjson? | gsub("%%"; "%")
+                | capture("^(?<key>[A-Z_]+)=(?<value>.*)$"; "s")
+                | select(.key as $key | $ARGS.positional | index($key) != null)] | from_entries
+        ' XDG_CONFIG_HOME "${runtime_settings[@]}" <"$unit")" || return 1
+    else
+        unit=""
+    fi
+    while IFS= read -r candidate; do
+        if [[ -n "$candidate" ]] && is_plugin_copy "$candidate" "$mcp"; then
+            plugin="$(realpath -m -- "$candidate")"
+            break
+        fi
+    done < <(
+        jq -r '.installation.plugin_home // empty | strings' "$profile" 2>/dev/null || true
+        printf '%s\n' "${XDG_DATA_HOME:-$HOME/.local/share}/waldo/plugins/waldo" "$HOME/.local/share/waldo/plugins/waldo"
+        marketplace_roots claude | while IFS= read -r candidate; do
+            jq -r --arg root "$candidate" '.plugins[]? | select(.name == "waldo") | .source | strings | "\($root)/\(.)"' \
+                "$candidate/.claude-plugin/marketplace.json" 2>/dev/null || true
+        done
+        marketplace_roots codex | while IFS= read -r candidate; do
+            jq -r --arg root "$candidate" '.plugins[]? | select(.name == "waldo") | .source.path? | strings | "\($root)/\(.)"' \
+                "$candidate/.agents/plugins/marketplace.json" 2>/dev/null || true
+        done
+    )
+    if [[ -n "$plugin" ]]; then
+        while IFS= read -r candidate; do
+            if lists_plugin_copy "$candidate/.agents/plugins/marketplace.json" "$candidate" "$plugin"; then
+                market="$candidate/.agents/plugins/marketplace.json"
+                break
+            fi
+        done < <(printf '%s\n' "$HOME"; marketplace_roots codex)
+    fi
+    jq -n --argjson environment "$environment" --arg cargo_root "$root" --arg plugin_home "$plugin" \
+        --arg marketplace "$market" --arg service_file "$unit" --arg profile_file "$profile" \
+        --arg codex_home "$(realpath -ms -- "${CODEX_HOME:-$HOME/.codex}")" \
+        --arg claude_config_dir "${CLAUDE_CONFIG_DIR:+$(realpath -ms -- "$CLAUDE_CONFIG_DIR")}" '
+        {environment: $environment}
+        + ({$cargo_root, $plugin_home, $marketplace, $service_file, $profile_file} | with_entries(select(.value != "")))
+        + {$codex_home, $claude_config_dir}'
+}
+
+# The roots of the marketplaces an agent has registered, where it can say.
+marketplace_roots() {
+    command -v "$1" >/dev/null || return 0
+    case "$1" in
+        claude) claude plugin marketplace list --json </dev/null 2>/dev/null | jq -r '.[].installLocation // empty | strings' 2>/dev/null ;;
+        codex) codex plugin marketplace list --json </dev/null 2>/dev/null | jq -r '.marketplaces[].root // empty | strings' 2>/dev/null ;;
+    esac || true
+}
+
+# Prints the installation whose programs are in the bin of a directory, and
+# nothing where the installer has not been there. Cargo lists what it put in a
+# directory, so programs of another origin are not taken for an installation.
+read_installation() {
+    local root="$1" record="$1/share/waldo/installation.json"
+    if [[ -e "$record" ]]; then
+        jq -es --arg root "$root" 'select(length == 1) | .[0] | objects | .cargo_root = $root' "$record" 2>/dev/null || {
+            printf 'Could not read the record of the installation: %s. Nothing was changed. Move it aside and run this again.\n' \
+                "$record" >&2
+            return 1
+        }
+    elif [[ -z "${WALDO_INSTALL_ROOT:-}" ]] && grep -q '^"waldo-service ' "$root/.crates.toml" 2>/dev/null; then
+        describe_unrecorded "$root"
+    fi
+}
+
+# Finds the person's own Waldo whatever this shell has set: by the service that
+# runs it, or failing that in this shell's Cargo directory or the usual one.
+find_installed() {
+    local root found
+    installed='{}'
+    # A rehearsal is told where it is, and has nothing to do with the rest.
+    [[ -z "${WALDO_INSTALL_ROOT:-}" ]] || return 0
+    while IFS= read -r root; do
+        [[ -n "$root" ]] || continue
+        found="$(read_installation "$(realpath -m -- "$root")")" || return 1
+        if [[ -n "$found" ]]; then
+            installed="$found"
+            return 0
+        fi
+    done < <(
+        service_root
+        printf '%s\n' "${WALDO_CARGO_INSTALL_ROOT:-}" "${CARGO_INSTALL_ROOT:-${CARGO_HOME:-}}" "$HOME/.cargo"
+    )
+}
+
+# Settles where everything goes. A setting given for this run wins, then the
+# place the installation already has, then the default. What a shell sets for
+# other programs too, such as XDG_CONFIG_HOME or CARGO_HOME, only chooses a
+# default: it differs between a person's shells, and their Waldo does not.
 resolve_installation() {
     operator_home="$HOME"
     operator_codex_home="${CODEX_HOME:-$operator_home/.codex}"
+    shell_claude_config_dir="${CLAUDE_CONFIG_DIR:-}"
     install_root="${WALDO_INSTALL_ROOT:-}"
     install_mode="canonical"
     marketplace_name="${WALDO_MARKETPLACE_NAME:-waldo}"
@@ -39,19 +185,48 @@ resolve_installation() {
         export XDG_CONFIG_HOME="$install_home/.config"
     else
         install_home="$operator_home"
-        cargo_root="${WALDO_CARGO_INSTALL_ROOT:-${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$operator_home/.cargo}}}"
-        plugin_home="${WALDO_PLUGIN_HOME:-${XDG_DATA_HOME:-$operator_home/.local/share}/waldo/plugins/waldo}"
-        marketplace="${WALDO_MARKETPLACE:-$operator_home/.agents/plugins/marketplace.json}"
+        cargo_root="${WALDO_CARGO_INSTALL_ROOT:-$(installed_place cargo_root)}"
+        cargo_root="${cargo_root:-${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$operator_home/.cargo}}}"
+        plugin_home="${WALDO_PLUGIN_HOME:-$(installed_place plugin_home)}"
+        plugin_home="${plugin_home:-${XDG_DATA_HOME:-$operator_home/.local/share}/waldo/plugins/waldo}"
+        marketplace="${WALDO_MARKETPLACE:-$(installed_place marketplace)}"
+        marketplace="${marketplace:-$operator_home/.agents/plugins/marketplace.json}"
         # The user manager searches $XDG_CONFIG_HOME/systemd/user when that
         # is an absolute path, and ~/.config/systemd/user otherwise.
-        local config_home="$operator_home/.config"
-        if [[ "${XDG_CONFIG_HOME:-}" == /* ]]; then
-            config_home="$XDG_CONFIG_HOME"
+        local config_home name value
+        config_home="$(jq -r '.environment.XDG_CONFIG_HOME? // empty | strings' <<<"$installed")"
+        if [[ -z "$config_home" ]]; then
+            config_home="$operator_home/.config"
+            if [[ "${XDG_CONFIG_HOME:-}" == /* ]]; then
+                config_home="$XDG_CONFIG_HOME"
+            fi
         fi
-        service_file="${WALDO_SERVICE_FILE:-$config_home/systemd/user/waldod.service}"
+        service_file="${WALDO_SERVICE_FILE:-$(installed_place service_file)}"
+        service_file="${service_file:-$config_home/systemd/user/waldod.service}"
+        shell_config_home="${XDG_CONFIG_HOME:-}"
         export XDG_CONFIG_HOME="$config_home"
-        profile_file="${WALDO_PROFILE_FILE:-${XDG_STATE_HOME:-$operator_home/.local/state}/waldo/environment.json}"
-        codex_home="$operator_codex_home"
+        profile_file="${WALDO_PROFILE_FILE:-$(installed_place profile_file)}"
+        profile_file="${profile_file:-${XDG_STATE_HOME:-$operator_home/.local/state}/waldo/environment.json}"
+        # A setting given with nothing in it goes back to its default.
+        for name in "${runtime_settings[@]}"; do
+            if [[ ! -v "$name" ]]; then
+                value="$(jq -r --arg name "$name" '.environment[$name]? // empty | strings' <<<"$installed")"
+                [[ -z "$value" ]] || export "$name=$value"
+            elif [[ -z "${!name}" ]]; then
+                unset "$name"
+            fi
+        done
+        # Each agent's own directory is the one Waldo went into.
+        if jq -e '(.agents // [] | index("codex")) and (.codex_home | strings)' <<<"$installed" >/dev/null; then
+            CODEX_HOME="$(installed_place codex_home)"
+            export CODEX_HOME
+        fi
+        if jq -e '(.agents // [] | index("claude")) and (.claude_config_dir | strings)' <<<"$installed" >/dev/null; then
+            CLAUDE_CONFIG_DIR="$(installed_place claude_config_dir)"
+            export CLAUDE_CONFIG_DIR
+            [[ -n "$CLAUDE_CONFIG_DIR" ]] || unset CLAUDE_CONFIG_DIR
+        fi
+        codex_home="${CODEX_HOME:-$operator_home/.codex}"
         redirected_runtime=""
     fi
     cargo_root="$(realpath -m -- "$cargo_root")"
@@ -59,6 +234,10 @@ resolve_installation() {
     # home would name a different place there.
     plugin_home="$(realpath -m -- "$plugin_home")"
     marketplace="$(realpath -ms -- "$marketplace")"
+    # These are recorded for ./uninstall-local, which may run from elsewhere.
+    profile_file="$(realpath -ms -- "$profile_file")"
+    codex_home="$(realpath -ms -- "$codex_home")"
+    claude_config_dir="${CLAUDE_CONFIG_DIR:+$(realpath -ms -- "$CLAUDE_CONFIG_DIR")}"
     # Check for a mask before resolving symlinks, which would turn the
     # configured service path into /dev/null.
     if [[ "$service_file" -ef /dev/null ]]; then
@@ -90,6 +269,8 @@ resolve_installation() {
     waldod_bin="$bin_dir/waldod"
     waldo_bin="$bin_dir/waldo"
     mcp_bin="$bin_dir/waldo-mcp"
+    # Each installed program looks for this beside its own bin directory.
+    installation_record="$cargo_root/share/waldo/installation.json"
     # Claude Code registers a directory marketplace by its root, which carries
     # the manifest and the plugin directories it lists.
     claude_marketplace_root="$(realpath -m -- "$(dirname -- "$plugin_home")")"
@@ -211,9 +392,15 @@ runtime_settings=(WALDO_SOCKET_PATH WALDO_LEASE_IDLE_TIMEOUT_SECONDS
     WALDO_CLIPBOARD_PASTE_CHORD WALDO_MODEL_IMAGE_MAX_EDGE
     WALDO_MODEL_IMAGE_FORMAT WALDO_MODEL_IMAGE_MAX_BYTES)
 # GNU timeout signals the proof's process group, including its MCP server.
+#
+# timeout keeps the proof in a process group of its own, which Ctrl+C in the
+# terminal does not reach, and Bash runs a trap only once a command in the
+# foreground has ended. So the proof runs in the background, where an
+# interruption ends the wait at once and cleanup ends the proof.
 proof_deadline=300
+proof_pid=""
 run_proof() {
-    local transcript="$1" launcher="$2" command="$3 $4" status
+    local transcript="$1" launcher="$2" command="$3 $4" status words said_pid
     local timeout_log="$1.timeout"
     local -a agent_environment=(env -u LC_ALL)
     if [[ -v LC_ALL ]]; then
@@ -222,15 +409,29 @@ run_proof() {
     shift 2
     # Keep timeout's own messages separate from the agent's stderr. Exit
     # codes 124 and 137 can also come from an agent that met the deadline.
-    if (
+    : >"$transcript.stderr"
+    (
         cd "$proof_dir/cwd" || exit 1
         unset "${runtime_settings[@]}"
+        # The launcher becomes timeout, so that a signal sent here reaches it.
+        launch_with="exec"
         "$launcher" env LC_ALL=C timeout --verbose --kill-after=5s "$proof_deadline" \
             /bin/sh -c 'exec "$@" 2>&3 3>&-' _ "${agent_environment[@]}" "$@"
-    ) </dev/null >"$transcript" 3>&2 2>"$timeout_log"; then
-        return 0
+    ) </dev/null >"$transcript" 3>"$transcript.stderr" 2>"$timeout_log" &
+    proof_pid=$!
+    # What the agent prints is shown as it comes and kept. tail ends with the
+    # proof, whatever the agent left running with its output still open.
+    tail -n +1 -s 0.1 --pid="$proof_pid" -f -- "$transcript.stderr" >&2 &
+    said_pid=$!
+    if wait "$proof_pid" 2>/dev/null; then
+        status=0
     else
         status=$?
+    fi
+    proof_pid=""
+    wait "$said_pid" || true
+    if ((status == 0)); then
+        return 0
     fi
     local timeout_diagnostic
     timeout_diagnostic=$(<"$timeout_log")
@@ -242,7 +443,169 @@ run_proof() {
     else
         agent_diagnostic="$command failed (exit $status)"
     fi
+    words="$(agent_words "$command" "$transcript")"
+    # Some agents say why on stderr alone.
+    if [[ -z "$words" ]]; then
+        words="$(printable <"$transcript.stderr" | grep -v '^[[:space:]]*$' | tail -n 1)" || words=""
+    fi
+    agent_diagnostic+="${words:+. It said: $words}"
     return 1
+}
+
+# Text from an agent, without what could drive a terminal and no longer than a
+# person would read.
+printable() {
+    tr -d '\000-\010\013-\037\177' | cut -c 1-600
+}
+
+# What an agent said last in its proof turn, as one line: its error where it
+# gives one, or its reply. Where it was not signed in, this is where it says so.
+agent_words() {
+    local filter
+    case "$1" in
+        claude*) filter='select(.type == "result") | .result // (.errors? | arrays | map(strings) | join(" "))' ;;
+        codex*) filter='if .type == "error" then .message
+            elif .type == "turn.failed" then .error.message
+            else select(.type == "item.completed" and .item.type == "agent_message") | .item.text end' ;;
+        agy*) filter='select(.event == "result") | .result | if (.error // "") != "" then .error else .response end' ;;
+    esac
+    jq -Rrn "[inputs | fromjson? | objects | ($filter) | strings | select(. != \"\")] | last // empty
+        | gsub(\"\\\\s+\"; \" \")" "$2" 2>/dev/null | printable || true
+}
+
+# The end of a diagnostic that gives an agent's own account of a turn that ran
+# to its end and proved nothing. The prompt has it name what was missing.
+agent_account() {
+    local words
+    words="$(agent_words "$1" "$2")"
+    if [[ -n "$words" && "$words" != MCP_IMAGE_PROOF_OK ]]; then
+        printf '. It said: %s' "$words"
+    fi
+}
+
+# The configuration home and every override this installation was given, as a
+# JSON object. The service, the agents' servers and the installed programs all
+# go by the same ones.
+installation_environment() {
+    jq -n --args '
+        $ENV | with_entries(select(.key as $key | $ARGS.positional | index($key) != null))
+    ' XDG_CONFIG_HOME "${runtime_settings[@]}"
+}
+
+# Prints a path and each directory above it that does not exist yet.
+missing_paths() {
+    local path="$1"
+    while [[ "$path" != / && ! -e "$path" && ! -L "$path" ]]; do
+        printf '%s\n' "$path"
+        path="$(dirname -- "$path")"
+    done
+}
+
+# What the installed programs and ./uninstall-local need to know of this
+# installation: what it was given, where it put things, which agents it went
+# into, and which of the shared files and directories it is about to make, so
+# that removing Waldo takes away those and no others. It is written before
+# anything else is, and an upgrade keeps what earlier installations made and
+# the places they used.
+record_installation() {
+    local previous environment record_tmp agent created
+    local -a destinations=("$installation_record" "$waldod_bin" "$plugin_home" "$service_file" "$profile_file")
+    for agent in "${present_agents[@]}"; do
+        case "$agent" in
+            claude) [[ "$install_mode" == redirected ]] || destinations+=("$claude_marketplace") ;;
+            codex) destinations+=("$marketplace" ${codex_plugin_link:+"$codex_plugin_link"}) ;;
+        esac
+    done
+    # Where a setting moves the programs, there is what they leave behind and,
+    # after a move back, a record already here.
+    previous="$(read_installation "$cargo_root")" || return 1
+    previous="$(jq -s 'unique' <<<"$installed $previous")" || return 1
+    environment="$(installation_environment)" || return 1
+    created="$(for path in "${destinations[@]}"; do missing_paths "$path"; done)" || return 1
+    install -d -m 0755 "$(dirname -- "$installation_record")" || return 1
+    record_tmp="$(mktemp "$installation_record.XXXXXX")" || return 1
+    jq -n --argjson previous "$previous" --argjson environment "$environment" \
+        --arg cargo_root "$cargo_root" --arg plugin_home "$plugin_home" --arg marketplace "$marketplace" \
+        --arg service_file "$service_file" --arg profile_file "$profile_file" \
+        --arg codex_home "$codex_home" --arg claude_config_dir "$claude_config_dir" \
+        --arg created "$created" --args '{
+            environment: $environment,
+            cargo_root: $cargo_root,
+            plugin_home: $plugin_home,
+            marketplace: $marketplace,
+            service_file: $service_file,
+            profile_file: $profile_file,
+            codex_home: $codex_home,
+            claude_config_dir: $claude_config_dir,
+            agents: ([$previous[].agents[]?] + $ARGS.positional | unique),
+            earlier: ([$previous[].earlier[]?]
+                + [$previous[] | select(.cargo_root) | del(.agents, .created, .earlier)] | unique),
+            created: ([$previous[].created[]?] + ($created | split("\n") | map(select(. != ""))) | unique)
+        }' "${present_agents[@]}" >"$record_tmp" && mv -f -- "$record_tmp" "$installation_record" || {
+        rm -f -- "$record_tmp"
+        return 1
+    }
+}
+
+# Tells the person which Waldo this run upgrades, what a setting they gave
+# moves or changes in it, and what this shell sets that it does not go by.
+describe_upgrade() {
+    local name was now entry
+    local -a moves=() retained=() changed=()
+    [[ "$installed" != '{}' ]] || return 0
+    printf 'Upgrading the Waldo in %s.\n' "$(installed_place cargo_root)/bin"
+    for entry in "cargo_root:the programs" "plugin_home:the plugin copy" "service_file:the service file" \
+        "marketplace:the Codex marketplace" "profile_file:the environment file"; do
+        name="${entry%%:*}"
+        was="$(installed_place "$name")"
+        if [[ -n "$was" && -e "$was" && "$(realpath -m -- "$was")" != "$(realpath -m -- "${!name}")" ]]; then
+            moves+=("${entry#*:}, from $was to ${!name}")
+        fi
+    done
+    for name in "${runtime_settings[@]}"; do
+        was="$(jq -r --arg name "$name" '.environment[$name]? // empty | strings' <<<"$installed")"
+        now="${!name:-}"
+        if [[ "$was" == "$now" ]]; then
+            [[ -z "$now" ]] || retained+=("$name=$now")
+        else
+            changed+=("$name, from ${was:-its default} to ${now:-its default}")
+        fi
+    done
+    if ((${#moves[@]} > 0)); then
+        printf 'The settings you gave move:\n'
+        printf '  - %s\n' "${moves[@]}"
+        printf 'What is in an earlier place stays there until you run ./uninstall-local, which clears both.\n'
+    fi
+    if ((${#changed[@]} > 0)); then
+        printf 'The settings you gave change:\n'
+        printf '  - %s\n' "${changed[@]}"
+    fi
+    if ((${#retained[@]} > 0)); then
+        printf 'It keeps what it was given before:\n'
+        printf '  - %s\n' "${retained[@]}"
+    fi
+    shell_differs=false
+    note_shell_directory XDG_CONFIG_HOME "$shell_config_home" "$XDG_CONFIG_HOME"
+    note_shell_directory CLAUDE_CONFIG_DIR "$shell_claude_config_dir" "${CLAUDE_CONFIG_DIR:-$operator_home/.claude}"
+    note_shell_directory CODEX_HOME "$operator_codex_home" "$codex_home"
+    if [[ "$shell_differs" == true ]]; then
+        printf 'To install with what this shell sets, run ./uninstall-local first.\n'
+    fi
+}
+
+note_shell_directory() {
+    if [[ "$2" == /* && "$(realpath -m -- "$2")" != "$(realpath -m -- "$3")" ]]; then
+        printf 'This shell has %s as %s. Waldo stays with %s.\n' "$1" "$2" "$3"
+        shell_differs=true
+    fi
+}
+
+# The commit the programs are built from, which waldo --version gives.
+source_revision() {
+    local revision status
+    revision="$(git -C "$repo_root" rev-parse --short=12 HEAD)" || return 0
+    status="$(git -C "$repo_root" status --porcelain)" || return 0
+    printf '%s%s\n' "$revision" "${status:+-modified}"
 }
 
 report_managed_mask() {
@@ -323,9 +686,7 @@ install_plugin_copy() {
     rsync -a --delete "$repo_root/plugins/waldo/" "$plugin_home/"
     # The service is given the same overrides, so agent sessions launched
     # without them still reach the controller this installation serves.
-    server_env="$(jq -n --args '
-        $ENV | with_entries(select(.key as $key | $ARGS.positional | index($key) != null))
-    ' XDG_CONFIG_HOME "${runtime_settings[@]}")"
+    server_env="$(installation_environment)"
     for manifest in .mcp.json .mcp.claude.json mcp_config.json; do
         manifest_tmp="$(mktemp)"
         jq --arg command "$mcp_bin" --argjson env "$server_env" \
@@ -401,7 +762,7 @@ write_codex_marketplace() {
         "category": "Productivity"
     }')" || return 1
     write_marketplace "$marketplace" "$entry" "$codex_marketplace_name" \
-        '.interface = (.interface // {"displayName": "Personal"})'
+        'if $created then .interface = {"displayName": "Personal"} else . end'
 }
 
 write_claude_marketplace() {
@@ -416,25 +777,27 @@ write_claude_marketplace() {
 # operator's login linked in, and installs the plugin there. Claude Code's
 # login is never copied: both modes run it as the operator, and the rehearsal
 # loads the candidate plugin for one session with --plugin-dir instead of
-# registering it.
+# registering it. launch_with holds exec where the agent is to take the place
+# of the shell that starts it.
+launch_with=""
 run_codex() {
     if [[ "$install_mode" == redirected ]]; then
-        env HOME="$install_home" CODEX_HOME="$codex_home" PATH="$bin_dir:$PATH" "$@"
+        $launch_with env HOME="$install_home" CODEX_HOME="$codex_home" PATH="$bin_dir:$PATH" "$@"
     else
-        env PATH="$bin_dir:$PATH" "$@"
+        $launch_with env PATH="$bin_dir:$PATH" "$@"
     fi
 }
 
 run_agy() {
     if [[ "$install_mode" == redirected ]]; then
-        env HOME="$install_home" PATH="$bin_dir:$PATH" "$@"
+        $launch_with env HOME="$install_home" PATH="$bin_dir:$PATH" "$@"
     else
-        env PATH="$bin_dir:$PATH" "$@"
+        $launch_with env PATH="$bin_dir:$PATH" "$@"
     fi
 }
 
 run_claude() {
-    env PATH="$bin_dir:$PATH" "$@"
+    $launch_with env PATH="$bin_dir:$PATH" "$@"
 }
 
 # Link the operator's existing login for one agent into a rehearsal's
@@ -477,6 +840,17 @@ wait_for_controller() {
     return 1
 }
 
+# Why a waldo command failed: what the controller answered, or else the last
+# thing the command printed.
+command_reason() {
+    local reason
+    reason="$(jq -r '.error.message // .result.cleanup_limitation // empty | strings' "$1" 2>/dev/null)" || reason=""
+    if [[ -z "$reason" ]]; then
+        reason="$(grep -v '^[[:space:]]*$' "$1.stderr" 2>/dev/null | tail -n 1)" || reason=""
+    fi
+    printf '%s\n' "${reason:-the controller did not answer in time}"
+}
+
 # The desktop the proofs look at: a private one, started for them and ended
 # after them. An agent needs the person's permission before it looks at their
 # own desktop, and a proof has nobody in it to ask.
@@ -495,34 +869,34 @@ start_proof_desktop() {
     if [[ -n "$proof_desktop_missing" ]]; then
         return 0
     fi
-    timeout 120 "$waldo_bin" send - <<<'{"type":"start_desktop","request_id":2}' >"$reply" || true
+    timeout 120 "$waldo_bin" send - <<<'{"type":"start_desktop","request_id":2}' >"$reply" 2>"$reply.stderr" || true
     # Kept before anything is asked of the desktop, so that one which starts
     # and then fails is ended too.
     proof_desktop_id="$(jq -er 'select(.type == "desktop_started") | .result.desktop_id | strings' "$reply")" || {
         printf 'The private desktop to prove Waldo on did not start: %s\n' \
-            "$(jq -r '.error.message // empty' "$reply" 2>/dev/null)" >&2
+            "$(command_reason "$reply")" >&2
         return 1
     }
-    timeout 60 "$waldo_bin" --desktop "$proof_desktop_id" query >"$reply" || true
+    timeout 60 "$waldo_bin" --desktop "$proof_desktop_id" query >"$reply" 2>"$reply.stderr" || true
     jq -e --arg id "$proof_desktop_id" '
         .type == "queried" and .result.desktop_id == $id
         and any(.result.desktops[]?; .id == $id and .kind == "private")
     ' "$reply" >/dev/null || {
         printf 'The private desktop %s to prove Waldo on did not answer a query: %s\n' "$proof_desktop_id" \
-            "$(jq -r '.error.message // empty' "$reply" 2>/dev/null)" >&2
+            "$(command_reason "$reply")" >&2
         return 1
     }
 }
 
 end_proof_desktop() {
-    local id="$proof_desktop_id" reply
+    local id="$proof_desktop_id" reply="$proof_dir/ended-desktop.json"
     proof_desktop_id=""
     if [[ -z "$id" ]]; then
         return 0
     fi
-    reply="$(timeout 60 "$waldo_bin" end-desktop "$id")" || {
+    timeout 60 "$waldo_bin" end-desktop "$id" >"$reply" 2>"$reply.stderr" || {
         printf 'The private desktop %s used for the proofs was not ended cleanly: %s\n' "$id" \
-            "$(jq -r '.error.message // .result.cleanup_limitation // empty' <<<"$reply" 2>/dev/null)" >&2
+            "$(command_reason "$reply")" >&2
         return 1
     }
 }
@@ -660,9 +1034,7 @@ prove_server() {
     return 1
 }
 
-# What a person does in an agent the installer does not set up itself. The
-# agent runs the waldo command from its own shell, which has nothing the
-# server alone was given.
+# What a person does in an agent the installer does not set up itself.
 print_connection() {
     local settings trial step=2
     settings="$(connection_settings)" || return 1
@@ -680,10 +1052,11 @@ print_connection() {
     if [[ ! "$(command -v waldo || true)" -ef "$waldo_bin" ]]; then
         printf '%s. Put %s on the PATH your agent runs with. It opens\n   applications with the waldo command there.\n' "$((++step))" "$bin_dir"
     fi
-    if [[ -v WALDO_SOCKET_PATH ]]; then
-        printf '%s. Start your agent with this in its environment too, for the waldo command:\n     WALDO_SOCKET_PATH=%q\n' "$((++step))" "$WALDO_SOCKET_PATH"
+    printf '%s. Quit it if it is running, open it again, and ask:\n     %s\n' "$((++step))" "$trial"
+    if [[ -n "$proof_desktop_missing" ]]; then
+        printf '   You are asked before the agent looks. A yes covers everything open there,\n'
+        printf '   and lasts until you quit the app or tell the agent to stop.\n'
     fi
-    printf '%s. Start a new session in it, and ask:\n     %s\n' "$((++step))" "$trial"
     printf '\nThe pictures Waldo takes go to the service your agent uses.\n'
     printf '"Connecting another agent" in README.md says what to do if it does not work.\n'
 }
@@ -1019,7 +1392,7 @@ claude_registration_and_proof() {
         return 1
     }
     claude_turn_proves "$agent_summary" || {
-        agent_diagnostic="Claude Code did not prove plugin loading and one MCP image from the private desktop: $(jq -c . <<<"$agent_summary")"
+        agent_diagnostic="Claude Code did not prove plugin loading and one MCP image from the private desktop: $(jq -c . <<<"$agent_summary")$(agent_account claude "$transcript")"
         return 1
     }
 }
@@ -1090,7 +1463,7 @@ codex_registration_and_proof() {
         return 1
     }
     codex_turn_proves "$agent_summary" || {
-        agent_diagnostic="Codex did not prove plugin loading and one MCP image from the private desktop: $(jq -c . <<<"$agent_summary")"
+        agent_diagnostic="Codex did not prove plugin loading and one MCP image from the private desktop: $(jq -c . <<<"$agent_summary")$(agent_account codex "$transcript")"
         return 1
     }
 }
@@ -1161,7 +1534,7 @@ agy_registration_and_proof() {
         return 1
     }
     agy_turn_proves "$agent_summary" || {
-        agent_diagnostic="the Antigravity CLI did not prove plugin loading and one MCP image from the private desktop: $(jq -c . <<<"$agent_summary")"
+        agent_diagnostic="the Antigravity CLI did not prove plugin loading and one MCP image from the private desktop: $(jq -c . <<<"$agent_summary")$(agent_account agy "$transcript")"
         return 1
     }
 }
@@ -1183,9 +1556,15 @@ With none of those agents on PATH it checks Waldo's MCP server itself, on an
 empty private desktop, and sends nothing to anyone. It ends by saying how to
 connect any other agent that speaks MCP.
 
+Run again, it upgrades the Waldo you have, wherever that is and from any shell,
+with the settings you installed it with. A setting you give now wins, and it
+says what that moves.
+
 It takes no arguments. Settings are environment variables, listed in
 docs/configuration.md under "Installer settings"; WALDO_INSTALL_ROOT
 rehearses an installation in a disposable directory.
+
+To take Waldo off again, run ./uninstall-local.
 USAGE
 
 print_usage() {
@@ -1229,6 +1608,7 @@ if [[ -z "${XDG_RUNTIME_DIR:-}" || -z "${WAYLAND_DISPLAY:-}" || -z "${NIRI_SOCKE
     printf 'Run the installer inside the active Niri graphical session.\n' >&2
     exit 1
 fi
+find_installed
 resolve_installation
 check_plugin_home
 check_agent_marketplaces
@@ -1248,6 +1628,8 @@ auth_links=()
 proof_dir=""
 query_output=""
 failure_stage="initialisation"
+failure_reason=""
+interrupted=false
 installation_succeeded=false
 created_runtime_directories=()
 
@@ -1284,6 +1666,11 @@ record_unavailable() {
 
 cleanup() {
     local failed=false
+    if [[ -n "$proof_pid" ]]; then
+        kill "$proof_pid" 2>/dev/null || true
+        wait "$proof_pid" 2>/dev/null || true
+        proof_pid=""
+    fi
     # Before the controller goes: a canonical one stays, and so would this.
     if ! end_proof_desktop; then
         failed=true
@@ -1358,21 +1745,48 @@ cleanup() {
 }
 
 finish() {
-    local status=$?
-    local failed_stage="$failure_stage"
+    local status=$? failed_stage="$failure_stage" cleaned=true diagnostic
     trap - EXIT
+    # The terminal may have gone, and what follows is still to be done.
+    set +e
+    # Pressed again, Ctrl+C would leave what cleanup is there to take away.
+    trap '' INT TERM HUP
+    if [[ "$interrupted" == true ]]; then
+        printf '\nInterrupted. Tidying up.\n' >&2
+    fi
     if ! cleanup; then
         status=1
         installation_succeeded=false
-        failure_stage="redirected runtime cleanup after $failed_stage"
+        cleaned=false
+        failure_stage="clean-up after $failed_stage"
+        failure_reason=""
     fi
     if [[ "$installation_succeeded" != true ]]; then
-        record_unavailable "install-local failed during $failure_stage; inspect the preceding diagnostic and rerun after correcting it" || true
+        if [[ "$interrupted" == true && "$cleaned" == true ]]; then
+            diagnostic="install-local was interrupted during $failed_stage. Nothing needs correcting. Run it again to finish installing Waldo."
+            printf 'Waldo is not fully installed: this was interrupted during %s. Nothing needs correcting. Run it again to finish.\n' \
+                "$failed_stage" >&2
+        else
+            if [[ -n "$failure_reason" ]]; then
+                diagnostic="install-local failed during $failure_stage: ${failure_reason%.}. Correct that and run it again."
+            else
+                diagnostic="install-local failed during $failure_stage. What it printed says why. Correct that and run it again."
+            fi
+            printf 'Waldo is not fully installed: this stopped during %s. Correct what is named above and run it again.\n' \
+                "$failure_stage" >&2
+        fi
+        record_unavailable "$diagnostic" || true
     fi
     exit "$status"
 }
 trap finish EXIT
+trap 'interrupted=true; exit 130' INT
+trap 'interrupted=true; exit 129' HUP
+trap 'interrupted=true; exit 143' TERM
 
+describe_upgrade
+
+record_installation
 record_unavailable "installation and installed-binding verification have not completed"
 
 failure_stage="binary installation"
@@ -1380,6 +1794,8 @@ cargo_install=(install --locked --force --root "$cargo_root")
 if [[ "$install_mode" == redirected ]]; then
     install -d -m 0700 "$install_root" "$install_home" "$cargo_root" "$codex_home"
 fi
+WALDO_SOURCE_REVISION="$(source_revision)"
+export WALDO_SOURCE_REVISION
 for package in waldo-service waldo-cli waldo-mcp; do
     cargo "${cargo_install[@]}" --path "$repo_root/crates/$package"
 done
@@ -1409,8 +1825,12 @@ if [[ "$install_mode" == redirected ]]; then
     service_log="$install_root/waldod.log"
     : >"$service_log"
     chmod 0600 "$service_log"
+    # In a process group of its own, so that Ctrl+C leaves it to cleanup, which
+    # needs it to end the private desktop.
+    set -m
     "$waldod_bin" >"$service_log" 2>&1 &
     controller_pid=$!
+    set +m
 else
     systemctl --user import-environment \
         XDG_RUNTIME_DIR WAYLAND_DISPLAY NIRI_SOCKET DBUS_SESSION_BUS_ADDRESS
@@ -1465,6 +1885,7 @@ start_proof_desktop "$query_output"
 agent_records='{}'
 proved_agents=()
 failed_agents=()
+failure_reasons=()
 for agent in "${supported_agents[@]}"; do
     if [[ " ${present_agents[*]} " != *" $agent "* ]]; then
         agent_records="$(jq --arg agent "$agent" '.[$agent] = {present: false}' <<<"$agent_records")"
@@ -1479,16 +1900,20 @@ for agent in "${supported_agents[@]}"; do
     else
         printf '%s: %s\n' "${agent_names[$agent]}" "$agent_diagnostic" >&2
         failed_agents+=("${agent_names[$agent]}")
+        failure_reasons+=("${agent_names[$agent]}: $agent_diagnostic")
     fi
 done
 if ((${#failed_agents[@]} > 0)); then
     failure_stage="plugin installation and proof in $(joined_names "${failed_agents[@]}")"
+    printf -v failure_reason '%s; ' "${failure_reasons[@]}"
+    failure_reason="${failure_reason%; }"
     exit 1
 fi
 
 if ((${#present_agents[@]} == 0)); then
     failure_stage="proof of the MCP server"
     if ! prove_server "$proof_desktop_id"; then
+        failure_reason="$server_diagnostic"
         printf "Waldo's MCP server did not pass its check: %s\n" "$server_diagnostic" >&2
         exit 1
     fi
@@ -1569,10 +1994,11 @@ else
         "$proof_desktop_missing"
 fi
 if [[ "$install_mode" == canonical ]]; then
-    printf 'To query this installation from a shell:\n  env -u WALDO_SOCKET_PATH XDG_CONFIG_HOME=%q %q' "$XDG_CONFIG_HOME" "$waldo_bin"
-    if [[ -v WALDO_SOCKET_PATH ]]; then
-        printf ' --socket %q' "$WALDO_SOCKET_PATH"
+    printf 'Quit any agent app that is running and open it again. Until then it goes on with the Waldo it started with, if any.\n'
+    if ((${#present_agents[@]} > 0)) && [[ ! "$(command -v waldo || true)" -ef "$waldo_bin" ]]; then
+        printf 'Put %s on the PATH your agents run with. They open applications with the waldo command there.\n' "$bin_dir"
     fi
-    printf ' --desktop live query\n'
+    printf 'To query this installation from a shell:\n  %q --desktop live query\n' "$waldo_bin"
+    printf 'To remove Waldo, run ./uninstall-local in %q.\n' "$repo_root"
     print_connection
 fi

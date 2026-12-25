@@ -165,9 +165,22 @@ enum Command {
     },
 }
 
+/// Tells the signal handler that an interrupted run has unwound.
+static RUN_ENDED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tokio::spawn(end_when_signalled());
+    let result = run();
+    if owned_process::interrupted() {
+        // The handler gives the signal's own status once all has ended.
+        RUN_ENDED.notify_one();
+        std::future::pending::<()>().await;
+    }
+    result
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
     match Arguments::parse().command {
         Command::ValidateRecord { input } => {
             let record: RunRecord = serde_json::from_slice(&fs::read(&input)?)?;
@@ -331,9 +344,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Ends the fixtures and the controller before a signal ends the verifier.
-/// They run in process groups of their own, which a terminal's interrupt does
-/// not reach.
+/// How long the run may take to unwind once a signal has ended everything it
+/// was speaking to. It removes its private directories on the way out.
+const UNWIND_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Ends the controller and then the fixtures before a signal ends the
+/// verifier. They run in process groups of their own, which a terminal's
+/// interrupt does not reach.
 async fn end_when_signalled() {
     use tokio::signal::unix::{SignalKind, signal};
 
@@ -348,6 +365,7 @@ async fn end_when_signalled() {
         _ = terminate.recv() => 143,
     };
     owned_process::end_groups();
+    let _ = tokio::time::timeout(UNWIND_LIMIT, RUN_ENDED.notified()).await;
     std::process::exit(status);
 }
 

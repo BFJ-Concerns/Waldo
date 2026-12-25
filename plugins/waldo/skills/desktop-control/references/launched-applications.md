@@ -100,11 +100,12 @@ path. In applying the rules `SKILL.md` gives:
   program unchanged. One naming the application's own profile or
   configuration therefore points it at the operator's. Where the task needs
   the operator's settings or logins, that, or an option on its command line,
-  is a way to give them, except to an application that keeps one instance
-  per profile. Pointing it at a profile of theirs, or at anything that holds
-  a login, uses their accounts: call `permission` with
-  `{"needed":["accounts"]}` first, unless they have themselves told you to
-  use it. Where the task does not need them, or you have no yes, launch with the
+  is a way to give them, though an application that keeps one instance per
+  profile may already be running on theirs (*At a profile of the operator's*).
+  Pointing it at a profile of theirs, or at anything that holds a login, uses
+  their accounts: call `permission` with `{"needed":["accounts"]}` first,
+  unless their request itself hands you that browser, profile or login.
+  Where the task does not need them, or you have no yes, launch with the
   variable removed, as in `waldo launch <desktop_id> -- env -u <variable>
   <program>`. A task that needs the operator's settings or logins in an
   application that cannot be given them this way is one your private
@@ -139,15 +140,36 @@ An application that keeps one instance per profile, as browsers do, hands a
 launch to an instance already running on that profile and opens nothing of
 its own: the process you started exits at once, reporting success.
 
-Launched with `waldo launch`, it finds the operator's running instance
-neither by its profile, which lies under the desktop's home, nor on the
-session bus, which is the desktop's own, so it starts an instance of its
-own on your desktop and needs no profile directory made for it. A second
-launch of it into the same desktop joins the first. An application that
-finds its instance some other way may still reach the operator's: when a
-launch exits at once reporting success and no window of it appears on your
-desktop, an instance elsewhere most likely took it, and that instance is
-not yours. A launch that exits at once with a failure shows neither that
-the program opened nothing nor that it left nothing running: Query the
-desktop's windows, and look for processes of the program, before you
-launch it again.
+Launched with `waldo launch` at no profile of theirs, it finds the
+operator's running instance neither by its profile, which lies under the
+desktop's home, nor on the session bus, which is the desktop's own, so it
+starts an instance of its own on your desktop and needs no profile directory
+made for it. A second launch of it into the same desktop joins the first. An
+application that finds its instance some other way may still reach the
+operator's: when a launch exits at once reporting success and no window of
+it appears on your desktop, an instance elsewhere most likely took it, and
+that instance is not yours. A launch that exits at once with a failure shows
+neither that the program opened nothing nor that it left nothing running:
+Query the desktop's windows, and look for processes of the program, before
+you launch it again.
+
+### At a profile of the operator's
+
+The operator's own browser may be running on their live desktop. The command
+that opens it, or any launch at the same profile, then hands the page to that
+copy, which opens a tab in front of them, even where you launched it with
+`waldo launch` onto your private desktop. Their handing you the browser is a
+yes to use it, not to do that on their desktop.
+
+So before such a launch find out from the shell, which needs no permission,
+whether the browser is already running on that profile. Where the command is a
+script, read which program and profile it opens, then look for a process of
+that program using that profile. A lock left in the profile directory does not
+settle it, since it can outlive the browser that made it.
+
+- **It is running, or you cannot tell**: call `permission` with
+  `{"needed":["live_desktop"]}`, and launch only once a yes stands. Then work
+  where the page opened. A tab in their running browser is yours to close, and
+  the browser stays theirs.
+- **It is not running**: launch it with `waldo launch`, and it runs on your
+  private desktop with their profile.

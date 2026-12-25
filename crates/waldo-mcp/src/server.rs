@@ -27,11 +27,11 @@ use crate::{
         INVALID_REQUEST, Incoming, JsonRpcMessage, METHOD_NOT_FOUND, RpcFailure, parse_message,
         rpc_error,
     },
-    permission::{Asked, Outcome, Permissions, SoFar, Told},
+    permission::{Asked, Outcome, Permissions, SoFar, Told, Want},
     question::{AnsweredCalls, Channel, Made, Questions},
     resources,
     result::{
-        ImagePresentation, note_cancelled, note_permission_limitation, tool_failure, tool_response,
+        ImagePresentation, note_cancelled, note_permission_asked, tool_failure, tool_response,
     },
     revision::{
         Era, Handshake, check_modern_request, discover, discovery_needs_metadata,
@@ -335,6 +335,7 @@ impl McpServer {
         let questions = Arc::new(Questions::new(
             responses.clone(),
             Arc::clone(&self.permissions),
+            Arc::clone(&self.stops_read),
         ));
         let output = write_responses(&mut writer, outgoing);
         tokio::pin!(output);
@@ -431,12 +432,17 @@ impl McpServer {
             Era::Modern => self.answered_calls.made(params.as_ref()),
             Era::Handshake => Made::Afresh,
         };
+        let form = match era {
+            Era::Modern => modern_question_form(params.as_ref()),
+            Era::Handshake => handshake.question_form(),
+        };
         let answer = match self.answer(
             era,
             &method,
             params.as_ref(),
             handshake,
-            !matches!(made, Made::Afresh),
+            &made,
+            form.is_some(),
         ) {
             Answer::Now(Ok(result)) => {
                 let response = json!({ "jsonrpc": "2.0", "id": id, "result": result });
@@ -453,18 +459,30 @@ impl McpServer {
                 "this id belongs to a request that is still being served",
             ));
         }
-        let form = match era {
-            Era::Modern => modern_question_form(params.as_ref()),
-            Era::Handshake => handshake.question_form(),
-        };
         let channel = match (form, era) {
             (None, _) => Channel::Unavailable,
             (Some(form), Era::Modern) => Channel::Retry(form),
-            (Some(form), Era::Handshake) => Channel::Session(form, Arc::clone(questions)),
+            (Some(form), Era::Handshake) => {
+                let act = matches!(answer, Answer::Call(ControllerTool::Act, _))
+                    .then(|| self.stops_read.load(Ordering::SeqCst));
+                Channel::Session(form, Arc::clone(questions), act)
+            }
         };
         let (stops_read, so_far) = match made {
             // An Act made again stands where it stood when it was first made,
             // so a Stop read while the person was being asked withdraws it.
+            Made::Again(call)
+                if matches!(answer, Answer::Call(ControllerTool::Act, _))
+                    && call.stops_read != self.stops_read.load(Ordering::SeqCst) =>
+            {
+                let withdrawn = if call.settle_withdrawn(params.as_ref(), &self.permissions) {
+                    withdrawn_before_a_yes()
+                } else {
+                    withdrawn_by_stop()
+                };
+                let result = era.complete(tool_failure(withdrawn));
+                return Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+            }
             Made::Again(call) => (
                 call.stops_read,
                 call.settle(params.as_ref(), &self.permissions),
@@ -542,7 +560,8 @@ impl McpServer {
         method: &str,
         params: Option<&Value>,
         handshake: &mut Handshake,
-        made_before: bool,
+        made: &Made,
+        app_can_ask: bool,
     ) -> Answer {
         if era == Era::Modern {
             if let Err(failure) = check_modern_request(params) {
@@ -579,13 +598,13 @@ impl McpServer {
             }
             "resources/read" => Answer::Now(resources::read(era, params)),
             "tools/call" => match ToolCall::from_params(params) {
-                // What it records is recorded as its line is read, so that
-                // the requests sent after it go by that.
+                // What it says is taken in as its line is read, so that the
+                // requests sent after it go by that.
                 Ok(ToolCall {
                     tool: Tool::Permission,
                     arguments,
-                }) => match self.permissions.tell(arguments, made_before) {
-                    Ok(told) if told.needed.is_empty() => Answer::Now(Ok(
+                }) => match self.permissions.tell(arguments, made, app_can_ask) {
+                    Ok(told) if told.wanted.is_empty() => Answer::Now(Ok(
                         era.complete(self.permissions.report(told.limitations, None))
                     )),
                     Ok(told) => Answer::Ask(told),
@@ -601,23 +620,27 @@ impl McpServer {
         }
     }
 
-    /// Serves the rest of a `permission` call that needs something.
+    /// Serves the rest of a `permission` call that wants something.
     async fn ask_as_told(&self, told: Told, channel: &Channel, mut so_far: SoFar) -> Value {
         so_far.limitations.splice(0..0, told.limitations);
-        match self.permissions.ask(&told.needed, channel, so_far).await {
+        match self.permissions.ask(&told.wanted, channel, so_far).await {
             Asked::PutByClient {
                 question,
                 form,
                 limitations,
+                asked_now,
             } => {
                 let stops_read = self.stops_read.load(Ordering::SeqCst);
                 self.answered_calls
-                    .answer_with(question, form, limitations, stops_read)
+                    .answer_with(question, form, limitations, asked_now, stops_read)
             }
             Asked::Settled {
                 outcome,
                 limitations,
-            } => self.permissions.report(limitations, Some(outcome)),
+                asked_now,
+            } => self
+                .permissions
+                .report(limitations, Some((outcome, asked_now))),
         }
     }
 
@@ -750,6 +773,9 @@ impl McpServer {
             Ok(controller) => controller,
             Err(error) => return Some(crate::result::transport_failure(error).into()),
         };
+        // The answer a call made again brought may have been to a question it
+        // no longer needs a yes for.
+        let mut asked_now = so_far.asked_now;
         let mut permission_limitations = so_far.limitations.clone();
         match controller.about(&message) {
             About::NothingOfTheirs => {}
@@ -758,19 +784,21 @@ impl McpServer {
                 return Some(tool_failure(unknown_observation(observation_id)).into());
             }
             About::LiveDesktop => {
+                let wanted = [Want::any(Permission::LiveDesktop)];
                 let asked = tokio::select! {
                     biased;
                     () = cancel.requested() => return None,
                     () = self.withdrawal(turn.as_ref()) => {
                         return Some(tool_failure(withdrawn_by_stop()).into());
                     }
-                    asked = self.permissions.ask(&[Permission::LiveDesktop], channel, so_far) => asked,
+                    asked = self.permissions.ask(&wanted, channel, so_far) => asked,
                 };
                 match asked {
                     Asked::PutByClient {
                         question,
                         form,
                         limitations,
+                        asked_now,
                     } => {
                         // Only an Act is withdrawn by a Stop.
                         let stops_read = turn.as_ref().map_or(0, |turn| turn.stops_read);
@@ -778,6 +806,7 @@ impl McpServer {
                             question,
                             form,
                             limitations,
+                            asked_now,
                             stops_read,
                         );
                         return Some(result.into());
@@ -785,7 +814,11 @@ impl McpServer {
                     Asked::Settled {
                         outcome: Outcome::Permitted,
                         limitations,
-                    } => permission_limitations = limitations,
+                        asked_now: asked,
+                    } => {
+                        asked_now = asked;
+                        permission_limitations = limitations;
+                    }
                     Asked::Settled { outcome, .. } => {
                         let refusal = if turn.as_ref().is_some_and(|turn| self.withdrawn(turn)) {
                             withdrawn_by_stop()
@@ -875,8 +908,8 @@ impl McpServer {
             }
             started => started,
         };
-        if !permission_limitations.is_empty() {
-            note_permission_limitation(&mut result, &permission_limitations.join(" "));
+        if asked_now || !permission_limitations.is_empty() {
+            note_permission_asked(&mut result, &permission_limitations);
         }
         Some(ToolOutcome {
             result,
@@ -1117,6 +1150,8 @@ impl CallKind {
 enum CallEnd {
     Ran {
         receipts: Vec<ActionReceipt>,
+        /// What no receipt says, as that its desktop ended under it.
+        completion_error: Option<ProtocolError>,
         /// Told once, and so to nobody else.
         previous_lease_limitation: Option<String>,
     },
@@ -1135,6 +1170,7 @@ impl CallEnd {
             }
             (_, Ok(ServerMessage::Acted { result, .. })) => Self::Ran {
                 receipts: result.receipts.clone(),
+                completion_error: result.completion_error.clone(),
                 previous_lease_limitation: result.previous_lease_limitation.clone(),
             },
             (_, Ok(ServerMessage::Error { error, .. })) => Self::Refused(error.clone()),
@@ -1200,9 +1236,13 @@ fn cancelled_act_report(act: CallEnd, stop: StopEnd) -> Value {
     match act {
         CallEnd::Ran {
             receipts,
+            completion_error,
             previous_lease_limitation,
         } => {
             report["receipts"] = json!(receipts);
+            if let Some(error) = completion_error {
+                report["completion_error"] = json!(error);
+            }
             if let Some(limitation) = previous_lease_limitation {
                 report["previous_lease_limitation"] = json!(limitation);
             }
@@ -1277,6 +1317,19 @@ fn withdrawn_by_stop() -> ProtocolError {
         code: waldo_protocol::ErrorCode::Cancelled,
         message: "a stop sent after this act withdrew it before it reached the desktop; none of its actions ran".into(),
         retryable: false,
+    }
+}
+
+/// The answer to a withdrawn Act that brings a yes the person gave to its
+/// question after the Stop.
+fn withdrawn_before_a_yes() -> ProtocolError {
+    let withdrawn = withdrawn_by_stop();
+    ProtocolError {
+        message: format!(
+            "{}. The operator's yes to Waldo's question came after the stop and was not kept, so they are asked again before anything uses their live desktop",
+            withdrawn.message
+        ),
+        ..withdrawn
     }
 }
 
@@ -1365,7 +1418,56 @@ mod tests {
     use waldo_protocol::{DesktopId, EndDesktopResult, ProtocolError, RequestId, ServerMessage};
     use waldo_socket::TransportError;
 
-    use super::{McpServer, unclaimed_desktop_end_report};
+    use super::{
+        CallEnd, CallKind, McpServer, StopEnd, cancelled_act_report, unclaimed_desktop_end_report,
+    };
+
+    /// A desktop can end after a batch's last action, as its closing
+    /// observation is taken: every receipt then stands, and only the
+    /// completion error says that the desktop has gone.
+    #[test]
+    fn a_cancelled_act_is_told_that_its_desktop_ended() {
+        let ended = json!({
+            "code": "unknown_desktop",
+            "message": "private desktop rampant-badger has ended",
+            "retryable": false
+        });
+        let answer = |completion_error: Value| {
+            Ok(serde_json::from_value(json!({
+                "type": "acted",
+                "request_id": 3,
+                "result": {
+                    "driving_session": 1,
+                    "receipts": [],
+                    "first_not_executed": null,
+                    "stop_reason": "cancelled",
+                    "completion_error": completion_error,
+                    "verification": [],
+                    "application_outcome": "inconclusive",
+                    "completion_evidence": {
+                        "frame_state": "unchanged",
+                        "settle_deadline_reached": false,
+                        "verification_agreement": "not_evaluated"
+                    }
+                }
+            }))
+            .unwrap())
+        };
+        let report = |answer| {
+            cancelled_act_report(
+                CallEnd::of(CallKind::Act, &answer),
+                StopEnd::Stopped {
+                    cleanup_limitation: None,
+                },
+            )
+        };
+        assert_eq!(report(answer(ended.clone()))["completion_error"], ended);
+        assert!(
+            report(answer(Value::Null))
+                .get("completion_error")
+                .is_none()
+        );
+    }
 
     #[test]
     fn an_unclaimed_desktop_end_is_reported_as_far_as_it_is_known() {

@@ -106,12 +106,13 @@ async fn dispatch(
             if let Err(error) = validate_observe_shape(&request) {
                 return error_response(request_id, error);
             }
-            let desktop = match state.select_desktop(request.desktop, connection_id).await {
+            let asked = request.desktop;
+            let desktop = match state.select_desktop(asked, connection_id).await {
                 Ok(desktop) => desktop,
                 Err(error) => return error_response(request_id, error),
             };
             let answer = observe(request_id, request, state, &desktop, connection_id).await;
-            state.desktops.tell_of_end(desktop.id, answer)
+            state.desktops.tell_of_end(desktop.id, asked, answer)
         }
         ClientMessage::Act { request, .. } => {
             let desktop = state
@@ -121,7 +122,12 @@ async fn dispatch(
                 .observation_desktop(connection_id, request.observation_id);
             let answer = act(request_id, request, state, connection_id, act_ready).await;
             match desktop {
-                Some(desktop) => state.desktops.tell_of_end(desktop, answer),
+                // Its observation names the desktop: no other can serve it.
+                Some(desktop_id) => state.desktops.tell_of_end(
+                    desktop_id,
+                    Some(DesktopSelector::Existing { desktop_id }),
+                    answer,
+                ),
                 None => answer,
             }
         }
@@ -133,9 +139,11 @@ async fn dispatch(
             let inspector = std::sync::Arc::clone(&desktop.inspector);
             let live = desktop.id == state.desktops.live().id;
             let failed = |message| {
-                state
-                    .desktops
-                    .tell_of_end(desktop.id, inspection_error(request_id, message))
+                state.desktops.tell_of_end(
+                    desktop.id,
+                    request.desktop,
+                    inspection_error(request_id, message),
+                )
             };
             let mut snapshot = match tokio::task::spawn_blocking(move || {
                 if live {

@@ -120,7 +120,11 @@ class DisposableDesktop:
         self.end()
 
     def _start(self):
-        host = self._controller("host", {})
+        # Left unset, the bus of whoever runs this would be found beside their
+        # runtime directory, and their accessibility service through it. The
+        # directory itself is needed to reach the systemd user manager.
+        host = self._controller("host", {
+            "DBUS_SESSION_BUS_ADDRESS": f"unix:path={self.root / 'host' / 'no-session-bus'}"})
         waldo = [str(self.bin_dir / "waldo"), "--socket", str(host)]
         started = json.loads(self._run_on_host([*waldo, "--desktop", "private", "query"]))
         launch = [*waldo, "launch", started["result"]["desktop_id"], "--"]
