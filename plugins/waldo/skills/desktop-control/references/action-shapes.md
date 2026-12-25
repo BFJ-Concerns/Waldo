@@ -10,9 +10,15 @@ field on an action.
 
 ## Pointer
 
-- relative movement, after an action that places the pointer, is
+`pointer_move_relative` and `pointer_button` act from where the pointer is,
+as `scroll` does, and Waldo takes that only from a pointer action earlier in
+the same batch. No observation or earlier Act supplies it, and without it
+the batch is refused. So in every batch that uses one of them, first put an
+absolute movement to a point over the target.
+
+- relative movement is
   `{"type":"pointer_move_relative","delta":{"x":40,"y":-10}}`;
-- holding a button, once the pointer is placed in the same way, is a pair of
+- holding a button is a pair of
   `{"type":"pointer_button","button":"primary","state":"pressed"}` and
   `{"type":"pointer_button","button":"primary","state":"released"}` around
   the movement between them; a drag in one declared action, which Waldo

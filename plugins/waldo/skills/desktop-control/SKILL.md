@@ -10,9 +10,9 @@ Waldo lets you see and operate graphical applications through `query`,
 
 - **Your private desktop** is a desktop of your own that Waldo runs beside the
   operator's Niri session, with its own screen, pointer, keyboard focus and
-  clipboard. Nothing you do on it is drawn on the operator's screen or touches
-  their pointer, focus or clipboard, and it holds only the applications
-  launched into it. Work here unless the task needs the live desktop.
+  clipboard: nothing you do on it reaches the operator's. It holds only the
+  applications launched into it. Work here unless the task needs the live
+  desktop.
 - **The live desktop** is the operator's own Niri session, where they may be
   working: your input there moves their pointer and focus, and the clipboard
   is theirs. It is for work they have asked to have done there, or a task
@@ -78,9 +78,8 @@ no, take a yes back or tell you to stop, and when a yes you had is gone.
 
 ## Naming the desktop
 
-Query and Observe say which desktop they mean in a `desktop` field. Name it in
-every one: a request with no `desktop` is taken as `private`, and can start a
-desktop.
+Name the desktop in the `desktop` field of every Query and Observe: a request
+without one is taken as `private`, and can start a desktop.
 
 - `{"type":"private"}` starts your private desktop. Send it once, in the Query
   that opens the task, and keep the `desktop_id` in its result, which names
@@ -165,11 +164,10 @@ desktop ended before anything showed whether it took effect.
    verified target and preconditions. After a `wait`, the same batch may hold
    only actions that do not depend on coordinates — accessibility handles,
    window or workspace operations, text into the already-focused element; a
-   coordinate action after a wait starts a new batch from a fresh observation.
+   coordinate action after a wait needs a new batch from a fresh observation.
    A window or workspace action changes what the observation recorded, so a
    pointer, key, text or accessibility action after one in the same batch
-   fails as stale without running: it too starts a new batch from a fresh
-   observation.
+   fails as stale without running: it needs the same.
 5. Inspect every receipt and the resulting image. An `executed` receipt
    confirms dispatch, not the application's completion; `application_outcome`
    and `completion_evidence` report what post-action evidence supports
@@ -238,11 +236,8 @@ action:
   `{"type":"pointer_move_absolute","position":{"x":3600,"y":250}}`;
 - a scroll run is `{"type":"scroll","delta":{"x":0,"y":-120}}`, in
   logical pixels along each axis; positive values scroll down and to the
-  right. It scrolls what is under the pointer, and only a pointer action
-  earlier in the same batch tells Waldo where that is: no observation or
-  earlier Act does. So put an absolute movement to a point over what is to
-  scroll before it, in every batch that scrolls. `pointer_button` and
-  `pointer_move_relative` need the same;
+  right. In every batch, put an absolute movement to a point over what is to
+  scroll before it: with no pointer action earlier in its batch it is refused;
 - text entry targets the focused element and has no element field:
   `{"type":"text","text":"Waldo 42!","route":"automatic"}` (routes are
   `automatic`, `accessibility`, `clipboard_paste` and `virtual_keyboard`);
@@ -264,11 +259,10 @@ accessibility actions, captures and clipboard actions.
 By every route a text action puts its text at the caret, or in place of the
 selection, and keeps the rest of the field. Read `references/text-entry.md`
 before a task's first text action: it says how to replace what a field
-holds, how one batch can fill in a form and why text in it can be refused,
-what each route's receipt shows, and why typed accented text has to be
-checked. `automatic` text may paste. Read `references/clipboard-paste.md`
-before using the paste route or resending text that was not `executed`: a
-resend can double it.
+holds, how one batch can fill in a form, why text can be refused, what each
+route's receipt shows, and why to check typed accented text. `automatic`
+text may paste. Read `references/clipboard-paste.md` before using the paste
+route or resending text that was not `executed`: a resend can double it.
 
 A drag's or path's `duration_ms` and a wait's `timeout_ms` are each at most
 60000. Read `references/long-gestures-and-waits.md` before sending a longer
