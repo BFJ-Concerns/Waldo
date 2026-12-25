@@ -7,7 +7,10 @@ use zbus::{
     proxy::{Builder, CacheProperties},
 };
 
-use super::{ACCESSIBLE, MAX_TEXT_CHARACTERS, ObjectKey, ObservedElement, TEXT};
+use super::{
+    ACCESSIBLE, APPLICATION, APPLICATION_ROOT, CHROMIUM, MAX_TEXT_CHARACTERS, ObjectKey,
+    ObservedElement, TEXT,
+};
 
 pub(crate) const UNREADABLE: &str = "the focused field could not be read";
 
@@ -121,6 +124,8 @@ const UNPLACED: &str = "the focused field's caret or selection lies outside its 
 
 /// Whether `element` has focus and still carries the identity it was found
 /// with, in a window that is active; `None` where that could not be read.
+/// Chromium may go on saying that a window is not active after it was given
+/// the focus, so there that is left to the caller.
 pub(crate) async fn focus_held(connection: &Connection, element: &ObservedElement) -> Option<bool> {
     let accessible = text_proxy(connection, &element.key, ACCESSIBLE).await?;
     if let Some(expected_id) = &element.accessible_id
@@ -135,7 +140,15 @@ pub(crate) async fn focus_held(connection: &Connection, element: &ObservedElemen
     let window = text_proxy(connection, &element.window_root, ACCESSIBLE).await?;
     let states: StateSet = window.call("GetState", &()).await.ok()?;
     if !states.contains(State::Active) {
-        return Some(false);
+        let application = ObjectKey {
+            path: APPLICATION_ROOT.to_owned(),
+            ..element.key.clone()
+        };
+        let application = text_proxy(connection, &application, APPLICATION).await?;
+        let toolkit: Option<String> = application.get_property("ToolkitName").await.ok();
+        if toolkit.as_deref() != Some(CHROMIUM) {
+            return Some(false);
+        }
     }
     let states: StateSet = accessible.call("GetState", &()).await.ok()?;
     Some(states.contains(State::Focused))
