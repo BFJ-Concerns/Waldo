@@ -87,13 +87,12 @@ any other, even one you mentioned without telling it to use it. Where the
 browser is already open on your desktop, your app asks you about the desktop as
 well.
 
+A yes to one named login that the agent asks you about in the conversation is
+for that login alone too. It asks again before it uses another.
+
 To let an agent use your desktop while you are away, allow it beforehand with
 `waldo permission live-desktop always`. A request alone won't do, because
 nobody is there to answer the question.
-
-The same goes for a yes in the conversation. If the agent asks there to use one
-login that it names, your yes is for that login alone, and it asks again before
-it uses another.
 
 ## See or take back what you allowed
 

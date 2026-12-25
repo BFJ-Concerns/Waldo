@@ -29,7 +29,8 @@ up Claude Code, the Codex CLI and the Antigravity CLI for you, and
   (`systemctl --user` must work).
 - A Rust toolchain with Cargo (Rust 1.88 or later), a C compiler and the
   libxkbcommon development headers.
-- Git, jq, realpath, rsync, sha256sum, systemctl and GNU timeout on `PATH`.
+- Git, cmp, diff, jq, realpath, rsync, sha256sum, systemctl and GNU timeout on
+  `PATH`.
 - An agent that can start a local (stdio) MCP server and run shell commands,
   with a model that can read pictures. If you use
   [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (`claude`),
@@ -146,13 +147,13 @@ that desktop ends, so a later job on the same desktop finds it still signed in.
 
 On your own desktop, the agent can press buttons and fill in fields in a
 window without taking your keyboard focus, where the application describes
-those parts to assistive technology. Typing into a web page in Chrome, Brave or
-an Electron application always needs its window in front. Browsers and many other applications do
-so only while accessibility is turned on for your desktop, which it usually is
-not. Until you
+those parts to assistive technology. Browsers and many other applications
+describe theirs only while accessibility is turned on for your desktop, which it
+usually is not. Until you
 [turn it on](docs/usage.md#turning-accessibility-on-for-your-own-desktop), the
-agent works in them from the picture with your pointer and keyboard. Choose a
-moment when you can leave the computer to it.
+agent works in them from the picture with your pointer and keyboard. Even then,
+typing into a web page in Chrome, Brave or an Electron application needs its
+window in front. Choose a moment when you can leave the computer to it.
 
 ### Taking back control
 
@@ -160,7 +161,7 @@ Interrupt the agent in its own app first, so that it plans nothing more. If
 Waldo is still acting, stop it from a terminal:
 
 - On a private desktop, `waldo end-desktop DESKTOP_ID` stops the work and
-  closes everything opened there.
+  closes everything opened there. `waldo desktops` lists the identifiers.
 - On your own desktop, or to stop everything at once, stop Waldo's service:
 
   ```sh
