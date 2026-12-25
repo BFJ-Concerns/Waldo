@@ -94,8 +94,9 @@ see what the controller currently offers.
 
 ## Checking the installation
 
-`waldo --version` prints the release and the commit it was built from, with
-`-modified` after a commit whose checkout had changes of its own.
+`waldo --version` prints the release and, where your checkout is a Git one, the
+commit it was built from, with `-modified` after a commit whose checkout had
+changes of its own.
 
 A normal installation ends by printing a command that queries the controller
 from a shell. Add `--include-windows` to include the live desktop's window
@@ -146,7 +147,9 @@ where to where. What was in the earlier place stays until you run
 A runtime setting you change takes effect when the service restarts. If the
 installer stops before that, `waldo` goes on reaching the running service as
 before, and the next `./install-local` makes the change without being given it
-again. To drop the change, give the setting its earlier value.
+again. To drop the change, give the setting its earlier value. An upgrade that
+moves the programs is different: give `WALDO_CARGO_INSTALL_ROOT` again after an
+interruption, or the next run goes back to the earlier directory.
 
 Only `WALDO_` settings move anything. Where your shell has another
 `XDG_CONFIG_HOME`, `CLAUDE_CONFIG_DIR` or `CODEX_HOME` than Waldo was installed
@@ -201,9 +204,12 @@ right. If you interrupt it with Ctrl+C, it prints the command that finishes the
 removal.
 
 To remove one of several, set `WALDO_CARGO_INSTALL_ROOT` to the directory whose
-`bin` holds its programs. Any other Waldo stays as it is, with its plugin and
-its service. If there is no Waldo in that directory, nothing is removed, and the
-uninstaller says where it found one.
+`bin` holds its programs. Give it again if you have to run the uninstaller a
+second time, even where the command it printed leaves it out. Another Waldo keeps
+its programs, its plugin and its service. The Waldo you name goes from every
+place an upgrade moved it from, though, and so does one you have since moved back
+to such a place. If there is no Waldo in that directory, nothing is removed, and
+the uninstaller says where it found one.
 
 An installation made before the installer kept a record is found as an
 [upgrade](#upgrading) finds it. A marketplace file and the directories stay
@@ -310,7 +316,9 @@ as any Antigravity CLI session's images do.
 ## Rehearsal installs
 
 Set `WALDO_INSTALL_ROOT` to a disposable directory to rehearse an installation
-without touching your real one. A rehearsal installs into that tree, uses its
+without touching your real one. Leave `WALDO_PLUGIN_HOME`, `WALDO_SERVICE_FILE`,
+`WALDO_MARKETPLACE` and `WALDO_PROFILE_FILE` unset: a rehearsal writes wherever
+they point, over your real files too. A rehearsal installs into that tree, uses its
 own controller socket, leaves your installed service and your agents'
 configuration alone, and removes its temporary controller on exit. The
 private socket is used only when `WALDO_SOCKET_PATH` is not already set: a
@@ -324,7 +332,8 @@ rehearsal's own home directory (and, for Codex, its own Codex home), where
 the plugin is installed and proved; your existing login for each is linked
 in from `WALDO_CODEX_AUTH_SOURCE` and `WALDO_ANTIGRAVITY_AUTH_SOURCE` and the
 links are removed on exit. A relative login path is resolved from the
-installer's invocation directory.
+installer's invocation directory. The Antigravity CLI can keep its login in the
+desktop's keyring instead of that file, and its proof in a rehearsal then fails.
 
 Existing runtime and socket-parent directories that are separate from the
 binary and plugin installation destinations keep their permissions. They
