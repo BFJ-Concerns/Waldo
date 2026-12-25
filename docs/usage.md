@@ -881,7 +881,7 @@ answer its accessibility bus within 2000 ms", as a retryable
   follows other input in its batch is refused by every route instead, since
   nothing shows where that input led.
 
-Pointer, keyboard and window actions do not use the accessibility bus and
+Pointer, keyboard and window actions do not depend on the accessibility bus and
 are still sent; their receipts confirm dispatch only, and an application
 that is not answering may handle what it was sent once it answers again.
 

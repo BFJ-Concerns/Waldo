@@ -201,7 +201,7 @@ anything reached the application:
   `accessibility` route, named in the action, is `failed` with
   `unsupported_capability`, having entered nothing.
 
-Pointer, keyboard and window actions do not use the accessibility bus, so
+Pointer, keyboard and window actions do not depend on the accessibility bus, so
 Waldo still sends them, and an `executed` receipt still shows no more than
 that. An application that is not answering may not be handling input
 either, and may handle everything it was sent once it answers again. So
