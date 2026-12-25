@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run a program where it cannot reach the session of whoever uses the machine.
 
-    confine.py --root DIR [--writable FILE]... -- COMMAND...
+    confine.py --root DIR [--writable FILE]... [--hide PATH]... -- COMMAND...
 
 An agent has a shell, and one that looks for another way to a window finds the
 real desktop's sockets however its environment was cleared. COMMAND and all it
@@ -14,6 +14,7 @@ starts are therefore kept from:
   - other programs' environments and memory, and signals to them
   - the user's browser profiles, keyrings, keys and Waldo settings. The rest of
     their home can be read and not changed, save each --writable file
+  - each --hide file or directory, where it is there
   - the disposable live desktop's own sockets, under DIR/host, and the socket
     of the controller behind the recorder, so that what is done there goes
     through Waldo and is in its record
@@ -75,7 +76,7 @@ def restrict_self():
     os.close(descriptor)
 
 
-def mounts(root, writable):
+def mounts(root, writable, hidden=()):
     """The file system the program sees, as arguments of bwrap."""
     arguments = ["--bind", "/", "/", "--dev-bind", "/dev", "/dev"]
     runtime = Path(f"/run/user/{os.getuid()}")
@@ -88,6 +89,12 @@ def mounts(root, writable):
         for name in PRIVATE:
             if (home / name).is_dir():
                 arguments += ["--tmpfs", (home / name).resolve()]
+    for path in hidden:
+        path = path.resolve()
+        if path.is_dir():
+            arguments += ["--tmpfs", path]
+        elif path.exists():
+            arguments += ["--ro-bind", "/dev/null", path]
     displays = Path("/tmp/.X11-unix")
     arguments += ["--tmpfs", "/tmp"]
     if displays.is_dir():
@@ -103,9 +110,10 @@ def mounts(root, writable):
     return [str(argument) for argument in arguments]
 
 
-def confined(root, command, writable=()):
+def confined(root, command, writable=(), hidden=()):
     """The command line that runs `command` confined."""
     options = [part for path in writable for part in ("--writable", str(path))]
+    options += [part for path in hidden for part in ("--hide", str(path))]
     return [sys.executable, str(Path(__file__).resolve()), "--root", str(root), *options, "--",
             *command]
 
@@ -115,10 +123,11 @@ def main():
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", type=Path, required=True, metavar="DIR")
     parser.add_argument("--writable", type=Path, action="append", default=[], metavar="FILE")
+    parser.add_argument("--hide", type=Path, action="append", default=[], metavar="PATH")
     parser.add_argument("command", nargs="+")
     options = parser.parse_args()
     try:
-        arguments = mounts(options.root.resolve(), options.writable)
+        arguments = mounts(options.root.resolve(), options.writable, options.hide)
         restrict_self()
         os.execvp("bwrap", ["bwrap", *arguments, "--", *options.command])
     except OSError as error:

@@ -32,6 +32,8 @@ of its own, so that a yes for good is kept under DIR/agent and nowhere else, and
 `waldo` and `waldo-mcp` wrappers first on PATH that hold to both even where an
 app starts them without its environment. It is given no desktop, and confine.py
 keeps it from finding one: it reaches this one through Waldo or not at all.
+`as-agent` hands on the other variables of whoever runs it, a login among them.
+No program launched through Waldo has them: the controllers are given no login.
 
 Needs what a private desktop of Waldo's needs: Niri, Xvfb, D-Bus, AT-SPI and a
 running systemd user manager.
@@ -58,6 +60,20 @@ FOREIGN = (
     "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "NIRI_SOCKET", "DISPLAY", "XAUTHORITY",
     "AT_SPI_BUS_ADDRESS", "DBUS_SESSION_BUS_ADDRESS",
 )
+
+# How the variables begin that can hold each agent's login.
+LOGIN_VARIABLES = {
+    "claude": ("ANTHROPIC_", "CLAUDE"),
+    "codex": ("OPENAI_", "CODEX_"),
+    "antigravity": ("GEMINI_", "GOOGLE_", "ANTIGRAVITY_", "AGY_"),
+}
+
+
+def without_logins(environment, agent=None):
+    """The environment with no agent's login in it but that of `agent`."""
+    others = tuple(prefix for name, prefixes in LOGIN_VARIABLES.items() if name != agent
+                   for prefix in prefixes)
+    return {name: value for name, value in environment.items() if not name.startswith(others)}
 
 
 def without_foreign(environment):
@@ -149,7 +165,7 @@ class DisposableDesktop:
         self._spawn("recorder", [
             sys.executable, HERE / "record_requests.py", "--listen", listening,
             "--controller", controller, "--record", self.root / "requests.jsonl",
-        ], without_foreign(os.environ))
+        ], without_logins(without_foreign(os.environ)))
         wait_for(listening.is_socket, "the recorder", self._processes[-1])
 
         own = {"WALDO_SOCKET_PATH": str(listening), **self._directories("agent")}
@@ -173,7 +189,8 @@ class DisposableDesktop:
             ("XDG_CONFIG_HOME", "config"), ("XDG_STATE_HOME", "state"), ("XDG_DATA_HOME", "data"))}
 
     def _environment(self, name):
-        return {**without_foreign(os.environ), **self._directories(name)}
+        # A program an agent launches is given what its controller has.
+        return {**without_logins(without_foreign(os.environ)), **self._directories(name)}
 
     def _run_on_host(self, command):
         done = subprocess.run(command, env=self._environment("host"), capture_output=True,
