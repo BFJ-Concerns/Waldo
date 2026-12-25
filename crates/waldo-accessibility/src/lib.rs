@@ -9,6 +9,7 @@ mod introspection;
 mod listing;
 mod paste;
 mod presses;
+mod rich_text;
 #[cfg(any(test, feature = "scripted-bus"))]
 pub mod scripted;
 mod text_entry;
@@ -42,7 +43,7 @@ use zbus::blocking::Connection;
 use crate::{
     bus::{Bus, Object, Unfinished},
     handles::HandleRegistry,
-    listing::{LeftOut, MAX_NODES, Reach, most_useful, walk},
+    listing::{LeftOut, MAX_NODES, Reach, most_useful, read_for_words, walk},
     presses::Presses,
     x11_owner::X11Owner,
 };
@@ -69,6 +70,8 @@ const SET_TEXT_READBACK_POLL: Duration = Duration::from_millis(20);
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 const APPLICATION: &str = "org.a11y.atspi.Application";
 const ACTION: &str = "org.a11y.atspi.Action";
+const HYPERLINK: &str = "org.a11y.atspi.Hyperlink";
+const HYPERTEXT: &str = "org.a11y.atspi.Hypertext";
 const COMPONENT: &str = "org.a11y.atspi.Component";
 const EDITABLE_TEXT: &str = "org.a11y.atspi.EditableText";
 const SELECTION: &str = "org.a11y.atspi.Selection";
@@ -937,6 +940,9 @@ fn read_tree(
                 .iter()
                 .any(|(_, node, _)| node.role == PAGE_ROLE && !node.children.is_empty());
         if !page_missing || Instant::now() >= deadline {
+            if left_out.showing {
+                read_for_words(&mut visited, READ_AHEAD, read_each)?;
+            }
             return Ok(Some(ReadTree {
                 root_node,
                 visited,

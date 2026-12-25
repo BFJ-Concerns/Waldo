@@ -535,7 +535,7 @@ fn test_probe(root: &TestDirectory, name: &'static str) -> Probe {
         colour: [22, 44, 66],
         key: "a",
         position: LogicalPoint { x: 0.0, y: 0.0 },
-        log: root.0.join("window"),
+        log: root.record("window"),
     }
 }
 
@@ -761,7 +761,7 @@ async fn a_held_pointer_moves_and_is_released_in_the_application() {
     let desktop = query(&mut idle_driver, None).await;
     let idle_probe = Probe {
         position: point(700.0),
-        log: root.0.join("idle-window"),
+        log: root.record("idle-window"),
         ..test_probe(&root, "Waldo probe idle pointer")
     };
     let _idle_app = idle_probe.launch(&ambient, &idle_socket, &desktop, "wayland");
@@ -821,7 +821,7 @@ async fn paste_keeps_serving_after_a_clipboard_watcher_reads_it() {
     let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
 
     for blocked in [false, true] {
-        let log = root.0.join(if blocked { "blocked" } else { "allowed" });
+        let log = root.record(if blocked { "blocked" } else { "allowed" });
         if blocked {
             fs::write(log.with_extension("block"), "").unwrap();
         }
@@ -2912,7 +2912,7 @@ async fn real_backends_address_three_nested_desktops_independently() {
         colour,
         key,
         position: LogicalPoint { x, y },
-        log: root.0.join(key),
+        log: root.record(key),
     });
     let mut ambient_command = outside.program(&ambient, "ambient");
     ambient_command.stdin(Stdio::piped());
@@ -3253,7 +3253,7 @@ async fn an_x11_window_takes_its_accessibility_tree_from_the_process_its_x_serve
     // decoy holds other accessible content, so the tree read shows which
     // process was named.
     let decoy = Probe {
-        log: root.0.join("decoy"),
+        log: root.record("decoy"),
         ..test_probe(&root, "Waldo probe X11 decoy")
     };
     let mut decoy_app = decoy.launch(&ambient, &socket, &desktop, "x11");
@@ -4042,7 +4042,7 @@ async fn a_login_page_is_filled_in(name: &str, browser: fn(&TestDirectory) -> Co
     page.titled("Waldo login: dorasx movedon.").await;
 
     // Rich text takes text where the caret is, and keeps the rest of the
-    // paragraph. A paste into one cannot be read back.
+    // paragraph. What each of its paragraphs holds shows that a paste arrived.
     let note = page_address("note.html", "");
     page.act(vec![
         pressed(&["ctrl", "l"]),
@@ -4053,14 +4053,66 @@ async fn a_login_page_is_filled_in(name: &str, browser: fn(&TestDirectory) -> Co
     page.titled("Waldo note: one, two.").await;
     page.act(vec![pressed(&["ctrl", "End"]), pressed(&["Left"])])
         .await;
-    let added = page.send(vec![text("XY")]).await;
-    assert_ne!(
-        added.receipts[0].status,
-        ReceiptStatus::Failed,
-        "{:?}",
-        added.receipts[0]
-    );
+    page.act(vec![text("XY")]).await;
     page.titled("Waldo note: one, twXYo.").await;
+    let paste = |text: &str| typed(text, waldo_protocol::TextRoutePreference::ClipboardPaste);
+    page.act(vec![paste("A😀\n\nB")]).await;
+    page.titled("Waldo note: one, twXYA😀, Bo.").await;
+    page.act(vec![all()]).await;
+    page.act(vec![paste("last")]).await;
+    page.titled("Waldo note: last.").await;
+
+    let cards = page_address("cards.html", "");
+    page.act(vec![
+        pressed(&["ctrl", "l"]),
+        text(&cards),
+        pressed(&["Return"]),
+    ])
+    .await;
+    page.titled("Waldo cards").await;
+    every_card_says_what_it_is(&mut page).await;
+}
+
+/// Reads the elements of `cards.html`, which are more than are listed, and
+/// clicks one by what it says it is.
+async fn every_card_says_what_it_is(page: &mut LoginPage) {
+    let deadline = Instant::now() + FIXTURE_DEADLINE;
+    let (frame, cards) = loop {
+        let frame = observe_elements(&mut page.client, &page.desktop, None).await;
+        let cards: Vec<_> = frame
+            .accessibility
+            .iter()
+            .filter(|node| {
+                node.role == "section" && node.actions.iter().any(|name| name == "click")
+            })
+            .cloned()
+            .collect();
+        if cards.len() == 128 {
+            break (frame, cards);
+        }
+        assert!(Instant::now() < deadline, "{} cards", cards.len());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(frame.accessibility.len(), 256);
+    for (number, card) in cards.iter().enumerate() {
+        let said = card.text.as_deref().unwrap_or_default();
+        assert!(said.starts_with(&format!("Card {number}")), "{card:?}");
+    }
+    // Its button is named within it, though not what lies between the two.
+    let first = &cards[0].children;
+    let buttons = frame
+        .accessibility
+        .iter()
+        .filter(|node| node.name.as_deref() == Some("Buy") && first.contains(&node.handle));
+    assert_eq!(buttons.count(), 1, "{:?}", cards[0]);
+    let click = Action::Accessibility {
+        element: cards[99].handle.clone(),
+        operation: waldo_protocol::AccessibilityOperation::Invoke {
+            action: "click".into(),
+        },
+    };
+    act(&mut page.client, &frame, vec![click]).await;
+    page.titled("Waldo cards: 99").await;
 }
 
 /// Works the browser that `browser` starts from its first Act, with the

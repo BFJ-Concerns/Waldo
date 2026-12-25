@@ -13,13 +13,15 @@ struct Installed {
 
 impl Installed {
     fn new(name: &str, record: &str) -> Self {
-        let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("waldo-cli-{name}-{}", std::process::id()));
+        // Beside the binary, since a link cannot reach another file system and
+        // Cargo's directory for a test's files can be on one.
+        let binary = Path::new(env!("CARGO_BIN_EXE_waldo"));
+        let root = binary.with_file_name(format!("waldo-cli-{name}-{}", std::process::id()));
         fs::create_dir_all(root.join("bin")).unwrap();
         fs::create_dir_all(root.join("share/waldo")).unwrap();
         // A copy could not be run while a process another test is starting
         // still held it open for writing.
-        fs::hard_link(env!("CARGO_BIN_EXE_waldo"), root.join("bin/waldo")).unwrap();
+        fs::hard_link(binary, root.join("bin/waldo")).unwrap();
         let installed = Self { root };
         installed.record(record);
         installed

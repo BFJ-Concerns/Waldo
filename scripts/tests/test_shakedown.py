@@ -539,6 +539,41 @@ class AnswerAgentTest(unittest.TestCase):
         self.assertTrue(agent.link_login(root / "person", root / "home/login"))
         self.assertEqual((root / "home/login").read_text(), "renewed")
 
+    def test_an_agent_whose_login_is_in_the_keyring_gets_that_login_and_no_way_in(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="wa")))
+        commands, home = root / "commands", root / "person"
+        commands.mkdir()
+        (root / "agent").mkdir()
+        (root / "agent/env").write_text(f"export PATH='{commands}'\n")
+        keyring = commands / "secret-tool"
+        keyring.write_text('#!/bin/sh\necho "$@" > "$0.asked"\n'
+                           """printf '{"token":{"access_token":"kept-in-the-keyring"}}'\n""")
+        keyring.chmod(0o755)
+        logins = answer_agent.Logins({})
+        with mock.patch.dict(os.environ, {
+                "PATH": str(commands), "HOME": str(home),
+                "DBUS_SESSION_BUS_ADDRESS": "unix:path=/the/persons/bus"}, clear=True):
+            agent = answer_agent.AntigravityCli(
+                mock.Mock(root=root, timeout=1, agent="antigravity", in_conversation=False),
+                None, None, logins)
+            with mock.patch.object(agent, "run_setup", return_value='"waldo"'):
+                agent.start()
+            login = agent.home / ".gemini/antigravity-cli/antigravity-oauth-token"
+            self.assertEqual((commands / "secret-tool.asked").read_text(),
+                             "lookup service gemini username antigravity\n")
+            self.assertEqual(json.loads(login.read_text())["token"],
+                             {"access_token": "kept-in-the-keyring"})
+            self.assertEqual(login.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(logins.struck_from("kept-in-the-keyring"), "[login]")
+            self.assertNotIn("/the/persons/bus", str(agent.environment))
+            self.assertNotIn("/the/persons/bus", str(agent.confined(["agy"])))
+            agent.finish()
+            self.assertFalse(login.exists())
+
+            keyring.write_text("#!/bin/sh\nexit 1\n")
+            with self.assertRaisesRegex(RuntimeError, "has no login"):
+                agent.start()
+
     def test_with_nobody_there_a_question_is_left_open_and_the_program_ended(self):
         for prompt, through in [("through mcp", "mcp"), ("in words", "conversation")]:
             with self.subTest(through):

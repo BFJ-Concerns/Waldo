@@ -76,10 +76,10 @@ then has their yes, for this once, and no more.
 Logins: the Codex CLI's is linked from CODEX_HOME or ~/.codex, and Claude Code's
 from CLAUDE_CONFIG_DIR or ~/.claude, or taken from the ANTHROPIC_ variables. The
 Antigravity CLI's is linked too where it is a file. Where it is in the session's
-keyring, that program alone reaches the keyring, through xdg-dbus-proxy. No agent
-is given the variables that can hold another login, or can read the directories
-of another agent's program in the person's home, or the home that agent had under
-DIR.
+keyring, this script takes that one login out with secret-tool and puts it in such
+a file in the agent's home, until the run ends. No agent reaches the keyring. None
+is given the variables that can hold another login, or can read the directories of
+another agent's program in the person's home, or the home that agent had under DIR.
 
 confine.py keeps every one of them, and whatever its shell runs, away from the
 session of whoever uses the machine.
@@ -102,7 +102,7 @@ from typing import NamedTuple
 
 from confine import confined
 from disposable_desktop import (
-    agent_home, read_env, wait_for, without_foreign, write_wrapper)
+    agent_home, read_env, without_foreign, write_wrapper)
 from record_requests import Record
 from without_logins import LOGIN_NAME, without_logins
 
@@ -746,13 +746,16 @@ class AntigravityCli(Agent):
     WORKING = "esc to cancel"
     IDLE = "? for shortcuts"
     RULE = re.compile(r"─{40,}$")
+    # What the program finds its login by in the keyring.
+    KEPT_AS = ("service", "gemini", "username", "antigravity")
+    _copied_login = None
     OWN_REQUEST = re.compile(r"Do you want to proceed\?|Run this command\?|Allow .*\?")
 
     def start(self):
         state = self.home / ".gemini/antigravity-cli"
         if not self.link_login(Path.home() / ".gemini/antigravity-cli/antigravity-oauth-token",
                                state / "antigravity-oauth-token"):
-            self._reach_keyring()
+            self._copy_login_from_keyring(state / "antigravity-oauth-token")
         (state / "cache").mkdir(parents=True, exist_ok=True)
         (state / "cache/onboarding.json").write_text(json.dumps({
             "consumerOnboardingComplete": True, "enterpriseOnboardingComplete": False,
@@ -764,21 +767,24 @@ class AntigravityCli(Agent):
             self.run_setup("agy", "plugin", "install", str(PLUGIN))
         self._last_screen = None
 
-    def _reach_keyring(self):
-        """Let the program read its login from the keyring, and nothing else.
+    def _copy_login_from_keyring(self, destination):
+        """Give the program its login from the keyring, and nothing else there.
 
-        The proxy passes on what is for the keyring and refuses the rest of
-        the session bus, the accessibility bus and the portals with it.
+        Whatever could reach the keyring for the program could for the commands
+        it runs. With no session bus it looks for its login in this file.
         """
-        bus = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
-        if not bus:
-            raise RuntimeError("the Antigravity CLI has no login: neither a file nor a session bus")
-        proxied = self.home / "keyring-bus"
-        proxied.unlink(missing_ok=True)
-        self._proxy = subprocess.Popen(
-            ["xdg-dbus-proxy", bus, str(proxied), "--filter", "--talk=org.freedesktop.secrets"])
-        wait_for(proxied.is_socket, "xdg-dbus-proxy", self._proxy)
-        self.environment["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={proxied}"
+        found = subprocess.run(["secret-tool", "lookup", *self.KEPT_AS], stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=60)
+        if found.returncode != 0 or not found.stdout:
+            raise RuntimeError("the Antigravity CLI has no login: neither a file nor in the keyring"
+                               + (f" ({said})" if (said := found.stderr.strip()) else ""))
+        destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # One that a run which was killed left behind may be out of date.
+        destination.unlink(missing_ok=True)
+        self._copied_login = destination
+        with open(os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
+            file.write(found.stdout)
+        self.known_logins.watch(destination)
 
     def _tmux(self, *arguments):
         done = subprocess.run(
@@ -995,9 +1001,11 @@ class AntigravityCli(Agent):
             self._tmux("kill-server")
         except (RuntimeError, subprocess.TimeoutExpired):
             pass  # It never started, or is ended with whatever else is left.
-        if hasattr(self, "_proxy"):
-            self._proxy.terminate()
-            self._proxy.wait()
+
+    def finish(self):
+        # The program may have renewed it. The keyring's own is as good.
+        if self._copied_login:
+            self._copied_login.unlink(missing_ok=True)
 
 
 AGENTS = {"claude": ("claude", ClaudeCode), "codex": ("codex", CodexCli),
