@@ -172,12 +172,14 @@ impl VirtualKeyboardExecutor {
             *guard = Some(state);
         }
         let result = operation(guard.as_mut().expect("keyboard state was initialised"));
-        // An interrupted batch leaves its held keys to lease cleanup,
-        // which can report any failure to release them.
+        // A keyboard that failed is given up, and what it held with it. One
+        // that was stopped, or whose text lost its window, still works: what
+        // earlier actions hold stays held until the lease ends, whose
+        // cleanup can report any failure to release it.
         if matches!(
             &result,
             Err(ActionExecutionFailure::Indeterminate { error, .. })
-                if error.code != ErrorCode::Cancelled
+                if !matches!(error.code, ErrorCode::Cancelled | ErrorCode::FocusChanged)
         ) && let Some(state) = guard.take()
             && let Some(left) = state.let_go()
         {
@@ -1493,6 +1495,39 @@ mod recorded_dispatch_tests {
             assert_eq!(sent_keys.len(), sent * 2);
             assert!(!sent_keys.last().unwrap().1, "the last key was left down");
         }
+    }
+
+    #[test]
+    fn text_that_loses_its_window_leaves_an_earlier_actions_key_held() {
+        let keyboard = ScriptedKeyboard::start("us");
+        let b = keyboard.keycode("b");
+        let of_b = |sent: Vec<SentInput>| {
+            let mut sent = keys(&sent);
+            sent.retain(|&(key, _)| key == b);
+            sent
+        };
+        let executor = keyboard.executor();
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let stop = token(&mut controller);
+        let hold = Action::Key {
+            key: "b".into(),
+            state: InputState::Pressed,
+        };
+        executor.execute(&hold, &stop).unwrap();
+
+        once_queued(&keyboard, 2, keyboard.focus_switch());
+        let failure = executor
+            .execute(&typed(&"a".repeat(200)), &stop)
+            .unwrap_err();
+        assert_eq!(failure.error().code, ErrorCode::FocusChanged);
+        assert_eq!(of_b(keyboard.once_quiet()), [(b, true)]);
+
+        // The same keyboard types on, and the end of the lease lets go.
+        executor.execute(&typed("a"), &stop).unwrap();
+        assert_eq!(of_b(keyboard.checkpoint()), [(b, true)]);
+        assert_eq!(executor.release_all(), None);
+        drop(executor);
+        assert_eq!(of_b(keyboard.finish()), [(b, true), (b, false)]);
     }
 
     #[test]
