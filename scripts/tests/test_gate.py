@@ -222,8 +222,9 @@ GATE_TOOLS = ("awk", "bash", "cat", "dirname", "env", "grep", "id", "mktemp",
 # Stand-ins for the programs the private desktop tests need beside Niri, each
 # answering the gate's questions as on a machine that has everything.
 PRIVATE_PROGRAMS = {
-    **dict.fromkeys(("Xvfb", "Xwayland", "chromium", "firefox", "python3", "systemctl",
-                     "systemd-run", "wl-paste", "xwayland-satellite"), ""),
+    **dict.fromkeys(("Xvfb", "Xwayland", "chromium", "firefox", "gnome-keyring-daemon",
+                     "python3", "systemctl", "systemd-run", "wl-paste",
+                     "xwayland-satellite"), ""),
     "busctl": """echo 'as 2 "org.freedesktop.systemd1" "org.a11y.Bus"'""",
     # The gate ends the bus it started by its process.
     "dbus-daemon": f"""{shutil.which("sleep")} 60 </dev/null >/dev/null 2>&1 &
@@ -247,6 +248,7 @@ class GatePrivateDesktopTests(GateRunner):
         "xwayland-satellite": "x11_launch_opens_a_window_only_on_its_private_desktop",
         "chromium": "a_chromium_page_is_read_and_worked_beside_the_focused_window",
         "firefox": "a_firefox_page_is_read_and_worked_beside_the_focused_window",
+        "gnome-keyring-daemon": "a_program_can_keep_a_password_without_anybody_being_asked",
         "wl-paste": "a_clipboard_reader_that_stops_reading_holds_neither_the_paste_nor_the_stop",
     }
 
@@ -267,7 +269,8 @@ class GatePrivateDesktopTests(GateRunner):
     def test_a_strict_run_with_every_prerequisite_runs_every_test(self):
         result, summary = self.run_stage(required=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("No test omissions recorded.", summary)
+        # Without an NVIDIA card, one test that ran is named as run in part.
+        self.assertNotIn("Omitted ", summary)
         for name in PRIVATE:
             self.assertIn(f"test {name} ... ok", result.stdout)
 
