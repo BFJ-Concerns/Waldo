@@ -3564,18 +3564,10 @@ async fn a_firefox_page_is_read_and_worked_beside_the_focused_window() {
 /// elements yet, and then on one whose script is busy with every key.
 async fn a_login_page_is_filled_in(name: &str, browser: fn(&TestDirectory) -> Command) {
     use waldo_protocol::TextRoutePreference::Automatic;
-    let root = TestDirectory::new(name);
-    let ambient =
-        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
-    let socket = root.0.join("controller.sock");
-    let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
-    let mut client = connect_daemon(&socket, name).await;
-    let _browser = open_page(&ambient, browser(&root), "login.html", "");
-    page_titled(&mut client, "Waldo login").await;
-    let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
+    let mut page = LoginPage::open(name, browser, "").await;
 
     // The window fills the output, and the page nearly all of the window.
-    let screen = desktop.outputs[0].logical_bounds;
+    let screen = page.desktop.outputs[0].logical_bounds;
     let click = |down: f64| Action::PointerClick {
         position: LogicalPoint {
             x: screen.width / 2.0,
@@ -3604,15 +3596,16 @@ async fn a_login_page_is_filled_in(name: &str, browser: fn(&TestDirectory) -> Co
             vec![pressed(&["ctrl", "l"]), text(&slow), pressed(&["Return"])],
             "Waldo login: arrived",
         ),
+        // The page may show nothing of the name before it was given all of it.
         (
             vec![
                 click(name_field),
-                text("bob"),
+                text("someone@example.org"),
                 pressed(&["Tab"]),
                 text("hidden"),
                 pressed(&["Return"]),
             ],
-            "Waldo login: bob hidden",
+            "Waldo login: someone@example.org hidden",
         ),
         // The password field has the focus, so the click shows nothing.
         (
@@ -3628,16 +3621,115 @@ async fn a_login_page_is_filled_in(name: &str, browser: fn(&TestDirectory) -> Co
         ),
     ];
     for (actions, title) in acts {
-        let mut look = observe_output(&desktop, None);
+        page.act(actions).await;
+        page.titled(title).await;
+    }
+}
+
+/// Works the browser that `browser` starts from its first Act, with the
+/// focus already in a field of the page and later already in the address bar.
+async fn a_browser_is_worked_from_its_first_act(
+    name: &str,
+    browser: fn(&TestDirectory) -> Command,
+) {
+    use waldo_protocol::TextRoutePreference::Automatic;
+    let text = |text: &str| typed(text, Automatic);
+    let mut page = LoginPage::open(name, browser, "?focused").await;
+
+    // The key does nothing, and the page is listed only once Waldo has asked.
+    let first = page.send(vec![pressed(&["F8"]), text("stray")]).await;
+    assert_eq!(first.receipts[0].status, ReceiptStatus::Executed);
+    let refused = &first.receipts[1];
+    assert_eq!(refused.status, ReceiptStatus::Failed, "{refused:?}");
+    let code = refused.error.as_ref().map(|error| error.code);
+    assert_eq!(code, Some(ErrorCode::WaitFailed), "{refused:?}");
+
+    // What a refusal asks for next: the text as the first action. No route but
+    // the clipboard's and the keyboard's takes these letters.
+    page.act(vec![text("Zoë")]).await;
+    page.act(vec![
+        pressed(&["Tab"]),
+        text("pässword"),
+        pressed(&["Return"]),
+    ])
+    .await;
+    page.titled("Waldo login: Zoë pässword").await;
+
+    // A new tab opens with the focus in its address bar, which the second of
+    // these finds empty, and the third holding the address just entered.
+    let arrived = page_address("login.html", "?arrived");
+    page.act(vec![pressed(&["ctrl", "t"])]).await;
+    page.act(vec![
+        pressed(&["ctrl", "l"]),
+        text(&arrived),
+        pressed(&["Return"]),
+    ])
+    .await;
+    page.titled("Waldo login: arrived").await;
+    page.act(vec![pressed(&["ctrl", "l"])]).await;
+    // The address bar would complete one that begins an address it was given.
+    let login = page_address("login.html", "?slow=1");
+    page.act(vec![
+        pressed(&["ctrl", "l"]),
+        text(&login),
+        pressed(&["Return"]),
+    ])
+    .await;
+    page.titled("Waldo login").await;
+}
+
+/// `login.html` open in a browser, alone on a private desktop.
+struct LoginPage {
+    client: ControllerClient,
+    desktop: QueryResult,
+    _browser: Process,
+    _daemon: Process,
+    _ambient: PrivateDesktop,
+    _root: TestDirectory,
+}
+
+impl LoginPage {
+    async fn open(name: &str, browser: fn(&TestDirectory) -> Command, query_part: &str) -> Self {
+        let root = TestDirectory::new(name);
+        let ambient =
+            PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+        let socket = root.0.join("controller.sock");
+        let daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
+        let mut client = connect_daemon(&socket, name).await;
+        let browser = open_page(&ambient, browser(&root), "login.html", query_part);
+        page_titled(&mut client, "Waldo login").await;
+        let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
+        Self {
+            client,
+            desktop,
+            _browser: browser,
+            _daemon: daemon,
+            _ambient: ambient,
+            _root: root,
+        }
+    }
+
+    /// Sends `actions` in one Act, with no element of the window observed.
+    async fn send(&mut self, actions: Vec<Action>) -> ActResult {
+        let mut look = observe_output(&self.desktop, None);
         if let ClientMessage::Observe { request, .. } = &mut look {
             request.include_accessibility = false;
         }
-        let reply = request_patiently(&mut client, look).await;
+        let reply = request_patiently(&mut self.client, look).await;
         let ServerMessage::Observed { observation, .. } = reply else {
             panic!("Observe failed: {reply:?}");
         };
-        act(&mut client, &observation, actions).await;
-        page_titled(&mut client, title).await;
+        send_act(&mut self.client, &observation, actions).await
+    }
+
+    async fn act(&mut self, actions: Vec<Action>) {
+        let action_count = actions.len();
+        let result = self.send(actions).await;
+        assert_executed(&result, action_count);
+    }
+
+    async fn titled(&mut self, title: &str) {
+        page_titled(&mut self.client, title).await;
     }
 }
 
@@ -3675,4 +3767,16 @@ async fn a_login_page_in_chromium_and_its_address_bar_are_each_filled_in_by_one_
 #[ignore = "requires Niri, Xvfb, AT-SPI, Firefox and a systemd user manager"]
 async fn a_login_page_in_firefox_and_its_address_bar_are_each_filled_in_by_one_act() {
     a_login_page_is_filled_in("wdfoxlogin", firefox).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Niri, Xvfb, AT-SPI, a Chromium browser and a systemd user manager"]
+async fn a_chromium_window_is_worked_from_its_first_act() {
+    a_browser_is_worked_from_its_first_act("wdchromefirst", chromium).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Niri, Xvfb, AT-SPI, Firefox and a systemd user manager"]
+async fn a_firefox_window_is_worked_from_its_first_act() {
+    a_browser_is_worked_from_its_first_act("wdfoxfirst", firefox).await;
 }

@@ -1,5 +1,7 @@
 //! Key names an action document may use, resolved to XKB keysyms.
 
+use std::collections::BTreeSet;
+
 use xkbcommon::xkb;
 
 /// Resolves a key name from an action document: a keysym name (`Return`,
@@ -43,6 +45,14 @@ pub fn is_modifier(name: &str) -> bool {
     named_keysym(name).is_some_and(|keysym| keysym.is_modifier_key())
 }
 
+/// Whether `keys`, named as an action document names them, are the keys of
+/// `chord` and no others, in whatever order.
+pub fn is_chord<'a>(keys: impl IntoIterator<Item = &'a str>, chord: &[&str]) -> bool {
+    let named = |name: &str| named_keysym(name).map(|keysym| keysym.raw());
+    let keys: BTreeSet<_> = keys.into_iter().map(named).collect();
+    !keys.contains(&None) && keys == chord.iter().map(|name| named(name)).collect()
+}
+
 /// The keysym a text character is typed through.
 pub(crate) fn text_keysym(character: char) -> xkb::Keysym {
     match character {
@@ -64,6 +74,16 @@ mod tests {
         }
         for name in ["tab", "Return", "a", "F5", "no such key"] {
             assert!(!super::is_modifier(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_chord_is_known_by_its_keys_however_they_are_named() {
+        for keys in [["ctrl", "l"], ["Control_L", "L"], ["l", "control"]] {
+            assert!(super::is_chord(keys, &["ctrl", "l"]), "{keys:?}");
+        }
+        for keys in [&["l"][..], &["ctrl", "shift", "l"], &["ctrl", "no key"]] {
+            assert!(!super::is_chord(keys.iter().copied(), &["ctrl", "l"]));
         }
     }
 

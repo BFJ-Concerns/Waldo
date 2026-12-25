@@ -100,8 +100,8 @@ test needs Niri. The accessibility check needs D-Bus, AT-SPI and a running
 systemd user manager. The remaining tests, save the two supervisor recovery
 tests, need those services plus Niri and Xvfb. The GTK fixture tests,
 including the clipboard snapshot, also need Python 3 with PyGObject and
-GTK 4. The four tests that work a page in a browser also need Firefox, for two of
-them, and one of Chrome, Chromium and Brave for the others. The tests of Qt applications' elements need
+GTK 4. The six tests that work a page in a browser also need Firefox, for three
+of them, and one of Chrome, Chromium and Brave for the others. The tests of Qt applications' elements need
 PySide6 and Qt's Wayland platform plugin. The test for a removed GTK element
 needs the `fr_FR.UTF-8` locale and French GLib message catalogue.
 The stalled clipboard reader test in `nested_service` also needs

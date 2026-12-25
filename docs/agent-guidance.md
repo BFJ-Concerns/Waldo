@@ -686,34 +686,37 @@ put back:
   anything else: always for a field that masks its text, and for a field that
   reformats, whenever it changes the value sent; a value already in the
   field's format comes back unchanged and is `executed`.
-- **Where entered text lands.** Waldo finds the field, and reads its caret
-  and selection, as the text action runs, in the window that has focus
-  then, so the agent need not observe with `include_accessibility` first.
-  The agent can fill in a form in one batch: click, text, Tab, text. Text
-  after a click or a key waits until the window shows that it handled that
-  input, by moving the focus or changing the focused field's length, caret
-  or selection, and is then typed or pasted behind it. Where the window
-  shows nothing for two seconds, or the focus is on something that takes no
-  text, the text is refused with `wait_failed` and none of it is entered:
-  the agent looks at the returned picture and sends the text as the first
-  action of the next batch. An input with nothing to change is refused the
-  same way, so the agent leaves out a `ctrl+a` in an empty field, or puts a
-  wait for the field's `focused` state after it. The one exception is a click
-  with the primary button in the field that already has the focus: text follows
-  it though nothing changed, unless Waldo cannot tell that the field is under
-  the click, as in a tiled window smaller than its output. The agent uses the
-  wait too before text for a canvas or anything else that is no text field. The
-  `accessibility` route is refused after other input, since it could
-  overtake it.
+- **Where entered text lands.** Waldo finds the field, and reads its caret and
+  selection, as the text action runs, in the window that has focus then, so the
+  agent need not observe with `include_accessibility` first. The agent can fill
+  in a form in one batch: click, text, Tab, text. Text after a click or a key
+  waits until the window shows that it handled that input, by moving the focus
+  or changing the focused field's length, caret or selection, and is then typed
+  or pasted behind it. Where the window shows nothing in time, two seconds and
+  half a second more for each character typed just before, or the focus is on
+  something that takes no text, the text is refused with `wait_failed` and none
+  of it is entered: the agent looks at the returned picture and sends the text
+  as the first action of the next batch. An input with nothing to change is
+  refused the same way, so the agent leaves out a `ctrl+a` in an empty field,
+  or puts a wait for the field's `focused` state after it. There are two
+  exceptions. Text follows a click with the primary button in the field that
+  already has the focus though nothing changed, unless Waldo cannot tell that
+  the field is under the click, as in a tiled window smaller than its output.
+  It also follows `ctrl+l` or `alt+d` in a browser whose address bar already
+  has the focus, and `ctrl+t` where that is empty. The agent uses the wait too
+  before text for a canvas or anything else that is no text field. The
+  `accessibility` route is refused after other input, since it could overtake
+  it.
 - **Text after input that opens a window.** Text after a click or a key that
-  opened another window is refused with `focus_changed`. A window that lists
-  no elements, or too many to reach the focused one, gives Waldo nothing to
-  wait for, so its text follows the input at once: right for moving between
-  fields, but a dialog that opens later than the text was sent does not receive
-  it. A window that lists its elements with the focus on none of them has the
-  text refused with `wait_failed`. The agent sends a click
-  or key that may open a window in a batch of its own, and the text in the
-  next, once the picture shows where the focus is.
+  opened another window is refused with `focus_changed`. A window that lists no
+  elements, or too many to reach the focused one, gives Waldo nothing to wait
+  for, so its text follows the input at once: right for moving between fields,
+  but a dialog that opens later than the text was sent does not receive it. The
+  text is refused with `wait_failed` in a window that lists its elements with
+  the focus on none of them, in a browser whose page is not listed yet, and in
+  one of two browser windows with the same title and size. The agent sends a
+  click or key that may open a window in a batch of its own, and the text in
+  the next, once the picture shows where the focus is.
 - **What a text receipt means.** A receipt that is `executed` or
   `indeterminate` names in `route` the route that acted, and `executed`
   means what that route could check, for `automatic` as for a named route.

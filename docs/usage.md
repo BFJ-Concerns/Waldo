@@ -961,9 +961,8 @@ An application handles a click or a key when it comes to it, and until then
 shows the focus where it was. So text that follows such input in one batch is
 held back until the window shows that it has handled the input, and is then
 sent as keyboard input itself, typed or pasted, which the application comes
-to after what was sent before it. One batch can fill in a form this way,
-however slow the application: click the first field, enter text, press Tab,
-enter text, press Return.
+to after what was sent before it. One batch can fill in a form this way: click
+the first field, enter text, press Tab, enter text, press Return.
 
 The window shows that it handled an input when the focus moves to another
 element, or the focused element's length, caret or selection changes. Pointer
@@ -971,21 +970,35 @@ movement, scrolling, releases and modifier keys on their own are not waited
 for. An accessibility action that sets the focus or a field's text is confirmed
 by its own receipt.
 
-There is one exception. A click in the field that already has the focus can
-leave everything as it was, so text may follow it with nothing shown: at once
-where the field is empty, and after half a second where it holds text. This
-holds only for the primary button with no key held in the same batch, only for a
+Some input can leave everything as it was, and there are two kinds that text
+may follow with nothing shown, at once where the field is empty and after half
+a second where it holds text.
+
+The first is a click in the field that already has the focus. This holds only
+for the primary button with no key held in the same batch, only for a
 single click where the field holds text, and only where Waldo can tell that the
 field is under the click, which it cannot in a tiled window smaller than its
 output. Any other click with nothing to show has the text after it refused, as
 it may open a menu or another window.
 
+The second is `ctrl+l` or `alt+d` in Chromium or Firefox while the address bar,
+or another text field of the browser's own, already has the focus, as the
+address bar has in a new window. `ctrl+t` counts too where that field is empty.
+So `ctrl+l`, an address and Return in one batch open a page from wherever the
+focus was.
+
 The text is refused, and nothing of it entered, where:
 
-- **the window shows nothing for two seconds**, or the focus ends on
-  something that takes no text, or on nothing: `wait_failed`. The input may
-  still be about to move the focus. It may also have had nothing to change, as
-  `ctrl+a` has in an empty field;
+- **the window shows nothing in time**, or the focus ends on something that
+  takes no text, or on nothing: `wait_failed`. The input may still be about to
+  move the focus. It may also have had nothing to change, as `ctrl+a` has in an
+  empty field. The time is two seconds. Behind typed text it is half a second
+  more for each character, for up to 60 of them, so a page that takes longer
+  than that over a key has the text after it refused;
+- **a browser does not show where its focus was** before the input: also
+  `wait_failed`. Its page may still be loading, or two of its windows may have
+  the same title and size, which leaves Waldo unable to tell them apart. An
+  empty page, such as `about:blank`, looks the same as one still loading;
 - **another window has the focus**, as where the input opened a dialog:
   `focus_changed`;
 - **the application does not answer** its accessibility bus:
@@ -1002,14 +1015,15 @@ By `automatic`, text after other input is typed where it is all ASCII, and
 pasted where the keyboard refuses before sending anything. Other text is
 pasted where the field can be read, and otherwise typed.
 
-A window that does not show its focus, because it has no accessibility tree
-or lists too many elements to reach the focused one, gives Waldo nothing to
-wait for. Text is then sent straight after the input. It still reaches the
-field the input moved to, since the application handles both in order. If the
-input opens a window that takes the focus only after the text was sent, the
-text goes to the first window. Send such input in a batch of its own. An input
-that both changes the focused field and later opens a window, as Return can,
-counts as handled at the first of the two, so send that one alone as well.
+A window that does not show its focus for another reason, because it has no
+accessibility tree or lists too many elements to reach the focused one, gives
+Waldo nothing to wait for. Text is then sent straight after the input. It still
+reaches the field the input moved to, since the application handles both in
+order. If the input opens a window that takes the focus only after the text was
+sent, the text goes to the first window. Send such input in a batch of its own.
+An input that both changes the focused field and later opens a window, as
+Return can, counts as handled at the first of the two, so send that one alone
+as well.
 
 ### Clipboard paste
 

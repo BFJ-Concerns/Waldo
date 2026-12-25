@@ -8,7 +8,8 @@ use waldo_controller::ExecutionToken;
 use waldo_protocol::{ElementHandle, LogicalPoint, LogicalRect, ProtocolError, WindowState};
 
 use super::{
-    ACCESSIBLE, AccessibilityBackend, NoFocus, ObservedElement, OrGone, ReadError, TEXT,
+    ACCESSIBLE, AccessibilityBackend, NoFocus, ObservedElement, OrGone, PAGE_UNLISTED, ReadError,
+    TEXT,
     browser_focus::{BrowserFocus, browser_focus, upward},
     bus::Bus,
     optional, optional_property, proxy, read_extents, read_focus_node, read_states, required,
@@ -21,6 +22,9 @@ pub enum FocusView {
     /// The window does not show which element has focus, for the reason
     /// given: it lists no elements, or too many to be searched.
     Unseen(String),
+    /// The window has yet to show it, for the reason given: a browser that has
+    /// not listed its page, say.
+    Pending(String),
     /// None of the elements it lists has focus.
     Nowhere,
     On(FocusedElement),
@@ -34,6 +38,9 @@ pub struct FocusedElement {
     pub takes_text: bool,
     /// `None` where the element gives no text to read.
     pub place: Option<TextPlace>,
+    /// Whether it is a control of a browser itself, such as its address bar,
+    /// and not of a page.
+    pub browser_control: bool,
 }
 
 /// Where text entered into an element would go, in characters.
@@ -69,11 +76,12 @@ impl AccessibilityBackend {
         }
         match self.search_focus(window, desktop_windows, cancellation)? {
             // Focus that left the element between the two reads is moving.
-            Ok(found) => Ok(self
-                .read_focused(&bus, &found)?
+            Ok((found, browser_control)) => Ok(self
+                .read_focused(&bus, &found, browser_control)?
                 .map_or(FocusView::Nowhere, FocusView::On)),
             Err(NoFocus::Nowhere) => Ok(FocusView::Nowhere),
             Err(NoFocus::Unseen(reason)) => Ok(FocusView::Unseen(reason)),
+            Err(NoFocus::Pending(reason)) => Ok(FocusView::Pending(reason)),
         }
     }
 
@@ -91,12 +99,21 @@ impl AccessibilityBackend {
         let root = &observed.window_root;
         // An element of a page says that it has the focus while the address
         // bar has it.
-        let key = match browser_focus(bus, root).or_gone()? {
+        let focus = match browser_focus(bus, root).or_gone()? {
             None => return Ok(None),
-            Some(None) => return Ok(self.read_focused(bus, known)?.map(FocusView::On)),
-            Some(Some(BrowserFocus::On(key))) => key,
-            Some(Some(BrowserFocus::Nowhere | BrowserFocus::PageUnlisted)) => {
-                return Ok(Some(FocusView::Nowhere));
+            Some(None) => {
+                return Ok(self.read_focused(bus, known, false)?.map(FocusView::On));
+            }
+            Some(Some(focus)) => focus,
+        };
+        let browser_control = matches!(focus, BrowserFocus::OnControl(_));
+        let key = match focus {
+            BrowserFocus::OnControl(key) | BrowserFocus::InPage(key) | BrowserFocus::Page(key) => {
+                key
+            }
+            BrowserFocus::Nowhere => return Ok(Some(FocusView::Nowhere)),
+            BrowserFocus::PageUnlisted => {
+                return Ok(Some(FocusView::Pending(PAGE_UNLISTED.to_owned())));
             }
         };
         let Some(node) = read_focus_node(bus, &key).or_gone()? else {
@@ -109,7 +126,7 @@ impl AccessibilityBackend {
             node.accessible_id,
         );
         Ok(Some(
-            self.read_focused(bus, &handle)?
+            self.read_focused(bus, &handle, browser_control)?
                 .map_or(FocusView::Nowhere, FocusView::On),
         ))
     }
@@ -155,6 +172,7 @@ impl AccessibilityBackend {
         &self,
         bus: &Bus<'_>,
         element: &ElementHandle,
+        browser_control: bool,
     ) -> Result<Option<FocusedElement>, ProtocolError> {
         let Some(observed) = self.issued(element)? else {
             return Ok(None);
@@ -164,6 +182,7 @@ impl AccessibilityBackend {
             handle: element.clone(),
             takes_text,
             place,
+            browser_control,
         }))
     }
 }

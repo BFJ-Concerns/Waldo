@@ -5,7 +5,8 @@
      the lower half reaches the name or the password. The title says what the
      form was submitted with, for a test to read without the accessibility
      tree. The address's `slow` is how long, in milliseconds, the page's
-     script is busy with each key and press before the browser may go on. -->
+     script is busy with each key and press before the browser may go on, and
+     `focused` puts the focus in the name to begin with. -->
 <style>
   html, body, form { height: 100%; margin: 0 }
   input { display: block; box-sizing: border-box; width: 100%; height: 45% }
@@ -23,6 +24,7 @@ for (const kind of ["keydown", "mousedown"])
     const start = performance.now();
     while (performance.now() - start < slow);
   }, true);
+if (asked.has("focused")) document.querySelector("input").focus();
 if (asked.has("arrived")) document.title = "Waldo login: arrived";
 function submitted(event) {
   event.preventDefault();

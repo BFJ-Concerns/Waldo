@@ -690,6 +690,10 @@ test_private_desktops() {
         "${runtime:-$(missing_chromium)}" -p waldo-service --test nested_service
     test_with_prerequisites a_login_page_in_firefox_and_its_address_bar_are_each_filled_in_by_one_act \
         "${runtime:-$(missing_programs firefox)}" -p waldo-service --test nested_service
+    test_with_prerequisites a_chromium_window_is_worked_from_its_first_act \
+        "${runtime:-$(missing_chromium)}" -p waldo-service --test nested_service
+    test_with_prerequisites a_firefox_window_is_worked_from_its_first_act \
+        "${runtime:-$(missing_programs firefox)}" -p waldo-service --test nested_service
     test_with_prerequisites a_qt_applications_elements_are_named_and_worked_in_the_window_they_were_read_in \
         "${runtime:-$qt}" -p waldo-service --test nested_service
     test_with_prerequisites qt_windows_of_one_title_are_given_their_own_elements_or_none \

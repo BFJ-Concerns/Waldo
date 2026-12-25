@@ -8,10 +8,11 @@
 //! window has shown that it handled that input: focus moved to another
 //! element, or the focused element's text, caret or selection changed. Where
 //! it shows nothing the text is refused, since the input may yet move focus
-//! to another field or open another window. The exception is a click that can
-//! do no more than place the caret in the field that has the focus already. A
-//! window that does not show its focus at all leaves the order of the input
-//! to rely on.
+//! to another field or open another window. The exceptions are a click that
+//! can do no more than place the caret in the field that has the focus
+//! already, and the keys that go to a browser's address bar from the address
+//! bar. A window that does not show its focus at all leaves the order of the
+//! input to rely on; one that has yet to show it does not.
 
 use std::{
     collections::BTreeSet,
@@ -19,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use waldo_accessibility::{FocusView, TextPlace};
+use waldo_accessibility::{FocusView, FocusedElement, TextPlace};
 use waldo_action::{ActionExecution, ActionExecutionFailure};
 use waldo_controller::ExecutionToken;
 use waldo_protocol::{
@@ -31,7 +32,13 @@ use waldo_protocol::{
 /// as not seen to be handled. Text after it is then refused, so an application
 /// slower than this has nothing entered in the wrong place.
 const SHOWN_DEADLINE: Duration = Duration::from_secs(2);
-/// How long a window that goes on changing is watched at most.
+/// How much longer it may show nothing new for each character typed, as a
+/// page that is busy with every key may show none of them before the last.
+const TYPED_KEY: Duration = Duration::from_millis(500);
+/// How many characters more time is given for.
+const PATIENT_CHARACTERS: i32 = 60;
+/// How long a window that goes on changing is watched at most, on top of the
+/// time given for what was typed.
 const WATCH_LIMIT: Duration = Duration::from_secs(10);
 /// How long an effect that may not be the whole of an input's has to stay as
 /// it is before the batch goes on from it.
@@ -81,8 +88,8 @@ enum Owed {
     Nothing,
     /// A click that may still place the caret.
     Caret,
-    /// Typing whose last characters may still arrive.
-    Characters,
+    /// Typing of so many characters, the last of which may still arrive.
+    Characters(i32),
 }
 
 /// An input sent, and the focus just before it.
@@ -107,6 +114,11 @@ enum Input {
         at: Option<LogicalPoint>,
         count: u8,
     },
+    /// The keys that go to a browser's address bar, where they do nothing
+    /// else, or that open a new tab with the focus in its address bar.
+    AddressBar {
+        new_tab: bool,
+    },
     Other,
 }
 
@@ -124,13 +136,32 @@ impl Input {
     /// the focused element holds. A press does what its release completes,
     /// so the release is no input of its own; nor are modifiers alone, which
     /// do nothing until another key is pressed with them.
-    fn of(action: &Action, pointer: Option<LogicalPoint>, key_held: bool) -> Option<Self> {
+    /// `held` are the keys then held down.
+    fn of(action: &Action, pointer: Option<LogicalPoint>, held: &BTreeSet<String>) -> Option<Self> {
         let primary = |button: &PointerButton, at, count| {
-            Some(if *button == PointerButton::Primary && !key_held {
+            Some(if *button == PointerButton::Primary && held.is_empty() {
                 Self::Click { at, count }
             } else {
                 Self::Other
             })
+        };
+        let pressed = |keys: &[String]| {
+            let is_chord = |chord| {
+                let down = held.iter().chain(keys).map(String::as_str);
+                waldo_virtual_keyboard::is_chord(down, chord)
+            };
+            if keys
+                .iter()
+                .all(|key| waldo_virtual_keyboard::is_modifier(key))
+            {
+                None
+            } else if is_chord(&["ctrl", "l"]) || is_chord(&["alt", "d"]) {
+                Some(Self::AddressBar { new_tab: false })
+            } else if is_chord(&["ctrl", "t"]) {
+                Some(Self::AddressBar { new_tab: true })
+            } else {
+                Some(Self::Other)
+            }
         };
         match action {
             Action::PointerClick {
@@ -146,11 +177,8 @@ impl Input {
             Action::Key {
                 key,
                 state: InputState::Pressed,
-            } => (!waldo_virtual_keyboard::is_modifier(key)).then_some(Self::Other),
-            Action::KeyChord { keys } => (!keys
-                .iter()
-                .all(|key| waldo_virtual_keyboard::is_modifier(key)))
-            .then_some(Self::Other),
+            } => pressed(std::slice::from_ref(key)),
+            Action::KeyChord { keys } => pressed(keys),
             Action::Text { text, .. } => Some(Self::Text(
                 i32::try_from(text.chars().count()).unwrap_or(i32::MAX),
             )),
@@ -191,7 +219,7 @@ impl FocusTrail {
         cancellation: &ExecutionToken,
     ) -> Result<(), ActionExecutionFailure> {
         let is_text = matches!(action, Action::Text { .. });
-        if Input::of(action, None, false).is_none() || self.texts == 0 {
+        if Input::of(action, None, &self.held).is_none() || self.texts == 0 {
             return Ok(());
         }
         self.texts -= usize::from(is_text);
@@ -209,7 +237,7 @@ impl FocusTrail {
             return Err(ActionExecutionFailure::not_executed(error.clone()));
         }
         if text_follows && matches!(self.standing, Standing::Seen { view: None, .. }) {
-            self.standing = match sight.view(None) {
+            self.standing = match first_view(sight) {
                 Ok(FocusView::Unseen(_)) => Standing::Unseen,
                 Ok(view) => Standing::Seen {
                     view: Some(view),
@@ -254,7 +282,7 @@ impl FocusTrail {
                 InputState::Released => self.held.remove(key),
             };
         }
-        let Some(input) = Input::of(action, pointer, !self.held.is_empty()) else {
+        let Some(input) = Input::of(action, pointer, &self.held) else {
             return;
         };
         // The receipt of these says that the application was seen to do it.
@@ -288,6 +316,27 @@ impl FocusTrail {
     }
 }
 
+/// Where the focus is before the first input that text follows. A window that
+/// has yet to show it is given time to, since it could show nothing of the
+/// input otherwise. One that shows it nowhere may be moving it.
+fn first_view(sight: &dyn FocusSight) -> Result<FocusView, ProtocolError> {
+    let began = Instant::now();
+    let mut nowhere_since = None;
+    loop {
+        let view = sight.view(None)?;
+        let now = Instant::now();
+        let shown = match view {
+            FocusView::Pending(_) => now.duration_since(began) >= SHOWN_DEADLINE,
+            FocusView::Nowhere => now.duration_since(*nowhere_since.get_or_insert(now)) >= STEADY,
+            FocusView::On(_) | FocusView::Unseen(_) => true,
+        };
+        if shown {
+            return Ok(view);
+        }
+        thread::sleep(POLL);
+    }
+}
+
 /// Watches the window until it shows that `sent` was handled and, where text
 /// comes next, that the focus takes it.
 fn settle(
@@ -296,7 +345,8 @@ fn settle(
     sight: &dyn FocusSight,
     cancellation: &ExecutionToken,
 ) -> Result<Standing, ActionExecutionFailure> {
-    let limit = Instant::now() + WATCH_LIMIT;
+    let patience = sent.patience();
+    let limit = Instant::now() + patience + WATCH_LIMIT;
     let mut last = (sent.before.clone(), Instant::now());
     let mut known = sent.before.as_ref().and_then(focused_handle);
     loop {
@@ -327,19 +377,26 @@ fn settle(
             last = (Some(view.clone()), now);
         }
         let unchanged = now.duration_since(last.1);
-        let out_of_time = unchanged >= SHOWN_DEADLINE || now >= limit;
+        let out_of_time = unchanged >= patience || now >= limit;
         let effect = sent.effect(&view, sight)?;
         let usable = !for_text || sent.takes_text(&view);
         let (steady, owed) = match effect {
             Effect::Whole => (true, sent.owed_after_all()),
             Effect::Partial(owed) => (unchanged >= STEADY, owed),
-            Effect::None if out_of_time => return Err(not_shown(NOT_SHOWN)),
+            Effect::None if out_of_time => {
+                return Err(not_shown(match &sent.before {
+                    Some(FocusView::Pending(_)) => NOT_LISTED,
+                    _ => NOT_SHOWN,
+                }));
+            }
             Effect::None => {
                 thread::sleep(POLL);
                 continue;
             }
         };
-        if usable && (steady || out_of_time) {
+        // Where the focus is now is what shows the next input's effect.
+        let settled = steady && !matches!(view, FocusView::Pending(_));
+        if usable && (settled || out_of_time) {
             return Ok(Standing::Seen {
                 view: Some(view),
                 owed,
@@ -356,7 +413,7 @@ fn settle(
 fn focused_handle(view: &FocusView) -> Option<ElementHandle> {
     match view {
         FocusView::On(element) => Some(element.handle.clone()),
-        FocusView::Nowhere | FocusView::Unseen(_) => None,
+        FocusView::Nowhere | FocusView::Pending(_) | FocusView::Unseen(_) => None,
     }
 }
 
@@ -368,7 +425,8 @@ fn not_shown(message: &str) -> ActionExecutionFailure {
     })
 }
 
-const NOT_SHOWN: &str = "the window did not show within two seconds that it had handled the input before this text: the focus did not move, and what the focused element holds, its caret and its selection did not change. The text was not entered, since that input may still move the focus. It may also have had nothing to change, as a click in a field that had the focus already. See in the picture where the focus is, then send the text as the first action of the next batch";
+const NOT_SHOWN: &str = "the window did not show in time that it had handled the input before this text: the focus did not move, and what the focused element holds, its caret and its selection did not change. The text was not entered, since that input may still move the focus. It may also have had nothing to change, as a click in a field that had the focus already. See in the picture where the focus is, then send the text as the first action of the next batch";
+const NOT_LISTED: &str = "the window did not show where its focus was when the input before this text was sent, as a page that is still loading may not, so nothing shows whether it has handled that input. The text was not entered. See in the picture where the focus is, then send the text as the first action of the next batch";
 const TAKES_NO_TEXT: &str = "the input before this text left the focus on something that takes no text, or on nothing, so the text was not entered. That input may still open a window or move the focus. See in the picture where the focus is, then send the text as the first action of the next batch";
 
 fn unanswered(error: &ProtocolError) -> ProtocolError {
@@ -388,6 +446,24 @@ impl Sent {
             return false;
         };
         element.takes_text || self.awaited.as_ref() == Some(&element.handle)
+    }
+
+    /// How long the window may show nothing new before this input counts as
+    /// not seen to be handled.
+    fn patience(&self) -> Duration {
+        // A field that gives no text to read never shows what is typed.
+        let typed = match (&self.before, self.input) {
+            (Some(FocusView::On(FocusedElement { place: Some(_), .. })), Input::Text(typed)) => {
+                typed
+            }
+            _ => 0,
+        };
+        let owed = match self.owed {
+            Owed::Characters(owed) => owed,
+            Owed::Nothing | Owed::Caret => 0,
+        };
+        let characters = typed.saturating_add(owed).clamp(0, PATIENT_CHARACTERS);
+        SHOWN_DEADLINE + TYPED_KEY * characters.unsigned_abs()
     }
 
     /// What may still come of the input before this one, once all of this
@@ -417,6 +493,11 @@ impl Sent {
             (FocusView::On(before), FocusView::On(now)) => (before, now),
             // On its way from one element to another it is on neither.
             (FocusView::On(_), _) => return Ok(Effect::Partial(Owed::Nothing)),
+            // A page's element may have had the focus all along.
+            (FocusView::Pending(_), FocusView::On(now)) if now.browser_control => {
+                return Ok(Effect::Whole);
+            }
+            (FocusView::Pending(_), _) | (_, FocusView::Pending(_)) => return Ok(Effect::None),
             (before, view) if before == view => return Ok(Effect::None),
             _ => return Ok(Effect::Whole),
         };
@@ -437,13 +518,30 @@ impl Sent {
                 Owed::Caret => to.selection.0 != to.selection.1 || to.characters != from.characters,
                 // Typing only adds, once the first of it replaced what was
                 // selected.
-                Owed::Characters => to.characters < from.characters,
+                Owed::Characters(_) => to.characters < from.characters,
             };
         Ok(match self.input {
             Input::Text(typed) if self.holds_typed(from, to, typed) => Effect::Whole,
-            Input::Text(_) if from != to => Effect::Partial(Owed::Characters),
+            Input::Text(typed) if from != to => {
+                let owed = match self.owed {
+                    Owed::Characters(owed) => owed,
+                    Owed::Nothing | Owed::Caret => 0,
+                };
+                Effect::Partial(Owed::Characters(owed.saturating_add(typed)))
+            }
             Input::Text(_) => Effect::None,
             _ if own_change => Effect::Whole,
+            // The browser comes to these keys and to the text after them in
+            // order, by itself, so the text goes to an address bar that shows
+            // nothing of them, being empty or already selected whole.
+            Input::AddressBar { new_tab } if now.browser_control => {
+                match (to.characters, new_tab) {
+                    (0, _) => Effect::Whole,
+                    (_, false) => Effect::Partial(Owed::Caret),
+                    // A new tab shows an address bar with nothing in it.
+                    (_, true) => Effect::None,
+                }
+            }
             Input::Click {
                 at: Some(at),
                 count,
@@ -469,7 +567,7 @@ impl Sent {
     /// the selection's end tells the two apart.
     fn holds_typed(&self, before: TextPlace, now: TextPlace, typed: i32) -> bool {
         let (start, end) = before.selection;
-        self.owed != Owed::Characters
+        !matches!(self.owed, Owed::Characters(_))
             && now != before
             && now.selection.0 == now.selection.1
             && now.characters == before.characters - (end - start) + typed
@@ -480,7 +578,6 @@ impl Sent {
 mod tests {
     use std::cell::{Cell, RefCell};
 
-    use waldo_accessibility::FocusedElement;
     use waldo_controller::Controller;
     use waldo_protocol::{Predicate, TextRoutePreference};
 
@@ -541,6 +638,7 @@ mod tests {
                 caret: characters,
                 selection: (characters - selected, characters),
             }),
+            browser_control: false,
         })
     }
 
@@ -719,6 +817,7 @@ mod tests {
                         caret: 2,
                         selection: (2, 2),
                     }),
+                    browser_control: false,
                 }),
                 false,
             ),
@@ -728,6 +827,97 @@ mod tests {
             let actions = [plain.clone(), chord(&["ctrl", "a"]), text("x")];
             assert_eq!(run(&sight, &actions).is_ok(), handled);
         }
+    }
+
+    fn address_bar(characters: i32, selected: i32) -> FocusView {
+        let FocusView::On(field) = element("address", true, characters, selected) else {
+            unreachable!("an element has the focus");
+        };
+        FocusView::On(FocusedElement {
+            browser_control: true,
+            ..field
+        })
+    }
+
+    #[test]
+    fn the_keys_to_the_address_bar_need_no_other_sign_in_the_address_bar() {
+        let run_from = |view: FocusView, keys: &[&str]| {
+            run(&Shows::new([view]), &[chord(keys), text("example.org")])
+        };
+        let hold = Action::Key {
+            key: "ctrl".into(),
+            state: InputState::Pressed,
+        };
+        let l = Action::Key {
+            key: "l".into(),
+            state: InputState::Pressed,
+        };
+        for bar in [address_bar(0, 0), address_bar(9, 9)] {
+            run_from(bar.clone(), &["ctrl", "l"]).unwrap();
+            run_from(bar.clone(), &["alt", "d"]).unwrap();
+            run(&Shows::new([bar]), &[hold.clone(), l.clone(), text("x")]).unwrap();
+        }
+        run_from(address_bar(0, 0), &["ctrl", "t"]).unwrap();
+        for (view, keys) in [
+            (address_bar(9, 9), ["ctrl", "t"]),
+            (address_bar(0, 0), ["ctrl", "n"]),
+            (field("name", 0), ["ctrl", "l"]),
+            (field("name", 5), ["alt", "d"]),
+        ] {
+            assert_eq!(
+                run_from(view, &keys).unwrap_err(),
+                (1, ErrorCode::WaitFailed),
+                "{keys:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_page_listed_only_after_the_input_shows_nothing_of_it() {
+        let unlisted = || FocusView::Pending("no page".into());
+        let text_after = |after: FocusView| {
+            let mut trail = FocusTrail::new(1);
+            send(&mut trail, &Shows::new([unlisted()]), &chord(&["F8"])).unwrap();
+            send(&mut trail, &Shows::new([after]), &text("x"))
+        };
+        for after in [field("name", 0), unlisted()] {
+            assert_eq!(text_after(after), Err(ErrorCode::WaitFailed));
+        }
+        // The browser's own address bar is listed from the start.
+        text_after(address_bar(0, 0)).unwrap();
+        // A page that takes a moment to be listed, or to say what in it has the
+        // focus, is waited for.
+        for first in [unlisted(), FocusView::Nowhere] {
+            let sight = Shows::new([first, field("name", 5), field("password", 0)]);
+            run(&sight, &[chord(&["tab"]), text("x")]).unwrap();
+            assert_eq!(sight.looks.get(), 3);
+        }
+    }
+
+    #[test]
+    fn a_page_busy_with_every_key_is_given_time_for_each_character() {
+        let sent = |before, owed, input| Sent {
+            before: Some(before),
+            owed,
+            input,
+            awaited: None,
+        };
+        let typed = Input::Text(19);
+        let patience = |sent: Sent| sent.patience().as_millis();
+        assert_eq!(
+            patience(sent(field("name", 0), Owed::Nothing, typed)),
+            11_500
+        );
+        let owed = Owed::Characters(19);
+        assert_eq!(patience(sent(field("name", 4), owed, Input::Other)), 11_500);
+        assert_eq!(
+            patience(sent(FocusView::Nowhere, Owed::Nothing, typed)),
+            2_000
+        );
+        assert_eq!(
+            patience(sent(field("name", 0), Owed::Nothing, Input::Text(i32::MAX))),
+            32_000
+        );
     }
 
     #[test]
@@ -776,13 +966,12 @@ mod tests {
             &[chord(&["tab"]), text("x")],
         )
         .unwrap();
+        let mut trail = FocusTrail::new(1);
+        let nowhere = Shows::new([FocusView::Nowhere]);
+        send(&mut trail, &nowhere, &chord(&["tab"])).unwrap();
         assert_eq!(
-            run(
-                &Shows::new([FocusView::Nowhere, unseen()]),
-                &[chord(&["tab"]), text("x")]
-            )
-            .unwrap_err(),
-            (1, ErrorCode::WaitFailed)
+            send(&mut trail, &Shows::new([unseen()]), &text("x")),
+            Err(ErrorCode::WaitFailed)
         );
     }
 
