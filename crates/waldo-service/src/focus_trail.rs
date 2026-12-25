@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use waldo_accessibility::{FocusView, FocusedElement, TextPlace};
+use waldo_accessibility::{FocusView, FocusedElement, TextPlace, Unshown};
 use waldo_action::{ActionExecution, ActionExecutionFailure};
 use waldo_controller::ExecutionToken;
 use waldo_protocol::{
@@ -495,8 +495,8 @@ impl Sent {
             (FocusView::On(before), FocusView::On(now)) => (before, now),
             // On its way from one element to another it is on neither.
             (FocusView::On(_), _) => return Ok(Effect::Partial(Owed::Nothing)),
-            // A page's element may have had the focus all along.
-            (FocusView::Pending(_), FocusView::On(now)) if now.browser_control => {
+            // Whatever else is seen first may have had the focus all along.
+            (FocusView::Pending(Unshown::Page), FocusView::On(now)) if now.browser_control => {
                 return Ok(Effect::Whole);
             }
             (FocusView::Pending(_), _) | (_, FocusView::Pending(_)) => return Ok(Effect::None),
@@ -892,17 +892,23 @@ mod tests {
 
     #[test]
     fn a_page_listed_only_after_the_input_shows_nothing_of_it() {
-        let unlisted = || FocusView::Pending("no page".into());
-        let text_after = |after: FocusView| {
+        let unlisted = || FocusView::Pending(Unshown::Page);
+        let text_after = |before: Unshown, after: FocusView| {
             let mut trail = FocusTrail::new(1);
-            send(&mut trail, &Shows::new([unlisted()]), &chord(&["F8"])).unwrap();
+            let before = Shows::new([FocusView::Pending(before)]);
+            send(&mut trail, &before, &chord(&["F8"])).unwrap();
             send(&mut trail, &Shows::new([after]), &text("x"))
         };
         for after in [field("name", 0), unlisted()] {
-            assert_eq!(text_after(after), Err(ErrorCode::WaitFailed));
+            assert_eq!(text_after(Unshown::Page, after), Err(ErrorCode::WaitFailed));
         }
-        // The browser's own address bar is listed from the start.
-        text_after(address_bar(0, 0)).unwrap();
+        // The browser's own address bar is listed from the start, unless its
+        // window was yet to be told from another.
+        text_after(Unshown::Page, address_bar(0, 0)).unwrap();
+        assert_eq!(
+            text_after(Unshown::Which, address_bar(0, 0)),
+            Err(ErrorCode::WaitFailed)
+        );
         // A page that takes a moment to be listed, or to say what in it has the
         // focus, is waited for.
         for first in [unlisted(), FocusView::Nowhere] {

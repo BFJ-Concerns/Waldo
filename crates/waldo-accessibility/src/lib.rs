@@ -1091,22 +1091,42 @@ enum NoFocus {
     Nowhere,
     /// The tree was not found, or not read whole, for the reason given.
     Unseen(String),
-    /// The window may yet show one, for the reason given.
-    Pending(String),
+    /// The window may yet show one, once it shows this.
+    Pending(Unshown),
 }
 
-impl std::fmt::Display for NoFocus {
+/// What a window has yet to show, that says where its focus is.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Unshown {
+    /// Its accessibility tree, not found in the time a search has.
+    Tree,
+    /// Which of its browser's windows it is.
+    Which,
+    /// What its page holds. None of the browser's own controls has the focus.
+    Page,
+}
+
+impl std::fmt::Display for Unshown {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
-            Self::Nowhere => "no element of the focused window has focus",
-            Self::Unseen(reason) | Self::Pending(reason) => reason,
+            Self::Tree => "the focused window's accessibility tree was not found in time",
+            Self::Which => {
+                "the focused window's accessibility tree cannot be told from that of another window of its browser"
+            }
+            Self::Page => "the browser has not listed what its page holds",
         })
     }
 }
 
-/// Why a browser's window does not show where its focus is.
-const PAGE_UNLISTED: &str = "the browser has not listed what its page holds";
-const WINDOW_UNTOLD: &str = "the focused window's accessibility tree cannot be told from that of another window of its browser";
+impl std::fmt::Display for NoFocus {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Nowhere => formatter.write_str("no element of the focused window has focus"),
+            Self::Unseen(reason) => formatter.write_str(reason),
+            Self::Pending(unshown) => unshown.fmt(formatter),
+        }
+    }
+}
 
 /// How long text entry searches the focused window's tree for the element
 /// that has focus before entering the text without it.
@@ -1142,13 +1162,11 @@ fn find_focus(
         }
         Ok(())
     };
-    let pending = std::cell::Cell::new(Some(
-        "the focused window's accessibility tree was not found in time",
-    ));
+    let pending = std::cell::Cell::new(Some(Unshown::Tree));
     let result = find_focus_until(source, registry, window, desktop_windows, &check, &pending);
     if out_of_time.get() {
-        if let Some(reason) = pending.get() {
-            return Ok(Err(NoFocus::Pending(reason.to_owned())));
+        if let Some(unshown) = pending.get() {
+            return Ok(Err(NoFocus::Pending(unshown)));
         }
         return Ok(Err(NoFocus::Unseen(format!(
             "the focused window's accessibility tree was not searched whole within {} ms",
@@ -1158,15 +1176,15 @@ fn find_focus(
     result
 }
 
-/// `pending` says why the window may yet show its focus, should `check` end
-/// the search where it stands.
+/// `pending` is what the window may yet show, should `check` end the search
+/// where it stands.
 fn find_focus_until(
     source: &dyn AccessibilitySource,
     registry: &mut HandleRegistry,
     window: &WindowState,
     desktop_windows: &[WindowState],
     check: &dyn Fn() -> Result<(), ProtocolError>,
-    pending: &std::cell::Cell<Option<&'static str>>,
+    pending: &std::cell::Cell<Option<Unshown>>,
 ) -> Result<Result<(ElementHandle, bool), NoFocus>, ProtocolError> {
     let (root, root_node) = loop {
         let not_found = match find_window_tree(source, window, desktop_windows, check)? {
@@ -1180,7 +1198,7 @@ fn find_focus_until(
                 "{TREE_NOT_FOUND}: {not_found}"
             ))));
         }
-        pending.set(Some(WINDOW_UNTOLD));
+        pending.set(Some(Unshown::Which));
         thread::sleep(PAGE_POLL);
     };
     // The focus of a page that may be only now listed, and since when.
@@ -1197,7 +1215,7 @@ fn find_focus_until(
             }
             Err(ReadError::Failed(error) | ReadError::Unanswered(error)) => return Err(error),
         };
-        pending.set(Some(PAGE_UNLISTED));
+        pending.set(Some(Unshown::Page));
         let settled = match (&focus, &appeared) {
             (BrowserFocus::OnControl(_), _) | (BrowserFocus::InPage(_), None) => true,
             (BrowserFocus::PageUnlisted, _) => false,
@@ -3151,14 +3169,14 @@ mod tests {
         twins.browser_focus = RefCell::new(vec![BrowserFocus::Nowhere]);
         assert_eq!(
             search_twins(&twins),
-            super::NoFocus::Pending(super::WINDOW_UNTOLD.to_owned())
+            super::NoFocus::Pending(super::Unshown::Which)
         );
 
         desktop.browser_focus = RefCell::new(vec![BrowserFocus::PageUnlisted]);
         let soon = Instant::now() + Duration::from_millis(100);
         assert_eq!(
             search(&desktop, soon),
-            Err(super::NoFocus::Pending(super::PAGE_UNLISTED.to_owned()))
+            Err(super::NoFocus::Pending(super::Unshown::Page))
         );
     }
 

@@ -8,8 +8,7 @@ use waldo_controller::ExecutionToken;
 use waldo_protocol::{ElementHandle, LogicalPoint, LogicalRect, ProtocolError, WindowState};
 
 use super::{
-    ACCESSIBLE, AccessibilityBackend, NoFocus, ObservedElement, OrGone, PAGE_UNLISTED, ReadError,
-    TEXT,
+    ACCESSIBLE, AccessibilityBackend, NoFocus, ObservedElement, OrGone, ReadError, TEXT, Unshown,
     browser_focus::{BrowserFocus, browser_focus, upward},
     bus::Bus,
     optional, optional_property, proxy, read_extents, read_focus_node, read_states, required,
@@ -22,9 +21,8 @@ pub enum FocusView {
     /// The window does not show which element has focus, for the reason
     /// given: it lists no elements, or too many to be searched.
     Unseen(String),
-    /// The window has yet to show it, for the reason given: a browser that has
-    /// not listed its page, say.
-    Pending(String),
+    /// The window has yet to show it, and first what this names.
+    Pending(Unshown),
     /// None of the elements it lists has focus.
     Nowhere,
     On(FocusedElement),
@@ -81,7 +79,7 @@ impl AccessibilityBackend {
                 .map_or(FocusView::Nowhere, FocusView::On)),
             Err(NoFocus::Nowhere) => Ok(FocusView::Nowhere),
             Err(NoFocus::Unseen(reason)) => Ok(FocusView::Unseen(reason)),
-            Err(NoFocus::Pending(reason)) => Ok(FocusView::Pending(reason)),
+            Err(NoFocus::Pending(unshown)) => Ok(FocusView::Pending(unshown)),
         }
     }
 
@@ -113,7 +111,7 @@ impl AccessibilityBackend {
             }
             BrowserFocus::Nowhere => return Ok(Some(FocusView::Nowhere)),
             BrowserFocus::PageUnlisted => {
-                return Ok(Some(FocusView::Pending(PAGE_UNLISTED.to_owned())));
+                return Ok(Some(FocusView::Pending(Unshown::Page)));
             }
         };
         let Some(node) = read_focus_node(bus, &key).or_gone()? else {
