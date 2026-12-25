@@ -889,13 +889,18 @@ that lists an action that does what a click on it does:
 1. the window itself and the element that has the focus;
 2. the usable choices of a drop-down list that has the focus, shown or not;
 3. other usable elements that are showing;
-4. the first words that are showing within a usable element that takes a click
-   and has no words of its own, with the elements between the two;
-5. other elements that are showing and have a name or text; and
-6. the rest.
+4. other elements that are showing and have a name or text; and
+5. the rest.
+
+In a list filled this way a usable element that has no words of its own, as a
+card in a shop or a feed has none, gives the words within it as its `text`, up to
+512 characters. Its `children` are the listed elements that lie nearest within
+it, whether or not others lie between.
 
 In a window with more than 1,024 elements showing, a button deep inside it can
-be missing. Where an application publishes nothing, no elements are listed, and
+be missing. For the words within its usable elements, Waldo reads up to 1,024
+more, the first words of each before any others. On a page so large that these
+run out, the elements read last can be listed without words. Where an application publishes nothing, no elements are listed, and
 an agent works in its window from the picture, with pointer and keyboard.
 
 Many applications publish their elements only while accessibility is turned on

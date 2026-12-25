@@ -42,7 +42,7 @@ use zbus::blocking::Connection;
 use crate::{
     bus::{Bus, Object, Unfinished},
     handles::HandleRegistry,
-    listing::{LeftOut, MAX_NODES, Reach, most_useful, walk},
+    listing::{LeftOut, MAX_NODES, Reach, most_useful, read_for_words, walk},
     x11_owner::X11Owner,
 };
 
@@ -933,6 +933,9 @@ fn read_tree(
                 .iter()
                 .any(|(_, node, _)| node.role == PAGE_ROLE && !node.children.is_empty());
         if !page_missing || Instant::now() >= deadline {
+            if left_out.showing {
+                read_for_words(&mut visited, READ_AHEAD, read_each)?;
+            }
             return Ok(Some(ReadTree {
                 root_node,
                 visited,

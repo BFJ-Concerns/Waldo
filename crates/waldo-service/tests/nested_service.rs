@@ -3984,6 +3984,58 @@ async fn a_login_page_is_filled_in(name: &str, browser: fn(&TestDirectory) -> Co
     page.act(vec![all()]).await;
     page.act(vec![paste("last")]).await;
     page.titled("Waldo note: last.").await;
+
+    let cards = page_address("cards.html", "");
+    page.act(vec![
+        pressed(&["ctrl", "l"]),
+        text(&cards),
+        pressed(&["Return"]),
+    ])
+    .await;
+    page.titled("Waldo cards").await;
+    every_card_says_what_it_is(&mut page).await;
+}
+
+/// Reads the elements of `cards.html`, which are more than are listed, and
+/// clicks one by what it says it is.
+async fn every_card_says_what_it_is(page: &mut LoginPage) {
+    let deadline = Instant::now() + FIXTURE_DEADLINE;
+    let (frame, cards) = loop {
+        let frame = observe_elements(&mut page.client, &page.desktop, None).await;
+        let cards: Vec<_> = frame
+            .accessibility
+            .iter()
+            .filter(|node| {
+                node.role == "section" && node.actions.iter().any(|name| name == "click")
+            })
+            .cloned()
+            .collect();
+        if cards.len() == 128 {
+            break (frame, cards);
+        }
+        assert!(Instant::now() < deadline, "{} cards", cards.len());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(frame.accessibility.len(), 256);
+    for (number, card) in cards.iter().enumerate() {
+        let said = card.text.as_deref().unwrap_or_default();
+        assert!(said.starts_with(&format!("Card {number}")), "{card:?}");
+    }
+    // Its button is named within it, though not what lies between the two.
+    let first = &cards[0].children;
+    let buttons = frame
+        .accessibility
+        .iter()
+        .filter(|node| node.name.as_deref() == Some("Buy") && first.contains(&node.handle));
+    assert_eq!(buttons.count(), 1, "{:?}", cards[0]);
+    let click = Action::Accessibility {
+        element: cards[99].handle.clone(),
+        operation: waldo_protocol::AccessibilityOperation::Invoke {
+            action: "click".into(),
+        },
+    };
+    act(&mut page.client, &frame, vec![click]).await;
+    page.titled("Waldo cards: 99").await;
 }
 
 /// Works the browser that `browser` starts from its first Act, with the
