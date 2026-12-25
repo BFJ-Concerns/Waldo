@@ -50,4 +50,5 @@ what it may not use, and from acting on a desktop that has changed. Send it to
 the file for the rest.
 
 Keep the JSON examples as they are. Agents otherwise make up actions and fields
-that Waldo doesn't have. `waldo schema` prints the full schema of every request.
+that Waldo doesn't have. `waldo schema` prints the full schema of every request
+but the `permission` tool's, which the MCP server gives with its list of tools.

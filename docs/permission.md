@@ -29,8 +29,9 @@ manager fill in a login, or start a program with your own profile.
 
 The two are separate. An agent allowed to use your desktop can use what is
 already open and signed in there, even if you say no to your passwords and
-accounts. It asks again before it signs in to anything else or uses a saved
-password. Where a task needs both, one question covers both.
+accounts. Signing in to anything else, or using a saved password, takes a yes to
+those as well. An agent that knows from the start that it needs both can ask for
+both in one question.
 
 ## What each answer does
 
@@ -99,7 +100,8 @@ it uses another.
 To stop an agent you said yes to, tell it to stop using your desktop or your
 accounts, or quit the app it runs in. If it is in the middle of something,
 [Taking back control](../README.md#taking-back-control) says how to interrupt
-it.
+it. An agent told to stop also takes back an always, and that ends it for every
+agent on this computer, including any working on its own.
 
 To see what every agent may do without asking, and to go back to being asked:
 
@@ -121,7 +123,8 @@ installed it elsewhere.
 
 For your desktop, Waldo refuses the agent's requests until there is a yes. It
 cannot tell when an agent uses a saved password or signs in as you, so there it
-relies on the agent to ask.
+relies on the agent to ask. It also relies on the agent to report that you have
+taken a yes back. If you doubt that it has, quit its app.
 
 Neither is a defence against an agent that sets out to get round it. The
 `waldo` command, for one, asks nobody: it is there for you, and an agent that
