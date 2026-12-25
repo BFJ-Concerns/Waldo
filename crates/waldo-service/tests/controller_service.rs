@@ -3378,6 +3378,34 @@ async fn a_wait_sees_output_that_comes_as_it_follows_a_cursor_past_its_timeout()
     assert_eq!(result.application_outcome, ApplicationOutcome::Completed);
 }
 
+#[tokio::test]
+async fn an_act_that_compared_no_frames_is_unchanged_where_a_cursor_may_have_come() {
+    // The cursor is off in the frame cited and in the one the capture takes,
+    // then on in the one returned, and goes off again.
+    let result = act_on_scripted_frames_with(
+        ScriptedFrameCapturer::images(only_the_block_cursor_blinking(0, 8).skip(6).collect()),
+        1.0,
+        |_| {
+            vec![Action::Capture {
+                source: SourceSelector::Output {
+                    output_id: OutputId("DP-1".into()),
+                },
+            }]
+        },
+        frame_changed,
+    )
+    .await;
+
+    assert_eq!(result.completion_evidence.frames_compared, Some(0));
+    assert_eq!(
+        result.completion_evidence.frame_state,
+        ApplicationFrameState::Unchanged
+    );
+    assert_eq!(result.verification, [false]);
+    assert_eq!(result.stop_reason, StopReason::Completed);
+    assert_eq!(result.application_outcome, ApplicationOutcome::Inconclusive);
+}
+
 fn frame_change_wait(from: waldo_protocol::ObservationId, timeout_ms: u32) -> Action {
     Action::Wait {
         predicate: Predicate::FrameChanged { from },

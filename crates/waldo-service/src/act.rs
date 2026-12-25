@@ -247,6 +247,9 @@ pub(crate) async fn act(
         stop_reason = StopReason::ExecutionFailed;
     }
     let mut verification_results = Vec::new();
+    // Whether a cursor blinks where an earlier frame shows none, and so may
+    // have come there: the evidence then settles nothing.
+    let mut unplaced_blink = false;
     if let Some(captured) = &captured
         && !cancellation.is_cancelled()
     {
@@ -256,7 +259,10 @@ pub(crate) async fn act(
         {
             Ok(measured) => {
                 verification_results = measured.results;
-                if measured.unplaced_blink {
+                unplaced_blink = measured.unplaced_blink;
+                // The frame state speaks of the frames sampled, where any
+                // were compared.
+                if unplaced_blink && frames_compared > 0 {
                     frame_state = ApplicationFrameState::Changing;
                 }
             }
@@ -293,7 +299,8 @@ pub(crate) async fn act(
         .receipts
         .last()
         .is_some_and(|receipt| receipt.predicate_result == Some(true));
-    let insufficient_frame_evidence = frame_state == ApplicationFrameState::Changing
+    let insufficient_frame_evidence = unplaced_blink
+        || frame_state == ApplicationFrameState::Changing
         || (expect_visual_change && frames_compared == 0);
     let application_outcome = application_outcome(
         stop_reason,
