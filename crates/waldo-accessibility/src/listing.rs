@@ -5,7 +5,10 @@
 //! the root than the page being read. So what an application marks as
 //! showing is read first, and is listed before the rest.
 
-use std::{collections::VecDeque, ops::ControlFlow};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    ops::ControlFlow,
+};
 
 use waldo_protocol::ProtocolError;
 
@@ -16,6 +19,15 @@ use crate::{ObjectKey, RawNode};
 pub(crate) const MAX_NODES: usize = 256;
 /// How many elements a walk reads where the window shows that many.
 pub(crate) const MAX_READS: usize = 1024;
+
+/// What applications name the action that does what a click on an element
+/// does, where the element takes the click itself. It is all that tells an
+/// element of a page that only listens for a click from plain text. Browsers
+/// also list `clickAncestor` on whatever lies within such an element, and
+/// Chromium `doDefault` and `showContextMenu` on nearly everything.
+const CLICKS: [&str; 10] = [
+    "activate", "check", "click", "jump", "open", "press", "select", "switch", "toggle", "uncheck",
+];
 
 /// How soon a walk reads the children of a node, soonest first.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -160,18 +172,22 @@ pub(crate) fn walk<K: Clone, N>(
 
 /// The nodes of a walk that a snapshot lists, in the order they were read:
 /// all of them up to [`MAX_NODES`], and otherwise first the choices of a
-/// drop-down that has focus, then the rest an agent can act on, then those that
-/// tell it something. Returns with them whether
-/// any was dropped.
+/// drop-down that has focus, then the rest an agent can act on, then the words
+/// that say what those are, then the rest that tell it something. Returns with
+/// them whether any was dropped.
 pub(crate) fn most_useful(
     mut visited: Vec<(ObjectKey, RawNode, Reach)>,
 ) -> (Vec<(ObjectKey, RawNode)>, bool) {
     let dropped = visited.len() > MAX_NODES;
     if dropped {
+        let labels = labels(&visited);
         let mut ranked: Vec<_> = visited
             .iter()
             .enumerate()
-            .map(|(place, (_, node, reach))| (use_to_an_agent(place, node, *reach), place))
+            .map(|(place, (key, node, reach))| {
+                let label = labels.contains(key);
+                (use_to_an_agent(place, node, *reach, label), place)
+            })
             .collect();
         ranked.sort_unstable();
         let mut kept = vec![false; visited.len()];
@@ -188,8 +204,37 @@ pub(crate) fn most_useful(
     (listed, dropped)
 }
 
-/// How a node ranks for listing, the most useful lowest.
-fn use_to_an_agent(place: usize, node: &RawNode, reach: Reach) -> u8 {
+/// What lies within the elements that take a click and have no words of their
+/// own, down to the first words: a page often puts those in an element beneath
+/// the one that listens, and without them an agent cannot tell what it would
+/// click. What lies between the two is one of them, since without it the words
+/// would not be listed as within the element. `visited` holds an element
+/// before its children.
+fn labels(visited: &[(ObjectKey, RawNode, Reach)]) -> BTreeSet<&ObjectKey> {
+    let mut labels = BTreeSet::new();
+    for (key, node, _) in visited {
+        if !has_words(node) && (takes_click(node) || labels.contains(key)) {
+            labels.extend(&node.children);
+        }
+    }
+    labels
+}
+
+fn has_words(node: &RawNode) -> bool {
+    node.name.is_some() || node.text.is_some()
+}
+
+fn takes_click(node: &RawNode) -> bool {
+    node.actions.iter().any(|action| {
+        CLICKS
+            .iter()
+            .any(|click| click.eq_ignore_ascii_case(action))
+    })
+}
+
+/// How a node ranks for listing, the most useful lowest. `label` says that it
+/// is one of the [`labels`].
+fn use_to_an_agent(place: usize, node: &RawNode, reach: Reach, label: bool) -> u8 {
     let is = |state| node.is(state);
     let takes_actions = [
         "focusable",
@@ -199,17 +244,20 @@ fn use_to_an_agent(place: usize, node: &RawNode, reach: Reach) -> u8 {
         "expandable",
     ]
     .into_iter()
-    .any(is);
+    .any(is)
+        || takes_click(node);
     if place == 0 || node.focused {
         0
     } else if takes_actions && reach == Reach::FocusedChoices {
         1
     } else if takes_actions && is("showing") {
         2
-    } else if is("showing") && (node.name.is_some() || node.text.is_some()) {
+    } else if label && is("showing") {
         3
-    } else {
+    } else if is("showing") && has_words(node) {
         4
+    } else {
+        5
     }
 }
 
@@ -368,6 +416,21 @@ mod tests {
     }
 
     #[test]
+    fn what_is_showing_beneath_a_hidden_element_is_visited_at_once_however_many_are_read_together()
+    {
+        let tree = [
+            (Reach::Showing, vec![1, 2, 3]),
+            (Reach::Hidden, vec![4, 5]),
+            (Reach::Showing, Vec::new()),
+            (Reach::Showing, Vec::new()),
+            (Reach::Showing, vec![6]),
+            (Reach::Showing, Vec::new()),
+            (Reach::Showing, Vec::new()),
+        ];
+        assert_eq!(walked(&tree).0, [0, 1, 2, 3, 4, 6, 5]);
+    }
+
+    #[test]
     fn a_drop_down_is_read_sooner_once_it_is_focused_or_open() {
         let reach = |states: &[&str]| Reach::of_children(|state| states.contains(&state));
         assert_eq!(reach(&["showing", "expandable"]), Reach::Choices);
@@ -385,21 +448,6 @@ mod tests {
         );
         assert_eq!(reach(&["showing"]), Reach::Showing);
         assert_eq!(reach(&["expandable", "focused"]), Reach::Hidden);
-    }
-
-    #[test]
-    fn what_is_showing_beneath_a_hidden_element_is_visited_at_once_however_many_are_read_together()
-    {
-        let tree = [
-            (Reach::Showing, vec![1, 2, 3]),
-            (Reach::Hidden, vec![4, 5]),
-            (Reach::Showing, Vec::new()),
-            (Reach::Showing, Vec::new()),
-            (Reach::Showing, vec![6]),
-            (Reach::Showing, Vec::new()),
-            (Reach::Showing, Vec::new()),
-        ];
-        assert_eq!(walked(&tree).0, [0, 1, 2, 3, 4, 6, 5]);
     }
 
     #[test]
@@ -448,6 +496,43 @@ mod tests {
             .map(|place| format!("/{place}"))
             .collect();
         assert_eq!(listed[MAX_NODES - 4..], expected);
+
+        // What only lists a click is kept, and not what lies within it or lists
+        // what Chromium does of everything.
+        let listing = |place, action: &str| {
+            let (key, mut raw, reach) = node(place, Some("words"), &["showing"]);
+            raw.actions = vec![action.to_owned(), "showContextMenu".to_owned()];
+            (key, raw, reach)
+        };
+        let mut visited = vec![node(0, None, &[])];
+        for place in 1..=MAX_NODES {
+            let action = ["clickAncestor", "doDefault"][place % 2];
+            visited.push(listing(place, action));
+        }
+        visited.push(listing(MAX_NODES + 1, "click"));
+        visited.push(listing(MAX_NODES + 2, "Press"));
+        let (listed, _) = most_useful(visited);
+        let last: Vec<_> = listed[MAX_NODES - 2..]
+            .iter()
+            .map(|(key, _)| key.path.clone())
+            .collect();
+        assert_eq!(last, [257, 258].map(|place| format!("/{place}")));
+
+        // The words within one that has none are kept before other words.
+        let (key, mut card, reach) = listing(MAX_NODES + 1, "click");
+        card.name = None;
+        let (inner, mut wrapper, _) = node(MAX_NODES + 2, None, &["showing"]);
+        let (words, label, _) = node(MAX_NODES + 3, Some("Buy"), &["showing"]);
+        card.children = vec![inner.clone()];
+        wrapper.children = vec![words.clone()];
+        let mut visited = vec![node(0, None, &[])];
+        visited.extend((1..=MAX_NODES).map(|place| node(place, Some("words"), &["showing"])));
+        visited.push((key.clone(), card, reach));
+        visited.push((inner.clone(), wrapper, reach));
+        visited.push((words.clone(), label, reach));
+        let (listed, _) = most_useful(visited);
+        let last: Vec<_> = listed[MAX_NODES - 3..].iter().map(|(key, _)| key).collect();
+        assert_eq!(last, [&key, &inner, &words]);
 
         // The choices of the drop-down being used outlast a page of links.
         let mut visited = vec![node(0, None, &[])];
