@@ -1858,23 +1858,27 @@ const OPEN_BUTTON: f64 = 185.0;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
 async fn a_login_filled_in_by_one_act_reaches_its_fields_however_late_they_take_the_focus() {
-    let mut form = SlowForm::open("wdlogin", Duration::from_millis(100)).await;
     let automatic = waldo_protocol::TextRoutePreference::Automatic;
-    let actions = vec![
-        clicked(NAME_FIELD),
-        typed("alice", automatic),
-        pressed(&["Tab"]),
-        typed("secret", automatic),
-        pressed(&["Return"]),
-    ];
-    act(&mut form.client, &form.ready, actions).await;
-    let after = eventually("the form submitted", || {
-        let recorded = recorded_fields(&form.record);
-        (recorded["submitted"] == 1).then_some(recorded)
-    })
-    .await;
-    assert_eq!(after["name"], "alice", "{after}");
-    assert_eq!(after["password"], "secret", "{after}");
+    // Neither field has anything for the keys to select.
+    for select_all in [&[][..], &[pressed(&["ctrl", "a"])]] {
+        let mut form = SlowForm::open("wdlogin", Duration::from_millis(100)).await;
+        let actions = [
+            &[clicked(NAME_FIELD)],
+            select_all,
+            &[typed("alice", automatic), pressed(&["Tab"])],
+            select_all,
+            &[typed("secret", automatic), pressed(&["Return"])],
+        ]
+        .concat();
+        act(&mut form.client, &form.ready, actions).await;
+        let after = eventually("the form submitted", || {
+            let recorded = recorded_fields(&form.record);
+            (recorded["submitted"] == 1).then_some(recorded)
+        })
+        .await;
+        assert_eq!(after["name"], "alice", "{after}");
+        assert_eq!(after["password"], "secret", "{after}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3768,12 +3772,16 @@ async fn a_login_page_is_filled_in(name: &str, browser: fn(&TestDirectory) -> Co
     let (name_field, password_field) = (0.35, 0.75);
     let text = |text: &str| typed(text, Automatic);
     let slow = page_address("login.html", "?slow=150&arrived");
+    let all = || pressed(&["ctrl", "a"]);
     let acts = [
+        // The empty fields have nothing for the keys to select.
         (
             vec![
                 click(name_field),
+                all(),
                 text("alice"),
                 pressed(&["Tab"]),
+                all(),
                 text("secret"),
                 pressed(&["Return"]),
             ],
@@ -3813,6 +3821,65 @@ async fn a_login_page_is_filled_in(name: &str, browser: fn(&TestDirectory) -> Co
         page.act(actions).await;
         page.titled(title).await;
     }
+
+    // Text that is an Act's first action follows the text of the last one.
+    for action in [all(), text("al@x.org"), text("bb"), pressed(&["Return"])] {
+        page.act(vec![action]).await;
+    }
+    page.titled("Waldo login: al@x.orgbb changed.").await;
+
+    // Niri does not say where a tiled window smaller than its output is, so
+    // only the selection shows that the click left the focus in the name.
+    let window = page.desktop.windows[0].id.clone();
+    let operation = WindowOperation::SetSize {
+        width: (screen.width * 0.6) as u32,
+        height: (screen.height * 0.8) as u32,
+    };
+    page.act(vec![Action::Window {
+        window_id: window,
+        operation,
+    }])
+    .await;
+    let click_in = |down: f64| Action::PointerClick {
+        position: LogicalPoint {
+            x: screen.width * 0.3,
+            y: screen.height * 0.8 * down,
+        },
+        button: PointerButton::Primary,
+        count: 1,
+    };
+    page.act(vec![
+        click_in(name_field),
+        all(),
+        text("dora"),
+        click_in(password_field),
+        all(),
+        text("moved"),
+        pressed(&["Return"]),
+    ])
+    .await;
+    page.titled("Waldo login: dora moved.").await;
+
+    // Rich text takes text where the caret is, and keeps the rest of the
+    // paragraph. A paste into one cannot be read back.
+    let note = page_address("note.html", "");
+    page.act(vec![
+        pressed(&["ctrl", "l"]),
+        text(&note),
+        pressed(&["Return"]),
+    ])
+    .await;
+    page.titled("Waldo note: one, two.").await;
+    page.act(vec![pressed(&["ctrl", "End"]), pressed(&["Left"])])
+        .await;
+    let added = page.send(vec![text("XY")]).await;
+    assert_ne!(
+        added.receipts[0].status,
+        ReceiptStatus::Failed,
+        "{:?}",
+        added.receipts[0]
+    );
+    page.titled("Waldo note: one, twXYo.").await;
 }
 
 /// Works the browser that `browser` starts from its first Act, with the
