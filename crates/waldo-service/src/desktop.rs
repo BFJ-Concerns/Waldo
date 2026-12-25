@@ -633,6 +633,16 @@ impl Desktops {
             .unwrap_or_else(|| unknown_desktop(desktop))
     }
 
+    /// [`Desktops::gone`], for a request that asked for the caller's own
+    /// private desktop and not for this one by name. Sent again, it is given
+    /// a new desktop.
+    fn own_gone(&self, desktop: DesktopId) -> ProtocolError {
+        ProtocolError {
+            retryable: true,
+            ..self.gone(desktop)
+        }
+    }
+
     /// How a desktop ended, where this controller ended it or finds it
     /// stopped.
     fn end_of(&self, desktop: DesktopId) -> Option<ProtocolError> {
@@ -647,21 +657,29 @@ impl Desktops {
 
     /// The answer to a request about `desktop` that failed or was cut short,
     /// saying that the desktop has ended where it has, in place of what its
-    /// end made fail.
+    /// end made fail. `asked` is how the request chose the desktop: one that
+    /// named it is told it is over for good, and one that asked for the
+    /// caller's own to ask again, which gives it a new one.
     ///
     /// A batch the end cut short keeps its receipts and carries the end as
     /// its `completion_error`. Input it had sent is no longer `executed`:
     /// the window it went to closed with what it had not yet taken in, and
     /// nothing can show how much that was.
-    pub(crate) fn tell_of_end(&self, desktop: DesktopId, answer: ServerMessage) -> ServerMessage {
+    pub(crate) fn tell_of_end(
+        &self,
+        desktop: DesktopId,
+        asked: Option<DesktopSelector>,
+        answer: ServerMessage,
+    ) -> ServerMessage {
         let cut_short = match &answer {
             ServerMessage::Error { .. } => true,
             ServerMessage::Acted { result, .. } => result.stop_reason != StopReason::Completed,
             _ => false,
         };
-        let Some(ended) = cut_short.then(|| self.end_of(desktop)).flatten() else {
+        let Some(mut ended) = cut_short.then(|| self.end_of(desktop)).flatten() else {
             return answer;
         };
+        ended.retryable = matches!(asked, None | Some(DesktopSelector::Private {}));
         match answer {
             ServerMessage::Error { request_id, .. } => ServerMessage::Error {
                 request_id,
@@ -746,11 +764,10 @@ impl ServiceState {
     ) -> Result<DesktopUse, ProtocolError> {
         let existing = self.controller.lock().await.private_desktop_of(connection);
         if let Some(id) = existing {
-            return self.desktops.use_desktop(id).ok_or_else(|| ProtocolError {
-                code: ErrorCode::UnknownDesktop,
-                message: format!("your private desktop {id} has ended"),
-                retryable: true,
-            });
+            return self
+                .desktops
+                .use_desktop(id)
+                .ok_or_else(|| self.desktops.own_gone(id));
         }
         self.start_private_desktop(connection).await
     }
@@ -813,7 +830,7 @@ impl ServiceState {
                 "Waldo controller could not end a private desktop ended as it started: {unended}"
             );
         }
-        Err(self.desktops.gone(id))
+        Err(self.desktops.own_gone(id))
     }
 
     /// Ends a private desktop with every application launched in it.

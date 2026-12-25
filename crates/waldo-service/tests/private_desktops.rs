@@ -8,7 +8,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -102,6 +102,25 @@ impl ScreenCapturer for DesktopCapturer {
     }
 }
 
+/// A private desktop's output, whose compositor can be made to die while a
+/// request is reading it.
+struct PrivateOutput {
+    output: OneOutput,
+    record: Arc<PrivateRecord>,
+}
+
+impl SessionInspector for PrivateOutput {
+    fn inspect(&self, include_windows: bool) -> Result<NiriSnapshot, waldo_niri::InspectionError> {
+        if self.record.dies_when_read.load(Ordering::SeqCst) {
+            self.record.stopped.store(true, Ordering::SeqCst);
+            return Err(waldo_niri::InspectionError::NiriReply(
+                "the compositor went away".into(),
+            ));
+        }
+        self.output.inspect(include_windows)
+    }
+}
+
 /// Records the actual batch actions and cleanup calls for one desktop.
 #[derive(Default)]
 struct CountingExecutor {
@@ -180,6 +199,8 @@ struct PrivateRecord {
     executor: Arc<CountingExecutor>,
     launched: Mutex<Vec<u32>>,
     ended: AtomicU64,
+    dies_when_read: AtomicBool,
+    stopped: AtomicBool,
 }
 
 impl HostRecord {
@@ -210,11 +231,15 @@ impl PrivateDesktopHost for FakeHost {
             }),
             launched: Mutex::default(),
             ended: AtomicU64::new(0),
+            dies_when_read: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
         });
-        let backends = backends(
-            &format!("PRIVATE-{}", desktop.number),
-            Arc::clone(&desktop.executor),
-        );
+        let output = format!("PRIVATE-{}", desktop.number);
+        let mut backends = backends(&output, Arc::clone(&desktop.executor));
+        backends.inspector = Arc::new(PrivateOutput {
+            output: OneOutput(output),
+            record: Arc::clone(&desktop),
+        });
         desktops.push(Arc::clone(&desktop));
         Ok(StoodUpDesktop {
             backends,
@@ -226,6 +251,10 @@ impl PrivateDesktopHost for FakeHost {
 struct FakeRunning(Arc<PrivateRecord>);
 
 impl RunningPrivateDesktop for FakeRunning {
+    fn is_running(&mut self) -> bool {
+        !self.0.stopped.load(Ordering::SeqCst)
+    }
+
     fn launch_environment(&self) -> LaunchEnvironment {
         let mut environment = LaunchEnvironment::default();
         environment.set.insert(
@@ -350,6 +379,15 @@ async fn query_reports_live_inspection_and_the_private_desktops_recorded_x11() {
 }
 
 async fn query(client: &mut ControllerClient, desktop: Option<DesktopSelector>) -> QueryResult {
+    try_query(client, desktop)
+        .await
+        .expect("the query was refused")
+}
+
+async fn try_query(
+    client: &mut ControllerClient,
+    desktop: Option<DesktopSelector>,
+) -> Result<QueryResult, ProtocolError> {
     let response = client
         .request(&ClientMessage::Query {
             request_id: RequestId::new(11),
@@ -361,7 +399,8 @@ async fn query(client: &mut ControllerClient, desktop: Option<DesktopSelector>) 
         .await
         .unwrap();
     match response {
-        ServerMessage::Queried { result, .. } => *result,
+        ServerMessage::Queried { result, .. } => Ok(*result),
+        ServerMessage::Error { error, .. } => Err(error),
         other => panic!("unexpected query response: {other:?}"),
     }
 }
@@ -860,6 +899,72 @@ async fn a_batch_whose_desktop_is_closed_under_it_says_the_desktop_ended() {
 
     drop((owner, operator));
     served.stop().await;
+}
+
+/// The request each of these sends is the one that finds the compositor
+/// dying: it had already been given the desktop when that stopped.
+#[tokio::test]
+async fn a_request_caught_as_its_compositor_dies_is_told_whether_to_ask_again() {
+    for observing in [false, true] {
+        for named in [false, true] {
+            for asked in [None, Some(DesktopSelector::Private {})] {
+                let served = Served::start();
+                let mut owner = served.connect().await;
+                let first = query(&mut owner, asked).await.desktop_id;
+                let asked = if named { existing(first) } else { asked };
+                let case = format!("observing: {observing}, asked for {asked:?}");
+                served
+                    .record
+                    .desktop(1)
+                    .dies_when_read
+                    .store(true, Ordering::SeqCst);
+
+                let caught = if observing {
+                    observe(&mut owner, "PRIVATE-1", asked).await.unwrap_err()
+                } else {
+                    try_query(&mut owner, asked).await.unwrap_err()
+                };
+                assert_eq!(caught.code, ErrorCode::UnknownDesktop, "{case}");
+                assert_eq!(caught.retryable, !named, "{case}");
+                assert!(
+                    caught.message.contains(&first.to_string())
+                        && caught.message.contains("stopped running"),
+                    "{case}: {}",
+                    caught.message
+                );
+
+                // Asked again before the desktop is closed, it says the same,
+                // and once closed, only a request that did not name it is
+                // given another.
+                let again = try_query(&mut owner, asked).await.unwrap_err();
+                assert_eq!(again, caught, "{case}");
+                let closed = owner
+                    .request(&ClientMessage::EndDesktop {
+                        request_id: RequestId::new(14),
+                        request: EndDesktopRequest { desktop_id: first },
+                    })
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(closed, ServerMessage::DesktopEnded { .. }),
+                    "{case}: {closed:?}"
+                );
+                match try_query(&mut owner, asked).await {
+                    Ok(replacement) => {
+                        assert!(!named, "{case}");
+                        assert_ne!(replacement.desktop_id, first, "{case}");
+                    }
+                    Err(error) => {
+                        assert!(named, "{case}: {error:?}");
+                        assert_told_closed(&error, first);
+                    }
+                }
+
+                drop(owner);
+                served.stop().await;
+            }
+        }
+    }
 }
 
 fn assert_told_closed(error: &ProtocolError, desktop: DesktopId) {
