@@ -106,7 +106,7 @@ pub enum Command {
     /// See or change what agents may use of yours without asking.
     ///
     /// With nothing after it, says what holds now. An agent asks before it
-    /// looks at or works on your desktop, unless your own request puts the
+    /// looks at or works on your desktop, even where your own request puts the
     /// work there. A yes covers every window open there, signed in to an
     /// account or not. It asks separately before it uses a saved password or
     /// signs in to anything as you.
