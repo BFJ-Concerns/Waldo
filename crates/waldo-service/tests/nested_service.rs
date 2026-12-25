@@ -535,7 +535,7 @@ fn test_probe(root: &TestDirectory, name: &'static str) -> Probe {
         colour: [22, 44, 66],
         key: "a",
         position: LogicalPoint { x: 0.0, y: 0.0 },
-        log: root.0.join("window"),
+        log: root.record("window"),
     }
 }
 
@@ -761,7 +761,7 @@ async fn a_held_pointer_moves_and_is_released_in_the_application() {
     let desktop = query(&mut idle_driver, None).await;
     let idle_probe = Probe {
         position: point(700.0),
-        log: root.0.join("idle-window"),
+        log: root.record("idle-window"),
         ..test_probe(&root, "Waldo probe idle pointer")
     };
     let _idle_app = idle_probe.launch(&ambient, &idle_socket, &desktop, "wayland");
@@ -821,7 +821,7 @@ async fn paste_keeps_serving_after_a_clipboard_watcher_reads_it() {
     let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
 
     for blocked in [false, true] {
-        let log = root.0.join(if blocked { "blocked" } else { "allowed" });
+        let log = root.record(if blocked { "blocked" } else { "allowed" });
         if blocked {
             fs::write(log.with_extension("block"), "").unwrap();
         }
@@ -2857,7 +2857,7 @@ async fn real_backends_address_three_nested_desktops_independently() {
         colour,
         key,
         position: LogicalPoint { x, y },
-        log: root.0.join(key),
+        log: root.record(key),
     });
     let mut ambient_command = outside.program(&ambient, "ambient");
     ambient_command.stdin(Stdio::piped());
@@ -3198,7 +3198,7 @@ async fn an_x11_window_takes_its_accessibility_tree_from_the_process_its_x_serve
     // decoy holds other accessible content, so the tree read shows which
     // process was named.
     let decoy = Probe {
-        log: root.0.join("decoy"),
+        log: root.record("decoy"),
         ..test_probe(&root, "Waldo probe X11 decoy")
     };
     let mut decoy_app = decoy.launch(&ambient, &socket, &desktop, "x11");
