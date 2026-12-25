@@ -577,8 +577,13 @@ impl Sent {
                 }
             };
         Ok(match self.input {
-            Input::Text(typed) if self.holds_typed(from, to, typed) => Effect::Whole,
-            Input::Text(typed) if from != to => {
+            // What the input before it may still do is no sign of the typing
+            // either: that would leave the rest of it to pass for the effect
+            // of the input after the typing.
+            Input::Text(typed) if own_change && self.holds_typed(from, to, typed) => Effect::Whole,
+            Input::Text(typed)
+                if own_change || from != to && matches!(self.owed, Owed::Characters(_)) =>
+            {
                 let owed = match self.owed {
                     Owed::Characters(owed) => owed,
                     Owed::Nothing | Owed::Caret | Owed::Selection | Owed::CaretAndSelection => 0,
@@ -1028,8 +1033,19 @@ mod tests {
         let placed = vec![field("name", 5), caret.clone()];
         refused(None, &clicked, then(placed, &[selected()]));
         // Neither the click nor the keys have shown anything.
-        let late = [caret, selected()];
+        let late = [caret.clone(), selected()];
         refused(Some("name"), &clicked, then(unmoved(), &late));
+
+        // Text typed after them shows nothing either, and the caret that the
+        // click then places is not taken for the first of it.
+        let typed = [
+            &[click(), chord(&ALL)],
+            &[text("alice"), chord(&["tab"]), text("secret")][..],
+        ]
+        .concat();
+        let mut sight = Shows::new(then([unmoved(), vec![caret; 40]].concat(), &[selected()]));
+        sight.under = Some("name");
+        assert_eq!(run(&sight, &typed).unwrap_err(), (4, ErrorCode::WaitFailed));
     }
 
     fn address_bar(characters: i32, selected: i32) -> FocusView {

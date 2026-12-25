@@ -1034,8 +1034,9 @@ leaves the focus where it is. It changes nothing in an empty field, or in one
 that Tab has just selected whole, and text follows at once in both. After a
 click, the selection it makes also shows that the click left the focus in the
 field, so clicking a field that holds text, `ctrl+a` and the new text replace
-what it holds in any window. In an empty field no selection is made, so there
-the click has to be one that text may follow by itself.
+what it holds in any window. Where no selection is seen to be made, as in an
+empty field or one that was selected whole already, the click has to be one
+that text may follow by itself.
 
 The third is `ctrl+l` or `alt+d` in Chromium or Firefox while the address bar,
 or another text field of the browser's own, already has the focus, as the
