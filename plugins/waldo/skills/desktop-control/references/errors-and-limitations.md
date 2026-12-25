@@ -122,7 +122,7 @@ request is right.
   the application had accepted the request, as with an element given focus
   that does not report itself focused, or a field set to text it does not
   show. From a text action's `accessibility` route the code also comes
-  where the field did not answer the entry within a second, or answered
+  where the field did not answer the entry within two seconds, or answered
   it with an error, and so may not have taken it. The receipt is
   `indeterminate`: look at the element before sending anything again. In a
   `completion_error`
@@ -151,15 +151,13 @@ and each receipt says what became of its own action:
 - **An action the Stop caught before Waldo sent anything** is `failed` with
   the code `cancelled`.
 - **An action the Stop caught after something was sent** is
-  `indeterminate`, with the code `cancelled` in all but three cases. A
+  `indeterminate`, with the code `cancelled` in all but two cases. A
   paste refused for another reason once its text was on offer keeps that
   refusal's code, and is `indeterminate` because the Stop kept the
   clipboard from being put back, though no chord was sent:
   `references/clipboard-paste.md` covers it. A `set_text` stopped just as
   a read of the field was answered has `verification_failed`, as
-  `references/text-entry.md` says. And text already sent by the
-  `accessibility` route is not interrupted, as *An application that has
-  stopped answering* says.
+  `references/text-entry.md` says.
 - **The actions after it** are `not_executed`. A Stop that arrives between
   two actions leaves the rest `not_executed` and no receipt `failed` or
   `indeterminate`.
@@ -261,13 +259,10 @@ lease. The batch's receipts are as *A batch cut short while it ran* gives
 them: the interrupted action is `failed` where the request to act had not
 been sent and `indeterminate` where it had, with the code `cancelled`.
 
-One entry is not given up. Text that a text action's `accessibility` route has
-already sent to the field is waited for without a look at the Stop: up to a
-second for the field to take it, and up to another for the field to show it.
-The Stop returns after that, and the action's receipt is the one the entry
-earned: `executed` where the field showed the text, `failed` with
-`unsupported_capability` where the field refused it and was left as it was,
-and otherwise `indeterminate` with `verification_failed`.
+Text that a text action's `accessibility` route has already sent to the field is
+given up in the same way until the field is seen to show it. The text may then
+be in the field, a selection it was to replace may be gone without it, and the
+caret may not be after it.
 
 Waldo does not end an application that has stopped answering, and a window
 `close` only asks it to close. One you launched is yours to shut down by

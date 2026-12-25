@@ -1,0 +1,16 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Waldo note</title>
+<!-- Rich text of two paragraphs, which has the focus. The title says what
+     each holds, and ends in a full stop, for a test to read without the
+     accessibility tree. -->
+<div contenteditable aria-label="Note"><p>one</p><p>two</p></div>
+<script>
+const note = document.querySelector("div");
+const tell = () => {
+  document.title = `Waldo note: ${note.innerText.split(/\n+/).join(", ")}.`;
+};
+note.addEventListener("input", tell);
+note.focus();
+tell();
+</script>

@@ -60,6 +60,8 @@ pub enum Answer {
     Unchanged,
     /// Never answered, as by an application stopped by SIGSTOP.
     Never,
+    /// Never answered, though a call to change the field changes it.
+    Unanswered,
     /// Answered with an error, having changed nothing.
     Error,
 }
@@ -279,7 +281,7 @@ async fn reply(
     let (answer, field) = {
         let mut field = shared.field.lock().unwrap();
         let answer = (shared.script)(&call, &mut field);
-        if matches!(answer, Answer::AsUsual) {
+        if matches!(answer, Answer::AsUsual | Answer::Unanswered) {
             edit(&mut field, member, &body)?;
         }
         (answer, field.clone())
@@ -288,7 +290,7 @@ async fn reply(
     calls.lock().unwrap().push(call.clone());
     received.notify_all();
     match answer {
-        Answer::Never => return Ok(()),
+        Answer::Never | Answer::Unanswered => return Ok(()),
         Answer::Error => {
             return connection
                 .reply_dbus_error(&header, fdo::Error::Failed("scripted failure".into()))
