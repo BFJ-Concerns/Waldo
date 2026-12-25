@@ -2049,12 +2049,7 @@ mod tests {
 
     #[test]
     fn stop_interrupts_an_unanswered_ownership_probe() {
-        let mut controller = waldo_controller::Controller::new(Duration::from_secs(30));
-        let connection = controller.connect();
-        let authority = controller
-            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
-            .unwrap();
-        let cancellation = authority.cancellation();
+        let cancellation = &waldo_controller::test_batch::token();
         let (probe, probes) = super::channel();
         let publication = super::Publication {
             failure: Arc::default(),
@@ -2366,13 +2361,7 @@ mod tests {
     /// can end a transfer whose owner sends nothing.
     #[test]
     fn a_stop_ends_the_wait_for_an_owner_that_sends_nothing() {
-        let mut controller = waldo_controller::Controller::new(Duration::from_secs(30));
-        let connection = controller.connect();
-        let cancellation = controller
-            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
-            .unwrap()
-            .cancellation()
-            .clone();
+        let cancellation = waldo_controller::test_batch::token();
         let (reader, owner) = std::os::unix::net::UnixStream::pair().unwrap();
         thread::scope(|scope| {
             let (finished, transfer) = super::sync_channel(1);
@@ -2449,12 +2438,7 @@ mod tests {
         let executor = crate::ClipboardExecutor::initialise(desktop.endpoints()).unwrap();
         let earlier = vec![("text/plain".to_owned(), b"before the paste".to_vec())];
         let _earlier_owner = super::publish(&executor.seat, earlier.clone()).unwrap();
-        let mut controller = waldo_controller::Controller::new(Duration::from_secs(30));
-        let connection = controller.connect();
-        let authority = controller
-            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
-            .unwrap();
-        let cancellation = authority.cancellation();
+        let cancellation = &waldo_controller::test_batch::token();
         let mut paste = executor.snapshot_for_paste(cancellation).unwrap();
         executor
             .offer_paste_text(&"a".repeat(2 * 1024 * 1024), &mut paste, cancellation)

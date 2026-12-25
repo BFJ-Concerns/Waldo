@@ -870,7 +870,6 @@ mod text_limit_tests {
 
 #[cfg(test)]
 mod preparation_tests {
-    use std::time::Duration;
 
     use waldo_protocol::{Action, ErrorCode, InputState, TextRoutePreference};
 
@@ -903,12 +902,7 @@ mod preparation_tests {
             ),
         ] {
             for stop_at in 1..=items {
-                let mut controller = waldo_controller::Controller::new(Duration::from_secs(30));
-                let connection = controller.connect();
-                let authority = controller
-                    .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
-                    .unwrap();
-                let stop = authority.cancellation();
+                let stop = &waldo_controller::test_batch::token();
                 let mut checked = 0;
                 let refused = KeyboardState::prepare(&action, table, || {
                     checked += 1;
@@ -939,7 +933,7 @@ mod recorded_dispatch_tests {
     };
 
     use waldo_action::{ActionExecutionFailure, ActionExecutor};
-    use waldo_controller::{Controller, ExecutionToken};
+    use waldo_controller::test_batch::token;
     use waldo_protocol::{Action, ErrorCode, InputState, ProtocolError, TextRoutePreference};
 
     use crate::scripted::{NO_KEYMAP, ScriptedKeyboard, SentInput, XKB_V1};
@@ -954,15 +948,6 @@ mod recorded_dispatch_tests {
             .collect()
     }
 
-    fn token(controller: &mut Controller) -> ExecutionToken {
-        let connection = controller.connect();
-        controller
-            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
-            .unwrap()
-            .cancellation()
-            .clone()
-    }
-
     fn chord() -> Action {
         Action::KeyChord {
             keys: vec!["ctrl".into(), "a".into()],
@@ -973,11 +958,7 @@ mod recorded_dispatch_tests {
     fn an_action_through_the_entry_point_reaches_the_compositor() {
         let keyboard = ScriptedKeyboard::start("us");
         let (ctrl, a) = (keyboard.keycode("ctrl"), keyboard.keycode("a"));
-        let mut controller = Controller::new(Duration::from_secs(30));
-        keyboard
-            .executor()
-            .execute(&chord(), &token(&mut controller))
-            .unwrap();
+        keyboard.executor().execute(&chord(), &token()).unwrap();
         assert_eq!(
             keys(&keyboard.finish()),
             vec![(ctrl, true), (a, true), (a, false), (ctrl, false)]
@@ -1009,11 +990,7 @@ mod recorded_dispatch_tests {
             text: "AAB".into(),
             route: TextRoutePreference::VirtualKeyboard,
         };
-        let mut controller = Controller::new(Duration::from_secs(30));
-        keyboard
-            .executor()
-            .execute(&text, &token(&mut controller))
-            .unwrap();
+        keyboard.executor().execute(&text, &token()).unwrap();
         let shift_mask = 1
             << xkbcommon::xkb::Keymap::new_from_names(
                 &xkbcommon::xkb::Context::new(xkbcommon::xkb::CONTEXT_NO_ENVIRONMENT_NAMES),
@@ -1051,8 +1028,7 @@ mod recorded_dispatch_tests {
             keyboard.keycode("b"),
         );
         let executor = keyboard.executor();
-        let mut controller = Controller::new(Duration::from_secs(30));
-        let stop = token(&mut controller);
+        let stop = token();
         executor
             .with_state(|state| {
                 let stop = stop.clone();
@@ -1111,8 +1087,7 @@ mod recorded_dispatch_tests {
             route: TextRoutePreference::VirtualKeyboard,
         };
         let executor = keyboard.executor();
-        let mut controller = Controller::new(Duration::from_secs(30));
-        let stop = token(&mut controller);
+        let stop = token();
         let checks = Cell::new(0);
         let refusal = executor
             .execute_after_refresh(
@@ -1162,8 +1137,7 @@ mod recorded_dispatch_tests {
         );
         // Set-up read the layout once.
         layout_reads.store(0, Ordering::Relaxed);
-        let mut controller = Controller::new(Duration::from_secs(30));
-        let stop = token(&mut controller);
+        let stop = token();
         let checks = Cell::new(0);
         let refusal = keyboard
             .executor()
@@ -1199,12 +1173,11 @@ mod recorded_dispatch_tests {
         let mut keyboard = ScriptedKeyboard::start("us");
         let executor = keyboard.executor();
         let report_keymap = RefCell::new(|| keyboard.report_keymap(XKB_V1, "invalid keymap"));
-        let mut controller = Controller::new(Duration::from_secs(30));
         let checked = Cell::new(false);
         let refusal = executor
             .execute_after_refresh(
                 &chord(),
-                &token(&mut controller),
+                &token(),
                 || Ok(()),
                 || {
                     assert!(
@@ -1239,8 +1212,7 @@ mod recorded_dispatch_tests {
             route: TextRoutePreference::VirtualKeyboard,
         };
         let executor = keyboard.executor();
-        let mut controller = Controller::new(Duration::from_secs(30));
-        let stop = token(&mut controller);
+        let stop = token();
         let report_keymap = RefCell::new(|| keyboard.report_keymap(XKB_V1, &replacement));
         let refusal = executor
             .execute_after_refresh(
@@ -1333,14 +1305,13 @@ mod recorded_dispatch_tests {
     #[test]
     fn refusal_at_the_second_target_check_prevents_confirmation_and_input() {
         let keyboard = ScriptedKeyboard::start("us");
-        let mut controller = Controller::new(Duration::from_secs(30));
         let failure = ProtocolError::focus_changed("the target moved during refresh");
         let checked = Cell::new(false);
         let refusal = keyboard
             .executor()
             .execute_after_refresh(
                 &chord(),
-                &token(&mut controller),
+                &token(),
                 || Ok(()),
                 || {
                     if checked.replace(true) {
@@ -1361,13 +1332,12 @@ mod recorded_dispatch_tests {
     #[test]
     fn a_final_confirmation_refusal_sends_no_input() {
         let keyboard = ScriptedKeyboard::start("us");
-        let mut controller = Controller::new(Duration::from_secs(30));
         let failure = ProtocolError::focus_changed("the final check refused dispatch");
         let refusal = keyboard
             .executor()
             .execute_after_refresh(
                 &chord(),
-                &token(&mut controller),
+                &token(),
                 || Ok(()),
                 || Ok(()),
                 || Err(ActionExecutionFailure::not_executed(failure.clone())),
@@ -1383,14 +1353,13 @@ mod recorded_dispatch_tests {
             let keyboard = ScriptedKeyboard::start("us");
             let shift = keyboard.keycode("shift");
             let executor = keyboard.executor();
-            let mut controller = Controller::new(Duration::from_secs(30));
             executor
                 .execute(
                     &Action::Key {
                         key: "shift".into(),
                         state: InputState::Pressed,
                     },
-                    &token(&mut controller),
+                    &token(),
                 )
                 .unwrap();
             if !answers {
@@ -1455,8 +1424,7 @@ mod recorded_dispatch_tests {
                 Ok(())
             })
             .unwrap();
-        let mut controller = Controller::new(Duration::from_secs(30));
-        let stop = token(&mut controller);
+        let stop = token();
         let (queued, burst_queued) = mpsc::channel();
         let reads = keyboard.reading_switch();
         // The first burst is seven letters.
@@ -1486,11 +1454,10 @@ mod recorded_dispatch_tests {
     #[test]
     fn long_text_goes_out_no_faster_than_its_pace() {
         let keyboard = ScriptedKeyboard::start("us");
-        let mut controller = Controller::new(Duration::from_secs(30));
         let began = Instant::now();
         keyboard
             .executor()
-            .execute(&typed(&"a".repeat(800)), &token(&mut controller))
+            .execute(&typed(&"a".repeat(800)), &token())
             .unwrap();
         // The layout is announced in the first burst, so there are 101.
         assert!(began.elapsed() >= crate::wayland::BURST_INTERVAL * 100);
@@ -1503,11 +1470,10 @@ mod recorded_dispatch_tests {
         // before the first, so 7 fit the first burst and 8 the others.
         for (moves_at, sent, doubtful) in [(1, 7, 7), (17, 23, 8), (200, 200, 1)] {
             let keyboard = ScriptedKeyboard::start("us");
-            let mut controller = Controller::new(Duration::from_secs(30));
             once_queued(&keyboard, moves_at * 2, keyboard.focus_switch());
             let failure = keyboard
                 .executor()
-                .execute(&typed(&"a".repeat(200)), &token(&mut controller))
+                .execute(&typed(&"a".repeat(200)), &token())
                 .unwrap_err();
             let ActionExecutionFailure::Indeterminate { error, .. } = failure else {
                 panic!("part of the text was sent: {failure:?}");
@@ -1530,7 +1496,6 @@ mod recorded_dispatch_tests {
     #[test]
     fn a_focus_that_went_and_came_back_within_a_burst_still_stops_the_text() {
         let keyboard = ScriptedKeyboard::start("us");
-        let mut controller = Controller::new(Duration::from_secs(30));
         let move_focus = keyboard.focus_switch();
         once_queued(&keyboard, 2, move || {
             move_focus();
@@ -1538,7 +1503,7 @@ mod recorded_dispatch_tests {
         });
         let failure = keyboard
             .executor()
-            .execute(&typed(&"a".repeat(200)), &token(&mut controller))
+            .execute(&typed(&"a".repeat(200)), &token())
             .unwrap_err();
         assert_eq!(failure.error().code, ErrorCode::FocusChanged);
         assert!(
@@ -1561,8 +1526,7 @@ mod recorded_dispatch_tests {
             sent
         };
         let executor = keyboard.executor();
-        let mut controller = Controller::new(Duration::from_secs(30));
-        let stop = token(&mut controller);
+        let stop = token();
         let hold = Action::Key {
             key: "b".into(),
             state: InputState::Pressed,
@@ -1587,11 +1551,10 @@ mod recorded_dispatch_tests {
     #[test]
     fn a_focus_that_moved_while_the_compositor_was_busy_gets_no_more_text() {
         let keyboard = ScriptedKeyboard::start("us");
-        let mut controller = Controller::new(Duration::from_secs(30));
         once_queued(&keyboard, 14, keyboard.busy_switch());
         let failure = keyboard
             .executor()
-            .execute(&typed(&"a".repeat(200)), &token(&mut controller))
+            .execute(&typed(&"a".repeat(200)), &token())
             .unwrap_err();
         assert_eq!(failure.error().code, ErrorCode::FocusChanged);
         assert_eq!(keys(&keyboard.finish()).len(), 14);
@@ -1600,8 +1563,7 @@ mod recorded_dispatch_tests {
     #[test]
     fn text_whose_window_loses_the_focus_as_it_is_checked_is_not_typed() {
         let keyboard = ScriptedKeyboard::start("us");
-        let mut controller = Controller::new(Duration::from_secs(30));
-        let stop = token(&mut controller);
+        let stop = token();
         let move_focus = keyboard.focus_switch();
         let refused = keyboard
             .executor()
@@ -1643,8 +1605,7 @@ mod recorded_dispatch_tests {
                     })
                     .unwrap();
             };
-            let mut controller = Controller::new(Duration::from_secs(30));
-            let stop = token(&mut controller);
+            let stop = token();
             keyboard.stop_answering();
             set_timeout(Duration::from_millis(50));
             executor.execute(&typed("text"), &stop).unwrap_err();
@@ -1660,19 +1621,15 @@ mod recorded_dispatch_tests {
         // The announcement goes out ahead of a fresh keyboard's first key.
         for text in ["", "\n"] {
             let keyboard = ScriptedKeyboard::start("us(intl)");
-            let mut controller = Controller::new(Duration::from_secs(30));
             keyboard.move_focus_on_modifiers();
-            let done = keyboard
-                .executor()
-                .execute(&typed(text), &token(&mut controller));
+            let done = keyboard.executor().execute(&typed(text), &token());
             assert!(done.is_ok(), "{text:?}: {done:?}");
         }
         let keyboard = ScriptedKeyboard::start("us(intl)");
-        let mut controller = Controller::new(Duration::from_secs(30));
         keyboard.move_focus_on_modifiers();
         let failure = keyboard
             .executor()
-            .execute(&typed("Êa"), &token(&mut controller))
+            .execute(&typed("Êa"), &token())
             .unwrap_err();
         assert!(
             matches!(
@@ -1687,11 +1644,10 @@ mod recorded_dispatch_tests {
     #[test]
     fn a_line_break_that_changes_its_own_window_leaves_the_text_executed() {
         let keyboard = ScriptedKeyboard::start("us");
-        let mut controller = Controller::new(Duration::from_secs(30));
         once_queued(&keyboard, 13, keyboard.focus_switch());
         keyboard
             .executor()
-            .execute(&typed("a line\n"), &token(&mut controller))
+            .execute(&typed("a line\n"), &token())
             .unwrap();
         let enter = keyboard.keycode("Return");
         let sent = keys(&keyboard.finish());
@@ -1703,8 +1659,7 @@ mod recorded_dispatch_tests {
     fn no_key_is_down_while_a_compositor_that_has_fallen_behind_is_waited_for() {
         for text in ["a", "A", "aB", "ê"] {
             let keyboard = ScriptedKeyboard::start("us(intl)");
-            let mut controller = Controller::new(Duration::from_secs(30));
-            let stop = token(&mut controller);
+            let stop = token();
             once_queued(&keyboard, 1, keyboard.answering_switch());
             std::thread::scope(|scope| {
                 let executor = keyboard.executor();
@@ -1731,8 +1686,7 @@ mod recorded_dispatch_tests {
     #[test]
     fn a_stop_ends_the_wait_for_a_compositor_that_has_fallen_behind() {
         let keyboard = ScriptedKeyboard::start("us");
-        let mut controller = Controller::new(Duration::from_secs(30));
-        let stop = token(&mut controller);
+        let stop = token();
         // The first burst of lower-case letters is seven of them.
         let (queued, burst_queued) = mpsc::channel();
         let reads = keyboard.reading_switch();
@@ -1782,9 +1736,8 @@ mod recorded_dispatch_tests {
                 Ok(())
             })
             .unwrap();
-        let mut controller = Controller::new(Duration::from_secs(30));
         let failure = executor
-            .execute(&typed(&"a".repeat(1_000)), &token(&mut controller))
+            .execute(&typed(&"a".repeat(1_000)), &token())
             .unwrap_err();
         let ActionExecutionFailure::Indeterminate { error, .. } = failure else {
             panic!("part of the text was sent: {failure:?}");
@@ -1813,10 +1766,7 @@ mod recorded_dispatch_tests {
             })
             .unwrap();
         keyboard.stop_answering();
-        let mut controller = Controller::new(Duration::from_secs(30));
-        let refused = executor
-            .execute(&typed("text"), &token(&mut controller))
-            .unwrap_err();
+        let refused = executor.execute(&typed("text"), &token()).unwrap_err();
         assert!(
             matches!(
                 &refused,
@@ -1834,8 +1784,7 @@ mod recorded_dispatch_tests {
         for answers in [true, false] {
             let keyboard = ScriptedKeyboard::start("us");
             let a = keyboard.keycode("a");
-            let mut controller = Controller::new(Duration::from_secs(30));
-            let stop = token(&mut controller);
+            let stop = token();
             once_queued(&keyboard, 2, {
                 let stop = stop.clone();
                 let stop_answering = keyboard.answering_switch();
@@ -1858,8 +1807,7 @@ mod recorded_dispatch_tests {
     #[test]
     fn a_stop_after_the_last_check_sends_none_of_the_actions_keys() {
         let keyboard = ScriptedKeyboard::start("us");
-        let mut controller = Controller::new(Duration::from_secs(30));
-        let stop = token(&mut controller);
+        let stop = token();
         let refused = keyboard
             .executor()
             .execute_after_refresh(
@@ -1892,8 +1840,7 @@ mod recorded_dispatch_tests {
             keyboard.keycode("a"),
         );
         let executor = keyboard.executor();
-        let mut controller = Controller::new(Duration::from_secs(30));
-        let stop = token(&mut controller);
+        let stop = token();
         executor
             .execute(
                 &Action::Key {
@@ -1956,7 +1903,6 @@ mod recorded_dispatch_tests {
 #[cfg(test)]
 mod release_tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn dispatch_stops_queuing_at_the_first_cancellation_checkpoint() {
@@ -1970,12 +1916,7 @@ mod release_tests {
         };
         let transitions = [pressed, released];
         for stop_after in 0..=transitions.len() {
-            let mut controller = waldo_controller::Controller::new(Duration::from_secs(30));
-            let connection = controller.connect();
-            let authority = controller
-                .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
-                .unwrap();
-            let token = authority.cancellation();
+            let token = &waldo_controller::test_batch::token();
             if stop_after == 0 {
                 token.cancel();
             }
@@ -2011,16 +1952,12 @@ mod release_tests {
             }),
         )
         .unwrap();
-        let mut controller = waldo_controller::Controller::new(Duration::from_secs(30));
-        let connection = controller.connect();
-        let authority = controller
-            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
-            .unwrap();
+        let token = waldo_controller::test_batch::token();
         let action = Action::Key {
             key: "shift".into(),
             state: InputState::Pressed,
         };
-        let cancellation = authority.cancellation();
+        let cancellation = &token;
         let fail = ProtocolError::focus_changed("the final check refused dispatch");
         let refused = executor
             .execute_after_refresh(
@@ -2089,11 +2026,10 @@ mod release_tests {
             }),
         )
         .unwrap();
-        let mut controller = waldo_controller::Controller::new(Duration::from_secs(30));
-        let connection = controller.connect();
-        let authority = controller
-            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
-            .unwrap();
+        let mut controller = waldo_controller::test_batch::controller();
+        let live = controller.live_desktop();
+        let authority = waldo_controller::test_batch::begin(&mut controller, live);
+        let connection = authority.session().owner();
         executor
             .execute(
                 &Action::Key {
@@ -2123,11 +2059,7 @@ mod release_tests {
                             ..
                         }
                     ) {
-                        cleanup = Some(
-                            controller
-                                .begin_session_cleanup(controller.live_desktop(), connection)
-                                .unwrap(),
-                        );
+                        cleanup = Some(controller.begin_session_cleanup(live, connection).unwrap());
                     }
                 })
             })

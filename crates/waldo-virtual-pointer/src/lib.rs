@@ -978,7 +978,6 @@ mod tests {
         registry: u32,
         answering: Arc<AtomicBool>,
         recorder: std::thread::JoinHandle<Vec<Request>>,
-        controller: waldo_controller::Controller,
         token: super::ExecutionToken,
     }
 
@@ -1013,13 +1012,6 @@ mod tests {
                 Instant::now() + Duration::from_secs(30),
             )
             .unwrap();
-            let mut controller = waldo_controller::Controller::new(Duration::from_secs(30));
-            let owner = controller.connect();
-            let token = controller
-                .begin_execution(controller.live_desktop(), owner, Duration::ZERO)
-                .unwrap()
-                .cancellation()
-                .clone();
             let pointer = Self {
                 // Nothing listens here, so a new device cannot be opened.
                 executor: super::VirtualPointerExecutor {
@@ -1034,8 +1026,7 @@ mod tests {
                 registry: registry_rx.recv().unwrap(),
                 answering,
                 recorder,
-                controller,
-                token,
+                token: waldo_controller::test_batch::token(),
             };
             pointer
                 .dispatch(PreparedAction::MoveAbsolute(point_on("WL-1", 10)))
@@ -1059,7 +1050,7 @@ mod tests {
 
         /// The motions and buttons the pointer sent before it closed.
         fn finish(self) -> Vec<Sent> {
-            drop((self.executor, self.compositor, self.controller));
+            drop((self.executor, self.compositor));
             self.recorder
                 .join()
                 .unwrap()
@@ -1259,11 +1250,7 @@ mod tests {
         pointer
             .held_buttons
             .insert(button_code(PointerButton::Primary));
-        let mut controller = waldo_controller::Controller::new(Duration::from_secs(30));
-        let owner = controller.connect();
-        let authority = controller
-            .begin_execution(controller.live_desktop(), owner, Duration::ZERO)
-            .unwrap();
+        let token = waldo_controller::test_batch::token();
         // A move checks the outputs before it is sent, and that check
         // gives up at the Wayland deadline rather than wait on with the
         // button held.
@@ -1273,7 +1260,7 @@ mod tests {
                 &waldo_protocol::Action::PointerMoveRelative {
                     delta: waldo_protocol::LogicalDelta { x: 1.0, y: 0.0 },
                 },
-                authority.cancellation(),
+                &token,
             )
             .unwrap_err();
         drop(finished);

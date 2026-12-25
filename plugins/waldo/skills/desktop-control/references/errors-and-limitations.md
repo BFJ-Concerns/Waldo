@@ -52,10 +52,11 @@ request is right.
 - `unsupported_capability`: the desktop, the source or the route cannot do
   what was asked. Where the cause is the desktop's or a backend's, a
   limitation in Query gives the same reason; where it is the request's own
-  input, as a character the active keyboard layout cannot type, no
-  limitation does, and the message is the only source. Sending it again
-  cannot help: use another route, or tell the operator. A drag from one
-  output to another is refused this way. Typed text refused over a key an
+  input, as a character the active keyboard layout cannot type, no limitation
+  does, and the message is the only source. Use another route, or tell the
+  operator. Sending it again can help only where `retryable` is true, as when
+  a text action's `accessibility` route found no field with focus. A drag from
+  one output to another is refused this way. Typed text refused over a key an
   earlier action holds is mended by releasing the key, as
   `references/text-entry.md` sets out.
 - `focus_changed`, `geometry_changed`, `target_lost`: the desktop is no
@@ -83,21 +84,12 @@ request is right.
   Where the Observe answers `unknown_desktop`, `SKILL.md` says what that
   means under *Naming the desktop*.
 - `stale_accessibility_target`: an element handle no longer resolves to the
-  element it was issued for, or names an element of a window that neither had
-  focus in the observation your batch cites nor, for any operation but
-  `focus`, was named in its `accessibility_window`. In the latter
-  case the message names the element's window and nothing is sent. Observe
-  again with `include_accessibility` true and that window in
-  `accessibility_window`, without focusing it, and take the element's handle
-  from that observation. Only the `focus` operation needs the window focused
-  before you observe. A `select` answers with the same code where the child at
-  the element's current index in its current parent is no longer the
-  element. A `select` whose element has no parent, or gives no index in
-  its parent, or whose parent offers no selection, is refused
-  `unsupported_capability` instead, which a fresh handle cannot change: use
-  the pointer or keyboard.
-  From a text action the code means something else, which
-  `references/text-entry.md` gives.
+  element it was issued for, or the batch cites an observation that does not
+  ground an action on that element's window. Take a fresh handle, as
+  `references/accessibility-elements.md` says under *Which handles an action
+  takes*. From a `select` the code can also mean that the list has changed
+  (*Choosing an option* there), and from a text action it means something else,
+  which `references/text-entry.md` gives.
 - `lease_held`: another connection is driving the desktop, a lease on it is
   still being released, or another connection's batch is still running
   there; your own batch still running on any desktop is refused the same
@@ -193,10 +185,20 @@ before you go on. It has an entry for each Act cancelled while it ran:
   while it ran* gives them.
 - **`error`**, in place of receipts, is what the Act was refused with, and
   *Where an error stands* says whether anything ran.
+- **`completion_error`** reads as on an Act's own result (*Where an error
+  stands*). Its code `unknown_desktop` is where you learn that the private
+  desktop ended while the Act ran.
+- **`previous_lease_limitation`** reads as on an Act's own result
+  (*Limitations*).
 - **`cleanup_limitation`** is something Waldo could not put back: tell the
   operator what it says.
 
 An Act cancelled while it still waited its turn ran nothing and has no entry.
+
+`cancelled_stops`, on the next result in the same way, is for a Stop whose
+call was cancelled. The Stop took effect all the same, unless the entry's
+`message` says that Waldo could not confirm it, and `cleanup_limitation` says
+what was not put back: tell the operator.
 
 Then Observe, and plan from what the desktop shows now: the operator may have
 changed it since. Input that may have gone in is not sent again on a guess.
@@ -254,12 +256,13 @@ lease. The batch's receipts are as *A batch cut short while it ran* gives
 them: the interrupted action is `failed` where the request to act had not
 been sent and `indeterminate` where it had, with the code `cancelled`.
 
-One entry is not given up. Text that a text action's `accessibility` route
-has already sent to the field is waited for without a look at the Stop: up
-to a second for the field to take it, and up to another for the field to
-show it. The Stop returns after that, and the action's receipt is the one
-the entry earned, `executed` where the field showed the text and
-`indeterminate` with `verification_failed` where it did not.
+One entry is not given up. Text that a text action's `accessibility` route has
+already sent to the field is waited for without a look at the Stop: up to a
+second for the field to take it, and up to another for the field to show it.
+The Stop returns after that, and the action's receipt is the one the entry
+earned: `executed` where the field showed the text, `failed` with
+`unsupported_capability` where the field refused it and was left as it was,
+and otherwise `indeterminate` with `verification_failed`.
 
 Waldo does not end an application that has stopped answering, and a window
 `close` only asks it to close. One you launched is yours to shut down by
@@ -287,13 +290,14 @@ not put back. Read the one that applies instead of inferring the cause.
   it says. After a Stop that interrupted a paste,
   `references/clipboard-paste.md` says what Waldo did with the clipboard
   and what the limitation leaves unconfirmed.
-- **`previous_lease_limitation` on an Act's result.** An earlier driving
-  lease on this desktop, another agent's or one of your own, sat idle too
-  long, lost its connection or was stopped by a client that had gone before
-  the answer, and Waldo could not undo everything it had
-  left. This batch did not fail for it: its receipts and outcome stand, so
-  send nothing again on that account. Tell the operator what it says.
-  Waldo says it once, and has otherwise only written it to its service log.
+- **`previous_lease_limitation` on an Act's result.** An earlier driving lease
+  on this desktop, another agent's or one of your own, lapsed
+  (`references/action-shapes.md`, *When the driving lease ends*), lost its
+  connection or was stopped by a client that had gone before the answer, and
+  Waldo could not undo everything it had left. This batch did not fail for it:
+  its receipts and outcome stand, so send nothing again on that account. Tell
+  the operator what it says. Waldo says it once, and has otherwise only
+  written it to its service log.
   - Where it names a key or pointer button that may still be held, that
     may have changed what this batch did, as a held `ctrl` turns typing
     into shortcuts and a held button turns a movement into a drag. Read

@@ -870,6 +870,10 @@ impl McpServer {
             }
             response = &mut answer => response,
         };
+        let response = match started {
+            Some(_) => response.map(told_to_ask_again),
+            None => response,
+        };
         let end = CallEnd::of(kind, &response);
         let seen = response.as_ref().ok().and_then(|it| controller.seen(it));
         let failed = matches!(response, Ok(ServerMessage::Error { .. }) | Err(_));
@@ -1277,6 +1281,19 @@ fn note_unrestored(report: &mut Value, stop: StopEnd) {
     {
         report["cleanup_limitation"] = json!(limitation);
     }
+}
+
+/// The controller's answer to a request naming the desktop this server had
+/// just stood up for it, as the agent that asked for `private` is to read it.
+/// The controller calls a desktop that ended over for good, since it was
+/// named; the agent named none, and asking again gives it another.
+fn told_to_ask_again(mut answer: ServerMessage) -> ServerMessage {
+    if let ServerMessage::Error { error, .. } = &mut answer
+        && error.code == waldo_protocol::ErrorCode::UnknownDesktop
+    {
+        error.retryable = true;
+    }
+    answer
 }
 
 /// What standard error is told of the end of a private desktop nobody was

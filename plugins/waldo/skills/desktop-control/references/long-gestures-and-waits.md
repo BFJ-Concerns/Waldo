@@ -10,8 +10,8 @@ the point where the one before ended. A drag becomes a button held around
 such paths, because successive `pointer_drag` actions would release the
 button between them. Keep the whole gesture in one batch: a button still
 held when a batch ends is released if the driving lease lapses before the
-next one. The idle interval restarts when a batch ends or Waldo handles a
-request from the holder for that desktop, including Query or Observe.
+next one, which `references/action-shapes.md` covers under *When the driving
+lease ends*.
 
 Those paths carry the movement `pointer_drag` would have made for you, and
 a path moves the pointer only at its points, as
@@ -41,7 +41,7 @@ otherwise a new Observe. Where that observation does not already show what
 you were waiting for, the new batch holds the wait again and what was to
 follow it, and never the actions that came before the wait, which have
 already run. A pointer action that was to follow the wait goes in a later
-batch, as `SKILL.md` says of a coordinate action after a wait, planned from
+batch, as `SKILL.md` says of a pointer action after a wait, planned from
 the observation taken once the wait has held. A `frame_changed` wait keeps the `from` it
 had, the frame the change is measured against, whichever observation the
 new batch cites:

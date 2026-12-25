@@ -39,12 +39,11 @@ A single key held or released on its own is
 `{"type":"key","key":"shift","state":"pressed"}` then
 `{"type":"key","key":"shift","state":"released"}`. Key names are those a
 chord takes. A key left `pressed` stays down through the actions and batches
-that follow, until an action releases it, the driving lease ends, or Waldo
-takes up a keymap the compositor has newly sent, which lets every held key
-up. A chord sent meanwhile presses and releases only its other keys. Release
-the key before a text action: `references/text-entry.md` says, under *A
-receipt that is not `executed`*, which typed text Waldo refuses while a key
-is held, what a paste does with one, and when a new keymap is taken up.
+that follow, until an action releases it, the driving lease ends (*When the
+driving lease ends*) or the keymap changes. A chord sent meanwhile presses and
+releases only its other keys. Release the key before a text action:
+`references/text-entry.md` says, under *Keys an earlier action holds*, what
+text does with a held key, and what a changed keymap does to it.
 
 ## Windows and workspaces
 
@@ -61,29 +60,22 @@ is held, what a paste does with one, and when a new keymap is taken up.
 ## Accessibility
 
 An accessibility action names `"element"`, a handle from an observation
-taken with `include_accessibility` true, and nests its operation. The
-element must be in the window that had focus in the observation the batch
-cites or, for any operation but `focus`, in the window that observation
-named in `accessibility_window`; one from any other window is refused
-before anything is sent. A window named there needs no focus for the four
-operations other than `focus`: `references/accessibility-elements.md` says,
-under *Working in a window without focus*, when to work that way. Invoking
-one of the element's own actions, spelled as its `actions` lists it, is
+taken with `include_accessibility` true, and nests its operation.
+`references/accessibility-elements.md` says which handles an action takes, how
+to read the element list, and when a handle serves better than a pointer
+position. Invoking one of the element's own actions, spelled as its
+`actions` lists it, is
 `{"type":"accessibility","element":"element-9","operation":{"type":"invoke","action":"Click"}}`.
 The other operations are
 `{"type":"accessibility","element":"element-9","operation":{"type":"set_text","text":"Waldo"}}`,
 `{"type":"accessibility","element":"element-9","operation":{"type":"set_value","value":"42"}}`,
 `{"type":"accessibility","element":"element-9","operation":{"type":"focus"}}` and
 `{"type":"accessibility","element":"element-9","operation":{"type":"select"}}`.
-`set_text` sets the whole of a field, and its receipt says whether Waldo
-then saw the field hold the text: `references/text-entry.md` says what each
-receipt means, under *Replacing what a field holds*.
-`select` chooses an option in a browser or an Electron application, and in
-any other in a list, a tree or a set of tabs, but not in a drop-down or a menu.
-`references/accessibility-elements.md` says, under *Choosing an option*, what
-chooses one there and what the receipt of `select` shows. It also says how to
-read the element list, and when a handle serves better than a pointer
-position.
+`set_text` sets the whole of a field: `references/text-entry.md` says what its
+receipts mean, under *Replacing what a field holds*. `select` chooses an
+option, a tab or a row, but not everywhere, and in a browser it is a click:
+read *Choosing an option* in `references/accessibility-elements.md` before you
+send one.
 
 ## Clipboard
 
@@ -125,21 +117,38 @@ position.
   leaves the guard for the next batch to restore or keep. A number other
   than your guard's is refused with `invalid_request`, and the message gives
   the right one; `not_lease_owner` means that the guard on this desktop is
-  another driving session's. A guard still
-  held when the lease ends, as at a Stop, is restored then: Waldo puts its
-  snapshot back over whatever the clipboard holds, without checking whose
-  it is, so contents another program put there since are replaced. Send
-  `clipboard_keep` before the lease ends where they are to stay. What
-  Waldo puts back lasts as long as `references/clipboard-paste.md` says a
-  restored clipboard does. Two things leave a guard unrestored as the
-  lease ends, and the Stop's `cleanup_limitation` says which:
-  - a paste whose own clipboard could not be put back takes the guard with
-    it. Waldo discards the guard's snapshot unrestored, as
-    `references/clipboard-paste.md` says under *When the clipboard is not
-    put back during the paste*;
-  - where Waldo cannot put the guard's snapshot on the clipboard, it
-    discards the snapshot with the guard and leaves the clipboard as it is.
-    The next lease can write to the clipboard and preserve it again.
+  another driving session's. A guard still held when the lease ends (*When the
+  driving lease ends*) is restored then: Waldo puts its snapshot back over
+  whatever the clipboard holds, without checking whose it is, so contents
+  another program put there since are replaced. Send `clipboard_keep` before
+  the lease ends where they are to stay. What Waldo puts back lasts as long as
+  `references/clipboard-paste.md` says a restored clipboard does. Two things
+  leave a guard unrestored as the lease ends, and the Stop's
+  `cleanup_limitation` says which or, after a lapse, the next Act's
+  `previous_lease_limitation`:
+  - a paste whose own clipboard could not be put back can take the guard with
+    it, as `references/clipboard-paste.md` says under *When the clipboard is
+    not put back during the paste*;
+  - where putting the guard's snapshot back fails, Waldo discards the snapshot
+    with the guard. The attempt may already have changed the clipboard, so
+    what it holds then is not confirmed: say so if you tell the operator of
+    it. The next lease can write to the clipboard and preserve it again.
+
+## When the driving lease ends
+
+An Act on a desktop takes its driving lease where you do not hold it. The
+lease ends at a Stop, when the operator interrupts an Act, and when your
+connection or the desktop ends. It also lapses once you have been idle there
+for 30 seconds, unless the operator set another interval. The interval
+restarts when a batch ends and whenever Waldo handles a request of yours for
+that desktop, a Query or an Observe included. A running batch keeps the lease.
+
+As a lease ends, Waldo releases every key and button you hold on that desktop
+and puts back the clipboard a guard saved. After a lapse, no result tells you
+of it where that succeeded. So where you hold a key, a button or a guard from
+one batch to the next, do not go off to other work in between: after a pause
+longer than the interval the key is up, and what you had put on the clipboard
+is gone. Release or restore first, or do it all in one batch.
 
 ## Capture
 

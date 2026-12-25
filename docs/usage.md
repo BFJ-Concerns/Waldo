@@ -233,8 +233,8 @@ the body at `skill://desktop-control/SKILL.md` and each file it names, such as
 `skill://desktop-control/references/action-shapes.md` (`resources/list` and
 `resources/read`, under both revisions), so a client without the plugin can
 read the whole of it.
-[Guidance for driving agents](agent-guidance.md) gives the same facts for a
-reader.
+[Guidance for driving agents](agent-guidance.md) says how to give the skill's
+files to an agent that cannot read a server's resources either.
 
 The server sends the controller one `act` at a time, in the order their
 lines arrive, each after every `stop` that arrived before it. A `stop`

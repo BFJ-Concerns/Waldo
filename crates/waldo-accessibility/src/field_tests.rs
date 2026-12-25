@@ -1,29 +1,15 @@
 //! Text entered into a field whose replies the test decides.
 
-use std::{
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
 };
 
-use waldo_controller::{Controller, ExecutionToken};
+use waldo_controller::test_batch::token;
 use waldo_protocol::ErrorCode;
 
 use super::*;
 use crate::scripted::{Answer, Field, ScriptedBus};
-
-/// The cancellation of a batch that nothing has cancelled yet.
-fn token() -> ExecutionToken {
-    let mut controller = Controller::new(Duration::from_secs(30));
-    let connection = controller.connect();
-    controller
-        .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
-        .unwrap()
-        .cancellation()
-        .clone()
-}
 
 /// The backend on `bus`, with the handle of the field that has focus.
 fn focused_field(bus: &ScriptedBus) -> (AccessibilityBackend, ElementHandle) {

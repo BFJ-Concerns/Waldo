@@ -159,22 +159,25 @@ that whole directory, in two kinds of file:
   noticing, and the file carries the rest.
 
 New guidance goes in a reference file unless every session needs it, and a
-fact is stated in one file only. A file refers to another by the same path
-from the skill's directory, wherever the reference is written, since that
-path is also what resolves against the skill's URI when the skill is read as
-an MCP resource. The MCP server serves each file from a table in
-`crates/waldo-mcp/src/guidance.rs`, and its tests fail until a file added to
-or removed from the skill's directory is added to or removed from that table.
+fact is stated in one file only. `docs/usage.md` says what Waldo does, for a
+person looking it up; what an agent is to do is said in the skill and on no
+page. `docs/agent-guidance.md` tells the reader whose agent can neither load a
+skill nor read an MCP resource how to give it the skill's files. It names
+sections of `SKILL.md`, and changes when one of those is renamed. A file
+refers to another by the same path from the skill's directory, wherever the
+reference is written, since that path is also what resolves against the
+skill's URI when the skill is read as an MCP resource. The MCP server serves
+each file from a table in `crates/waldo-mcp/src/guidance.rs`, and its tests
+fail until a file added to or removed from the skill's directory is added to
+or removed from that table.
 
-The skill's literal examples and stated facts change with the runtime, in
-the same change: a new action variant, a changed result field, a new way to
-name a desktop, a grounding rule learnt from an agent going wrong.
-`docs/agent-guidance.md` gives the same facts to anyone adapting Waldo to
-another agent and changes with them. The protocol tests decode every JSON
-example in the skill's directory through the protocol crate's wire types and
-require every action, predicate and desktop selector variant to have one, so
-a runtime change that outgrows the skill fails the gate until the skill
-catches up.
+The skill's literal examples and stated facts change with the runtime, in the
+same change: a new action variant, a changed result field, a new way to name a
+desktop, a grounding rule learnt from an agent going wrong. The protocol tests
+decode every JSON example in the skill's directory through the protocol
+crate's wire types and require every action, predicate and desktop selector
+variant to have one, so a runtime change that outgrows the skill fails the
+gate until the skill catches up.
 
 Defects in Waldo are reported on the public issue tracker named in the
 README.

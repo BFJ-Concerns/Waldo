@@ -22,11 +22,12 @@ where the app cannot, and what to report.
   would ask them for all of those.
 
 Any browser, password, profile or login that they did not hand you still needs
-a yes, and a task that merely turns out to need a login has not given one. A
-yes for the live desktop lets you use an application they are already signed
-in to there. Having a password manager fill in a login, or signing in to
-anything new, is a use of their accounts, there and in a browser they handed
-you too.
+a yes. A request that only mentions a login has not given one: "find out why
+my wiki login stopped working" does not say to sign in with it. Nor has a task
+that merely turns out to need a login. A yes for the live desktop lets you use
+an application they are already signed in to there. Having a password manager
+fill in a login, or signing in to anything new, is a use of their accounts,
+there and in a browser they handed you too.
 
 A browser they handed you may be running on their live desktop, which needs
 the yes for that desktop as well. `references/launched-applications.md` says

@@ -610,6 +610,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use waldo_action::execute_batch;
+    use waldo_controller::test_batch::token;
     use waldo_protocol::{
         InputState, LogicalDelta, LogicalPoint, LogicalRect, OutputId, OutputState,
         OutputTransform, PointerButton, ReceiptStatus, WindowState, WorkspaceId, WorkspaceState,
@@ -705,7 +706,7 @@ mod tests {
                 keys: vec!["shift".into()],
             },
         ];
-        let result = execute_batch(&executor, &actions, &test_token());
+        let result = execute_batch(&executor, &actions, &token());
         assert_eq!(result.receipts.len(), actions.len());
         assert!(
             result
@@ -826,7 +827,7 @@ mod tests {
             operation,
         };
         let refusal = executor
-            .execute(&action, &test_token())
+            .execute(&action, &token())
             .err()
             .map(|failure| failure.error().code);
         assert_eq!(
@@ -945,7 +946,7 @@ mod tests {
 
         // The focused window's check and the named window's.
         for (window, named) in [("17", None), ("18", Some("18"))] {
-            let cancellation = test_token();
+            let cancellation = token();
             let (release, released) = mpsc::channel();
             let desktop = Arc::new(ElementIn {
                 window: WindowId(window.into()),
@@ -1009,7 +1010,7 @@ mod tests {
                 let accessibility =
                     Arc::new(AccessibilityBackend::initialise(&bus.endpoints()).unwrap());
                 let window = bus.window("17");
-                let cancellation = test_token();
+                let cancellation = token();
                 let element = accessibility
                     .focused_element(&window, std::slice::from_ref(&window), &cancellation)
                     .unwrap()
@@ -1122,7 +1123,7 @@ mod tests {
                 grounding(),
                 BTreeMap::new(),
             );
-            let execution = execute_batch(&executor, std::slice::from_ref(&action), &test_token());
+            let execution = execute_batch(&executor, std::slice::from_ref(&action), &token());
             assert_eq!(inspector.0.load(Ordering::SeqCst), 2, "{action:?}");
             assert_ne!(
                 execution.receipts[0].status,
@@ -1159,7 +1160,7 @@ mod tests {
             grounding(),
             BTreeMap::new(),
         );
-        let execution = execute_batch(&executor, &[read.clone(), read], &test_token());
+        let execution = execute_batch(&executor, &[read.clone(), read], &token());
 
         assert_eq!(execution.receipts[0].status, ReceiptStatus::Executed);
         assert_eq!(execution.receipts[1].status, ReceiptStatus::Failed);
@@ -1200,7 +1201,7 @@ mod tests {
             },
         ];
 
-        let execution = execute_batch(&executor, &actions, &test_token());
+        let execution = execute_batch(&executor, &actions, &token());
 
         assert_eq!(
             execution
@@ -1239,7 +1240,7 @@ mod tests {
             },
         ];
 
-        let execution = execute_batch(&executor, &actions, &test_token());
+        let execution = execute_batch(&executor, &actions, &token());
 
         assert_eq!(execution.receipts[0].status, ReceiptStatus::Failed);
         assert_eq!(execution.receipts[1].status, ReceiptStatus::NotExecuted);
@@ -1272,7 +1273,7 @@ mod tests {
             },
         ];
 
-        let execution = execute_batch(&executor, &actions, &test_token());
+        let execution = execute_batch(&executor, &actions, &token());
 
         assert_eq!(desktop.0.load(Ordering::Relaxed), 1);
         assert_eq!(execution.receipts[0].status, ReceiptStatus::Executed);
@@ -1303,7 +1304,7 @@ mod tests {
     }
 
     fn wait_stopped_during_read(predicate: Predicate, timeout_ms: u32) -> ProtocolError {
-        let token = test_token();
+        let token = token();
         let executor = BatchActionExecutor::new(
             Arc::new(CountingExecutor::default()),
             Arc::new(StoppedDuringRead {
@@ -1419,15 +1420,5 @@ mod tests {
             width,
             height,
         }
-    }
-
-    fn test_token() -> ExecutionToken {
-        let mut controller = waldo_controller::Controller::new(Duration::from_secs(30));
-        let connection = controller.connect();
-        controller
-            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
-            .unwrap()
-            .cancellation()
-            .clone()
     }
 }

@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use waldo_controller::Controller;
+use waldo_controller::test_batch::token;
 use waldo_protocol::ErrorCode;
 use zbus::{
     Guid, blocking::MessageIterator, blocking::connection::Builder as ConnectionBuilder, fdo,
@@ -239,17 +239,6 @@ fn backend(connection: Connection) -> (AccessibilityBackend, ElementHandle) {
         endpoints: DesktopEndpoints::new("unused".into(), "unused".into(), "unused".into()),
     };
     (backend, handle)
-}
-
-/// The cancellation of a batch that nothing has cancelled yet.
-fn token() -> ExecutionToken {
-    let mut controller = Controller::new(Duration::from_secs(30));
-    let connection = controller.connect();
-    controller
-        .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
-        .unwrap()
-        .cancellation()
-        .clone()
 }
 
 fn invoke() -> AccessibilityOperation {

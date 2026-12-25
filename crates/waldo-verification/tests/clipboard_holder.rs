@@ -11,22 +11,12 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use waldo_action::ActionExecutor;
 use waldo_clipboard::ClipboardExecutor;
-use waldo_controller::{Controller, ExecutionToken};
+use waldo_controller::test_batch::token;
 use waldo_private_desktop::{DesktopSpec, PrivateDesktop};
 use waldo_protocol::{Action, ActionOutput};
 use waldo_verification::PrivateRoot;
 
 const MIME: &str = "application/x-waldo-held-clipboard";
-
-fn token() -> ExecutionToken {
-    let mut controller = Controller::new(Duration::from_secs(60));
-    let connection = controller.connect();
-    controller
-        .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
-        .unwrap()
-        .cancellation()
-        .clone()
-}
 
 /// Copies `payload` from this process, as an application would.
 fn copy(desktop: &PrivateDesktop, payload: &[u8]) -> ClipboardExecutor {

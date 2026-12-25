@@ -31,6 +31,21 @@ pub struct ObserveRequest {
     pub desktop: Option<DesktopSelector>,
 }
 
+impl ObserveRequest {
+    /// A fresh observation of `source` with every other option unset, for a
+    /// caller to set those it uses by struct update. A field added here is
+    /// then met only by the code that uses it.
+    pub const fn new(source: SourceSelector, desktop: Option<DesktopSelector>) -> Self {
+        Self {
+            source,
+            continue_from: None,
+            include_accessibility: false,
+            accessibility_window: None,
+            desktop,
+        }
+    }
+}
+
 /// One ordered, observation-grounded action batch.
 ///
 /// It runs on the desktop its cited observation was taken on, and names no
@@ -43,6 +58,18 @@ pub struct ActRequest {
     pub verification: Vec<Predicate>,
 }
 
+impl ActRequest {
+    /// A batch that verifies nothing, its other options unset as in
+    /// [`ObserveRequest::new`].
+    pub const fn new(observation_id: ObservationId, actions: Vec<Action>) -> Self {
+        Self {
+            observation_id,
+            actions,
+            verification: Vec::new(),
+        }
+    }
+}
+
 /// Selects optional detail for a read-only desktop-state query.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -53,6 +80,17 @@ pub struct QueryRequest {
     /// standing it up as `private` would. The list of desktops is reported
     /// either way.
     pub desktop: Option<DesktopSelector>,
+}
+
+impl QueryRequest {
+    /// A query of `desktop` that lists no windows, its other options unset as
+    /// in [`ObserveRequest::new`].
+    pub const fn new(desktop: Option<DesktopSelector>) -> Self {
+        Self {
+            include_windows: false,
+            desktop,
+        }
+    }
 }
 
 /// Requests cancellation and lease release for the caller's driving session
@@ -69,6 +107,17 @@ pub struct HandoverRequest {
     /// The desktop whose lease to transfer. A request naming none transfers
     /// the one lease the caller holds, and is refused when it holds several.
     pub desktop: Option<DesktopSelector>,
+}
+
+impl HandoverRequest {
+    /// A transfer of the one lease the caller holds, its other options unset
+    /// as in [`ObserveRequest::new`].
+    pub const fn new(target: ConnectionId) -> Self {
+        Self {
+            target,
+            desktop: None,
+        }
+    }
 }
 
 /// Ends one private desktop, with every application launched in it.

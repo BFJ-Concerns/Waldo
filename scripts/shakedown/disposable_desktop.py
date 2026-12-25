@@ -32,8 +32,10 @@ of its own, so that a yes for good is kept under DIR/agent and nowhere else, and
 `waldo` and `waldo-mcp` wrappers first on PATH that hold to both even where an
 app starts them without its environment. It is given no desktop, and confine.py
 keeps it from finding one: it reaches this one through Waldo or not at all.
-`as-agent` hands on the other variables of whoever runs it, a login among them.
-No program launched through Waldo has them: the controllers are given no login.
+`as-agent` hands on the other variables of whoever runs it, a login among them,
+and hides the homes answer_agent.py gives its agents. No program launched
+through these wrappers or `on-desktop` is given a login: without_logins.py takes
+them out of its environment. The controllers are given none either.
 
 Needs what a private desktop of Waldo's needs: Niri, Xvfb, D-Bus, AT-SPI and a
 running systemd user manager.
@@ -50,6 +52,7 @@ import sys
 import time
 
 from confine import confined
+from without_logins import LOGIN_VARIABLES, without_logins
 
 HERE = Path(__file__).resolve().parent
 BINARIES = ("waldo", "waldod", "waldo-mcp")
@@ -60,20 +63,6 @@ FOREIGN = (
     "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "NIRI_SOCKET", "DISPLAY", "XAUTHORITY",
     "AT_SPI_BUS_ADDRESS", "DBUS_SESSION_BUS_ADDRESS",
 )
-
-# How the variables begin that can hold each agent's login.
-LOGIN_VARIABLES = {
-    "claude": ("ANTHROPIC_", "CLAUDE"),
-    "codex": ("OPENAI_", "CODEX_"),
-    "antigravity": ("GEMINI_", "GOOGLE_", "ANTIGRAVITY_", "AGY_"),
-}
-
-
-def without_logins(environment, agent=None):
-    """The environment with no agent's login in it but that of `agent`."""
-    others = tuple(prefix for name, prefixes in LOGIN_VARIABLES.items() if name != agent
-                   for prefix in prefixes)
-    return {name: value for name, value in environment.items() if not name.startswith(others)}
 
 
 def without_foreign(environment):
@@ -112,6 +101,11 @@ def write_wrapper(path, variables, command, unset=()):
     path.chmod(0o755)
 
 
+def agent_home(root, agent):
+    """The home answer_agent.py gives this agent, its login in it."""
+    return root / "agent" / f"home-{agent}"
+
+
 class DisposableDesktop:
     """The desktop, for as long as a `with` block lasts."""
 
@@ -141,7 +135,7 @@ class DisposableDesktop:
         # directory itself is needed to reach the systemd user manager.
         host = self._controller("host", {
             "DBUS_SESSION_BUS_ADDRESS": f"unix:path={self.root / 'host' / 'no-session-bus'}"})
-        waldo = [str(self.bin_dir / "waldo"), "--socket", str(host)]
+        waldo = [*self._without_logins("waldo"), "--socket", str(host)]
         started = json.loads(self._run_on_host([*waldo, "--desktop", "private", "query"]))
         launch = [*waldo, "launch", started["result"]["desktop_id"], "--"]
         inside = dict(entry.split("=", 1)
@@ -173,7 +167,7 @@ class DisposableDesktop:
         for directory in ("runtime", "bin", "home"):
             (agent / directory).mkdir(mode=0o700)
         for name in ("waldo", "waldo-mcp"):
-            write_wrapper(agent / "bin" / name, own, [str(self.bin_dir / name)])
+            write_wrapper(agent / "bin" / name, own, self._without_logins(name))
         self.agent_environment = {
             **own,
             "XDG_RUNTIME_DIR": str(agent / "runtime"),
@@ -182,14 +176,17 @@ class DisposableDesktop:
         write_env(agent / "env", self.agent_environment)
         write_wrapper(
             self.root / "as-agent", {**self.agent_environment, "HOME": str(agent / "home")},
-            confined(self.root, []), unset=FOREIGN)
+            confined(self.root, [], hidden=[agent_home(self.root, name)
+                                            for name in LOGIN_VARIABLES]), unset=FOREIGN)
+
+    def _without_logins(self, binary):
+        return [sys.executable, str(HERE / "without_logins.py"), str(self.bin_dir / binary)]
 
     def _directories(self, name):
         return {variable: str(self.root / name / child) for variable, child in (
             ("XDG_CONFIG_HOME", "config"), ("XDG_STATE_HOME", "state"), ("XDG_DATA_HOME", "data"))}
 
     def _environment(self, name):
-        # A program an agent launches is given what its controller has.
         return {**without_logins(without_foreign(os.environ)), **self._directories(name)}
 
     def _run_on_host(self, command):

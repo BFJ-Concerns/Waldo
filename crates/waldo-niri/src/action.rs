@@ -338,7 +338,7 @@ mod tests {
     };
 
     use super::{execute_with, translate};
-    use waldo_controller::{Controller, ExecutionToken};
+    use waldo_controller::test_batch::token;
 
     fn window(operation: WindowOperation) -> Action {
         Action::Window {
@@ -458,7 +458,7 @@ mod tests {
     fn executor_reports_the_niri_route_after_successful_dispatch() {
         let result = execute_with(
             &window(WindowOperation::Focus {}),
-            &test_token(),
+            &token(),
             |request, _| {
                 assert!(matches!(
                     request,
@@ -472,7 +472,7 @@ mod tests {
 
     #[test]
     fn executor_maps_rejection_transport_failure_and_cancellation() {
-        let rejected = execute_with(&window(WindowOperation::Focus {}), &test_token(), |_, _| {
+        let rejected = execute_with(&window(WindowOperation::Focus {}), &token(), |_, _| {
             Ok(Err("window vanished".into()))
         })
         .unwrap_err();
@@ -482,7 +482,7 @@ mod tests {
                 if error.code == ErrorCode::BackendFailure && !error.retryable
         ));
 
-        let transport = execute_with(&window(WindowOperation::Focus {}), &test_token(), |_, _| {
+        let transport = execute_with(&window(WindowOperation::Focus {}), &token(), |_, _| {
             Err(super::indeterminate_transport_failure(
                 "read test response",
                 std::io::Error::new(std::io::ErrorKind::ConnectionReset, "socket closed"),
@@ -497,7 +497,7 @@ mod tests {
             } if error.code == ErrorCode::BackendFailure && error.retryable
         ));
 
-        let token = test_token();
+        let token = token();
         token.cancel();
         let cancelled = execute_with(&window(WindowOperation::Focus {}), &token, |_, _| {
             panic!("a cancelled action must not reach Niri")
@@ -518,7 +518,7 @@ mod tests {
                 width: 800,
                 height: 600,
             }),
-            &test_token(),
+            &token(),
             |_, _| {
                 dispatched += 1;
                 if dispatched == 1 {
@@ -651,7 +651,7 @@ mod tests {
                 width: 800,
                 height: 600,
             }),
-            &test_token(),
+            &token(),
         );
         drop(finished);
         assert!(peer.join().unwrap(), "resize never connected: {result:?}");
@@ -670,7 +670,7 @@ mod tests {
         let result = super::dispatch(
             &mut client,
             Request::Action(NiriAction::FocusWindow { id: 42 }),
-            &test_token(),
+            &token(),
             true,
             &|| Err(failure.clone()),
         );
@@ -748,7 +748,7 @@ mod tests {
                 rechecked.store(true, Ordering::SeqCst);
                 Err(failure.clone())
             },
-            &test_token(),
+            &token(),
         );
         std::fs::remove_dir_all(directory).unwrap();
         assert!(rechecked.load(Ordering::SeqCst), "{result:?}");
@@ -768,7 +768,7 @@ mod tests {
         use waldo_action::ActionExecutor;
 
         let (directory, _listener, _queued, executor) = full_niri_queue();
-        let token = test_token();
+        let token = token();
         let stopper = token.clone();
         let retries = std::rc::Rc::new(std::cell::Cell::new(0));
         let counted = retries.clone();
@@ -816,7 +816,7 @@ mod tests {
     #[test]
     #[ignore = "requires a live Niri IPC socket"]
     fn live_niri_transport_round_trips_a_read_only_request() {
-        let token = test_token();
+        let token = token();
         let endpoints = super::DesktopEndpoints::from_process_environment();
         let (mut stream, waited) = super::connect_to_niri(&endpoints, &token).unwrap();
         assert!(matches!(
@@ -827,19 +827,5 @@ mod tests {
             super::dispatch(&mut stream, Request::Outputs, &token, false, &|| Ok(())),
             Ok(Ok(Response::Outputs(_)))
         ));
-    }
-
-    fn test_token() -> ExecutionToken {
-        let mut controller = Controller::new(std::time::Duration::from_secs(30));
-        let connection = controller.connect();
-        controller
-            .begin_execution(
-                controller.live_desktop(),
-                connection,
-                std::time::Duration::ZERO,
-            )
-            .unwrap()
-            .cancellation()
-            .clone()
     }
 }

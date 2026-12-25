@@ -8,6 +8,10 @@ repository.workspace = true
 publish.workspace = true
 description = "Waldo's controller sessions and exclusive driving lease."
 
+[features]
+# Batches begun for the tests of code that runs under one.
+test-batch = []
+
 [dependencies]
 getrandom = "0.4"
 waldo-protocol = { path = "../waldo-protocol" }
