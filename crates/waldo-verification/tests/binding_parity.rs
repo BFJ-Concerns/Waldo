@@ -301,7 +301,11 @@ impl McpClient {
             .call(
                 5,
                 "tools/call",
-                json!({"name": "permission", "arguments": {"live_desktop": "once"}}),
+                json!({"name": "permission", "arguments": {"said": [{
+                    "exact_words": "You may use my desktop.",
+                    "meaning": "gives_permission",
+                    "subjects": ["live_desktop"]
+                }]}}),
             )
             .await;
         assert_eq!(

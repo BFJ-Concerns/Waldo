@@ -68,7 +68,7 @@ where it can, a clipboard it had saved.
 | `act` | `observation_id`, ordered [`actions`](#actions), [`verification`](#verification) predicates | A receipt for each action, the application outcome and, when available, a resulting observation |
 | `stop` | Empty object | Cancels the client's batch, withdraws each `act` sent before it that has not begun, answered `cancelled`, and releases its driving lease and any held input on every desktop it drives, and touches no desktop the client does not drive; `released_sessions` lists each driving session it ended with its `desktop_id`, and `cleanup_limitation` says what cleanup could not restore, such as a preserved clipboard |
 
-A fifth tool, `permission`, takes optional `live_desktop`, `accounts` and
+A fifth tool, `permission`, takes optional `said`, `taken_back` and
 `needed` and returns what stands for both ([Permission](#permission)).
 
 A tool result carries `isError` when the controller or the MCP server refuses
@@ -335,7 +335,7 @@ whatever gave it:
 | Answer | What follows |
 | --- | --- |
 | Accepted | A yes for this once, or for good where the optional "always" is set. The request is served |
-| Declined | The request is refused, and so is every later one while this `waldo-mcp` process runs, without another question, until the agent sends `permission` with a yes, which puts the question again, or with `ask`, which forgets the no, or the person gives a yes for good, here or in another session |
+| Declined | The request is refused, and so is every later one while this `waldo-mcp` process runs, without another question, until the agent reports with `permission` that the person has said it may, or sends it with `taken_back`, which forgets the no, or the person gives a yes for good, here or in another session |
 | Cancelled | The request is refused. The next one puts the question again |
 
 Under MCP 2026-07-28 the question comes as an `input_required` result, and the
@@ -346,7 +346,7 @@ server does not hold, as after a restart, is answered `cancelled`, not
 retryable, and none of the actions in that copy runs. An earlier copy of the
 same `act` may have run. A `query`, `observe` or `permission` call that brings
 such a value is served as a new call. The answer that came with it is ignored,
-and so is any that a `permission` call reports. The person is asked again only
+and so is any yes or `taken_back` that a `permission` call reports. The person is asked again only
 where a `query` or `observe`, or what `needed` lists, still lacks a yes. Under
 the earlier revisions the server sends an `elicitation/create` request while the
 call waits.
@@ -389,33 +389,43 @@ An `act` that cites an observation this server never returned, such as that of
 a cancelled `observe`, may be about the live desktop. Without a yes for that
 desktop it is refused with `stale_observation`, and nobody is asked.
 
-The agent reports an answer given in conversation with `permission`:
+The agent reports with `permission` what the person has said in the
+conversation:
 
 ```json
-{"live_desktop":"once"}
+{"said":[{"exact_words":"You may use my desktop for this.","meaning":"gives_permission","subjects":["live_desktop"],"term":"once"}]}
 ```
 
-Where the client can put the question, a yes the agent reports does not count
-by itself, because agents take requests for a yes that were none. The client
-asks the person to confirm it, unless such a yes stands already, and the call
-is answered as one with `needed` is. For `always` that question says that
-accepting is for good, and it has no field to fill in, so every client can put
-it. Declining it leaves a yes for this once that was given before. Where the
-client cannot put the question, what the agent reports is recorded as it
-stands. So it is after a client has failed to put one, until it gets an answer
-to one again.
+Each entry of `said` quotes the person in `exact_words`, which cannot be empty,
+and `meaning` says what the words do. Agents take requests for a yes that were
+none, so a report has to say which of these it is:
 
-| Value | Means |
+| `meaning` | What follows |
 | --- | --- |
-| `once` | A yes that holds until this `waldo-mcp` process ends. The client decides when that is: many keep the process until the person quits the app, through more than one session. It is not carried over: once the process has ended, the person is asked again, in a resumed conversation too. Where a yes for good already stands, it changes nothing |
-| `always` | A yes for good, for every agent that uses this configuration home |
-| `ask` | Any yes is taken back, and the person is asked first. That includes a yes for good, which is then gone for every agent. A no they gave is forgotten too |
+| `gives_permission` | The yes is recorded, and the person is not asked, whether or not the client can put the question. An earlier no is over |
+| `only_gives_work` | The words ask for something to be done and say nothing of permission. They count as `needed` does: the person is asked where no yes stands |
+| `no_longer_holds` | The words gave permission, and it has ended since. They count as `needed` does too |
 
-`accounts` takes the same values, for using the person's saved passwords,
-signing in as them and opening a program with their own profile, on any
-desktop. What is already signed in on their live desktop comes under
-`live_desktop`. Waldo cannot tell when an agent does one of those, so it refuses nothing on that account and relies on
-the agent to say when it needs them. A call that names neither changes nothing.
+Waldo cannot check the words against the conversation.
+
+`subjects` names one or both of `live_desktop` and `accounts`. `accounts` is
+for using the person's saved passwords, signing in as them and opening a program
+with their own profile, on any desktop. What is already signed in on their live
+desktop comes under `live_desktop`. Waldo cannot tell when an agent does one of
+those, so it refuses nothing on that account and relies on the agent to say when
+it needs them.
+
+`term` says how long a yes holds:
+
+| `term` | Means |
+| --- | --- |
+| `once`, or left out | Until this `waldo-mcp` process ends. The client decides when that is: many keep the process until the person quits the app, through more than one session. It is not carried over: once the process has ended, the person is asked again, in a resumed conversation too. Where a yes for good already stands, it changes nothing |
+| `always` | For good, for every agent that uses this configuration home |
+
+`taken_back` lists what the person no longer allows, as in
+`{"taken_back":["live_desktop"]}`. Any yes to it is over at once, a yes for good
+included, which is then gone for every agent, and so is a no. In one call
+`taken_back` is dealt with first, then `said`, then `needed`.
 
 `needed` lists what the agent's task needs, `live_desktop`, `accounts` or both.
 Where no yes stands for some of it, the person is asked, in one question:
@@ -428,7 +438,8 @@ The result gives what stands. Where the call wanted a yes, it also gives the
 `outcome`: `permitted`, `declined`, `dismissed`, or `ask_in_conversation` where
 the client cannot put the question. `asked_now` then says whether the person
 was asked during this call, or the outcome comes from what they had said
-before. Beside the values above, a permission reads `declined` where the
+before. Each permission reads `once` or `always` where such a yes stands, `ask`
+where none does, and `declined` where the
 person has said no to it since this `waldo-mcp` process started. An agent left
 to ask in its conversation does not ask for that one again.
 

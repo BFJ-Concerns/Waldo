@@ -131,10 +131,11 @@ tools.
 
 Some work can only be done on your own desktop, such as finishing a document
 you have open there. The agent asks you before it looks at your desktop or
-does anything on it, even where your request put the work there. A yes
+does anything on it, even where your request put the work there. If you say
+that it may, as in "you may use my desktop for this", you aren't asked. A yes
 covers everything open there, including windows where you are signed in to an
 account. The agent asks separately before it uses a saved password or signs in
-to anything else as you, unless you told it to use that login. A yes lasts until you quit the app the agent runs in
+to anything else as you, unless you told it that it may. A yes lasts until you quit the app the agent runs in
 or tell the agent to stop, or you can allow it for good.
 [Giving an agent permission](docs/permission.md) says what each answer covers
 and how to take it back.

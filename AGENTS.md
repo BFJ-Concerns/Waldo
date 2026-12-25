@@ -96,11 +96,15 @@ live desktop's profile, capabilities, outputs and keyboard layout.
 - `waldo-cli` and `waldo-mcp` are bindings over the same controller protocol;
   `waldo-socket` supplies their transport.
 - An agent needs the person's permission for their live desktop.
-  `waldo-mcp`, which every agent comes through, has the client put the
-  question and goes by its answer, and refuses the request without a yes. A yes
-  the agent reports with the `permission` tool only has the question put, since
-  agents read one into requests that hold none. Where the client cannot put
-  it, the agent asks in its conversation and its report is recorded. The
+  `waldo-mcp`, which every agent comes through, refuses the request without a
+  yes. Where the person has said in the conversation that the agent may, the
+  agent reports that with the `permission` tool and nobody is asked. Agents
+  read a yes into requests that hold none and into one that has ended, so a
+  report quotes the person's words and says whether they give permission, only
+  give work or no longer hold, and only the first is a yes. Keep it so that
+  each of the three is as easy to send. Otherwise `waldo-mcp` has the client
+  put the question and goes by its answer, and where the client cannot put it,
+  the agent asks in its conversation. The
   question has no required field, and for the Codex CLI no field at all, because
   with approvals bypassed that is all it accepts by itself. An answer is
   recorded as its line is read, before the call that asked for it goes on, save
