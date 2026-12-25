@@ -23,11 +23,12 @@ use waldo_protocol::{
 use waldo_screencopy::ScreenCapturer;
 
 use crate::{
-    caret::change_has_come,
+    caret::{change_has_come, decode},
     executor::require_same_window,
     focus_trail::{FocusSight, FocusTrail},
     observe::capture_frame,
     verification::{frame_change_pixels, process_exited, window_exists, window_focused},
+    window_place::window_place,
 };
 
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -412,7 +413,8 @@ impl ActionExecutor for BatchActionExecutor {
                     batch: self,
                     cancellation,
                 };
-                self.focus_trail().before(action, &window, cancellation)?;
+                self.focus_trail()
+                    .before(action, self.pointer(), &window, cancellation)?;
                 // After any wait for the input before it, which leaves time
                 // for the desktop to change.
                 self.validate_before_dispatch(action)?;
@@ -487,16 +489,49 @@ impl FocusSight for InputWindow<'_> {
         accessibility.focus_view(&window, &desktop.windows, known, self.cancellation)
     }
 
-    fn under(&self, element: &ElementHandle, point: LogicalPoint) -> Result<bool, ProtocolError> {
-        let Some(accessibility) = &self.batch.accessibility else {
-            return Ok(false);
+    /// Where Niri says that the window is or, as it does not say for a tiled
+    /// one, where a picture of its output shows it.
+    fn place(&self, point: LogicalPoint) -> Result<Option<LogicalRect>, ProtocolError> {
+        if self.batch.accessibility.is_none() {
+            return Ok(None);
+        }
+        let Some((window, desktop)) = self.find()? else {
+            return Ok(None);
         };
-        let place = self
-            .find()?
-            .and_then(|(window, desktop)| place_on_screen(&window, &desktop));
-        place.map_or(Ok(false), |place| {
-            accessibility.element_under(element, place, point, self.cancellation)
-        })
+        if window.logical_bounds.is_some() {
+            return Ok(window.logical_bounds);
+        }
+        let output = desktop
+            .outputs
+            .iter()
+            .find(|output| Some(&output.id) == window.output_id.as_ref());
+        let (Some(output), Some(size)) = (output, window.logical_size) else {
+            return Ok(None);
+        };
+        let screen = output.logical_bounds;
+        if (size.width, size.height) == (screen.width, screen.height) {
+            return Ok(Some(screen));
+        }
+        let picture = self
+            .batch
+            .capturer
+            .capture_application_output(&output.name)
+            .map_err(|error| ProtocolError::backend_failure(error.to_string(), true))?;
+        Ok(decode(&picture.png).and_then(|picture| window_place(&picture, screen, size, point)))
+    }
+
+    fn under(
+        &self,
+        element: &ElementHandle,
+        window: LogicalRect,
+        point: LogicalPoint,
+    ) -> Result<bool, ProtocolError> {
+        self.batch
+            .accessibility
+            .as_ref()
+            .map_or(Ok(false), |accessibility| {
+                accessibility.element_under(element, window, point, self.cancellation)
+            })
     }
 
     fn held(&self) -> Result<(), ActionExecutionFailure> {
@@ -511,21 +546,6 @@ impl FocusSight for InputWindow<'_> {
             focused.as_ref(),
         )
     }
-}
-
-/// Where the focused `window` is on the screen: where Niri says it is or,
-/// as Niri does not say for a tiled window, the whole of its output where it
-/// is as large as that.
-fn place_on_screen(window: &WindowState, desktop: &NiriSnapshot) -> Option<LogicalRect> {
-    window.logical_bounds.or_else(|| {
-        let output = desktop
-            .outputs
-            .iter()
-            .find(|output| Some(&output.id) == window.output_id.as_ref())?
-            .logical_bounds;
-        let size = window.logical_size?;
-        (size.width == output.width && size.height == output.height).then_some(output)
-    })
 }
 
 /// What `ask` answers, or a refusal as soon as `cancellation` is cancelled:

@@ -575,7 +575,7 @@ impl PixelHistory {
     }
 }
 
-fn decode(png: &[u8]) -> Option<RgbaImage> {
+pub(crate) fn decode(png: &[u8]) -> Option<RgbaImage> {
     image::load_from_memory_with_format(png, image::ImageFormat::Png)
         .ok()
         .map(|image| image.into_rgba8())

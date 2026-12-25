@@ -825,6 +825,9 @@ the `accessibility` route, then says depends on how far the action had got:
 - `set_text` looks at the element until it shows the result. Where Waldo first
   sees the Stop just after a look that did not show it, the receipt is
   `indeterminate` with `verification_failed`.
+- An `invoke` of the element invoked just before waits up to 0.3 seconds for the
+  button to let go of that press. A Stop meanwhile leaves it `failed` with
+  `cancelled`, not sent.
 - `invoke` and `set_value` read nothing back, so a Stop that comes after the
   application's answer leaves them `executed`.
 - Text that replaces a selection is two requests, one to remove the selection and
@@ -1163,9 +1166,20 @@ The first is a click in the field that already has the focus. This holds only
 for the primary button with no key held in the same batch, and only for a
 single click where the field holds text. The application must also give the
 field's text to read, and Waldo must be able to tell that the field is under the
-click. It can tell in a floating window, and in a tiled window as large as its
-output, but not in a smaller tiled one. Any other click with nothing to show has
-the text after it refused, as it may open a menu or another window.
+click, for which it has to know where the window is. Niri says that of a
+floating window, and a tiled window as large as its output leaves no doubt. Any
+other tiled window Waldo looks for in a picture of the output, by what surrounds
+it: a focus ring, a border or a gap, of one plain colour on every side. It does
+not find a window that has a gradient or a wallpaper straight round it, that
+touches another of the same colour, or that lies partly outside the output. Any
+other click with nothing to show has the text after it refused, as it may open a
+menu or another window.
+
+A click in the field that has the focus also lets text follow where the input
+before the click showed nothing, as a drag across an empty part of a window
+does. The application comes to that input first and to the click after it, so
+the click puts the focus back in the field whatever the earlier input did. The
+text, or `ctrl+a` and the text, must come straight after the click.
 
 The second is `ctrl+a` in a text field, which in most applications selects what
 the field holds and leaves the focus where it is. Text follows it at once in a
@@ -1176,9 +1190,9 @@ where it does something else, the text goes in and replaces nothing.
 After a click, Waldo looks for the click and `ctrl+a` together. A selection that
 appears in the element that had the focus shows that the click left it there. So
 a click in a field that holds text, `ctrl+a` and new text replace what the field
-holds, in a tiled window of any size, provided that the application shows the
-focus move to the field or, where the field had it already, the selection being
-made. Where neither appears, because the field is empty, was selected whole
+holds, even where Waldo cannot tell where the window is, provided that the
+application shows the focus move to the field or, where the field had it
+already, the selection being made. Where neither appears, because the field is empty, was selected whole
 already or belongs to an application that is slow to show it, the click has to
 be one that text may follow by itself.
 
@@ -1194,9 +1208,9 @@ The text is refused, and nothing of it entered, where:
 - **the window shows nothing in time**, or the focus ends on something that
   takes no text, or on nothing: `wait_failed`. The input may still be about to
   move the focus. It may also have had nothing to change, as a click has in
-  an empty field that already had the focus. The time is two seconds in which
-  nothing new shows, and after typed text half a second more for each character,
-  for up to 60 of them. A window that keeps changing is watched for up to ten
+  an empty field that already had the focus, where Waldo cannot tell that the
+  field is under it. The time is two seconds in which nothing new shows, and
+  after typed text half a second more for each character, for up to 60 of them. A window that keeps changing is watched for up to ten
   seconds longer. A field that gives no text to read never shows what was typed
   into it, so a later text in the batch is refused;
 - **a browser does not show where its focus was** before the input: also
