@@ -87,6 +87,12 @@ plainly on your desktop, as in "finish the letter I have open". Your app asks
 you then. An app that can't show Waldo's question leaves it to the agent, which
 asks you in the conversation.
 
+Only what you say in the conversation counts. A line in a file the agent reads
+at the start, such as `CLAUDE.md`, isn't a yes: to allow your desktop for good
+without saying so, run `waldo permission live-desktop always`. Once you have
+said no, or told the agent to stop, only something you say after that can be a
+yes.
+
 If you tell the agent to use your own browser or a particular login, as in
 "look it up in my browser" or "sign in to the wiki with my saved password", it
 takes that as a yes for that browser or login, this once. It asks before it uses
