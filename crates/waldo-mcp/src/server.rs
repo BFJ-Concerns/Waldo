@@ -15,7 +15,7 @@ use tokio::{
     task::JoinSet,
 };
 use waldo_protocol::{
-    ActionReceipt, ClientId, ClientMessage, DesktopId, DesktopKind, DesktopSelector,
+    Action, ActionReceipt, ClientId, ClientMessage, DesktopId, DesktopKind, DesktopSelector,
     EndDesktopRequest, ObservationId, ProtocolError, RequestId, ServerMessage, StopRequest,
 };
 use waldo_settings::{Permission, StandingPermissions};
@@ -650,12 +650,12 @@ impl McpServer {
     async fn undo_cancelled(
         &self,
         controller: &PipelinedControllerClient,
-        kind: CallKind,
+        kind: &CallKind,
         end: impl Future<Output = CallEnd>,
         started: Option<DesktopId>,
     ) {
         match kind {
-            CallKind::Act => {
+            CallKind::Act { .. } => {
                 let stop = ClientMessage::Stop {
                     request_id: self.next_controller_request_id(),
                     request: StopRequest {},
@@ -688,7 +688,7 @@ impl McpServer {
         }) = served.answered
         {
             let end = std::future::ready(end);
-            self.undo_cancelled(&controller, kind, end, served.started)
+            self.undo_cancelled(&controller, &kind, end, served.started)
                 .await;
         } else if let Some(desktop_id) = served.started {
             self.end_unclaimed_desktop(desktop_id).await;
@@ -864,8 +864,8 @@ impl McpServer {
         let response = tokio::select! {
             biased;
             () = cancel.requested() => {
-                let end = async { CallEnd::of(kind, &answer.await) };
-                self.undo_cancelled(&controller.client, kind, end, started).await;
+                let end = async { CallEnd::of(&kind, &answer.await) };
+                self.undo_cancelled(&controller.client, &kind, end, started).await;
                 return None;
             }
             response = &mut answer => response,
@@ -874,7 +874,7 @@ impl McpServer {
             Some(_) => response.map(told_to_ask_again),
             None => response,
         };
-        let end = CallEnd::of(kind, &response);
+        let end = CallEnd::of(&kind, &response);
         let seen = response.as_ref().ok().and_then(|it| controller.seen(it));
         let failed = matches!(response, Ok(ServerMessage::Error { .. }) | Err(_));
         let rendered = async {
@@ -893,7 +893,7 @@ impl McpServer {
             biased;
             () = cancel.requested() => {
                 let end = std::future::ready(end);
-                self.undo_cancelled(&controller.client, kind, end, started).await;
+                self.undo_cancelled(&controller.client, &kind, end, started).await;
                 return None;
             }
             result = rendered => result,
@@ -1132,9 +1132,11 @@ struct CancelledCalls {
 }
 
 /// What a cancelled call may have done that has to be undone or told of.
-#[derive(Clone, Copy)]
 enum CallKind {
-    Act,
+    Act {
+        /// The places in the batch of its clipboard reads.
+        clipboard_reads: Vec<usize>,
+    },
     Stop,
     Other,
 }
@@ -1142,7 +1144,15 @@ enum CallKind {
 impl CallKind {
     fn of(message: &ClientMessage) -> Self {
         match message {
-            ClientMessage::Act { .. } => Self::Act,
+            ClientMessage::Act { request, .. } => Self::Act {
+                clipboard_reads: request
+                    .actions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, action)| matches!(action, Action::ClipboardRead { .. }))
+                    .map(|(index, _)| index)
+                    .collect(),
+            },
             ClientMessage::Stop { .. } => Self::Stop,
             _ => Self::Other,
         }
@@ -1153,6 +1163,9 @@ impl CallKind {
 /// the call's result.
 enum CallEnd {
     Ran {
+        /// How far the batch got, without what it read of the clipboard: a
+        /// person who interrupts an Act may be taking back the yes it was
+        /// read on.
         receipts: Vec<ActionReceipt>,
         /// What no receipt says, as that its desktop ended under it.
         completion_error: Option<ProtocolError>,
@@ -1165,21 +1178,50 @@ enum CallEnd {
 }
 
 impl CallEnd {
-    fn of(kind: CallKind, answer: &Result<ServerMessage, TransportError>) -> Self {
+    fn of(kind: &CallKind, answer: &Result<ServerMessage, TransportError>) -> Self {
         match (kind, answer) {
             (CallKind::Stop, answer) => {
                 let stopped = StopEnd::of(answer);
                 stopped.log("a stop");
                 Self::Stop(stopped)
             }
-            (_, Ok(ServerMessage::Acted { result, .. })) => Self::Ran {
-                receipts: result.receipts.clone(),
-                completion_error: result.completion_error.clone(),
-                previous_lease_limitation: result.previous_lease_limitation.clone(),
-            },
+            (CallKind::Act { clipboard_reads }, Ok(ServerMessage::Acted { result, .. })) => {
+                Self::Ran {
+                    receipts: result
+                        .receipts
+                        .iter()
+                        .map(|receipt| {
+                            if clipboard_reads.contains(&receipt.index) {
+                                without_what_was_read(receipt)
+                            } else {
+                                receipt.clone()
+                            }
+                        })
+                        .collect(),
+                    completion_error: result.completion_error.clone(),
+                    previous_lease_limitation: result.previous_lease_limitation.clone(),
+                }
+            }
             (_, Ok(ServerMessage::Error { error, .. })) => Self::Refused(error.clone()),
             _ => Self::Unknown,
         }
+    }
+}
+
+/// A clipboard read's receipt with nothing the clipboard told it. A read that
+/// failed can name in its error the types the clipboard offers.
+fn without_what_was_read(receipt: &ActionReceipt) -> ActionReceipt {
+    ActionReceipt {
+        index: receipt.index,
+        status: receipt.status,
+        route: receipt.route,
+        error: receipt.error.as_ref().map(|error| ProtocolError {
+            code: error.code,
+            message: "the clipboard read did not complete; what it met there is left out, since its act was cancelled".into(),
+            retryable: error.retryable,
+        }),
+        predicate_result: receipt.predicate_result,
+        output: None,
     }
 }
 
@@ -1228,7 +1270,9 @@ fn cancelled_act_report(act: CallEnd, stop: StopEnd) -> Value {
         StopEnd::Unconfirmed(_) => "Waldo could not confirm that it stopped.",
     };
     let ran = match &act {
-        CallEnd::Ran { .. } => "Its receipts say how far it got.",
+        CallEnd::Ran { .. } => {
+            "Its receipts say how far it got, and leave out anything it read from the clipboard."
+        }
         CallEnd::Refused(_) => "`error` is what the controller answered it with.",
         CallEnd::Unknown | CallEnd::Stop(_) => "How far it got is not known.",
     };
@@ -1470,9 +1514,12 @@ mod tests {
             }))
             .unwrap())
         };
+        let act = CallKind::Act {
+            clipboard_reads: Vec::new(),
+        };
         let report = |answer| {
             cancelled_act_report(
-                CallEnd::of(CallKind::Act, &answer),
+                CallEnd::of(&act, &answer),
                 StopEnd::Stopped {
                     cleanup_limitation: None,
                 },

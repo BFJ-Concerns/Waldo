@@ -143,12 +143,20 @@ is `indeterminate` with `verification_failed`, as with a list that a page
 draws itself and does not mark the choice in. The choice may have been made
 all the same, so look at the frame before you try again.
 
+An element that already shows as selected is sent nothing, and the receipt is
+`executed` all the same. So the receipt says that the element is chosen, never
+that anything opened: the frame shows that.
+
 ### In a browser or an Electron application
 
-`select` does what a click on the element would. So it can do more than
-choose: where a page opens a row that is clicked, such as a message in a list,
-`select` opens it. To mark such a row and not open it, use what the page gives
-for that, such as a tick box.
+`select` on an element that is not yet selected does what a click on it would.
+So it can do more than choose: where a page opens a row that is clicked, such
+as a message in a list, `select` opens it. To mark such a row and not open it,
+use what the page gives for that, such as a tick box.
+
+To open a row that is already selected, and that the frame does not show open,
+invoke an action the row lists that does what a click would, or click it with
+the pointer.
 
 To choose, use `select` and not the option's own action: in Chromium, which
 Chrome, Brave and Electron are built on, invoking an option that is already

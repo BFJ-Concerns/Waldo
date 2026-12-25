@@ -182,7 +182,12 @@ before you go on. It has an entry for each Act cancelled while it ran:
 - **`message`** says whether Waldo stopped the Act and let the desktops go.
   Where it could not confirm that, tell the operator so.
 - **`receipts`** say how far the batch got, and read as *A batch cut short
-  while it ran* gives them.
+  while it ran* gives them, except that they leave out whatever a
+  `clipboard_read` learned, since the operator may have interrupted you to
+  take their yes back. An `executed` read has no `output` here, and a failed
+  one keeps its error's code but does not say what the clipboard offered.
+  Neither is a fault of Waldo's. Where the task still needs the contents, read
+  the clipboard again, on the live desktop only while a yes for it stands.
 - **`error`**, in place of receipts, is what the Act was refused with, and
   *Where an error stands* says whether anything ran.
 - **`completion_error`** reads as on an Act's own result (*Where an error

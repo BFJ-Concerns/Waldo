@@ -2181,6 +2181,108 @@ async fn an_act_cancelled_while_its_picture_is_encoded_is_stopped_and_never_answ
     let _ = fs::remove_dir_all(controller.path.parent().unwrap());
 }
 
+/// The person may be taking back the yes the clipboard was read on, so what it
+/// held goes no further, whichever moment of the Act the interruption meets.
+#[tokio::test]
+async fn an_interrupted_act_tells_nothing_of_what_it_read_from_the_clipboard() {
+    let mut controller = ScriptedController::start(|message| match message {
+        waldo_protocol::ClientMessage::Act { request_id, .. } => {
+            let mut acted = serde_json::to_value(match acted_with_a_slow_picture(*request_id) {
+                Reply::Answer(acted) => acted,
+                _ => unreachable!("the act is answered"),
+            })
+            .unwrap();
+            acted["result"]["stop_reason"] = json!("execution_failed");
+            acted["result"]["receipts"] = json!([
+                {"index": 0, "status": "executed", "route": "clipboard", "error": null, "output": {
+                    "type": "clipboard", "mime_type": "text/plain;charset=utf-8",
+                    "data_base64": "aHVudGVyMg==", "text": "hunter2"
+                }},
+                {"index": 1, "status": "executed", "route": "clipboard", "error": null, "output": {
+                    "type": "clipboard_preservation", "preservation_id": 41
+                }},
+                {"index": 2, "status": "failed", "route": null, "error": {
+                    "code": "backend_failure", "retryable": true,
+                    "message": "the clipboard does not offer \"image/png\"; it offers \"x-secret/kind\""
+                }},
+                {"index": 3, "status": "not_executed", "route": null, "error": {
+                    "code": "focus_changed", "retryable": true, "message": "focus moved"
+                }}
+            ]);
+            Reply::Answer(Box::new(serde_json::from_value(acted).unwrap()))
+        }
+        other => scripted_stop_answer(other),
+    });
+    let (mut writer, mut reader, mcp_task) = start_test_mcp(controller.path.clone()).await;
+
+    send(
+        &mut writer,
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
+            "name":"act","arguments":{"observation_id":1,"verification":[],"actions":[
+                {"type":"clipboard_read","mime_type":"text/plain"},
+                {"type":"clipboard_preserve"},
+                {"type":"clipboard_read","mime_type":"image/png"},
+                {"type":"key_chord","keys":["a"]}
+            ]}
+        }}),
+    )
+    .await;
+    controller.received(1).await;
+    send(
+        &mut writer,
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3}}),
+    )
+    .await;
+    controller.received(2).await;
+    // The call by which the agent records that the yes was taken back.
+    send(
+        &mut writer,
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{
+            "name":"permission","arguments":{"live_desktop":"ask"}
+        }}),
+    )
+    .await;
+    let mut next = receive_within(&mut reader).await;
+    // The Stop's answer may still be on its way when that call is answered.
+    let mut id = 4;
+    while next["result"]["structuredContent"]["cancelled_acts"].is_null() {
+        assert!(id < 1000, "no result told of the cancelled act: {next}");
+        id += 1;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        send(
+            &mut writer,
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+                "name":"permission","arguments":{}
+            }}),
+        )
+        .await;
+        next = receive_within(&mut reader).await;
+    }
+
+    let told = next.to_string();
+    for read in ["hunter2", "aHVudGVyMg==", "x-secret/kind"] {
+        assert!(!told.contains(read), "{read} was handed over: {told}");
+    }
+    let told = &next["result"]["structuredContent"]["cancelled_acts"][0];
+    let message = told["message"].as_str().unwrap();
+    assert!(
+        message.contains("leave out anything it read from the clipboard"),
+        "{message}"
+    );
+    let receipts = &told["receipts"];
+    assert_eq!(receipts[0]["status"], "executed", "{told}");
+    assert_eq!(
+        receipts[1]["output"]["preservation_id"], 41,
+        "only what was read is left out: {told}"
+    );
+    assert_eq!(receipts[2]["error"]["code"], "backend_failure", "{told}");
+    assert_eq!(receipts[3]["error"]["message"], "focus moved", "{told}");
+
+    drop(writer);
+    mcp_task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(controller.path.parent().unwrap());
+}
+
 /// A Stop ends all that its connection drives, so one sent on the connection
 /// that replaced the cancelled Act's would end work the Act had no part in.
 #[tokio::test]
