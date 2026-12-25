@@ -11,7 +11,7 @@ use zbus::{
 };
 
 use super::*;
-use crate::bus::CALL_LIMIT;
+use crate::{bus::CALL_LIMIT, handles::ElementOwners as _};
 
 mod gtk;
 
@@ -359,6 +359,37 @@ fn unknown_method_probes_the_same_object_in_required_and_optional_reads() {
             };
             assert_eq!(error.code, ErrorCode::BackendFailure);
             assert!(error.message.contains("Méthode inconnue"));
+        },
+    );
+}
+
+#[test]
+fn an_element_exists_until_its_application_says_it_does_not() {
+    let unknown = || Reply::Error(fdo::Error::UnknownObject("removed".into()));
+    let failed = || Reply::Error(fdo::Error::Failed("busy".into()));
+    with_peer(
+        [
+            (ACCESSIBLE, "GetState", Reply::States(StateSet::empty())),
+            (
+                ACCESSIBLE,
+                "GetState",
+                Reply::States(StateSet::new(atspi_common::State::Defunct)),
+            ),
+            (ACCESSIBLE, "GetState", unknown()),
+            (ACCESSIBLE, "GetState", failed()),
+        ],
+        |connection| {
+            let endpoints =
+                DesktopEndpoints::new("unused".into(), "unused".into(), "unused".into());
+            let source = BusSource {
+                bus: Bus::uncancelled(&connection),
+                endpoints: &endpoints,
+            };
+            let exists = || source.exists(&key());
+            assert!(matches!(exists(), Ok(true)));
+            assert!(matches!(exists(), Ok(false)));
+            assert!(matches!(exists(), Ok(false)));
+            assert!(matches!(exists(), Err(ReadError::Failed(_))));
         },
     );
 }

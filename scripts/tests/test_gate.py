@@ -34,14 +34,13 @@ PRIVATE = tests_run_by("test_private_desktops")
 LIVE = tests_run_by("test_live_session")
 
 
-class GateAccountTests(unittest.TestCase):
-    """A full run, on a machine with none of the desktop prerequisites."""
-
+class GateRunner(unittest.TestCase):
     def run_gate(self, ignored, *args, workspace_status=0, fails="", hangs="",
-                 commands=None, **variables):
+                 commands=None, path=None, **variables):
         """Run the gate with a cargo whose command holding `fails` fails, and
         interrupt it at the one holding `hangs`. `commands` adds others by
-        name, each the body of a shell script."""
+        name, each the body of a shell script. Programs of no other name are
+        looked for on `path`, or on this process's own."""
         with tempfile.TemporaryDirectory() as directory:
             programs = Path(directory)
             cargo = programs / "cargo"
@@ -66,7 +65,7 @@ esac
                 script.chmod(0o755)
             reached = programs / "reached"
             environment = os.environ | {
-                "PATH": f"{programs}:{os.environ['PATH']}",
+                "PATH": f"{programs}:{path or os.environ['PATH']}",
                 "FAILS": fails,
                 "HANGS": hangs,
                 "REACHED": str(reached),
@@ -100,6 +99,10 @@ esac
             result = subprocess.CompletedProcess(
                 gate.args, gate.returncode, output.read_text(), errors.read_text())
             return result, result.stdout.split("Test omissions:")[1]
+
+
+class GateAccountTests(GateRunner):
+    """A full run, on a machine with none of the desktop prerequisites."""
 
     def assert_not_run(self, summary, names, reason):
         """Assert that the summary names exactly `names` as not run."""
@@ -210,6 +213,87 @@ echo >>{calls}
         self.assertNotEqual(result.returncode, 0)
         self.assert_not_run(
             summary, [WORKSPACE, *FIXTURES, *PRIVATE, *LIVE, PYTHON], "the gate was interrupted")
+
+
+# What scripts/gate itself runs to reach the private desktop tests.
+GATE_TOOLS = ("awk", "bash", "cat", "dirname", "env", "grep", "id", "mktemp",
+              "rm", "sed", "tee", "timeout", "touch")
+
+# Stand-ins for the programs the private desktop tests need beside Niri, each
+# answering the gate's questions as on a machine that has everything.
+PRIVATE_PROGRAMS = {
+    **dict.fromkeys(("Xvfb", "Xwayland", "chromium", "firefox", "gnome-keyring-daemon",
+                     "python3", "systemctl", "systemd-run", "wl-paste",
+                     "xwayland-satellite"), ""),
+    "busctl": """echo 'as 2 "org.freedesktop.systemd1" "org.a11y.Bus"'""",
+    # The gate ends the bus it started by its process.
+    "dbus-daemon": f"""{shutil.which("sleep")} 60 </dev/null >/dev/null 2>&1 &
+echo unix:path=/nowhere
+echo $!""",
+}
+
+
+@unittest.skipUnless(Path("/sys/fs/cgroup/cgroup.controllers").is_file(),
+                     "no cgroup v2 hierarchy, which the private desktop tests need")
+class GatePrivateDesktopTests(GateRunner):
+    """The private desktop stage, on a machine with every prerequisite or with
+    one of them gone, whatever the machine these tests run on has."""
+
+    # A program, and a test that cannot run without it.
+    NEEDED = {
+        "Xvfb": "failed_start_removes_its_runtime_directory",
+        "systemd-run": "runtime::tests::a_dead_or_stalled_supervisor_leaves_no_scope_or_runtime_directory",
+        "dbus-daemon": "runtime::tests::the_accessibility_check_answers_either_way_and_leaves_nothing_behind",
+        "python3": "a_held_pointer_moves_and_is_released_in_the_application",
+        "xwayland-satellite": "x11_launch_opens_a_window_only_on_its_private_desktop",
+        "chromium": "a_chromium_page_is_read_and_worked_beside_the_focused_window",
+        "firefox": "a_firefox_page_is_read_and_worked_beside_the_focused_window",
+        "gnome-keyring-daemon": "a_program_can_keep_a_password_without_anybody_being_asked",
+        "wl-paste": "a_clipboard_reader_that_stops_reading_holds_neither_the_paste_nor_the_stop",
+    }
+
+    def run_stage(self, required, without=None):
+        with tempfile.TemporaryDirectory() as directory, \
+                socket.socket(socket.AF_UNIX) as bus:
+            bus.bind(f"{directory}/bus")
+            tools = Path(directory, "tools")
+            tools.mkdir()
+            for name in GATE_TOOLS:
+                (tools / name).symlink_to(shutil.which(name))
+            commands = {name: body for name, body in PRIVATE_PROGRAMS.items() if name != without}
+            return self.run_gate(
+                [], "--private-desktops", "--all", commands=commands, path=tools,
+                XDG_RUNTIME_DIR=directory,
+                WALDO_GATE_REQUIRE_PRIVATE_DESKTOPS="1" if required else "0")
+
+    def test_a_strict_run_with_every_prerequisite_runs_every_test(self):
+        result, summary = self.run_stage(required=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # Without an NVIDIA card, one test that ran is named as run in part.
+        self.assertNotIn("Omitted ", summary)
+        for name in PRIVATE:
+            self.assertIn(f"test {name} ... ok", result.stdout)
+
+    def test_a_strict_run_fails_at_each_test_whose_prerequisite_is_missing(self):
+        for program, name in self.NEEDED.items():
+            with self.subTest(program=program):
+                self.assertIn(name, PRIVATE)
+                result, summary = self.run_stage(required=True, without=program)
+                self.assertEqual(result.returncode, 1)
+                failed = result.stderr.split("Gate failed at: ")[1].split()
+                self.assertIn(name, failed)
+                self.assert_omitted(summary, name, program)
+                self.assertNotIn(f"test {name} ... ok", result.stdout)
+
+    def test_a_run_that_is_not_strict_names_the_test_it_leaves_out_and_passes(self):
+        result, summary = self.run_stage(required=False, without="wl-paste")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_omitted(summary, self.NEEDED["wl-paste"], "wl-paste")
+
+    def assert_omitted(self, summary, name, program):
+        reason = ("no Chromium browser on PATH" if program == "chromium"
+                  else f"missing on PATH: {program}")
+        self.assertIn(f"Omitted {name} ({reason})", summary)
 
 
 class GateSessionTests(unittest.TestCase):
