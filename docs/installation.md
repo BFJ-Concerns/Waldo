@@ -177,7 +177,8 @@ Other plugins in the marketplaces the installer writes to keep their entries.
 
 Run `./uninstall-local` in your checkout. It needs no settings, even if you
 installed with some: it goes by what the installer recorded, including the
-places it used before an upgrade with other settings. If you deleted the
+places it used before an upgrade with other settings. Only an installation
+[without a record](#removing-an-installation-without-a-record) can need them. If you deleted the
 checkout, clone Waldo again and run it there. It does not have to be the same
 version.
 
@@ -210,9 +211,18 @@ programs, it stops there, and prints the command to run once you have put that
 right. If you interrupt it with Ctrl+C, it prints the command that finishes the
 removal.
 
+### Removing an installation without a record
+
 An installation made before the installer kept a record is found as an
 [upgrade](#upgrading) finds it. A marketplace file and the directories stay
 then, since nothing shows who made them.
+
+If you installed it with any of `WALDO_PLUGIN_HOME`, `WALDO_MARKETPLACE`,
+`WALDO_SERVICE_FILE` and `WALDO_PROFILE_FILE`, give the same ones again. Here a
+setting you give decides where that part is looked for, before anything the
+uninstaller finds by itself. They matter most where the environment file was
+somewhere else, which leaves no trace, and where an earlier removal was cut
+short, which can have taken away what led to the other parts.
 
 ### Removing one of several
 
@@ -236,7 +246,8 @@ Say an upgrade moved Waldo from `~/.cargo` to `~/waldo`:
   to `~/.cargo`, that takes the one you use.
 - If there is no Waldo in the directory, nothing is removed, and the uninstaller
   says where it found one. The exception is a removal that was cut short after
-  the programs had gone: the rest of that Waldo is then removed.
+  the programs had gone: the rest of that Waldo is then removed, if its plugin
+  copy is in the usual place or where `WALDO_PLUGIN_HOME` says.
 
 ## If the installation fails
 

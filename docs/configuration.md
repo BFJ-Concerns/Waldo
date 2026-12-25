@@ -80,8 +80,8 @@ typing, and when each refuses.
 
 ## Installer settings
 
-Installer settings are read from the environment of the `./install-local`
-invocation only.
+Installer settings are read from the environment of the `./install-local` or
+`./uninstall-local` invocation only.
 
 An upgrade needs none of them. It goes where your Waldo already is, whatever
 the defaults below say, and keeps the runtime settings you installed it with. A
@@ -114,11 +114,15 @@ binaries unless overridden.
 The installer sets `WALDO_SOURCE_REVISION` for Cargo to the commit it builds,
 for `waldo --version` to print. It is not yours to set.
 
-`./uninstall-local` reads two of these settings. `WALDO_INSTALL_ROOT` has it
-remove the [rehearsal](installation.md#rehearsal-installs) in that directory, and
-`WALDO_CARGO_INSTALL_ROOT` has it look for a Waldo in that directory alone.
-[Removing Waldo](installation.md#removing-waldo) says what it takes away and what
-it leaves.
+Two of these settings say which Waldo `./uninstall-local` removes.
+`WALDO_INSTALL_ROOT` has it remove the
+[rehearsal](installation.md#rehearsal-installs) in that directory, and
+`WALDO_CARGO_INSTALL_ROOT` has it look for a Waldo in that directory alone. Where
+the installer's record is there, the record says where the rest is. Where it is
+not, `WALDO_PLUGIN_HOME`, `WALDO_MARKETPLACE`, `WALDO_SERVICE_FILE` and
+`WALDO_PROFILE_FILE` each say where to find that part, as does `WALDO_CODEX_HOME`
+for a rehearsal. [Removing Waldo](installation.md#removing-waldo) says when to
+give them, what is taken away and what is left.
 
 Rehearsals use `<install root>/home/.config` and default to a private socket
 beneath `WALDO_RUNTIME_DIR`.
