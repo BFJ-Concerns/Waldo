@@ -758,8 +758,8 @@ print_connection() {
     fi
     printf '%s. Quit it if it is running, open it again, and ask:\n     %s\n' "$((++step))" "$trial"
     if [[ -n "$proof_desktop_missing" ]]; then
-        printf '   Asking that is your yes to your desktop. The agent looks without asking\n'
-        printf '   first, and may use your desktop until you quit its app or tell it to stop.\n'
+        printf '   You are asked before the agent looks. A yes covers everything open there,\n'
+        printf '   and lasts until you quit the app or tell the agent to stop.\n'
     fi
     printf '\nThe pictures Waldo takes go to the service your agent uses.\n'
     printf '"Connecting another agent" in README.md says what to do if it does not work.\n'

@@ -943,6 +943,12 @@ class InstallerTests(unittest.TestCase):
         self.assertNotIn("WALDO_SOCKET_PATH", printed)
         self.assertIn("3. Quit it if it is running", printed)
 
+    def test_the_trial_on_the_persons_desktop_says_they_are_asked(self):
+        printed = self.successful_steps(
+            'resolve_installation\nproof_desktop_missing="no Xvfb"\nprint_connection')
+        self.assertIn("look at my own desktop", printed)
+        self.assertIn("You are asked before the agent looks.", printed)
+
     def test_the_connection_is_printed_beside_a_proved_agent(self):
         result, profile, _ = self.rehearsal_entry(agents=("codex",), canonical=True)
         self.assertEqual(result.returncode, 0, result.stderr)
