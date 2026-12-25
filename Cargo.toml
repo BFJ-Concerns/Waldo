@@ -31,6 +31,7 @@ publish = false
 atspi-common = { version = "0.14.0" }
 base64 = { version = "0.22.1" }
 clap = { version = "4.6.1", features = ["derive"] }
+fast_image_resize = { version = "6.2.0" }
 image = { version = "0.25.9", default-features = false, features = ["png", "webp"] }
 memmap2 = { version = "0.9.11" }
 nix = { version = "0.31.3", features = ["fs", "poll", "socket", "user"] }
@@ -54,6 +55,7 @@ zbus = { version = "5.13.2" }
 # a debug build takes seconds a frame, slower than a text caret blinks, so tests of a debug daemon would
 # not sample the desktop as the release build does.
 [profile.dev.package]
+fast_image_resize = { opt-level = 3 }
 image = { opt-level = 3 }
 png = { opt-level = 3 }
 fdeflate = { opt-level = 3 }

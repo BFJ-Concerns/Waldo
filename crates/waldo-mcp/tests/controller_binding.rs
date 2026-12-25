@@ -590,7 +590,7 @@ async fn resized_model_grid_maps_to_the_exact_final_pointer_consumer() {
         .unwrap();
     let delivered =
         image::load_from_memory_with_format(&delivered_webp, ImageFormat::WebP).unwrap();
-    assert_eq!(delivered.dimensions(), (2048, 1152));
+    assert_eq!(delivered.dimensions(), (2000, 1125));
     let mapping = &observed["result"]["structuredContent"]["observation"]["coordinates"];
     assert_eq!(
         mapping["source_pixels"],
@@ -598,14 +598,14 @@ async fn resized_model_grid_maps_to_the_exact_final_pointer_consumer() {
     );
     assert_eq!(
         mapping["model_image_pixels"],
-        json!({"width": 2048, "height": 1152})
+        json!({"width": 2000, "height": 1125})
     );
 
-    let model_x = 3.5 * 2048.0 / 5.0;
-    let model_y = 1.5 * 1152.0 / 3.0;
+    let model_x = 3.5 * 2000.0 / 5.0;
+    let model_y = 1.5 * 1125.0 / 3.0;
     let target = LogicalPoint {
-        x: model_x * 2560.0 / 2048.0,
-        y: model_y * 1440.0 / 1152.0,
+        x: model_x * 2560.0 / 2000.0,
+        y: model_y * 1440.0 / 1125.0,
     };
     let sampled = delivered
         .to_rgba8()

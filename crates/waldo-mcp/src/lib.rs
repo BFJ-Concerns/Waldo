@@ -43,6 +43,7 @@ mod guidance;
 mod jsonrpc;
 mod parts;
 mod permission;
+mod picture_size;
 mod question;
 mod resources;
 mod result;

@@ -4,7 +4,7 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use image::{DynamicImage, ImageFormat, RgbaImage, imageops::FilterType};
+use image::{ImageFormat, RgbaImage};
 use serde_json::{Map, Value, json};
 use waldo_protocol::{
     CoordinateMapping, ErrorCode, LogicalPoint, LogicalRect, Observation, PixelSize, ProtocolError,
@@ -12,7 +12,8 @@ use waldo_protocol::{
 };
 
 use crate::{
-    parts::{self, Part},
+    parts::{self, Area, Part},
+    picture_size,
     tools::ToolResult,
     webp_image,
 };
@@ -22,11 +23,13 @@ use waldo_socket::TransportError;
 /// How observation images are prepared for the model.
 #[derive(Clone, Copy, Debug)]
 pub struct ImagePresentation {
-    /// The longest edge delivered, in pixels.
-    pub max_edge: NonZeroU32,
+    /// The longest edge a whole picture is delivered at, in pixels, where the
+    /// person has set one. Otherwise it goes as large as clients leave
+    /// untouched and, in parts, as large as the parts can hold.
+    pub max_edge: Option<NonZeroU32>,
     pub format: ModelImageFormat,
-    /// The most bytes one image may take before the picture is cut into
-    /// parts, where the client has such a limit.
+    /// The most bytes of an image the client shows its model, where it has
+    /// such a limit. A picture then goes in parts within it.
     pub max_bytes: Option<NonZeroUsize>,
 }
 
@@ -171,21 +174,22 @@ fn picture_content(picture: Picture) -> Vec<Value> {
 impl PicturePart {
     fn new(part: &Part, whole: &CoordinateMapping) -> Self {
         let bounds = whole.logical_bounds;
+        let area = part.area;
         let across = bounds.width / f64::from(whole.model_image_pixels.width);
         let down = bounds.height / f64::from(whole.model_image_pixels.height);
         Self {
             data_base64: BASE64.encode(&part.encoded),
             image_pixels: PixelSize {
-                width: part.width,
-                height: part.height,
+                width: area.width,
+                height: area.height,
             },
             logical_bounds: LogicalRect {
                 origin: LogicalPoint {
-                    x: bounds.origin.x + f64::from(part.x) * across,
-                    y: bounds.origin.y + f64::from(part.y) * down,
+                    x: bounds.origin.x + f64::from(area.x) * across,
+                    y: bounds.origin.y + f64::from(area.y) * down,
                 },
-                width: f64::from(part.width) * across,
-                height: f64::from(part.height) * down,
+                width: f64::from(area.width) * across,
+                height: f64::from(area.height) * down,
             },
         }
     }
@@ -213,7 +217,6 @@ fn present_observation_image(
     observation: &mut Observation,
     presentation: ImagePresentation,
 ) -> Result<Picture, String> {
-    let max_edge = presentation.max_edge.get();
     if observation.image.mime_type != "image/png" {
         return Err(format!(
             "unsupported observation image type {}",
@@ -226,7 +229,8 @@ fn present_observation_image(
     let decoded = image::load_from_memory_with_format(&png, ImageFormat::Png)
         .map_err(|error| format!("decode controller PNG pixels: {error}"))?
         .into_rgba8();
-    let (source_width, source_height) = decoded.dimensions();
+    let source = decoded.dimensions();
+    let (source_width, source_height) = source;
     let decoded_size = PixelSize {
         width: source_width,
         height: source_height,
@@ -241,36 +245,36 @@ fn present_observation_image(
         ));
     }
 
-    let presented = if source_width > max_edge || source_height > max_edge {
-        DynamicImage::ImageRgba8(decoded)
-            .resize(max_edge, max_edge, FilterType::Lanczos3)
-            .into_rgba8()
-    } else {
-        decoded
+    let mime_type = match presentation.format {
+        ModelImageFormat::Webp if webp_image::holds(source_width, source_height) => "image/webp",
+        _ => "image/png",
     };
-    let (model_width, model_height) = presented.dimensions();
+    let encode = |picture: &RgbaImage| match mime_type {
+        "image/webp" => webp_image::encode(picture),
+        _ => encode_png(picture),
+    };
+    let in_parts = match presentation.max_bytes {
+        Some(limit) => parts::at_largest_size(&decoded, presentation.max_edge, limit, &encode)?,
+        None => None,
+    };
+    let (size, parts) = match in_parts {
+        Some(in_parts) => (in_parts.size, in_parts.parts),
+        None => {
+            let size = picture_size::as_one_image(source, presentation.max_edge);
+            let encoded = if size != source {
+                encode(&picture_size::resize(&decoded, size)?)?
+            } else if mime_type == "image/png" {
+                png
+            } else {
+                encode(&decoded)?
+            };
+            let area = Area::whole(size);
+            (size, vec![Part { area, encoded }])
+        }
+    };
     observation.coordinates.model_image_pixels = PixelSize {
-        width: model_width,
-        height: model_height,
-    };
-
-    let webp = match presentation.format {
-        ModelImageFormat::Webp => webp_image::encode(&presented)?,
-        ModelImageFormat::Png => None,
-    };
-    let (mime_type, whole) = match webp {
-        Some(webp) => ("image/webp", webp),
-        None if (model_width, model_height) == (source_width, source_height) => ("image/png", png),
-        None => ("image/png", encode_png(&presented)?),
-    };
-    let encode_part = |part: &RgbaImage| match mime_type {
-        "image/webp" => webp_image::encode(part)?
-            .ok_or_else(|| "a part of a picture is too large for WebP".to_owned()),
-        _ => encode_png(part),
-    };
-    let parts = match presentation.max_bytes {
-        Some(limit) => parts::within_limit(&presented, whole, limit, &encode_part)?,
-        None => vec![Part::whole(&presented, whole)],
+        width: size.0,
+        height: size.1,
     };
     Ok(Picture {
         mime_type,
@@ -361,7 +365,7 @@ mod tests {
 
     fn presentation(max_edge: u32) -> ImagePresentation {
         ImagePresentation {
-            max_edge: std::num::NonZeroU32::new(max_edge).unwrap(),
+            max_edge: std::num::NonZeroU32::new(max_edge),
             format: ModelImageFormat::Webp,
             max_bytes: None,
         }
