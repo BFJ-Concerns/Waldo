@@ -84,6 +84,10 @@ impl AccessibilityBackend {
             || async {
                 read_place(&connection, &element)
                     .await
+                    .and_then(|place| match place.embedded {
+                        true => Err(PlaceUnread::NoPlace(EMBEDDED_PLACE)),
+                        false => Ok(place),
+                    })
                     .map_err(|unread| ActionExecutionFailure::not_executed(refusal(unread)))
             },
         )
@@ -111,6 +115,8 @@ impl AccessibilityBackend {
         }
     }
 }
+
+const EMBEDDED_PLACE: &str = "the caret or the selection may be inside something embedded in the field's text, as a paragraph or a link is, where the accessibility route would replace the whole of it";
 
 async fn prepare_edit<T, P>(
     preparing: impl Future<Output = Result<T, ActionExecutionFailure>>,

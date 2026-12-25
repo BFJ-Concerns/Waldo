@@ -30,6 +30,11 @@ pub(crate) struct FieldPlace {
     /// The field's whole text, or why it could not be read: a password
     /// field, or one longer than an observation shows.
     pub text: Result<String, &'static str>,
+    /// Whether the place may be inside something embedded in the field's
+    /// text, as a paragraph, a list or a link is in rich text. The field's
+    /// own offsets reach no further than the whole of it, so an edit made at
+    /// them would replace it.
+    pub embedded: bool,
 }
 
 impl FieldPlace {
@@ -83,6 +88,18 @@ pub(crate) async fn read_place(
         read_whole_text(&text, characters).await
     };
     let place = read_offsets(&text, characters).await;
+    let embedded = match (&place, &value) {
+        _ if password => false,
+        (Ok((start, end)), Ok(value)) => value
+            .chars()
+            .take(after_place(*end, characters) as usize)
+            .skip(*start as usize)
+            .any(|character| character == EMBEDDED),
+        (Ok((start, end)), Err(_)) => read_range(&text, *start, after_place(*end, characters))
+            .await
+            .map_or(true, |beside| beside.contains(EMBEDDED)),
+        (Err(_), _) => false,
+    };
     require_focus(connection, element).await?;
     let (start, end) = place?;
     Ok(FieldPlace {
@@ -91,7 +108,17 @@ pub(crate) async fn read_place(
         characters,
         password,
         text: value,
+        embedded,
     })
+}
+
+/// What a field's text holds in the place of each thing embedded in it.
+const EMBEDDED: char = '\u{fffc}';
+
+/// The offset past the character that follows a place ending at `end`, which
+/// is where a caret inside something embedded is said to be.
+fn after_place(end: i32, characters: i32) -> i32 {
+    end.saturating_add(1).min(characters)
 }
 
 async fn require_focus(

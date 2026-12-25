@@ -373,3 +373,33 @@ fn rich_text_emptied_to_a_line_break_shows_what_takes_its_place() {
     });
     enter(&bus, "XY").unwrap();
 }
+
+#[test]
+fn text_that_may_belong_inside_something_embedded_is_refused() {
+    let long = format!("\u{fffc}{}", "a".repeat(600));
+    for (text, selection, refused) in [
+        // Two paragraphs, with the caret in the second.
+        ("\u{fffc}\u{fffc}", (1, 1), true),
+        ("a\u{fffc}b", (0, 1), true),
+        ("a\u{fffc}b", (1, 3), true),
+        (&long, (0, 0), true),
+        ("a\u{fffc}b", (0, 0), false),
+        ("a\u{fffc}b", (2, 2), false),
+        (&long, (5, 5), false),
+    ] {
+        let bus = ScriptedBus::start(text, selection, |_, _| Answer::AsUsual);
+        let entered = enter(&bus, "XY");
+        if !refused {
+            entered.unwrap();
+            continue;
+        }
+        let failure = entered.unwrap_err();
+        assert!(
+            matches!(failure, ActionExecutionFailure::NotExecuted { .. }),
+            "{failure:?}"
+        );
+        // Which leaves the automatic route another to try.
+        assert_eq!(failure.error().code, ErrorCode::UnsupportedCapability);
+        assert_nothing_entered(&bus, text);
+    }
+}

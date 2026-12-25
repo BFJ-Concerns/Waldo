@@ -127,7 +127,8 @@ that route could check:
   interface and leaves the caret after it. It then reads the field, and
   `executed` means Waldo found the text there, in its place. It is
   unavailable after other input in the batch, where no element has focus,
-  where the focused element is not an editable text field, and in a window
+  where the focused element is not an editable text field, where the caret may
+  be inside a paragraph, a list or a link of rich text, and in a window
   with no accessibility tree, as a terminal or a canvas usually is. It
   takes ASCII text only. Text holding any other character, an
   accented letter, a curly quote or an emoji among them, it refuses with `unsupported_capability` in every field, before it

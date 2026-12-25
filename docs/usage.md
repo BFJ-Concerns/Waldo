@@ -996,7 +996,9 @@ focus, where a paste or the accessibility route would insert the characters.
 The accessibility route sets that edit through the field's editable-text
 interface and leaves the caret after the text, as a paste or typing would; it
 enters ASCII text only, since toolkits count the length of other text
-differently, and is unavailable for text holding any other character. It reads
+differently, and is unavailable for text holding any other character. In rich
+text it is unavailable where the caret may be inside a paragraph, a list or a
+link, since the field's interface would replace the whole of it. It reads
 the field back and receipts the entry `indeterminate` when it cannot: in a
 password field, when the field does not show the text before the deadline, or
 when it does not answer the edit within two seconds and so may not have taken
