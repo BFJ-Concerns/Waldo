@@ -1504,13 +1504,317 @@ async fn text_entry_finds_the_focus_input_gave_without_observing_it() {
     assert_eq!(recorded()["a"], "alpha");
 }
 
+/// Text longer than an observation reads whole, and than the compositor's
+/// connection takes at once: pasted over all a field holds and into the middle
+/// of a field already too long to read whole, and typed.
+#[tokio::test]
+#[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
+async fn long_text_goes_in_whole_and_its_receipt_says_so() {
+    let root = TestDirectory::new("wdlong");
+    let ambient =
+        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+    let socket = root.0.join("controller.sock");
+    let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
+    let mut client = connect_daemon(&socket, "long-text").await;
+    let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
+    let record = root.0.join("text-entry.json");
+    let _app = launch_text_entry(&ambient, &record);
+    let (mut frame, ..) = observe_field_b(&mut client, &desktop, None, None).await;
+
+    let numbered = |line: &str, count: usize| -> String {
+        (0..count)
+            .map(|number| format!("{line} {number:04}. "))
+            .collect()
+    };
+    let typed = numbered("typed", 340);
+    let pasted = numbered("naïve – pasté", 50);
+    let longest = numbered("naïve – pasté", 1000);
+    let within = numbered("within", 50);
+    assert!(typed.len() > 4000 && longest.chars().count() >= 20_000);
+    let enter = |text: &str, route| Action::Text {
+        text: text.into(),
+        route,
+    };
+    let chord = |keys: &[&str]| Action::KeyChord {
+        keys: keys.iter().map(|&key| key.into()).collect(),
+    };
+
+    // Field A has the focus as the window opens. GTK takes many seconds over
+    // each key in an entry of thousands of characters, so the paste that
+    // moves the caret first comes while the field is shorter.
+    let steps = [
+        (
+            vec![
+                chord(&["ctrl", "a"]),
+                enter(&pasted, waldo_protocol::TextRoutePreference::ClipboardPaste),
+            ],
+            pasted.clone(),
+        ),
+        (
+            vec![
+                chord(&["Home"]),
+                chord(&["Right"]),
+                enter(&within, waldo_protocol::TextRoutePreference::ClipboardPaste),
+            ],
+            format!("n{within}{}", &pasted[1..]),
+        ),
+        (
+            vec![
+                chord(&["ctrl", "a"]),
+                enter(&typed, waldo_protocol::TextRoutePreference::VirtualKeyboard),
+            ],
+            typed.clone(),
+        ),
+        (
+            vec![
+                chord(&["ctrl", "a"]),
+                enter(
+                    &longest,
+                    waldo_protocol::TextRoutePreference::ClipboardPaste,
+                ),
+            ],
+            longest.clone(),
+        ),
+    ];
+    for (actions, expected) in steps {
+        let count = actions.len();
+        let result = send_act(&mut client, &frame, actions).await;
+        assert_executed(&result, count);
+        eventually("the field to hold the whole text", || {
+            (recorded_fields(&record)["a"] == expected.as_str()).then_some(())
+        })
+        .await;
+        frame = observe_elements(&mut client, &desktop, None).await;
+    }
+}
+
+/// What a person does to the windows of their desktop as an agent types.
+#[derive(Clone, Copy, Debug)]
+enum Turn {
+    /// Turns to another window.
+    Away,
+    /// Closes the window being typed into.
+    Closes,
+    /// Opens another window.
+    Opens,
+}
+
+/// Long text is typed no further once its window loses the focus: where a
+/// person turns to another, closes it or opens one over it. At most the last
+/// few characters reach the window that has the focus then, and the receipt
+/// says how many were sent and how many of those may have.
+#[tokio::test]
+#[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
+async fn typing_stops_where_its_window_loses_the_focus() {
+    let root = TestDirectory::new("wdturn");
+    let ambient =
+        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+    let socket = root.0.join("controller.sock");
+    let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
+    let mut client = connect_daemon(&socket, "turning-away").await;
+    let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
+    let niri = ambient.endpoints().niri_socket().unwrap().to_owned();
+    let digits = |record: &Path| {
+        let recorded = recorded_fields(record);
+        ["a", "typed"]
+            .iter()
+            .flat_map(|part| recorded[part].as_str().unwrap_or("").chars())
+            .filter(char::is_ascii_digit)
+            .count()
+    };
+    let text = "0123456789".repeat(6_000);
+
+    for turn in [Turn::Away, Turn::Closes, Turn::Opens] {
+        let named = |name: &str| root.0.join(format!("{turn:?}-{name}"));
+        let (other_record, typed_record) = (named("other.json"), named("typed.json"));
+        let opens = named("opens");
+        let _other = launch_gtk(
+            &ambient,
+            "text_entry.py",
+            &[other_record.as_os_str(), opens.as_os_str()],
+        );
+        eventually("the other window to be ready", || {
+            other_record.with_extension("ready").exists().then_some(())
+        })
+        .await;
+        let mut other_id = None;
+        if !matches!(turn, Turn::Opens) {
+            fs::write(&opens, "").unwrap();
+            other_id = Some(observe_field_b(&mut client, &desktop, None, None).await.1);
+        }
+        let typed_in = launch_text_entry(&ambient, &typed_record);
+        let (frame, ..) = observe_field_b(&mut client, &desktop, None, other_id.as_ref()).await;
+
+        let person = async {
+            eventually("the typing to begin", || {
+                (digits(&typed_record) > 0).then_some(())
+            })
+            .await;
+            match turn {
+                Turn::Away => {
+                    let id = &other_id.as_ref().unwrap().0;
+                    let mut niri = std::os::unix::net::UnixStream::connect(&niri).unwrap();
+                    writeln!(niri, r#"{{"Action":{{"FocusWindow":{{"id":{id}}}}}}}"#).unwrap();
+                    let mut reply = String::new();
+                    std::io::BufRead::read_line(&mut std::io::BufReader::new(niri), &mut reply)
+                        .unwrap();
+                    assert!(reply.contains("Handled"), "{reply}");
+                    Some(typed_in)
+                }
+                Turn::Closes => {
+                    drop(typed_in);
+                    None
+                }
+                Turn::Opens => {
+                    fs::write(&opens, "").unwrap();
+                    Some(typed_in)
+                }
+            }
+        };
+        // The key sink, two Tabs on, takes keys in faster than a field does.
+        let tab = Action::KeyChord {
+            keys: vec!["Tab".into()],
+        };
+        let long_text = Action::Text {
+            text: text.clone(),
+            route: waldo_protocol::TextRoutePreference::VirtualKeyboard,
+        };
+        let typing = vec![tab.clone(), tab, long_text];
+        let (result, typed_in) = tokio::join!(send_act(&mut client, &frame, typing), person);
+
+        let receipt = &result.receipts[2];
+        assert_eq!(
+            receipt.status,
+            ReceiptStatus::Indeterminate,
+            "{turn:?}: {receipt:?}"
+        );
+        let error = receipt.error.as_ref().unwrap();
+        assert_eq!(error.code, ErrorCode::FocusChanged, "{turn:?}: {error:?}");
+        assert!(!error.retryable, "{error:?}");
+        let numbers: Vec<usize> = error
+            .message
+            .split(|character: char| !character.is_ascii_digit())
+            .filter_map(|number| number.parse().ok())
+            .collect();
+        let [sent, total, doubtful] = numbers[..] else {
+            panic!("the receipt says how much was sent: {error:?}");
+        };
+        assert!(total == text.len() && sent < total, "{turn:?}: {error:?}");
+        if typed_in.is_some() {
+            // Every character sent is in one window or the other.
+            eventually("both windows to hold what was sent", || {
+                (digits(&typed_record) + digits(&other_record) == sent).then_some(())
+            })
+            .await;
+        }
+        // No more than one burst, which is eight digits, is ever in doubt.
+        let strayed = digits(&other_record);
+        assert!(
+            strayed <= doubtful && doubtful <= 8,
+            "{turn:?}: {strayed} strayed: {error:?}"
+        );
+    }
+}
+
+/// Text typed as the compositor stands still, time and again, for longer than
+/// an application waits to repeat a held key arrives once, whole and with
+/// nothing repeated.
+#[tokio::test]
+#[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
+async fn no_key_repeats_while_the_compositor_stands_still() {
+    let root = TestDirectory::new("wdstill");
+    let ambient =
+        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+    let socket = root.0.join("controller.sock");
+    let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
+    let mut client = connect_daemon(&socket, "standstill").await;
+    let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
+    let record = root.0.join("text-entry.json");
+    let _app = launch_text_entry(&ambient, &record);
+    let (frame, ..) = observe_field_b(&mut client, &desktop, None, None).await;
+    let niri = std::os::unix::net::UnixStream::connect(ambient.endpoints().niri_socket().unwrap())
+        .unwrap();
+    let compositor =
+        nix::sys::socket::getsockopt(&niri, nix::sys::socket::sockopt::PeerCredentials)
+            .unwrap()
+            .pid();
+
+    let typed = || {
+        let recorded = recorded_fields(&record);
+        recorded["typed"].as_str().unwrap_or("").to_owned()
+    };
+    // The compositor disconnects an application that falls tens of thousands
+    // of keys behind, which a slow machine's can, so the text is shorter and
+    // is typed again where it was all sent before the standstill began.
+    let text = "0123456789".repeat(1_000);
+    let tab = Action::KeyChord {
+        keys: vec!["Tab".into()],
+    };
+    let result = send_act(&mut client, &frame, vec![tab.clone(), tab]).await;
+    assert_executed(&result, 2);
+    let mut expected = String::new();
+    let mut stood_still = false;
+    for _ in 0..5 {
+        let before = expected.len();
+        expected.push_str(&text);
+        let standstill = async {
+            eventually("the typing to begin", || {
+                (typed().len() > before).then_some(())
+            })
+            .await;
+            // GTK repeats a key held for 600 milliseconds, once it has taken
+            // in the keys before. A standstill can chance on a moment between
+            // keys, so there are several.
+            let mut went_on_at = None;
+            for _ in 0..5 {
+                let stopped = Stopped::stop_pid(compositor);
+                tokio::time::sleep(Duration::from_millis(2500)).await;
+                drop(stopped);
+                went_on_at.get_or_insert_with(Instant::now);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            went_on_at.unwrap()
+        };
+        let typing = async {
+            let long_text = Action::Text {
+                text: text.clone(),
+                route: waldo_protocol::TextRoutePreference::VirtualKeyboard,
+            };
+            let result = send_act(&mut client, &frame, vec![long_text]).await;
+            (result, Instant::now())
+        };
+        let ((result, typed_at), went_on_at) = tokio::join!(typing, standstill);
+        assert_executed(&result, 1);
+        eventually("the whole text to arrive", || {
+            (typed().len() >= expected.len()).then_some(())
+        })
+        .await;
+        let arrived = typed();
+        assert!(
+            arrived == expected,
+            "{} characters arrived of {}",
+            arrived.len(),
+            expected.len()
+        );
+        stood_still = typed_at > went_on_at;
+        if stood_still {
+            break;
+        }
+    }
+    assert!(stood_still, "every standstill came after the typing");
+}
+
 /// Keeps a process stopped with SIGSTOP, as a hung application is, and
 /// lets it go on when dropped.
 struct Stopped(nix::unistd::Pid);
 
 impl Stopped {
     fn stop(process: &Process) -> Self {
-        let pid = nix::unistd::Pid::from_raw(process.0.id() as i32);
+        Self::stop_pid(process.0.id() as i32)
+    }
+
+    fn stop_pid(pid: i32) -> Self {
+        let pid = nix::unistd::Pid::from_raw(pid);
         nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGSTOP).unwrap();
         Self(pid)
     }
@@ -3307,15 +3611,10 @@ fn chromium(root: &TestDirectory) -> Command {
         "chromium",
         "chromium-browser",
         "brave",
+        "brave-browser",
     ]));
     browser
-        .args([
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-gpu",
-            "--password-store=basic",
-            "--ozone-platform=wayland",
-        ])
+        .args(["--no-first-run", "--no-default-browser-check"])
         .arg(format!(
             "--user-data-dir={}",
             root.0.join("profile").display()

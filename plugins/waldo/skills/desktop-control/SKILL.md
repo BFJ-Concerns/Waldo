@@ -106,14 +106,13 @@ desktop or their accounts.
 
 ### When your private desktop ends
 
-A private desktop can end while the task still needs it, with everything
-launched in it. The sign is `unknown_desktop` from a request naming its
-`desktop_id`. An Act, which names no desktop, only fails as stale, and the
-Observe after it gives the sign. Read `references/private-desktop-ended.md`
-then, before your next request. Whatever it leads to, the task does not move to the live desktop,
-and an act that would happen a second time if repeated — a form submitted,
-a message sent, an order placed — is not sent again on a guess when the
-desktop ended before anything showed whether it took effect.
+A private desktop can end mid-task, with everything launched in it. The sign
+is `unknown_desktop`, from a request naming it or in the `completion_error` of
+an Act it cut short. A later Act may only fail as stale, and the Observe after
+it gives the sign. Read `references/private-desktop-ended.md` before your next
+request. Do not move the task to the live desktop, nor repeat on a guess an act
+that would then happen twice: a form submitted, a message sent, an order
+placed.
 
 ## Control loop
 
@@ -178,7 +177,7 @@ desktop ended before anything showed whether it took effect.
    Waldo says why wherever it refuses a request or returns less than was
    asked, in an `error`, a `completion_error` or a limitation. Read
    `references/errors-and-limitations.md` before you send anything again
-   after one: it says what ran and what the error asks of you.
+   after one, or after an interrupted Act: it says what ran and what to do.
 6. Ground the next batch in fresh evidence. The Act result's own
    post-action observation is grounding when it is present, shows the
    source the next batch needs, and the batch ran to its end or stopped
@@ -291,6 +290,9 @@ are `{"type":"window_exists","window_id":"16"}`,
   `owner` and the connection driving it. On the live desktop the operator and
   other agents share that one lease. When the operator asks for control,
   stop and wait until they hand it back.
+- An Act the operator interrupts returns nothing, but Waldo has stopped it,
+  maybe part done, and released every desktop you were driving: never say you
+  still hold one.
 
 ## Applications you launch
 

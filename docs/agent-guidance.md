@@ -77,18 +77,19 @@ agent needs it.
   there, which needs no permission. If it is, or the agent cannot tell, it calls
   `permission` with `{"needed":["live_desktop"]}` and launches only on a yes.
 - **The home of a launched program.** A program launched onto a private
-  desktop has a `HOME` made for that desktop: empty when the desktop
-  starts, and removed with everything in it when the desktop ends. The
-  agent reaches the operator's files by their full paths, saves anything
-  that must outlast the desktop outside that home, and expects each
-  application to start with none of the operator's settings or logins
-  where it looks for them under `HOME` or the XDG directories. Only the
-  variables [Launching onto a private desktop](usage.md#launching-onto-a-private-desktop)
-  lists are changed: a launch command that names the operator's own
-  profile or settings directory, or a variable inherited from the agent's
-  shell that names one, still leads the application to it, and an instance
-  of the operator's already using that profile may then take the launch
-  and open nothing on the private desktop, as the item above describes.
+  desktop has a `HOME` made for that desktop: it holds nothing of the
+  operator's when the desktop starts, and is removed with everything in it
+  when the desktop ends. The agent reaches the operator's files by their full
+  paths, saves anything that must outlast the desktop outside that home, and
+  expects each application to start with none of the operator's settings or
+  logins where it looks for them under `HOME` or the XDG directories. Only the
+  variables [Launching onto a private
+  desktop](usage.md#launching-onto-a-private-desktop) lists are changed: a
+  launch command that names the operator's own profile or settings directory,
+  or a variable inherited from the agent's shell that names one, still leads
+  the application to it, and an instance of the operator's already using that
+  profile may then take the launch and open nothing on the private desktop, as
+  the item above describes.
 - **The windows of a launched program.** A window's `pid` in Query is the
   process Niri reports for the window, which need not be the process the
   agent launched; Waldo passes on Niri's value unchanged. So the agent
@@ -644,8 +645,23 @@ put back:
   `waldo end-desktop` that ended a lease: what could not be put back. The agent
   tells the operator. A handover that fails after the clean-up puts the report
   in its error's message.
+- **`cancelled_acts`** on any result: what became of each Act whose call the
+  client cancelled while it ran, as when the operator interrupts the agent.
+  Such a call is never answered, so this comes once, on the next result. Waldo
+  stopped the batch and released every desktop the server was driving, and the
+  entry's `receipts` say how far the batch got. Its `completion_error`, where
+  the batch had one, reads as on an Act's own result, and is where an ended
+  desktop is told of. It can carry a
+  `cleanup_limitation` of its own, read as the one above. It carries a
+  `previous_lease_limitation` too where the Act's own result would have. An
+  interruption with neither an Act nor a Stop running releases nothing: an
+  agent that was driving a desktop still is, and sends a Stop to hand it back.
+- **`cancelled_stops`** on any result: the same for each Stop whose call the
+  client cancelled once it was sent. The Stop took effect all the same, and the
+  entry's `cleanup_limitation` says what it could not put back.
 - **`previous_lease_limitation`** on an Act result: the same for an earlier
-  lease on that desktop that lapsed or lost its connection. It comes once and
+  lease on that desktop that lapsed or lost its connection, or whose Stop was
+  answered to a client that had gone. It comes once and
   is no failure of this batch. The agent tells the operator, and where it names
   a key or button that may still be held, reads the image with that in mind. A
   private desktop that ends on its own leaves its report only in the
@@ -773,7 +789,12 @@ put back:
   field still had focus; and `cancelled`, where the batch was stopped while
   the action looked for the field or checked its focus. Every route checks
   the focused window, `virtual_keyboard` included: it has to be the one
-  the cited observation recorded. An accessibility edit checks the window
+  the cited observation recorded. Typed text is also stopped where its
+  window loses the focus partway, as when a person turns to another. That
+  receipt is `indeterminate` with `focus_changed`, and its message says how
+  many characters were sent and how many of the last of those may have gone
+  to another window. The agent observes and reads what the field holds before
+  typing the rest. An accessibility edit checks the window
   before
   reading the selection and checks field focus after reading the offsets.
   Keyboard input checks focus before and after the final layout and keymap
@@ -800,8 +821,9 @@ put back:
   a paste's text is on offer leaves the receipt `indeterminate`, because
   the clipboard has not yet been put back. Its code is `cancelled` where
   the Stop itself ended the action; where a check had already refused the
-  chord, the receipt keeps that refusal's code, its message adds the
-  restoration's error, and no chord was sent. Where the Stop came after
+  chord, the receipt keeps that refusal's code and message, and no chord was
+  sent. Either way the message says that the clipboard is put back as the
+  lease ends. Where the Stop came after
   the chord, the text may be in the field.
   `automatic` also tries no other route once a route is `indeterminate`: the
   text may be in the field, and the agent checks the destination, as for a
@@ -906,8 +928,8 @@ put back:
 - **What an unconfirmed paste establishes.** Readback goes through
   accessibility alone, in the element Waldo found with focus as the action
   ran; that element has to be an editable field that lets its text be read.
-  A terminal, a canvas, a password field, a field whose text would pass 512
-  characters and a window with no accessibility tree all yield
+  A terminal, a canvas, a password field and a window with no accessibility
+  tree all yield
   `indeterminate` from `clipboard_paste` however the paste went.
   `automatic` pastes with nothing to read back only where no other route
   could enter the text. When the paste times out, the receipt’s error
@@ -928,8 +950,7 @@ put back:
   find exactly that value there before the deadline. It does not show that
   the field holds something else, nor that Waldo read the field after the
   paste: focus that moved once the chord was sent, a field that stopped
-  being readable or passed 512
-  characters, an application that changed the text as it took it, and a
+  being readable, an application that changed the text as it took it, and a
   paste that never arrived all produce it.
 - **Checking the destination before sending the text again.** A paste puts
   its text at the caret or in place of the selection and leaves the rest of
@@ -997,8 +1018,8 @@ put back:
   connection's batch is still running there, or a lease on it is still being
   released. It does not close applications, remove files or end a private
   desktop. A batch cut short while it ran returns a result whose `stop_reason`
-  is `cancelled`, which does not say what ended it; its receipts say how far
-  it got. The action the Stop interrupted is `failed` with the code
+  is `cancelled`; its receipts say how far it got. Where the end of its private
+  desktop cut it short, *When a private desktop ends* says what differs. The action the Stop interrupted is `failed` with the code
   `cancelled` where it had sent nothing, a wait or a capture included, and
   `indeterminate` with `cancelled` where something may have reached the
   application. Four receipts read otherwise: a `set_text` the application has
@@ -1042,7 +1063,14 @@ request naming it by its `desktop_id` answers `unknown_desktop`, and Query's
   ended. (A request made just as the compositor stops may instead get a
   retryable `backend_failure`, which is repeated.) An Act names no desktop,
   so it fails as ordinary staleness does, with `stale_observation`; an
-  Observe of the desktop then answers `unknown_desktop`.
+  Observe of the desktop then answers `unknown_desktop`. The message says how
+  the desktop ended: closed on request with `waldo end-desktop`, closed after a
+  long time unused, or stopped with its compositor. One the operator closed is
+  no fault of Waldo's to report.
+- **A `completion_error` with `unknown_desktop` on an Act's result.** The
+  desktop ended while the batch ran, and the message says how. Keyboard and
+  pointer input the batch had sent is `indeterminate`, since the window may
+  have closed before taking it in.
 - **A retryable `unknown_desktop` on the Query that asks for a new one.**
   The agent starts a new private desktop with a Query naming `private`, the
   one time it sends `private` again. Until the controller has begun closing

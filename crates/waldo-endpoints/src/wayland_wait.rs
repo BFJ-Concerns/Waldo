@@ -3,12 +3,12 @@
 use std::{
     io,
     ops::RangeInclusive,
-    os::fd::{AsFd, OwnedFd},
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use nix::poll::PollFlags;
@@ -22,6 +22,8 @@ use wayland_client::{
 use crate::deadline::{time_left, wait_ready};
 
 const ELAPSED: &str = "Wayland reply deadline elapsed";
+/// How often a wait that a Stop also ends looks for one.
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Read the initial registry, including the compositor's acknowledgement
 /// that it has sent all initial globals.
@@ -44,6 +46,18 @@ pub fn roundtrip<State>(
     state: &mut State,
     deadline: Instant,
 ) -> io::Result<()> {
+    roundtrip_unless(connection, queue, state, deadline, None).map(drop)
+}
+
+/// As [`roundtrip`], and gives up as soon as `stopped` says so. Returns
+/// whether the compositor had processed the requests by then.
+pub fn roundtrip_unless<State>(
+    connection: &Connection,
+    queue: &mut EventQueue<State>,
+    state: &mut State,
+    deadline: Instant,
+    stopped: Option<&dyn Fn() -> bool>,
+) -> io::Result<bool> {
     let acknowledged = Arc::new(SyncReply::default());
     connection
         .send_request(
@@ -52,9 +66,53 @@ pub fn roundtrip<State>(
             Some(acknowledged.clone()),
         )
         .map_err(io::Error::other)?;
-    dispatch_until(queue, state, deadline, |_| {
+    dispatch_unless(queue, state, deadline, stopped, |_| {
         acknowledged.0.load(Ordering::Relaxed)
     })
+}
+
+/// Sends every request queued on `connection`, waiting for room where the
+/// compositor has fallen behind, unless `stopped` says to give up. Returns
+/// whether all of them were sent.
+pub fn flush_unless(
+    connection: &Connection,
+    deadline: Instant,
+    stopped: Option<&dyn Fn() -> bool>,
+) -> io::Result<bool> {
+    loop {
+        match connection.flush() {
+            Ok(()) => return Ok(true),
+            Err(WaylandError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(error) => return Err(io::Error::other(error)),
+        }
+        if stopped.is_some_and(|stopped| stopped()) {
+            return Ok(false);
+        }
+        wait_or_look(
+            connection.as_fd(),
+            PollFlags::POLLOUT,
+            deadline,
+            stopped.is_some(),
+        )?;
+    }
+}
+
+/// Waits for `descriptor` as [`wait_ready`] does. Where the caller also looks
+/// for a Stop, the wait returns early for it to look again.
+fn wait_or_look(
+    descriptor: BorrowedFd<'_>,
+    events: PollFlags,
+    deadline: Instant,
+    looks_for_stop: bool,
+) -> io::Result<()> {
+    let look_at = Instant::now() + STOP_POLL_INTERVAL;
+    if !looks_for_stop || deadline <= look_at {
+        return wait_ready(descriptor, events, deadline, ELAPSED);
+    }
+    match wait_ready(descriptor, events, look_at, ELAPSED) {
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(()),
+        waited => waited,
+    }
 }
 
 #[derive(Default)]
@@ -133,17 +191,36 @@ pub fn dispatch_until<State>(
     deadline: Instant,
     done: impl Fn(&State) -> bool,
 ) -> io::Result<()> {
+    dispatch_unless(queue, state, deadline, None, done).map(drop)
+}
+
+/// As [`dispatch_until`], returning false once `stopped` says to give up.
+fn dispatch_unless<State>(
+    queue: &mut EventQueue<State>,
+    state: &mut State,
+    deadline: Instant,
+    stopped: Option<&dyn Fn() -> bool>,
+    done: impl Fn(&State) -> bool,
+) -> io::Result<bool> {
     loop {
         time_left(deadline, ELAPSED)?;
         queue.dispatch_pending(state).map_err(io::Error::other)?;
         if done(state) {
-            return Ok(());
+            return Ok(true);
+        }
+        if stopped.is_some_and(|stopped| stopped()) {
+            return Ok(false);
         }
 
         if let Err(error) = queue.flush() {
             match error {
                 WaylandError::Io(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    wait_ready(queue.as_fd(), PollFlags::POLLOUT, deadline, ELAPSED)?;
+                    wait_or_look(
+                        queue.as_fd(),
+                        PollFlags::POLLOUT,
+                        deadline,
+                        stopped.is_some(),
+                    )?;
                     continue;
                 }
                 error => return Err(io::Error::other(error)),
@@ -152,7 +229,12 @@ pub fn dispatch_until<State>(
         let Some(guard) = queue.prepare_read() else {
             continue;
         };
-        wait_ready(guard.connection_fd(), PollFlags::POLLIN, deadline, ELAPSED)?;
+        wait_or_look(
+            guard.connection_fd(),
+            PollFlags::POLLIN,
+            deadline,
+            stopped.is_some(),
+        )?;
         match guard.read() {
             Ok(_) => {}
             Err(WaylandError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {}
@@ -176,5 +258,62 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Registry {
         _: &QueueHandle<Self>,
     ) {
         update_globals(&mut state.globals, event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::scripted_compositor::ScriptedCompositor;
+
+    #[test]
+    fn a_full_connection_is_waited_for_until_there_is_room_a_stop_or_the_deadline() {
+        let (connection, mut compositor) =
+            ScriptedCompositor::pair(Duration::from_secs(10)).unwrap();
+        let mut asked = 0;
+        // Each flush empties the client's own buffer until the socket is full.
+        while connection.flush().is_ok() {
+            for _ in 0..64 {
+                connection
+                    .display()
+                    .sync(&connection.new_event_queue::<Registry>().handle(), Callback);
+                asked += 1;
+            }
+        }
+        let soon = || Instant::now() + Duration::from_millis(30);
+        let late = flush_unless(&connection, soon(), None).unwrap_err();
+        assert_eq!(late.kind(), io::ErrorKind::TimedOut);
+
+        let looks = Cell::new(0);
+        let stopped = || {
+            looks.set(looks.get() + 1);
+            looks.get() == 3
+        };
+        let patient = Instant::now() + Duration::from_secs(30);
+        assert!(!flush_unless(&connection, patient, Some(&stopped)).unwrap());
+
+        let reader = std::thread::spawn(move || {
+            for _ in 0..asked {
+                compositor.read_request().unwrap();
+            }
+        });
+        assert!(flush_unless(&connection, patient, Some(&|| false)).unwrap());
+        reader.join().unwrap();
+    }
+
+    struct Callback;
+
+    impl Dispatch<wayland_client::protocol::wl_callback::WlCallback, Callback> for Registry {
+        fn event(
+            _: &mut Self,
+            _: &wayland_client::protocol::wl_callback::WlCallback,
+            _: wayland_client::protocol::wl_callback::Event,
+            _: &Callback,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
     }
 }

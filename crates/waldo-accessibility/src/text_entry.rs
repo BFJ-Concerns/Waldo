@@ -13,7 +13,9 @@ use waldo_protocol::{ActionRoute, ElementHandle, ErrorCode, ProtocolError};
 
 use super::{
     ACCESSIBLE, AccessibilityBackend, EDITABLE_TEXT, ObservedElement, TEXT,
-    focused_field::{FieldPlace, PlaceUnread, edited_value, read_place, read_range, text_proxy},
+    focused_field::{
+        FieldPlace, PlaceUnread, edited_value, holds_at, read_place, read_range, text_proxy,
+    },
     stale_target,
 };
 
@@ -294,11 +296,7 @@ async fn holds_edit(
     inserted: i32,
     expected_count: i32,
 ) -> Result<bool, &'static str> {
-    let count: i32 = field
-        .get_property("CharacterCount")
-        .await
-        .map_err(|_| super::focused_field::UNREADABLE)?;
-    if count != expected_count {
+    if !holds_at(field, place.start, text, expected_count).await? {
         return Ok(false);
     }
     let whole = place
@@ -306,15 +304,15 @@ async fn holds_edit(
         .as_deref()
         .ok()
         .and_then(|before| edited_value(before, place.start, place.end, text).ok());
-    let text_held = match whole {
-        Some(whole) => read_range(field, 0, count).await? == whole,
-        None => read_range(field, place.start, place.start + inserted).await? == text,
+    let rest_held = match whole {
+        Some(whole) => read_range(field, 0, expected_count).await? == whole,
+        None => true,
     };
     let caret: i32 = field
         .get_property("CaretOffset")
         .await
         .map_err(|_| "the field's caret could not be read")?;
-    Ok(text_held && caret == place.start + inserted)
+    Ok(rest_held && caret == place.start + inserted)
 }
 
 #[cfg(test)]

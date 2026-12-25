@@ -920,6 +920,99 @@ impl ActionExecutor for UnrestoredExecutor {
     }
 }
 
+/// Cannot put the clipboard back, and takes a while to find out.
+struct SlowlyUnrestoredExecutor(mpsc::Sender<()>);
+impl ActionExecutor for SlowlyUnrestoredExecutor {
+    fn execute(
+        &self,
+        action: &Action,
+        cancellation: &ExecutionToken,
+    ) -> Result<ActionExecution, ActionExecutionFailure> {
+        UnrestoredExecutor.execute(action, cancellation)
+    }
+    fn supports(&self, route: waldo_protocol::ActionRoute) -> bool {
+        UnrestoredExecutor.supports(route)
+    }
+    fn release_all(&self) -> Option<String> {
+        let _ = self.0.send(());
+        std::thread::sleep(Duration::from_millis(500));
+        UnrestoredExecutor.release_all()
+    }
+}
+
+// The clean-up holds the thread it runs on.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_result_says_what_a_cancelled_stop_left() {
+    let path = test_socket();
+    let (releasing_tx, releasing_rx) = mpsc::channel();
+    let service = ControllerService::bind_with_all_backends(
+        &path,
+        Duration::from_secs(30),
+        Arc::new(FixedInspector),
+        Arc::new(FixedCapturer),
+        Arc::new(SlowlyUnrestoredExecutor(releasing_tx)),
+    )
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let service_task = tokio::spawn(service.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
+    let (mut writer, mut reader, mcp_task) = start_test_mcp(path.clone()).await;
+    send(&mut writer, json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+        "name":"observe","arguments":{"source":{"type":"output","output_id":"DP-1"},"include_accessibility":false,"desktop":{"type":"live"}}
+    }}))
+    .await;
+    let observed = receive_within(&mut reader).await;
+    let observation_id = observed["result"]["structuredContent"]["observation"]["id"].clone();
+    send(&mut writer, json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
+        "name":"act","arguments":{"observation_id":observation_id,"actions":[{"type":"key_chord","keys":["Return"]}],"verification":[]}
+    }}))
+    .await;
+    assert_eq!(receive_within(&mut reader).await["id"], 3);
+
+    send(&mut writer, stop_call(4)).await;
+    tokio::task::spawn_blocking(move || releasing_rx.recv_timeout(Duration::from_secs(30)))
+        .await
+        .unwrap()
+        .unwrap();
+    send(
+        &mut writer,
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":4}}),
+    )
+    .await;
+
+    // The controller answers the Stop before it reads the Query.
+    let query = |id: u64| {
+        json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+            "name":"query","arguments":{"include_windows":false,"desktop":{"type":"live"}}
+        }})
+    };
+    send(&mut writer, query(5)).await;
+    let next = receive_within(&mut reader).await;
+    assert_eq!(next["id"], 5, "the cancelled stop was answered: {next}");
+    let told = &next["result"]["structuredContent"]["cancelled_stops"];
+    assert_eq!(told.as_array().map(Vec::len), Some(1), "{next}");
+    assert_eq!(
+        told[0]["cleanup_limitation"],
+        "clipboard restoration failed"
+    );
+    assert!(
+        told[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("took effect all the same")
+    );
+    send(&mut writer, query(6)).await;
+    let after = receive_within(&mut reader).await;
+    assert!(after["result"]["structuredContent"]["cancelled_stops"].is_null());
+
+    drop(writer);
+    mcp_task.await.unwrap().unwrap();
+    shutdown_tx.send(()).unwrap();
+    service_task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
+
 #[tokio::test]
 async fn stdio_stop_with_failed_cleanup_retains_release_and_reports_error() {
     let path = test_socket();
@@ -1207,6 +1300,31 @@ async fn a_cancelled_act_is_stopped_at_the_controller_and_never_answered() {
         next["result"]["structuredContent"]["result"]["driving_session"],
         Value::Null,
         "the cancellation released the driving lease as Stop does: {next}"
+    );
+    let told = &next["result"]["structuredContent"]["cancelled_acts"];
+    assert_eq!(told.as_array().map(Vec::len), Some(1), "{next}");
+    let message = told[0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("was cancelled before it was answered")
+            && message.contains("let go of every desktop"),
+        "{message}"
+    );
+    assert_eq!(
+        told[0]["receipts"][0]["error"]["code"], "cancelled",
+        "the receipts say how far the Act got: {next}"
+    );
+
+    send(
+        &mut writer,
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{
+            "name":"query","arguments":{"include_windows":false,"desktop":{"type":"live"}}
+        }}),
+    )
+    .await;
+    let after = receive(&mut reader).await;
+    assert!(
+        after["result"]["structuredContent"]["cancelled_acts"].is_null(),
+        "a cancelled Act is told of once: {after}"
     );
 
     drop(writer);
@@ -1941,6 +2059,7 @@ fn acted_with_a_slow_picture(request_id: waldo_protocol::RequestId) -> Reply {
                 "receipts": [],
                 "first_not_executed": null,
                 "stop_reason": "completed",
+                "previous_lease_limitation": "a key may still be held",
                 "observation": slow_observation(),
                 "completion_error": null,
                 "verification": [],
@@ -1981,6 +2100,11 @@ async fn an_act_cancelled_while_its_picture_is_encoded_is_stopped_and_never_answ
     send(&mut writer, stop_call(4)).await;
     let next = receive_within(&mut reader).await;
     assert_eq!(next["id"], 4, "the cancelled act was answered");
+    assert_eq!(
+        next["result"]["structuredContent"]["cancelled_acts"][0]["previous_lease_limitation"],
+        "a key may still be held",
+        "what the act alone was told was lost with its result: {next}"
+    );
 
     drop(writer);
     mcp_task.await.unwrap().unwrap();

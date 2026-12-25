@@ -251,6 +251,9 @@ async fn reply(
         ("org.freedesktop.DBus", "GetConnectionUnixProcessID") => {
             return connection.reply(&header, &std::process::id()).await;
         }
+        ("org.freedesktop.DBus", "ListNames") => {
+            return connection.reply(&header, &vec![NAME]).await;
+        }
         ("org.freedesktop.DBus", _) => return connection.reply(&header, &()).await,
         ("org.a11y.Bus", _) => {
             return connection

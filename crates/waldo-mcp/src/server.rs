@@ -15,8 +15,8 @@ use tokio::{
     task::JoinSet,
 };
 use waldo_protocol::{
-    ClientId, ClientMessage, DesktopId, DesktopKind, DesktopSelector, EndDesktopRequest,
-    ObservationId, ProtocolError, RequestId, ServerMessage, StopRequest,
+    ActionReceipt, ClientId, ClientMessage, DesktopId, DesktopKind, DesktopSelector,
+    EndDesktopRequest, ObservationId, ProtocolError, RequestId, ServerMessage, StopRequest,
 };
 use waldo_settings::{Permission, StandingPermissions};
 use waldo_socket::{PipelinedControllerClient, TransportError};
@@ -30,7 +30,9 @@ use crate::{
     permission::{Asked, Outcome, Permissions, SoFar, Told, Want},
     question::{AnsweredCalls, Channel, Made, Questions},
     resources,
-    result::{ImagePresentation, note_permission_asked, tool_failure, tool_response},
+    result::{
+        ImagePresentation, note_cancelled, note_permission_asked, tool_failure, tool_response,
+    },
     revision::{
         Era, Handshake, check_modern_request, discover, discovery_needs_metadata,
         modern_question_form, no_revision_established,
@@ -62,6 +64,10 @@ pub struct McpServer {
     permissions: Arc<Permissions>,
     /// The calls answered with a question for the client to put.
     answered_calls: Arc<AnsweredCalls>,
+    /// What became of the Acts and Stops the client cancelled, until a result
+    /// carries it. A cancelled call is never answered, so nothing else tells
+    /// the agent that Waldo let its desktops go, or what that left undone.
+    cancelled: Arc<StdMutex<CancelledCalls>>,
 }
 
 /// A connection to the controller, and what it has shown. An observation is
@@ -202,9 +208,37 @@ impl Cancellation {
     }
 }
 
-/// A tool call's result, and the private desktop stood up for it, which
-/// nothing but this result names.
-type ToolOutcome = (Value, Option<DesktopId>);
+/// What a tool call came to.
+struct ToolOutcome {
+    result: Value,
+    /// The private desktop stood up for the call, which nothing but this
+    /// result names.
+    started: Option<DesktopId>,
+    /// What an Act or a Stop did, for undoing or telling of it should the
+    /// call be cancelled before its result is sent.
+    answered: Option<Answered>,
+}
+
+impl From<Value> for ToolOutcome {
+    fn from(result: Value) -> Self {
+        Self {
+            result,
+            started: None,
+            answered: None,
+        }
+    }
+}
+
+/// An Act or a Stop the controller has answered, whose result has not been
+/// sent.
+struct Answered {
+    controller: PipelinedControllerClient,
+    kind: CallKind,
+    end: CallEnd,
+    /// Keeps the next Act waiting, so that a Stop undoing this one cannot
+    /// reach it.
+    _turn: Option<ActTurnHeld>,
+}
 
 /// What a served task hands back, or nothing for work that answers no
 /// request.
@@ -215,6 +249,7 @@ struct Served {
     key: String,
     response: Value,
     started: Option<DesktopId>,
+    answered: Option<Answered>,
 }
 
 /// How a request is answered: at once, in input order, or by a tool call
@@ -259,6 +294,7 @@ impl McpServer {
             sending: Arc::new(Mutex::new(())),
             permissions: Arc::new(Permissions::new(StandingPermissions::none())),
             answered_calls: Arc::default(),
+            cancelled: Arc::default(),
         }
     }
 
@@ -322,15 +358,16 @@ impl McpServer {
                 },
                 Some(completed) = tasks.join_next(), if !tasks.is_empty() => match completed {
                     // A call cancelled after it finished has left the
-                    // in-flight table, and its response is never sent, so a
-                    // desktop stood up for it would never be named.
+                    // in-flight table, and its response is never sent, so
+                    // what it did is undone as if it had been cancelled
+                    // while it ran.
                     Ok(Some(served)) => {
                         if in_flight.remove(&served.key).is_some() {
-                            queue(&responses, served.response);
-                        } else if let Some(desktop_id) = served.started {
+                            queue(&responses, self.with_cancelled_calls(served.response));
+                        } else {
                             let server = self.clone();
                             tasks.spawn(async move {
-                                server.end_unclaimed_desktop(desktop_id).await;
+                                server.undo_unsent(served).await;
                                 None
                             });
                         }
@@ -408,7 +445,8 @@ impl McpServer {
             form.is_some(),
         ) {
             Answer::Now(Ok(result)) => {
-                return Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+                let response = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+                return Some(self.with_cancelled_calls(response));
             }
             Answer::Now(Err(failure)) => return Some(failure.into_response(id)),
             answer => answer,
@@ -492,7 +530,7 @@ impl McpServer {
         let (cancel, cancelled) = watch::channel(false);
         tasks.spawn(async move {
             let mut cancelled = Cancellation(cancelled);
-            let (result, started) = match work {
+            let outcome = match work {
                 Work::Controller(message, place) => {
                     server
                         .call_tool(message, place, era, &channel, so_far, cancelled)
@@ -501,14 +539,15 @@ impl McpServer {
                 Work::Permission(told) => tokio::select! {
                     biased;
                     () = cancelled.requested() => return None,
-                    result = server.ask_as_told(told, &channel, so_far) => (result, None),
+                    result = server.ask_as_told(told, &channel, so_far) => result.into(),
                 },
             };
-            let result = era.complete(result);
+            let result = era.complete(outcome.result);
             Some(Served {
                 key: answers,
                 response: json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                started,
+                started: outcome.started,
+                answered: outcome.answered,
             })
         });
         in_flight.insert(key, InFlight { cancel });
@@ -605,23 +644,75 @@ impl McpServer {
         }
     }
 
-    /// Stops the batch a cancelled Act started. An Act that never reached
-    /// the controller leaves no connection to stop on.
-    async fn stop_cancelled_act(&self, controller: &PipelinedControllerClient) {
-        let stop = ClientMessage::Stop {
-            request_id: self.next_controller_request_id(),
-            request: StopRequest {},
-        };
-        match controller.request(stop).await {
-            Ok(ServerMessage::Error { error, .. }) => {
-                eprintln!(
-                    "waldo-mcp: stopping a cancelled act was refused: {}",
-                    error.message
-                );
+    /// Undoes what a cancelled call began, and keeps for the next result what
+    /// became of an Act or a Stop. `end` is the controller's answer to the
+    /// call, which for an Act comes before its answer to the Stop sent here.
+    async fn undo_cancelled(
+        &self,
+        controller: &PipelinedControllerClient,
+        kind: CallKind,
+        end: impl Future<Output = CallEnd>,
+        started: Option<DesktopId>,
+    ) {
+        match kind {
+            CallKind::Act => {
+                let stop = ClientMessage::Stop {
+                    request_id: self.next_controller_request_id(),
+                    request: StopRequest {},
+                };
+                let stopped = StopEnd::of(&controller.request(stop).await);
+                stopped.log("stopping a cancelled act");
+                let report = cancelled_act_report(end.await, stopped);
+                self.cancelled().acts.push(report);
             }
-            Ok(_) => {}
-            Err(error) => eprintln!("waldo-mcp: stopping a cancelled act failed: {error}"),
+            CallKind::Stop => {
+                if let CallEnd::Stop(stopped) = end.await {
+                    self.cancelled().stops.push(cancelled_stop_report(stopped));
+                }
+            }
+            CallKind::Other => {}
         }
+        if let Some(desktop_id) = started {
+            self.end_unclaimed_desktop(desktop_id).await;
+        }
+    }
+
+    /// [`McpServer::undo_cancelled`] for a call cancelled once it had finished
+    /// and before its result was sent.
+    async fn undo_unsent(&self, served: Served) {
+        if let Some(Answered {
+            controller,
+            kind,
+            end,
+            _turn,
+        }) = served.answered
+        {
+            let end = std::future::ready(end);
+            self.undo_cancelled(&controller, kind, end, served.started)
+                .await;
+        } else if let Some(desktop_id) = served.started {
+            self.end_unclaimed_desktop(desktop_id).await;
+        }
+    }
+
+    fn cancelled(&self) -> MutexGuard<'_, CancelledCalls> {
+        self.cancelled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A response with what became of the Acts and Stops cancelled since the
+    /// last one, where it is a tool's result and so has somewhere to carry it.
+    fn with_cancelled_calls(&self, mut response: Value) -> Value {
+        if response["result"]["structuredContent"].is_object() {
+            let CancelledCalls { acts, stops } = std::mem::take(&mut *self.cancelled());
+            for (field, reports) in [("cancelled_acts", acts), ("cancelled_stops", stops)] {
+                if !reports.is_empty() {
+                    note_cancelled(&mut response["result"], field, reports);
+                }
+            }
+        }
+        response
     }
 
     /// Serves one tool call. Under 2026-07-28, which has no session, a Query
@@ -638,7 +729,8 @@ impl McpServer {
     /// A cancelled call is answered with nothing, and undoes what it began:
     /// a cancelled Act is stopped at the controller as the `stop` tool would
     /// stop it, before the next Act takes its turn, and a desktop stood up
-    /// for a cancelled call is ended.
+    /// for a cancelled call is ended. A cancelled Stop that was sent takes
+    /// effect all the same. The next result tells of a cancelled Act or Stop.
     ///
     /// A request about the live desktop with no yes standing for it has the
     /// person asked first, through `channel`. A Stop read while they are
@@ -659,10 +751,10 @@ impl McpServer {
             Place::Stop(stop) => (None, Some(stop)),
             Place::Unordered => (None, None),
         };
-        let act = turn.is_some();
+        let kind = CallKind::of(&message);
         if let Some(turn) = &turn {
             if self.withdrawn(turn) {
-                return Some((tool_failure(withdrawn_by_stop()), None));
+                return Some(tool_failure(withdrawn_by_stop()).into());
             }
             tokio::select! {
                 biased;
@@ -675,11 +767,11 @@ impl McpServer {
         // A connection made afresh knows no observation, so nothing below may
         // answer for an Act that a Stop has withdrawn meanwhile.
         if turn.as_ref().is_some_and(|turn| self.withdrawn(turn)) {
-            return Some((tool_failure(withdrawn_by_stop()), None));
+            return Some(tool_failure(withdrawn_by_stop()).into());
         }
         let controller = match connected {
             Ok(controller) => controller,
-            Err(error) => return Some((crate::result::transport_failure(error), None)),
+            Err(error) => return Some(crate::result::transport_failure(error).into()),
         };
         // The answer a call made again brought may have been to a question it
         // no longer needs a yes for.
@@ -689,7 +781,7 @@ impl McpServer {
             About::NothingOfTheirs => {}
             About::Unknown(_) if self.permissions.live_desktop_is_permitted() => {}
             About::Unknown(observation_id) => {
-                return Some((tool_failure(unknown_observation(observation_id)), None));
+                return Some(tool_failure(unknown_observation(observation_id)).into());
             }
             About::LiveDesktop => {
                 let wanted = [Want::any(Permission::LiveDesktop)];
@@ -697,7 +789,7 @@ impl McpServer {
                     biased;
                     () = cancel.requested() => return None,
                     () = self.withdrawal(turn.as_ref()) => {
-                        return Some((tool_failure(withdrawn_by_stop()), None));
+                        return Some(tool_failure(withdrawn_by_stop()).into());
                     }
                     asked = self.permissions.ask(&wanted, channel, so_far) => asked,
                 };
@@ -717,7 +809,7 @@ impl McpServer {
                             asked_now,
                             stops_read,
                         );
-                        return Some((result, None));
+                        return Some(result.into());
                     }
                     Asked::Settled {
                         outcome: Outcome::Permitted,
@@ -733,7 +825,7 @@ impl McpServer {
                         } else {
                             self.permissions.live_desktop_refusal(outcome)
                         };
-                        return Some((tool_failure(refusal), None));
+                        return Some(tool_failure(refusal).into());
                     }
                 }
             }
@@ -744,7 +836,7 @@ impl McpServer {
                 .await
             {
                 Ok(started) => started,
-                Err(failure) => return Some((failure, None)),
+                Err(failure) => return Some(failure.into()),
             },
             Era::Handshake => None,
         };
@@ -761,18 +853,28 @@ impl McpServer {
                 return None;
             }
             if turn.as_ref().is_some_and(|turn| self.withdrawn(turn)) {
-                return Some((tool_failure(withdrawn_by_stop()), None));
+                return Some(tool_failure(withdrawn_by_stop()).into());
             }
             let pending = controller.client.send(message).await;
             stop.take();
             pending
         };
         let presentation = self.presentation;
-        let answered = async {
-            let response = pending.response().await;
-            let seen = response.as_ref().ok().and_then(|it| controller.seen(it));
-            let failed = matches!(response, Ok(ServerMessage::Error { .. }) | Err(_));
-            let result = match response {
+        let mut answer = Box::pin(pending.response());
+        let response = tokio::select! {
+            biased;
+            () = cancel.requested() => {
+                let end = async { CallEnd::of(kind, &answer.await) };
+                self.undo_cancelled(&controller.client, kind, end, started).await;
+                return None;
+            }
+            response = &mut answer => response,
+        };
+        let end = CallEnd::of(kind, &response);
+        let seen = response.as_ref().ok().and_then(|it| controller.seen(it));
+        let failed = matches!(response, Ok(ServerMessage::Error { .. }) | Err(_));
+        let rendered = async {
+            match response {
                 // Encoding a picture takes long enough to hold up a Stop
                 // read meanwhile, were it done on the runtime's own threads.
                 Ok(response) => {
@@ -781,27 +883,22 @@ impl McpServer {
                         .expect("rendering a tool result does not panic")
                 }
                 Err(error) => crate::result::transport_failure(error),
-            };
-            // Only now, since a call cancelled while its picture is encoded
-            // returns no observation.
-            if let Some((id, kind)) = seen {
-                controller.note(id, kind);
             }
-            (result, failed)
         };
-        let (mut result, failed) = tokio::select! {
+        let mut result = tokio::select! {
             biased;
             () = cancel.requested() => {
-                if act {
-                    self.stop_cancelled_act(&controller.client).await;
-                }
-                if let Some(desktop_id) = started {
-                    self.end_unclaimed_desktop(desktop_id).await;
-                }
+                let end = std::future::ready(end);
+                self.undo_cancelled(&controller.client, kind, end, started).await;
                 return None;
             }
-            answered = answered => answered,
+            result = rendered => result,
         };
+        // Only now, since a call cancelled while its picture is encoded
+        // returns no observation.
+        if let Some((id, kind)) = seen {
+            controller.note(id, kind);
+        }
         // A desktop stood up for a request that failed is one nobody was
         // told of, so nothing would ever name it again.
         let started = match started {
@@ -814,7 +911,16 @@ impl McpServer {
         if asked_now || !permission_limitations.is_empty() {
             note_permission_asked(&mut result, &permission_limitations);
         }
-        Some((result, started))
+        Some(ToolOutcome {
+            result,
+            started,
+            answered: Some(Answered {
+                controller: controller.client,
+                kind,
+                end,
+                _turn: turn,
+            }),
+        })
     }
 
     /// The controller request a tool call makes, or the tool result to
@@ -1014,6 +1120,165 @@ fn cancel(params: Option<&Value>, in_flight: &mut HashMap<String, InFlight>) {
     }
 }
 
+/// What the next result is to say of cancelled calls.
+#[derive(Default)]
+struct CancelledCalls {
+    acts: Vec<Value>,
+    stops: Vec<Value>,
+}
+
+/// What a cancelled call may have done that has to be undone or told of.
+#[derive(Clone, Copy)]
+enum CallKind {
+    Act,
+    Stop,
+    Other,
+}
+
+impl CallKind {
+    fn of(message: &ClientMessage) -> Self {
+        match message {
+            ClientMessage::Act { .. } => Self::Act,
+            ClientMessage::Stop { .. } => Self::Stop,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// What the controller's answer to a call says that must not be lost with
+/// the call's result.
+enum CallEnd {
+    Ran {
+        receipts: Vec<ActionReceipt>,
+        /// What no receipt says, as that its desktop ended under it.
+        completion_error: Option<ProtocolError>,
+        /// Told once, and so to nobody else.
+        previous_lease_limitation: Option<String>,
+    },
+    Refused(ProtocolError),
+    Unknown,
+    Stop(StopEnd),
+}
+
+impl CallEnd {
+    fn of(kind: CallKind, answer: &Result<ServerMessage, TransportError>) -> Self {
+        match (kind, answer) {
+            (CallKind::Stop, answer) => {
+                let stopped = StopEnd::of(answer);
+                stopped.log("a stop");
+                Self::Stop(stopped)
+            }
+            (_, Ok(ServerMessage::Acted { result, .. })) => Self::Ran {
+                receipts: result.receipts.clone(),
+                completion_error: result.completion_error.clone(),
+                previous_lease_limitation: result.previous_lease_limitation.clone(),
+            },
+            (_, Ok(ServerMessage::Error { error, .. })) => Self::Refused(error.clone()),
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// What a Stop came to.
+enum StopEnd {
+    Stopped { cleanup_limitation: Option<String> },
+    Unconfirmed(String),
+}
+
+impl StopEnd {
+    fn of(answer: &Result<ServerMessage, TransportError>) -> Self {
+        match answer {
+            Ok(ServerMessage::Stopped { result, .. }) => Self::Stopped {
+                cleanup_limitation: result.cleanup_limitation.clone(),
+            },
+            Ok(ServerMessage::Error { error, .. }) => Self::Unconfirmed(error.message.clone()),
+            Ok(other) => Self::Unconfirmed(format!("the controller answered with {other:?}")),
+            Err(error) => Self::Unconfirmed(error.to_string()),
+        }
+    }
+
+    /// Reports on standard error what is not a clean end, since the session
+    /// can close before any result carries it.
+    fn log(&self, doing: &str) {
+        match self {
+            Self::Stopped {
+                cleanup_limitation: None,
+            } => {}
+            Self::Stopped {
+                cleanup_limitation: Some(limitation),
+            } => eprintln!("waldo-mcp: {doing} left something unrestored: {limitation}"),
+            Self::Unconfirmed(reason) => {
+                eprintln!("waldo-mcp: {doing} was not confirmed: {reason}");
+            }
+        }
+    }
+}
+
+/// What the next result says of an Act the client cancelled before its result
+/// was sent. `stop` is what the Stop sent after it came to.
+fn cancelled_act_report(act: CallEnd, stop: StopEnd) -> Value {
+    let released = match &stop {
+        StopEnd::Stopped { .. } => {
+            "Waldo stopped it and let go of every desktop this server was driving."
+        }
+        StopEnd::Unconfirmed(_) => "Waldo could not confirm that it stopped.",
+    };
+    let ran = match &act {
+        CallEnd::Ran { .. } => "Its receipts say how far it got.",
+        CallEnd::Refused(_) => "`error` is what the controller answered it with.",
+        CallEnd::Unknown | CallEnd::Stop(_) => "How far it got is not known.",
+    };
+    let mut report = json!({
+        "message": format!(
+            "An act sent earlier was cancelled before it was answered, as when the operator interrupts the agent. {released} {ran}"
+        ),
+    });
+    match act {
+        CallEnd::Ran {
+            receipts,
+            completion_error,
+            previous_lease_limitation,
+        } => {
+            report["receipts"] = json!(receipts);
+            if let Some(error) = completion_error {
+                report["completion_error"] = json!(error);
+            }
+            if let Some(limitation) = previous_lease_limitation {
+                report["previous_lease_limitation"] = json!(limitation);
+            }
+        }
+        CallEnd::Refused(error) => report["error"] = json!(error),
+        CallEnd::Unknown | CallEnd::Stop(_) => {}
+    }
+    note_unrestored(&mut report, stop);
+    report
+}
+
+/// What the next result says of a Stop the client cancelled before its result
+/// was sent.
+fn cancelled_stop_report(stop: StopEnd) -> Value {
+    let came_to = match &stop {
+        StopEnd::Stopped { .. } => {
+            "It took effect all the same: Waldo let go of every desktop this server was driving."
+        }
+        StopEnd::Unconfirmed(_) => "Waldo could not confirm that it took effect.",
+    };
+    let mut report = json!({
+        "message": format!("A stop sent earlier was cancelled before it was answered. {came_to}"),
+    });
+    note_unrestored(&mut report, stop);
+    report
+}
+
+fn note_unrestored(report: &mut Value, stop: StopEnd) {
+    if let StopEnd::Stopped {
+        cleanup_limitation: Some(limitation),
+    } = stop
+    {
+        report["cleanup_limitation"] = json!(limitation);
+    }
+}
+
 /// What standard error is told of the end of a private desktop nobody was
 /// told of, or nothing when it ended with nothing left running.
 fn unclaimed_desktop_end_report(
@@ -1153,7 +1418,56 @@ mod tests {
     use waldo_protocol::{DesktopId, EndDesktopResult, ProtocolError, RequestId, ServerMessage};
     use waldo_socket::TransportError;
 
-    use super::{McpServer, unclaimed_desktop_end_report};
+    use super::{
+        CallEnd, CallKind, McpServer, StopEnd, cancelled_act_report, unclaimed_desktop_end_report,
+    };
+
+    /// A desktop can end after a batch's last action, as its closing
+    /// observation is taken: every receipt then stands, and only the
+    /// completion error says that the desktop has gone.
+    #[test]
+    fn a_cancelled_act_is_told_that_its_desktop_ended() {
+        let ended = json!({
+            "code": "unknown_desktop",
+            "message": "private desktop rampant-badger has ended",
+            "retryable": false
+        });
+        let answer = |completion_error: Value| {
+            Ok(serde_json::from_value(json!({
+                "type": "acted",
+                "request_id": 3,
+                "result": {
+                    "driving_session": 1,
+                    "receipts": [],
+                    "first_not_executed": null,
+                    "stop_reason": "cancelled",
+                    "completion_error": completion_error,
+                    "verification": [],
+                    "application_outcome": "inconclusive",
+                    "completion_evidence": {
+                        "frame_state": "unchanged",
+                        "settle_deadline_reached": false,
+                        "verification_agreement": "not_evaluated"
+                    }
+                }
+            }))
+            .unwrap())
+        };
+        let report = |answer| {
+            cancelled_act_report(
+                CallEnd::of(CallKind::Act, &answer),
+                StopEnd::Stopped {
+                    cleanup_limitation: None,
+                },
+            )
+        };
+        assert_eq!(report(answer(ended.clone()))["completion_error"], ended);
+        assert!(
+            report(answer(Value::Null))
+                .get("completion_error")
+                .is_none()
+        );
+    }
 
     #[test]
     fn an_unclaimed_desktop_end_is_reported_as_far_as_it_is_known() {

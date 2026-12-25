@@ -4,6 +4,7 @@ mod browser_focus;
 mod choice;
 mod focus_view;
 mod focused_field;
+mod handles;
 mod introspection;
 mod listing;
 mod paste;
@@ -36,6 +37,7 @@ use zbus::blocking::Connection;
 
 use crate::{
     bus::{Bus, Object, Unfinished},
+    handles::HandleRegistry,
     listing::{LeftOut, MAX_NODES, Reach, most_useful, walk},
     x11_owner::X11Owner,
 };
@@ -162,14 +164,6 @@ struct BackendState {
     registry: HandleRegistry,
 }
 
-/// The opaque handles issued for AT-SPI objects, each meaning the object
-/// and identity it was issued for.
-struct HandleRegistry {
-    next_handle: u64,
-    handles: BTreeMap<ElementHandle, ObservedElement>,
-    reverse_handles: BTreeMap<ObjectKey, ElementHandle>,
-}
-
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct ObjectKey {
     name: String,
@@ -183,6 +177,12 @@ struct ObservedElement {
     /// The Niri window whose tree the element was read from.
     window: WindowId,
     accessible_id: Option<String>,
+    /// Whether a snapshot gave the element a value, which is what a
+    /// `set_value` can be for.
+    showed_value: bool,
+    /// How many snapshots had been taken when the element was last known to
+    /// exist, or last asked about.
+    last_asked: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -272,14 +272,16 @@ impl AccessibilityBackend {
             bus: Bus::cancellable(&connection, &cancelled),
             endpoints: &self.endpoints,
         };
-        take_snapshot(
+        let snapshot = take_snapshot(
             &source,
             &mut state.registry,
             window,
             desktop_windows,
             observed_region,
             &cancelled,
-        )
+        )?;
+        state.registry.forget_gone(&source, &snapshot.nodes);
+        Ok(snapshot)
     }
 
     /// The element of `window`, the focused Niri window, that has focus now,
@@ -587,118 +589,11 @@ impl AccessibilityBackend {
                 false,
             ))
         })?;
-        let previous_key = {
-            let Some(current) = state.registry.handles.get_mut(element) else {
-                return Err(ActionExecutionFailure::not_executed(stale_target(
-                    "accessibility handle was retired during refresh",
-                )));
-            };
-            if current.key != observed.key || current.accessible_id != observed.accessible_id {
-                return Err(ActionExecutionFailure::not_executed(stale_target(
-                    "accessibility handle changed during refresh",
-                )));
-            }
-            let previous_key = current.key.clone();
-            current.key = refreshed.clone();
-            previous_key
-        };
-        state.registry.reverse_handles.remove(&previous_key);
         state
             .registry
-            .reverse_handles
-            .insert(refreshed.clone(), element.clone());
+            .follow_identity(element, &observed, refreshed.clone())
+            .map_err(ActionExecutionFailure::not_executed)?;
         Ok(refreshed)
-    }
-}
-
-impl HandleRegistry {
-    fn new() -> Self {
-        Self {
-            next_handle: 1,
-            handles: BTreeMap::new(),
-            reverse_handles: BTreeMap::new(),
-        }
-    }
-
-    /// The element an action names, where its handle was issued for an
-    /// element of one of `windows`: those the observation the action's batch
-    /// cites grounds `operation` in. An element of any other window is
-    /// refused, so an action never lands in a window other than the one the
-    /// agent planned it from.
-    fn observed_for_action(
-        &self,
-        element: &ElementHandle,
-        windows: &[&WindowId],
-        operation: &AccessibilityOperation,
-    ) -> Result<ObservedElement, ProtocolError> {
-        let observed = self
-            .handles
-            .get(element)
-            .ok_or_else(|| stale_target("accessibility handle is unknown"))?;
-        if !windows.contains(&&observed.window) {
-            let window = &observed.window.0;
-            let message = if matches!(operation, AccessibilityOperation::Focus {}) {
-                format!(
-                    "the element is in window {window}, which did not have focus in the cited observation, and the focus operation acts only in the window that has it; nothing was sent. To set the element's text, value or selection, or to invoke it, no focus is needed: observe with accessibility_window naming that window. Where the element itself must have focus, focus that window with a window action, observe again with include_accessibility true, and use the handle that observation gives"
-                )
-            } else {
-                format!(
-                    "the element is in window {window}, which the cited observation neither had focused nor named in accessibility_window; nothing was sent. Without focusing that window, observe again with include_accessibility true and accessibility_window naming it, and use the handle that observation gives"
-                )
-            };
-            return Err(ProtocolError {
-                code: ErrorCode::StaleAccessibilityTarget,
-                message,
-                retryable: false,
-            });
-        }
-        Ok(observed.clone())
-    }
-
-    fn handle_for(
-        &mut self,
-        key: ObjectKey,
-        window_root: ObjectKey,
-        window: &WindowId,
-        accessible_id: Option<String>,
-    ) -> ElementHandle {
-        if let Some(handle) = self.reverse_handles.get(&key).cloned() {
-            let observed = self
-                .handles
-                .get_mut(&handle)
-                .expect("every reverse handle names an issued handle");
-            let same_identity = match (&observed.accessible_id, &accessible_id) {
-                (Some(previous), Some(current)) => previous == current,
-                _ => true,
-            };
-            if same_identity && observed.window_root == window_root && observed.window == *window {
-                if accessible_id.is_some() {
-                    observed.accessible_id = accessible_id;
-                }
-                return handle;
-            }
-            // The object path now names a different control. The old handle
-            // keeps meaning the old control, so it is retired rather than
-            // silently redirected.
-            self.handles.remove(&handle);
-            self.reverse_handles.remove(&key);
-        }
-        let handle = ElementHandle(format!("element-{}", self.next_handle));
-        self.next_handle = self
-            .next_handle
-            .checked_add(1)
-            .expect("accessibility handle space exhausted");
-        self.handles.insert(
-            handle.clone(),
-            ObservedElement {
-                key: key.clone(),
-                window_root,
-                window: window.clone(),
-                accessible_id,
-            },
-        );
-        self.reverse_handles.insert(key, handle.clone());
-        handle
     }
 }
 

@@ -275,6 +275,12 @@ impl DesktopSlot {
         self.unresolved = UnresolvedCleanup::default();
     }
 
+    fn leave_report(&mut self, limitation: String) {
+        if !self.left_by_lapse.contains(&limitation) {
+            self.left_by_lapse.push(limitation);
+        }
+    }
+
     /// Starts the ending of this desktop's lease, or names the ending
     /// already under way. `None` means the desktop has no lease.
     fn begin_ending(&mut self, desktop: DesktopId) -> Option<LeaseEnding> {
@@ -1024,11 +1030,18 @@ impl Controller {
         if let Some(slot) = self.desktops.get_mut(&cleanup.desktop)
             && slot.ending == Some(cleanup.session.id)
             && let Some(limitation) = cleanup.unresolved.limitation()
-            && !slot.left_by_lapse.contains(&limitation)
         {
-            slot.left_by_lapse.push(limitation);
+            slot.leave_report(limitation);
         }
         self.end_lease(cleanup);
+    }
+
+    /// Keeps, for a desktop's next driver, what the end of a lease left
+    /// undone where the reply that was to say so reached nobody.
+    pub fn leave_lapse_report(&mut self, desktop: DesktopId, limitation: String) {
+        if let Some(slot) = self.desktops.get_mut(&desktop) {
+            slot.leave_report(limitation);
+        }
     }
 
     /// What lapsed leases on this desktop left undone, given out once.

@@ -6,6 +6,9 @@ on the screen can trail the record for as long as the machine is busy, so the
 key sink is filled with blue and with red at ten times the length of field A's
 text, drawn in the same frame as that text. The caret of the field with the
 focus blinks for ten minutes after the last input.
+
+Given a second path, the window is made ready and opens once a file is there,
+so a test chooses the moment.
 """
 
 import json
@@ -16,10 +19,11 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
-from gi.repository import Gdk, Gio, Gtk
+from gi.repository import Gdk, Gio, GLib, Gtk
 
 
 record = Path(sys.argv[1])
+open_at = Path(sys.argv[2]) if len(sys.argv) > 2 else None
 state = {"a": "alpha", "b": "", "b_selection": [0, 0], "activated": "", "typed": "", "pressed": 0}
 
 
@@ -115,9 +119,18 @@ def activate(app):
     for widget in (first, second, sink, button):
         column.append(widget)
     window.set_child(column)
-    window.present()
-    first.grab_focus()
-    save()
+
+    def open_window():
+        if open_at and not open_at.exists():
+            return GLib.SOURCE_CONTINUE
+        window.present()
+        first.grab_focus()
+        save()
+        return GLib.SOURCE_REMOVE
+
+    if open_window() == GLib.SOURCE_CONTINUE:
+        record.with_suffix(".ready").touch()
+        GLib.timeout_add(5, open_window)
 
 
 # Each process opens its own window, so a test can run two side by side.

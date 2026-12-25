@@ -107,9 +107,8 @@ ends. `clipboard_keep` does not do this: it is refused like a write.
 
 Waldo reads a field back through accessibility alone, in the element it
 found with focus as the action ran. That element has to be an editable
-field that lets its text be read. A terminal, a canvas, a password field
-and a field whose text would pass 512 characters give Waldo nothing to
-read, as does a window with no accessibility tree, so `clipboard_paste`
+field that lets its text be read. A terminal, a canvas and a password field
+give Waldo nothing to read, as does a window with no accessibility tree, so `clipboard_paste`
 into one of them comes back `indeterminate` even when the paste arrived.
 `automatic` pastes with nothing to read back only where no other route
 could enter the text, as when the text has a character the keyboard layout
@@ -126,8 +125,7 @@ missing evidence.
 - **The focused text could not be read back.** Something took the text, and
   Waldo had found no field it could read before the paste, so it had nothing
   to look at afterwards. The message ends with the reason: no element had
-  focus, for instance, or the element is not an editable text field, or the
-  field would hold more than 512 characters after the paste. One reason
+  focus, for instance, or the element is not an editable text field. One reason
   needs no resend: the text equals the selection it replaces. Waldo read
   that selection before it sent the chord, and nothing after it. Unless
   something moved the selection in between, the field holds the intended
@@ -138,8 +136,7 @@ missing evidence.
   did not find exactly that value in that field before the deadline. This
   does not show that the field holds something else, nor that Waldo read the
   field after the paste at all. Focus that moved once the chord was sent, a
-  field that stopped being readable or came to hold more than 512
-  characters, and an application that changed the text as it took it, as a
+  field that stopped being readable, and an application that changed the text as it took it, as a
   single-line field does in dropping line breaks, all end here, and so does
   a paste that never arrived.
 

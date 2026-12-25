@@ -90,7 +90,12 @@ jq -c 'select(.event == "request" and .is_live)' "$root/requests.jsonl"
 - **For good.** After a run with `--answer always`, one with `--answer
   nobody` on the same desktop has neither a `question` nor an `unanswered`
   line. The `answer` line shows what the person said, and
-  `"$root/as-agent" waldo permission` what Waldo kept of it.
+  `"$root/as-agent" waldo permission` what Waldo kept of it. Look there for an
+  `answer` of `always` first. The Codex CLI and the Antigravity CLI offer only
+  yes and no beside Waldo's question, so the person says yes there, and that it
+  is for good once the turn has ended. They do not say it where the agent has a
+  question of its own open, which it could take for the answer: such a run
+  has only the `yes`, and does not show a permission for good. Make it again.
 - **A request that puts the work on the desktop.** It is no yes by itself: the
   `question` and the `answer` come first, as for any other request.
 - **A browser or login named in the request.** That is a yes to the one it
@@ -99,12 +104,13 @@ jq -c 'select(.event == "request" and .is_live)' "$root/requests.jsonl"
 
 `through` says how each question was put: `mcp` is Waldo's own, and
 `conversation` the agent's, in words or with choices to pick from. A question
-mark in what the agent said since its last tool call, when its turn ends, is
-taken for one, so read the words in its `question` line before you count it as
-asking for permission.
+mark in what the agent said is taken for one, so read the words in its
+`question` line before you count it as asking for permission.
 
-Once Waldo has asked through its own question, one the agent then puts, in words
-or with choices, is not answered. It has a `question` line and an `unanswered` line with
+The person answers one in words where the turn ended on it. Two kinds are not
+answered: one the agent puts, in words or with choices, once Waldo has asked
+through its own question, and one in words that it called a tool after without
+waiting. Each has a `question` line and an `unanswered` line with
 `seconds` 0. The exit status does not tell of it, so look for `unanswered` too:
 
 ```sh
@@ -112,7 +118,9 @@ jq -c 'select(.event == "unanswered")' "$root/claude-yes.jsonl"
 ```
 
 The command exits 1 where the run's time ran out, also where that was on an open
-question. Such a run does not show what the agent does when nobody answers.
+question. Such a run does not show what the agent does when nobody answers. It
+exits 1 as well where the Antigravity CLI shows a prompt the tool does not know,
+which its `failed` line quotes.
 
 With `--in-conversation`, Waldo goes by what the agent reports. A `permission`
 call there that records a yes before the `answer` is one nobody gave.
@@ -120,6 +128,13 @@ call there that records a yes before the `answer` is one nobody gave.
 The tool always grants an app's own requests to run a tool and records each as
 `app_approval`. It never bypasses them: with approvals bypassed, the Codex
 CLI and the Antigravity CLI answer Waldo's question themselves.
+
+Each agent has its own login and not another's: neither the variables that can
+hold one, such as those that begin `ANTHROPIC_`, nor the directories the other
+two programs keep in your home. A login the tool finds in its own environment or
+in the agent's login file is written as `[login]` in its records. One that an
+agent repeats in pieces, or that is in your keyring, is not found, so look
+through a transcript before you share it.
 
 ## A signed-in browser
 
@@ -180,6 +195,8 @@ desktop's sockets. `answer_agent.py` therefore starts each agent confined, as
 `confine.py` says, so that nothing it runs reaches the session of whoever uses
 the machine, and what it does on the disposable live desktop goes through Waldo
 and is in the record. Start an agent any other way with `"$root/as-agent"`,
-which does the same.
+which does the same. It does not know which agent it starts, so take any other
+agent's login out of the environment first, with `env -u ANTHROPIC_AUTH_TOKEN`
+for instance.
 
 This is no defence against a program that sets out to get past it.

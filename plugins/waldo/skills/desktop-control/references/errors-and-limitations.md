@@ -29,6 +29,9 @@ request is right.
   `observation`, and a batch whose every receipt is `executed` has
   `stop_reason` `execution_failed`: Observe to see what the batch did.
   `references/outcome-and-frame-evidence.md` covers `verification`.
+  With the code `unknown_desktop` it says instead that the private desktop
+  ended while the batch ran, and how: read
+  `references/private-desktop-ended.md`.
 
 ## What a code asks of you
 
@@ -113,8 +116,9 @@ request is right.
   after a restart. The message then says that an earlier copy may have run.
   Go by that copy's result or, without one, Observe before you decide whether
   anything is still to be sent. A batch cut short while it ran returns a
-  result instead, with `stop_reason` `cancelled`, which does not say what
-  ended it: your own Stop does this, and so does the desktop ending. *A batch
+  result instead, with `stop_reason` `cancelled`: your own Stop does this, and
+  so does the desktop ending, which a `completion_error` with the code
+  `unknown_desktop` then says. *A batch
   cut short while it ran* says what its receipts then show.
 - `wait_failed`: from a `wait`, `references/long-gestures-and-waits.md` says
   what it means and how the wait is repeated. From a text action, the window
@@ -146,7 +150,8 @@ The result's `stop_reason` is `cancelled` wherever the batch was cut short,
 and each receipt says what became of its own action:
 
 - **An action that had finished** keeps the receipt it earned, `executed`
-  among them. A Stop that arrives after the last action, while Waldo
+  among them, except that keyboard and pointer input is `indeterminate` with
+  `unknown_desktop` where the desktop ended. A Stop that arrives after the last action, while Waldo
   watches the screen or takes the result's observation, changes no
   receipt: every one can be `executed`, and a final `wait` whose timeout
   had passed stays `failed` with `wait_failed`. The result may then have
@@ -169,6 +174,37 @@ and each receipt says what became of its own action:
 
 A batch cut short among its actions returns no `observation`, so Observe
 before deciding what to send again.
+
+## An Act the operator interrupted
+
+When the operator interrupts you while an Act runs, your app cancels the
+call, and a cancelled call is never answered. Waldo stops the batch as a Stop
+would and releases every desktop you were driving, the live one included. So
+there is nothing left for you to stop, and nothing you still hold: if you
+speak to the operator before your next call, say that the work was stopped and
+the desktop let go, and that some of the input may have gone in.
+
+The next result from any Waldo tool carries `cancelled_acts`, once. Read it
+before you go on. It has an entry for each Act cancelled while it ran:
+
+- **`message`** says whether Waldo stopped the Act and let the desktops go.
+  Where it could not confirm that, tell the operator so.
+- **`receipts`** say how far the batch got, and read as *A batch cut short
+  while it ran* gives them.
+- **`error`**, in place of receipts, is what the Act was refused with, and
+  *Where an error stands* says whether anything ran.
+- **`cleanup_limitation`** is something Waldo could not put back: tell the
+  operator what it says.
+
+An Act cancelled while it still waited its turn ran nothing and has no entry.
+
+Then Observe, and plan from what the desktop shows now: the operator may have
+changed it since. Input that may have gone in is not sent again on a guess.
+The next Act takes the desktop again by itself.
+
+An interruption that comes while neither an Act nor a Stop is running releases
+nothing. If you
+were driving a desktop then, you still are: Stop to hand it back.
 
 ## An application that has stopped answering
 
@@ -253,7 +289,8 @@ not put back. Read the one that applies instead of inferring the cause.
   and what the limitation leaves unconfirmed.
 - **`previous_lease_limitation` on an Act's result.** An earlier driving
   lease on this desktop, another agent's or one of your own, sat idle too
-  long or lost its connection, and Waldo could not undo everything it had
+  long, lost its connection or was stopped by a client that had gone before
+  the answer, and Waldo could not undo everything it had
   left. This batch did not fail for it: its receipts and outcome stand, so
   send nothing again on that account. Tell the operator what it says.
   Waldo says it once, and has otherwise only written it to its service log.

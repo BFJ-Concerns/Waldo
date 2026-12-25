@@ -21,6 +21,7 @@ waldo-controller = { path = "../waldo-controller" }
 waldo-protocol = { path = "../waldo-protocol" }
 wayland-client.workspace = true
 wayland-backend.workspace = true
+wayland-protocols-wlr.workspace = true
 wayland-scanner.workspace = true
 xkbcommon.workspace = true
 

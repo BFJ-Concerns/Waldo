@@ -32,7 +32,7 @@ jobs:
           # Niri's windowed backend loads libxkbcommon-x11 at runtime.
           sudo apt-get install -y --no-install-recommends \
             libxkbcommon-dev libxkbcommon-x11-0 libx11-data \
-            systemd dbus-user-session at-spi2-core jq rsync wl-clipboard \
+            systemd dbus-user-session at-spi2-core gnome-keyring jq rsync wl-clipboard \
             xvfb xauth xwayland python3-gi gir1.2-gtk-4.0 \
             python3-pyside6.qttest python3-pyside6.qtwidgets qt6-wayland libgl1-mesa-dri \
             language-pack-gnome-fr-base \

@@ -1,6 +1,6 @@
 //! Waiting on a descriptor until a deadline, for the backends to share, so
 //! that each counts its remaining time and retries an empty or interrupted
-//! poll alike. The clipboard's waits, which a Stop also ends, are its own.
+//! poll alike.
 
 use std::{
     io,
@@ -32,6 +32,17 @@ pub fn wait_ready(
     deadline: Instant,
     elapsed: &'static str,
 ) -> io::Result<()> {
+    ready_events(descriptor, events, deadline, elapsed).map(|_| ())
+}
+
+/// Waits as [`wait_ready`] does, and gives what `descriptor` was ready with,
+/// for a caller that treats one that has hung up apart.
+pub fn ready_events(
+    descriptor: BorrowedFd<'_>,
+    events: PollFlags,
+    deadline: Instant,
+    elapsed: &'static str,
+) -> io::Result<PollFlags> {
     let mut descriptors = [PollFd::new(descriptor, events)];
     loop {
         // At least a millisecond, so that the last fraction of one is waited
@@ -41,7 +52,7 @@ pub fn wait_ready(
             .clamp(1, u128::from(u16::MAX)) as u16;
         match poll(&mut descriptors, timeout) {
             Ok(0) | Err(Errno::EINTR) => continue,
-            Ok(_) => return Ok(()),
+            Ok(_) => return Ok(descriptors[0].revents().unwrap_or_else(PollFlags::empty)),
             Err(error) => return Err(error.into()),
         }
     }
@@ -69,5 +80,19 @@ mod tests {
         wait(Instant::now() + Duration::from_secs(30)).unwrap();
         let late = wait(started).unwrap_err();
         assert_eq!(late.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn a_wait_tells_a_descriptor_that_hung_up_from_one_with_something_to_read() {
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        let events = || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            ready_events(reader.as_fd(), PollFlags::POLLIN, deadline, "nothing came").unwrap()
+        };
+
+        writer.write_all(b"x").unwrap();
+        assert_eq!(events(), PollFlags::POLLIN);
+        drop(writer);
+        assert!(events().contains(PollFlags::POLLHUP));
     }
 }
