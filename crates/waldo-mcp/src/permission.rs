@@ -269,6 +269,8 @@ pub(crate) struct SoFar {
     pub limitations: Vec<String>,
     /// Whether a question put for this call has been answered or closed.
     pub asked_now: bool,
+    /// Whether one of those answers was a yes.
+    pub yes_now: bool,
     /// What had been taken back as the call was first made.
     pub taken_back: TakenBack,
 }
@@ -280,6 +282,9 @@ pub(crate) enum Asked {
         limitations: Vec<String>,
         /// Whether the answer came just now, and not from an earlier call.
         asked_now: bool,
+        /// Whether a yes to some of it came just now, which it can beside a no
+        /// to the rest.
+        yes_now: bool,
     },
     /// The call is to be answered with this question, which has the client
     /// put it and make the call again.
@@ -329,6 +334,7 @@ impl Permissions {
             mut outcome,
             mut limitations,
             mut asked_now,
+            mut yes_now,
             taken_back,
         } = so_far;
         loop {
@@ -337,6 +343,7 @@ impl Permissions {
                     outcome,
                     limitations,
                     asked_now,
+                    yes_now,
                 };
             }
             let open = self.open(wanted, taken_back);
@@ -359,6 +366,7 @@ impl Permissions {
                             outcome: None,
                             limitations,
                             asked_now,
+                            yes_now,
                             taken_back,
                         },
                     };
@@ -371,11 +379,13 @@ impl Permissions {
                         asked_now |= open
                             .iter()
                             .any(|&permission| !self.is_withdrawn(permission, taken_back));
+                        yes_now |= open.iter().any(|&permission| !self.lacks(permission));
                         continue;
                     }
                     let answered = questions.put(question, *form, *act).await;
                     outcome = answered.outcome;
                     asked_now |= answered.asked_now;
+                    yes_now |= answered.yes_now;
                     limitations.extend(answered.limitations);
                 }
             }
@@ -387,6 +397,7 @@ impl Permissions {
     pub(crate) fn settle(&self, question: &Question, reply: Reply) -> SoFar {
         let mut so_far = SoFar {
             asked_now: reply != Reply::Unusable,
+            yes_now: matches!(reply, Reply::Accepted { .. }),
             ..SoFar::default()
         };
         match reply {
@@ -532,7 +543,7 @@ impl Permissions {
     /// asking where the call wanted anything, with whether the person was asked
     /// just now, so that an agent does not tell them of the yes they have just
     /// given as one that stood already. `message` says what to do where the
-    /// agent may not go ahead, and otherwise what `to_pass_on` gives. `declined`
+    /// agent may not go ahead, and then what `to_pass_on` gives. `declined`
     /// stands for a no the person has given in this session, so that an agent
     /// left to ask in its conversation does not ask for that as well.
     pub(crate) fn report(
@@ -557,8 +568,9 @@ impl Permissions {
         if let Some((outcome, asked_now)) = came_of_it {
             structured["outcome"] = json!(outcome);
             structured["asked_now"] = json!(asked_now);
-            if let Some(message) = outcome.message().or(to_pass_on) {
-                structured["message"] = json!(message);
+            let messages: Vec<_> = outcome.message().into_iter().chain(to_pass_on).collect();
+            if !messages.is_empty() {
+                structured["message"] = json!(messages.join(" "));
             }
         }
         let limited = !limitations.is_empty();

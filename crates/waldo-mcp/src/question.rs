@@ -375,6 +375,7 @@ impl AnsweredCall {
             .unwrap_or_default();
         so_far.limitations.splice(0..0, self.so_far.limitations);
         so_far.asked_now |= self.so_far.asked_now;
+        so_far.yes_now |= self.so_far.yes_now;
         so_far.taken_back = self.so_far.taken_back;
         so_far
     }

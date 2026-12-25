@@ -119,7 +119,7 @@ pub(crate) const PERMISSION_DISMISSED: &str = concat!(
 /// that shows a prompt of its own in place of Waldo's question. That prompt
 /// offers to allow always, and Waldo gets the same plain yes for it.
 pub(crate) const PERMISSION_ONLY_FOR_ONCE: &str = concat!(
-    "Go ahead, and tell the user: this yes ends when they quit the app, even if they picked one of its choices to always allow, since the app does not pass that on to Waldo. ",
+    "Tell the user: the yes they have just given ends when they quit the app, even if they picked one of its choices to always allow, since the app does not pass that on to Waldo. ",
     "To be asked no more on this computer, whichever agent they use, they can tell you \"always\".",
 );
 

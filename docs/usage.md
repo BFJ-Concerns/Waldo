@@ -459,9 +459,9 @@ The result gives what stands. Where the call wanted a yes, it also gives the
 the client cannot put the question. It is `declined` too where the person ended
 their yes to something the call wants after it was sent. Where it is not
 `permitted`, a `message` tells the agent what to do, in the words of the refusal a
-request for the live desktop gets. Beside `permitted` there is one only after a
-yes in the Antigravity CLI, as above. `asked_now` says whether
-the person was asked during this call, or the outcome comes from what they had
+request for the live desktop gets. After a yes for this once in the Antigravity
+CLI the `message` also has the agent tell the person how to give an always, as
+above, whatever the `outcome`. `asked_now` says whether the person was asked during this call, or the outcome comes from what they had
 said before. Each permission reads `once` or `always` where such a yes stands,
 `ask` where none does, and `declined` where the person has said no to it since
 this `waldo-mcp` process started. An agent left to ask in its conversation does

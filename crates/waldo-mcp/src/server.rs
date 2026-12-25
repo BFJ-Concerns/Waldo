@@ -637,8 +637,9 @@ impl McpServer {
                 outcome,
                 limitations,
                 asked_now,
+                yes_now,
             } => {
-                let to_pass_on = asked_now
+                let to_pass_on = yes_now
                     .then(|| self.permissions.to_pass_on(&told.wanted, channel))
                     .flatten();
                 self.permissions
@@ -813,6 +814,7 @@ impl McpServer {
                         outcome: Outcome::Permitted,
                         limitations,
                         asked_now: asked,
+                        ..
                     } => {
                         asked_now = asked;
                         permission_limitations = limitations;

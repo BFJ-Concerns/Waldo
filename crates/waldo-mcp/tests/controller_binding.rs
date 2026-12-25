@@ -4301,4 +4301,41 @@ async fn a_yes_in_the_antigravity_cli_has_the_agent_say_how_an_always_is_given()
     assert_eq!(served["structuredContent"]["live_desktop"], "always");
     assert!(served["structuredContent"].get("message").is_none());
     controller.end().await;
+
+    // A yes is told of beside a refusal of something else, and only when it is new.
+    for refused_first in [true, false] {
+        let controller = WatchedController::start();
+        let standing = controller.standing();
+        let mut client =
+            QuestionedClient::open_as("antigravity-client", controller.path.clone(), &standing)
+                .await;
+        let mut replies = [("live_desktop", "decline"), ("accounts", "accept")];
+        if !refused_first {
+            replies.reverse();
+        }
+        let [(first, reply), (_, second_reply)] = replies;
+        client
+            .call(2, "permission", json!({"needed": [first]}))
+            .await;
+        let (question, _) = client.question().await;
+        client.reply(question, json!({"action": reply})).await;
+        client.next().await;
+        let both = json!({"needed": ["live_desktop", "accounts"]});
+        client.call(3, "permission", both).await;
+        let (question, _) = client.question().await;
+        client
+            .reply(question, json!({"action": second_reply}))
+            .await;
+        let answer = client.next().await["result"]["structuredContent"].clone();
+        assert_eq!(answer["outcome"], "declined", "{answer}");
+        assert_eq!(answer["accounts"], "once", "{answer}");
+        let message = answer["message"].as_str().unwrap();
+        assert!(message.starts_with("You may not use this"), "{message}");
+        assert_eq!(
+            message.contains("tell you \"always\""),
+            refused_first,
+            "{message}"
+        );
+        controller.end().await;
+    }
 }
