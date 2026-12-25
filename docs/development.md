@@ -130,7 +130,7 @@ has open as its own leak, including one another test opened.
 ```sh
 cargo test -p waldo-private-desktop --lib -- --ignored --test-threads=1
 cargo test -p waldo-private-desktop --test nested -- --ignored
-cargo test -p waldo-clipboard --lib snapshot_reads_a_gtk_offer -- --ignored
+cargo test -p waldo-clipboard --lib -- --ignored --skip live_
 cargo test -p waldo-clipboard --test private_desktop -- --ignored
 cargo test -p waldo-service --test nested_service -- --ignored
 cargo test -p waldo-service --test private_desktop_failure -- --ignored
@@ -138,6 +138,7 @@ cargo test -p waldo-service --lib idle_reaper_ends -- --ignored
 cargo test -p waldo-service --lib executor::tests -- --ignored
 cargo test -p waldo-accessibility --lib x11_owner -- --ignored
 cargo test -p waldo-accessibility --lib a_removed_gtk_element -- --ignored
+cargo test -p waldo-verification --test clipboard_holder -- --ignored
 ```
 
 The two supervisor recovery tests need neither Niri nor Xvfb. They need a
@@ -168,7 +169,8 @@ that must not exist yet:
 scripts/conformance-container/conformance-container /path/to/evidence
 ```
 
-It passes only where the command exits 0.
+It passes only where the command exits 0. An application whose runtime is missing
+does not fail it, so read which cells the verdict counts as unavailable.
 [Conformance fixtures on a headless builder](headless-conformance.md) gives
 what the command needs, how to read the verdict it prints, how to run the same
 checks without a container, and the separate check of a transformed output.

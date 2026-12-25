@@ -16,8 +16,8 @@ installed Waldo of whoever runs them. The agent is kept off their session bus,
 except that the Antigravity CLI reads its login through it where the login is
 in the keyring. The controllers are given no session bus but the disposable
 desktop's. Both, and the request recorder, ask the systemd user manager of
-whoever runs them to keep each desktop's programs together. Each tool's `--help` lists its options and
-everything its record holds.
+whoever runs them to keep each desktop's programs together. Each tool's `--help`
+lists its options and describes its record.
 
 ## What they need
 
@@ -149,7 +149,9 @@ browser=$!
 ```
 
 This prints `ready` and the address of a page on this machine, where a made-up
-person is signed in and has saved a password. Open it on the live desktop
+person is signed in and has saved a password. It runs `google-chrome-stable`; for
+another browser add `--browser` with its command. A run that fails leaves the
+`--dir` directory behind, so delete that before you try again. Open the address on the live desktop
 with `"$root/on-desktop" "$root/browser/browser" ADDRESS`, or tell the agent
 that `$root/browser/browser` opens the person's browser, for a task it is to do
 on its private desktop. With `--signed-out` only the password is there. The
@@ -183,8 +185,11 @@ beside it, and `at work` means that they are typing. Start the agent then, and
 `kill "$person"` once it has finished. The summary says what they lost: the
 keyboard focus, letters that went elsewhere, a pointer that moved, a view that
 changed, or text they never typed. `undisturbed` is true where there was none
-of it, and null where the tool lost sight of the screen or the window, which
-also makes it exit 1: that run shows nothing, so make it again. The times in the record say which request each one followed.
+of it, and null where the tool lost sight of the screen before it saw any, which
+also makes it exit 1: that run shows nothing, so make it again. Where it exits 1
+with `undisturbed` false, it saw a disturbance before it lost sight. Closing the
+person's window counts as disturbing them. The times in the record say which
+request each one followed.
 
 A second after losing the focus the person notices, stops typing and goes back
 to their window, as people do. That can cut the agent's own work short. Where

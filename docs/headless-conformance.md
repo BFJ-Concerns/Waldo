@@ -59,9 +59,11 @@ the mixed-application task by name; and every cell that did not pass,
 with its reason. The legacy circuits and the coherent Act are counted
 under GTK, whose fixture they run. Anything else that failed the
 campaign, such as uncommitted changes in the checkout, is listed last.
-Unavailable cells include the topology and lifecycle prerequisites
-missing from the disposable session, which has one output and one
-keyboard layout. `summary.json` holds the same outcomes in full, with the
+An unavailable cell was not tried and does not fail the campaign, so a campaign
+can pass on a machine that could run only one of the toolkits. Some cells are
+always unavailable: those that need more than the disposable session's one
+output and one keyboard layout, and those the campaign has no test for, such as
+hot-plugging. `summary.json` holds the same outcomes in full, with the
 evidence for each cell. Keep the command output with the evidence
 directory for the conformance record. Each fixture's own diagnostics are
 in the evidence, not the command output: the campaign's under
@@ -78,12 +80,14 @@ failed and why. In the coherent Act that is how a wait that ran out is told,
 beside the awaited process not being seen to end. An Act that Waldo refused
 whole left nothing to judge, and the cell gives the refusal. A circuit that
 could not go on names the checks that had failed before that, and the
-coordinate circuits after it are told as not judged. An error that ends the
+coordinate circuits after it are told as not judged. Where the first of those is
+the one that could not go on, the others are not mentioned. An error that ends the
 campaign before its verdict names the cells that had failed by then.
 
-A check that fails sends Stop, and every clean-up step then runs: one that
-also fails is told by its name, beside everything the checks found. Interrupting the verifier,
-or sending it SIGTERM, asks its controller to end first, so that it releases
+An error, an Act that stopped part-way or a toolkit journey that fell short
+sends Stop. Every clean-up step then
+runs, and one that also fails is told by its name, beside everything the checks
+found. Interrupting the verifier, or sending it SIGTERM, asks its controller to end first, so that it releases
 held keys and gives back a clipboard it holds, and then ends the fixtures. That
 can take some 25 seconds. A
 campaign fails where its controller had to be killed, crashed or exited with a
@@ -124,9 +128,9 @@ click and changes the colour of one cell two and a half seconds later. One
 Act clicks, waits for `frame_changed` and captures. It passes only where the
 wait reported a change and the returned picture shows it, and
 `delayed_completion` in the circuit's `summary.json` records each part, and the
-verdict names each that was missing. It is `failed` where the grid changed and
-the wait or the picture missed it, and `inconclusive` where the grid did not do
-its part in time. A wait that times out returns no picture and is judged the
+verdict names each that was missing. It is `failed` where the grid changed while
+the Act ran and the wait or the picture missed it, and `inconclusive` where the
+Act ended before the change or the grid was not seen to do its part. The circuit fails in both cases. A wait that times out returns no picture and is judged the
 same way. Where the grid never changed at all, the circuit fails with that and
 what became of the Act, and writes no `summary.json`.
 
@@ -147,7 +151,7 @@ the check fails and says so.
 
 The mixed-application task is one journey on the campaign's live
 desktop with the GTK, Qt, Electron and XWayland fixtures open together.
-It drives the installed MCP binding through five steps:
+It drives the build's `waldo-mcp` through five steps:
 
 1. An accessibility action: the GTK fixture's delayed-completion button
    is invoked through AT-SPI.
@@ -181,8 +185,7 @@ The task is unavailable when any of the four fixtures was not admitted;
 its reason names each fixture that could not run and why, and its
 evidence points at their admission results. On a machine with only some
 of the runtimes, the task is unavailable while the other toolkits' cells
-still run. The campaign runs this scripted scenario through the installed
-MCP binding. The agent journeys judge how agents use those responses.
+still run. No agent takes part in it.
 
 `admission/toolkits/<toolkit>/result.json` records each fixture's preflight.
 A toolkit is admitted only where its display route was seen from outside
