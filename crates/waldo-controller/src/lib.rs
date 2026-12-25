@@ -542,13 +542,16 @@ impl fmt::Display for LeaseError {
                 )
             }
             Self::UnknownDesktop(desktop) => {
-                write!(formatter, "unknown desktop {desktop}")
+                write!(
+                    formatter,
+                    "unknown desktop {desktop}: it has ended, or no result gave this desktop_id"
+                )
             }
             Self::LiveDesktop => formatter.write_str("the live desktop cannot be closed"),
             Self::HeldBy(owner) => {
                 write!(
                     formatter,
-                    "the driving lease is held by connection {}",
+                    "another agent or program is driving this desktop, as connection {}; wait until it has finished, or tell the user",
                     owner.get()
                 )
             }
@@ -561,10 +564,10 @@ impl fmt::Display for LeaseError {
                 )
             }
             Self::ExecutionInProgress => {
-                formatter.write_str("the driving connection already has an action batch in flight")
+                formatter.write_str("another act is still running; send this one once that has finished")
             }
             Self::CleanupInProgress => formatter
-                .write_str("the previous driving session is still completing backend cleanup"),
+                .write_str("the last to drive this desktop is still letting go of it; try again in a moment"),
             Self::ShuttingDown => formatter.write_str("the controller is shutting down"),
             Self::DesktopCodesExhausted => formatter.write_str(
                 "the controller has issued every desktop identifier; restart it to open another desktop",

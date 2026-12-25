@@ -488,9 +488,15 @@ pub(crate) enum DesktopEnd {
 impl DesktopEnd {
     fn told_of(self, desktop: DesktopId) -> ProtocolError {
         let how = match self {
-            Self::Requested => "it was closed on request, with `waldo end-desktop`",
-            Self::Stopped => "its compositor, or another process it needs, stopped running",
-            Self::Unused => "Waldo closed it after a long time unused",
+            Self::Requested => {
+                "it was closed on request, with `waldo end-desktop`. If you did not do that, the user may have: tell them, and start another only if they want one"
+            }
+            Self::Stopped => {
+                "its compositor, or another process it needs, stopped running. A new one, which `private` starts, is empty"
+            }
+            Self::Unused => {
+                "Waldo closed it after a long time unused. A new one, which `private` starts, is empty"
+            }
             Self::Shutdown => "Waldo is shutting down",
         };
         ProtocolError {

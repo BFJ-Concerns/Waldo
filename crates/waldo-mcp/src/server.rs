@@ -1270,7 +1270,7 @@ fn cancelled_act_report(act: CallEnd, stop: StopEnd) -> Value {
     };
     let mut report = json!({
         "message": format!(
-            "An act sent earlier was cancelled before it was answered, as when the operator interrupts the agent. {released} {ran}"
+            "An act sent earlier was cancelled before it was answered, as when the user interrupts you. {released} {ran} Observe before you send any of it again."
         ),
     });
     match act {
@@ -1379,7 +1379,7 @@ fn withdrawn_before_a_yes() -> ProtocolError {
     let withdrawn = withdrawn_by_stop();
     ProtocolError {
         message: format!(
-            "{}. The operator's yes to Waldo's question came after the stop and was not kept, so they are asked again before anything uses their live desktop",
+            "{}. The user's yes to Waldo's question came after the stop and was not kept, so they are asked again before anything uses their live desktop",
             withdrawn.message
         ),
         ..withdrawn
@@ -1390,7 +1390,7 @@ fn withdrawn_before_a_yes() -> ProtocolError {
 fn repeated_act() -> ProtocolError {
     ProtocolError {
         code: waldo_protocol::ErrorCode::Cancelled,
-        message: "Waldo has already taken the operator's answer that came with this act, or is no longer waiting for it, as after a restart. None of the actions in this copy ran, but an earlier copy of the act may have run: go by that copy's result or, without one, observe the desktop before you decide whether anything is still to be sent".into(),
+        message: "Waldo has already taken the user's answer that came with this act, or is no longer waiting for it, as after a restart. None of the actions in this copy ran, but an earlier copy of the act may have run: go by that copy's result or, without one, observe the desktop before you decide whether anything is still to be sent".into(),
         retryable: false,
     }
 }
