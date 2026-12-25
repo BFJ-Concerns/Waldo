@@ -248,8 +248,9 @@ elif args[:2] == ["plugin", "add"]:
 elif args == ["plugin", "marketplace", "list", "--json"]:
     registered = pathlib.Path(os.environ["CODEX_HOME"]) / "marketplace-root"
     root = pathlib.Path(registered.read_text()) if registered.exists() else home
-    manifest = json.loads((root / ".agents/plugins/marketplace.json").read_text())
-    print(json.dumps({"marketplaces": [{"name": manifest["name"], "root": str(root)}]}))
+    manifest = root / ".agents/plugins/marketplace.json"
+    print(json.dumps({"marketplaces": [
+        {"name": json.loads(manifest.read_text())["name"], "root": str(root)}] if manifest.exists() else []}))
 elif args == ["plugin", "list", "--json"]:
     cached = (pathlib.Path(os.environ["CODEX_HOME"]) / "plugins/cache").glob("*/waldo")
     print(json.dumps({"installed": [{"pluginId": "waldo@" + path.parent.name} for path in cached]}))
@@ -823,7 +824,9 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("No agent has tried it yet", result.stdout)
         self.assertIn("Xvfb is not on PATH", result.stdout)
+        self.assertIn("\nAdding Waldo to Codex CLI.\n", result.stdout)
         self.assertNotIn("proved", result.stdout)
+        self.assertNotIn("having it take", result.stdout)
         installation = profile["installation"]
         self.assertTrue(installation["available"])
         self.assertFalse(installation["plugin_loaded"] or installation["mcp_image_delivery"])
@@ -929,6 +932,7 @@ class InstallerTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 130, result.stderr)
                 self.assertIn("interrupted during Claude Code plugin installation and proof. Nothing needs correcting",
                               result.stderr)
+                self.assertIn("\nAdding Waldo to Claude Code and having it take one picture", result.stdout)
                 for untrue in ("not ended cleanly", "failed", "Correct what"):
                     self.assertNotIn(untrue, result.stderr)
                 diagnostic = profile["installation"]["diagnostic"]
@@ -972,6 +976,7 @@ class InstallerTests(unittest.TestCase):
         result, profile, install_root = self.rehearsal_entry(agents=())
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls(), ["waldo start", "mcp query", "mcp observe", "waldo end"])
+        self.assertIn("\nChecking that Waldo's MCP server works.", result.stdout)
         self.assertIn("returned a picture of a private desktop", result.stdout)
         self.assertIn("No agent has tried it yet", result.stdout)
         # The rehearsal's controller has gone, so there is nothing to connect to.
@@ -1235,6 +1240,62 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse(manifest.exists())
         self.assertFalse((Path(self.env["HOME"]) / ".local").exists())
 
+    def test_removal_leaves_nothing_of_a_waldo_older_than_the_record(self):
+        home = Path(self.env["HOME"])
+        market = self.root / "market/.agents/plugins/marketplace.json"
+        profile = {"WALDO_PROFILE_FILE": str(home / ".local/state/waldo/environment.json")}
+        # Codex reaches a plugin copy outside its marketplace by a link.
+        linked = profile | {"WALDO_MARKETPLACE": str(market)}
+        agents = ("claude", "codex", "agy")
+        for settings in (profile, linked):
+            for upgraded in (True, False):
+                with self.subTest(linked=settings is linked, upgraded=upgraded):
+                    result, _, _ = self.rehearsal_entry(agents=agents, canonical=True, settings=settings)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.forget_record(home / ".cargo")
+                    if upgraded:
+                        codex = shutil.copytree(self.root / "entry/operator-codex", self.root / "codex")
+                        result, _, _ = self.rehearsal_entry(
+                            agents=agents, canonical=True, managed_unit=home / ".config/systemd/user/waldod.service",
+                            settings={name: None for name in settings} | {"CODEX_HOME": str(codex)})
+                        self.assertEqual(result.returncode, 0, result.stderr)
+
+                    removed = self.uninstall()
+
+                    self.assertEqual(removed.returncode, 0, removed.stderr)
+                    held = json.loads((home / ".claude-fixture.json").read_text())
+                    self.assertEqual(held, {"marketplaces": {}, "plugins": []})
+                    for gone in (".local/share/waldo", ".local/state/waldo", ".agents/plugins"):
+                        self.assertFalse((home / gone).exists(), gone)
+                    self.assertFalse(market.parent.exists())
+                    self.assertNotIn("marketplace.json", removed.stdout)
+                    self.assertNotIn("waldo-local", removed.stdout)
+                    shutil.rmtree(self.root / "codex", ignore_errors=True)
+
+    def test_a_marketplace_of_the_persons_own_outlasts_a_waldo_older_than_the_record(self):
+        home = Path(self.env["HOME"])
+        marketplace = home / ".agents/plugins/marketplace.json"
+        beside = self.root / "mine/.claude-plugin/marketplace.json"
+        for manifest in (marketplace, beside):
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text(json.dumps({"name": "mine", "note": "kept", "plugins": []}, indent=2) + "\n")
+        before = {manifest: manifest.read_text() for manifest in (marketplace, beside)}
+        result, _, _ = self.rehearsal_entry(agents=("claude", "codex"), canonical=True, settings={
+            "WALDO_PLUGIN_HOME": str(self.root / "mine/waldo")})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.forget_record(home / ".cargo")
+        result, _, _ = self.rehearsal_entry(agents=("claude", "codex"), canonical=True,
+                                            managed_unit=home / ".config/systemd/user/waldod.service")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        removed = self.uninstall()
+
+        self.assertEqual(removed.returncode, 0, removed.stderr)
+        self.assertEqual({manifest: manifest.read_text() for manifest in before}, before)
+        held = json.loads((home / ".claude-fixture.json").read_text())
+        self.assertEqual(held, {"marketplaces": {"mine": str(self.root / "mine")}, "plugins": []})
+        self.assertFalse((self.root / "mine/waldo").exists())
+
     # Another shell: nothing the installer was given, and other places for
     # everything a shell can set for programs in general.
     def another_shell(self):
@@ -1453,6 +1514,101 @@ class InstallerTests(unittest.TestCase):
         self.assertNotIn("service stopped", self.calls())
         self.assertIn(f"Waldo's programs from {earlier / 'bin'}", removed.stdout)
         self.assertIn("the plugin copy of another Waldo", removed.stdout)
+
+    def install_at(self, cargo, moved=True, **settings):
+        """Install with the programs in a directory, over what is there."""
+        home = Path(self.env["HOME"])
+        result, _, _ = self.rehearsal_entry(
+            agents=("claude", "codex", "agy"), canonical=True,
+            managed_unit=home / ".config/systemd/user/waldod.service" if moved else None,
+            settings={"WALDO_PROFILE_FILE": str(home / "environment.json"),
+                      "WALDO_CARGO_INSTALL_ROOT": str(cargo)} | settings)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def assert_in_use_after(self, removed, before, gone):
+        """Everything but what is in the directories named stands as it was."""
+        self.assertEqual(removed.returncode, 0, removed.stderr)
+        after = self.files()
+        lost = {name for name in before.keys() - after.keys()
+                if not any(
+                    (self.root / name).is_relative_to(place) for place in gone)}
+        self.assertEqual(lost, set())
+        self.assertEqual({name: before[name] for name in after}, after)
+        self.assertNotIn("service stopped", self.calls())
+        self.assertTrue((self.root / "entry/unit").exists())
+
+    def test_removing_a_place_waldo_moved_back_from_leaves_the_one_in_use(self):
+        usual, other = Path(self.env["HOME"]) / ".cargo", self.root / "other cargo"
+        self.install_at(usual, moved=False)
+        self.install_at(other)
+        self.install_at(usual)
+        before = self.files()
+
+        removed = self.uninstall(WALDO_CARGO_INSTALL_ROOT=str(other))
+
+        self.assert_in_use_after(removed, before, [other])
+        self.assertFalse(other.exists())
+        self.assertIn(f"the Waldo in {usual}, and all it uses", removed.stdout)
+        # The later one still takes every place with it.
+        removed = self.uninstall()
+        self.assertEqual(removed.returncode, 0, removed.stderr)
+        self.assertFalse((usual / "bin/waldo").exists())
+
+    def test_the_waldo_in_use_keeps_what_it_shares_with_a_place_it_moved_from(self):
+        home = Path(self.env["HOME"])
+        # Side by side, two plugin copies share Claude Code's marketplace too.
+        for name in ("elsewhere/plugins/waldo", "home/.local/share/waldo/plugins/another"):
+            with self.subTest(name):
+                usual, other, plugin = home / ".cargo", self.root / "other cargo", self.root / name
+                self.install_at(usual, moved=False)
+                self.install_at(other, WALDO_PLUGIN_HOME=str(plugin), **(
+                    {} if "another" in name else {"WALDO_MARKETPLACE_NAME": "workshop"}))
+                before = self.files()
+
+                removed = self.uninstall(WALDO_CARGO_INSTALL_ROOT=str(usual))
+
+                self.assertEqual(removed.returncode, 0, removed.stderr)
+                self.assertTrue((home / "environment.json").exists())
+                self.assertFalse((home / ".local/share/waldo/plugins/waldo").exists())
+                self.assertFalse((usual / "bin/waldo").exists())
+                after = self.files()
+                for place in (other, plugin, home / ".config", home / ".agents", home / ".gemini"):
+                    under = str(place.relative_to(self.root))
+                    self.assertEqual({path: content for path, content in after.items() if path.startswith(under)},
+                                     {path: content for path, content in before.items() if path.startswith(under)})
+                held = json.loads((home / ".claude-fixture.json").read_text())
+                self.assertEqual(len(held["plugins"]), 1)
+                self.assertIn(held["plugins"][0].split("@")[1], held["marketplaces"])
+                self.assertEqual(self.uninstall().returncode, 0)
+                self.assertFalse((home / "environment.json").exists())
+
+    def test_a_removal_of_the_earlier_place_is_finished_without_the_one_in_use(self):
+        usual, other = Path(self.env["HOME"]) / ".cargo", self.root / "other cargo"
+        self.install_at(usual, moved=False)
+        self.install_at(other)
+        before = self.files()
+
+        stopped = self.uninstall(WALDO_CARGO_INSTALL_ROOT=str(usual), FAIL_PROBE="cargo-uninstall")
+
+        self.assertEqual(stopped.returncode, 1)
+        again = shlex.split(next(line for line in stopped.stderr.splitlines() if line.endswith("./uninstall-local")))
+        self.assertEqual(again, [f"WALDO_CARGO_INSTALL_ROOT={usual}", "./uninstall-local"])
+        self.assert_in_use_after(self.uninstall(WALDO_CARGO_INSTALL_ROOT=str(usual)), before, [usual])
+        self.assertFalse((usual / "bin/waldo").exists())
+
+    def test_a_removal_cut_short_after_the_service_still_takes_the_earlier_place(self):
+        usual, other = Path(self.env["HOME"]) / ".cargo", self.root / "other cargo"
+        self.install_at(usual, moved=False)
+        self.install_at(other)
+        stopped = self.uninstall(FAIL_PROBE="cargo-uninstall")
+        self.assertEqual(stopped.returncode, 1)
+        self.assertFalse((self.root / "entry/unit").exists())
+
+        finished = self.uninstall(WALDO_CARGO_INSTALL_ROOT=str(other))
+
+        self.assertEqual(finished.returncode, 0, finished.stderr)
+        for cargo in (usual, other):
+            self.assertFalse((cargo / "bin/waldo").exists(), cargo)
 
     def test_a_rehearsal_never_takes_the_programs_of_another_waldo_for_its_own(self):
         usual = Path(self.env["HOME"]) / ".cargo"

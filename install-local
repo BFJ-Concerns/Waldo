@@ -46,13 +46,63 @@ is_plugin_copy() {
     jq -e --arg command "$2" '.mcpServers.waldo.command == $command' "$1/.mcp.json" >/dev/null 2>&1
 }
 
+# Whether a marketplace manifest holds nothing but Waldo and what the
+# installer writes beside it.
+holds_waldo_alone() {
+    jq -e '
+        (.plugins | map(select(.name != "waldo")) | length == 0)
+        and (keys - ["interface", "name", "owner", "plugins"] == [])
+        and (.owner | keys == ["name"])
+        and (.interface == null or .interface == {"displayName": "Personal"})
+    ' "$1" >/dev/null 2>&1
+}
+
+# Prints what an installation without a record is taken to have made, of the
+# files and directories other programs could use too, from its plugin copy,
+# its Codex marketplace and its environment file. A manifest just as the
+# installer writes one is the installer's, and so are the directories that
+# carry Waldo's name. Those are only ever removed empty.
+unrecorded_creations() {
+    local plugin="$1" market="$2" profile="$3" root manifest path directory
+    if [[ -n "$plugin" ]]; then
+        printf '%s\n' "$plugin"
+        manifest="$(dirname -- "$plugin")/.claude-plugin/marketplace.json"
+        if lists_plugin_copy "$manifest" "$(dirname -- "$plugin")" "$plugin" && holds_waldo_alone "$manifest"; then
+            printf '%s\n' "$manifest" "$(dirname -- "$manifest")"
+        fi
+    fi
+    if [[ -n "$plugin" && "$market" == */.agents/plugins/marketplace.json ]]; then
+        root="$(realpath -m -- "${market%.agents/plugins/marketplace.json}")"
+        if lists_plugin_copy "$market" "$root" "$plugin"; then
+            path="$root/.agents/plugins/waldo-local"
+            if [[ -L "$path" && "$(realpath -m -- "$path")" == "$(realpath -m -- "$plugin")" ]]; then
+                printf '%s\n' "$path"
+            fi
+            if holds_waldo_alone "$market"; then
+                directory="$(dirname -- "$market")"
+                printf '%s\n' "$market" "$directory" "$(dirname -- "$directory")"
+            fi
+        fi
+    fi
+    for path in "$plugin" "$profile"; do
+        [[ -n "$path" ]] || continue
+        directory="$(dirname -- "$path")"
+        [[ "$directory/" == */waldo/* ]] || continue
+        while [[ "$directory/" == */waldo/* ]]; do
+            printf '%s\n' "$directory"
+            [[ "$(basename -- "$directory")" != waldo ]] || break
+            directory="$(dirname -- "$directory")"
+        done
+    done
+}
+
 # An installation made before the installer kept a record, put together from
 # what it left: the service file holds what it was given, the environment file
 # or an agent's marketplace leads to the plugin copy, and the copy names the
 # server it starts. What nothing shows is left out, and is then looked for in
 # the usual places.
 describe_unrecorded() {
-    local root="$1" mcp="$1/bin/waldo-mcp" unit="" environment='{}' plugin="" market="" profile="" candidate
+    local root="$1" mcp="$1/bin/waldo-mcp" unit="" environment='{}' plugin="" market="" profile="" candidate created
     for candidate in "${XDG_STATE_HOME:-$HOME/.local/state}/waldo/environment.json" \
         "$HOME/.local/state/waldo/environment.json" "${WALDO_PROFILE_FILE:-}"; do
         if [[ -f "$candidate" ]]; then
@@ -99,11 +149,12 @@ describe_unrecorded() {
             fi
         done < <(printf '%s\n' "$HOME"; marketplace_roots codex)
     fi
+    created="$(unrecorded_creations "$plugin" "$market" "$profile")" || return 1
     jq -n --argjson environment "$environment" --arg cargo_root "$root" --arg plugin_home "$plugin" \
         --arg marketplace "$market" --arg service_file "$unit" --arg profile_file "$profile" \
         --arg codex_home "$(realpath -ms -- "${CODEX_HOME:-$HOME/.codex}")" \
-        --arg claude_config_dir "${CLAUDE_CONFIG_DIR:+$(realpath -ms -- "$CLAUDE_CONFIG_DIR")}" '
-        {environment: $environment}
+        --arg claude_config_dir "${CLAUDE_CONFIG_DIR:+$(realpath -ms -- "$CLAUDE_CONFIG_DIR")}" --arg created "$created" '
+        {environment: $environment, created: ($created | split("\n") | map(select(. != "")))}
         + ({$cargo_root, $plugin_home, $marketplace, $service_file, $profile_file} | with_entries(select(.value != "")))
         + {$codex_home, $claude_config_dir}'
 }
@@ -1861,6 +1912,7 @@ export WALDO_SOURCE_REVISION
 for package in waldo-service waldo-cli waldo-mcp; do
     cargo "${cargo_install[@]}" --path "$repo_root/crates/$package"
 done
+printf 'Built Waldo. Starting its service.\n'
 
 failure_stage="controller service installation"
 if [[ "$install_mode" == redirected ]]; then
@@ -1953,6 +2005,12 @@ for agent in "${supported_agents[@]}"; do
         continue
     fi
     failure_stage="${agent_names[$agent]} plugin installation and proof"
+    if [[ -n "$proof_desktop_id" ]]; then
+        printf 'Adding Waldo to %s and having it take one picture of an empty private desktop. This can take a few minutes.\n' \
+            "${agent_names[$agent]}"
+    else
+        printf 'Adding Waldo to %s.\n' "${agent_names[$agent]}"
+    fi
     if "${agent}_registration_and_proof"; then
         agent_records="$(jq --arg agent "$agent" --arg version "$agent_version" \
             --argjson proof "$agent_summary" --argjson detail "$agent_detail" \
@@ -1973,6 +2031,7 @@ fi
 
 if ((${#present_agents[@]} == 0)); then
     failure_stage="proof of the MCP server"
+    printf "Checking that Waldo's MCP server works. This can take a minute.\n"
     if ! prove_server "$proof_desktop_id"; then
         failure_reason="$server_diagnostic"
         printf "Waldo's MCP server did not pass its check: %s\n" "$server_diagnostic" >&2
