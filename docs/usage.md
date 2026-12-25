@@ -247,8 +247,8 @@ runs in its turn. `notifications/cancelled` naming a running `act`
 stops its batch as `stop` does, releasing the server's driving lease, and
 that `act` is never answered. The next tool result says what became of it
 instead, once, in `cancelled_acts`: a list with a `message` for each such
-`act`, and with its `receipts`, the `error` it was refused with, its
-`previous_lease_limitation` and the `cleanup_limitation` of the stop where
+`act`, and with its `receipts`, its `completion_error`, the `error` it was
+refused with, its `previous_lease_limitation` and the `cleanup_limitation` of the stop where
 there are any. A cancelled `stop` that had been sent takes effect all the same
 and is told of in the same way, in `cancelled_stops`. One naming an `act`
 still waiting its turn withdraws it unsent, and the running one carries on. A cancelled `observe`

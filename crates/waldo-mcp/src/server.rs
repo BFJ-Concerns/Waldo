@@ -1150,6 +1150,8 @@ impl CallKind {
 enum CallEnd {
     Ran {
         receipts: Vec<ActionReceipt>,
+        /// What no receipt says, as that its desktop ended under it.
+        completion_error: Option<ProtocolError>,
         /// Told once, and so to nobody else.
         previous_lease_limitation: Option<String>,
     },
@@ -1168,6 +1170,7 @@ impl CallEnd {
             }
             (_, Ok(ServerMessage::Acted { result, .. })) => Self::Ran {
                 receipts: result.receipts.clone(),
+                completion_error: result.completion_error.clone(),
                 previous_lease_limitation: result.previous_lease_limitation.clone(),
             },
             (_, Ok(ServerMessage::Error { error, .. })) => Self::Refused(error.clone()),
@@ -1233,9 +1236,13 @@ fn cancelled_act_report(act: CallEnd, stop: StopEnd) -> Value {
     match act {
         CallEnd::Ran {
             receipts,
+            completion_error,
             previous_lease_limitation,
         } => {
             report["receipts"] = json!(receipts);
+            if let Some(error) = completion_error {
+                report["completion_error"] = json!(error);
+            }
             if let Some(limitation) = previous_lease_limitation {
                 report["previous_lease_limitation"] = json!(limitation);
             }
@@ -1411,7 +1418,56 @@ mod tests {
     use waldo_protocol::{DesktopId, EndDesktopResult, ProtocolError, RequestId, ServerMessage};
     use waldo_socket::TransportError;
 
-    use super::{McpServer, unclaimed_desktop_end_report};
+    use super::{
+        CallEnd, CallKind, McpServer, StopEnd, cancelled_act_report, unclaimed_desktop_end_report,
+    };
+
+    /// A desktop can end after a batch's last action, as its closing
+    /// observation is taken: every receipt then stands, and only the
+    /// completion error says that the desktop has gone.
+    #[test]
+    fn a_cancelled_act_is_told_that_its_desktop_ended() {
+        let ended = json!({
+            "code": "unknown_desktop",
+            "message": "private desktop rampant-badger has ended",
+            "retryable": false
+        });
+        let answer = |completion_error: Value| {
+            Ok(serde_json::from_value(json!({
+                "type": "acted",
+                "request_id": 3,
+                "result": {
+                    "driving_session": 1,
+                    "receipts": [],
+                    "first_not_executed": null,
+                    "stop_reason": "cancelled",
+                    "completion_error": completion_error,
+                    "verification": [],
+                    "application_outcome": "inconclusive",
+                    "completion_evidence": {
+                        "frame_state": "unchanged",
+                        "settle_deadline_reached": false,
+                        "verification_agreement": "not_evaluated"
+                    }
+                }
+            }))
+            .unwrap())
+        };
+        let report = |answer| {
+            cancelled_act_report(
+                CallEnd::of(CallKind::Act, &answer),
+                StopEnd::Stopped {
+                    cleanup_limitation: None,
+                },
+            )
+        };
+        assert_eq!(report(answer(ended.clone()))["completion_error"], ended);
+        assert!(
+            report(answer(Value::Null))
+                .get("completion_error")
+                .is_none()
+        );
+    }
 
     #[test]
     fn an_unclaimed_desktop_end_is_reported_as_far_as_it_is_known() {

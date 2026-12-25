@@ -641,7 +641,9 @@ put back:
   client cancelled while it ran, as when the operator interrupts the agent.
   Such a call is never answered, so this comes once, on the next result. Waldo
   stopped the batch and released every desktop the server was driving, and the
-  entry's `receipts` say how far the batch got. It can carry a
+  entry's `receipts` say how far the batch got. Its `completion_error`, where
+  the batch had one, reads as on an Act's own result, and is where an ended
+  desktop is told of. It can carry a
   `cleanup_limitation` of its own, read as the one above. It carries a
   `previous_lease_limitation` too where the Act's own result would have. An
   interruption with neither an Act nor a Stop running releases nothing: an
