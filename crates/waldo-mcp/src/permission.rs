@@ -191,10 +191,29 @@ enum Said {
 struct ThisSession {
     live_desktop: Said,
     accounts: Said,
+    taken_back: TakenBack,
 }
 
 impl ThisSession {
     fn said(&mut self, permission: Permission) -> &mut Said {
+        match permission {
+            Permission::LiveDesktop => &mut self.live_desktop,
+            Permission::Accounts => &mut self.accounts,
+        }
+    }
+}
+
+/// How often each permission has been taken back in this session. A call that
+/// was read before the last time goes by that and asks for it no more: only a
+/// yes given since lets it go on.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TakenBack {
+    live_desktop: u64,
+    accounts: u64,
+}
+
+impl TakenBack {
+    fn times(&mut self, permission: Permission) -> &mut u64 {
         match permission {
             Permission::LiveDesktop => &mut self.live_desktop,
             Permission::Accounts => &mut self.accounts,
@@ -208,7 +227,8 @@ impl ThisSession {
 pub(crate) enum Outcome {
     /// A yes stands for all of it.
     Permitted,
-    /// The person said no, now or earlier in this session.
+    /// The person said no, now or earlier in this session, or has taken their
+    /// yes back since the call was made.
     Declined,
     /// The question was closed without an answer.
     Dismissed,
@@ -225,6 +245,8 @@ pub(crate) struct SoFar {
     pub limitations: Vec<String>,
     /// Whether a question put for this call has been answered or closed.
     pub asked_now: bool,
+    /// What had been taken back as the call was first made.
+    pub taken_back: TakenBack,
 }
 
 /// What asking for permission came to.
@@ -240,9 +262,8 @@ pub(crate) enum Asked {
     PutByClient {
         question: &'static Question,
         form: Form,
-        limitations: Vec<String>,
-        /// Whether an earlier question of this call's has been answered.
-        asked_now: bool,
+        /// What the call has of their answers before this one.
+        so_far: SoFar,
     },
 }
 
@@ -251,6 +272,9 @@ pub(crate) struct Told {
     /// What the call is to have a yes for, in the order it was named.
     pub wanted: Vec<Permission>,
     pub limitations: Vec<String>,
+    /// What had been taken back as the call was made, what it took back itself
+    /// included.
+    pub taken_back: TakenBack,
 }
 
 #[derive(Debug)]
@@ -268,8 +292,9 @@ impl Permissions {
     }
 
     /// Has the person asked for whatever of `wanted` no yes stands for, and
-    /// says what came of it. Nobody is asked for what stands already, or
-    /// again for what they have said no to in this session.
+    /// says what came of it. Nobody is asked for what stands already, for what
+    /// they have taken back since the call was made, or again for what they
+    /// have said no to in this session.
     pub(crate) async fn ask(
         &self,
         wanted: &[Permission],
@@ -280,6 +305,7 @@ impl Permissions {
             mut outcome,
             mut limitations,
             mut asked_now,
+            taken_back,
         } = so_far;
         loop {
             if let Some(outcome) = outcome {
@@ -289,7 +315,7 @@ impl Permissions {
                     asked_now,
                 };
             }
-            let open = self.open(wanted);
+            let open = self.open(wanted, taken_back);
             if open.is_empty() {
                 outcome = Some(if wanted.iter().any(|&permission| self.lacks(permission)) {
                     Outcome::Declined
@@ -305,16 +331,22 @@ impl Permissions {
                     return Asked::PutByClient {
                         question,
                         form: *form,
-                        limitations,
-                        asked_now,
+                        so_far: SoFar {
+                            outcome: None,
+                            limitations,
+                            asked_now,
+                            taken_back,
+                        },
                     };
                 }
                 Channel::Session(form, questions, act) => {
                     let _turn = questions.turn().await;
                     // The answer to a question that was out meanwhile may
-                    // have settled this one.
-                    if self.open(wanted) != open {
-                        asked_now = true;
+                    // have settled this one, or the person taken it back.
+                    if self.open(wanted, taken_back) != open {
+                        asked_now |= open
+                            .iter()
+                            .any(|&permission| !self.is_withdrawn(permission, taken_back));
                         continue;
                     }
                     let answered = questions.put(question, *form, *act).await;
@@ -362,13 +394,28 @@ impl Permissions {
     }
 
     /// What of `wanted` is still to be asked for: no yes stands for it, and
-    /// the person has not said no to it.
-    fn open(&self, wanted: &[Permission]) -> Vec<Permission> {
+    /// the person has neither said no to it nor taken it back since
+    /// `taken_back` was read.
+    fn open(&self, wanted: &[Permission], taken_back: TakenBack) -> Vec<Permission> {
         wanted
             .iter()
             .copied()
-            .filter(|&permission| self.lacks(permission) && !self.is_declined(permission))
+            .filter(|&permission| {
+                self.lacks(permission)
+                    && !self.is_declined(permission)
+                    && !self.is_withdrawn(permission, taken_back)
+            })
             .collect()
+    }
+
+    /// What the person has taken back so far, for a call that is made now.
+    pub(crate) fn taken_back(&self) -> TakenBack {
+        self.this_session().taken_back
+    }
+
+    /// Whether the person has taken this back since `taken_back` was read.
+    fn is_withdrawn(&self, permission: Permission, mut taken_back: TakenBack) -> bool {
+        *self.this_session().taken_back.times(permission) != *taken_back.times(permission)
     }
 
     fn is_declined(&self, permission: Permission) -> bool {
@@ -409,34 +456,38 @@ impl Permissions {
     ///
     /// A call made before had its answers recorded when it was first made, and
     /// the person may have changed one since, so neither it nor a second copy
-    /// of it records or wants any of them.
+    /// of it records any of them. It still wants each yes it reports, so that
+    /// one taken back since is not told as standing. A second copy does not
+    /// say when the first was made, so there any time counts.
     pub(crate) fn tell(&self, arguments: Value, made: &Made) -> Result<Told, Value> {
         let request: PermissionRequest =
             crate::server::decode_tool_arguments(arguments, "PermissionRequest")
                 .map_err(tool_failure)?;
-        let afresh = matches!(made, Made::Afresh);
         let mut limitations = Vec::new();
         let mut wanted: Vec<Permission> = Vec::new();
-        if afresh {
+        if matches!(made, Made::Afresh) {
             for subject in request.taken_back {
                 limitations.extend(self.take_back(subject.into()));
             }
         }
+        let mut taken_back = self.taken_back();
         for statement in request.said {
-            let permissions = statement.subjects.into_iter().map(Permission::from);
-            if statement.meaning != Meaning::GivesPermission {
-                wanted.extend(permissions);
-            } else if afresh {
-                for permission in permissions {
-                    limitations.extend(self.give(permission, statement.term));
-                    wanted.push(permission);
+            for permission in statement.subjects.into_iter().map(Permission::from) {
+                if statement.meaning == Meaning::GivesPermission {
+                    match made {
+                        Made::Afresh => limitations.extend(self.give(permission, statement.term)),
+                        Made::Again(_) => {}
+                        Made::Repeated => *taken_back.times(permission) = 0,
+                    }
                 }
+                wanted.push(permission);
             }
         }
         wanted.extend(request.needed.into_iter().map(Permission::from));
         Ok(Told {
             wanted,
             limitations,
+            taken_back,
         })
     }
 
@@ -484,7 +535,11 @@ impl Permissions {
     /// Records that a yes is over, or a no, and says what of it could not be
     /// done.
     fn take_back(&self, permission: Permission) -> Option<String> {
-        *self.this_session().said(permission) = Said::Nothing;
+        {
+            let mut session = self.this_session();
+            *session.said(permission) = Said::Nothing;
+            *session.taken_back.times(permission) += 1;
+        }
         self.standing.take_back(permission).err().map(|error| {
             format!(
                 "The user's always could not be taken back, and still stands for every agent: {error}. Act as though it were taken back, and tell the user."
@@ -495,18 +550,17 @@ impl Permissions {
     /// Records a yes, and says what of it could not be kept.
     fn give(&self, permission: Permission, term: Term) -> Option<String> {
         let kept = match term {
-            Term::Once => Ok(()),
-            Term::Always => self.standing.give(permission),
+            Term::Once => None,
+            Term::Always => Some(self.standing.give(permission)),
         };
-        // One that stands for good already covers this session. Noting it here
-        // as well would leave it standing once that one is taken back.
-        let stands_for_good = self.standing.is_given(permission).unwrap_or(false);
-        *self.this_session().said(permission) = if stands_for_good {
-            Said::Nothing
-        } else {
-            Said::Yes
-        };
-        kept.err().map(|error| {
+        // One that stands for good already covers this session, whether or not
+        // it could be saved again. Noting it here as well would leave it
+        // standing once that one is taken back, which another program can do
+        // as soon as it is saved.
+        let for_good =
+            matches!(kept, Some(Ok(()))) || self.standing.is_given(permission).unwrap_or(false);
+        *self.this_session().said(permission) = if for_good { Said::Nothing } else { Said::Yes };
+        kept.and_then(Result::err).filter(|_| !for_good).map(|error| {
             format!(
                 "The user's always could not be kept, and holds only until they quit the app you run in: {error}. Go ahead, and tell them that they will be asked again later."
             )
@@ -539,13 +593,19 @@ fn unreadable(error: &io::Error) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::Duration,
+    };
 
     use serde_json::{Value, json};
     use tokio::sync::mpsc;
     use waldo_settings::{Permission, StandingPermissions};
 
-    use super::{PermissionRequest, Permissions, SoFar, Statement};
+    use super::{Asked, Outcome, PermissionRequest, Permissions, SoFar, Statement, Told};
     use crate::{
         guidance::{
             PERMISSION_ASK_IN_CONVERSATION, PERMISSION_DECLINED, PERMISSION_DISMISSED,
@@ -594,6 +654,97 @@ mod tests {
         }
     }
 
+    /// Permissions kept for good in a directory of the test's own.
+    fn kept(name: &str) -> (Permissions, std::path::PathBuf) {
+        let directory =
+            std::env::temp_dir().join(format!("waldo-mcp-{name}-{}", std::process::id()));
+        let standing = StandingPermissions::in_directory(&directory);
+        (Permissions::new(standing), directory)
+    }
+
+    fn always(permissions: &Permissions) -> Told {
+        let report = json!({"said": [{
+            "exact_words": "You may always use my logins.",
+            "meaning": "gives_permission",
+            "subjects": ["accounts"],
+            "term": "always"
+        }]});
+        permissions.tell(report, &Made::Afresh).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_yes_taken_back_before_the_call_it_answered_goes_on_is_not_asked_for_again() {
+        let permissions = Arc::new(Permissions::new(StandingPermissions::none()));
+        let (outgoing, mut sent) = mpsc::unbounded_channel();
+        let questions = Arc::new(Questions::new(
+            outgoing,
+            Arc::clone(&permissions),
+            Arc::default(),
+        ));
+        let asking = tokio::spawn({
+            let permissions = Arc::clone(&permissions);
+            let channel = Channel::Session(Form::WithAlways, Arc::clone(&questions), None);
+            async move {
+                permissions
+                    .ask(&[Permission::Accounts], &channel, SoFar::default())
+                    .await
+            }
+        });
+        let question = sent.recv().await.unwrap();
+
+        // Both lines are read before the call can go on.
+        questions.answered(&question["id"], Some(json!({"action": "accept"})));
+        permissions
+            .tell(json!({"taken_back": ["accounts"]}), &Made::Afresh)
+            .unwrap();
+
+        let settled = tokio::time::timeout(Duration::from_secs(5), asking).await;
+        let Ok(Ok(Asked::Settled { outcome, .. })) = settled else {
+            panic!("the call was not settled")
+        };
+        assert_eq!(outcome, Outcome::Declined);
+        assert!(sent.try_recv().is_err(), "the question was put again");
+    }
+
+    #[test]
+    fn an_always_taken_back_as_it_is_saved_leaves_no_yes() {
+        let (permissions, directory) = kept("taken-back");
+        let file = directory.join("accounts");
+        let saving = AtomicBool::new(true);
+        let mut stood = Vec::new();
+        std::thread::scope(|scope| {
+            // As `waldo permission accounts ask` does, the moment it is there.
+            scope.spawn(|| {
+                while saving.load(Ordering::Relaxed) || file.exists() {
+                    let _ = std::fs::remove_file(&file);
+                }
+            });
+            for round in 0..200 {
+                always(&permissions);
+                while file.exists() {
+                    std::hint::spin_loop();
+                }
+                if accounts(&permissions) != "ask" {
+                    stood.push(round);
+                }
+            }
+            saving.store(false, Ordering::Relaxed);
+        });
+        assert!(stood.is_empty(), "still a yes in rounds {stood:?}");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn an_always_that_stands_is_told_as_one_though_it_cannot_be_saved_again() {
+        let (permissions, directory) = kept("saved-again");
+        // It is there, and no file can take its place.
+        std::fs::create_dir_all(directory.join("accounts")).unwrap();
+        let told = always(&permissions);
+        assert!(told.limitations.is_empty(), "{:?}", told.limitations);
+        assert_eq!(accounts(&permissions), "always");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn a_reply_counts_once_and_only_for_the_question_that_was_put() {
         let permissions = Permissions::new(StandingPermissions::none());
@@ -602,8 +753,10 @@ mod tests {
             calls.answer_with(
                 Question::about(&[Permission::Accounts]),
                 Form::WithAlways,
-                vec!["an earlier limitation".into()],
-                false,
+                SoFar {
+                    limitations: vec!["an earlier limitation".into()],
+                    ..SoFar::default()
+                },
                 3,
             )["requestState"]
                 .clone()
