@@ -682,7 +682,7 @@ same one again can repeat it. Observe, and send only what is still to do.
 | `permission_needed` | The request is about the live desktop and the person has not said yes ([Permission](#permission)) |
 | `unknown_desktop` | The controller serves no desktop by that identifier, or served one that has ended, and then the message says how: closed with `waldo end-desktop`, closed by Waldo after a long time unused or as it shuts down, or stopped with its compositor |
 | `stale_observation` | Waldo does not hold an observation the request names, for this connection on that desktop, or no longer keeps the pixels a comparison needs |
-| `focus_changed` | The focused window is not the one the cited observation recorded, or focus left the field text was going to. From an `observe`, the window named as its source does not have focus |
+| `focus_changed` | The focused window is not the one the cited observation recorded, or focus left the field or the window text was going to. From an `observe`, the window named as its source does not have focus |
 | `geometry_changed` | The observed window or its output has moved, changed size or been transformed since |
 | `target_lost` | A window, workspace or output the request needs has gone, a window to be observed is on no workspace an output shows, or, for an action on an element, the window the observation named in `accessibility_window` is no longer on the workspace the output shows |
 | `stale_accessibility_target` | The element is no longer as the observation had it, or is in a window the batch may not act on ([Reading a window beside the focused one](#reading-a-window-beside-the-focused-one)) |
@@ -1089,6 +1089,7 @@ again. Send the text by itself: the actions before it in the batch have run.
 | Code | Comes from | Means | Next |
 | --- | --- | --- | --- |
 | `focus_changed` | Every route | The focused window is not the one the cited observation recorded or, by a route that checks the field, focus left the field after the action found it | Observe, put focus where the text belongs and send it again |
+| `focus_changed`, `indeterminate` | `virtual_keyboard`, `automatic` | The window lost the focus while the text was being typed: a person turned to another, or one closed or opened. The typing stopped. The message says how many characters were sent, and how many of the last of those may have gone to another window | Observe, and read what the field holds before typing the rest |
 | `stale_accessibility_target` | `accessibility`, `clipboard_paste`, `automatic` | Waldo could no longer read whether the field had focus | The same |
 | `unsupported_capability` | Every route | The route cannot enter this text here: no editable field for `accessibility`, text beyond ASCII by that route, or a [keyboard refusal](#keyboard-refusals). With `retryable` true, the `accessibility` route could not find the focused field | Use another route, or release the key the message names. Where `retryable` is true, the same route can work later |
 | `backend_failure`, `failed` | Every route | Something Waldo works through failed, or another program took the clipboard before the paste chord. `retryable` says whether the same request can succeed | Send it again where `retryable` is true |
@@ -1149,11 +1150,22 @@ key an earlier action is holding is refused with `unsupported_capability`
 before any key is sent, as text is while a modifier or lock is active;
 release the key first.
 
-Typed text goes out in short bursts, each once the compositor has read the one
-before, so text of any length waits for a compositor that falls behind and
-goes on as it catches up. One that reads nothing for ten seconds fails the
-action. `executed` says the keys were sent, not that the application has
-handled them: an application can take many seconds more over long text.
+Typed text goes out in bursts of about eight characters, each once the
+compositor has read the one before, so text of any length waits for a
+compositor that falls behind and goes on as it catches up. No key is down
+between bursts, so nothing repeats during a wait. A compositor that reads
+nothing for ten seconds fails the action.
+
+Before each burst, and once more after the last, Waldo looks whether the window
+the text began in still has the focus, and types no more once it has lost it.
+The compositor can move the focus in the moment between a look and the burst
+that follows, so that one burst can reach the other window. The receipt is then
+`indeterminate` with `focus_changed`, and says how much was sent. A line break
+that ends the text goes out by itself after a look of its own. Waldo does not
+look after it, since it may well close the window.
+
+`executed` says the keys were sent, not that the application has handled them:
+an application can take many seconds more over long text.
 
 A Stop during keyboard preparation leaves the action's keys unsent. If Stop
 interrupts dispatch after keyboard events have been queued, the receipt is

@@ -20,7 +20,7 @@ use std::{env, fmt, sync::Arc, sync::Mutex};
 
 use crate::{
     keymap::{CompiledKeymap, GroupTable, KeySequence, KeymapError},
-    model::{KeyboardModel, KeyboardTransition, PreparedKeyboardAction},
+    model::{KeyboardModel, KeyboardTransition, Plan, PreparedKeyboardAction},
     names::{named_keysym, text_keysym},
     wayland::Device,
 };
@@ -33,13 +33,6 @@ use xkbcommon::xkb;
 /// keeps a large request from exhausting memory; the clipboard route has
 /// its own, larger limit.
 const MAX_TEXT_CHARACTERS: usize = 65_536;
-
-/// How many key and modifier events are sent before the compositor is waited
-/// for. The Wayland client drops the connection where a request finds both
-/// the socket and its own 4096-byte buffer full, so a burst, at 24 bytes an
-/// event at most, has to leave that buffer room for the releases a Stop
-/// sends. It is also all that a Stop finds still on its way.
-const BURST: usize = 128;
 
 fn require_typeable_length(text: &str) -> Result<(), ProtocolError> {
     let length = text.chars().count();
@@ -179,12 +172,14 @@ impl VirtualKeyboardExecutor {
             *guard = Some(state);
         }
         let result = operation(guard.as_mut().expect("keyboard state was initialised"));
-        // An interrupted batch leaves its held keys to lease cleanup,
-        // which can report any failure to release them.
+        // A keyboard that failed is given up, and what it held with it. One
+        // that was stopped, or whose text lost its window, still works: what
+        // earlier actions hold stays held until the lease ends, whose
+        // cleanup can report any failure to release it.
         if matches!(
             &result,
             Err(ActionExecutionFailure::Indeterminate { error, .. })
-                if error.code != ErrorCode::Cancelled
+                if !matches!(error.code, ErrorCode::Cancelled | ErrorCode::FocusChanged)
         ) && let Some(state) = guard.take()
             && let Some(left) = state.let_go()
         {
@@ -204,6 +199,10 @@ impl VirtualKeyboardExecutor {
     /// Plans keys and checks the target on either side of the layout and
     /// keymap refresh. The final callback checks already observed state
     /// without waiting for another backend.
+    ///
+    /// Text goes out in bursts of a few characters, with no key down between
+    /// them, for as long as the window the target check passed keeps the
+    /// focus. Where it loses it, the failure says how much was sent.
     pub fn execute_after_refresh(
         &self,
         action: &Action,
@@ -226,7 +225,7 @@ impl VirtualKeyboardExecutor {
             model.set_group(layout.index);
             let prepared = KeyboardState::prepare(action, state.group_table(), stopped)
                 .map_err(refuse)?;
-            let transitions = model.plan(prepared, stopped).map_err(refuse)?;
+            let plan = model.plan_bursts(prepared, stopped).map_err(refuse)?;
             check_stopped()?;
             prepare()?;
             check_stopped()?;
@@ -246,10 +245,23 @@ impl VirtualKeyboardExecutor {
                     ),
                 ));
             }
-            check_target()?;
-            check_stopped()?;
-            confirm()?;
-            state.emit_plan(model, &transitions, cancellation, KeyboardState::emit)
+            // Watched from before the check, so that a focus that moves as
+            // the check is answered is seen to have moved. The watch ends
+            // here however the action does, one that failed to begin too.
+            let watched = if matches!(action, Action::Text { .. }) {
+                state.device.watch_focus(&|| cancellation.is_cancelled())
+            } else {
+                Ok(true)
+            };
+            let outcome = watched
+                .map_err(refuse)
+                .and_then(|_| check_stopped())
+                .and_then(|()| check_target())
+                .and_then(|()| check_stopped())
+                .and_then(|()| confirm())
+                .and_then(|()| state.emit_plan(model, &plan, cancellation, KeyboardState::emit));
+            state.device.stop_watching();
+            outcome
         })?;
         Ok(ActionRoute::VirtualKeyboard.into())
     }
@@ -422,32 +434,67 @@ impl KeyboardState {
     fn emit_plan(
         &mut self,
         model: KeyboardModel,
-        transitions: &[KeyboardTransition],
+        plan: &Plan,
         cancellation: &ExecutionToken,
         mut emit: impl FnMut(&Self, KeyboardTransition),
     ) -> Result<(), ActionExecutionFailure> {
-        let mut sent = 0;
-        let mut bursts = transitions.chunks(BURST).peekable();
+        let Plan {
+            transitions,
+            bursts,
+            ends_a_line,
+        } = plan;
+        let watching = self.device.watching();
         let stopped = || cancellation.is_cancelled();
+        let mut sent = 0;
+        let mut typed = 0;
+        // The characters typed as the window was last seen to have the focus.
+        let mut in_place = 0;
+        let mut pending = bursts.iter();
         let outcome = loop {
-            let Some(burst) = bursts.next() else {
+            let burst = pending.next();
+            // Nor is there anything to look after where no character was typed.
+            if burst.is_none() && (!watching || *ends_a_line || typed == 0) {
                 break self.device.settle(&stopped);
+            }
+            if sent > 0 || watching {
+                match self.device.catch_up_with_focus(&stopped) {
+                    Ok(true) => {}
+                    ended => break ended,
+                }
+                if !self.device.focus_kept() {
+                    let total = bursts.last().map_or(0, |last| last.characters);
+                    break Err(focus_lost(in_place, typed, total));
+                }
+                in_place = typed;
+            }
+            let Some(burst) = burst else {
+                break Ok(true);
             };
-            let queued = emit_until_cancelled(burst, cancellation, |event| emit(self, event));
-            sent += queued.err().unwrap_or(burst.len());
+            let events = &transitions[sent..burst.end];
+            let queued = emit_until_cancelled(events, cancellation, |event| emit(self, event));
+            sent += queued.err().unwrap_or(events.len());
+            typed = burst.characters;
             self.unconfirmed |= sent > 0;
             if queued.is_err() {
                 break Ok(false);
             }
-            if bursts.peek().is_some() {
-                match self.device.catch_up(&stopped) {
-                    Ok(true) => {}
-                    ended => break ended,
+        };
+        if sent == 0 {
+            match outcome {
+                Ok(true) => {}
+                Ok(false) => return Err(ActionExecutionFailure::not_executed(cancelled())),
+                Err(error) if error.code == ErrorCode::FocusChanged => {
+                    return Err(ActionExecutionFailure::not_executed(error));
+                }
+                Err(_) => {
+                    return Err(ActionExecutionFailure::not_executed(
+                        ProtocolError::backend_failure(
+                            "the compositor stopped answering before the text was typed; no key was sent",
+                            true,
+                        ),
+                    ));
                 }
             }
-        };
-        if sent == 0 && matches!(outcome, Ok(false)) {
-            return Err(ActionExecutionFailure::not_executed(cancelled()));
         }
         if sent == transitions.len() {
             self.model = model;
@@ -501,11 +548,12 @@ impl KeyboardState {
                         "requested text route {route:?} is not initialised"
                     )));
                 }
-                Ok(PreparedKeyboardAction::Text(Self::resolve_text(
-                    text,
-                    table,
-                    check_stopped,
-                )?))
+                let sequences = Self::resolve_text(text, table, check_stopped)?;
+                Ok(if text.ends_with(['\n', '\r']) {
+                    PreparedKeyboardAction::Line(sequences)
+                } else {
+                    PreparedKeyboardAction::Text(sequences)
+                })
             }
             _ => Err(ProtocolError::unsupported_capability(
                 "this action has no virtual-keyboard route",
@@ -690,6 +738,24 @@ fn unsupported_layout(limitation: impl Into<String>) -> KeyboardUnavailable {
     }
 }
 
+/// The failure of text whose window had the focus after `in_place` of its
+/// `total` characters and had lost it after `typed` of them.
+fn focus_lost(in_place: usize, typed: usize, total: usize) -> ProtocolError {
+    if typed == 0 {
+        return ProtocolError::focus_changed(
+            "focus left the window before any of the text was typed",
+        );
+    }
+    ProtocolError {
+        // The text sent again would enter its start twice.
+        retryable: false,
+        ..ProtocolError::focus_changed(format!(
+            "focus left the window while the text was being typed; {typed} of its {total} characters were sent and no more will be, and the last {} of those may have gone to another window",
+            typed - in_place
+        ))
+    }
+}
+
 /// Returns the number of transitions already queued if cancellation intervened.
 fn emit_until_cancelled(
     transitions: &[KeyboardTransition],
@@ -858,6 +924,7 @@ mod recorded_dispatch_tests {
         sync::{
             Arc,
             atomic::{AtomicU32, Ordering},
+            mpsc,
         },
         time::Duration,
     };
@@ -1374,14 +1441,24 @@ mod recorded_dispatch_tests {
         let text = "ab".repeat(10_000);
         let mut controller = Controller::new(Duration::from_secs(30));
         let stop = token(&mut controller);
-        keyboard.set_reading(false);
+        let (queued, burst_queued) = mpsc::channel();
+        let reads = keyboard.reading_switch();
+        // The first burst is seven letters.
+        once_queued(&keyboard, 14, {
+            let reads = keyboard.reading_switch();
+            move || {
+                reads(false);
+                queued.send(()).unwrap();
+            }
+        });
         std::thread::scope(|scope| {
             let executor = keyboard.executor();
             let (stop, text) = (&stop, typed(&text));
             let typing = scope.spawn(move || executor.execute(&text, stop));
+            burst_queued.recv().unwrap();
             std::thread::sleep(Duration::from_millis(200));
             assert!(!typing.is_finished(), "the keyboard outran the compositor");
-            keyboard.set_reading(true);
+            reads(true);
             typing.join().unwrap().unwrap();
         });
         let expected = [(a, true), (a, false), (b, true), (b, false)];
@@ -1391,16 +1468,255 @@ mod recorded_dispatch_tests {
     }
 
     #[test]
+    fn text_stops_where_its_window_loses_the_focus_and_says_how_much_went() {
+        // Each lower-case letter is two events, and the layout is announced
+        // before the first, so 7 fit the first burst and 8 the others.
+        for (moves_at, sent, doubtful) in [(1, 7, 7), (17, 23, 8), (200, 200, 1)] {
+            let keyboard = ScriptedKeyboard::start("us");
+            let mut controller = Controller::new(Duration::from_secs(30));
+            once_queued(&keyboard, moves_at * 2, keyboard.focus_switch());
+            let failure = keyboard
+                .executor()
+                .execute(&typed(&"a".repeat(200)), &token(&mut controller))
+                .unwrap_err();
+            let ActionExecutionFailure::Indeterminate { error, .. } = failure else {
+                panic!("part of the text was sent: {failure:?}");
+            };
+            assert_eq!(error.code, ErrorCode::FocusChanged);
+            assert!(!error.retryable, "a retry would enter the start twice");
+            assert_eq!(
+                error.message,
+                format!(
+                    "focus left the window while the text was being typed; {sent} of its 200 characters were sent and no more will be, and the last {doubtful} of those may have gone to another window"
+                )
+            );
+            assert_eq!(keyboard.executor().release_all(), None);
+            let sent_keys = keys(&keyboard.finish());
+            assert_eq!(sent_keys.len(), sent * 2);
+            assert!(!sent_keys.last().unwrap().1, "the last key was left down");
+        }
+    }
+
+    #[test]
+    fn a_focus_that_went_and_came_back_within_a_burst_still_stops_the_text() {
+        let keyboard = ScriptedKeyboard::start("us");
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let move_focus = keyboard.focus_switch();
+        once_queued(&keyboard, 2, move || {
+            move_focus();
+            move_focus();
+        });
+        let failure = keyboard
+            .executor()
+            .execute(&typed(&"a".repeat(200)), &token(&mut controller))
+            .unwrap_err();
+        assert_eq!(failure.error().code, ErrorCode::FocusChanged);
+        assert!(
+            failure
+                .error()
+                .message
+                .contains("the last 7 of those may have gone to another window"),
+            "{failure:?}"
+        );
+        assert_eq!(keys(&keyboard.finish()).len(), 14);
+    }
+
+    #[test]
+    fn text_that_loses_its_window_leaves_an_earlier_actions_key_held() {
+        let keyboard = ScriptedKeyboard::start("us");
+        let b = keyboard.keycode("b");
+        let of_b = |sent: Vec<SentInput>| {
+            let mut sent = keys(&sent);
+            sent.retain(|&(key, _)| key == b);
+            sent
+        };
+        let executor = keyboard.executor();
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let stop = token(&mut controller);
+        let hold = Action::Key {
+            key: "b".into(),
+            state: InputState::Pressed,
+        };
+        executor.execute(&hold, &stop).unwrap();
+
+        once_queued(&keyboard, 2, keyboard.focus_switch());
+        let failure = executor
+            .execute(&typed(&"a".repeat(200)), &stop)
+            .unwrap_err();
+        assert_eq!(failure.error().code, ErrorCode::FocusChanged);
+        assert_eq!(of_b(keyboard.once_quiet()), [(b, true)]);
+
+        // The same keyboard types on, and the end of the lease lets go.
+        executor.execute(&typed("a"), &stop).unwrap();
+        assert_eq!(of_b(keyboard.checkpoint()), [(b, true)]);
+        assert_eq!(executor.release_all(), None);
+        drop(executor);
+        assert_eq!(of_b(keyboard.finish()), [(b, true), (b, false)]);
+    }
+
+    #[test]
+    fn a_focus_that_moved_while_the_compositor_was_busy_gets_no_more_text() {
+        let keyboard = ScriptedKeyboard::start("us");
+        let mut controller = Controller::new(Duration::from_secs(30));
+        once_queued(&keyboard, 14, keyboard.busy_switch());
+        let failure = keyboard
+            .executor()
+            .execute(&typed(&"a".repeat(200)), &token(&mut controller))
+            .unwrap_err();
+        assert_eq!(failure.error().code, ErrorCode::FocusChanged);
+        assert_eq!(keys(&keyboard.finish()).len(), 14);
+    }
+
+    #[test]
+    fn text_whose_window_loses_the_focus_as_it_is_checked_is_not_typed() {
+        let keyboard = ScriptedKeyboard::start("us");
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let stop = token(&mut controller);
+        let move_focus = keyboard.focus_switch();
+        let refused = keyboard
+            .executor()
+            .execute_after_refresh(
+                &typed("text"),
+                &stop,
+                || Ok(()),
+                || Ok(()),
+                || {
+                    move_focus();
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                &refused,
+                ActionExecutionFailure::NotExecuted { error }
+                    if error.code == ErrorCode::FocusChanged && error.retryable
+            ),
+            "{refused:?}"
+        );
+        assert!(keyboard.checkpoint().is_empty());
+        // The next text goes to the window that has the focus now.
+        keyboard.executor().execute(&typed("text"), &stop).unwrap();
+        assert_eq!(keys(&keyboard.checkpoint()).len(), 8);
+    }
+
+    #[test]
+    fn a_failed_look_at_the_focus_leaves_nothing_in_the_way_of_the_next_action() {
+        for next in [chord(), typed("text")] {
+            let keyboard = ScriptedKeyboard::start("us");
+            let executor = keyboard.executor();
+            let set_timeout = |timeout| {
+                executor
+                    .with_state(|state| {
+                        state.device.catch_up_timeout = timeout;
+                        Ok(())
+                    })
+                    .unwrap();
+            };
+            let mut controller = Controller::new(Duration::from_secs(30));
+            let stop = token(&mut controller);
+            keyboard.stop_answering();
+            set_timeout(Duration::from_millis(50));
+            executor.execute(&typed("text"), &stop).unwrap_err();
+            keyboard.answer_again();
+            set_timeout(Duration::from_secs(10));
+            assert!(keyboard.checkpoint().is_empty());
+            executor.execute(&next, &stop).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_focus_lost_as_the_layout_is_announced_is_told_by_what_was_typed() {
+        // The announcement goes out ahead of a fresh keyboard's first key.
+        for text in ["", "\n"] {
+            let keyboard = ScriptedKeyboard::start("us(intl)");
+            let mut controller = Controller::new(Duration::from_secs(30));
+            keyboard.move_focus_on_modifiers();
+            let done = keyboard
+                .executor()
+                .execute(&typed(text), &token(&mut controller));
+            assert!(done.is_ok(), "{text:?}: {done:?}");
+        }
+        let keyboard = ScriptedKeyboard::start("us(intl)");
+        let mut controller = Controller::new(Duration::from_secs(30));
+        keyboard.move_focus_on_modifiers();
+        let failure = keyboard
+            .executor()
+            .execute(&typed("Êa"), &token(&mut controller))
+            .unwrap_err();
+        assert!(
+            matches!(
+                &failure,
+                ActionExecutionFailure::Indeterminate { error, .. }
+                    if !error.retryable && error.message.contains("2 of its 2 characters")
+            ),
+            "{failure:?}"
+        );
+    }
+
+    #[test]
+    fn a_line_break_that_changes_its_own_window_leaves_the_text_executed() {
+        let keyboard = ScriptedKeyboard::start("us");
+        let mut controller = Controller::new(Duration::from_secs(30));
+        once_queued(&keyboard, 13, keyboard.focus_switch());
+        keyboard
+            .executor()
+            .execute(&typed("a line\n"), &token(&mut controller))
+            .unwrap();
+        let enter = keyboard.keycode("Return");
+        let sent = keys(&keyboard.finish());
+        assert_eq!(sent.len(), 14);
+        assert_eq!(sent[12..], [(enter, true), (enter, false)]);
+    }
+
+    #[test]
+    fn no_key_is_down_while_a_compositor_that_has_fallen_behind_is_waited_for() {
+        for text in ["a", "A", "aB", "ê"] {
+            let keyboard = ScriptedKeyboard::start("us(intl)");
+            let mut controller = Controller::new(Duration::from_secs(30));
+            let stop = token(&mut controller);
+            once_queued(&keyboard, 1, keyboard.answering_switch());
+            std::thread::scope(|scope| {
+                let executor = keyboard.executor();
+                let (stop, action) = (&stop, typed(&text.repeat(500)));
+                let typing = scope.spawn(move || executor.execute(&action, stop));
+                // The keyboard waits here for an answer that does not come.
+                let sent = keyboard.once_quiet();
+                assert!(!typing.is_finished());
+                let mut down = std::collections::BTreeSet::new();
+                for (keycode, pressed) in keys(&sent) {
+                    if pressed {
+                        down.insert(keycode);
+                    } else {
+                        down.remove(&keycode);
+                    }
+                }
+                assert!(!sent.is_empty() && down.is_empty(), "{text}: {down:?} down");
+                stop.cancel();
+                typing.join().unwrap().unwrap_err();
+            });
+        }
+    }
+
+    #[test]
     fn a_stop_ends_the_wait_for_a_compositor_that_has_fallen_behind() {
         let keyboard = ScriptedKeyboard::start("us");
         let mut controller = Controller::new(Duration::from_secs(30));
         let stop = token(&mut controller);
-        keyboard.set_reading(false);
+        // The first burst of lower-case letters is seven of them.
+        let (queued, burst_queued) = mpsc::channel();
+        let reads = keyboard.reading_switch();
+        once_queued(&keyboard, 14, move || {
+            reads(false);
+            queued.send(()).unwrap();
+        });
         std::thread::scope(|scope| {
             let executor = keyboard.executor();
             let (stop, text) = (&stop, typed(&"a".repeat(5_000)));
             let typing = scope.spawn(move || executor.execute(&text, stop));
-            std::thread::sleep(Duration::from_millis(100));
+            burst_queued.recv().unwrap();
+            // On into the wait, which nothing slow comes before.
+            std::thread::sleep(Duration::from_millis(50));
             let stopped = std::time::Instant::now();
             stop.cancel();
             let interrupted = typing.join().unwrap().unwrap_err();
@@ -1418,10 +1734,10 @@ mod recorded_dispatch_tests {
                 "{interrupted:?}"
             );
         });
-        keyboard.set_reading(true);
+        keyboard.reading_switch()(true);
         assert_eq!(keyboard.executor().release_all(), None);
         let sent = keys(&keyboard.finish());
-        assert!(!sent.is_empty() && sent.len() <= super::BURST, "{sent:?}");
+        assert_eq!(sent.len(), 14, "{sent:?}");
         assert!(!sent.last().unwrap().1, "the last key was left down");
     }
 
@@ -1429,14 +1745,14 @@ mod recorded_dispatch_tests {
     fn a_compositor_that_takes_no_more_keys_fails_the_text_and_the_lease_end_says_so() {
         let keyboard = ScriptedKeyboard::start("us");
         let executor = keyboard.executor();
+        once_queued(&keyboard, 1, keyboard.answering_switch());
         executor
             .with_state(|state| {
-                state.device.catch_up_timeout = Duration::from_millis(50);
+                state.device.catch_up_timeout = Duration::from_millis(500);
                 Ok(())
             })
             .unwrap();
         let mut controller = Controller::new(Duration::from_secs(30));
-        keyboard.stop_answering();
         let failure = executor
             .execute(&typed(&"a".repeat(1_000)), &token(&mut controller))
             .unwrap_err();
@@ -1457,6 +1773,33 @@ mod recorded_dispatch_tests {
     }
 
     #[test]
+    fn text_a_silent_compositor_never_answers_for_is_not_typed() {
+        let keyboard = ScriptedKeyboard::start("us");
+        let executor = keyboard.executor();
+        executor
+            .with_state(|state| {
+                state.device.catch_up_timeout = Duration::from_millis(50);
+                Ok(())
+            })
+            .unwrap();
+        keyboard.stop_answering();
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let refused = executor
+            .execute(&typed("text"), &token(&mut controller))
+            .unwrap_err();
+        assert!(
+            matches!(
+                &refused,
+                ActionExecutionFailure::NotExecuted { error }
+                    if error.retryable && error.message.contains("no key was sent")
+            ),
+            "{refused:?}"
+        );
+        drop(executor);
+        assert!(keyboard.finish().is_empty());
+    }
+
+    #[test]
     fn a_stop_just_after_the_last_release_is_queued_still_waits_for_it_to_be_read() {
         for answers in [true, false] {
             let keyboard = ScriptedKeyboard::start("us");
@@ -1465,11 +1808,14 @@ mod recorded_dispatch_tests {
             let stop = token(&mut controller);
             once_queued(&keyboard, 2, {
                 let stop = stop.clone();
-                move || stop.cancel()
+                let stop_answering = keyboard.answering_switch();
+                move || {
+                    if !answers {
+                        stop_answering();
+                    }
+                    stop.cancel();
+                }
             });
-            if !answers {
-                keyboard.stop_answering();
-            }
             let executor = keyboard.executor();
             executor.execute(&typed("a"), &stop).unwrap_err();
             let limitation = executor.release_all();
@@ -1733,12 +2079,12 @@ mod release_tests {
         let failure = executor
             .with_state(|state| {
                 let mut model = state.model.clone();
-                let transitions = model
-                    .plan(PreparedKeyboardAction::Chord(vec![interrupted_key]), || {
+                let plan = model
+                    .plan_bursts(PreparedKeyboardAction::Chord(vec![interrupted_key]), || {
                         Ok(())
                     })
                     .unwrap();
-                state.emit_plan(model, &transitions, cancellation, |state, event| {
+                state.emit_plan(model, &plan, cancellation, |state, event| {
                     state.emit(event);
                     if matches!(
                         event,

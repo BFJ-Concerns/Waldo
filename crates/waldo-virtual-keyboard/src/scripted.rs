@@ -47,7 +47,50 @@ pub struct ScriptedKeyboard {
     seat: SeatKeyboard,
     answering: Arc<AtomicBool>,
     #[cfg(test)]
+    busy: Arc<AtomicBool>,
+    #[cfg(test)]
+    moves_on_modifiers: Arc<AtomicBool>,
+    windows: Arc<Mutex<TwoWindows>>,
+    #[cfg(test)]
     reading: Arc<(Mutex<bool>, Condvar)>,
+}
+
+/// The desktop's two windows, as a client that watches them knows them.
+struct TwoWindows {
+    compositor: ScriptedCompositor,
+    /// The client's handles on them, once it has asked.
+    handles: Option<[u32; 2]>,
+    focused: usize,
+    next_handle: u32,
+}
+
+impl TwoWindows {
+    /// Gives a client that began to watch, on `manager`, a handle on each.
+    fn list(&mut self, manager: u32) {
+        let handles = [self.next_handle, self.next_handle + 1];
+        self.next_handle += 2;
+        for handle in handles {
+            self.compositor
+                .event(manager, 0, &handle.to_ne_bytes())
+                .unwrap();
+        }
+        self.handles = Some(handles);
+        self.report(self.focused, true);
+    }
+
+    /// `zwlr_foreign_toplevel_handle_v1.state`: activated, or nothing.
+    fn report(&mut self, window: usize, focused: bool) {
+        let Some(handles) = self.handles else { return };
+        let states: &[u32] = if focused { &[4, 2] } else { &[0] };
+        let words: Vec<u8> = states.iter().flat_map(|word| word.to_ne_bytes()).collect();
+        self.compositor.event(handles[window], 4, &words).unwrap();
+    }
+
+    fn move_focus(&mut self) {
+        self.report(self.focused, false);
+        self.focused = 1 - self.focused;
+        self.report(self.focused, true);
+    }
 }
 
 /// The seat's keyboard as the compositor holds it, through which it reports
@@ -79,18 +122,20 @@ impl SeatKeyboard {
 
 /// Answers a keyboard's set-up up to its last round trip: the globals, a
 /// seat that has a keyboard, and the keymap that keyboard reports. Returns
-/// the virtual-keyboard manager's object and the seat's keyboard.
+/// the registry's and the virtual-keyboard manager's objects and the seat's
+/// keyboard.
 fn answer_setup(
     compositor: &mut ScriptedCompositor,
     format: u32,
     keymap: &str,
-) -> (u32, SeatKeyboard) {
+) -> (u32, u32, SeatKeyboard) {
     let globals = compositor.read_until_sync().unwrap();
     let registry = globals.registry().unwrap();
     compositor
         .global(registry, 1, "zwp_virtual_keyboard_manager_v1", 1)
         .unwrap();
     compositor.global(registry, 2, "wl_seat", 7).unwrap();
+    compositor.global(registry, 3, WINDOWS, 3).unwrap();
     compositor.done(&globals).unwrap();
     let bound = compositor.read_until_sync().unwrap();
     let manager = bound.bound("zwp_virtual_keyboard_manager_v1").unwrap();
@@ -111,9 +156,10 @@ fn answer_setup(
     };
     keyboard.report_keymap(format, keymap);
     compositor.done(&asked).unwrap();
-    (manager, keyboard)
+    (registry, manager, keyboard)
 }
 
+const WINDOWS: &str = "zwlr_foreign_toplevel_manager_v1";
 const SEAT_GET_KEYBOARD: u16 = 1;
 const MANAGER_CREATE: u16 = 0;
 const KEY: u16 = 1;
@@ -145,10 +191,24 @@ impl ScriptedKeyboard {
         let still_answering = Arc::clone(&answering);
         let reading = Arc::new((Mutex::new(true), Condvar::new()));
         let may_read = Arc::clone(&reading);
+        let busy = Arc::new(AtomicBool::new(false));
+        let was_busy = Arc::clone(&busy);
+        let moves_on_modifiers = Arc::new(AtomicBool::new(false));
+        let moves = Arc::clone(&moves_on_modifiers);
+        let windows = Arc::new(Mutex::new(TwoWindows {
+            compositor: compositor.try_clone().expect("share the socket"),
+            handles: None,
+            focused: 0,
+            // Where the ids a compositor gives out begin.
+            next_handle: 0xff00_0000,
+        }));
+        let watched = Arc::clone(&windows);
         let recorder = thread::spawn(move || {
-            let (manager, seat) = answer_setup(&mut compositor, XKB_V1, &reported);
+            let (registry, manager, seat) = answer_setup(&mut compositor, XKB_V1, &reported);
             seat_tx.send(seat).unwrap();
             let mut keyboard = None;
+            // A person's move that came while the compositor was busy.
+            let mut move_waits = false;
             // The client closing its end, or going quiet past the
             // compositor's patience, ends the record.
             while let Ok(request) = compositor.read_request() {
@@ -158,17 +218,34 @@ impl ScriptedKeyboard {
                         .wait_while(reading.lock().unwrap(), |reading| !*reading)
                         .unwrap(),
                 );
+                if std::mem::take(&mut move_waits) {
+                    watched.lock().unwrap().move_focus();
+                }
                 if request.object == manager && request.opcode == MANAGER_CREATE {
                     keyboard = Some(request.word(1));
+                } else if request.object == registry
+                    && let Some((_, _, windows)) = request
+                        .binding()
+                        .filter(|(_, interface, _)| interface == WINDOWS)
+                {
+                    watched.lock().unwrap().list(windows);
                 } else if request.object == 1 && request.opcode == 0 {
                     // Answer a checkpoint only once all preceding requests
                     // have been recorded.
+                    let late = was_busy.swap(false, Ordering::SeqCst);
+                    if late {
+                        thread::sleep(Duration::from_millis(20));
+                    }
                     if still_answering.load(Ordering::SeqCst) {
                         compositor
                             .event(request.word(0), 0, &0u32.to_ne_bytes())
                             .unwrap();
                     }
+                    move_waits = late;
                 } else if Some(request.object) == keyboard {
+                    if request.opcode == MODIFIERS && moves.swap(false, Ordering::SeqCst) {
+                        watched.lock().unwrap().move_focus();
+                    }
                     let (sent, ready) = &*recorded;
                     let mut sent = sent.lock().unwrap();
                     match request.opcode {
@@ -207,17 +284,63 @@ impl ScriptedKeyboard {
             seat,
             answering,
             #[cfg(test)]
+            busy,
+            #[cfg(test)]
+            moves_on_modifiers,
+            windows,
+            #[cfg(test)]
             reading,
         }
     }
 
-    /// Has the compositor stop reading what it is sent, or go on again, as
-    /// one that has fallen behind and one that has caught up.
+    /// Has the compositor stop reading what it is sent, as one that has
+    /// fallen behind, or go on again as one that has caught up. The switch
+    /// can be thrown partway through a dispatch.
     #[cfg(test)]
-    pub(super) fn set_reading(&self, reads: bool) {
-        let (reading, resumed) = &*self.reading;
-        *reading.lock().unwrap() = reads;
-        resumed.notify_all();
+    pub(super) fn reading_switch(&self) -> impl Fn(bool) + Send + 'static {
+        let switch = Arc::clone(&self.reading);
+        move |reads| {
+            let (reading, resumed) = &*switch;
+            *reading.lock().unwrap() = reads;
+            resumed.notify_all();
+        }
+    }
+
+    /// Moves the focus to the other window when called, which can be partway
+    /// through a dispatch.
+    #[cfg(test)]
+    pub(super) fn focus_switch(&self) -> impl Fn() + Send + 'static {
+        let windows = Arc::clone(&self.windows);
+        move || windows.lock().unwrap().move_focus()
+    }
+
+    /// Has the compositor answer the next round trip late, as one busy with a
+    /// frame, and see to a person's move to the other window before
+    /// it reads anything more.
+    #[cfg(test)]
+    pub(super) fn busy_switch(&self) -> impl Fn() + Send + 'static {
+        let busy = Arc::clone(&self.busy);
+        move || busy.store(true, Ordering::SeqCst)
+    }
+
+    /// Has the focus move to the other window as the compositor reads the next
+    /// modifiers request, which can be the layout's announcement.
+    #[cfg(test)]
+    pub(super) fn move_focus_on_modifiers(&self) {
+        self.moves_on_modifiers.store(true, Ordering::SeqCst);
+    }
+
+    /// Ends what [`Self::stop_answering`] began.
+    #[cfg(test)]
+    pub(super) fn answer_again(&self) {
+        self.answering.store(true, Ordering::SeqCst);
+    }
+
+    /// As [`Self::stop_answering`], called partway through a dispatch.
+    #[cfg(test)]
+    pub(super) fn answering_switch(&self) -> impl Fn() + Send + 'static {
+        let answering = Arc::clone(&self.answering);
+        move || answering.store(false, Ordering::SeqCst)
     }
 
     /// From here on the compositor reads what it is sent and answers no
@@ -281,10 +404,36 @@ impl ScriptedKeyboard {
         assert_eq!(sent.as_slice(), expected);
     }
 
+    /// What the compositor has read so far, without a word to the keyboard:
+    /// a test sees what had arrived as something else answered.
+    pub fn recorded(&self) -> Vec<SentInput> {
+        self.sent.0.lock().unwrap().clone()
+    }
+
+    /// What the compositor has read once it has read nothing new for a while.
+    #[cfg(test)]
+    pub(super) fn once_quiet(&self) -> Vec<SentInput> {
+        let (sent, ready) = &*self.sent;
+        let mut sent = sent.lock().unwrap();
+        loop {
+            let before = sent.len();
+            let (now, waited) = ready
+                .wait_timeout_while(sent, Duration::from_millis(300), |sent| {
+                    sent.is_empty() || sent.len() == before
+                })
+                .unwrap();
+            sent = now;
+            if waited.timed_out() && !sent.is_empty() {
+                return sent.clone();
+            }
+        }
+    }
+
     /// Everything the keyboard sent, once every handle on its executor has
     /// gone and the keyboard has closed its connection.
     pub fn finish(self) -> Vec<SentInput> {
         drop(self.seat);
+        drop(self.windows);
         drop(self.executor);
         self.recorder.join().expect("the scripted compositor ran");
         Arc::try_unwrap(self.sent).unwrap().0.into_inner().unwrap()

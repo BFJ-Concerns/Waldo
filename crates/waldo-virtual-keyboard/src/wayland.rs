@@ -19,9 +19,16 @@ use waldo_endpoints::{
 };
 use waldo_protocol::ProtocolError;
 use wayland_client::{
-    Connection, Dispatch, EventQueue, QueueHandle, WEnum,
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
+    backend::ObjectId,
+    event_created_child,
     globals::Global,
     protocol::{wl_keyboard, wl_registry, wl_seat},
+};
+
+use wayland_protocols_wlr::foreign_toplevel::v1::client::{
+    zwlr_foreign_toplevel_handle_v1::{self, ZwlrForeignToplevelHandleV1},
+    zwlr_foreign_toplevel_manager_v1::{self, ZwlrForeignToplevelManagerV1},
 };
 
 mod protocol {
@@ -49,6 +56,10 @@ const CONFIRM_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long a compositor that has fallen behind is waited for partway
 /// through an action's keys, each time it falls behind.
 const CATCH_UP_TIMEOUT: Duration = Duration::from_secs(10);
+/// How soon a compositor with nothing else in hand answers. One that takes
+/// longer was busy, as with a frame, and has the input that came meanwhile to
+/// see to next.
+const PROMPT_ANSWER: Duration = Duration::from_millis(1);
 const KEYMAP_FORMAT_XKB_V1: u32 = 1;
 const KEY_RELEASED: u32 = 0;
 const KEY_PRESSED: u32 = 1;
@@ -60,6 +71,7 @@ pub(crate) struct Device {
     queue: EventQueue<WaylandState>,
     state: WaylandState,
     keyboard: ZwpVirtualKeyboardV1,
+    registry: wl_registry::WlRegistry,
     _seat_keyboard: Option<wl_keyboard::WlKeyboard>,
     /// [`CATCH_UP_TIMEOUT`], which a test shortens.
     pub(crate) catch_up_timeout: Duration,
@@ -75,6 +87,30 @@ pub(crate) struct WaylandState {
     has_keyboard: bool,
     /// The most recent keymap the seat reported, not yet taken.
     pending_keymap: Option<Result<String, ProtocolError>>,
+    /// The windows, while text is being typed into one of them.
+    windows: Option<WatchedWindows>,
+}
+
+/// The desktop's windows as the compositor reports them on the connection the
+/// keys go out on. It tells of a focus that moved no later than it answers
+/// for the keys sent before, so nothing sent after that answer goes by an
+/// earlier focus. A question on another connection has no such order.
+struct WatchedWindows {
+    manager: ZwlrForeignToplevelManagerV1,
+    handles: Vec<ZwlrForeignToplevelHandleV1>,
+    focused: Option<ObjectId>,
+    /// Whether the focus has moved since the watch began, even if it has
+    /// come back: what was typed meanwhile went elsewhere.
+    moved: bool,
+}
+
+impl WatchedWindows {
+    fn end(self) {
+        for handle in self.handles {
+            handle.destroy();
+        }
+        self.manager.stop();
+    }
 }
 
 impl Device {
@@ -109,6 +145,21 @@ impl Device {
                     false,
                 )
             })?;
+        // Bound only while text is typed: a client that leaves what it is told
+        // of every window unread is in the end disconnected.
+        let windows = ZwlrForeignToplevelManagerV1::interface().name;
+        if !state
+            .globals
+            .iter()
+            .any(|global| global.interface == windows)
+        {
+            return Err(ProtocolError::backend_failure(
+                format!(
+                    "the compositor did not advertise {windows}, which shows whether the window being typed into keeps the focus"
+                ),
+                false,
+            ));
+        }
         let seat: wl_seat::WlSeat =
             bind_global(&registry, &state.globals, &qh, 1..=9).map_err(|error| {
                 ProtocolError::backend_failure(format!("bind Wayland seat: {error}"), false)
@@ -132,6 +183,7 @@ impl Device {
                 queue,
                 state,
                 keyboard,
+                registry,
                 _seat_keyboard: seat_keyboard,
                 catch_up_timeout: CATCH_UP_TIMEOUT,
                 #[cfg(test)]
@@ -246,6 +298,85 @@ impl Device {
             Some(stopped),
         )
         .map_err(|error| undelivered("wait for the compositor to take the keys", &error))
+    }
+
+    /// Begins watching whether the window that has the focus keeps it. Returns
+    /// false where `stopped` ended the wait first.
+    pub(crate) fn watch_focus(
+        &mut self,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<bool, ProtocolError> {
+        self.stop_watching();
+        let unread = |error: std::io::Error| {
+            ProtocolError::backend_failure(
+                format!("read which window has the focus: {error}; no key was sent"),
+                true,
+            )
+        };
+        let manager = bind_global(
+            &self.registry,
+            &self.state.globals,
+            &self.queue.handle(),
+            1..=3,
+        )
+        .map_err(unread)?;
+        self.state.windows = Some(WatchedWindows {
+            manager,
+            handles: Vec::new(),
+            focused: None,
+            moved: false,
+        });
+        let read = roundtrip_unless(
+            &self.connection,
+            &mut self.queue,
+            &mut self.state,
+            Instant::now() + self.catch_up_timeout,
+            Some(stopped),
+        )
+        .map_err(unread)?;
+        if let Some(windows) = &mut self.state.windows {
+            // The first reports say where the focus is, not that it moved.
+            windows.moved = false;
+        }
+        Ok(read)
+    }
+
+    /// Whether the focus is watched.
+    pub(crate) fn watching(&self) -> bool {
+        self.state.windows.is_some()
+    }
+
+    /// Waits as [`Self::catch_up`] does before more text goes out, and says by
+    /// [`Self::focus_kept`] whether it may. What a person did as the
+    /// compositor was busy is dealt with only after a late answer, and would
+    /// be before keys sent on the strength of it, so that one is asked again.
+    pub(crate) fn catch_up_with_focus(
+        &mut self,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<bool, ProtocolError> {
+        let asked = Instant::now();
+        let caught_up = self.catch_up(stopped)?;
+        if caught_up && self.watching() && asked.elapsed() > PROMPT_ANSWER && self.focus_kept() {
+            return self.catch_up(stopped);
+        }
+        Ok(caught_up)
+    }
+
+    /// Whether the window that had the focus as the watch began has had it
+    /// ever since, up to the last answer from the compositor.
+    pub(crate) fn focus_kept(&self) -> bool {
+        self.state
+            .windows
+            .as_ref()
+            .is_none_or(|windows| !windows.moved)
+    }
+
+    pub(crate) fn stop_watching(&mut self) {
+        if let Some(windows) = self.state.windows.take() {
+            windows.end();
+            // Sent with whatever comes next where there is no room now.
+            let _ = self.connection.flush();
+        }
     }
 
     /// Sends what an action queued, waiting for room where the connection is
@@ -364,6 +495,66 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
     }
 }
 
+impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        manager: &ZwlrForeignToplevelManagerV1,
+        event: zwlr_foreign_toplevel_manager_v1::Event,
+        _data: &(),
+        _connection: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let zwlr_foreign_toplevel_manager_v1::Event::Toplevel { toplevel } = event {
+            match &mut state.windows {
+                Some(windows) if windows.manager == *manager => windows.handles.push(toplevel),
+                // Sent before the compositor read that the watch had ended.
+                _ => toplevel.destroy(),
+            }
+        }
+    }
+
+    event_created_child!(WaylandState, ZwlrForeignToplevelManagerV1, [
+        zwlr_foreign_toplevel_manager_v1::EVT_TOPLEVEL_OPCODE => (ZwlrForeignToplevelHandleV1, ()),
+    ]);
+}
+
+impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        handle: &ZwlrForeignToplevelHandleV1,
+        event: zwlr_foreign_toplevel_handle_v1::Event,
+        _data: &(),
+        _connection: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        // A handle of a watch that has ended says nothing of this one.
+        let Some(windows) = state
+            .windows
+            .as_mut()
+            .filter(|windows| windows.handles.contains(handle))
+        else {
+            return;
+        };
+        let focused = match event {
+            zwlr_foreign_toplevel_handle_v1::Event::State { state } => {
+                let activated = zwlr_foreign_toplevel_handle_v1::State::Activated as u32;
+                state.as_chunks::<4>().0.contains(&activated.to_ne_bytes())
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::Closed => {
+                windows.handles.retain(|known| known != handle);
+                handle.destroy();
+                false
+            }
+            _ => return,
+        };
+        let has_focus = windows.focused == Some(handle.id());
+        if focused != has_focus {
+            windows.focused = focused.then(|| handle.id());
+            windows.moved = true;
+        }
+    }
+}
+
 /// The keymap a seat's keymap event reports. A seat that says it has no
 /// keymap reports none, as a seat that sends no keymap event does, so the
 /// keyboard keeps to the keymap it would otherwise use.
@@ -474,6 +665,9 @@ mod tests {
                 .global(id, 1, "zwp_virtual_keyboard_manager_v1", 1)
                 .unwrap();
             compositor.global(id, 2, "wl_seat", 7).unwrap();
+            compositor
+                .global(id, 3, "zwlr_foreign_toplevel_manager_v1", 3)
+                .unwrap();
             std::thread::sleep(answer_at.saturating_duration_since(Instant::now()));
             compositor.done(&registry).unwrap();
             if answered >= 2 {

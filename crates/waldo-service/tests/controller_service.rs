@@ -4436,7 +4436,9 @@ async fn a_failed_handover_leaves_the_session_executable_and_reports_its_cleanup
 
 /// Holds Shift through an Act on a virtual keyboard whose compositor
 /// records what it is sent, optionally cuts the keyboard's transport, and
-/// returns Stop's `cleanup_limitation` with the keys the compositor saw.
+/// returns Stop's `cleanup_limitation` with the keys the compositor had read
+/// as the Stop answered, before the lease's client, the service or the
+/// keyboard itself went, each of which releases keys too.
 async fn stop_after_holding_shift(
     disconnect: bool,
 ) -> (
@@ -4518,13 +4520,11 @@ async fn stop_after_holding_shift(
     let ServerMessage::Stopped { result, .. } = stopped else {
         panic!("Stop did not answer")
     };
+    let sent = keyboard.recorded();
     drop(client);
     shutdown_tx.send(()).unwrap();
     task.await.unwrap().unwrap();
     let _ = fs::remove_dir_all(path.parent().unwrap());
-    let sent = tokio::task::spawn_blocking(move || keyboard.finish())
-        .await
-        .unwrap();
     (result.cleanup_limitation, sent, shift)
 }
 

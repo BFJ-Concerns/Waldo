@@ -1446,6 +1446,7 @@ dependencies = [
  "waldo-protocol",
  "wayland-backend",
  "wayland-client",
+ "wayland-protocols-wlr",
  "wayland-scanner",
  "xkbcommon",
 ]
