@@ -3637,6 +3637,70 @@ async fn what_an_agent_needs_is_asked_for_in_one_question_and_only_where_no_yes_
     controller.end().await;
 }
 
+/// The person takes a yes back while the app asks them for something else that
+/// the call which reported it needs.
+#[tokio::test]
+async fn a_yes_taken_back_while_its_report_waits_is_neither_told_nor_asked_for() {
+    let mut told = told_it_may("live_desktop", "once");
+    told["needed"] = json!(["accounts"]);
+    let taken_back = json!({"taken_back": ["live_desktop"]});
+    let stands = json!({
+        "type": "permission",
+        "live_desktop": "ask",
+        "accounts": "once",
+        "outcome": "declined",
+        "asked_now": true
+    });
+
+    let controller = WatchedController::start();
+    let mut client = QuestionedClient::open(controller.path.clone(), &controller.standing()).await;
+    client.call(2, "permission", told.clone()).await;
+    let (question, _) = client.question().await;
+    client.call(3, "permission", taken_back.clone()).await;
+    assert_eq!(client.next().await["id"], 3);
+    client.reply(question, json!({"action": "accept"})).await;
+    let answer = client.next().await;
+    assert_eq!(answer["result"]["structuredContent"], stands, "{answer}");
+    controller.end().await;
+
+    let controller = WatchedController::start();
+    let mut client = QuestionedClient::connect(controller.path.clone(), &controller.standing());
+    let asked = client.modern(1, "permission", told.clone(), None).await;
+    client.modern(2, "permission", taken_back, None).await;
+    let accept = json!({"accounts": {"action": "accept"}});
+    let answer = client
+        .modern(3, "permission", told, Some((&asked, accept)))
+        .await;
+    assert_eq!(answer["structuredContent"], stands, "{answer}");
+    controller.end().await;
+}
+
+#[tokio::test]
+async fn a_request_waiting_as_the_desktop_is_taken_back_is_refused_unasked() {
+    let controller = WatchedController::start();
+    let mut client = QuestionedClient::open(controller.path.clone(), &controller.standing()).await;
+    client
+        .call(2, "permission", json!({"needed": ["accounts"]}))
+        .await;
+    let (question, _) = client.question().await;
+    client.call(3, "query", query_live()).await;
+    client
+        .call(4, "permission", json!({"taken_back": ["live_desktop"]}))
+        .await;
+    assert_eq!(client.next().await["id"], 4);
+    client.reply(question, json!({"action": "accept"})).await;
+    let answers = [client.next().await, client.next().await];
+    let query = answers.iter().find(|answer| answer["id"] == 3);
+    let query = query.unwrap_or_else(|| panic!("{answers:?}"));
+    assert!(needs_permission(&query["result"]), "{query}");
+    assert_eq!(controller.live.touched(), controller.touched_at_start);
+
+    // One sent since is asked for.
+    client.call(5, "query", query_live()).await;
+    client.question().await;
+    controller.end().await;
+}
+
 #[tokio::test]
 async fn a_client_that_cannot_ask_has_a_needed_permission_left_to_the_conversation() {
     let controller = WatchedController::start();
@@ -3996,7 +4060,7 @@ async fn under_2026_07_28_a_reply_sent_twice_runs_its_act_once_and_records_nothi
             "type": "permission",
             "live_desktop": "ask",
             "accounts": "once",
-            "outcome": "permitted",
+            "outcome": "declined",
             "asked_now": false
         })
     );

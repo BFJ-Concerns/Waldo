@@ -250,10 +250,8 @@ pub(crate) enum Made {
 /// A call answered with a question, as it stood then.
 pub(crate) struct AnsweredCall {
     question: &'static Question,
-    /// What of the person's earlier answers in this call could not be kept.
-    limitations: Vec<String>,
-    /// Whether an earlier question of this call's has been answered.
-    asked_now: bool,
+    /// What it had of the person's earlier answers.
+    so_far: SoFar,
     /// How many Stops had been read as the call was first made.
     pub stops_read: u64,
 }
@@ -265,8 +263,7 @@ impl AnsweredCalls {
         &self,
         question: &'static Question,
         form: Form,
-        limitations: Vec<String>,
-        asked_now: bool,
+        so_far: SoFar,
         stops_read: u64,
     ) -> Value {
         let number = self.next.fetch_add(1, Ordering::Relaxed);
@@ -275,8 +272,7 @@ impl AnsweredCalls {
             number,
             AnsweredCall {
                 question,
-                limitations,
-                asked_now,
+                so_far,
                 stops_read,
             },
         );
@@ -331,8 +327,9 @@ impl AnsweredCall {
             .reply(params)
             .map(|reply| permissions.settle(self.question, reply))
             .unwrap_or_default();
-        so_far.limitations.splice(0..0, self.limitations);
-        so_far.asked_now |= self.asked_now;
+        so_far.limitations.splice(0..0, self.so_far.limitations);
+        so_far.asked_now |= self.so_far.asked_now;
+        so_far.taken_back = self.so_far.taken_back;
         so_far
     }
 

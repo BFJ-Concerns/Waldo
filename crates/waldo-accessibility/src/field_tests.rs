@@ -65,6 +65,50 @@ fn assert_nothing_entered(bus: &ScriptedBus, before: &str) {
 }
 
 #[test]
+fn a_press_that_waits_for_the_last_reaches_only_the_element_it_is_for() {
+    // The application does what the press asks once it has let the button go,
+    // which can put another control in its place.
+    for replaced in [false, true] {
+        let pressed = Mutex::new(None::<Instant>);
+        let bus = ScriptedBus::start("", (0, 0), move |call, field| {
+            let mut pressed = pressed.lock().unwrap();
+            if call == "Action.DoAction" {
+                pressed.get_or_insert_with(Instant::now);
+            }
+            if replaced && pressed.is_some_and(|at| at.elapsed() >= Duration::from_millis(250)) {
+                field.accessible_id = "delete".into();
+            }
+            Answer::AsUsual
+        });
+        bus.change(|field| field.accessible_id = "send".into());
+        let (backend, element) = focused_field(&bus);
+        let window = WindowId("7".into());
+        let press = || {
+            let press = AccessibilityOperation::Invoke {
+                action: "activate".into(),
+            };
+            backend.execute_accessibility(&element, &press, &[&window], &|_| Ok(()), &token())
+        };
+        press().unwrap();
+        let second = press();
+        let presses = bus.calls();
+        let presses = presses.iter().filter(|call| *call == "Action.DoAction");
+        if replaced {
+            assert_eq!(presses.count(), 1, "the other control was pressed");
+            let refusal = second.unwrap_err();
+            assert!(matches!(
+                refusal,
+                ActionExecutionFailure::NotExecuted { .. }
+            ));
+            assert_eq!(refusal.error().code, ErrorCode::StaleAccessibilityTarget);
+        } else {
+            second.unwrap();
+            assert_eq!(presses.count(), 2);
+        }
+    }
+}
+
+#[test]
 fn text_goes_in_at_the_caret_or_over_the_selection_with_text_on_both_sides() {
     let cases = [
         // At the caret, and over "bc", each beside a character that is two
