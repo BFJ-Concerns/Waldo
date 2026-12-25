@@ -15,10 +15,10 @@ use std::{
 
 use nix::{
     fcntl::{FcntlArg, OFlag, fcntl},
-    poll::{PollFd, PollFlags, poll},
+    poll::PollFlags,
 };
 use waldo_controller::ExecutionToken;
-use waldo_endpoints::{DesktopEndpoints, WaylandConnectError};
+use waldo_endpoints::{DesktopEndpoints, WaylandConnectError, deadline::ready_events};
 use waldo_protocol::ProtocolError;
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, event_created_child,
@@ -51,6 +51,8 @@ const TRANSFER_STALL_LIMIT: Duration = Duration::from_secs(1);
 /// How often a transfer waiting on its consumer looks for the consumers
 /// having been dismissed.
 const DISMISSAL_POLL: Duration = Duration::from_millis(20);
+/// How often a wait that a Stop also ends looks for the Stop.
+const STOP_POLL: Duration = Duration::from_millis(50);
 const MAX_ROUNDTRIP_EVENTS: usize = 65_536;
 
 /// A named seat on one desktop's compositor: where every clipboard
@@ -956,13 +958,8 @@ impl Publication {
         {
             loop {
                 require_not_cancelled(cancellation)?;
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                let wait = if cancellation.is_some() {
-                    remaining.min(Duration::from_millis(50))
-                } else {
-                    remaining
-                };
-                match result.recv_timeout(wait) {
+                let wait = wait_end(deadline, cancellation);
+                match result.recv_timeout(wait.saturating_duration_since(Instant::now())) {
                     Ok(result) => {
                         return if self.selection_lost() {
                             Ok(false)
@@ -1142,7 +1139,7 @@ fn serve_owned_publication(
         };
         if poll_readable(
             read_guard.connection_fd(),
-            poll_interval,
+            Instant::now() + poll_interval,
             "serve ordered clipboard publication",
         )? {
             read_guard.read().map_err(|error| {
@@ -1155,31 +1152,47 @@ fn serve_owned_publication(
     }
 }
 
-fn poll_timeout_ms(remaining: Duration) -> u16 {
-    remaining.as_millis().clamp(1, u128::from(u16::MAX)) as u16
+/// When a wait that lasts until `deadline` next has to look for a Stop: at
+/// the deadline itself where no `cancellation` can end it.
+fn wait_end(deadline: Instant, cancellation: Option<&ExecutionToken>) -> Instant {
+    if cancellation.is_some() {
+        deadline.min(Instant::now() + STOP_POLL)
+    } else {
+        deadline
+    }
 }
 
-/// Waits up to `timeout`, taken in whole milliseconds between 1 and
-/// 65,535, for `descriptor` to have events to read. Returns
+/// What `descriptor` became ready with before `until`, or `None` where that
+/// passed first; each caller decides what a quiet wait means.
+fn ready_before(
+    descriptor: std::os::fd::BorrowedFd<'_>,
+    events: PollFlags,
+    until: Instant,
+) -> std::io::Result<Option<PollFlags>> {
+    match ready_events(descriptor, events, until, "the wait ended") {
+        Ok(events) => Ok(Some(events)),
+        Err(error) if error.kind() == ErrorKind::TimedOut => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Waits until `until` for `descriptor` to have events to read. Returns
 /// `false` when the time passes with nothing to read, and fails when the
-/// connection hangs up or errors; each caller decides what a quiet wait
-/// means.
+/// connection hangs up or errors.
 fn poll_readable(
     descriptor: std::os::fd::BorrowedFd<'_>,
-    timeout: Duration,
+    until: Instant,
     operation: &str,
 ) -> Result<bool, ProtocolError> {
-    let mut descriptors = [PollFd::new(descriptor, PollFlags::POLLIN)];
-    let ready = poll(&mut descriptors, poll_timeout_ms(timeout)).map_err(|error| {
+    let ready = ready_before(descriptor, PollFlags::POLLIN, until).map_err(|error| {
         ProtocolError::backend_failure(
             format!("{operation}: wait for Wayland events: {error}"),
             true,
         )
     })?;
-    if ready == 0 {
+    let Some(events) = ready else {
         return Ok(false);
-    }
-    let events = descriptors[0].revents().unwrap_or_else(PollFlags::empty);
+    };
     if events.intersects(PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL) {
         return Err(ProtocolError::backend_failure(
             format!("{operation}: Wayland connection became unavailable while waiting for events"),
@@ -1771,18 +1784,17 @@ fn write_unless_stalled(
             }
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
             Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                let remaining = stall_limit.saturating_sub(last_taken.elapsed());
-                if remaining.is_zero() || dismissed.load(Ordering::Acquire) {
+                let now = Instant::now();
+                let stalled = last_taken + stall_limit;
+                if now >= stalled || dismissed.load(Ordering::Acquire) {
                     return Ok(false);
                 }
-                let mut descriptors = [PollFd::new(destination.as_fd(), PollFlags::POLLOUT)];
-                match poll(
-                    &mut descriptors,
-                    poll_timeout_ms(remaining.min(DISMISSAL_POLL)),
-                ) {
-                    Ok(_) | Err(nix::errno::Errno::EINTR) => {}
-                    Err(error) => return Err(error.into()),
-                }
+                // The write that follows tells ready from quiet.
+                ready_before(
+                    destination.as_fd(),
+                    PollFlags::POLLOUT,
+                    stalled.min(now + DISMISSAL_POLL),
+                )?;
             }
             Err(error) => return Err(error),
         }
@@ -1803,12 +1815,7 @@ fn bounded_roundtrip(
     let mut total_dispatched = 0_usize;
     while !state.sync_done {
         require_not_cancelled(cancellation)?;
-        if Instant::now() >= deadline {
-            return Err(ProtocolError::backend_failure(
-                format!("{operation} exceeded the {SNAPSHOT_TIMEOUT:?} clipboard snapshot limit"),
-                true,
-            ));
-        }
+        require_deadline(deadline, operation)?;
         let dispatched = queue.dispatch_pending(state).map_err(|error| {
             ProtocolError::backend_failure(
                 format!("{operation}: dispatch Wayland events: {error}"),
@@ -1825,16 +1832,6 @@ fn bounded_roundtrip(
         if state.sync_done {
             break;
         }
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .ok_or_else(|| {
-                ProtocolError::backend_failure(
-                    format!(
-                        "{operation} exceeded the {SNAPSHOT_TIMEOUT:?} clipboard snapshot limit"
-                    ),
-                    true,
-                )
-            })?;
         queue.flush().map_err(|error| {
             ProtocolError::backend_failure(
                 format!("{operation}: flush Wayland requests: {error}"),
@@ -1843,13 +1840,13 @@ fn bounded_roundtrip(
         })?;
         let Some(read_guard) = queue.prepare_read() else {
             if dispatched == 0 {
-                thread::sleep(remaining.min(Duration::from_millis(1)));
+                thread::sleep(Duration::from_millis(1));
             }
             continue;
         };
         wait_for_readable(
             read_guard.connection_fd(),
-            remaining,
+            deadline,
             operation,
             cancellation,
         )?;
@@ -1872,21 +1869,14 @@ fn require_not_cancelled(cancellation: Option<&ExecutionToken>) -> Result<(), Pr
 
 fn wait_for_readable(
     descriptor: std::os::fd::BorrowedFd<'_>,
-    remaining: Duration,
+    deadline: Instant,
     operation: &str,
     cancellation: Option<&ExecutionToken>,
 ) -> Result<(), ProtocolError> {
-    let deadline = Instant::now() + remaining;
     loop {
         require_not_cancelled(cancellation)?;
         require_deadline(deadline, operation)?;
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let timeout = if cancellation.is_some() {
-            remaining.min(Duration::from_millis(50))
-        } else {
-            remaining
-        };
-        if poll_readable(descriptor, timeout, operation)? {
+        if poll_readable(descriptor, wait_end(deadline, cancellation), operation)? {
             return Ok(());
         }
     }
@@ -1910,27 +1900,14 @@ fn read_representation(
             return Ok(data);
         }
         require_not_cancelled(cancellation)?;
-        let remaining_time = deadline.checked_duration_since(Instant::now()).ok_or_else(|| {
-            ProtocolError::backend_failure(
-                format!(
-                    "receive clipboard representation exceeded the {SNAPSHOT_TIMEOUT:?} clipboard snapshot limit"
-                ),
-                true,
-            )
-        })?;
-        let timeout = if cancellation.is_some() {
-            remaining_time.min(Duration::from_millis(50))
-        } else {
-            remaining_time
-        };
-        let mut descriptors = [PollFd::new(reader.as_fd(), PollFlags::POLLIN)];
-        let ready = poll(&mut descriptors, poll_timeout_ms(timeout)).map_err(|error| {
+        require_deadline(deadline, "receive clipboard representation")?;
+        let until = wait_end(deadline, cancellation);
+        let ready = ready_before(reader.as_fd(), PollFlags::POLLIN, until).map_err(|error| {
             ProtocolError::backend_failure(format!("wait for clipboard transfer: {error}"), true)
         })?;
-        if ready == 0 {
+        let Some(events) = ready else {
             continue;
-        }
-        let events = descriptors[0].revents().unwrap_or_else(PollFlags::empty);
+        };
         if events.intersects(PollFlags::POLLERR | PollFlags::POLLNVAL) {
             return Err(ProtocolError::backend_failure(
                 "clipboard transfer became unavailable",
@@ -2335,18 +2312,16 @@ mod tests {
     #[test]
     fn publication_readiness_waits_when_idle_and_fails_closed_on_hangup() {
         let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let within = |time| poll_readable(reader.as_fd(), Instant::now() + time, "test");
         let started = Instant::now();
-        assert!(
-            !poll_readable(reader.as_fd(), std::time::Duration::from_millis(20), "test").unwrap()
-        );
-        assert!(started.elapsed() >= std::time::Duration::from_millis(10));
+        assert!(!within(Duration::from_millis(20)).unwrap());
+        assert!(started.elapsed() >= Duration::from_millis(20));
 
         writer.write_all(b"x").unwrap();
-        assert!(poll_readable(reader.as_fd(), std::time::Duration::from_secs(1), "test").unwrap());
+        assert!(within(Duration::from_secs(1)).unwrap());
 
         drop(writer);
-        let error =
-            poll_readable(reader.as_fd(), std::time::Duration::from_secs(1), "test").unwrap_err();
+        let error = within(Duration::from_secs(1)).unwrap_err();
         assert!(error.message.contains("became unavailable"));
     }
 
@@ -2356,7 +2331,7 @@ mod tests {
         drop(writer);
         let error = wait_for_readable(
             reader.as_fd(),
-            std::time::Duration::from_secs(1),
+            Instant::now() + Duration::from_secs(1),
             "test Wayland roundtrip",
             None,
         )
@@ -2385,6 +2360,40 @@ mod tests {
 
         assert!(error.message.contains("snapshot limit"));
         writer.join().unwrap();
+    }
+
+    /// The deadline here is far longer than the test waits, so only the Stop
+    /// can end a transfer whose owner sends nothing.
+    #[test]
+    fn a_stop_ends_the_wait_for_an_owner_that_sends_nothing() {
+        let mut controller = waldo_controller::Controller::new(Duration::from_secs(30));
+        let connection = controller.connect();
+        let cancellation = controller
+            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
+            .unwrap()
+            .cancellation()
+            .clone();
+        let (reader, owner) = std::os::unix::net::UnixStream::pair().unwrap();
+        thread::scope(|scope| {
+            let (finished, transfer) = super::sync_channel(1);
+            let token = &cancellation;
+            scope.spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(600);
+                finished.send(read_representation(reader, 16, deadline, Some(token)))
+            });
+            // Long enough for the read to be waiting, and to find it still
+            // waiting after several looks for a Stop.
+            assert!(transfer.recv_timeout(super::STOP_POLL * 4).is_err());
+            cancellation.cancel();
+            let stopped = transfer.recv_timeout(Duration::from_secs(30));
+            // A read still waiting ends with its owner, so that a failure
+            // here is reported and does not hang.
+            drop(owner);
+            assert_eq!(
+                stopped.unwrap().unwrap_err().code,
+                waldo_protocol::ErrorCode::Cancelled
+            );
+        });
     }
 
     /// Changes the primary selection `times` times from a client of its

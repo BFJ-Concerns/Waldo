@@ -223,3 +223,16 @@ pub(crate) fn abandoned_call(operation: &str) -> ProtocolError {
         "{operation}: the action batch was cancelled before the application answered"
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scripted::{Answer, ScriptedBus};
+
+    #[test]
+    fn every_connection_waits_no_longer_than_the_limit_for_an_answer() {
+        let bus = ScriptedBus::start("", (0, 0), |_, _| Answer::AsUsual);
+        let connection = connect(bus.endpoints().session_bus().unwrap()).unwrap();
+        assert_eq!(connection.method_timeout(), Some(CALL_LIMIT));
+    }
+}

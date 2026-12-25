@@ -1335,6 +1335,7 @@ name = "waldo-private-desktop"
 version = "0.1.0"
 dependencies = [
  "nix",
+ "serde_json",
  "waldo-endpoints",
  "waldo-niri",
  "waldo-protocol",
@@ -1393,6 +1394,10 @@ dependencies = [
 [[package]]
 name = "waldo-settings"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "waldo-socket"

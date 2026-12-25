@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     fs,
     os::unix::fs::{PermissionsExt, symlink},
     path::PathBuf,
@@ -2118,6 +2119,8 @@ struct CaptureStopProbe {
     resume_cleanup: Mutex<mpsc::Receiver<()>>,
     captures: AtomicUsize,
     blocked_capture: usize,
+    /// Whether the blocked capture was asked for without the pointer.
+    blocked_cursor_free: AtomicBool,
     capture_returning: AtomicBool,
     fail_capture: bool,
 }
@@ -2154,14 +2157,12 @@ impl ActionExecutor for CaptureStopProbe {
     }
 }
 
-impl ScreenCapturer for CaptureStopProbe {
-    fn available(&self) -> bool {
-        true
-    }
-
-    fn capture_output(&self, output_name: &str) -> Result<Capture, CaptureError> {
+impl CaptureStopProbe {
+    fn capture(&self, output_name: &str, cursor_free: bool) -> Result<Capture, CaptureError> {
         let mut capture = FixedCapturer.capture_output(output_name)?;
         if self.captures.fetch_add(1, Ordering::SeqCst) == self.blocked_capture {
+            self.blocked_cursor_free
+                .store(cursor_free, Ordering::SeqCst);
             let token = self.token.lock().unwrap().take().unwrap();
             self.capture_started
                 .lock()
@@ -2183,6 +2184,20 @@ impl ScreenCapturer for CaptureStopProbe {
             capture.png = b"application-changed".to_vec();
         }
         Ok(capture)
+    }
+}
+
+impl ScreenCapturer for CaptureStopProbe {
+    fn available(&self) -> bool {
+        true
+    }
+
+    fn capture_output(&self, output_name: &str) -> Result<Capture, CaptureError> {
+        self.capture(output_name, false)
+    }
+
+    fn capture_application_output(&self, output_name: &str) -> Result<Capture, CaptureError> {
+        self.capture(output_name, true)
     }
 
     fn capture_region(
@@ -2263,6 +2278,7 @@ async fn stop_during_capture(during: StopDuringCapture) -> ActResult {
         // Observe takes two reads. Block the first read of the second
         // post-action sample, or the last read of the controller-owned action.
         blocked_capture: if sampling { 4 } else { 3 },
+        blocked_cursor_free: AtomicBool::new(false),
         capture_returning: AtomicBool::new(false),
         fail_capture: matches!(
             during,
@@ -2275,7 +2291,7 @@ async fn stop_during_capture(during: StopDuringCapture) -> ActResult {
         Duration::from_secs(30),
         Arc::new(FixedInspector),
         probe.clone(),
-        probe,
+        probe.clone(),
     )
     .unwrap();
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -2307,6 +2323,11 @@ async fn stop_during_capture(during: StopDuringCapture) -> ActResult {
         .await
         .expect("Act must reach the blocked capture")
         .unwrap();
+    assert_eq!(
+        probe.blocked_cursor_free.load(Ordering::SeqCst),
+        !sampling,
+        "a frame's first read has the pointer in it, and its second has not"
+    );
 
     let (mut reader, mut writer) = stream.into_split();
     let (responses_tx, mut responses) = async_mpsc::channel(2);
@@ -2890,6 +2911,30 @@ async fn a_slow_capture_that_changes_and_then_holds_still_settles() {
     assert_eq!(result.completion_evidence.frames_compared, Some(3));
 }
 
+#[tokio::test]
+async fn an_act_records_one_observation_however_many_frames_it_samples() {
+    // An observation is recorded, and accessibility read for it, once: for
+    // the frame that is returned and not for each frame sampled before it.
+    let cited = Cell::new(None);
+    let result = act_on_scripted_frames_with(
+        ScriptedFrameCapturer::placeholders(
+            &[b"before", b"during", b"later", b"after"],
+            Duration::from_millis(30),
+        ),
+        1.0,
+        |observation| {
+            cited.set(Some(observation.get()));
+            key_a(observation)
+        },
+        |_| Vec::new(),
+    )
+    .await;
+
+    assert!(result.completion_evidence.frames_compared > Some(3));
+    let returned = result.observation.expect("the Act observed its result");
+    assert_eq!(returned.id.get(), cited.get().unwrap() + 1);
+}
+
 fn png(image: &image::RgbaImage) -> Vec<u8> {
     let mut png = std::io::Cursor::new(Vec::new());
     image.write_to(&mut png, image::ImageFormat::Png).unwrap();
@@ -3066,6 +3111,326 @@ async fn a_key_after_which_only_the_caret_blinks_leaves_the_frame_unchanged() {
     assert!(result.completion_evidence.frames_compared > Some(1));
     assert_eq!(result.verification, [false]);
     assert_eq!(result.application_outcome, ApplicationOutcome::Failed);
+}
+
+#[tokio::test]
+async fn a_caret_in_another_phase_at_the_end_is_no_frame_change() {
+    // The caret is off in every frame after the one observed, so the frames
+    // the predicate compares differ, and only their pixels show how little.
+    let frames = vec![text_field(40, 1), text_field(40, 0)];
+    let result = act_on_scripted_frames_with(
+        ScriptedFrameCapturer::images(frames),
+        1.0,
+        key_a,
+        frame_changed,
+    )
+    .await;
+
+    assert_eq!(
+        result.completion_evidence.frame_state,
+        ApplicationFrameState::Unchanged,
+        "{:?}",
+        result.completion_evidence
+    );
+    assert_eq!(result.verification, [false]);
+}
+
+#[tokio::test]
+async fn a_wait_for_a_frame_change_ends_when_text_follows_the_blinks() {
+    let mut frames = only_the_caret_blinking();
+    frames.truncate(6);
+    frames.push(text_field(60, 1));
+    let result = act_on_scripted_frames_with(
+        ScriptedFrameCapturer::images(frames),
+        1.0,
+        |from| {
+            vec![Action::Wait {
+                predicate: Predicate::FrameChanged { from },
+                timeout_ms: 30_000,
+            }]
+        },
+        |_| Vec::new(),
+    )
+    .await;
+
+    assert_eq!(result.receipts[0].status, ReceiptStatus::Executed);
+    let shown = BASE64
+        .decode(result.observation.unwrap().image.data_base64)
+        .unwrap();
+    let shown = image::load_from_memory(&shown).unwrap().into_rgba8();
+    assert_eq!(*shown.get_pixel(61, 24), INK, "the wait ended on a blink");
+}
+
+/// A terminal showing `lines` of output, with a block cursor in the empty
+/// cell after its prompt where `cursor` is set.
+fn terminal(lines: u32, cursor: bool) -> image::RgbaImage {
+    let mut frame = image::RgbaImage::from_pixel(240, 100, INK);
+    for line in 0..=lines {
+        for x in 2..8 {
+            frame.put_pixel(x, 20 * line + 10, PAPER);
+        }
+    }
+    if cursor {
+        for x in 18..27 {
+            for y in 20 * lines..20 * (lines + 1) {
+                frame.put_pixel(x, y, PAPER);
+            }
+        }
+    }
+    frame
+}
+
+/// Frames of a terminal at its prompt, whose cursor alone changes, holding
+/// each look for `held` frames.
+fn only_the_block_cursor_blinking(
+    lines: u32,
+    held: usize,
+) -> impl Iterator<Item = image::RgbaImage> {
+    (0..80).map(move |frame| terminal(lines, frame / held % 2 == 1))
+}
+
+#[tokio::test]
+async fn a_key_after_which_only_a_block_cursor_blinks_changes_nothing_shown() {
+    // The frame acted on shows the cursor.
+    let frames = only_the_block_cursor_blinking(0, 8).skip(8).collect();
+    let result = act_on_scripted_frames_with(
+        ScriptedFrameCapturer::images(frames),
+        1.0,
+        key_a,
+        frame_changed,
+    )
+    .await;
+
+    // Each look holds for about half a second, as kitty's and Alacritty's do,
+    // which is longer than a changed frame must to be settled. The
+    // script moves the pointer at every frame, which is all that did change.
+    assert_eq!(
+        result.completion_evidence.frame_state,
+        ApplicationFrameState::CursorOnly,
+        "{:?}",
+        result.completion_evidence
+    );
+    assert_eq!(result.verification, [false]);
+    assert_ne!(result.application_outcome, ApplicationOutcome::Completed);
+}
+
+#[tokio::test]
+async fn a_command_run_in_a_terminal_settles_while_its_block_cursor_blinks() {
+    // Each look holds for less than a changed frame must to be settled, so
+    // the frames never hold still for long enough.
+    let frames = std::iter::once(terminal(0, true))
+        .chain(only_the_block_cursor_blinking(2, 2))
+        .collect();
+    let result = act_on_scripted_frames_with(
+        ScriptedFrameCapturer::images(frames),
+        1.0,
+        key_a,
+        frame_changed,
+    )
+    .await;
+
+    assert_eq!(
+        result.completion_evidence.frame_state,
+        ApplicationFrameState::Settled,
+        "{:?}",
+        result.completion_evidence
+    );
+    assert_eq!(result.application_outcome, ApplicationOutcome::Completed);
+}
+
+#[tokio::test]
+async fn a_cursor_blinking_where_the_cited_frame_shows_none_settles_nothing() {
+    // The frame acted on catches the cursor off, so it may have been in the
+    // cell all along or have come there with a space that was typed.
+    let result = act_on_scripted_frames_with(
+        ScriptedFrameCapturer::images(only_the_block_cursor_blinking(0, 8).collect()),
+        1.0,
+        key_a,
+        frame_changed,
+    )
+    .await;
+
+    assert_eq!(
+        result.completion_evidence.frame_state,
+        ApplicationFrameState::Changing,
+        "{:?}",
+        result.completion_evidence
+    );
+    assert_eq!(result.application_outcome, ApplicationOutcome::Inconclusive);
+    assert_eq!(result.stop_reason, StopReason::Completed);
+}
+
+#[tokio::test]
+async fn a_cursor_blinking_where_an_older_frame_shows_none_concludes_nothing() {
+    // Something wide came and went first, so the frame itself settles.
+    let mut frames = vec![terminal(0, false), terminal(2, false), terminal(2, false)];
+    frames.extend((0..80).map(|frame| terminal(0, frame / 8 % 2 == 0)));
+    let result = act_on_scripted_frames_with(
+        ScriptedFrameCapturer::images(frames),
+        1.0,
+        key_a,
+        frame_changed,
+    )
+    .await;
+
+    assert_eq!(result.verification, [false]);
+    assert_eq!(
+        result.application_outcome,
+        ApplicationOutcome::Inconclusive,
+        "{:?}",
+        result.completion_evidence
+    );
+}
+
+/// A bar 30 pixels tall and `width` wide in an empty frame.
+fn flat_bar(width: u32) -> image::RgbaImage {
+    let mut frame = image::RgbaImage::from_pixel(240, 100, PAPER);
+    for x in 10..10 + width {
+        for y in 20..50 {
+            frame.put_pixel(x, y, INK);
+        }
+    }
+    frame
+}
+
+/// Pairs of frames that differ in one flat cell, drawn, grown or cleared.
+fn flat_changes() -> [[image::RgbaImage; 2]; 4] {
+    [
+        [terminal(0, false), terminal(0, true)],
+        [terminal(0, true), terminal(0, false)],
+        [flat_bar(40), flat_bar(60)],
+        [flat_bar(60), flat_bar(40)],
+    ]
+}
+
+#[tokio::test]
+async fn a_flat_cell_changed_once_settles_as_a_change() {
+    for frames in flat_changes() {
+        assert_settles_as_a_change(frames.to_vec(), Duration::from_millis(30)).await;
+    }
+}
+
+/// `frame` with a text caret drawn on it where `caret` is set.
+fn with_caret(mut frame: image::RgbaImage, caret: bool) -> image::RgbaImage {
+    if caret {
+        for y in 60..80 {
+            frame.put_pixel(150, y, INK);
+        }
+    }
+    frame
+}
+
+#[tokio::test]
+async fn a_flat_cell_changed_once_settles_while_a_caret_blinks_elsewhere() {
+    for (from, to) in [(40, 60), (60, 40)] {
+        for changed_at in [1, 6] {
+            let frames = (0..90)
+                .map(|frame| {
+                    let width = if frame < changed_at { from } else { to };
+                    with_caret(flat_bar(width), (frame + 3) / 9 % 2 == 0)
+                })
+                .collect();
+            assert_settles_as_a_change(frames, Duration::from_millis(30)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_flat_cell_changed_during_a_gtk_carets_blink_settles() {
+    // GTK shows its caret for 0.8 seconds of each 1.2.
+    for (changed_at, phase) in [(10, 16), (16, 2), (16, 10)] {
+        let frames = (0..90)
+            .map(|frame| {
+                let width = if frame < changed_at { 40 } else { 60 };
+                with_caret(flat_bar(width), (frame + phase) % 24 < 16)
+            })
+            .collect();
+        assert_settles_as_a_change(frames, Duration::from_millis(30)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_flat_cell_first_seen_changed_in_the_last_frame_of_the_look_settles() {
+    for (capture, changed_at) in [(100, 9), (350, 3)] {
+        for (from, to) in [(40, 60), (60, 40)] {
+            let mut frames = vec![flat_bar(from); changed_at];
+            frames.push(flat_bar(to));
+            assert_settles_as_a_change(frames, Duration::from_millis(capture)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_flat_cell_changed_after_a_narrow_step_settles() {
+    for widths in [[60, 58, 40], [40, 42, 60]] {
+        let frames = widths.map(flat_bar).to_vec();
+        assert_settles_as_a_change(frames, Duration::from_millis(30)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_flat_cell_changed_once_settles_on_slow_captures() {
+    let [drawn, ..] = flat_changes();
+    assert_settles_as_a_change(drawn.to_vec(), Duration::from_millis(500)).await;
+}
+
+async fn assert_settles_as_a_change(frames: Vec<image::RgbaImage>, capture: Duration) {
+    let mut capturer = ScriptedFrameCapturer::images(frames);
+    capturer.capture = capture;
+    let result = act_on_scripted_frames_with(capturer, 1.0, key_a, frame_changed).await;
+
+    assert_eq!(
+        result.completion_evidence.frame_state,
+        ApplicationFrameState::Settled,
+        "{:?}",
+        result.completion_evidence
+    );
+    assert!(!result.completion_evidence.settle_deadline_reached);
+    assert_eq!(result.verification, [true]);
+    assert_eq!(result.application_outcome, ApplicationOutcome::Completed);
+}
+
+#[tokio::test]
+async fn a_wait_for_a_frame_change_is_met_by_a_flat_cell_that_stays() {
+    for frames in flat_changes() {
+        // The timeout is shorter than a cursor's look can last.
+        let result = act_on_scripted_frames_with(
+            ScriptedFrameCapturer::images(frames.to_vec()),
+            1.0,
+            |from| vec![frame_change_wait(from, 300)],
+            |_| Vec::new(),
+        )
+        .await;
+
+        assert_eq!(result.receipts[0].status, ReceiptStatus::Executed);
+        assert_eq!(result.receipts[0].predicate_result, Some(true));
+    }
+}
+
+#[tokio::test]
+async fn a_wait_for_a_frame_change_is_not_met_by_a_block_cursors_blink() {
+    for shown_first in [false, true] {
+        let frames = only_the_block_cursor_blinking(0, 8)
+            .skip(if shown_first { 8 } else { 0 })
+            .collect();
+        let result = act_on_scripted_frames_with(
+            ScriptedFrameCapturer::images(frames),
+            1.0,
+            |from| vec![frame_change_wait(from, 1_500)],
+            |_| Vec::new(),
+        )
+        .await;
+
+        assert_eq!(result.stop_reason, StopReason::WaitFailed);
+        assert_eq!(result.application_outcome, ApplicationOutcome::Inconclusive);
+    }
+}
+
+fn frame_change_wait(from: waldo_protocol::ObservationId, timeout_ms: u32) -> Action {
+    Action::Wait {
+        predicate: Predicate::FrameChanged { from },
+        timeout_ms,
+    }
 }
 
 #[tokio::test]

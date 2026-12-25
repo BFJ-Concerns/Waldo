@@ -1,7 +1,9 @@
 use std::{
-    fs,
+    collections::BTreeSet,
+    env, fs,
     io::Write,
     os::unix::fs::DirBuilderExt,
+    path::Path,
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
     thread,
@@ -20,19 +22,13 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 #[test]
 #[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
 fn independent_desktops_have_a_seat_output_and_buses_and_end_their_applications() {
-    let root = std::env::temp_dir().join(format!(
-        "wpd-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
-    let root = TestDirectory(root);
+    let root = test_directory();
     let first = PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("one"))).unwrap();
     let second = PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("two"))).unwrap();
     let third = PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("three"))).unwrap();
 
-    let mut buses = std::collections::BTreeSet::new();
-    let mut accessibility_buses = std::collections::BTreeSet::new();
+    let mut buses = BTreeSet::new();
+    let mut accessibility_buses = BTreeSet::new();
     for desktop in [&first, &second, &third] {
         let snapshot = inspect(desktop);
         assert_eq!(snapshot.outputs.len(), 1);
@@ -57,6 +53,7 @@ fn independent_desktops_have_a_seat_output_and_buses_and_end_their_applications(
         let address = accessibility_address(desktop);
         assert!(accessibility_buses.insert(address.clone()));
         assert!(accessible_applications(&bus(&address)).is_empty());
+        assert!(accessibility_switch(desktop));
     }
 
     let mut gtk = launch_gtk(&first);
@@ -101,13 +98,7 @@ fn independent_desktops_have_a_seat_output_and_buses_and_end_their_applications(
 #[test]
 #[ignore = "requires Niri, Xvfb, AT-SPI and a systemd user manager"]
 fn failed_start_removes_its_runtime_directory() {
-    let root = std::env::temp_dir().join(format!(
-        "wpd-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
-    let root = TestDirectory(root);
+    let root = test_directory();
     let directory = root.0.join("failed");
     let mut spec = DesktopSpec::in_directory(&directory);
     spec.output_width = u32::MAX;
@@ -123,7 +114,194 @@ fn failed_start_removes_its_runtime_directory() {
     assert!(!directory.exists());
 }
 
+/// Where the machine has a card whose buffers the compositor cannot map, as
+/// NVIDIA's, a program that draws with it dies as it shows its first frame.
+/// Without such a card, only what opens over the page can fail this test.
+#[test]
+#[ignore = "requires Niri, Xvfb, AT-SPI, a Chromium browser and a systemd user manager"]
+fn browsers_show_their_page_by_their_plain_command_with_nothing_over_it() {
+    let root = test_directory();
+    let programs = chromium_programs();
+    // Each on a desktop of its own, so that each meets a new home.
+    let shown = thread::scope(|scope| {
+        let shows: Vec<_> = programs
+            .iter()
+            .map(|program| {
+                let directory = root.0.join(program);
+                scope.spawn(move || shows_its_page_alone(program, &directory))
+            })
+            .collect();
+        shows
+            .into_iter()
+            .map(|show| show.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert!(shown.contains(&true), "no Chromium browser that runs here");
+}
+
+/// Whether the machine lets the browser run, having seen it show its page
+/// alone if so. Ubuntu refuses its sandbox to a browser installed without an
+/// AppArmor profile, which then ends at once on any desktop, saying so.
+fn shows_its_page_alone(program: &str, directory: &Path) -> bool {
+    const TITLE: &str = "Waldo plain page";
+    let desktop = PrivateDesktop::start(&DesktopSpec::in_directory(directory)).unwrap();
+    let home = desktop.directory().join("home");
+    let page = home.join("page.html");
+    fs::write(&page, format!("<title>{TITLE}</title><h1>{TITLE}</h1>")).unwrap();
+    // Chrome's terms are the operator's to accept, and this machine's may
+    // not have.
+    let chrome = home.join(".config/google-chrome");
+    fs::create_dir_all(&chrome).unwrap();
+    fs::write(chrome.join("First Run"), "").unwrap();
+
+    let mut command = desktop_command(&desktop, "sh");
+    command.args(["-c", "read -r ready && exec \"$@\"", "_", program]);
+    if program.starts_with("electron") {
+        let application = home.join("application");
+        fs::create_dir(&application).unwrap();
+        fs::write(application.join("package.json"), r#"{"main": "main.js"}"#).unwrap();
+        fs::write(
+            application.join("main.js"),
+            "const { app, BrowserWindow } = require('electron');
+             app.whenReady().then(() => new BrowserWindow().loadFile('../page.html'));",
+        )
+        .unwrap();
+        command.arg(application);
+    } else {
+        command.arg(&page);
+    }
+    let said = home.join("said");
+    command.stderr(fs::File::create(&said).unwrap());
+    let mut browser = launch_scoped(&desktop, command);
+    let said = || String::from_utf8_lossy(&fs::read(&said).unwrap()).into_owned();
+
+    let inspector = NiriInspector::new(desktop.endpoints().clone());
+    let titles = || {
+        try_inspect(&inspector).map(|snapshot| {
+            snapshot
+                .windows
+                .into_iter()
+                .map(|window| window.title.unwrap_or_default())
+                .collect::<Vec<_>>()
+        })
+    };
+    let mut refused = false;
+    wait_until(&format!("{program} to show its page"), || {
+        if let Some(status) = browser.try_wait().unwrap() {
+            let said = said();
+            refused = said.contains("No usable sandbox!");
+            assert!(refused, "{program} ended with {status}: {said}");
+            return true;
+        }
+        titles().is_some_and(|titles| titles.iter().any(|title| title.starts_with(TITLE)))
+    });
+    if refused {
+        // Written past the capture of a passing test's output.
+        let _ = writeln!(
+            std::io::stderr(),
+            "{program} left out: this machine refuses it a sandbox"
+        );
+        assert_eq!(desktop.end(), None);
+        return false;
+    }
+    // A prompt comes with the page or shortly after it.
+    let watched = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < watched {
+        assert_eq!(
+            browser.try_wait().unwrap(),
+            None,
+            "{program} ended: {}",
+            said()
+        );
+        if let Some(titles) = titles() {
+            assert!(
+                titles.len() == 1 && titles[0].starts_with(TITLE),
+                "{program}: {titles:?}"
+            );
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(desktop.end(), None);
+    browser.wait().unwrap();
+    true
+}
+
+/// Every Chromium browser and Electron on `PATH`, one of each. Electron may
+/// be installed under a name with its version.
+fn chromium_programs() -> Vec<String> {
+    let installed: BTreeSet<String> = env::split_paths(&env::var_os("PATH").unwrap())
+        .filter_map(|directory| fs::read_dir(directory).ok())
+        .flatten()
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .collect();
+    let mut programs: Vec<String> = [
+        ["google-chrome-stable", "google-chrome"].as_slice(),
+        &["chromium", "chromium-browser"],
+        &["brave", "brave-browser"],
+    ]
+    .iter()
+    .filter_map(|names| names.iter().find(|name| installed.contains(**name)))
+    .map(|name| (*name).to_owned())
+    .collect();
+    programs.extend(
+        installed
+            .iter()
+            .rfind(|name| {
+                name.strip_prefix("electron")
+                    .is_some_and(|version| version.chars().all(|digit| digit.is_ascii_digit()))
+            })
+            .cloned(),
+    );
+    programs
+}
+
+#[test]
+#[ignore = "requires Niri, Xvfb, AT-SPI, GNOME Keyring and a systemd user manager"]
+fn a_program_can_keep_a_password_without_anybody_being_asked() {
+    let root = test_directory();
+    let desktop =
+        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("desktop"))).unwrap();
+    let session = bus(desktop.endpoints().session_bus().unwrap());
+    let secrets = Proxy::new(
+        &session,
+        "org.freedesktop.secrets",
+        "/org/freedesktop/secrets",
+        "org.freedesktop.Secret.Service",
+    )
+    .unwrap();
+    let keyring: OwnedObjectPath = secrets.call("ReadAlias", &("default",)).unwrap();
+    assert_ne!(keyring.as_str(), "/", "there is no keyring to keep it in");
+    let locked: bool = Proxy::new(
+        &session,
+        "org.freedesktop.secrets",
+        keyring,
+        "org.freedesktop.Secret.Collection",
+    )
+    .unwrap()
+    .get_property("Locked")
+    .unwrap();
+    assert!(!locked);
+    assert!(
+        desktop
+            .directory()
+            .join("home/.local/share/keyrings")
+            .is_dir()
+    );
+    assert!(inspect(&desktop).windows.is_empty());
+    assert_eq!(desktop.end(), None);
+}
+
 struct TestDirectory(std::path::PathBuf);
+
+fn test_directory() -> TestDirectory {
+    let root = env::temp_dir().join(format!(
+        "wpd-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    TestDirectory(root)
+}
 
 impl Drop for TestDirectory {
     fn drop(&mut self) {
@@ -154,6 +332,15 @@ fn accessibility_address(desktop: &PrivateDesktop) -> String {
     Proxy::new(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus")
         .unwrap()
         .call("GetAddress", &())
+        .unwrap()
+}
+
+/// Whether the desktop's session tells programs to list their elements.
+fn accessibility_switch(desktop: &PrivateDesktop) -> bool {
+    let session = bus(desktop.endpoints().session_bus().unwrap());
+    Proxy::new(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Status")
+        .unwrap()
+        .get_property("IsEnabled")
         .unwrap()
 }
 

@@ -13,9 +13,11 @@ use waldo_settings::{Permission, StandingPermissions};
 /// What a permission is for, as the command names it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub enum Subject {
-    /// Looking at and working on your desktop, with everything open there
+    /// Looking at and working on your desktop, with everything open there,
+    /// windows you are signed in to included
     LiveDesktop,
-    /// Your saved passwords and the accounts you are signed in to
+    /// Using your saved passwords, signing in to anything as you and opening
+    /// programs with your own profile
     Accounts,
 }
 
@@ -48,16 +50,19 @@ pub(crate) fn report(
     }
     let mut report = String::new();
     for (permission, thing) in [
-        (Permission::LiveDesktop, "look at and work on your desktop"),
+        (
+            Permission::LiveDesktop,
+            "look at and work on your desktop, windows you are signed in to included",
+        ),
         (
             Permission::Accounts,
-            "use your saved passwords and the accounts you are signed in to",
+            "use your saved passwords, sign in to anything as you or open a program with your own profile",
         ),
     ] {
         report.push_str(&if standing.is_given(permission)? {
-            format!("Agents may {thing} without asking you.\n")
+            format!("Without asking, agents may {thing}.\n")
         } else {
-            format!("Agents ask before they {thing}.\n")
+            format!("Agents need your yes before they {thing}.\n")
         });
     }
     report.push_str(match change {
@@ -66,7 +71,7 @@ pub(crate) fn report(
         }
         Some((_, Rule::Always)) => "",
         None => {
-            "To change either: waldo permission live-desktop|accounts ask|always\n"
+            "A yes for this once is not shown here. It ends when you quit the app the agent runs in, or tell the agent to stop.\nTo change either: waldo permission live-desktop|accounts ask|always\n"
         }
     });
     Ok(report)

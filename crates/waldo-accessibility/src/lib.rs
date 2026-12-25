@@ -1,14 +1,19 @@
 //! AT-SPI observation of one window and deterministic element actions.
 
+mod choice;
 mod focused_field;
+mod handles;
 mod introspection;
+mod listing;
 mod paste;
+#[cfg(any(test, feature = "scripted-bus"))]
+pub mod scripted;
 mod text_entry;
 
 pub use paste::{FocusedPaste, PasteReadback};
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     ops::ControlFlow,
     sync::Mutex,
     thread,
@@ -29,13 +34,14 @@ use zbus::blocking::Connection;
 
 use crate::{
     bus::{Bus, Object, Unfinished},
+    handles::HandleRegistry,
+    listing::{LeftOut, MAX_NODES, Reach, most_useful, walk},
     x11_owner::X11Owner,
 };
 
 mod bus;
 mod x11_owner;
 
-const MAX_NODES: usize = 256;
 /// How many applications on the accessibility bus a snapshot searches for
 /// the window's own.
 const MAX_APPLICATIONS: usize = 128;
@@ -46,12 +52,24 @@ const MAX_TEXT_CHARACTERS: usize = 512;
 const SET_TEXT_READBACK_DEADLINE: Duration = Duration::from_secs(1);
 const SET_TEXT_READBACK_POLL: Duration = Duration::from_millis(20);
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
+const APPLICATION: &str = "org.a11y.atspi.Application";
 const ACTION: &str = "org.a11y.atspi.Action";
 const COMPONENT: &str = "org.a11y.atspi.Component";
 const EDITABLE_TEXT: &str = "org.a11y.atspi.EditableText";
 const SELECTION: &str = "org.a11y.atspi.Selection";
 const TEXT: &str = "org.a11y.atspi.Text";
 const VALUE: &str = "org.a11y.atspi.Value";
+/// The path of the object every application registers for itself.
+const APPLICATION_ROOT: &str = "/org/a11y/atspi/accessible/root";
+/// The toolkits of Chromium, Electron and the browsers built on Chromium, and
+/// of Firefox, as they name themselves.
+const CHROMIUM: &str = "Chromium";
+const GECKO: &str = "Gecko";
+/// How long Chromium has to list a window's page once it was asked for it.
+const PAGE_DEADLINE: Duration = Duration::from_secs(1);
+const PAGE_POLL: Duration = Duration::from_millis(50);
+/// The role of a page in a browser's window.
+const PAGE_ROLE: &str = "document web";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
 /// Checks accessibility arguments independently of the desktop and element.
@@ -93,16 +111,33 @@ pub struct AccessibilitySnapshot {
 pub enum TreeCoverage {
     /// Every node of the window's tree was read.
     Whole,
-    /// The window's tree was read up to the node budget: an element absent
-    /// from the nodes may still exist, and focus beyond them is unknown.
+    /// The window has more elements than `nodes` holds, or a browser may not
+    /// have finished listing them: an element absent from the nodes may still
+    /// exist, and focus beyond them is unknown.
     CutShort,
     /// No tree was shown to be the window's, so the snapshot holds no
     /// elements and says nothing of what the window contains.
     NotFound,
 }
 
-/// Tells the agent that elements missing from a cut-short tree may exist.
-pub const INCOMPLETE_TREE_LIMITATION: &str = "the accessibility tree was too large to read whole; elements and focus beyond the nodes listed were not inspected";
+/// Tells the agent that a cut-short list holds what the window shows, and
+/// that hidden elements missing from it may exist.
+pub const HIDDEN_LEFT_OUT_LIMITATION: &str = "the window has more elements than are listed; those its application marks as showing were read first, and what was left out is under elements marked as not showing, such as background tabs and closed menus, or among the choices of a closed drop-down";
+
+/// Tells the agent that elements the window shows may be missing from a
+/// cut-short list.
+pub const SHOWING_LEFT_OUT_LIMITATION: &str = "the window has more elements than are listed, and some that are showing were left out; those that can be acted on were kept before those that only hold text";
+
+/// The path of a reference to nothing, such as the parent of a topmost
+/// element.
+const NO_OBJECT: &str = "/org/a11y/atspi/null";
+
+/// Tells the agent why an element's text cannot be set by its handle, and what
+/// enters text there instead.
+const UNEDITABLE_FIELD: &str = "the element's application takes no text for it through accessibility, as Chromium browsers and Electron do not for the fields of a page; nothing was sent. A text action enters text there, and needs the field focused in the window that has focus";
+
+/// Tells the agent why a Chromium window's page may be missing.
+pub const NO_PAGE_LIMITATION: &str = "the window's page lists no elements: it is empty, or the browser had not finished listing it, in which case a later observation holds them";
 
 /// Tells the agent why element bounds are absent: the application's
 /// coordinates could not be related to the window's place on the screen.
@@ -120,14 +155,6 @@ struct BackendState {
     registry: HandleRegistry,
 }
 
-/// The opaque handles issued for AT-SPI objects, each meaning the object
-/// and identity it was issued for.
-struct HandleRegistry {
-    next_handle: u64,
-    handles: BTreeMap<ElementHandle, ObservedElement>,
-    reverse_handles: BTreeMap<ObjectKey, ElementHandle>,
-}
-
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct ObjectKey {
     name: String,
@@ -141,6 +168,12 @@ struct ObservedElement {
     /// The Niri window whose tree the element was read from.
     window: WindowId,
     accessible_id: Option<String>,
+    /// Whether a snapshot gave the element a value, which is what a
+    /// `set_value` can be for.
+    showed_value: bool,
+    /// How many snapshots had been taken when the element was last known to
+    /// exist, or last asked about.
+    last_asked: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -155,6 +188,17 @@ struct RawNode {
     actions: Vec<String>,
     children: Vec<ObjectKey>,
     focused: bool,
+}
+
+impl RawNode {
+    /// Whether the node has the AT-SPI state named `state`.
+    fn is(&self, state: &str) -> bool {
+        self.states.iter().any(|held| held == state)
+    }
+
+    fn reach_of_children(&self) -> Reach {
+        Reach::of_children(|state| self.is(state))
+    }
 }
 
 impl AccessibilityBackend {
@@ -191,8 +235,9 @@ impl AccessibilityBackend {
 
     /// Returns the semantics of `window`, whether or not it has focus,
     /// keeping the elements that fall within `observed_region`, the logical
-    /// area the observation's frame shows. `process_windows` is how many windows Niri
-    /// shows the window's process to have, the window included.
+    /// area the observation's frame shows. `desktop_windows` is every window
+    /// Niri lists, among which the others of the window's process are told
+    /// from it.
     ///
     /// The elements come only from an application shown to be the window's
     /// own: one whose bus connection belongs to the window's process, or, for
@@ -207,7 +252,7 @@ impl AccessibilityBackend {
     pub fn snapshot(
         &self,
         window: &WindowState,
-        process_windows: usize,
+        desktop_windows: &[WindowState],
         observed_region: LogicalRect,
         cancellation: Option<&ExecutionToken>,
     ) -> Result<AccessibilitySnapshot, ProtocolError> {
@@ -223,14 +268,16 @@ impl AccessibilityBackend {
             bus: Bus::cancellable(&connection, &cancelled),
             endpoints: &self.endpoints,
         };
-        take_snapshot(
+        let snapshot = take_snapshot(
             &source,
             &mut state.registry,
             window,
-            process_windows,
+            desktop_windows,
             observed_region,
             &cancelled,
-        )
+        )?;
+        state.registry.forget_gone(&source, &snapshot.nodes);
+        Ok(snapshot)
     }
 
     /// The element of `window`, the focused Niri window, that has focus now,
@@ -240,12 +287,11 @@ impl AccessibilityBackend {
     /// [`FOCUS_SEARCH_DEADLINE`]; otherwise the inner error says why none was
     /// found. A failure of the bus is an error, and so is `cancellation`
     /// being cancelled, which ends the search at the next element read.
-    /// `process_windows` is how many windows Niri shows the window's process
-    /// to have, the window included.
+    /// `desktop_windows` is every window Niri lists.
     pub fn focused_element(
         &self,
         window: &WindowState,
-        process_windows: usize,
+        desktop_windows: &[WindowState],
         cancellation: &ExecutionToken,
     ) -> Result<Result<ElementHandle, String>, ProtocolError> {
         let mut state = self.state.lock().map_err(|_| {
@@ -264,7 +310,7 @@ impl AccessibilityBackend {
             &source,
             &mut state.registry,
             window,
-            process_windows,
+            desktop_windows,
             Instant::now() + FOCUS_SEARCH_DEADLINE,
             &|| cancellation.is_cancelled(),
         )
@@ -366,7 +412,19 @@ impl AccessibilityBackend {
             .observed_for_action(element, windows, operation)
             .map_err(ActionExecutionFailure::not_executed)?;
         let window = observed.window.clone();
-        let window_held = || window_held(&window);
+        // A Stop that comes while Niri is asked is the reason nothing was
+        // sent, whatever Niri then answers.
+        let window_held = || {
+            let held = window_held(&window);
+            if cancellation.is_cancelled() {
+                return Err(ActionExecutionFailure::not_executed(
+                    ProtocolError::cancelled(
+                        "the action batch was cancelled while the element's window was checked; nothing was sent",
+                    ),
+                ));
+            }
+            held
+        };
         let connection = state.connection.clone();
         drop(state);
         let cancelled = || cancellation.is_cancelled();
@@ -395,27 +453,29 @@ impl AccessibilityBackend {
                 require_interface(&interfaces, Interface::Action, "actions")?;
                 let proxy =
                     proxy(&bus, &key, ACTION).map_err(ActionExecutionFailure::not_executed)?;
-                let actions: Vec<AtspiAction> = read_before_action(required(
-                    &proxy,
-                    proxy.call("GetActions", &()),
-                    "enumerate element actions",
-                ))?;
-                let index = actions
+                // The application is told the action by its place in its
+                // list, which it may change at any time, so the names in the
+                // list are the last thing read before the call.
+                window_held()?;
+                let index = read_before_action(action_names(&proxy))?
                     .iter()
-                    .position(|candidate| candidate.name == *action)
+                    .position(|name| !name.is_empty() && name == action)
                     .ok_or_else(|| {
                         ActionExecutionFailure::not_executed(ProtocolError::invalid_request(
                             format!("element has no accessibility action named {action:?}"),
                         ))
                     })?;
-                window_held()?;
                 require_true(
                     proxy.call("DoAction", &(index as i32)),
                     "invoke accessibility action",
                 )?;
             }
             AccessibilityOperation::SetText { text } => {
-                require_interface(&interfaces, Interface::EditableText, "editable text")?;
+                if !interfaces.contains(Interface::EditableText) {
+                    return Err(ActionExecutionFailure::not_executed(
+                        ProtocolError::unsupported_capability(UNEDITABLE_FIELD),
+                    ));
+                }
                 let proxy = proxy(&bus, &key, EDITABLE_TEXT)
                     .map_err(ActionExecutionFailure::not_executed)?;
                 window_held()?;
@@ -465,76 +525,14 @@ impl AccessibilityBackend {
                     ));
                 }
             }
-            AccessibilityOperation::Select {} => {
-                let parent: ObjectRefOwned = read_before_action(required(
-                    &accessible,
-                    accessible.get_property("Parent"),
-                    "resolve selection parent",
-                ))?;
-                // An element with no parent has nothing to select it, and a
-                // fresh handle for it would have no parent either.
-                let Some(parent) = object_key(&parent) else {
-                    return Err(ActionExecutionFailure::not_executed(
-                        ProtocolError::unsupported_capability(
-                            "accessibility element has no parent that could select it",
-                        ),
-                    ));
-                };
-                let index: i32 = read_before_action(required(
-                    &accessible,
-                    accessible.call("GetIndexInParent", &()),
-                    "resolve selection index",
-                ))?;
-                // An element that gives no index in its parent cannot be
-                // named to the parent, and a fresh handle for it would give
-                // none either.
-                if index < 0 {
-                    return Err(ActionExecutionFailure::not_executed(
-                        ProtocolError::unsupported_capability(
-                            "accessibility element gives no index in its parent to select it by",
-                        ),
-                    ));
-                }
-                let parent_accessible = proxy(&bus, &parent, ACCESSIBLE)
-                    .map_err(ActionExecutionFailure::not_executed)?;
-                let parent_interfaces: InterfaceSet = read_before_action(required(
-                    &parent_accessible,
-                    parent_accessible.call("GetInterfaces", &()),
-                    "read selection parent interfaces",
-                ))?;
-                require_interface(&parent_interfaces, Interface::Selection, "selection")?;
-                let indexed_child: ObjectRefOwned = read_before_action(required(
-                    &parent_accessible,
-                    parent_accessible.call("GetChildAtIndex", &index),
-                    "resolve indexed selection child",
-                ))?;
-                if object_key(&indexed_child).as_ref() != Some(&key) {
-                    return Err(ActionExecutionFailure::not_executed(stale_target(
-                        "accessibility selection parent no longer contains the observed child",
-                    )));
-                }
-                let selection = proxy(&bus, &parent, SELECTION)
-                    .map_err(ActionExecutionFailure::not_executed)?;
-                window_held()?;
-                require_true(
-                    selection.call("SelectChild", &index),
-                    "select accessibility element",
-                )?;
-                let selected: bool =
-                    selection.call("IsChildSelected", &index).map_err(|error| {
-                        after_dispatch("verify selected accessibility child", error)
-                    })?;
-                if !selected {
-                    return Err(ActionExecutionFailure::indeterminate(
-                        ActionRoute::Accessibility,
-                        ProtocolError {
-                            code: ErrorCode::VerificationFailed,
-                            message: "AT-SPI accepted selection without selecting the child".into(),
-                            retryable: false,
-                        },
-                    ));
-                }
-            }
+            AccessibilityOperation::Select {} => choice::select(
+                &bus,
+                &key,
+                &accessible,
+                &interfaces,
+                &window_held,
+                cancellation,
+            )?,
         }
         Ok(ActionRoute::Accessibility.into())
     }
@@ -579,118 +577,11 @@ impl AccessibilityBackend {
                 false,
             ))
         })?;
-        let previous_key = {
-            let Some(current) = state.registry.handles.get_mut(element) else {
-                return Err(ActionExecutionFailure::not_executed(stale_target(
-                    "accessibility handle was retired during refresh",
-                )));
-            };
-            if current.key != observed.key || current.accessible_id != observed.accessible_id {
-                return Err(ActionExecutionFailure::not_executed(stale_target(
-                    "accessibility handle changed during refresh",
-                )));
-            }
-            let previous_key = current.key.clone();
-            current.key = refreshed.clone();
-            previous_key
-        };
-        state.registry.reverse_handles.remove(&previous_key);
         state
             .registry
-            .reverse_handles
-            .insert(refreshed.clone(), element.clone());
+            .follow_identity(element, &observed, refreshed.clone())
+            .map_err(ActionExecutionFailure::not_executed)?;
         Ok(refreshed)
-    }
-}
-
-impl HandleRegistry {
-    fn new() -> Self {
-        Self {
-            next_handle: 1,
-            handles: BTreeMap::new(),
-            reverse_handles: BTreeMap::new(),
-        }
-    }
-
-    /// The element an action names, where its handle was issued for an
-    /// element of one of `windows`: those the observation the action's batch
-    /// cites grounds `operation` in. An element of any other window is
-    /// refused, so an action never lands in a window other than the one the
-    /// agent planned it from.
-    fn observed_for_action(
-        &self,
-        element: &ElementHandle,
-        windows: &[&WindowId],
-        operation: &AccessibilityOperation,
-    ) -> Result<ObservedElement, ProtocolError> {
-        let observed = self
-            .handles
-            .get(element)
-            .ok_or_else(|| stale_target("accessibility handle is unknown"))?;
-        if !windows.contains(&&observed.window) {
-            let window = &observed.window.0;
-            let message = if matches!(operation, AccessibilityOperation::Focus {}) {
-                format!(
-                    "the element is in window {window}, which did not have focus in the cited observation, and the focus operation acts only in the window that has it; nothing was sent. To set the element's text, value or selection, or to invoke it, no focus is needed: observe with accessibility_window naming that window. Where the element itself must have focus, focus that window with a window action, observe again with include_accessibility true, and use the handle that observation gives"
-                )
-            } else {
-                format!(
-                    "the element is in window {window}, which the cited observation neither had focused nor named in accessibility_window; nothing was sent. Without focusing that window, observe again with include_accessibility true and accessibility_window naming it, and use the handle that observation gives"
-                )
-            };
-            return Err(ProtocolError {
-                code: ErrorCode::StaleAccessibilityTarget,
-                message,
-                retryable: false,
-            });
-        }
-        Ok(observed.clone())
-    }
-
-    fn handle_for(
-        &mut self,
-        key: ObjectKey,
-        window_root: ObjectKey,
-        window: &WindowId,
-        accessible_id: Option<String>,
-    ) -> ElementHandle {
-        if let Some(handle) = self.reverse_handles.get(&key).cloned() {
-            let observed = self
-                .handles
-                .get_mut(&handle)
-                .expect("every reverse handle names an issued handle");
-            let same_identity = match (&observed.accessible_id, &accessible_id) {
-                (Some(previous), Some(current)) => previous == current,
-                _ => true,
-            };
-            if same_identity && observed.window_root == window_root && observed.window == *window {
-                if accessible_id.is_some() {
-                    observed.accessible_id = accessible_id;
-                }
-                return handle;
-            }
-            // The object path now names a different control. The old handle
-            // keeps meaning the old control, so it is retired rather than
-            // silently redirected.
-            self.handles.remove(&handle);
-            self.reverse_handles.remove(&key);
-        }
-        let handle = ElementHandle(format!("element-{}", self.next_handle));
-        self.next_handle = self
-            .next_handle
-            .checked_add(1)
-            .expect("accessibility handle space exhausted");
-        self.handles.insert(
-            handle.clone(),
-            ObservedElement {
-                key: key.clone(),
-                window_root,
-                window: window.clone(),
-                accessible_id,
-            },
-        );
-        self.reverse_handles.insert(key, handle.clone());
-        handle
     }
 }
 
@@ -711,8 +602,9 @@ impl ActionExecutor for AccessibilityBackend {
     ///
     /// The element's identity, role, interfaces and state are read before
     /// the change is sent, and an application may take a while to answer
-    /// them. `window_held` is called once those reads are done, immediately
-    /// before the change is sent.
+    /// them. `window_held` is called once those reads are done. Only one read
+    /// can follow it before the change is sent, where the change names an
+    /// action or a child by its place in a list: which one has that place.
     fn execute_on_element(
         &self,
         action: &Action,
@@ -753,6 +645,10 @@ trait AccessibilitySource {
     /// What a search for the focused element needs of an object: whether it
     /// has focus, its identity where it does, and its children.
     fn read_focus(&self, key: &ObjectKey) -> Result<FocusNode, ReadError>;
+    /// Asks the application of the window at `root` to list the window's
+    /// page, where it lists one only once asked. Returns whether it is such
+    /// an application, whose page may take a moment to appear.
+    fn ask_for_page(&self, root: &ObjectKey) -> Result<bool, ProtocolError>;
     /// The process the desktop's X server records as owning `window`, where
     /// Niri shows the window through its X11 bridge.
     fn x11_owner(&self, window: &WindowState, size: Option<LogicalSize>) -> X11Owner;
@@ -784,13 +680,19 @@ impl AccessibilitySource for BusSource<'_> {
         read_focus_node(&self.bus, key)
     }
 
+    fn ask_for_page(&self, root: &ObjectKey) -> Result<bool, ProtocolError> {
+        ask_for_page(&self.bus, root)
+            .or_gone()
+            .map(|asked| asked == Some(true))
+    }
+
     fn x11_owner(&self, window: &WindowState, size: Option<LogicalSize>) -> X11Owner {
         x11_owner::x11_owner(self.endpoints, window, size)
     }
 }
 
-/// The snapshot of `window`, whose process has `process_windows` windows,
-/// read from `source`, issuing handles from `registry`.
+/// The snapshot of `window`, one of `desktop_windows`, read from `source`,
+/// issuing handles from `registry`.
 ///
 /// The snapshot ends with a cancellation error once `cancelled` says so. A
 /// read the cancellation gave up looks like any other failed read, which the
@@ -799,7 +701,7 @@ fn take_snapshot(
     source: &dyn AccessibilitySource,
     registry: &mut HandleRegistry,
     window: &WindowState,
-    process_windows: usize,
+    desktop_windows: &[WindowState],
     observed_region: LogicalRect,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<AccessibilitySnapshot, ProtocolError> {
@@ -811,16 +713,26 @@ fn take_snapshot(
         }
         Ok(())
     };
-    let (root, root_node) = match find_window_tree(source, window, process_windows, &check)? {
+    let not_found = |reason: String| AccessibilitySnapshot {
+        nodes: Vec::new(),
+        focused: None,
+        coverage: TreeCoverage::NotFound,
+        limitations: vec![format!("{TREE_NOT_FOUND}: {reason}")],
+    };
+    let (root, root_node) = match find_window_tree(source, window, desktop_windows, &check)? {
         Ok(found) => found,
-        Err(not_found) => {
-            return Ok(AccessibilitySnapshot {
-                nodes: Vec::new(),
-                focused: None,
-                coverage: TreeCoverage::NotFound,
-                limitations: vec![format!("{TREE_NOT_FOUND}: {not_found}")],
-            });
-        }
+        Err(reason) => return Ok(not_found(reason)),
+    };
+    let Some(ReadTree {
+        root_node,
+        visited,
+        left_out,
+        page_missing,
+    }) = read_tree(source, &root, root_node, &check)?
+    else {
+        return Ok(not_found(
+            "the window went away while it was read".to_owned(),
+        ));
     };
 
     let anchoring = window
@@ -837,34 +749,26 @@ fn take_snapshot(
         .application_id
         .clone()
         .unwrap_or_else(|| "accessible application".into());
-    let window_root = root.clone();
-    let mut visited = Vec::new();
-    let complete = bounded_walk(
-        root,
-        root_node,
-        MAX_NODES,
-        |key| {
-            check()?;
-            source.read(key).or_gone()
-        },
-        |raw| &raw.children,
-        |key, raw, is_root| {
-            visited.push((key, raw, is_root));
-            ControlFlow::Continue(())
-        },
-    )?;
-    if !complete {
-        limitations.push(INCOMPLETE_TREE_LIMITATION.to_owned());
+    check()?;
+    let (listed, dropped) = most_useful(visited);
+    let complete = left_out.nothing() && !dropped && !page_missing;
+    if dropped || left_out.showing {
+        limitations.push(SHOWING_LEFT_OUT_LIMITATION.to_owned());
+    } else if left_out.hidden {
+        limitations.push(HIDDEN_LEFT_OUT_LIMITATION.to_owned());
+    }
+    if page_missing {
+        limitations.push(NO_PAGE_LIMITATION.to_owned());
     }
 
-    // Handles are issued only for elements the walk read: a child
-    // reference beyond the node budget names nothing inspected.
-    let handles: BTreeMap<ObjectKey, ElementHandle> = visited
+    // Handles are issued only for elements listed: any other child
+    // reference names nothing the agent is told of.
+    let handles: BTreeMap<ObjectKey, ElementHandle> = listed
         .iter()
-        .map(|(key, raw, _)| {
+        .map(|(key, raw)| {
             let handle = registry.handle_for(
                 key.clone(),
-                window_root.clone(),
+                root.clone(),
                 &window.id,
                 raw.accessible_id.clone(),
             );
@@ -872,9 +776,10 @@ fn take_snapshot(
         })
         .collect();
     let mut focused = None;
-    let nodes = visited
+    let nodes = listed
         .into_iter()
-        .map(|(key, raw, is_root)| {
+        .map(|(key, raw)| {
+            let is_root = key == root;
             let handle = handles[&key].clone();
             if raw.focused {
                 focused = Some(handle.clone());
@@ -920,12 +825,108 @@ fn take_snapshot(
     })
 }
 
+/// A window's tree as a snapshot read it.
+struct ReadTree {
+    root_node: RawNode,
+    visited: Vec<(ObjectKey, RawNode, Reach)>,
+    left_out: LeftOut,
+    /// Whether the application lists pages only once asked, and listed none
+    /// for this window within [`PAGE_DEADLINE`].
+    page_missing: bool,
+}
+
+/// Reads the tree of the window at `root`, first asking an application that
+/// needs it to list the window's page, and waiting for the page to appear.
+/// `None` where the window has gone.
+fn read_tree(
+    source: &dyn AccessibilitySource,
+    root: &ObjectKey,
+    root_node: RawNode,
+    check: &dyn Fn() -> Result<(), ProtocolError>,
+) -> Result<Option<ReadTree>, ProtocolError> {
+    let read = |key: &ObjectKey| {
+        check()?;
+        source.read(key).or_gone()
+    };
+    check()?;
+    let lists_when_asked = source.ask_for_page(root)?;
+    let deadline = Instant::now() + PAGE_DEADLINE;
+    // What the root listed before it was asked leaves out what it lists now.
+    let mut fresh_root = if lists_when_asked {
+        read(root)?
+    } else {
+        Some(root_node)
+    };
+    loop {
+        let Some(root_node) = fresh_root else {
+            return Ok(None);
+        };
+        let mut visited = Vec::new();
+        let left_out = walk(
+            root.clone(),
+            root_node.clone(),
+            read,
+            |node: &RawNode| (node.reach_of_children(), &node.children),
+            |key, node, reach| {
+                visited.push((key, node, reach));
+                ControlFlow::Continue(())
+            },
+        )?;
+        let page_missing = lists_when_asked
+            && !visited
+                .iter()
+                .any(|(_, node, _)| node.role == PAGE_ROLE && !node.children.is_empty());
+        if !page_missing || Instant::now() >= deadline {
+            return Ok(Some(ReadTree {
+                root_node,
+                visited,
+                left_out,
+                page_missing,
+            }));
+        }
+        check()?;
+        thread::sleep(PAGE_POLL);
+        fresh_root = read(root)?;
+    }
+}
+
+/// Asks a Chromium application for the attributes of the window at `root`.
+/// Chromium lists its windows on the accessibility bus but builds the tree of
+/// a page only once a client reads an element's attributes, and may stop
+/// keeping it up to date where none has for a while, so it is asked on every
+/// snapshot. Returns whether the application is Chromium.
+fn ask_for_page(bus: &Bus<'_>, root: &ObjectKey) -> Result<bool, ReadError> {
+    if toolkit(bus, root)?.as_deref() != Some(CHROMIUM) {
+        return Ok(false);
+    }
+    let window = proxy(bus, root, ACCESSIBLE)?;
+    optional(
+        &window,
+        window.call::<_, _, HashMap<String, String>>("GetAttributes", &()),
+        "read accessibility attributes",
+    )?;
+    Ok(true)
+}
+
+/// The toolkit that the application of the element at `key` says it is built
+/// with.
+fn toolkit(bus: &Bus<'_>, key: &ObjectKey) -> Result<Option<String>, ReadError> {
+    let application = bus.object(&key.name, APPLICATION_ROOT, APPLICATION)?;
+    optional_property(
+        &application,
+        application.get_property("ToolkitName"),
+        "read accessibility toolkit",
+    )
+}
+
 /// An object as a search for the focused element reads it.
 #[derive(Clone, Debug)]
 struct FocusNode {
     focused: bool,
     /// Read only where the object has focus.
     accessible_id: Option<String>,
+    /// How soon the children are searched.
+    reach_of_children: Reach,
     children: Vec<ObjectKey>,
 }
 
@@ -933,6 +934,7 @@ impl From<RawNode> for FocusNode {
     fn from(node: RawNode) -> Self {
         Self {
             focused: node.focused,
+            reach_of_children: node.reach_of_children(),
             accessible_id: node.accessible_id,
             children: node.children,
         }
@@ -943,16 +945,15 @@ impl From<RawNode> for FocusNode {
 /// that has focus before entering the text without it.
 pub const FOCUS_SEARCH_DEADLINE: Duration = Duration::from_secs(1);
 
-/// The element of `window` that has focus, searched for breadth-first in
-/// the window's tree as a snapshot reads it and within the same node
-/// budget, issuing its handle from `registry`; otherwise why none was found.
+/// The element of `window` that has focus, searched for in the window's
+/// tree in the order a snapshot reads it and within the same limits, issuing its handle from `registry`; otherwise why none was found.
 /// The search ends unfinished at `deadline`, and with a cancellation error
 /// once `cancelled` says so.
 fn find_focus(
     source: &dyn AccessibilitySource,
     registry: &mut HandleRegistry,
     window: &WindowState,
-    process_windows: usize,
+    desktop_windows: &[WindowState],
     deadline: Instant,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Result<ElementHandle, String>, ProtocolError> {
@@ -972,7 +973,7 @@ fn find_focus(
         }
         Ok(())
     };
-    let result = find_focus_until(source, registry, window, process_windows, &check);
+    let result = find_focus_until(source, registry, window, desktop_windows, &check);
     if out_of_time.get() {
         return Ok(Err(format!(
             "the focused window's accessibility tree was not searched whole within {} ms",
@@ -986,19 +987,18 @@ fn find_focus_until(
     source: &dyn AccessibilitySource,
     registry: &mut HandleRegistry,
     window: &WindowState,
-    process_windows: usize,
+    desktop_windows: &[WindowState],
     check: &dyn Fn() -> Result<(), ProtocolError>,
 ) -> Result<Result<ElementHandle, String>, ProtocolError> {
-    let (root, root_node) = match find_window_tree(source, window, process_windows, check)? {
+    let (root, root_node) = match find_window_tree(source, window, desktop_windows, check)? {
         Ok(found) => found,
         Err(not_found) => return Ok(Err(format!("{TREE_NOT_FOUND}: {not_found}"))),
     };
     let mut focused = None;
     let unanswered = std::cell::Cell::new(false);
-    let walked = bounded_walk(
+    let walked = walk(
         root.clone(),
         FocusNode::from(root_node),
-        MAX_NODES,
         |key| {
             check()?;
             let read = source.read_focus(key);
@@ -1011,7 +1011,7 @@ fn find_focus_until(
             check()?;
             read.or_gone()
         },
-        |node| &node.children,
+        |node: &FocusNode| (node.reach_of_children, &node.children),
         |key, node, _| {
             if node.focused {
                 focused = Some((key, node.accessible_id));
@@ -1024,13 +1024,13 @@ fn find_focus_until(
     if !unanswered.get() {
         check()?;
     }
-    let complete = walked?;
+    let left_out = walked?;
     Ok(match focused {
         Some((key, accessible_id)) => Ok(registry.handle_for(key, root, &window.id, accessible_id)),
-        None if complete => Err("no element of the focused window has focus".to_owned()),
-        None => Err(format!(
-            "no element among the first {MAX_NODES} of the focused window's accessibility tree has focus, and the rest were not inspected"
-        )),
+        None if left_out.nothing() => Err("no element of the focused window has focus".to_owned()),
+        None => Err(
+            "no element read of the focused window's accessibility tree has focus, and it was too large to read whole".to_owned(),
+        ),
     })
 }
 
@@ -1044,12 +1044,12 @@ const TREE_NOT_FOUND: &str = "the window's accessibility tree was not found";
 /// application or window that went away during the search may have been the
 /// observed window; like an application or window of the owner that cannot
 /// be read, each leaves no window shown to be the only match, so none is
-/// taken. `process_windows` is how many windows Niri shows the window's
-/// process to have.
+/// taken. `desktop_windows` is every window Niri lists: another of the same
+/// process that the tree leaves out may be the one an accessible window is.
 fn find_window_tree(
     source: &dyn AccessibilitySource,
     window: &WindowState,
-    process_windows: usize,
+    desktop_windows: &[WindowState],
     check: &dyn Fn() -> Result<(), ProtocolError>,
 ) -> Result<Result<(ObjectKey, RawNode), String>, ProtocolError> {
     let size = window_size(window);
@@ -1113,12 +1113,23 @@ fn find_window_tree(
             "{gap}, so no accessible window of process {owner} can be shown to be the only one that is the observed window"
         ))));
     }
-    // A window Niri shows through its X11 bridge shares the bridge's
-    // process with every other X11 window, so only a window served by its
-    // own process can be shown to be that process's only one.
-    let process_alone = owner == window_pid && process_windows == 1;
+    let others: Vec<_> = desktop_windows
+        .iter()
+        .filter(|other| other.pid == Some(window_pid) && other.id != window.id)
+        .collect();
+    // Niri lists every X11 window under its bridge's process, so another of
+    // them is the owner's own only where the X server does not name another
+    // process for it.
+    let of_another_process = |other: &WindowState| {
+        if owner == window_pid {
+            return Ok(false);
+        }
+        let other_owner = source.x11_owner(other, window_size(other));
+        check()?;
+        Ok(matches!(other_owner, X11Owner::Process(pid) if pid != owner))
+    };
     Ok(
-        select_window_root(candidates, window.title.as_deref(), size, process_alone)
+        select_window_root(candidates, window, &others, &of_another_process)?
             .map_err(|not_found| search.explain(not_found.reason(owner))),
     )
 }
@@ -1261,12 +1272,15 @@ fn top_levels(
 /// Why none of an application's windows was taken as the observed window.
 #[derive(Debug, PartialEq)]
 enum WindowNotFound {
-    /// Several windows carry the window's title, and its size does not tell
-    /// them apart.
+    /// Several windows carry the window's title, and sizes do not tell them
+    /// apart.
     TitleShared,
-    /// No window carries the window's title, and several that may be the
-    /// window have its size.
+    /// No window carries the window's title, and sizes do not tell which of
+    /// several that may be the window is.
     SizeShared,
+    /// The one window that may be the observed one may be another instead:
+    /// one that Niri shows too, or one that it does not list.
+    MayBeAnother,
     /// Nothing shows any window to be the observed one.
     NoneMatches,
 }
@@ -1275,10 +1289,13 @@ impl WindowNotFound {
     fn reason(&self, process: u32) -> String {
         match self {
             Self::TitleShared => format!(
-                "several accessible windows of process {process} carry the window's title, and its size does not tell them apart, either because more than one has it or because a window's size is unknown"
+                "several accessible windows of process {process} carry the window's title, and sizes do not tell them apart, since not every window of that title has the size of just one of them"
             ),
             Self::SizeShared => format!(
-                "none of the accessible windows of process {process} carries the window's title, and several that carry no other name have its size"
+                "none of the accessible windows of process {process} carries the window's title, and sizes do not tell which of several that may be it is"
+            ),
+            Self::MayBeAnother => format!(
+                "an accessible window of process {process} is like the observed window, but its title and size leave open that it may be another window of the process"
             ),
             Self::NoneMatches => format!(
                 "none of the accessible windows of process {process} is shown to be the observed window"
@@ -1307,6 +1324,7 @@ fn screen_offset(root: Option<LogicalRect>, window: LogicalRect) -> Option<Logic
             width: window.width,
             height: window.height,
         },
+        SIZE_TOLERANCE,
     )
     .then_some(LogicalPoint {
         x: window.origin.x - root.origin.x,
@@ -1324,87 +1342,156 @@ fn translated(bounds: LogicalRect, offset: LogicalPoint) -> LogicalRect {
     }
 }
 
-/// The one window among an application's top-level windows that is the
-/// observed window. Its title identifies it, and a window whose name is
-/// another is never taken. Where several windows carry the title, or none
-/// does, the window's size picks the one that has it among the windows that
-/// may be the observed one, those carrying the title or no name at all, but
-/// only where every other of them has a known size that is not the
-/// window's: one whose size is unknown may be the observed window. A window
-/// nothing else identifies is taken only as the application's sole window,
-/// and only where no name of its own contradicts the title. Its size is
-/// weighed too, unless `process_alone` says Niri shows the observed window
-/// as its process's only window: then no other window of the process is
-/// there to be taken for it, and extents that take in a shadow drawn around
-/// the window do not refuse it.
+/// The one window among an application's top-level windows, `candidates`,
+/// that is `window`: taken only where its title and size leave open neither
+/// that it is one of `others`, the other windows Niri shows the process to
+/// have, nor that `window` is another of the candidates.
+///
+/// `of_another_process` says which of `others` belong elsewhere, and is not
+/// asked of one that no candidate could be.
 fn select_window_root(
     mut candidates: Vec<(ObjectKey, RawNode)>,
-    window_title: Option<&str>,
-    window_size: Option<LogicalSize>,
-    process_alone: bool,
-) -> Result<(ObjectKey, RawNode), WindowNotFound> {
-    // Whether a window has the observed window's size; `None` where either
-    // size is unknown.
-    let fits = |node: &RawNode| {
-        node.bounds
-            .zip(window_size)
-            .map(|(bounds, size)| sizes_near(bounds, size))
-    };
-    // Whether a window's name allows it to be the observed window.
-    let named_as_observed = |node: &RawNode| match (window_title, node.name.as_deref()) {
-        (Some(wanted), Some(actual)) => wanted == actual,
-        _ => true,
-    };
-    let titled: Vec<_> = candidates
-        .iter()
-        .enumerate()
-        .filter_map(|(index, (_, node))| {
-            (window_title.is_some() && node.name.as_deref() == window_title).then_some(index)
-        })
-        .collect();
-    if let [index] = titled.as_slice() {
-        return Ok(candidates.swap_remove(*index));
+    window: &WindowState,
+    others: &[&WindowState],
+    of_another_process: &dyn Fn(&WindowState) -> Result<bool, ProtocolError>,
+) -> Result<Result<(ObjectKey, RawNode), WindowNotFound>, ProtocolError> {
+    let mut windows = vec![window];
+    for other in others {
+        let named = candidates.iter().any(|(_, node)| may_be_named(node, other));
+        if named && !of_another_process(other)? {
+            windows.push(other);
+        }
     }
-
-    let eligible: Vec<_> = (0..candidates.len())
-        .filter(|index| named_as_observed(&candidates[*index].1))
-        .collect();
-    let sized: Vec<_> = eligible
-        .iter()
-        .copied()
-        .filter(|index| fits(&candidates[*index].1) == Some(true))
-        .collect();
-    let others_excluded = eligible
-        .iter()
-        .all(|index| fits(&candidates[*index].1).is_some());
-    match sized.as_slice() {
-        [index] if others_excluded => return Ok(candidates.swap_remove(*index)),
-        _ if titled.len() > 1 => return Err(WindowNotFound::TitleShared),
-        [_, _, ..] => return Err(WindowNotFound::SizeShared),
-        _ => {}
-    }
-
-    // The process's only accessible window is taken unless its name, or
-    // where the process has other windows its size, contradicts the
-    // observed one: a matching size would have selected it above, so
-    // nothing else identifies it. Where the observed window is not in the
-    // tree at all, another window of the process may be the only one that
-    // is, and its name or size is what tells them apart.
-    if let [(_, node)] = candidates.as_slice()
-        && named_as_observed(node)
-        && (process_alone || fits(node) != Some(false))
-    {
-        return Ok(candidates.swap_remove(0));
-    }
-    Err(WindowNotFound::NoneMatches)
+    let nodes: Vec<_> = candidates.iter().map(|(_, node)| node).collect();
+    let sole = nodes.len() == 1 && others.is_empty();
+    let picked = pick_window_root(&nodes, &windows, sole);
+    Ok(picked.map(|picked| candidates.swap_remove(picked)))
 }
 
-/// Whether an accessible window's extents have the window's size, within
-/// the few logical pixels rounding can account for.
-fn sizes_near(bounds: LogicalRect, size: LogicalSize) -> bool {
-    const TOLERANCE: f64 = 8.0;
-    (bounds.width - size.width).abs() <= TOLERANCE
-        && (bounds.height - size.height).abs() <= TOLERANCE
+/// The index in `nodes` of the accessible window that is the first of
+/// `windows`. `sole` says that the process has no other of either.
+///
+/// An application gives a window's title and its accessible name from one
+/// source, so names divide the process's windows first. Those of a title are
+/// weighed with the accessible windows that carry it, and one of each is a
+/// pair whatever the sizes. A window whose title too few carry may be an
+/// accessible window with no name, and one whose name too few windows have
+/// may be an untitled window, so those are weighed together.
+///
+/// Within such a group only sizes can tell, and one that differs shows
+/// nothing: a shadow, a title bar and the application's own scale each part
+/// a window from its extents, the last by any amount. So sizes tell only
+/// where they give every window of the group just one accessible window
+/// exactly. An application's extents are all larger than its windows or all
+/// smaller, so were any of those pairs wrong, some window would have none.
+///
+/// An accessible window left over then is a popup, such as a menu, which
+/// Niri does not list, where it has no name and is not near the size of any
+/// of those windows. One that is near may be that window with its shadow, and
+/// one that is named may be a window the application has hidden, so that the
+/// exact size is another's by chance: neither leaves the pairs certain.
+///
+/// The process's only window takes its only accessible window by less: there
+/// is no other to confuse them with, so a size near enough for a shadow or a
+/// title bar to explain will do.
+fn pick_window_root(
+    nodes: &[&RawNode],
+    windows: &[&WindowState],
+    sole: bool,
+) -> Result<usize, WindowNotFound> {
+    let window = windows[0];
+    let carriers = |title: &Option<String>| nodes.iter().filter(|node| node.name == *title).count();
+    let holders = |name: &Option<String>| windows.iter().filter(|held| held.title == *name).count();
+    let by_title = window.title.is_some() && carriers(&window.title) > 0;
+    let rivals: Vec<_> = windows
+        .iter()
+        .filter(|rival| match &rival.title {
+            title if by_title => *title == window.title,
+            None => true,
+            title => carriers(title) < holders(title),
+        })
+        .collect();
+    let group: Vec<_> = (0..nodes.len())
+        .filter(|index| match &nodes[*index].name {
+            name if by_title => *name == window.title,
+            None => true,
+            name => {
+                holders(name) < carriers(name)
+                    && rivals
+                        .iter()
+                        .any(|rival| may_be_named(nodes[*index], rival))
+            }
+        })
+        .collect();
+
+    if let ([index], [_]) = (group.as_slice(), rivals.as_slice())
+        && (by_title || sole && is_near_size_of(nodes[*index], window))
+    {
+        return Ok(*index);
+    }
+    let fits = |index: &usize, window: &WindowState| {
+        may_be_named(nodes[*index], window) && has_size_of(nodes[*index], window)
+    };
+    let is_popup = |index: &usize| {
+        let node = nodes[*index];
+        node.name.is_none() && !rivals.iter().any(|rival| is_near_size_of(node, rival))
+    };
+    let paired_off = rivals
+        .iter()
+        .all(|rival| group.iter().filter(|index| fits(index, rival)).count() == 1)
+        && group.iter().all(|index| {
+            is_popup(index) || rivals.iter().filter(|rival| fits(index, rival)).count() == 1
+        });
+    if paired_off && let Some(index) = group.iter().find(|index| fits(index, window)) {
+        return Ok(*index);
+    }
+    Err(match (group.len(), rivals.len()) {
+        (0, _) => WindowNotFound::NoneMatches,
+        (1, 1) if sole => WindowNotFound::NoneMatches,
+        (1, _) => WindowNotFound::MayBeAnother,
+        _ if by_title => WindowNotFound::TitleShared,
+        _ => WindowNotFound::SizeShared,
+    })
+}
+
+/// Whether an accessible window's name allows it to be `window`.
+fn may_be_named(node: &RawNode, window: &WindowState) -> bool {
+    match (&window.title, &node.name) {
+        (Some(wanted), Some(actual)) => wanted == actual,
+        _ => true,
+    }
+}
+
+/// Whether decorations could account for how the extents of `node` differ
+/// from the size of `window`, or either is unknown. GTK 3 counts the shadow
+/// of a window that draws its own decorations, and Qt leaves out a title bar
+/// it draws itself.
+fn is_near_size_of(node: &RawNode, window: &WindowState) -> bool {
+    /// The most by which decorations part the two in width or in height.
+    /// GTK 3's own shadow adds 52 and Qt's title bar takes 33.
+    const DECORATIONS: f64 = 128.0;
+    sizes_within(node, window, DECORATIONS) != Some(false)
+}
+
+/// Whether the extents of `node` are known to be the size of `window`, within
+/// rounding.
+fn has_size_of(node: &RawNode, window: &WindowState) -> bool {
+    sizes_within(node, window, SIZE_TOLERANCE) == Some(true)
+}
+
+/// Whether the extents of `node` and the size of `window` part by no more
+/// than `margin`; `None` where either is unknown.
+fn sizes_within(node: &RawNode, window: &WindowState, margin: f64) -> Option<bool> {
+    let (bounds, size) = node.bounds.zip(window_size(window))?;
+    Some(sizes_near(bounds, size, margin))
+}
+
+/// The logical pixels by which rounding can part two reports of one size.
+const SIZE_TOLERANCE: f64 = 8.0;
+
+/// Whether two sizes part by no more than `margin` in width and in height.
+fn sizes_near(bounds: LogicalRect, size: LogicalSize, margin: f64) -> bool {
+    (bounds.width - size.width).abs() <= margin && (bounds.height - size.height).abs() <= margin
 }
 
 fn registry_children(bus: &Bus<'_>) -> Result<Vec<ObjectRefOwned>, ProtocolError> {
@@ -1699,6 +1786,9 @@ fn read_node(bus: &Bus<'_>, key: &ObjectKey) -> Result<RawNode, ReadError> {
         None
     }
     .and_then(non_empty)
+    // Browsers put this character where an element holds another, so a text
+    // of nothing else says only what the element's children do.
+    .filter(|text| text.chars().any(|character| character != '\u{fffc}'))
     // Only the opening characters are asked for, but an application that
     // answers with more is cut to the same limit.
     .map(|text| text.chars().take(MAX_TEXT_CHARACTERS).collect());
@@ -1713,16 +1803,13 @@ fn read_node(bus: &Bus<'_>, key: &ObjectKey) -> Result<RawNode, ReadError> {
         None
     };
     let actions = if interfaces.contains(Interface::Action) {
-        optional(
-            &accessible,
-            proxy(bus, key, ACTION)?.call::<_, _, Vec<AtspiAction>>("GetActions", &()),
-            "read accessibility actions",
-        )?
-        .map(|actions| actions.into_iter().map(|action| action.name).collect())
+        action_names(&proxy(bus, key, ACTION)?)?
+            .into_iter()
+            .filter(|name| !name.is_empty())
+            .collect()
     } else {
-        None
-    }
-    .unwrap_or_default();
+        Vec::new()
+    };
 
     Ok(RawNode {
         accessible_id,
@@ -1738,9 +1825,41 @@ fn read_node(bus: &Bus<'_>, key: &ObjectKey) -> Result<RawNode, ReadError> {
     })
 }
 
+/// The names of an element's actions, each at the index that invokes it, and
+/// empty where the application gives none. `GetActions` answers for them all
+/// at once, but Chromium leaves the names in it blank, and Firefox puts the
+/// action's keyboard shortcut there, `;;` where it has none. Both give the
+/// names one at a time.
+fn action_names(element: &Object<'_>) -> Result<Vec<String>, ReadError> {
+    let actions: Vec<AtspiAction> = optional(
+        element,
+        element.call("GetActions", &()),
+        "read accessibility actions",
+    )?
+    .unwrap_or_default();
+    actions
+        .into_iter()
+        .enumerate()
+        .map(|(index, action)| {
+            if !action.name.is_empty() && action.name != action.keybinding {
+                return Ok(action.name);
+            }
+            let name: Option<String> = optional(
+                element,
+                element.call("GetName", &(index as i32)),
+                "read accessibility action name",
+            )?;
+            Ok(name.unwrap_or_default())
+        })
+        .collect()
+}
+
 fn read_focus_node(bus: &Bus<'_>, key: &ObjectKey) -> Result<FocusNode, ReadError> {
     let accessible = proxy(bus, key, ACCESSIBLE)?;
-    let focused = read_states(&accessible)?.contains(atspi_common::State::Focused);
+    let states = read_states(&accessible)?;
+    let focused = states.contains(atspi_common::State::Focused);
+    let reach_of_children =
+        Reach::of_children(|name| states.iter().any(|state| state.to_static_str() == name));
     let children: Vec<ObjectRefOwned> = optional(
         &accessible,
         accessible.call("GetChildren", &()),
@@ -1759,6 +1878,7 @@ fn read_focus_node(bus: &Bus<'_>, key: &ObjectKey) -> Result<FocusNode, ReadErro
     };
     Ok(FocusNode {
         focused,
+        reach_of_children,
         accessible_id,
         children: children.iter().filter_map(object_key).collect(),
     })
@@ -1797,56 +1917,6 @@ fn object_matches_observed_identity(
         None => return Ok(false),
     };
     Ok(actual.as_ref() == Some(expected))
-}
-
-/// Visits a tree breadth-first from its prefetched root, reading each later
-/// node with `read`, and admits at most `limit` nodes, the root included,
-/// so neither the visits nor the queue of nodes waiting to be read grows
-/// past it. Returns whether every reachable node was visited, or, where
-/// `visit` breaks the walk off, whether no node had been left out by then.
-/// A node `read` reports gone is skipped: an element that vanished mid-walk
-/// is simply no longer there. Any other read failure ends the walk as an
-/// error.
-fn bounded_walk<K: Clone, N>(
-    root: K,
-    root_node: N,
-    limit: usize,
-    mut read: impl FnMut(&K) -> Result<Option<N>, ProtocolError>,
-    children: impl Fn(&N) -> &[K],
-    mut visit: impl FnMut(K, N, bool) -> ControlFlow<()>,
-) -> Result<bool, ProtocolError> {
-    if limit == 0 {
-        return Ok(false);
-    }
-    let mut queue = VecDeque::from([(root, Some(root_node), true)]);
-    let mut admitted = 1;
-    let mut complete = true;
-    while let Some((key, prefetched, is_root)) = queue.pop_front() {
-        let node = match prefetched {
-            Some(node) => node,
-            None => match read(&key)? {
-                Some(node) => node,
-                None => continue,
-            },
-        };
-        let waiting = children(&node);
-        let room = limit - admitted;
-        if waiting.len() > room {
-            complete = false;
-        }
-        let taken = waiting.len().min(room);
-        queue.extend(
-            waiting[..taken]
-                .iter()
-                .cloned()
-                .map(|child| (child, None, false)),
-        );
-        admitted += taken;
-        if visit(key, node, is_root).is_break() {
-            break;
-        }
-    }
-    Ok(complete)
 }
 
 /// The one element below `window_root` carrying `accessible_id`, or `None`
@@ -1906,10 +1976,14 @@ fn proxy<'a>(
     bus.object(key.name.as_str(), key.path.as_str(), interface)
 }
 
+/// The object a reference names; `None` for AT-SPI's reference to no object.
+/// One read as a property keeps the name it was sent with, empty or not.
 fn object_key(reference: &ObjectRefOwned) -> Option<ObjectKey> {
-    Some(ObjectKey {
-        name: reference.name()?.as_str().to_owned(),
-        path: reference.path().as_str().to_owned(),
+    let name = reference.name()?.as_str();
+    let path = reference.path().as_str();
+    (!name.is_empty() && path != NO_OBJECT).then(|| ObjectKey {
+        name: name.to_owned(),
+        path: path.to_owned(),
     })
 }
 
@@ -2236,30 +2310,6 @@ mod tests {
     }
 
     #[test]
-    fn a_walk_cut_at_the_node_budget_reports_the_tree_incomplete() {
-        // A root whose children are leaves: `leaves + 1` nodes in all.
-        let walk = |leaves: usize| {
-            let mut visited = Vec::new();
-            let complete = super::bounded_walk(
-                0_usize,
-                (1..=leaves).collect::<Vec<_>>(),
-                super::MAX_NODES,
-                |_| Ok(Some(Vec::new())),
-                |children: &Vec<usize>| children.as_slice(),
-                |key, _, _| {
-                    visited.push(key);
-                    std::ops::ControlFlow::Continue(())
-                },
-            )
-            .unwrap();
-            (complete, visited.len())
-        };
-
-        assert_eq!(walk(super::MAX_NODES), (false, super::MAX_NODES));
-        assert_eq!(walk(super::MAX_NODES - 1), (true, super::MAX_NODES));
-    }
-
-    #[test]
     fn semantic_bounds_are_filtered_to_the_observed_frame() {
         let frame = LogicalRect {
             origin: LogicalPoint { x: 100.0, y: 50.0 },
@@ -2338,32 +2388,6 @@ mod tests {
     }
 
     #[test]
-    fn the_node_budget_bounds_the_children_waiting_to_be_read() {
-        let mut reads = 0;
-        let mut visited = 0;
-        // Every node has a thousand children.
-        let complete = super::bounded_walk(
-            0_usize,
-            (1..=1000).collect::<Vec<_>>(),
-            super::MAX_NODES,
-            |key| {
-                reads += 1;
-                Ok(Some((key * 1000 + 1..=key * 1000 + 1000).collect()))
-            },
-            |children: &Vec<usize>| children.as_slice(),
-            |_, _, _| {
-                visited += 1;
-                std::ops::ControlFlow::Continue(())
-            },
-        )
-        .unwrap();
-
-        assert!(!complete);
-        assert_eq!(visited, super::MAX_NODES);
-        assert_eq!(reads, super::MAX_NODES - 1);
-    }
-
-    #[test]
     fn unknown_method_checks_the_path_without_reading_the_error_message() {
         let reply = zbus::message::Message::method_call("/", "GetRoleName")
             .unwrap()
@@ -2426,9 +2450,16 @@ mod tests {
         /// Bus names of applications that left the bus after being listed.
         departed: Vec<String>,
         x11: X11Owner,
+        /// Whose an X11 window is, by its Niri ID, where that is not `x11`.
+        x11_by_window: BTreeMap<&'static str, X11Owner>,
+        x11_lookups: Cell<usize>,
         process_lookups: Cell<usize>,
         reads: Cell<usize>,
         focus_reads: Cell<usize>,
+        /// A window that lists the page at the given key only once asked, and
+        /// after it was read that many times since.
+        page: Option<(ObjectKey, ObjectKey, usize)>,
+        reads_since_asked: Cell<Option<usize>>,
     }
 
     impl FakeDesktop {
@@ -2438,9 +2469,13 @@ mod tests {
                 objects: BTreeMap::new(),
                 departed: Vec::new(),
                 x11: X11Owner::NotBridged,
+                x11_by_window: BTreeMap::new(),
+                x11_lookups: Cell::new(0),
                 process_lookups: Cell::new(0),
                 reads: Cell::new(0),
                 focus_reads: Cell::new(0),
+                page: None,
+                reads_since_asked: Cell::new(None),
             }
         }
 
@@ -2544,6 +2579,17 @@ mod tests {
 
         fn read(&self, key: &ObjectKey) -> Result<RawNode, ReadError> {
             self.reads.set(self.reads.get() + 1);
+            if let Some((window, page, after)) = &self.page
+                && key == window
+                && let Some(reads) = self.reads_since_asked.get()
+            {
+                self.reads_since_asked.set(Some(reads + 1));
+                if reads >= *after {
+                    let mut listing = self.objects[window].clone().unwrap();
+                    listing.children.push(page.clone());
+                    return Ok(listing);
+                }
+            }
             match self.objects.get(key) {
                 Some(Some(node)) => Ok(node.clone()),
                 Some(None) => Err(ReadError::Failed(ProtocolError::backend_failure(
@@ -2559,8 +2605,23 @@ mod tests {
             self.read(key).map(super::FocusNode::from)
         }
 
-        fn x11_owner(&self, _: &WindowState, _: Option<LogicalSize>) -> X11Owner {
-            self.x11.clone()
+        fn ask_for_page(&self, root: &ObjectKey) -> Result<bool, ProtocolError> {
+            let asked = self
+                .page
+                .as_ref()
+                .is_some_and(|(window, ..)| window == root);
+            if asked {
+                self.reads_since_asked.set(Some(0));
+            }
+            Ok(asked)
+        }
+
+        fn x11_owner(&self, window: &WindowState, _: Option<LogicalSize>) -> X11Owner {
+            self.x11_lookups.set(self.x11_lookups.get() + 1);
+            self.x11_by_window
+                .get(window.id.0.as_str())
+                .unwrap_or(&self.x11)
+                .clone()
         }
     }
 
@@ -2606,25 +2667,23 @@ mod tests {
         height: 1440.0,
     };
 
-    /// How many windows Niri shows the observed window's process to have
-    /// where a test does not say: more than one, so that no rule may take
-    /// the observed window to be its process's only one.
-    const PROCESS_WINDOWS: usize = 2;
-
     fn snapshot_of(desktop: &FakeDesktop, window: &WindowState) -> AccessibilitySnapshot {
-        snapshot_with(desktop, window, PROCESS_WINDOWS)
+        snapshot_beside(desktop, window, &[])
     }
 
-    fn snapshot_with(
+    /// The snapshot of `window` where Niri lists `others` too.
+    fn snapshot_beside(
         desktop: &FakeDesktop,
         window: &WindowState,
-        process_windows: usize,
+        others: &[WindowState],
     ) -> AccessibilitySnapshot {
+        let mut listed = others.to_vec();
+        listed.push(window.clone());
         take_snapshot(
             desktop,
             &mut HandleRegistry::new(),
             window,
-            process_windows,
+            &listed,
             SCREEN,
             &|| false,
         )
@@ -2634,15 +2693,8 @@ mod tests {
     /// The object path of the window a snapshot took as the observed one.
     fn taken_window(desktop: &FakeDesktop, window: &WindowState) -> String {
         let mut registry = HandleRegistry::new();
-        let snapshot = take_snapshot(
-            desktop,
-            &mut registry,
-            window,
-            PROCESS_WINDOWS,
-            SCREEN,
-            &|| false,
-        )
-        .unwrap();
+        let snapshot =
+            take_snapshot(desktop, &mut registry, window, &[], SCREEN, &|| false).unwrap();
         assert_eq!(snapshot.coverage, TreeCoverage::Whole);
         registry.handles[&snapshot.nodes[0].handle].key.path.clone()
     }
@@ -2682,15 +2734,7 @@ mod tests {
         let mut registry = HandleRegistry::new();
 
         assert_eq!(
-            super::find_focus(
-                &desktop,
-                &mut registry,
-                &window,
-                PROCESS_WINDOWS,
-                far(),
-                &|| false
-            )
-            .unwrap(),
+            super::find_focus(&desktop, &mut registry, &window, &[], far(), &|| false).unwrap(),
             Err("no element of the focused window has focus".to_owned())
         );
 
@@ -2699,16 +2743,9 @@ mod tests {
         };
         node.focused = true;
         node.accessible_id = Some("save".into());
-        let handle = super::find_focus(
-            &desktop,
-            &mut registry,
-            &window,
-            PROCESS_WINDOWS,
-            far(),
-            &|| false,
-        )
-        .unwrap()
-        .expect("the focused button is found");
+        let handle = super::find_focus(&desktop, &mut registry, &window, &[], far(), &|| false)
+            .unwrap()
+            .expect("the focused button is found");
         assert_eq!(registry.handles[&handle].key, button);
         assert_eq!(
             registry.handles[&handle].accessible_id.as_deref(),
@@ -2716,28 +2753,15 @@ mod tests {
         );
         // The handle an observation issued for the same element is the one
         // text entry finds, so the two never name it differently.
-        let snapshot = take_snapshot(
-            &desktop,
-            &mut registry,
-            &window,
-            PROCESS_WINDOWS,
-            SCREEN,
-            &|| false,
-        )
-        .unwrap();
+        let snapshot =
+            take_snapshot(&desktop, &mut registry, &window, &[], SCREEN, &|| false).unwrap();
         assert_eq!(snapshot.focused, Some(handle));
 
         let elsewhere = observed(8, Some("Editor"), Some(bounds));
-        let not_found = super::find_focus(
-            &desktop,
-            &mut registry,
-            &elsewhere,
-            PROCESS_WINDOWS,
-            far(),
-            &|| false,
-        )
-        .unwrap()
-        .unwrap_err();
+        let not_found =
+            super::find_focus(&desktop, &mut registry, &elsewhere, &[], far(), &|| false)
+                .unwrap()
+                .unwrap_err();
         assert!(
             not_found.starts_with("the window's accessibility tree was not found: "),
             "{not_found}"
@@ -2753,29 +2777,15 @@ mod tests {
         let mut registry = HandleRegistry::new();
 
         let past = std::time::Instant::now();
-        let out_of_time = super::find_focus(
-            &desktop,
-            &mut registry,
-            &window,
-            PROCESS_WINDOWS,
-            past,
-            &|| false,
-        )
-        .unwrap()
-        .unwrap_err();
+        let out_of_time = super::find_focus(&desktop, &mut registry, &window, &[], past, &|| false)
+            .unwrap()
+            .unwrap_err();
         assert!(out_of_time.contains("not searched whole"), "{out_of_time}");
         assert_eq!(desktop.process_lookups.get(), 0);
         assert_eq!(desktop.reads.get(), 0);
 
-        let cancelled = super::find_focus(
-            &desktop,
-            &mut registry,
-            &window,
-            PROCESS_WINDOWS,
-            far(),
-            &|| true,
-        )
-        .unwrap_err();
+        let cancelled =
+            super::find_focus(&desktop, &mut registry, &window, &[], far(), &|| true).unwrap_err();
         assert_eq!(cancelled.code, waldo_protocol::ErrorCode::Cancelled);
         assert_eq!(desktop.process_lookups.get(), 0);
         assert_eq!(desktop.reads.get(), 0);
@@ -2788,14 +2798,9 @@ mod tests {
         desktop.application(":1.1", Some(7), &[("Editor", bounds)]);
         let window = observed(7, Some("Editor"), Some(bounds));
         let mut registry = HandleRegistry::new();
-        let stopped = super::find_focus(
-            &desktop,
-            &mut registry,
-            &window,
-            PROCESS_WINDOWS,
-            far(),
-            &|| desktop.process_lookups.get() > 0,
-        )
+        let stopped = super::find_focus(&desktop, &mut registry, &window, &[], far(), &|| {
+            desktop.process_lookups.get() > 0
+        })
         .unwrap_err();
         assert_eq!(stopped.code, waldo_protocol::ErrorCode::Cancelled);
         assert_eq!(desktop.process_lookups.get(), 1);
@@ -2826,14 +2831,9 @@ mod tests {
                 .expect("the fake desktop holds the object");
             desktop.reads.set(0);
             let mut registry = HandleRegistry::new();
-            let stopped = take_snapshot(
-                &desktop,
-                &mut registry,
-                &window,
-                PROCESS_WINDOWS,
-                SCREEN,
-                &|| desktop.reads.get() >= reads,
-            )
+            let stopped = take_snapshot(&desktop, &mut registry, &window, &[], SCREEN, &|| {
+                desktop.reads.get() >= reads
+            })
             .unwrap_err();
             assert_eq!(stopped.code, waldo_protocol::ErrorCode::Cancelled);
             assert_eq!(desktop.reads.get(), reads, "{given_up:?}");
@@ -2849,13 +2849,74 @@ mod tests {
             &desktop,
             &mut HandleRegistry::new(),
             &window,
-            PROCESS_WINDOWS,
+            &[],
             SCREEN,
             &|| desktop.process_lookups.get() > 0,
         )
         .unwrap_err();
         assert_eq!(stopped.code, waldo_protocol::ErrorCode::Cancelled);
         assert_eq!(desktop.reads.get(), 0);
+
+        // Nor is the X server asked, where no application is of the
+        // window's own process.
+        desktop.process_lookups.set(0);
+        take_snapshot(
+            &desktop,
+            &mut HandleRegistry::new(),
+            &observed(9, Some("Editor"), Some(bounds)),
+            &[],
+            SCREEN,
+            &|| desktop.process_lookups.get() > 0,
+        )
+        .unwrap_err();
+        assert_eq!(desktop.x11_lookups.get(), 0);
+
+        // A Stop at the last read leaves no snapshot either: the root, both
+        // windows and the observed one's button.
+        desktop.reads.set(0);
+        let mut registry = HandleRegistry::new();
+        let stopped = take_snapshot(&desktop, &mut registry, &window, &[], SCREEN, &|| {
+            desktop.reads.get() >= 4
+        })
+        .unwrap_err();
+        assert_eq!(stopped.code, waldo_protocol::ErrorCode::Cancelled);
+        assert_eq!(desktop.reads.get(), 4);
+        assert!(registry.handles.is_empty());
+    }
+
+    /// A focus search looks for a Stop at every step: before and after each
+    /// read, so that none is made after it and no handle comes of it.
+    #[test]
+    fn a_stop_at_any_read_ends_the_focus_search_there() {
+        let bounds = rect(0.0, 0.0, 300.0, 200.0);
+        let mut desktop = FakeDesktop::new();
+        desktop.application(":1.1", Some(7), &[("Editor", bounds)]);
+        let window_key = FakeDesktop::window_key(":1.1", 0);
+        let more = ["first", "second", "third"].map(|name| ObjectKey {
+            name: ":1.1".into(),
+            path: format!("/window/0/{name}"),
+        });
+        for key in &more {
+            desktop.objects.insert(key.clone(), Some(node(None, None)));
+        }
+        let Some(Some(root)) = desktop.objects.get_mut(&window_key) else {
+            panic!("the fake window is there");
+        };
+        root.children = more.to_vec();
+        let window = observed(7, Some("Editor"), Some(bounds));
+
+        // The application's root, the window, and the window's three
+        // elements.
+        for stop_at in 1..=5 {
+            desktop.reads.set(0);
+            let mut registry = HandleRegistry::new();
+            let stopped = super::find_focus(&desktop, &mut registry, &window, &[], far(), &|| {
+                desktop.reads.get() >= stop_at
+            })
+            .unwrap_err();
+            assert_eq!(stopped.code, waldo_protocol::ErrorCode::Cancelled);
+            assert_eq!(desktop.reads.get(), stop_at);
+        }
     }
 
     #[test]
@@ -2876,47 +2937,110 @@ mod tests {
             .focused = true;
         let window = observed(7, Some("Editor"), Some(bounds));
         let mut registry = HandleRegistry::new();
-        let error = super::find_focus(
-            &desktop,
-            &mut registry,
-            &window,
-            PROCESS_WINDOWS,
-            far(),
-            &|| desktop.focus_reads.get() > 0,
-        )
+        let error = super::find_focus(&desktop, &mut registry, &window, &[], far(), &|| {
+            desktop.focus_reads.get() > 0
+        })
         .unwrap_err();
         assert_eq!(error.code, waldo_protocol::ErrorCode::Cancelled);
         assert!(registry.handles.is_empty());
     }
 
-    #[test]
-    fn a_focus_search_stops_at_the_focused_element() {
-        let mut reads = 0;
-        let mut found = None;
-        // A root whose children are leaves; the third leaf has focus.
-        let complete = super::bounded_walk(
-            0_usize,
-            (1..=10).collect::<Vec<_>>(),
-            super::MAX_NODES,
-            |_| {
-                reads += 1;
-                Ok(Some(Vec::new()))
-            },
-            |children: &Vec<usize>| children.as_slice(),
-            |key, _, _| {
-                if key == 3 {
-                    found = Some(key);
-                    std::ops::ControlFlow::Break(())
-                } else {
-                    std::ops::ControlFlow::Continue(())
-                }
-            },
-        )
-        .unwrap();
+    /// A browser window whose page, holding one link, is listed once the
+    /// window was asked for it and then read `after` times.
+    fn browser(after: usize) -> (FakeDesktop, WindowState) {
+        let bounds = rect(0.0, 0.0, 300.0, 200.0);
+        let mut desktop = FakeDesktop::new();
+        desktop.application(":1.1", Some(7), &[("Page", bounds)]);
+        let key = |path: &str| ObjectKey {
+            name: ":1.1".into(),
+            path: path.into(),
+        };
+        let mut page = node(Some("Page"), None);
+        page.role = super::PAGE_ROLE.into();
+        page.children = vec![key("/link")];
+        desktop.objects.insert(key("/page"), Some(page));
+        desktop
+            .objects
+            .insert(key("/link"), Some(node(Some("Terms"), None)));
+        desktop.page = Some((FakeDesktop::window_key(":1.1", 0), key("/page"), after));
+        (desktop, observed(7, Some("Page"), Some(bounds)))
+    }
 
-        assert!(complete);
-        assert_eq!(found, Some(3));
-        assert_eq!(reads, 3);
+    #[test]
+    fn a_browser_is_asked_for_its_page_and_waited_for() {
+        for after in [0, 2] {
+            let (desktop, window) = browser(after);
+            let snapshot = snapshot_of(&desktop, &window);
+            assert!(names(&snapshot).contains(&"Terms"), "{snapshot:?}");
+            assert_eq!(snapshot.coverage, TreeCoverage::Whole);
+            assert_eq!(snapshot.limitations, Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn a_page_that_never_comes_is_reported_beside_what_was_listed() {
+        let (desktop, window) = browser(usize::MAX);
+        let started = std::time::Instant::now();
+        let snapshot = snapshot_of(&desktop, &window);
+        assert!(started.elapsed() >= super::PAGE_DEADLINE);
+        assert_eq!(names(&snapshot), ["Page", "Page button"]);
+        assert_eq!(snapshot.limitations, [super::NO_PAGE_LIMITATION]);
+        // An element of the page is not shown to be absent.
+        assert_eq!(snapshot.coverage, TreeCoverage::CutShort);
+    }
+
+    #[test]
+    fn a_stop_ends_the_wait_for_a_page() {
+        let (desktop, window) = browser(usize::MAX);
+        let started = std::time::Instant::now();
+        let error = take_snapshot(
+            &desktop,
+            &mut HandleRegistry::new(),
+            &window,
+            std::slice::from_ref(&window),
+            SCREEN,
+            &|| desktop.reads_since_asked.get() > Some(1),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, waldo_protocol::ErrorCode::Cancelled);
+        assert!(started.elapsed() < super::PAGE_DEADLINE);
+    }
+
+    #[test]
+    fn a_window_with_too_much_to_list_says_whether_what_it_shows_was_left_out() {
+        for (states, limitation) in [
+            (
+                vec!["showing".to_owned()],
+                super::SHOWING_LEFT_OUT_LIMITATION,
+            ),
+            (Vec::new(), super::HIDDEN_LEFT_OUT_LIMITATION),
+        ] {
+            let bounds = rect(0.0, 0.0, 300.0, 200.0);
+            let mut desktop = FakeDesktop::new();
+            desktop.application(":1.1", Some(7), &[("Editor", bounds)]);
+            let window = FakeDesktop::window_key(":1.1", 0);
+            let children: Vec<_> = (0..super::MAX_NODES)
+                .map(|index| ObjectKey {
+                    name: ":1.1".into(),
+                    path: format!("/row/{index}"),
+                })
+                .collect();
+            for child in &children {
+                desktop
+                    .objects
+                    .insert(child.clone(), Some(node(Some("Row"), None)));
+            }
+            let top_level = desktop.objects.get_mut(&window).unwrap().as_mut().unwrap();
+            top_level.states = states;
+            top_level.children = children;
+
+            let snapshot = snapshot_of(&desktop, &observed(7, Some("Editor"), Some(bounds)));
+            assert_eq!(snapshot.nodes.len(), super::MAX_NODES);
+            assert_eq!(snapshot.coverage, TreeCoverage::CutShort);
+            assert_eq!(snapshot.limitations, [limitation]);
+            // The window names only the children the list holds.
+            assert_eq!(snapshot.nodes[0].children.len(), super::MAX_NODES - 1);
+        }
     }
 
     #[test]
@@ -2987,17 +3111,23 @@ mod tests {
             height: 600.0,
         });
         // The window of the size Niri gives, not the first one listed.
-        assert_eq!(taken_window(&desktop, &tiled), "/window/1");
+        let beside = [another("8", Some("Document"), rect(0.0, 0.0, 300.0, 200.0))];
+        assert_eq!(
+            names(&snapshot_beside(&desktop, &tiled, &beside)),
+            ["Document", "Document button"]
+        );
+        let sizes = [(DOCUMENT, 300.0, 200.0), (DOCUMENT, 800.0, 600.0)];
+        assert_given(&[sizes[1], sizes[0]], &sizes, &[Some(1), Some(0)]);
 
         let unsized_window = observed(42, Some("Document"), None);
         assert_not_found(
             &snapshot_of(&desktop, &unsized_window),
-            "several accessible windows of process 42 carry the window's title, and its size does not tell them apart",
+            "several accessible windows of process 42 carry the window's title, and sizes do not tell them apart",
         );
         let other_size = observed(42, Some("Document"), Some(rect(0.0, 0.0, 640.0, 480.0)));
         assert_not_found(
             &snapshot_of(&desktop, &other_size),
-            "carry the window's title, and its size does not tell them apart",
+            "carry the window's title, and sizes do not tell them apart",
         );
     }
 
@@ -3021,7 +3151,7 @@ mod tests {
 
         assert_not_found(
             &snapshot_of(&desktop(["Document", "Document"]), &window("Document")),
-            "carry the window's title, and its size does not tell them apart",
+            "carry the window's title, and sizes do not tell them apart",
         );
         assert_not_found(
             &snapshot_of(&desktop(["Editor", "Preferences"]), &window("Document")),
@@ -3039,7 +3169,7 @@ mod tests {
         };
         assert_not_found(
             &snapshot_of(&competing(true), &window("Document")),
-            "none of the accessible windows of process 42 is shown to be the observed window",
+            "carries the window's title, and sizes do not tell which of several that may be it is",
         );
         assert_eq!(
             taken_window(&competing(false), &window("Document")),
@@ -3059,37 +3189,73 @@ mod tests {
     }
 
     #[test]
-    fn a_window_with_no_name_is_weighed_when_sizes_are_compared() {
-        let small = rect(0.0, 0.0, 300.0, 200.0);
-        let large = rect(0.0, 0.0, 800.0, 600.0);
-        let window = observed(42, Some("Document"), Some(large));
-        let desktop = |unnamed_size| {
-            let mut desktop = FakeDesktop::new();
-            desktop.application(
-                ":1.1",
-                Some(42),
-                &[("Document", large), ("Document", small), ("", unnamed_size)],
-            );
-            desktop.unname(":1.1", 2);
-            desktop
-        };
-
-        // The unnamed window may be the observed one, and it has its size.
-        assert_not_found(
-            &snapshot_of(&desktop(large), &window),
-            "carry the window's title, and its size does not tell them apart",
+    fn a_tree_with_no_name_is_a_rival_only_where_too_few_carry_a_title() {
+        let large = (DOCUMENT, 800.0, 600.0);
+        let small = (DOCUMENT, 300.0, 200.0);
+        let unnamed = (None, 800.0, 600.0);
+        // Each window has a tree that carries its title, so the one with no
+        // name, such as a popup's, is neither's.
+        assert_given(
+            &[large, small],
+            &[unnamed, small, large],
+            &[Some(2), Some(1)],
         );
-        assert_eq!(taken_window(&desktop(small), &window), "/window/0");
+        // It may be a third window's of that title, or that of any of them.
+        assert_given(&[large, small, small], &[unnamed, small, large], &[None; 3]);
+        // Nor is it shown to be a window's of another title.
+        let editor = (Some("Editor"), 800.0, 600.0);
+        assert_given(&[editor, large, large], &[unnamed, large], &[None; 3]);
+        assert_given(
+            &[editor, large, small],
+            &[unnamed, large, small],
+            &[Some(0), Some(1), Some(2)],
+        );
+        // A popup's is not near the size of any window that has none by its
+        // title, and takes nothing from those that have one by their size.
+        let (notes, menu, tip) = (
+            (Some("Notes"), 1920.0, 1080.0),
+            (None, 134.0, 78.0),
+            (None, 39.0, 19.0),
+        );
+        let maximised = (None, 1920.0, 1080.0);
+        for trees in [&[maximised, menu][..], &[maximised, menu, menu, tip]] {
+            assert_given(&[notes], trees, &[Some(0)]);
+            assert_given(&[maximised], trees, &[Some(0)]);
+        }
+        assert_given(
+            &[notes, editor],
+            &[menu, unnamed, maximised],
+            &[Some(2), Some(1)],
+        );
+        // One near a window's size may be that window with its shadow, and
+        // the one of its size a popup laid over it.
+        let shadowed = (None, 852.0, 652.0);
+        assert_given(&[editor], &[unnamed, shadowed], &[None]);
+        assert_given(
+            &[notes, editor],
+            &[maximised, unnamed, shadowed],
+            &[None, None],
+        );
+        // Nor is it a popup's where a window is left without its size.
+        assert_given(&[notes, editor], &[maximised, menu], &[None, None]);
+        assert_given(&[notes], &[menu], &[None]);
+        // A name more trees have than windows may be an untitled window's.
+        assert_given(&[unnamed, large], &[large, large], &[None, None]);
+        assert_given(&[unnamed, small], &[small], &[None, Some(0)]);
+        assert_given(&[unnamed, large], &[unnamed, large, small], &[None, None]);
+        // A size does not outweigh a name that is another's.
+        assert_given(
+            &[large, (None, 300.0, 200.0)],
+            &[editor, (None, 300.0, 200.0)],
+            &[None, None],
+        );
 
-        // With no window carrying the title, unnamed windows of the size
-        // are told apart only where one has it.
-        let mut untitled = FakeDesktop::new();
-        untitled.application(":1.1", Some(42), &[("", large), ("", large)]);
-        untitled.unname(":1.1", 0);
-        untitled.unname(":1.1", 1);
-        assert_not_found(
-            &snapshot_of(&untitled, &window),
-            "none of the accessible windows of process 42 carries the window's title, and several that carry no other name have its size",
+        let limitation = given(&[large], &[unnamed, unnamed])[0].clone().unwrap_err();
+        assert!(
+            limitation.contains(
+                "none of the accessible windows of process 42 carries the window's title, and sizes do not tell which of several that may be it is"
+            ),
+            "{limitation}"
         );
     }
 
@@ -3310,42 +3476,419 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_sole_window_of_a_process_niri_shows_one_window_of_is_not_refused_for_its_size() {
-        // GTK 3 gives a floating 600 by 400 window drawn with its own
-        // decorations extents of 652 by 452, taking in the shadow.
-        let mut desktop = FakeDesktop::new();
-        desktop.application(":1.1", Some(42), &[("", rect(0.0, 0.0, 652.0, 452.0))]);
-        desktop.unname(":1.1", 0);
-        let window = observed(42, Some("gtk3.py"), Some(rect(0.0, 0.0, 600.0, 400.0)));
+    /// Another window of the observed one's process, or of its bridge.
+    fn another(id: &str, title: Option<&str>, size: LogicalRect) -> WindowState {
+        WindowState {
+            id: WindowId(id.into()),
+            focused: false,
+            ..observed(42, title, Some(size))
+        }
+    }
 
+    const MAY_BE_ANOTHER: &str =
+        "its title and size leave open that it may be another window of the process";
+
+    /// A title and a size, of a window Niri lists or of an accessible one,
+    /// whose name is its title.
+    type Sized<'a> = (Option<&'a str>, f64, f64);
+
+    /// Which of `trees` each of `windows`, all of one process, is given:
+    /// their index, or the limitation that says why there is none.
+    fn given(windows: &[Sized<'_>], trees: &[Sized<'_>]) -> Vec<Result<usize, String>> {
+        let mut desktop = FakeDesktop::new();
+        let published: Vec<_> = trees
+            .iter()
+            .map(|(name, width, height)| (name.unwrap_or(""), rect(0.0, 0.0, *width, *height)))
+            .collect();
+        desktop.application(":1.1", Some(42), &published);
+        for (index, (name, ..)) in trees.iter().enumerate() {
+            if name.is_none() {
+                desktop.unname(":1.1", index);
+            }
+        }
+        let listed: Vec<_> = windows
+            .iter()
+            .enumerate()
+            .map(|(id, (title, width, height))| {
+                another(&id.to_string(), *title, rect(0.0, 0.0, *width, *height))
+            })
+            .collect();
+        listed
+            .iter()
+            .map(|window| {
+                let mut registry = HandleRegistry::new();
+                let mut snapshot =
+                    take_snapshot(&desktop, &mut registry, window, &listed, SCREEN, &|| false)
+                        .unwrap();
+                let Some(root) = snapshot.nodes.first() else {
+                    return Err(snapshot.limitations.remove(0));
+                };
+                let path = &registry.handles[&root.handle].key.path;
+                Ok((0..trees.len())
+                    .find(|index| *path == FakeDesktop::window_key(":1.1", *index).path)
+                    .unwrap())
+            })
+            .collect()
+    }
+
+    #[track_caller]
+    fn assert_given(windows: &[Sized<'_>], trees: &[Sized<'_>], expected: &[Option<usize>]) {
+        let taken = given(windows, trees);
+        let indices: Vec<_> = taken.iter().map(|tree| tree.clone().ok()).collect();
+        assert_eq!(indices, expected, "{windows:?} {trees:?} {taken:?}");
+    }
+
+    const DOCUMENT: Option<&str> = Some("Document");
+
+    #[test]
+    fn a_lone_windows_lone_tree_is_its_own_where_decorations_explain_the_size() {
+        // GTK 3 gives a floating 600 by 400 window that draws its own
+        // decorations extents of 652 by 452, taking in the shadow. Qt gives
+        // one 594 by 367, leaving out the title bar and border.
+        for (width, height) in [(652.0, 452.0), (594.0, 367.0), (728.0, 272.0)] {
+            assert_given(
+                &[(DOCUMENT, 600.0, 400.0)],
+                &[(None, width, height)],
+                &[Some(0)],
+            );
+        }
+        // The tree can leave the observed window out and hold another, so a
+        // size no decorations explain refuses the one it holds, as does a
+        // name that is not the title.
+        for (name, width, height) in [
+            (None, 300.0, 200.0),
+            (None, 729.0, 400.0),
+            (None, 600.0, 529.0),
+            (None, 471.0, 400.0),
+            (None, 600.0, 271.0),
+            (Some("Preferences"), 652.0, 452.0),
+        ] {
+            assert_given(
+                &[(DOCUMENT, 600.0, 400.0)],
+                &[(name, width, height)],
+                &[None],
+            );
+        }
+        // Nothing shows the pair to be one where the process has another
+        // window, or another tree: a popup, which Niri does not list, can be
+        // a little larger than a window that has no tree.
+        let small = (Some("Find"), 300.0, 150.0);
+        let popup = (None, 340.0, 170.0);
+        assert_given(&[small, (DOCUMENT, 900.0, 700.0)], &[popup], &[None, None]);
+        assert_given(
+            &[small, (DOCUMENT, 900.0, 700.0)],
+            &[(DOCUMENT, 900.0, 700.0), popup],
+            &[None, Some(0)],
+        );
+        assert_given(&[small], &[popup, (None, 900.0, 700.0)], &[None]);
+        // Nor where that other is one whose name keeps it from being either.
+        let palette = (Some("Palette"), 900.0, 700.0);
+        assert_given(&[small], &[popup, palette], &[None]);
+        assert_given(
+            &[(None, 300.0, 150.0), palette],
+            &[(Some("Hint"), 340.0, 170.0)],
+            &[None, None],
+        );
+    }
+
+    #[test]
+    fn alike_windows_whose_trees_differ_from_them_in_size_are_all_refused() {
+        type Size = (f64, f64);
+        // Qt leaves out a title bar it draws, GTK 3 takes in a shadow, and
+        // an application's own scale parts the sizes by any amount.
+        let bar: fn(Size) -> Size = |(width, height)| (width - 6.0, height - 33.0);
+        let shadow: fn(Size) -> Size = |(width, height)| (width + 52.0, height + 52.0);
+        let scaled: fn(Size) -> Size = |(width, height)| (width / 1.5, height / 1.5);
+        let grown: fn(Size) -> Size = |(width, height)| (width * 1.5, height * 1.5);
+        let both: fn(Size) -> Size = |(width, height)| (width / 1.5 - 4.0, height / 1.5 - 22.0);
+        for (extents, larger, smaller) in [
+            (bar, (620.0, 460.0), (560.0, 400.0)),
+            (bar, (1920.0, 600.0), (1920.0, 480.0)),
+            (bar, (900.0, 700.0), (560.0, 400.0)),
+            // The smaller window's tree has the larger's size.
+            (shadow, (652.0, 452.0), (600.0, 400.0)),
+            (shadow, (700.0, 560.0), (500.0, 300.0)),
+            // The larger window's tree is the smaller's but for its title
+            // bar, and nothing is near the larger.
+            (both, (900.0, 640.0), (600.0, 480.0)),
+            // The larger window's tree has the smaller's size.
+            (scaled, (900.0, 600.0), (600.0, 400.0)),
+            (scaled, (900.0, 600.0), (300.0, 200.0)),
+            (grown, (800.0, 600.0), (500.0, 400.0)),
+            (grown, (900.0, 600.0), (600.0, 400.0)),
+        ] {
+            let sized = |(width, height)| (DOCUMENT, width, height);
+            let windows = [sized(larger), sized(smaller)];
+            let (large, small) = (sized(extents(larger)), sized(extents(smaller)));
+            for (trees, reason) in [
+                (&[large, small][..], "sizes do not tell them apart"),
+                (&[large], MAY_BE_ANOTHER),
+                (&[small], MAY_BE_ANOTHER),
+            ] {
+                assert_given(&windows, trees, &[None, None]);
+                for refused in given(&windows, trees) {
+                    let limitation = refused.unwrap_err();
+                    assert!(limitation.contains(reason), "{limitation}");
+                }
+            }
+            // Untitled, with trees that have no name, they are no clearer.
+            let untitled = windows.map(|(_, width, height)| (None, width, height));
+            let unnamed = [large, small].map(|(_, width, height)| (None, width, height));
+            assert_given(&untitled, &unnamed, &[None, None]);
+            assert_given(&untitled, &unnamed[..1], &[None, None]);
+            assert_given(&untitled, &unnamed[1..], &[None, None]);
+        }
+    }
+
+    #[test]
+    fn no_arrangement_of_three_windows_gives_one_the_tree_of_another() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Tree {
+            Named,
+            Unnamed,
+            Missing,
+        }
+        // What one application makes of its windows' sizes.
+        let extents: [fn(f64) -> f64; 6] = [
+            |side| side,
+            |side| side + 52.0,
+            |side| side - 33.0,
+            |side| side * 1.5,
+            |side| side / 1.5,
+            |side| side / 1.5 - 22.0,
+        ];
+        let (mut arranged, mut given) = (0, 0);
+        for extent in extents {
+            // Each size is what the extents of the one before it read.
+            let first = 900.0;
+            let sizes = [first, extent(first), extent(extent(first))];
+            let mut each = Vec::new();
+            for side in sizes {
+                for title in [DOCUMENT, Some("Editor"), None] {
+                    for tree in [Tree::Named, Tree::Unnamed, Tree::Missing] {
+                        each.push((title, side, tree));
+                    }
+                }
+            }
+            for a in &each {
+                for b in &each {
+                    for c in &each {
+                        let process = [a, b, c];
+                        let windows = process.map(|(title, side, _)| {
+                            another("8", *title, rect(0.0, 0.0, *side, *side))
+                        });
+                        let (owners, trees): (Vec<_>, Vec<_>) = process
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, (_, _, tree))| *tree != Tree::Missing)
+                            .map(|(owner, (title, side, tree))| {
+                                let name = title.filter(|_| *tree == Tree::Named);
+                                let side = extent(*side);
+                                (owner, node(name, Some(rect(0.0, 0.0, side, side))))
+                            })
+                            .unzip();
+                        // A menu, and a popup that is near some of the sizes.
+                        let popups =
+                            [40.0, 500.0].map(|side| node(None, Some(rect(0.0, 0.0, side, side))));
+                        let nodes: Vec<_> = trees.iter().collect();
+                        let [with_menu, with_near] = popups
+                            .each_ref()
+                            .map(|popup| [nodes.as_slice(), &[popup]].concat());
+                        for asked in 0..3 {
+                            let mut order = [0, 1, 2];
+                            order.swap(0, asked);
+                            let listed = order.map(|index| &windows[index]);
+                            arranged += 1;
+                            let taken = super::pick_window_root(&nodes, &listed, false).ok();
+                            if let Some(taken) = taken {
+                                given += 1;
+                                assert_eq!(owners[taken], asked, "{process:?}");
+                            }
+                            // An open menu changes nothing, and a popup of
+                            // any size is never taken.
+                            assert_eq!(
+                                super::pick_window_root(&with_menu, &listed, false).ok(),
+                                taken,
+                                "{process:?}"
+                            );
+                            if let Ok(near) = super::pick_window_root(&with_near, &listed, false) {
+                                assert_eq!(owners.get(near), Some(&asked), "{process:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(given > arranged / 20, "{given} of {arranged}");
+    }
+
+    #[test]
+    fn exact_sizes_tell_alike_windows_apart_only_where_every_one_has_its_own() {
+        let (large, small) = ((DOCUMENT, 600.0, 400.0), (DOCUMENT, 548.0, 348.0));
+        assert_given(&[large, small], &[small, large], &[Some(1), Some(0)]);
+        // Either tree could be the window's that has none, however far the
+        // sizes are apart.
+        let far = (DOCUMENT, 1800.0, 1200.0);
+        assert_given(&[large, far], &[large], &[None, None]);
+        assert_given(&[large, far], &[far], &[None, None]);
+        assert_given(&[large, small], &[large], &[None, None]);
+        assert_given(&[large, small], &[small], &[None, None]);
+        // One tree of the smaller size does not account for both windows
+        // that have it: the other's may be the one of the larger size.
+        for name in [DOCUMENT, None] {
+            assert_given(
+                &[large, small, small],
+                &[(name, 600.0, 400.0), (name, 548.0, 348.0)],
+                &[None; 3],
+            );
+        }
+        // Nor is it enough that two of three have one.
+        let chain = [600.0, 500.0, 400.0].map(|width| (DOCUMENT, width, 400.0));
+        assert_given(&chain, &chain, &[Some(0), Some(1), Some(2)]);
+        assert_given(&chain, &chain[..2], &[None; 3]);
+        // Another tree of the title may be the window's: an application can
+        // keep one for a window it has hidden, which Niri does not list.
+        assert_given(&[small], &[small, large], &[None]);
+        assert_given(&[small], &[small, far], &[None]);
+        // Rounding does not part two sizes, and more than that does.
+        assert_given(&[large, large], &[large, large], &[None, None]);
+        let rounded = (DOCUMENT, 592.0, 408.0);
+        assert_given(&[large, small], &[rounded, small], &[Some(0), Some(1)]);
+        let beyond = (DOCUMENT, 591.0, 400.0);
+        assert_given(&[large, small], &[beyond, small], &[None, None]);
+    }
+
+    #[test]
+    fn a_title_settles_only_the_one_window_and_the_one_tree_that_have_it() {
+        let frame = (600.0, 400.0);
+        let named = |title, (width, height)| (Some(title), width, height);
+        let unnamed = (None, 600.0, 400.0);
+        // Each window has its own tree by its title, whatever the sizes.
+        assert_given(
+            &[named("Editor", frame), named("Preferences", frame)],
+            &[
+                named("Preferences", (652.0, 452.0)),
+                named("Editor", (300.0, 200.0)),
+            ],
+            &[Some(1), Some(0)],
+        );
+        // An untitled window does not take a titled one's tree, by its size
+        // or otherwise, and nor does a tree with no name make it doubtful.
+        assert_given(
+            &[named("Editor", frame), (None, 300.0, 200.0), unnamed],
+            &[named("Editor", (300.0, 200.0))],
+            &[Some(0), None, None],
+        );
+        // The windows so settled are no rivals for the rest.
+        assert_given(
+            &[named("Editor", frame), named("Preferences", frame)],
+            &[unnamed, named("Preferences", frame)],
+            &[Some(0), Some(1)],
+        );
+        // A title two windows have settles nothing.
+        assert_given(
+            &[
+                named("Editor", frame),
+                named("Preferences", frame),
+                named("Preferences", frame),
+            ],
+            &[unnamed, named("Preferences", frame)],
+            &[None; 3],
+        );
+        // An unnamed tree may be any window's that has none, by its size or
+        // against it.
+        assert_given(
+            &[named("Editor", frame), named("Preferences", frame)],
+            &[unnamed],
+            &[None, None],
+        );
+        assert_given(
+            &[named("Editor", frame), named("Preferences", (300.0, 200.0))],
+            &[unnamed],
+            &[None, None],
+        );
+    }
+
+    #[test]
+    fn a_tree_of_unknown_size_may_be_any_window_of_the_process() {
+        let frame = rect(0.0, 0.0, 600.0, 400.0);
+        let window = observed(42, Some("Editor"), Some(frame));
+        let mut desktop = FakeDesktop::new();
+        desktop.application(":1.1", Some(42), &[("", frame)]);
+        desktop.unname(":1.1", 0);
+        desktop.unbound(":1.1", 0);
+        assert_eq!(taken_window(&desktop, &window), "/window/0");
+
+        let other = another("8", Some("Preferences"), rect(0.0, 0.0, 300.0, 200.0));
+        assert_not_found(
+            &snapshot_beside(&desktop, &window, std::slice::from_ref(&other)),
+            MAY_BE_ANOTHER,
+        );
+        // A window of another process is no competitor.
+        let elsewhere = WindowState {
+            pid: Some(43),
+            ..other
+        };
         assert_eq!(
-            snapshot_with(&desktop, &window, 1).coverage,
+            snapshot_beside(&desktop, &window, &[elsewhere]).coverage,
             TreeCoverage::Whole
         );
-        // Where the process has another window, the one in the tree may be
-        // that other window.
-        assert_not_found(
-            &snapshot_with(&desktop, &window, 2),
-            "none of the accessible windows of process 42 is shown to be the observed window",
+    }
+
+    #[test]
+    fn an_x11_window_competes_only_with_those_of_its_own_process() {
+        let frame = rect(0.0, 0.0, 600.0, 400.0);
+        let mut desktop = FakeDesktop::new();
+        // Niri lists both X11 windows under their bridge, process 42.
+        // The X server tells them apart by size, and the extents, a shadow
+        // included, could be either's.
+        let extents = rect(0.0, 0.0, 652.0, 452.0);
+        desktop.application(":1.1", Some(7), &[("Untitled", extents)]);
+        desktop.x11 = X11Owner::Process(7);
+        let window = observed(42, Some("Untitled"), Some(frame));
+        let others = [another("8", Some("Untitled"), rect(0.0, 0.0, 630.0, 430.0))];
+
+        desktop.x11_by_window.insert("8", X11Owner::Process(9));
+        assert_eq!(
+            snapshot_beside(&desktop, &window, &others).coverage,
+            TreeCoverage::Whole
         );
-        // A name that is not the title still refuses it.
-        let titled = observed(42, Some("Editor"), Some(rect(0.0, 0.0, 600.0, 400.0)));
-        desktop.application(
-            ":1.2",
-            Some(43),
-            &[("Preferences", rect(0.0, 0.0, 652.0, 452.0))],
+        for owner in [
+            X11Owner::Process(7),
+            X11Owner::Unknown("several X11 windows carry its title".into()),
+        ] {
+            desktop.x11_by_window.insert("8", owner);
+            assert_not_found(
+                &snapshot_beside(&desktop, &window, &others),
+                "may be another window of the process",
+            );
+        }
+
+        // A Stop while the X server is asked about the other ends the search.
+        desktop.x11_lookups.set(0);
+        let stopped = take_snapshot(
+            &desktop,
+            &mut HandleRegistry::new(),
+            &window,
+            &others,
+            SCREEN,
+            &|| desktop.x11_lookups.get() > 1,
+        )
+        .unwrap_err();
+        assert_eq!(stopped.code, waldo_protocol::ErrorCode::Cancelled);
+
+        // The X server is not asked of a window that could not be the one.
+        desktop.x11_lookups.set(0);
+        let others = [another("8", Some("Other"), frame)];
+        assert_eq!(
+            snapshot_beside(&desktop, &window, &others).coverage,
+            TreeCoverage::Whole
         );
-        let named_otherwise = WindowState {
-            pid: Some(43),
-            ..titled
-        };
-        assert_not_found(
-            &snapshot_with(&desktop, &named_otherwise, 1),
-            "none of the accessible windows of process 43 is shown to be the observed window",
-        );
+        assert_eq!(desktop.x11_lookups.get(), 1);
     }
 }
 
+#[cfg(test)]
+mod field_tests;
 #[cfg(test)]
 mod read_tests;
