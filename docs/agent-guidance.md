@@ -740,7 +740,12 @@ put back:
   field still had focus; and `cancelled`, where the batch was stopped while
   the action looked for the field or checked its focus. Every route checks
   the focused window, `virtual_keyboard` included: it has to be the one
-  the cited observation recorded. An accessibility edit checks the window
+  the cited observation recorded. Typed text is also stopped where its
+  window loses the focus partway, as when a person turns to another. That
+  receipt is `indeterminate` with `focus_changed`, and its message says how
+  many characters were sent and how many of the last of those may have gone
+  to another window. The agent observes and reads what the field holds before
+  typing the rest. An accessibility edit checks the window
   before
   reading the selection and checks field focus after reading the offsets.
   Keyboard input checks focus before and after the final layout and keymap

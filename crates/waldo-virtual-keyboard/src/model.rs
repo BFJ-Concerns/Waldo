@@ -7,6 +7,17 @@ use waldo_protocol::{InputState, ProtocolError};
 
 use crate::keymap::{KeySequence, KeyStroke};
 
+/// The most key and modifier events sent before the compositor is waited for.
+/// The Wayland client drops the connection where a request finds both the
+/// socket and its own 4096-byte buffer full, so a burst, at 24 bytes an event
+/// at most, has to leave that buffer room for the releases a Stop sends.
+const BURST: usize = 128;
+/// The most events of text sent before the focus is looked at again, save
+/// where one character takes more: some eight characters. The compositor can
+/// move the focus between a look and the burst that follows, so this is the
+/// most that can go astray.
+pub(crate) const TEXT_BURST: usize = 16;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum KeyboardTransition {
     Key {
@@ -22,9 +33,58 @@ pub(crate) enum KeyboardTransition {
 }
 
 pub(crate) enum PreparedKeyboardAction {
-    Key { keycode: u32, state: InputState },
+    Key {
+        keycode: u32,
+        state: InputState,
+    },
     Chord(Vec<u32>),
     Text(Vec<KeySequence>),
+    /// Text whose last character is a line break.
+    Line(Vec<KeySequence>),
+}
+
+/// The events that carry out an action, and where they may be waited between.
+pub(crate) struct Plan {
+    pub transitions: Vec<KeyboardTransition>,
+    pub bursts: Vec<Burst>,
+    /// Whether the last burst is the line break that ends a text, which can
+    /// close or change its own window.
+    pub ends_a_line: bool,
+}
+
+/// Events sent together. Text is parted between characters with every key it
+/// types with up, so an application has none to repeat, and a person's own
+/// input meets no held Shift, however long the next burst waits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Burst {
+    /// How many of the plan's transitions are sent by its end.
+    pub end: usize,
+    /// How many of the text's characters are typed by its end.
+    pub characters: usize,
+}
+
+impl Plan {
+    /// Closes the burst that takes in every transition so far.
+    fn end_burst(&mut self, characters: usize) {
+        self.bursts.push(Burst {
+            end: self.transitions.len(),
+            characters,
+        });
+    }
+
+    /// How many events the burst still open holds.
+    fn in_burst(&self) -> usize {
+        self.transitions.len() - self.bursts.last().map_or(0, |burst| burst.end)
+    }
+}
+
+/// The most events that typing `sequence` takes: each key and each held
+/// modifier goes down and up, and a modifier announces its state each time.
+fn most_events(sequence: &KeySequence) -> usize {
+    sequence
+        .iter()
+        .map(|stroke| 2 + 4 * stroke.held.len())
+        .sum()
 }
 
 #[derive(Clone)]
@@ -80,23 +140,38 @@ impl KeyboardModel {
         Some(self.modifiers_transition())
     }
 
+    /// The transitions of [`Self::plan_bursts`] alone.
     pub(crate) fn plan(
         &mut self,
         prepared: PreparedKeyboardAction,
-        mut check_stopped: impl FnMut() -> Result<(), ProtocolError>,
+        check_stopped: impl FnMut() -> Result<(), ProtocolError>,
     ) -> Result<Vec<KeyboardTransition>, ProtocolError> {
+        self.plan_bursts(prepared, check_stopped)
+            .map(|plan| plan.transitions)
+    }
+
+    pub(crate) fn plan_bursts(
+        &mut self,
+        prepared: PreparedKeyboardAction,
+        mut check_stopped: impl FnMut() -> Result<(), ProtocolError>,
+    ) -> Result<Plan, ProtocolError> {
         // A Stop is looked for at each key, chord key and stroke as it is
         // planned, so one that arrives partway ends the plan there.
         // Refuse before recording anything: a plan that fails emits no
         // transition, so it must leave no announcement behind either.
-        if matches!(prepared, PreparedKeyboardAction::Text(_)) && self.has_active_modifiers() {
+        if matches!(
+            prepared,
+            PreparedKeyboardAction::Text(_) | PreparedKeyboardAction::Line(_)
+        ) && self.has_active_modifiers()
+        {
             return Err(ProtocolError::unsupported_capability(
                 "virtual-keyboard text is unavailable while an explicit modifier or lock state is active",
             ));
         }
         // Text presses and releases every key it types with, so a key an
         // earlier action holds would come up partway through the text.
-        if let PreparedKeyboardAction::Text(sequences) = &prepared
+        if let PreparedKeyboardAction::Text(sequences) | PreparedKeyboardAction::Line(sequences) =
+            &prepared
             && sequences
                 .iter()
                 .flatten()
@@ -106,14 +181,19 @@ impl KeyboardModel {
                 "virtual-keyboard text is unavailable while an earlier action holds a key the text is typed with; release that key first",
             ));
         }
-        let mut transitions = Vec::new();
+        let mut plan = Plan {
+            transitions: Vec::new(),
+            bursts: Vec::new(),
+            ends_a_line: matches!(prepared, PreparedKeyboardAction::Line(_)),
+        };
+        let mut typed = 0;
         if self.announced_group != Some(self.group) {
-            transitions.push(self.modifiers_transition());
+            plan.transitions.push(self.modifiers_transition());
         }
         match prepared {
             PreparedKeyboardAction::Key { keycode, state } => {
                 check_stopped()?;
-                self.push_key(&mut transitions, keycode, state);
+                self.push_key(&mut plan.transitions, keycode, state);
             }
             PreparedKeyboardAction::Chord(keycodes) => {
                 let mut seen = self.held_keys.clone();
@@ -126,41 +206,71 @@ impl KeyboardModel {
                 }
                 pressed.sort_by_key(|keycode| !self.modifiers_by_keycode.contains_key(keycode));
                 for keycode in &pressed {
-                    self.push_key(&mut transitions, *keycode, InputState::Pressed);
+                    self.push_key(&mut plan.transitions, *keycode, InputState::Pressed);
                 }
                 for keycode in pressed.iter().rev() {
-                    self.push_key(&mut transitions, *keycode, InputState::Released);
+                    self.push_key(&mut plan.transitions, *keycode, InputState::Released);
                 }
+                // A chord goes out whole, as its keys are down together, save
+                // one of more keys than the connection has room for at once.
+                let length = plan.transitions.len();
+                plan.bursts.extend(
+                    (BURST..length)
+                        .step_by(BURST)
+                        .map(|end| Burst { end, characters: 0 }),
+                );
             }
-            PreparedKeyboardAction::Text(sequences) => {
+            PreparedKeyboardAction::Text(sequences) | PreparedKeyboardAction::Line(sequences) => {
                 let mut shift_held = false;
                 for (index, sequence) in sequences.iter().enumerate() {
+                    let next = sequences.get(index + 1);
+                    // The line break that ends the text goes by itself, once
+                    // the window is seen to have the focus still: gone
+                    // astray, it could send what a person was writing.
+                    let ends_a_line = plan.ends_a_line;
+                    let alone = |index| ends_a_line && index + 1 == sequences.len();
+                    let full = plan.in_burst() + most_events(sequence) > TEXT_BURST;
+                    // A Shift is kept only where the next character fits.
+                    if !shift_held && plan.in_burst() > 0 && (full || alone(index)) {
+                        plan.end_burst(index);
+                    }
                     // Compose sequences get their own complete strokes.
-                    let keep_shift = matches!(
-                        (sequence.as_slice(), sequences.get(index + 1).map(Vec::as_slice)),
-                        ([stroke], Some([next]))
-                            if stroke.can_share_shift && next.can_share_shift && stroke.held == next.held
-                    );
+                    let keep_shift = match (sequence.as_slice(), next.map(Vec::as_slice)) {
+                        ([stroke], Some([next])) => {
+                            let presses = if shift_held { 0 } else { 2 * stroke.held.len() };
+                            let both = presses + 2 + 2 + 2 * stroke.held.len();
+                            stroke.can_share_shift
+                                && next.can_share_shift
+                                && stroke.held == next.held
+                                && !alone(index + 1)
+                                && plan.in_burst() + both <= TEXT_BURST
+                        }
+                        _ => false,
+                    };
                     for stroke in sequence {
                         check_stopped()?;
                         if !shift_held {
                             for &held in &stroke.held {
-                                self.push_key(&mut transitions, held, InputState::Pressed);
+                                self.push_key(&mut plan.transitions, held, InputState::Pressed);
                             }
                         }
-                        self.push_key(&mut transitions, stroke.keycode, InputState::Pressed);
-                        self.push_key(&mut transitions, stroke.keycode, InputState::Released);
+                        self.push_key(&mut plan.transitions, stroke.keycode, InputState::Pressed);
+                        self.push_key(&mut plan.transitions, stroke.keycode, InputState::Released);
                         if !keep_shift {
                             for &held in stroke.held.iter().rev() {
-                                self.push_key(&mut transitions, held, InputState::Released);
+                                self.push_key(&mut plan.transitions, held, InputState::Released);
                             }
                         }
                         shift_held = keep_shift;
                     }
                 }
+                typed = sequences.len();
             }
         }
-        Ok(transitions)
+        if plan.in_burst() > 0 {
+            plan.end_burst(typed);
+        }
+        Ok(plan)
     }
 
     /// Records the queued prefix of an interrupted plan for device cleanup.
@@ -236,7 +346,7 @@ impl KeyboardModel {
 
 #[cfg(test)]
 mod tests {
-    use super::{KeyboardModel, KeyboardTransition, PreparedKeyboardAction};
+    use super::{Burst, KeyboardModel, KeyboardTransition, PreparedKeyboardAction, TEXT_BURST};
     use crate::keymap::{CompiledKeymap, KeyStroke, tests::keymap};
     use waldo_protocol::{ErrorCode, InputState};
     use xkbcommon::xkb;
@@ -839,5 +949,100 @@ mod tests {
             )
             .unwrap();
         assert_eq!(transitions[0], modifiers(0, lock_mask, 1));
+    }
+
+    /// Bursts leave room on the connection, end between characters with every
+    /// key and modifier up, and say how many characters each has typed.
+    #[test]
+    fn text_is_parted_between_characters_with_every_key_up() {
+        let keymap = keymap("us(intl)");
+        let shift = keymap.level_keys.shift.unwrap();
+        for pattern in ["a", "A", "ab", "aB", "ABc", "ê", "Ê", "aÊB"] {
+            let sequences: Vec<_> = pattern
+                .chars()
+                .cycle()
+                .take(1000)
+                .map(|character| {
+                    let keysym = xkb::Keysym::from_char(character).raw();
+                    keymap.group(0).unwrap().sequences[&keysym].clone()
+                })
+                .collect();
+            let mut model = model(&keymap, 0);
+            let plan = model
+                .plan_bursts(PreparedKeyboardAction::Text(sequences.clone()), || Ok(()))
+                .unwrap();
+            let (mut start, mut characters) = (0, 0);
+            for burst in &plan.bursts {
+                let events = &plan.transitions[start..burst.end];
+                assert!(
+                    !events.is_empty() && events.len() <= TEXT_BURST,
+                    "{pattern}"
+                );
+                let mut down = std::collections::BTreeSet::new();
+                let mut modifiers = 0;
+                let mut strokes = 0;
+                for event in events {
+                    match *event {
+                        KeyboardTransition::Key { keycode, state } => {
+                            if state == InputState::Pressed {
+                                down.insert(keycode);
+                                strokes += usize::from(keycode != shift);
+                            } else {
+                                down.remove(&keycode);
+                            }
+                        }
+                        KeyboardTransition::Modifiers { depressed, .. } => modifiers = depressed,
+                    }
+                }
+                assert!(down.is_empty() && modifiers == 0, "{pattern}: {down:?}");
+                let typed = &sequences[characters..burst.characters];
+                assert_eq!(
+                    strokes,
+                    typed.iter().map(Vec::len).sum::<usize>(),
+                    "{pattern}"
+                );
+                (start, characters) = (burst.end, burst.characters);
+            }
+            assert_eq!((start, characters), (plan.transitions.len(), 1000));
+        }
+    }
+
+    #[test]
+    fn a_chord_goes_out_whole() {
+        let keymap = keymap("us");
+        let mut model = model(&keymap, 0);
+        let keys = vec![keymap.level_keys.shift.unwrap(), 30, 31];
+        let plan = model
+            .plan_bursts(PreparedKeyboardAction::Chord(keys), || Ok(()))
+            .unwrap();
+        let whole = Burst {
+            end: plan.transitions.len(),
+            characters: 0,
+        };
+        assert_eq!(plan.bursts, [whole]);
+    }
+
+    #[test]
+    fn the_line_break_that_ends_a_text_goes_by_itself() {
+        let keymap = keymap("us");
+        for (text, before) in [("AB", 1), ("\nabcdefghijkl", 2), ("", 0)] {
+            let mut model = model(&keymap, 0);
+            model.announced_group = Some(0);
+            let line = format!("{text}\n");
+            let plan = model
+                .plan_bursts(
+                    PreparedKeyboardAction::Line(text_plan(&keymap, 0, &line)),
+                    || Ok(()),
+                )
+                .unwrap();
+            let (last, earlier) = plan.bursts.split_last().unwrap();
+            assert!(plan.ends_a_line);
+            assert_eq!(last.end, plan.transitions.len());
+            assert_eq!(earlier.len(), before, "{text:?}");
+            assert_eq!(
+                earlier.last().map_or(0, |burst| burst.characters),
+                text.chars().count()
+            );
+        }
     }
 }
