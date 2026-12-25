@@ -8,6 +8,7 @@ mod handles;
 mod introspection;
 mod listing;
 mod paste;
+mod presses;
 mod rich_text;
 #[cfg(any(test, feature = "scripted-bus"))]
 pub mod scripted;
@@ -43,6 +44,7 @@ use crate::{
     bus::{Bus, Object, Unfinished},
     handles::HandleRegistry,
     listing::{LeftOut, MAX_NODES, Reach, most_useful, read_for_words, walk},
+    presses::Presses,
     x11_owner::X11Owner,
 };
 
@@ -168,6 +170,7 @@ pub struct AccessibilityBackend {
     state: Mutex<BackendState>,
     /// The desktop observed, whose X server says who owns an X11 window.
     endpoints: DesktopEndpoints,
+    presses: Presses,
 }
 
 struct BackendState {
@@ -250,6 +253,7 @@ impl AccessibilityBackend {
                 registry: HandleRegistry::new(),
             }),
             endpoints: endpoints.clone(),
+            presses: Presses::default(),
         })
     }
 
@@ -458,6 +462,10 @@ impl AccessibilityBackend {
             observed,
             matches!(operation, AccessibilityOperation::SetValue { .. }),
         )?;
+        // The application answers the reads below after it has let go.
+        if matches!(operation, AccessibilityOperation::Invoke { .. }) {
+            self.presses.wait_let_go(&key, cancellation)?;
+        }
         let accessible =
             proxy(&bus, &key, ACCESSIBLE).map_err(ActionExecutionFailure::not_executed)?;
         read_before_action(required(
@@ -488,10 +496,9 @@ impl AccessibilityBackend {
                             format!("element has no accessibility action named {action:?}"),
                         ))
                     })?;
-                require_true(
-                    proxy.call("DoAction", &(index as i32)),
-                    "invoke accessibility action",
-                )?;
+                let answer = proxy.call("DoAction", &(index as i32));
+                self.presses.sent(&key);
+                require_true(answer, "invoke accessibility action")?;
             }
             AccessibilityOperation::SetText { text } => {
                 if !interfaces.contains(Interface::EditableText) {

@@ -146,19 +146,19 @@ impl AccessibilityBackend {
         let cancelled = || cancellation.is_cancelled();
         let bus = Bus::cancellable(&connection, &cancelled);
         let bounds = read_extents(&bus, &observed.key).or_gone()?;
-        let Some(offset) = window_offset(&bus, &observed, window_bounds)
+        let Some(offsets) = window_offsets(&bus, &observed, window_bounds)
             .or_gone()?
             .flatten()
         else {
             return Ok(false);
         };
-        Ok(bounds
-            .flatten()
-            .map(|bounds| translated(bounds, offset))
-            .is_some_and(|bounds| {
+        Ok(bounds.flatten().is_some_and(|bounds| {
+            offsets.iter().all(|offset| {
+                let bounds = translated(bounds, *offset);
                 (bounds.origin.x..bounds.origin.x + bounds.width).contains(&point.x)
                     && (bounds.origin.y..bounds.origin.y + bounds.height).contains(&point.y)
-            }))
+            })
+        }))
     }
 
     fn issued(&self, element: &ElementHandle) -> Result<Option<ObservedElement>, ProtocolError> {
@@ -189,16 +189,21 @@ impl AccessibilityBackend {
 /// screen, given where the window is there. Chromium's extents of a window
 /// take in the shadow it draws around it, so there the outermost element of
 /// the window's own size stands for the window. One in a page does not, as a
-/// page scrolls.
-fn window_offset(
+/// page scrolls. Where only a frame or a shadow parts the extents from the
+/// window, the two offsets are the least and the most it can come to.
+fn window_offsets(
     bus: &Bus<'_>,
     observed: &ObservedElement,
     window: LogicalRect,
-) -> Result<Option<LogicalPoint>, ReadError> {
+) -> Result<Option<[LogicalPoint; 2]>, ReadError> {
     let root = read_extents(bus, &observed.window_root)?;
     if let Some(offset) = screen_offset(root, window) {
-        return Ok(Some(offset));
+        return Ok(Some([offset; 2]));
     }
+    if let Some(offsets) = root.and_then(|root| offsets_in_frame(root, window)) {
+        return Ok(Some(offsets));
+    }
+    let mut holders = Vec::new();
     for (key, role) in upward(bus, &observed.window_root, &observed.key)?
         .iter()
         .rev()
@@ -206,11 +211,69 @@ fn window_offset(
         if *role == Role::DocumentWeb {
             break;
         }
-        if let Some(offset) = screen_offset(read_extents(bus, key)?, window) {
-            return Ok(Some(offset));
+        let holder = read_extents(bus, key)?;
+        if let Some(offset) = screen_offset(holder, window) {
+            return Ok(Some([offset; 2]));
         }
+        holders.extend(holder);
     }
-    Ok(None)
+    Ok(root.and_then(|root| offsets_in_shadow(root, &holders, window)))
+}
+
+/// The most that a frame with a title bar adds to a window's width and
+/// height, in logical pixels.
+const FRAME: (f64, f64) = (32.0, 64.0);
+
+/// The least and the most that the extents of a window's elements must move
+/// to land on the screen, where `root`, their window, is smaller than the
+/// window on the screen by a frame. Qt draws one with a title bar round its
+/// Wayland windows, and the X11 bridge draws a title bar over the windows it
+/// shows, and neither is in the extents. The title bar is on top, and the
+/// frame is no wider below than at both sides together.
+fn offsets_in_frame(root: LogicalRect, window: LogicalRect) -> Option<[LogicalPoint; 2]> {
+    let sides = window.width - root.width;
+    let ends = window.height - root.height;
+    if !(0.0..=FRAME.0).contains(&sides) || !(sides..=FRAME.1).contains(&ends) {
+        return None;
+    }
+    let offset = |x: f64, y: f64| LogicalPoint {
+        x: window.origin.x - root.origin.x + x,
+        y: window.origin.y - root.origin.y + y,
+    };
+    Some([offset(0.0, ends - sides), offset(sides, ends)])
+}
+
+/// The most that a shadow adds to a window's width and height, in logical
+/// pixels.
+const SHADOW: f64 = 96.0;
+
+/// The least and the most that the extents of a window's elements must move
+/// to land on the screen, where `root` takes in the shadow drawn round the
+/// window and none of `holders`, which hold the element, is the window's
+/// size. Electron lists the content below its title bar, and nothing that
+/// takes in both. A holder as wide as the window shows how far in the window
+/// starts, and that it reaches down at least as far as the holder does. A
+/// shadow is no deeper above a window than below it.
+fn offsets_in_shadow(
+    root: LogicalRect,
+    holders: &[LogicalRect],
+    window: LogicalRect,
+) -> Option<[LogicalPoint; 2]> {
+    let sides = root.width - window.width;
+    let ends = root.height - window.height;
+    if !(1.0..=SHADOW).contains(&sides) || !(0.0..=SHADOW).contains(&ends) {
+        return None;
+    }
+    let as_wide = holders
+        .iter()
+        .find(|holder| (holder.width - window.width).abs() < 1.0)?;
+    let least_above = (as_wide.origin.y + as_wide.height - window.height - root.origin.y).max(0.0);
+    let most_above = ends / 2.0;
+    let offset = |above: f64| LogicalPoint {
+        x: window.origin.x - as_wide.origin.x,
+        y: window.origin.y - root.origin.y - above,
+    };
+    (least_above <= most_above).then(|| [offset(most_above), offset(least_above)])
 }
 
 fn read_focused_element(
@@ -261,4 +324,73 @@ fn read_place(bus: &Bus<'_>, observed: &ObservedElement) -> Result<Option<TextPl
         caret,
         selection: selection.unwrap_or((caret, caret)),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bounds(x: f64, y: f64, width: f64, height: f64) -> LogicalRect {
+        LogicalRect {
+            origin: LogicalPoint { x, y },
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn a_frame_the_extents_leave_out_is_allowed_for_at_its_least_and_its_most() {
+        let window = bounds(192.0, 135.0, 1440.0, 810.0);
+        let at = |x, y| LogicalPoint { x, y };
+        // As the X11 bridge draws it, a title bar alone; and as Qt does, with
+        // three pixels at each side and below.
+        for (root, offsets) in [
+            (
+                bounds(0.0, 0.0, 1440.0, 785.0),
+                Some([at(192.0, 160.0), at(192.0, 160.0)]),
+            ),
+            (
+                bounds(0.0, 0.0, 1434.0, 777.0),
+                Some([at(192.0, 162.0), at(198.0, 168.0)]),
+            ),
+            // The surface of a window with its shadow, a window that has yet
+            // to be drawn at its new size, and one with more beside it than
+            // above.
+            (bounds(0.0, 0.0, 1484.0, 854.0), None),
+            (bounds(0.0, 0.0, 720.0, 777.0), None),
+            (bounds(0.0, 0.0, 1420.0, 800.0), None),
+        ] {
+            assert_eq!(offsets_in_frame(root, window), offsets, "{root:?}");
+        }
+    }
+
+    #[test]
+    fn a_shadow_the_extents_take_in_is_allowed_for_where_the_content_shows_its_depth() {
+        let window = bounds(100.0, 200.0, 1920.0, 1080.0);
+        let at = |x, y| LogicalPoint { x, y };
+        // As Electron lists a floating window: 22 pixels of shadow at each
+        // side, 19 above and 25 below.
+        let root = bounds(0.0, 0.0, 1964.0, 1124.0);
+        let content = bounds(22.0, 56.0, 1920.0, 1043.0);
+        let page = bounds(22.0, 85.0, 1920.0, 1014.0);
+        for (root, holders, offsets) in [
+            (
+                root,
+                vec![root, content, page],
+                Some([at(78.0, 178.0), at(78.0, 181.0)]),
+            ),
+            // Nothing as wide as the window, content that reaches below it,
+            // and a window that has yet to be drawn at its new size.
+            (root, vec![root], None),
+            (root, vec![bounds(22.0, 56.0, 1920.0, 1060.0)], None),
+            (bounds(0.0, 0.0, 2500.0, 1124.0), vec![content], None),
+            (bounds(0.0, 0.0, 1920.0, 1000.0), vec![content], None),
+        ] {
+            assert_eq!(
+                offsets_in_shadow(root, &holders, window),
+                offsets,
+                "{root:?} {holders:?}"
+            );
+        }
+    }
 }

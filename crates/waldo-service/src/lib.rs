@@ -13,6 +13,7 @@ mod server;
 mod settle;
 mod socket_path;
 mod verification;
+mod window_place;
 
 pub use desktop::{
     DesktopBackends, NoPrivateDesktops, PrivateDesktopHost, RunningPrivateDesktop, StoodUpDesktop,

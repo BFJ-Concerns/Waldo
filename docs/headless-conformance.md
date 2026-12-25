@@ -128,8 +128,9 @@ the text in its fixture, whatever became of the journey after that. The
 campaign fails where it is false.
 
 The toolkit journeys check the entry's journal for the explicit F6 press
-and release and Ctrl+F7 chord, including each transition. The typed marker
-has its own digest check. The surface journal must show three presses of
+and release and Ctrl+F7 chord, including each transition, as the last keys
+there. They follow the typed marker, since Waldo refuses text behind a key that
+shows nothing. The marker has its own digest check. The surface journal must show three presses of
 the primary button from the input Act, each released before the next. The
 first must land where the relative pointer move ends, and a move past the
 middle of the pointer path must follow the last release. The
