@@ -97,8 +97,9 @@ path. In applying the rules `SKILL.md` gives:
   `XDG_RUNTIME_DIR` to a directory of the desktop's own, where the program
   finds none of the sockets the operator's session keeps in its own, and
   removes `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME` and
-  `XDG_STATE_HOME`. It also sets and removes a few that decide how a program
-  draws. Every other variable your shell exports reaches the program
+  `XDG_STATE_HOME`, and Chrome's `CHROME_CONFIG_HOME` and
+  `CHROME_USER_DATA_DIR`. It also sets and removes a few that decide how a
+  program draws. Every other variable your shell exports reaches the program
   unchanged. One naming the application's own profile or
   configuration therefore points it at the operator's. Where the task needs
   the operator's settings or logins, that, or an option on its command line,

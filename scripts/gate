@@ -395,6 +395,14 @@ missing_chromium() {
     printf 'no Chromium browser on PATH'
 }
 
+missing_chromium_or_electron() {
+    local missing
+    missing=$(missing_chromium)
+    if [[ -n "$missing" ]] && ! compgen -c electron | grep -Eqx 'electron[0-9]*'; then
+        printf '%s, nor Electron' "$missing"
+    fi
+}
+
 # Print what is missing. A failed probe is a gate error.
 private_desktop_manager_prerequisites() {
     local names missing tries deadline=$((SECONDS + 10))
@@ -658,9 +666,10 @@ test_private_desktops() {
         "$gtk_runtime" -p waldo-clipboard --lib
     test_with_prerequisites failed_start_removes_its_runtime_directory \
         "$runtime" -p waldo-private-desktop --test nested
+    local browsers="${runtime:-$(missing_chromium_or_electron)}"
     test_with_prerequisites browsers_show_their_page_by_their_plain_command_with_nothing_over_it \
-        "${runtime:-$(missing_chromium)}" -p waldo-private-desktop --test nested
-    if [[ -z "$not_reached" && ! -e /proc/driver/nvidia/version ]]; then
+        "$browsers" -p waldo-private-desktop --test nested
+    if [[ -z "$not_reached" && -z "$browsers" && ! -e /proc/driver/nvidia/version ]]; then
         printf '%s\n' "In part: browsers_show_their_page_by_their_plain_command_with_nothing_over_it (without an NVIDIA card it cannot show a browser dying for drawing with the card)" \
             >>"$test_omissions"
     fi
