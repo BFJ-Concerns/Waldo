@@ -13,6 +13,8 @@ use super::{
 };
 
 pub(crate) const UNREADABLE: &str = "the focused field could not be read";
+pub(crate) const MASKED: &str =
+    "the focused field is a password field, which does not give its text";
 
 /// Where text entered into the focused field goes, and what the field held
 /// there, read while it had focus.
@@ -28,6 +30,11 @@ pub(crate) struct FieldPlace {
     /// The field's whole text, or why it could not be read: a password
     /// field, or one longer than an observation shows.
     pub text: Result<String, &'static str>,
+    /// Whether the place may be inside something embedded in the field's
+    /// text, as a paragraph, a list or a link is in rich text. The field's
+    /// own offsets reach no further than the whole of it, so an edit made at
+    /// them would replace it.
+    pub embedded: bool,
 }
 
 impl FieldPlace {
@@ -76,11 +83,23 @@ pub(crate) async fn read_place(
     let characters: i32 = text.get_property("CharacterCount").await.map_err(unread)?;
     let password = role == Role::PasswordText;
     let value = if password {
-        Err("the focused field is a password field, which does not give its text")
+        Err(MASKED)
     } else {
         read_whole_text(&text, characters).await
     };
     let place = read_offsets(&text, characters).await;
+    let embedded = match (&place, &value) {
+        _ if password => false,
+        (Ok((start, end)), Ok(value)) => value
+            .chars()
+            .take(after_place(*end, characters) as usize)
+            .skip(*start as usize)
+            .any(|character| character == EMBEDDED),
+        (Ok((start, end)), Err(_)) => read_range(&text, *start, after_place(*end, characters))
+            .await
+            .map_or(true, |beside| beside.contains(EMBEDDED)),
+        (Err(_), _) => false,
+    };
     require_focus(connection, element).await?;
     let (start, end) = place?;
     Ok(FieldPlace {
@@ -89,7 +108,17 @@ pub(crate) async fn read_place(
         characters,
         password,
         text: value,
+        embedded,
     })
+}
+
+/// What a field's text holds in the place of each thing embedded in it.
+const EMBEDDED: char = '\u{fffc}';
+
+/// The offset past the character that follows a place ending at `end`, which
+/// is where a caret inside something embedded is said to be.
+fn after_place(end: i32, characters: i32) -> i32 {
+    end.saturating_add(1).min(characters)
 }
 
 async fn require_focus(
@@ -112,7 +141,10 @@ fn unread(_: zbus::Error) -> PlaceUnread {
     PlaceUnread::NoPlace(UNREADABLE)
 }
 
-async fn read_offsets(text: &Proxy<'_>, characters: i32) -> Result<(i32, i32), PlaceUnread> {
+pub(crate) async fn read_offsets(
+    text: &Proxy<'_>,
+    characters: i32,
+) -> Result<(i32, i32), PlaceUnread> {
     let (start, end) = match text
         .call::<_, _, i32>("GetNSelections", &())
         .await
@@ -223,7 +255,7 @@ pub(crate) async fn holds_at(
         return Ok(false);
     }
     let end = start + text.chars().count() as i32;
-    Ok(read_range(field, start, end).await? == text)
+    Ok(read_as_it_is(field, start, end).await? == text)
 }
 
 /// The characters from `start` to `end` of a Text proxy.
@@ -232,15 +264,25 @@ pub(crate) async fn read_range(
     start: i32,
     end: i32,
 ) -> Result<String, &'static str> {
-    let text: String = proxy
-        .call("GetText", &(start, end))
-        .await
-        .map_err(|_| UNREADABLE)?;
+    let text = read_as_it_is(proxy, start, end).await?;
     if i32::try_from(text.chars().count()) == Ok(end - start) {
         Ok(text)
     } else {
         Err(UNREADABLE)
     }
+}
+
+/// What a Text proxy holds from `start` to `end`, which is less where the
+/// field has come to hold fewer characters than when it was last asked.
+pub(crate) async fn read_as_it_is(
+    proxy: &Proxy<'_>,
+    start: i32,
+    end: i32,
+) -> Result<String, &'static str> {
+    proxy
+        .call("GetText", &(start, end))
+        .await
+        .map_err(|_| UNREADABLE)
 }
 
 /// The value `before` takes when `insertion` replaces its characters from

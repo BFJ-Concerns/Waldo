@@ -2,9 +2,10 @@
 //! makes, at the caret or in place of the selection, read back where the
 //! field gives its text.
 
-use std::time::Duration;
+use std::{task::Poll, time::Duration};
 
 use atspi_common::{Interface, InterfaceSet};
+use futures_lite::future;
 use zbus::{Connection, Proxy};
 
 use waldo_action::{ActionExecution, ActionExecutionFailure};
@@ -13,18 +14,22 @@ use waldo_protocol::{ActionRoute, ElementHandle, ErrorCode, ProtocolError};
 
 use super::{
     ACCESSIBLE, AccessibilityBackend, EDITABLE_TEXT, ObservedElement, TEXT,
+    bus::{self, CALL_LIMIT, Unfinished},
     focused_field::{
-        FieldPlace, PlaceUnread, edited_value, holds_at, read_place, read_range, text_proxy,
+        FieldPlace, MASKED, PlaceUnread, UNREADABLE, edited_value, holds_at, read_as_it_is,
+        read_offsets, read_place, text_proxy,
     },
     stale_target,
 };
 
 /// How long the field may take to answer the reads that place the entry.
 const PLACE_TIMEOUT: Duration = Duration::from_millis(500);
-/// How long the edit may take to be dispatched.
-const DISPATCH_TIMEOUT: Duration = Duration::from_secs(1);
-/// How long the field may take to show the entered text.
-const READBACK_DEADLINE: Duration = Duration::from_secs(1);
+/// How long the field may take to show the entered text, with the caret after
+/// it: as long as an application is given to answer one call.
+const READBACK_DEADLINE: Duration = CALL_LIMIT;
+const READBACK_POLL: Duration = Duration::from_millis(20);
+/// How often a Stop is looked for while the application has yet to answer.
+const CANCELLATION_POLL: Duration = Duration::from_millis(20);
 
 /// Refuses text the semantic route cannot enter exactly. Toolkits disagree
 /// on whether AT-SPI InsertText's length counts bytes, UTF-16 units or
@@ -79,28 +84,39 @@ impl AccessibilityBackend {
             || async {
                 read_place(&connection, &element)
                     .await
+                    .and_then(|place| match place.embedded {
+                        true => Err(PlaceUnread::NoPlace(EMBEDDED_PLACE)),
+                        false => Ok(place),
+                    })
                     .map_err(|unread| ActionExecutionFailure::not_executed(refusal(unread)))
             },
         )
         .await?;
-        tokio::time::timeout(
-            DISPATCH_TIMEOUT,
-            dispatch(&connection, &element, editable, &place, text),
-        )
-        .await
-        .unwrap_or_else(|_| {
-            Err(indeterminate(
-                "the field did not answer the text entry in time",
-            ))
-        })?;
-        match tokio::time::timeout(
+        dispatch(&editable, &place, text, cancellation).await?;
+        // A Stop gives up the wait, and with it a caret not yet moved.
+        let shown = tokio::time::timeout(
             READBACK_DEADLINE,
-            read_back(&connection, &element, &place, text),
+            unless_stopped(
+                async { Ok(read_back(&connection, &element, &place, text).await) },
+                cancellation,
+            ),
         )
-        .await
-        {
-            Ok(Ok(())) => Ok(ActionRoute::Accessibility.into()),
-            Ok(Err(reason)) => Err(indeterminate(&format!(
+        .await;
+        match shown {
+            Ok(Err(_)) => Err(ActionExecutionFailure::indeterminate(
+                ActionRoute::Accessibility,
+                ProtocolError::cancelled(
+                    "the text was entered, but the action batch was cancelled before the field was seen to show it, with the caret after it",
+                ),
+            )),
+            // Its length, all that a password field shows, is no sign of what
+            // was entered.
+            _ if place.password => Err(indeterminate(&format!(
+                "the text was entered but could not be read back: {}",
+                MASKED
+            ))),
+            Ok(Ok(Ok(()))) => Ok(ActionRoute::Accessibility.into()),
+            Ok(Ok(Err(reason))) => Err(indeterminate(&format!(
                 "the text was entered but could not be read back: {reason}"
             ))),
             Err(_) => Err(indeterminate(
@@ -109,6 +125,8 @@ impl AccessibilityBackend {
         }
     }
 }
+
+const EMBEDDED_PLACE: &str = "the caret or the selection may be inside something embedded in the field's text, as a paragraph or a link is, where the accessibility route would replace the whole of it";
 
 async fn prepare_edit<T, P>(
     preparing: impl Future<Output = Result<T, ActionExecutionFailure>>,
@@ -192,40 +210,61 @@ async fn editable_proxy<'a>(
         .ok_or_else(unsupported)
 }
 
-/// A replacement deletes the selection before inserting. If insertion
-/// fails after deletion, the field may have been left without the selection.
+/// Sends the edit. A replacement deletes the selection before inserting. If
+/// insertion fails after deletion, the field may have been left without the
+/// selection. Each call has as long to be answered as any other on the bus,
+/// and a Stop gives it up.
 async fn dispatch(
-    connection: &Connection,
-    element: &ObservedElement,
-    editable: Proxy<'_>,
+    editable: &Proxy<'_>,
     place: &FieldPlace,
     text: &str,
+    cancellation: &ExecutionToken,
 ) -> Result<(), ActionExecutionFailure> {
     let length =
         i32::try_from(text.len()).map_err(|_| ActionExecutionFailure::not_executed(too_long()))?;
     let mut changed = false;
     if place.start < place.end {
+        let selection = (place.start, place.end);
+        let deletion = editable.call("DeleteText", &selection);
         step(
             &mut changed,
             "DeleteText",
-            editable.call("DeleteText", &(place.start, place.end)).await,
+            unless_stopped(deletion, cancellation).await,
         )?;
     }
+    let entry = (place.start, text, length);
+    let insertion = editable.call("InsertText", &entry);
     step(
         &mut changed,
         "InsertText",
-        editable
-            .call("InsertText", &(place.start, text, length))
-            .await,
-    )?;
-    // Toolkits differ on whether an insertion moves the caret; the keyboard
-    // and a paste leave it after the text, so the next entry follows it.
-    if let Some(caret) = text_proxy(connection, &element.key, TEXT).await {
-        let after = place.start + text.chars().count() as i32;
-        // The readback confirms where the caret ended, whatever this answers.
-        let _: Result<bool, _> = caret.call("SetCaretOffset", &(after,)).await;
+        unless_stopped(insertion, cancellation).await,
+    )
+}
+
+/// What `call` answers, or that it was given up once the batch was stopped.
+/// The Stop is looked for first, so that a call of several steps takes none
+/// once it has been seen.
+async fn unless_stopped<T>(
+    call: impl Future<Output = zbus::Result<T>>,
+    cancellation: &ExecutionToken,
+) -> zbus::Result<T> {
+    if cancellation.is_cancelled() {
+        return Err(bus::abandoned(false));
     }
-    Ok(())
+    let mut call = std::pin::pin!(call);
+    let mut stopped = std::pin::pin!(async {
+        while !cancellation.is_cancelled() {
+            tokio::time::sleep(CANCELLATION_POLL).await;
+        }
+    });
+    future::poll_fn(|context| {
+        // Each time the call can go on, and not only as the poll comes round.
+        if cancellation.is_cancelled() || stopped.as_mut().poll(context).is_ready() {
+            return Poll::Ready(Err(bus::abandoned(true)));
+        }
+        call.as_mut().poll(context)
+    })
+    .await
 }
 
 /// One call of an edit: a field that refuses the first leaves itself as it
@@ -235,68 +274,124 @@ fn step(
     method: &str,
     call: Result<bool, zbus::Error>,
 ) -> Result<(), ActionExecutionFailure> {
-    match call {
+    let after = if *changed {
+        " after its selection was deleted"
+    } else {
+        ""
+    };
+    let error = match call {
         Ok(true) => {
             *changed = true;
-            Ok(())
+            return Ok(());
         }
-        Ok(false) if !*changed => Err(ActionExecutionFailure::not_executed(
-            ProtocolError::unsupported_capability(format!(
-                "the focused field refused AT-SPI {method}"
-            )),
+        Ok(false) if !*changed => {
+            return Err(ActionExecutionFailure::not_executed(
+                ProtocolError::unsupported_capability(format!(
+                    "the focused field refused AT-SPI {method}"
+                )),
+            ));
+        }
+        Ok(false) => {
+            return Err(indeterminate(&format!(
+                "the focused field refused AT-SPI {method}{after}"
+            )));
+        }
+        Err(error) => error,
+    };
+    Err(match bus::unfinished(&error) {
+        Some(Unfinished::Abandoned { sent }) => {
+            let stopped = ProtocolError::cancelled(format!(
+                "the action batch was cancelled before the field answered AT-SPI {method}{after}"
+            ));
+            if sent || *changed {
+                ActionExecutionFailure::indeterminate(ActionRoute::Accessibility, stopped)
+            } else {
+                ActionExecutionFailure::not_executed(stopped)
+            }
+        }
+        Some(Unfinished::Unanswered) => indeterminate(&format!(
+            "the field did not answer AT-SPI {method} in time{after}"
         )),
-        Ok(false) => Err(indeterminate(&format!(
-            "the focused field refused AT-SPI {method} after its selection was deleted"
-        ))),
-        Err(error) if *changed => Err(indeterminate(&format!(
-            "AT-SPI {method} failed after the selection was deleted: {error}"
-        ))),
-        Err(error) => Err(indeterminate(&format!("AT-SPI {method} failed: {error}"))),
-    }
+        None => indeterminate(&format!("AT-SPI {method} failed{after}: {error}")),
+    })
 }
 
 fn too_long() -> ProtocolError {
     ProtocolError::invalid_request("the text is too long for AT-SPI to enter")
 }
 
-/// Waits until the field holds what the edit leaves; otherwise says why it
-/// cannot be read.
+/// Waits until the field holds what the edit leaves, with the caret after
+/// the text, where the next entry goes; otherwise says why it cannot be read.
+///
+/// Toolkits differ on whether an insertion moves the caret, so a caret that
+/// is elsewhere once the field shows the text is moved. It is not asked to
+/// move before: Firefox answers an insertion before it has made it, takes the
+/// caret along itself, and puts it at the start of the field when asked for a
+/// place that its elements do not hold yet.
 async fn read_back(
     connection: &Connection,
     element: &ObservedElement,
     place: &FieldPlace,
     text: &str,
 ) -> Result<(), &'static str> {
-    if place.password
-        && let Err(reason) = place.text
-    {
-        return Err(reason);
-    }
     let field = text_proxy(connection, &element.key, TEXT)
         .await
-        .ok_or(super::focused_field::UNREADABLE)?;
-    let inserted = text.chars().count() as i32;
-    let expected_count = place.characters - (place.end - place.start) + inserted;
+        .ok_or(UNREADABLE)?;
+    let after = place.start + text.chars().count() as i32;
+    let mut moved = false;
     loop {
-        if holds_edit(&field, place, text, inserted, expected_count).await? {
-            return Ok(());
+        if holds_edit(&field, place, text).await? {
+            // The field may have come to hold less since it was last asked,
+            // so the place is not held to its length.
+            let shown = read_offsets(&field, i32::MAX)
+                .await
+                .map_err(|_| "the field's caret could not be read")?;
+            if shown == (after, after) {
+                return Ok(());
+            }
+            // Text equal to the selection it replaces leaves the field as it
+            // was but for the selection. While that stands, the edit has yet
+            // to be made.
+            let replaced = place.start == place.end || shown != (place.start, place.end);
+            if replaced && !moved {
+                // The caret is read again, whatever this answers.
+                moved = field
+                    .call("SetCaretOffset", &(after,))
+                    .await
+                    .unwrap_or(false);
+            }
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(READBACK_POLL).await;
     }
 }
 
 /// Whether the field now holds the edit: the whole value where it was read
 /// whole, otherwise the text at its place and a length that says nothing
-/// else was removed or added; and the caret after the text, where the next
-/// entry goes.
+/// else was removed or added, and for a password that length alone.
 async fn holds_edit(
     field: &Proxy<'_>,
     place: &FieldPlace,
     text: &str,
-    inserted: i32,
-    expected_count: i32,
 ) -> Result<bool, &'static str> {
-    if !holds_at(field, place.start, text, expected_count).await? {
+    let characters = place
+        .characters_after(text.chars().count())
+        .ok_or("the field would hold more text than it can say")?;
+    if place.password {
+        let count: i32 = field
+            .get_property("CharacterCount")
+            .await
+            .map_err(|_| UNREADABLE)?;
+        return Ok(count == characters);
+    }
+    // Rich text that was emptied holds a line break, which the first text
+    // entered can take the place of.
+    if place.text.as_deref() == Ok("\n")
+        && text != "\n"
+        && holds_at(field, 0, text, characters - 1).await?
+    {
+        return Ok(true);
+    }
+    if !holds_at(field, place.start, text, characters).await? {
         return Ok(false);
     }
     let whole = place
@@ -304,15 +399,10 @@ async fn holds_edit(
         .as_deref()
         .ok()
         .and_then(|before| edited_value(before, place.start, place.end, text).ok());
-    let rest_held = match whole {
-        Some(whole) => read_range(field, 0, expected_count).await? == whole,
+    Ok(match whole {
+        Some(whole) => read_as_it_is(field, 0, characters).await? == whole,
         None => true,
-    };
-    let caret: i32 = field
-        .get_property("CaretOffset")
-        .await
-        .map_err(|_| "the field's caret could not be read")?;
-    Ok(rest_held && caret == place.start + inserted)
+    })
 }
 
 #[cfg(test)]

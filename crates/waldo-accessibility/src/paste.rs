@@ -200,6 +200,7 @@ mod tests {
             characters: text.chars().count() as i32,
             password: false,
             text: Ok(text.to_owned()),
+            embedded: false,
         }
     }
 

@@ -32,9 +32,8 @@ break. Where you mean the key, send it as a `key_chord` of its own.
   `{"type":"accessibility","element":"element-9","operation":{"type":"set_text","text":"Waldo"}}`.
 - **Without one**, select what is to go and send the text over the
   selection. The application's select-all chord, in most fields
-  `{"type":"key_chord","keys":["ctrl","a"]}`, selects a whole field. Leave
-  it out where the field is empty, as *Text after other input in its batch*
-  explains.
+  `{"type":"key_chord","keys":["ctrl","a"]}`, selects a whole field. In
+  an empty field it changes nothing, and the text can follow it all the same.
 
 `set_text` is receipted on what the field then holds. Once the application
 has accepted the text, Waldo reads the field for up to a second, and
@@ -73,8 +72,8 @@ One batch can fill in a form: click the first field, text, `tab`, text,
 text or an accessibility action is held until the window shows that it
 handled that input: the focus moved to another element, or the focused
 element's length, caret or selection changed, or the input was a primary click
-in the field that already had the focus, or `ctrl+l` in a browser whose
-address bar had it. It is then typed or pasted
+in the field that already had the focus, or `ctrl+a` in a text field, or
+`ctrl+l` in a browser whose address bar had it. It is then typed or pasted
 behind the input, and so goes where the input led. Pointer movements,
 scrolls, releases and modifier keys pressed alone are not waited for, nor
 are the accessibility operations `focus` and `set_text`, which their own
@@ -99,9 +98,9 @@ ran: send only the text and what was to follow it.
 
 Two kinds of input need planning for:
 
-- **Input that changes nothing** has the text after it refused, as `ctrl+a`
-  does in an empty field and, in some windows, a click in an empty field
-  that already has the focus. Leave it out. Where you cannot, or where the
+- **Input that changes nothing** has the text after it refused, as a click
+  in an empty field that already has the focus does in some windows. Leave it
+  out. Where you cannot, or where the
   text is for something other than a text field, such as a canvas, put a
   wait for the focus of the element the text is for between the input and
   the text:
@@ -127,7 +126,8 @@ that route could check:
   interface and leaves the caret after it. It then reads the field, and
   `executed` means Waldo found the text there, in its place. It is
   unavailable after other input in the batch, where no element has focus,
-  where the focused element is not an editable text field, and in a window
+  where the focused element is not an editable text field, where the caret may
+  be inside a paragraph, a list or a link of rich text, and in a window
   with no accessibility tree, as a terminal or a canvas usually is. It
   takes ASCII text only. Text holding any other character, an
   accented letter, a curly quote or an emoji among them, it refuses with `unsupported_capability` in every field, before it
@@ -306,8 +306,9 @@ say what happened:
   arrived, and the message does not say how many.
 - **`accessibility`**: this is the receipt for every entry into a password
   field, which shows no text to read, for a field that did not show the text
-  within a second, and for one that did not answer the entry within a second,
-  which may not have taken it. An entry that was to replace a selection can
+  within two seconds, and for one that did not answer the entry within two
+  seconds, which may not have taken it. It is also the receipt, with
+  `cancelled`, where the batch was stopped before the field showed the text. An entry that was to replace a selection can
   have removed the selection and not entered the text, and the message says
   so.
 - **`clipboard_paste`**: `references/clipboard-paste.md` says what each cause

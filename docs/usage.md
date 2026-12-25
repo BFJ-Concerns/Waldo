@@ -725,18 +725,16 @@ application, such as keyboard events already queued, a pointer path under
 way or an accessibility call already sent. The actions after it are
 `not_executed`. A Stop that arrives between two actions interrupts
 neither: the rest are `not_executed`, and no receipt is `failed` or
-`indeterminate` on its account. Four cases differ:
+`indeterminate` on its account. Text the accessibility route has sent counts
+as sent until the field shows it, so a Stop before then leaves its receipt
+`indeterminate` with `cancelled`, the text perhaps in the field and the caret
+perhaps not after it. Three cases differ:
 
 - A `set_text` the application has accepted, stopped while Waldo reads
   the field back, is `indeterminate`: with `cancelled` where the Stop came
   during a read or in the pause before the next, and with
   `verification_failed` where Waldo first saw the Stop just after a read that
   did not show the text.
-- Text the accessibility route has already sent finishes without looking
-  at the Stop, within about two seconds. Its receipt is `executed` where
-  the field shows the text, `failed` with `unsupported_capability` where
-  the field refused the edit before changing anything, and otherwise
-  `indeterminate` with `verification_failed`.
 - A paste whose text is already on offer is `indeterminate` whether or not
   its chord was sent, as
   [When text entry refuses](#when-text-entry-refuses) describes.
@@ -945,11 +943,8 @@ A Stop does not wait for the application. It gives up a call that is still
 unanswered and releases the lease, and the batch it interrupted returns
 `stop_reason` `cancelled`. An accessibility action it interrupted is
 `failed` where its request to act had not been sent and `indeterminate`
-where it had, with the code `cancelled` in both. Text the accessibility
-route has already sent is the exception: the edit waits up to a second for
-the application to take it, and the read-back up to a second more, without
-looking at the Stop, so an application that does not answer leaves the
-receipt `indeterminate` with `verification_failed`. [A batch a Stop
+where it had, with the code `cancelled` in both, and so is text the
+accessibility route was entering. [A batch a Stop
 interrupts](#a-batch-a-stop-interrupts) gives the other receipts. Waldo
 does not end the application.
 
@@ -1002,10 +997,13 @@ focus, where a paste or the accessibility route would insert the characters.
 The accessibility route sets that edit through the field's editable-text
 interface and leaves the caret after the text, as a paste or typing would; it
 enters ASCII text only, since toolkits count the length of other text
-differently, and is unavailable for text holding any other character. It reads
+differently, and is unavailable for text holding any other character. In rich
+text it is unavailable where the caret may be inside a paragraph, a list or a
+link, since the field's interface would replace the whole of it. It reads
 the field back and receipts the entry `indeterminate` when it cannot: in a
 password field, when the field does not show the text before the deadline, or
-when it does not answer the edit within a second and so may not have taken it.
+when it does not answer the edit within two seconds and so may not have taken
+it. It is given two seconds to show the text, too.
 Setting a whole field is the accessibility action's `set_text` operation
 instead. It too reads the field back, and receipts the operation
 `indeterminate` where the field gives no text to read, or does not hold the
@@ -1026,7 +1024,7 @@ movement, scrolling, releases and modifier keys on their own are not waited
 for. An accessibility action that sets the focus or a field's text is confirmed
 by its own receipt.
 
-Some input can leave everything as it was, and there are two kinds that text
+Some input can leave everything as it was, and there are three kinds that text
 may follow with nothing shown, at once where the field is empty and after half
 a second where it holds text.
 
@@ -1037,7 +1035,16 @@ field is under the click, which it cannot in a tiled window smaller than its
 output. Any other click with nothing to show has the text after it refused, as
 it may open a menu or another window.
 
-The second is `ctrl+l` or `alt+d` in Chromium or Firefox while the address bar,
+The second is `ctrl+a` in a text field, which selects what the field holds and
+leaves the focus where it is. It changes nothing in an empty field, or in one
+that Tab has just selected whole, and text follows at once in both. After a
+click, the selection it makes also shows that the click left the focus in the
+field, so clicking a field that holds text, `ctrl+a` and the new text replace
+what it holds in any window. Where no selection is seen to be made, as in an
+empty field or one that was selected whole already, the click has to be one
+that text may follow by itself.
+
+The third is `ctrl+l` or `alt+d` in Chromium or Firefox while the address bar,
 or another text field of the browser's own, already has the focus, as the
 address bar has in a new window. `ctrl+t` counts too where that field is empty.
 So `ctrl+l`, an address and Return in one batch open a page from wherever the
@@ -1047,10 +1054,11 @@ The text is refused, and nothing of it entered, where:
 
 - **the window shows nothing in time**, or the focus ends on something that
   takes no text, or on nothing: `wait_failed`. The input may still be about to
-  move the focus. It may also have had nothing to change, as `ctrl+a` has in an
-  empty field. The time is two seconds. Behind typed text it is half a second
-  more for each character, for up to 60 of them, so a page that takes longer
-  than that over a key has the text after it refused;
+  move the focus. It may also have had nothing to change, as a click has in
+  an empty field that already had the focus. The time is two seconds. Behind
+  typed text it is half a second more for each character, for up to 60 of
+  them, so a page that takes longer than that over a key has the text after it
+  refused;
 - **a browser does not show where its focus was** before the input: also
   `wait_failed`. Its page may still be loading, or two of its windows may have
   the same title and size, which leaves Waldo unable to tell them apart. An
