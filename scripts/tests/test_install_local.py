@@ -362,7 +362,8 @@ class InstallerTests(unittest.TestCase):
         self.root = Path(self.directory.name)
         self.env = {key: value for key, value in os.environ.items()
                     if not key.startswith("WALDO_") and key not in
-                    ("CARGO_HOME", "CARGO_INSTALL_ROOT", "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME")}
+                    ("CARGO_HOME", "CARGO_INSTALL_ROOT", "CLAUDE_CONFIG_DIR", "CODEX_HOME",
+                     "DBUS_SESSION_BUS_ADDRESS", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME")}
         self.env.update(HOME=str(self.root / "home"),
                         XDG_RUNTIME_DIR=str(self.root / "runtime"),
                         TMPDIR=str(self.root))
