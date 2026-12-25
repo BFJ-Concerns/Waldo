@@ -183,6 +183,9 @@ elif args[:2] == ["plugin", "list"]:
 elif args == ["plugin", "uninstall", "waldo"]:
     shutil.rmtree(installed)
 elif args[0] == "-p":
+    if probe == "claude-fails-agy-waits":
+        (pathlib.Path(os.environ["ENTRY"]) / "turn").write_text(str(os.getpid()))
+        os.execlp("sleep", "sleep", "50")
     def value(flag):
         return args[args.index(flag) + 1] if flag in args[:-1] else None
     settings = json.loads(value("--settings") or "{}").get("permissions", {})
@@ -405,8 +408,8 @@ class InstallerTests(unittest.TestCase):
         session check is given stand-in paths and the cases run without one.
         Only the named agents' commands are on PATH; FAIL_PROBE names a
         probe to fail, an agent's own included. A setting of None is taken
-        out of the environment. With interrupt, Ctrl+C is pressed once Claude
-        Code's turn has begun, where the probe claude-waits has it stay.
+        out of the environment. With interrupt, Ctrl+C is pressed once the
+        step that a probe such as claude-waits has stay there has begun.
         """
         root = self.root / "entry"
         if root.exists():
@@ -522,15 +525,17 @@ class InstallerTests(unittest.TestCase):
                      'case "$command" in\n'
                      '  "install --list") for package in "${!program[@]}"; do\n'
                      '    if [[ -f "$root/listed-$package" ]]; then printf "%s v0.1.0 (/checkout):\\n    %s\\n" "$package" "${program[$package]}"; fi; done; exit;;\n'
-                     '  uninstall*) [[ "$FAIL_PROBE" != cargo-uninstall ]] || exit 1; for package in "${arguments[@]}"; do\n'
+                     '  uninstall*) if [[ "$FAIL_PROBE" == removal-waits ]]; then echo "$$" > "$ENTRY/turn"; exec sleep 50; fi\n'
+                     '    [[ "$FAIL_PROBE" != cargo-uninstall ]] || exit 1; for package in "${arguments[@]}"; do\n'
                      '    if [[ -v program[$package] ]]; then rm "$root/listed-$package" "$root/bin/${program[$package]}" || exit 1; fi; done; exit;;\n'
                      'esac\n'
+                     'if [[ "$FAIL_PROBE" == build-waits ]]; then echo "$$" > "$ENTRY/turn"; exec sleep 50; fi\n'
                      'printf "cargo\\n" >> "$ENTRY/builds"\nprintf "%s" "$WALDO_SOURCE_REVISION" > "$ENTRY/revision-$package"\n'
                      'install -d "$root/bin"\ninstall -m 0755 "$ENTRY/daemon" "$root/bin/waldod"\n'
                      'install -m 0755 "$ENTRY/query" "$root/bin/waldo"\n'
                      'install -m 0755 "$ENTRY/mcp" "$root/bin/waldo-mcp"\n: > "$root/listed-$package"\n',
             "claude": '#!/bin/bash\necho "claude $1" >> "$ENTRY/calls"\n'
-                      'if [[ "$1" == --version ]]; then [[ "$FAIL_PROBE" != claude ]] || exit 41; echo fixture-version; exit; fi\n'
+                      'if [[ "$1" == --version ]]; then [[ "$FAIL_PROBE" != claude && "$FAIL_PROBE" != claude-fails-* ]] || exit 41; echo fixture-version; exit; fi\n'
                       'if [[ "$1" == plugin ]]; then exec python3 "$ENTRY/claude_plugin.py" "$@"; fi\n'
                       '[[ "$FAIL_PROBE" != claude-turn ]] || exit 1\n'
                       'if [[ "$FAIL_PROBE" == claude-waits ]]; then echo "$$" > "$ENTRY/turn"; exec sleep 50; fi\n'
@@ -608,11 +613,11 @@ class InstallerTests(unittest.TestCase):
         profile = json.loads(profile_file.read_text())
         return result, profile, install_root
 
-    def interrupted(self, command, begun):
+    def interrupted(self, command, begun, env=None):
         """Run a command and press Ctrl+C once a file is there: the terminal
         signals every process of the foreground group."""
         running = subprocess.Popen(
-            command, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.invocation, start_new_session=True,
+            command, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env or self.invocation, start_new_session=True,
             # Bash cannot trap a signal that was ignored where it started.
             preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
         try:
@@ -1078,14 +1083,18 @@ class InstallerTests(unittest.TestCase):
                                         XDG_CONFIG_HOME=str(config_home))
         self.assertEqual(Path(service), config_home / "systemd/user/waldod.service")
 
-    def uninstall(self, *arguments, commands=(), **environment):
+    def uninstall(self, *arguments, commands=(), interrupt=False, **environment):
         """Remove what rehearsal_entry installed, from a shell with none of
-        the settings it was installed with but the rehearsal's own."""
+        the settings it was installed with but the rehearsal's own. With
+        interrupt, Ctrl+C is pressed where the probe removal-waits stays."""
         given = {name: value for name, value in self.invocation.items()
                  if not name.startswith("WALDO_") or name == "WALDO_INSTALL_ROOT"}
         given.pop("XDG_CONFIG_HOME", None)
         for name in commands:
             (self.root / "entry/commands" / name).unlink()
+        if interrupt:
+            return self.interrupted([BASH, str(REPO / "uninstall-local"), *arguments],
+                                    self.root / "entry/turn", given | environment)
         return subprocess.run([BASH, str(REPO / "uninstall-local"), *arguments], text=True,
                               capture_output=True, timeout=60, env=given | environment)
 
@@ -1332,6 +1341,8 @@ class InstallerTests(unittest.TestCase):
 
                 removed = self.uninstall()
                 self.assertEqual(removed.returncode, 0, removed.stderr)
+                # Nothing it removed is also said to be left.
+                self.assertNotIn("this installation's", removed.stdout)
                 (usual / ".crates.toml").unlink(missing_ok=True)
                 # Nothing shows who made the directories of an old installation.
                 left = {name for name, content in self.files().items()
@@ -1380,6 +1391,161 @@ class InstallerTests(unittest.TestCase):
         for gone in ("cargo/bin/waldo", "cargo/share", "home/.agents", "home/.local", "home/.config", "state"):
             self.assertFalse((install_root / gone).exists(), gone)
         self.assertEqual(list((install_root / "home/.gemini/config/plugins").iterdir()), [])
+
+    def test_a_directory_without_waldo_leaves_the_persons_own_as_it_was(self):
+        usual, empty = Path(self.env["HOME"]) / ".cargo", self.root / "empty"
+        for recorded in (True, False):
+            with self.subTest(recorded=recorded):
+                result, _, _ = self.rehearsal_entry(agents=("claude", "codex", "agy"), canonical=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if not recorded:
+                    self.forget_record(usual)
+                before = self.files()
+
+                removed = self.uninstall(WALDO_CARGO_INSTALL_ROOT=str(empty))
+
+                self.assertEqual(removed.returncode, 1, removed.stdout)
+                self.assertIn(f"There is no Waldo in {empty}, so nothing was removed", removed.stderr)
+                self.assertIn(f"There is one in {usual}.", removed.stderr)
+                self.assertEqual(self.files(), before)
+                self.assertTrue((self.root / "entry/unit").exists())
+                self.assertNotIn("Removed", removed.stdout + removed.stderr)
+
+        # The command it names removes that one.
+        self.assertIn("\n  env -u WALDO_CARGO_INSTALL_ROOT ./uninstall-local\n", removed.stderr)
+        self.assertEqual(self.uninstall().returncode, 0)
+        (usual / ".crates.toml").unlink()
+        again = self.uninstall(WALDO_CARGO_INSTALL_ROOT=str(empty))
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertNotIn("There is one", again.stderr)
+
+    def test_an_unrecorded_waldo_whose_programs_have_gone_is_still_removed(self):
+        cargo, home = self.root / "custom binaries", Path(self.env["HOME"])
+        result, _, _ = self.rehearsal_entry(agents=("claude",), canonical=True, settings={
+            "WALDO_CARGO_INSTALL_ROOT": str(cargo)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # As a run leaves it that stopped once Cargo had removed the programs.
+        shutil.rmtree(cargo)
+        removed = self.uninstall(WALDO_CARGO_INSTALL_ROOT=str(cargo))
+        self.assertEqual(removed.returncode, 0, removed.stderr)
+        self.assertFalse((home / ".local/share/waldo/plugins/waldo").exists())
+
+    def test_removing_the_waldo_an_upgrade_moved_from_leaves_the_one_in_use(self):
+        home = Path(self.env["HOME"])
+        earlier, present = home / ".cargo", self.root / "new cargo"
+        unit = home / ".config/systemd/user/waldod.service"
+        settings = {"WALDO_PROFILE_FILE": str(home / "environment.json")}
+        agents = ("claude", "codex", "agy")
+        result, _, _ = self.rehearsal_entry(agents=agents, canonical=True, settings=settings)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result, _, _ = self.rehearsal_entry(agents=agents, canonical=True, managed_unit=unit,
+                                            settings=settings | {"WALDO_CARGO_INSTALL_ROOT": str(present)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        before = self.files()
+
+        removed = self.uninstall(WALDO_CARGO_INSTALL_ROOT=str(earlier))
+
+        self.assertEqual(removed.returncode, 0, removed.stderr)
+        after = self.files()
+        self.assertEqual({name for name in before.keys() - after.keys() if not name.startswith("home/.cargo")}, set())
+        self.assertEqual({name: before[name] for name in after}, after)
+        self.assertFalse((earlier / "bin/waldo").exists())
+        self.assertNotIn("service stopped", self.calls())
+        self.assertIn(f"Waldo's programs from {earlier / 'bin'}", removed.stdout)
+        self.assertIn("the plugin copy of another Waldo", removed.stdout)
+
+    def test_a_rehearsal_never_takes_the_programs_of_another_waldo_for_its_own(self):
+        usual = Path(self.env["HOME"]) / ".cargo"
+        result, _, _ = self.rehearsal_entry(canonical=True, settings={
+            "WALDO_PROFILE_FILE": str(Path(self.env["HOME"]) / "environment.json")})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for recorded in (True, False):
+            with self.subTest(recorded=recorded):
+                if not recorded:
+                    self.forget_record(usual)
+                before = self.files()
+                refused, profile, install_root = self.rehearsal_entry(
+                    settings={"WALDO_CARGO_INSTALL_ROOT": str(usual)})
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn(f"{usual} holds a Waldo that is not part of the rehearsal in {install_root}", refused.stderr)
+                self.assertIsNone(profile)
+                self.assertFalse((self.root / "entry/builds").exists())
+
+                result, _, install_root = self.rehearsal_entry()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                removed = self.uninstall(WALDO_CARGO_INSTALL_ROOT=str(usual))
+                self.assertEqual(removed.returncode, 1, removed.stdout)
+                self.assertIn(f"{usual} does not hold the programs of the rehearsal in {install_root}", removed.stderr)
+                self.assertIn(f"env -u WALDO_CARGO_INSTALL_ROOT WALDO_INSTALL_ROOT={install_root} ./uninstall-local",
+                              removed.stderr)
+                self.assertTrue((install_root / "cargo/bin/waldo").exists())
+                self.assertEqual({name: content for name, content in self.files().items() if "operator-codex" not in name},
+                                 {name: content for name, content in before.items() if "operator-codex" not in name})
+
+    def test_a_rehearsal_with_a_cargo_directory_of_its_own_is_repeated_and_removed(self):
+        cargo = self.root / "rehearsal binaries"
+        for _ in range(2):
+            result, _, _ = self.rehearsal_entry(settings={"WALDO_CARGO_INSTALL_ROOT": str(cargo)})
+            self.assertEqual(result.returncode, 0, result.stderr)
+        removed = self.uninstall(WALDO_CARGO_INSTALL_ROOT=str(cargo))
+        self.assertEqual(removed.returncode, 0, removed.stderr)
+        self.assertFalse(cargo.exists())
+
+    def test_an_interrupted_upgrade_leaves_waldo_with_the_socket_its_service_serves(self):
+        home = Path(self.env["HOME"])
+        record = home / ".cargo/share/waldo/installation.json"
+        unit = home / ".config/systemd/user/waldod.service"
+        old, new = str(self.root / "old/controller.sock"), str(self.root / "new/controller.sock")
+        for recorded in (True, False):
+            with self.subTest(recorded=recorded):
+                result, _, _ = self.rehearsal_entry(canonical=True, settings={"WALDO_SOCKET_PATH": old})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                served = json.loads(record.read_text())["environment"]
+                self.assertEqual(served["WALDO_SOCKET_PATH"], old)
+                if not recorded:
+                    self.forget_record(home / ".cargo")
+
+                result, _, _ = self.rehearsal_entry(failure="build-waits", canonical=True, managed_unit=unit,
+                                                    interrupt=True, settings={"WALDO_SOCKET_PATH": new})
+                self.assertEqual(result.returncode, 130, result.stderr)
+                self.assertIn(old, unit.read_text())
+                self.assertEqual(json.loads(record.read_text())["environment"], served)
+
+                # Run again as it says, it finishes the move it was given.
+                result, _, _ = self.rehearsal_entry(canonical=True, managed_unit=unit,
+                                                    settings={"WALDO_SOCKET_PATH": None})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"WALDO_SOCKET_PATH, from {old} to {new}", result.stdout)
+                self.assertIn(new, unit.read_text())
+                finished = json.loads(record.read_text())
+                self.assertEqual(finished["environment"], served | {"WALDO_SOCKET_PATH": new})
+                self.assertNotIn("next_environment", json.dumps(finished))
+
+    def test_an_interruption_after_a_failed_agent_still_says_what_to_correct(self):
+        result, profile, _ = self.rehearsal_entry(
+            failure="claude-fails-agy-waits", agents=("claude", "agy"), interrupt=True)
+        self.assertEqual(result.returncode, 130, result.stderr)
+        for said in (result.stderr, profile["installation"]["diagnostic"]):
+            self.assertNotIn("Nothing needs correcting", said)
+            self.assertIn("interrupted during Antigravity CLI plugin installation and proof", said)
+            self.assertIn("plugin installation and proof failed in Claude Code", said)
+            self.assertIn("could not obtain the Claude Code version", said)
+
+    def test_an_interrupted_removal_says_how_to_finish_it(self):
+        cargo = self.root / "custom binaries"
+        result, _, _ = self.rehearsal_entry(canonical=True, settings={"WALDO_CARGO_INSTALL_ROOT": str(cargo)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        stopped = self.uninstall(interrupt=True, FAIL_PROBE="removal-waits")
+
+        self.assertEqual(stopped.returncode, 130, stopped.stderr)
+        self.assertIn("Interrupted before all of Waldo was removed. Run this again to finish:\n", stopped.stderr)
+        self.assertIn("  - the waldod service\n", stopped.stderr)
+        again = shlex.split(next(line for line in stopped.stderr.splitlines() if line.endswith("./uninstall-local")))
+        self.assertEqual(again, [f"WALDO_CARGO_INSTALL_ROOT={cargo}", "./uninstall-local"])
+        finished = self.uninstall(WALDO_CARGO_INSTALL_ROOT=str(cargo))
+        self.assertEqual(finished.returncode, 0, finished.stderr)
+        self.assertFalse(cargo.exists())
 
     def test_an_agent_that_does_not_let_go_is_named_with_what_to_run(self):
         for commands, failure in ((("claude",), ""), ((), "claude-uninstall")):

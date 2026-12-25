@@ -115,7 +115,9 @@ for `waldo --version` to print. It is not yours to set.
 
 `./uninstall-local` finds an installation through the installer's record, and
 needs `WALDO_INSTALL_ROOT` only to remove a rehearsal. Where there is no record,
-it finds things as an [upgrade](installation.md#upgrading) does.
+it finds things as an [upgrade](installation.md#upgrading) does. With
+`WALDO_CARGO_INSTALL_ROOT` set, it looks in that directory alone, and removes
+nothing where that directory holds no Waldo or, for a rehearsal, another one.
 
 Rehearsals use `<install root>/home/.config` and default to a private socket
 beneath `WALDO_RUNTIME_DIR`.
@@ -123,7 +125,7 @@ beneath `WALDO_RUNTIME_DIR`.
 | Setting | Default | Effect |
 | --- | --- | --- |
 | `WALDO_INSTALL_ROOT` | unset | Names a disposable installation tree for a rehearsal install that leaves your installed service alone. In a rehearsal, the Cargo install root, plugin home, Codex marketplace manifest, service file, environment file and Codex home default beneath it; the other settings keep the defaults their rows give. |
-| `WALDO_CARGO_INSTALL_ROOT` | `${CARGO_INSTALL_ROOT:-${CARGO_HOME:-~/.cargo}}` | Cargo install root; binaries land in `<root>/bin`. Rehearsal default: `<install root>/cargo`. Relative paths are resolved from the invocation directory. |
+| `WALDO_CARGO_INSTALL_ROOT` | `${CARGO_INSTALL_ROOT:-${CARGO_HOME:-~/.cargo}}` | Cargo install root; binaries land in `<root>/bin`. Rehearsal default: `<install root>/cargo`. A rehearsal is refused where the directory holds a Waldo that is not part of it. Relative paths are resolved from the invocation directory. |
 | `WALDO_MARKETPLACE_NAME` | `waldo` | Name given to a marketplace manifest the installer creates. New and existing marketplace names must match `^[A-Za-z0-9_-]+$`. An existing manifest keeps its own name and owner, and the plugin is registered under that name. If Claude Code already uses the name at a different root, choose that root's plugin directory, or set a new plugin parent and unused marketplace name. |
 | `WALDO_MARKETPLACE_OWNER` | your login name | Owner name given to a marketplace manifest the installer creates. |
 | `WALDO_PLUGIN_HOME` | `${XDG_DATA_HOME:-~/.local/share}/waldo/plugins/waldo` | Where the plugin source is copied for the agents' marketplaces. Each install replaces the directory's contents, so it must be absent, empty or an earlier Waldo plugin copy, and outside the checkout. Its parent directory is the Claude Code marketplace, whose manifest `<parent>/.claude-plugin/marketplace.json` keeps any other plugins it lists. |

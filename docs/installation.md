@@ -65,7 +65,7 @@ metadata probe included, replaces the file with one that records the
 installation as unavailable and has the step that failed, and the reason where
 the installer knows it, in `installation.diagnostic`; that file holds
 no agent records. An interruption is recorded there as one, with nothing to
-correct. A refusal before building leaves the file as it was, as for
+correct unless an agent had failed before it. A refusal before building leaves the file as it was, as for
 an argument, a missing command, no Niri session, an unsuitable setting or an
 unreadable marketplace manifest.
 
@@ -143,6 +143,11 @@ If you do give a setting, it wins. The installer then says what moves, and from
 where to where. What was in the earlier place stays until you run
 `./uninstall-local`, which clears both.
 
+A runtime setting you change takes effect when the service restarts. If the
+installer stops before that, `waldo` goes on reaching the running service as
+before, and the next `./install-local` makes the change without being given it
+again. To drop the change, give the setting its earlier value.
+
 Only `WALDO_` settings move anything. Where your shell has another
 `XDG_CONFIG_HOME`, `CLAUDE_CONFIG_DIR` or `CODEX_HOME` than Waldo was installed
 with, the installer says so and stays with the first. To change over, run
@@ -192,7 +197,13 @@ If an agent's command is missing or fails, the rest is still removed. The
 uninstaller then names that agent, prints the command to run once it works, and
 exits with status 1. If the service cannot be stopped or Cargo cannot delete the
 programs, it stops there, and prints the command to run once you have put that
-right.
+right. If you interrupt it with Ctrl+C, it prints the command that finishes the
+removal.
+
+To remove one of several, set `WALDO_CARGO_INSTALL_ROOT` to the directory whose
+`bin` holds its programs. Any other Waldo stays as it is, with its plugin and
+its service. If there is no Waldo in that directory, nothing is removed, and the
+uninstaller says where it found one.
 
 An installation made before the installer kept a record is found as an
 [upgrade](#upgrading) finds it. A marketplace file and the directories stay
@@ -203,12 +214,14 @@ then, since nothing shows who made them.
 The installer prints what went wrong and at which step, and does not undo the
 steps already done. Put the cause right and run `./install-local` again: it
 starts from the first step. If you interrupted it with Ctrl+C there is nothing
-to put right, and it says so. What you are left with until then depends on where it stopped:
+to put right, and it says so, or names the agents whose plugin installation or
+proof had failed by then. What you are left with until then depends on where it stopped:
 
 - **Before building**, as for a missing command or no Niri session: nothing has
   changed.
 - **While building**: the programs already built have replaced the earlier
-  ones, and the service still runs the version it was started with.
+  ones, and the service still runs the version it was started with, with the
+  settings it had.
 - **When the controller does not answer, or the private desktop for the proofs
   does not start**: the new programs, the service and the copy of the plugin
   are in place, but no agent has been given that copy. The service's log is in
@@ -323,6 +336,8 @@ rehearsal created.
 
 To rehearse the removal too, run `./uninstall-local` with the same
 `WALDO_INSTALL_ROOT`, and the same `WALDO_CARGO_INSTALL_ROOT` if you set one.
+Neither script accepts a `WALDO_CARGO_INSTALL_ROOT` that holds a Waldo from
+outside the rehearsal: each stops, says so and changes nothing.
 It takes the rehearsal's programs, plugin and service file
 out of that tree, and leaves your installation and your agents alone. What is
 left of the directory is yours to delete.
