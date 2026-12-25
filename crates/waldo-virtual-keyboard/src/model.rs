@@ -222,6 +222,7 @@ impl KeyboardModel {
             }
             PreparedKeyboardAction::Text(sequences) | PreparedKeyboardAction::Line(sequences) => {
                 let mut shift_held = false;
+                let mut parted_at = 0;
                 for (index, sequence) in sequences.iter().enumerate() {
                     let next = sequences.get(index + 1);
                     // The line break that ends the text goes by itself, once
@@ -230,9 +231,12 @@ impl KeyboardModel {
                     let ends_a_line = plan.ends_a_line;
                     let alone = |index| ends_a_line && index + 1 == sequences.len();
                     let full = plan.in_burst() + most_events(sequence) > TEXT_BURST;
-                    // A Shift is kept only where the next character fits.
-                    if !shift_held && plan.in_burst() > 0 && (full || alone(index)) {
+                    // A layout announced ahead of the first character goes
+                    // out with it, as nothing is typed until then. A Shift is
+                    // kept only where the next character fits.
+                    if !shift_held && index > parted_at && (full || alone(index)) {
                         plan.end_burst(index);
+                        parted_at = index;
                     }
                     // Compose sequences get their own complete strokes.
                     let keep_shift = match (sequence.as_slice(), next.map(Vec::as_slice)) {
@@ -1008,6 +1012,26 @@ mod tests {
     }
 
     #[test]
+    fn a_first_character_larger_than_a_burst_goes_out_with_the_layout() {
+        let keymap = keymap("us");
+        let stroke = |keycode| KeyStroke {
+            keycode,
+            held: vec![42, 100],
+            can_share_shift: false,
+        };
+        let large = vec![stroke(30), stroke(31)];
+        assert!(super::most_events(&large) > TEXT_BURST);
+        let plan = model(&keymap, 0)
+            .plan_bursts(
+                PreparedKeyboardAction::Text(vec![large.clone(), large]),
+                || Ok(()),
+            )
+            .unwrap();
+        let typed: Vec<_> = plan.bursts.iter().map(|burst| burst.characters).collect();
+        assert_eq!(typed, [1, 2]);
+    }
+
+    #[test]
     fn a_chord_goes_out_whole() {
         let keymap = keymap("us");
         let mut model = model(&keymap, 0);
@@ -1027,7 +1051,6 @@ mod tests {
         let keymap = keymap("us");
         for (text, before) in [("AB", 1), ("\nabcdefghijkl", 2), ("", 0)] {
             let mut model = model(&keymap, 0);
-            model.announced_group = Some(0);
             let line = format!("{text}\n");
             let plan = model
                 .plan_bursts(

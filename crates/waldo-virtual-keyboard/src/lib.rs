@@ -244,14 +244,16 @@ impl VirtualKeyboardExecutor {
                 ));
             }
             // Watched from before the check, so that a focus that moves as
-            // the check is answered is seen to have moved.
-            if matches!(action, Action::Text { .. }) {
-                state
-                    .device
-                    .watch_focus(&|| cancellation.is_cancelled())
-                    .map_err(refuse)?;
-            }
-            let outcome = check_stopped()
+            // the check is answered is seen to have moved. The watch ends
+            // here however the action does, one that failed to begin too.
+            let watched = if matches!(action, Action::Text { .. }) {
+                state.device.watch_focus(&|| cancellation.is_cancelled())
+            } else {
+                Ok(true)
+            };
+            let outcome = watched
+                .map_err(refuse)
+                .and_then(|_| check_stopped())
                 .and_then(|()| check_target())
                 .and_then(|()| check_stopped())
                 .and_then(|()| confirm())
@@ -448,7 +450,8 @@ impl KeyboardState {
         let mut pending = bursts.iter();
         let outcome = loop {
             let burst = pending.next();
-            if burst.is_none() && (!watching || *ends_a_line) {
+            // Nor is there anything to look after where no character was typed.
+            if burst.is_none() && (!watching || *ends_a_line || typed == 0) {
                 break self.device.settle(&stopped);
             }
             if sent > 0 || watching {
@@ -1536,6 +1539,60 @@ mod recorded_dispatch_tests {
         // The next text goes to the window that has the focus now.
         keyboard.executor().execute(&typed("text"), &stop).unwrap();
         assert_eq!(keys(&keyboard.checkpoint()).len(), 8);
+    }
+
+    #[test]
+    fn a_failed_look_at_the_focus_leaves_nothing_in_the_way_of_the_next_action() {
+        for next in [chord(), typed("text")] {
+            let keyboard = ScriptedKeyboard::start("us");
+            let executor = keyboard.executor();
+            let set_timeout = |timeout| {
+                executor
+                    .with_state(|state| {
+                        state.device.catch_up_timeout = timeout;
+                        Ok(())
+                    })
+                    .unwrap();
+            };
+            let mut controller = Controller::new(Duration::from_secs(30));
+            let stop = token(&mut controller);
+            keyboard.stop_answering();
+            set_timeout(Duration::from_millis(50));
+            executor.execute(&typed("text"), &stop).unwrap_err();
+            keyboard.answer_again();
+            set_timeout(Duration::from_secs(10));
+            assert!(keyboard.checkpoint().is_empty());
+            executor.execute(&next, &stop).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_focus_lost_as_the_layout_is_announced_is_told_by_what_was_typed() {
+        // The announcement goes out ahead of a fresh keyboard's first key.
+        for text in ["", "\n"] {
+            let keyboard = ScriptedKeyboard::start("us(intl)");
+            let mut controller = Controller::new(Duration::from_secs(30));
+            keyboard.move_focus_on_modifiers();
+            let done = keyboard
+                .executor()
+                .execute(&typed(text), &token(&mut controller));
+            assert!(done.is_ok(), "{text:?}: {done:?}");
+        }
+        let keyboard = ScriptedKeyboard::start("us(intl)");
+        let mut controller = Controller::new(Duration::from_secs(30));
+        keyboard.move_focus_on_modifiers();
+        let failure = keyboard
+            .executor()
+            .execute(&typed("Êa"), &token(&mut controller))
+            .unwrap_err();
+        assert!(
+            matches!(
+                &failure,
+                ActionExecutionFailure::Indeterminate { error, .. }
+                    if !error.retryable && error.message.contains("2 of its 2 characters")
+            ),
+            "{failure:?}"
+        );
     }
 
     #[test]

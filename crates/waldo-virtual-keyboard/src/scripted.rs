@@ -48,6 +48,8 @@ pub struct ScriptedKeyboard {
     answering: Arc<AtomicBool>,
     #[cfg(test)]
     busy: Arc<AtomicBool>,
+    #[cfg(test)]
+    moves_on_modifiers: Arc<AtomicBool>,
     windows: Arc<Mutex<TwoWindows>>,
     #[cfg(test)]
     reading: Arc<(Mutex<bool>, Condvar)>,
@@ -191,6 +193,8 @@ impl ScriptedKeyboard {
         let may_read = Arc::clone(&reading);
         let busy = Arc::new(AtomicBool::new(false));
         let was_busy = Arc::clone(&busy);
+        let moves_on_modifiers = Arc::new(AtomicBool::new(false));
+        let moves = Arc::clone(&moves_on_modifiers);
         let windows = Arc::new(Mutex::new(TwoWindows {
             compositor: compositor.try_clone().expect("share the socket"),
             handles: None,
@@ -239,6 +243,9 @@ impl ScriptedKeyboard {
                     }
                     move_waits = late;
                 } else if Some(request.object) == keyboard {
+                    if request.opcode == MODIFIERS && moves.swap(false, Ordering::SeqCst) {
+                        watched.lock().unwrap().move_focus();
+                    }
                     let (sent, ready) = &*recorded;
                     let mut sent = sent.lock().unwrap();
                     match request.opcode {
@@ -278,6 +285,8 @@ impl ScriptedKeyboard {
             answering,
             #[cfg(test)]
             busy,
+            #[cfg(test)]
+            moves_on_modifiers,
             windows,
             #[cfg(test)]
             reading,
@@ -312,6 +321,19 @@ impl ScriptedKeyboard {
     pub(super) fn busy_switch(&self) -> impl Fn() + Send + 'static {
         let busy = Arc::clone(&self.busy);
         move || busy.store(true, Ordering::SeqCst)
+    }
+
+    /// Has the focus move to the other window as the compositor reads the next
+    /// modifiers request, which can be the layout's announcement.
+    #[cfg(test)]
+    pub(super) fn move_focus_on_modifiers(&self) {
+        self.moves_on_modifiers.store(true, Ordering::SeqCst);
+    }
+
+    /// Ends what [`Self::stop_answering`] began.
+    #[cfg(test)]
+    pub(super) fn answer_again(&self) {
+        self.answering.store(true, Ordering::SeqCst);
     }
 
     /// As [`Self::stop_answering`], called partway through a dispatch.

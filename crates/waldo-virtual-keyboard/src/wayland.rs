@@ -525,7 +525,12 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for WaylandState {
         _connection: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        let Some(windows) = &mut state.windows else {
+        // A handle of a watch that has ended says nothing of this one.
+        let Some(windows) = state
+            .windows
+            .as_mut()
+            .filter(|windows| windows.handles.contains(handle))
+        else {
             return;
         };
         let focused = match event {
