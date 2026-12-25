@@ -23,7 +23,7 @@ use waldo_protocol::{
 use waldo_screencopy::ScreenCapturer;
 
 use crate::{
-    caret::{Watched, changed_beyond_caret},
+    caret::change_has_come,
     executor::require_same_window,
     focus_trail::{FocusSight, FocusTrail},
     observe::capture_frame,
@@ -166,14 +166,13 @@ impl BatchActionExecutor {
                     return Ok(false);
                 }
                 let earlier = frame_change_pixels(grounding, *from)?.png();
-                changed_beyond_caret(
+                change_has_come(
                     &earlier,
-                    &frame.application_png,
+                    frame.application_png,
                     frame.output.scale,
                     || cancellation.is_cancelled(),
                     || capture().map(|frame| frame.application_png),
                 )?
-                .map(|watched| watched == Watched::Change)
                 .ok_or_else(|| ProtocolError::cancelled("a Stop interrupted the frame comparison"))
             }
             Predicate::WindowExists { window_id } => {

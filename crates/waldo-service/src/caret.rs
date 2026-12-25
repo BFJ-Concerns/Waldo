@@ -65,7 +65,9 @@
 //! Two frames alone cannot say whether a block is a blink, so whether a frame
 //! has changed since an earlier one is answered, where they differ in a block,
 //! by watching that cell on: [`Block::watch`] says it changed unless the cell
-//! turns back.
+//! turns back. That is asked of a frame already taken. A wait asks whether a
+//! change has come by now, so [`change_has_come`] looks at the whole of each
+//! frame it takes meanwhile.
 //!
 //! A cursor seen to blink where the earlier frame shows an empty cell may have
 //! blinked in place or have come there, as it does when a space is typed: the
@@ -224,30 +226,44 @@ pub(crate) fn difference(
     if interrupted() {
         return None;
     }
+    Some(difference_between(
+        previous.as_ref(),
+        current.as_ref(),
+        scale,
+    ))
+}
+
+/// How two decoded frames differ, where `None` is one that could not be
+/// decoded.
+fn difference_between(
+    previous: Option<&RgbaImage>,
+    current: Option<&RgbaImage>,
+    scale: f64,
+) -> Difference {
     let (Some(previous), Some(current)) = (previous, current) else {
-        return Some(Difference::Wider);
+        return Difference::Wider;
     };
     if previous.dimensions() != current.dimensions() {
-        return Some(Difference::Wider);
+        return Difference::Wider;
     }
-    Some(match changed_region(&previous, &current) {
+    match changed_region(previous, current) {
         None => Difference::None,
         Some(region) if region.fits(CARET_MAX_WIDTH, CARET_MAX_HEIGHT, scale) => {
-            Difference::CaretSized(changed_pixels(&previous, &current, region))
+            Difference::CaretSized(changed_pixels(previous, current, region))
         }
         Some(region)
             if region.fits(BLOCK_MAX_WIDTH, CARET_MAX_HEIGHT, scale)
                 && region.bottom - region.top > region.right - region.left
-                && is_flat(&previous, region)
-                && is_flat(&current, region) =>
+                && is_flat(previous, region)
+                && is_flat(current, region) =>
         {
             Difference::Block(Block {
-                pixels: changed_pixels(&previous, &current, region),
-                appeared: is_empty(&previous, region),
+                pixels: changed_pixels(previous, current, region),
+                appeared: is_empty(previous, region),
             })
         }
         Some(_) => Difference::Wider,
-    })
+    }
 }
 
 /// Whether an application's frame has changed since an earlier observation of
@@ -268,6 +284,52 @@ pub(crate) fn changed_beyond_caret<E>(
         Some(Difference::None | Difference::CaretSized(_)) => Some(Watched::Blink),
         Some(Difference::Block(block)) => Some(block.watch(capture)?),
     })
+}
+
+/// Whether an application has come to show a change since an earlier frame of
+/// it, by more than a caret or a block cursor could make. `later` and
+/// `earlier` are PNG frames captured at `scale`, and `capture` takes another
+/// of the same source. Where they differ in a block, frames are taken until
+/// one differs by more or by less, or until every one has differed for longer
+/// than a cursor would make them. Each is looked at whole, so what comes
+/// beside the block meanwhile is seen. `None` where `interrupted` answered
+/// true between the steps of the comparison.
+pub(crate) fn change_has_come<E>(
+    earlier: &[u8],
+    later: Arc<[u8]>,
+    scale: f64,
+    interrupted: impl Fn() -> bool,
+    mut capture: impl FnMut() -> Result<Arc<[u8]>, E>,
+) -> Result<Option<bool>, E> {
+    let earlier = decode(earlier);
+    let mut frame = later;
+    let mut since = None;
+    loop {
+        if interrupted() {
+            return Ok(None);
+        }
+        let current = decode(&frame);
+        if interrupted() {
+            return Ok(None);
+        }
+        match difference_between(earlier.as_ref(), current.as_ref(), scale) {
+            Difference::Wider => return Ok(Some(true)),
+            Difference::None | Difference::CaretSized(_) => return Ok(Some(false)),
+            Difference::Block(_) => {}
+        }
+        // A frame like the last is not compared again.
+        loop {
+            if since.get_or_insert_with(Instant::now).elapsed() >= CARET_TURN {
+                return Ok(Some(true));
+            }
+            std::thread::sleep(BLOCK_WATCH_INTERVAL);
+            let next = capture()?;
+            if next != frame {
+                frame = next;
+                break;
+            }
+        }
+    }
 }
 
 /// What a difference between a frame and the one before it is.
@@ -882,6 +944,68 @@ mod tests {
         // Rows further apart than a shadow makes them, and faint strokes.
         assert!(!block(shades(|_, y| if y == 0 { 171 } else { 204 })));
         assert!(!block(shades(|x, _| if x == 4 { 200 } else { 204 })));
+    }
+
+    /// Whether a change has come since `earlier` by the frames after `later`,
+    /// taken as they are asked for. The last of them stays.
+    fn change_has_come(earlier: &RgbaImage, later: &RgbaImage, after: &[RgbaImage]) -> bool {
+        let mut after = after.iter();
+        let mut shown = later;
+        super::change_has_come(
+            &png(earlier),
+            png(later).into(),
+            1.0,
+            || false,
+            || {
+                shown = after.next().unwrap_or(shown);
+                Ok::<_, ()>(png(shown).into())
+            },
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    #[test]
+    fn a_change_beside_a_blinking_cursor_is_seen_while_the_cursor_is_followed() {
+        let (on, off) = (terminal(Some(4)), terminal(None));
+        let with_output = |mut frame: RgbaImage| {
+            fill_cell(&mut frame, 9, |x, y| x == y / 2);
+            fill_cell(&mut frame, 11, |x, y| x == y / 2);
+            frame
+        };
+
+        for (earlier, later) in [(&off, &on), (&on, &off)] {
+            // Whether or not the cell has turned back by then.
+            for output in [with_output(later.clone()), with_output(earlier.clone())] {
+                assert!(change_has_come(earlier, later, &[later.clone(), output]));
+            }
+            assert!(!change_has_come(
+                earlier,
+                later,
+                &[later.clone(), earlier.clone()]
+            ));
+            // A cell that stays, and a cursor that moves on by a cell or more.
+            assert!(change_has_come(earlier, later, &[]));
+            assert!(change_has_come(earlier, later, &[terminal(Some(7))]));
+        }
+    }
+
+    #[test]
+    fn a_wait_interrupted_as_it_follows_a_cursor_answers_nothing() {
+        let (on, off) = (png(&terminal(Some(4))), png(&terminal(None)));
+        let stopped = std::cell::Cell::new(false);
+        let answer = super::change_has_come(
+            &off,
+            on.into(),
+            1.0,
+            || stopped.get(),
+            || {
+                stopped.set(true);
+                Ok::<_, ()>(off.clone().into())
+            },
+        );
+
+        assert_eq!(answer, Ok(None));
     }
 
     #[test]

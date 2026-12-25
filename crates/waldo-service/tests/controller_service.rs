@@ -3355,6 +3355,29 @@ async fn a_wait_for_a_frame_change_is_not_met_by_a_block_cursors_blink() {
     }
 }
 
+#[tokio::test]
+async fn a_wait_sees_output_that_comes_as_it_follows_a_cursor_past_its_timeout() {
+    // The cursor comes on just after the frame waited from, and the output
+    // comes a few frames later, when the timeout has passed.
+    let frames = [
+        vec![terminal(0, false)],
+        vec![terminal(0, true); 8],
+        vec![terminal(2, true)],
+    ]
+    .concat();
+    let result = act_on_scripted_frames_with(
+        ScriptedFrameCapturer::images(frames),
+        1.0,
+        |from| vec![frame_change_wait(from, 100)],
+        |_| Vec::new(),
+    )
+    .await;
+
+    assert_eq!(result.receipts[0].status, ReceiptStatus::Executed);
+    assert_eq!(result.receipts[0].predicate_result, Some(true));
+    assert_eq!(result.application_outcome, ApplicationOutcome::Completed);
+}
+
 fn frame_change_wait(from: waldo_protocol::ObservationId, timeout_ms: u32) -> Action {
     Action::Wait {
         predicate: Predicate::FrameChanged { from },

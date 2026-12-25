@@ -195,7 +195,8 @@ pointer's image alone, and it holds only where the application's pixels
 differ by more than a caret's strip, so a caret's blink never makes it hold.
 Where they differ only in one flat cell, as a block cursor makes them,
 Waldo goes on capturing the source for up to a second, and the predicate
-does not hold where that cell turns back.
+does not hold where that cell turns back, unless in a `wait` more has
+changed by then.
 
 - **In `verification`** it compares the result's observation with the
   observation its `from` names, which must be one of the source the result
