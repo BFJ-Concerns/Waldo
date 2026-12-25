@@ -8,6 +8,11 @@ repository.workspace = true
 publish.workspace = true
 description = "AT-SPI accessibility observation and element actions for Waldo."
 
+[features]
+# An accessibility bus a test scripts by hand, whose one field answers as the
+# test decides.
+scripted-bus = ["zbus/p2p"]
+
 [dependencies]
 async-io = "2.6"
 atspi-common.workspace = true

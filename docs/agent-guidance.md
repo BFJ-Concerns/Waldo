@@ -319,8 +319,8 @@ needs to know this:
   ordinary.
   `accessibility_available` says whether the elements were read, and
   `accessibility_limitation` what is missing and why; where it says the
-  tree was too large to read whole, an element missing from the list is not
-  thereby absent. Where the limitation says the application's coordinates
+  window has more elements than are listed, or that its page lists none, an
+  element missing from the list is not thereby absent. Where the limitation says the application's coordinates
   could not be anchored to the window's place on the screen, as is usual
   for a tiled window, the elements below the window carry no bounds while
   their handles, names, states and actions still hold. The agent finds
@@ -352,6 +352,24 @@ needs to know this:
   the pointer only where the elements cannot do the job or could not be read,
   where something has to be brought into view, or where the task needs keys,
   typed text, a paste, pointer input or the accessibility `focus` operation.
+- **Pages in a browser.** The agent chooses an option, a tab, a tree item or a
+  row with `select` and not by invoking its own action, which on one already
+  chosen can clear it. `select` does what a click there would, so it can also
+  open a row. An element the browser does not list as one that can be selected
+  is refused with `unsupported_capability`, and takes an action it lists. An
+  option of a drop-down is the one element the agent may act on
+  without seeing it in the frame, where the drop-down itself is in view. An
+  option missing from the list may be in a drop-down that has to be opened
+  first, with an observation after it. `set_text` is refused with
+  `unsupported_capability` for a field in the page of a Chromium browser or an
+  Electron application, so there the agent focuses the window and the field
+  and enters the text with a text action.
+- **Drop-downs outside a browser.** `select` on an option of a drop-down or an
+  item of a menu in a Qt or GTK application is refused with
+  `unsupported_capability`, since the application would only highlight it. The
+  agent invokes the option's own `Click` action where it lists one, as in
+  GTK 3. Otherwise it focuses the window, opens the drop-down and chooses with
+  the keyboard or the pointer, and checks the value the drop-down then shows.
 - **Element predicates.** `element_exists` and `element_state` are measured
   on accessibility evidence. In `verification` that is the batch's
   resulting observation, taken after the actions the way the cited one was,
@@ -577,9 +595,18 @@ and each needs its own observation with `include_accessibility`:
 An element of a named window that the observed output no longer shows is
 refused with `target_lost`, and one of a named window that has closed, with
 either code. A selection whose element has no parent, gives no index in its
-parent, or has a parent without selection support is refused with
-`unsupported_capability`. A new handle does not change that, so the agent uses
-the pointer or keyboard.
+parent, has a parent without selection support, is in a drop-down or menu that
+would only highlight it, or is not listed as selectable by its browser is refused
+with `unsupported_capability`. A new handle does not change that, so the agent
+uses the element's own `Click` action, or in a browser whichever action it lists,
+and otherwise the pointer or keyboard.
+
+A selection can reach another element where the one it names moves among those
+beside it as the selection is made. Where Waldo sees the move, the receipt is
+`indeterminate` with `verification_failed`. Where the application stops
+answering or a Stop arrives first, it is `indeterminate` with
+`backend_failure` or `cancelled`. A move undone before Waldo looks is not seen,
+and the receipt says `executed`.
 
 A limitation is a sentence saying why something is unavailable, partial or not
 put back:
