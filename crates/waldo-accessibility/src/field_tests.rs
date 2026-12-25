@@ -338,6 +338,57 @@ fn a_stop_gives_up_an_entry_the_field_does_not_answer() {
 }
 
 #[test]
+fn a_stop_seen_at_any_step_of_an_entry_takes_no_step_after_it() {
+    // The caret has to be moved once the field shows the text.
+    for (stopped_at, after, later) in [
+        (
+            "EditableText.DeleteText",
+            "abef",
+            &["EditableText.InsertText", "Text.SetCaretOffset"][..],
+        ),
+        (
+            "EditableText.InsertText",
+            "abXYef",
+            &["Text.SetCaretOffset"],
+        ),
+        ("Text.GetText", "abXYef", &["Text.SetCaretOffset"]),
+    ] {
+        for password in [false, true] {
+            // A password field is read back by its length alone.
+            let stopped_at = match stopped_at {
+                "Text.GetText" if password => "Text.CharacterCount",
+                call => call,
+            };
+            let token = token();
+            let stop = token.clone();
+            let edited = Mutex::new(false);
+            let bus = ScriptedBus::start("abcdef", (2, 4), move |call, _| {
+                let mut edited = edited.lock().unwrap();
+                let edits = call.starts_with("EditableText.");
+                if call == stopped_at && (edits || *edited) {
+                    stop.cancel();
+                }
+                *edited |= call == "EditableText.InsertText";
+                Answer::AsUsual
+            });
+            bus.change(|field| field.password = password);
+            let (backend, field) = focused_field(&bus);
+            let failure =
+                block_on(backend.enter_focused_text(&field, "XY", &token, || Ok(()))).unwrap_err();
+            assert!(
+                matches!(failure, ActionExecutionFailure::Indeterminate { .. }),
+                "the field was changed: {failure:?}"
+            );
+            assert_eq!(failure.error().code, ErrorCode::Cancelled, "{failure:?}");
+            assert_eq!(bus.field().text, after);
+            for call in later {
+                assert!(!bus.was_asked(call), "{stopped_at}: {:?}", bus.calls());
+            }
+        }
+    }
+}
+
+#[test]
 fn a_field_read_as_it_changes_is_read_again() {
     // Two characters go in over two, so the length is right before the edit
     // and after it, and not while the field is without either.

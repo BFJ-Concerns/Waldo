@@ -720,18 +720,16 @@ application, such as keyboard events already queued, a pointer path under
 way or an accessibility call already sent. The actions after it are
 `not_executed`. A Stop that arrives between two actions interrupts
 neither: the rest are `not_executed`, and no receipt is `failed` or
-`indeterminate` on its account. Four cases differ:
+`indeterminate` on its account. Text the accessibility route has sent counts
+as sent until the field shows it, so a Stop before then leaves its receipt
+`indeterminate` with `cancelled`, the text perhaps in the field and the caret
+perhaps not after it. Three cases differ:
 
 - A `set_text` the application has accepted, stopped while Waldo reads
   the field back, is `indeterminate`: with `cancelled` where the Stop came
   during a read or in the pause before the next, and with
   `verification_failed` where Waldo first saw the Stop just after a read that
   did not show the text.
-- Text the accessibility route has already sent finishes without looking
-  at the Stop, within about two seconds. Its receipt is `executed` where
-  the field shows the text, `failed` with `unsupported_capability` where
-  the field refused the edit before changing anything, and otherwise
-  `indeterminate` with `verification_failed`.
 - A paste whose text is already on offer is `indeterminate` whether or not
   its chord was sent, as
   [When text entry refuses](#when-text-entry-refuses) describes.
@@ -939,11 +937,8 @@ A Stop does not wait for the application. It gives up a call that is still
 unanswered and releases the lease, and the batch it interrupted returns
 `stop_reason` `cancelled`. An accessibility action it interrupted is
 `failed` where its request to act had not been sent and `indeterminate`
-where it had, with the code `cancelled` in both. Text the accessibility
-route has already sent is the exception: the edit waits up to a second for
-the application to take it, and the read-back up to a second more, without
-looking at the Stop, so an application that does not answer leaves the
-receipt `indeterminate` with `verification_failed`. [A batch a Stop
+where it had, with the code `cancelled` in both, and so is text the
+accessibility route was entering. [A batch a Stop
 interrupts](#a-batch-a-stop-interrupts) gives the other receipts. Waldo
 does not end the application.
 

@@ -2,7 +2,7 @@
 //! makes, at the caret or in place of the selection, read back where the
 //! field gives its text.
 
-use std::time::Duration;
+use std::{task::Poll, time::Duration};
 
 use atspi_common::{Interface, InterfaceSet};
 use futures_lite::future;
@@ -93,20 +93,30 @@ impl AccessibilityBackend {
         )
         .await?;
         dispatch(&editable, &place, text, cancellation).await?;
+        // A Stop gives up the wait, and with it a caret not yet moved.
         let shown = tokio::time::timeout(
             READBACK_DEADLINE,
-            read_back(&connection, &element, &place, text),
+            unless_stopped(
+                async { Ok(read_back(&connection, &element, &place, text).await) },
+                cancellation,
+            ),
         )
         .await;
         match shown {
+            Ok(Err(_)) => Err(ActionExecutionFailure::indeterminate(
+                ActionRoute::Accessibility,
+                ProtocolError::cancelled(
+                    "the text was entered, but the action batch was cancelled before the field was seen to show it, with the caret after it",
+                ),
+            )),
             // Its length, all that a password field shows, is no sign of what
             // was entered.
             _ if place.password => Err(indeterminate(&format!(
                 "the text was entered but could not be read back: {}",
                 MASKED
             ))),
-            Ok(Ok(())) => Ok(ActionRoute::Accessibility.into()),
-            Ok(Err(reason)) => Err(indeterminate(&format!(
+            Ok(Ok(Ok(()))) => Ok(ActionRoute::Accessibility.into()),
+            Ok(Ok(Err(reason))) => Err(indeterminate(&format!(
                 "the text was entered but could not be read back: {reason}"
             ))),
             Err(_) => Err(indeterminate(
@@ -232,6 +242,8 @@ async fn dispatch(
 }
 
 /// What `call` answers, or that it was given up once the batch was stopped.
+/// The Stop is looked for first, so that a call of several steps takes none
+/// once it has been seen.
 async fn unless_stopped<T>(
     call: impl Future<Output = zbus::Result<T>>,
     cancellation: &ExecutionToken,
@@ -239,11 +251,18 @@ async fn unless_stopped<T>(
     if cancellation.is_cancelled() {
         return Err(bus::abandoned(false));
     }
-    future::or(call, async {
+    let mut call = std::pin::pin!(call);
+    let mut stopped = std::pin::pin!(async {
         while !cancellation.is_cancelled() {
             tokio::time::sleep(CANCELLATION_POLL).await;
         }
-        Err(bus::abandoned(true))
+    });
+    future::poll_fn(|context| {
+        // Each time the call can go on, and not only as the poll comes round.
+        if cancellation.is_cancelled() || stopped.as_mut().poll(context).is_ready() {
+            return Poll::Ready(Err(bus::abandoned(true)));
+        }
+        call.as_mut().poll(context)
     })
     .await
 }
