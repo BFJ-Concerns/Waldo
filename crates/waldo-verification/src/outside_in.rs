@@ -1250,8 +1250,10 @@ fn mcp_command(binary: &Path, runtime: &Path) -> Command {
         .env("XDG_RUNTIME_DIR", runtime)
         .env("WALDO_SOCKET_PATH", runtime.join(SOCKET_NAME))
         // The evidence is read from each observation's one whole picture,
-        // whatever limit the operator's own settings give their client.
-        .env("WALDO_MODEL_IMAGE_MAX_BYTES", usize::MAX.to_string());
+        // whatever limits the operator's own settings give their client. A
+        // picture this small on both edges is never cut for its size.
+        .env("WALDO_MODEL_IMAGE_MAX_BYTES", usize::MAX.to_string())
+        .env("WALDO_MODEL_IMAGE_MAX_EDGE", "1932");
     command
 }
 
