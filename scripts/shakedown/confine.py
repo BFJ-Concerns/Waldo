@@ -76,6 +76,17 @@ def restrict_self():
     os.close(descriptor)
 
 
+def covers(paths):
+    """What puts something empty over each of these that is there."""
+    arguments = []
+    for path in paths:
+        if path.is_dir():
+            arguments += ["--tmpfs", path]
+        elif path.exists():
+            arguments += ["--ro-bind", "/dev/null", path]
+    return arguments
+
+
 def mounts(root, writable, hidden=()):
     """The file system the program sees, as arguments of bwrap."""
     arguments = ["--bind", "/", "/", "--dev-bind", "/dev", "/dev"]
@@ -89,12 +100,9 @@ def mounts(root, writable, hidden=()):
         for name in PRIVATE:
             if (home / name).is_dir():
                 arguments += ["--tmpfs", (home / name).resolve()]
-    for path in hidden:
-        path = path.resolve()
-        if path.is_dir():
-            arguments += ["--tmpfs", path]
-        elif path.exists():
-            arguments += ["--ro-bind", "/dev/null", path]
+    hidden = [path.resolve() for path in hidden]
+    in_root = [path for path in hidden if path.is_relative_to(root)]
+    arguments += covers(path for path in hidden if path not in in_root)
     displays = Path("/tmp/.X11-unix")
     arguments += ["--tmpfs", "/tmp"]
     if displays.is_dir():
@@ -103,7 +111,7 @@ def mounts(root, writable, hidden=()):
             arguments += ["--ro-bind", "/dev/null", display]
     # After what may hold it.
     arguments += ["--bind", root, root, "--tmpfs", root / "host",
-                  "--ro-bind", "/dev/null", root / "journey" / "controller.sock"]
+                  "--ro-bind", "/dev/null", root / "journey" / "controller.sock", *covers(in_root)]
     for path in writable:
         path = path.resolve()
         arguments += ["--bind", path, path]

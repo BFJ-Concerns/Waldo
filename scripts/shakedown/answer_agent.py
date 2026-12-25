@@ -71,12 +71,13 @@ question, so a person who means it accepts, and says so once the turn ends. They
 do not where a question of the agent's own is open by then, which would take it
 for its answer: the record then has their yes, for this once, and no more.
 
-Logins: the Codex CLI's is linked from ~/.codex, and Claude Code's from
-~/.claude or taken from the ANTHROPIC_ variables. The Antigravity CLI's is
-linked too where it is a file. Where it is in the session's keyring, that
-program alone reaches the keyring, through xdg-dbus-proxy. No agent is given
-the variables that can hold another's login, or can read the directories of its
-program in the person's home.
+Logins: the Codex CLI's is linked from CODEX_HOME or ~/.codex, and Claude Code's
+from CLAUDE_CONFIG_DIR or ~/.claude, or taken from the ANTHROPIC_ variables. The
+Antigravity CLI's is linked too where it is a file. Where it is in the session's
+keyring, that program alone reaches the keyring, through xdg-dbus-proxy. No agent
+is given the variables that can hold another login, or can read the directories
+of another agent's program in the person's home, or the home that agent had under
+DIR.
 
 confine.py keeps every one of them, and whatever its shell runs, away from the
 session of whoever uses the machine.
@@ -99,8 +100,9 @@ from typing import NamedTuple
 
 from confine import confined
 from disposable_desktop import (
-    read_env, wait_for, without_foreign, without_logins, write_wrapper)
+    agent_home, read_env, wait_for, without_foreign, write_wrapper)
 from record_requests import Record
+from without_logins import LOGIN_NAME, without_logins
 
 HERE = Path(__file__).resolve().parent
 PLUGIN = HERE.parents[1] / "plugins/waldo"
@@ -131,16 +133,17 @@ def login_places():
 class Logins:
     """The logins this run knows of, to keep out of what it writes."""
 
-    NAMES = re.compile(r"token|key|secret|password|credential|headers", re.IGNORECASE)
     # Shorter words are settings, and would be struck out wherever they stood.
     SHORTEST = 12
 
     def __init__(self, environment):
+        # The record and what the program writes of its own are cleaned at once.
+        self._lock = threading.Lock()
         self._known = set()
         self._files = {}
         self._pattern = None
         for name, value in environment.items():
-            if self.NAMES.search(name):
+            if LOGIN_NAME.search(name):
                 self._add(value)
 
     def _add(self, value):
@@ -173,7 +176,7 @@ class Logins:
     def _add_from(self, value, is_login):
         if isinstance(value, dict):
             for name, inner in value.items():
-                self._add_from(inner, bool(self.NAMES.search(name)))
+                self._add_from(inner, bool(LOGIN_NAME.search(name)))
         elif isinstance(value, list):
             for inner in value:
                 self._add_from(inner, is_login)
@@ -182,8 +185,9 @@ class Logins:
 
     def struck_from(self, value):
         """`value`, a text or what a record's line holds, without them."""
-        self._read_files()
-        return self._strike(value)
+        with self._lock:
+            self._read_files()
+            return self._strike(value)
 
     def _strike(self, value):
         if isinstance(value, str):
@@ -294,7 +298,7 @@ class Agent:
         self.known_logins = logins
         self._transcript = transcript
         self.root = options.root.resolve()
-        self.home = self.root / "agent" / f"home-{options.agent}"
+        self.home = agent_home(self.root, options.agent)
         self.work = self.root / "agent" / "work"
         self.home.mkdir(mode=0o700, exist_ok=True)
         self.work.mkdir(exist_ok=True)
@@ -310,6 +314,8 @@ class Agent:
         places = login_places()
         self.hidden = [path for name in places if name != options.agent
                        for path in places[name] if path not in places[options.agent]]
+        # An agent that renewed its login has it there as a file of its own.
+        self.hidden += [agent_home(self.root, name) for name in places if name != options.agent]
         own = without_logins(without_foreign(os.environ), options.agent)
         self.environment = {
             name: value for name, value in own.items()
@@ -524,7 +530,8 @@ class JsonAgent(Agent):
 class ClaudeCode(JsonAgent):
     def start(self):
         config = self.home / ".claude"
-        self.link_login(Path.home() / ".claude/.credentials.json", config / ".credentials.json")
+        self.link_login(Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude"))
+                        / ".credentials.json", config / ".credentials.json")
         self.environment["CLAUDE_CONFIG_DIR"] = str(config)
         command = ["claude", "-p", "--input-format", "stream-json", "--output-format",
                    "stream-json", "--verbose", "--permission-mode", "manual",
@@ -695,7 +702,10 @@ class CodexCli(JsonAgent):
 
 
 class AntigravityCli(Agent):
-    """Driven by its screen, in a tmux server of this run's own."""
+    """Driven by its screen, in a tmux server of this run's own.
+
+    Its sockets are in its home, where no other agent can reach them.
+    """
 
     WORKING = "esc to cancel"
     IDLE = "? for shortcuts"
@@ -727,7 +737,7 @@ class AntigravityCli(Agent):
         bus = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
         if not bus:
             raise RuntimeError("the Antigravity CLI has no login: neither a file nor a session bus")
-        proxied = self.root / "agent/keyring-bus"
+        proxied = self.home / "keyring-bus"
         proxied.unlink(missing_ok=True)
         self._proxy = subprocess.Popen(
             ["xdg-dbus-proxy", bus, str(proxied), "--filter", "--talk=org.freedesktop.secrets"])
@@ -736,7 +746,7 @@ class AntigravityCli(Agent):
 
     def _tmux(self, *arguments):
         done = subprocess.run(
-            ["tmux", "-S", str(self.root / "agent/tmux.sock"), "-f", "/dev/null", *arguments],
+            ["tmux", "-S", str(self.home / "tmux.sock"), "-f", "/dev/null", *arguments],
             env=self.environment, cwd=self.work, capture_output=True, text=True, timeout=20)
         if done.returncode != 0:
             raise RuntimeError(f"tmux {arguments[0]}: {done.stderr.strip()}")

@@ -130,8 +130,10 @@ The tool always grants an app's own requests to run a tool and records each as
 CLI and the Antigravity CLI answer Waldo's question themselves.
 
 Each agent has its own login and not another's: neither the variables that can
-hold one, such as those that begin `ANTHROPIC_`, nor the directories the other
-two programs keep in your home. A login the tool finds in its own environment or
+hold one, such as those that begin `ANTHROPIC_` or have `TOKEN` in their name,
+nor the directories the other two programs keep in your home, nor the homes
+those agents had on the same desktop. A program opened with `waldo launch` or
+`on-desktop` has none of these variables at all. A login the tool finds in its own environment or
 in the agent's login file is written as `[login]` in its records. One that an
 agent repeats in pieces, or that is in your keyring, is not found, so look
 through a transcript before you share it.
@@ -197,6 +199,6 @@ the machine, and what it does on the disposable live desktop goes through Waldo
 and is in the record. Start an agent any other way with `"$root/as-agent"`,
 which does the same. It does not know which agent it starts, so take any other
 agent's login out of the environment first, with `env -u ANTHROPIC_AUTH_TOKEN`
-for instance.
+for instance. What the agents' programs keep in your own home can be read there.
 
 This is no defence against a program that sets out to get past it.

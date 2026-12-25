@@ -27,6 +27,7 @@ import answer_agent
 import person_at_work
 import record_requests
 import signed_in_browser
+import without_logins
 import without_questions
 
 
@@ -380,6 +381,7 @@ class AnswerAgentTest(unittest.TestCase):
             "claude": ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN"],
             "codex": ["OPENAI_API_KEY"], "antigravity": ["GEMINI_API_KEY"]}
         variables = {name: "x" for names in logins.values() for name in names}
+        variables["SOME_FORGES_TOKEN"] = "x"
         with mock.patch.dict(os.environ, {
                 **variables, "CLAUDECODE": "1", "HOME": str(home)}, clear=True):
             for agent, (_, kind) in answer_agent.AGENTS.items():
@@ -389,9 +391,22 @@ class AnswerAgentTest(unittest.TestCase):
                     self.assertEqual({*started.environment} - {"PATH", "HOME"}, {*logins[agent]})
                     self.assertEqual(
                         {path.name for path in started.hidden},
-                        {".claude", ".claude.json", ".codex", ".gemini"} - {
+                        {".claude", ".claude.json", ".codex", ".gemini", "home-claude", "home-codex",
+                         "home-antigravity"} - {f"home-{agent}"} - {
                             "claude": {".claude", ".claude.json"}, "codex": {".codex"},
                             "antigravity": {".gemini"}}[agent])
+
+    def test_claude_codes_login_is_found_where_its_program_was_told_to_keep_it(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="wa")))
+        (root / "elsewhere").mkdir()
+        (root / "elsewhere/.credentials.json").write_text("{}")
+        claude = answer_agent.ClaudeCode.__new__(answer_agent.ClaudeCode)
+        claude.home, claude.environment, claude.options = root / "home", {}, mock.Mock(model=None)
+        claude.logins, claude.known_logins = [], answer_agent.Logins({})
+        with (mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(root / "elsewhere")}),
+              mock.patch.object(claude, "launch"), mock.patch.object(claude, "send")):
+            claude.start()
+        self.assertEqual(claude.logins, [(root / "elsewhere/.credentials.json").resolve()])
 
     def test_a_login_the_agent_prints_is_kept_out_of_what_is_written(self):
         given, kept = "given-login-0123456789", "kept-login-0123456789"
@@ -420,6 +435,32 @@ class AnswerAgentTest(unittest.TestCase):
         os.utime(path, (1, 1))
         self.assertEqual(logins.struck_from("first-login-first second-log\n  in-second."),
                          "[login] [login].")
+
+    def test_a_login_being_read_by_one_thread_is_kept_from_what_another_writes(self):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="wa"))) / "login"
+        path.write_text(json.dumps({"access_token": "renewed-login-renewed"}))
+        logins = answer_agent.Logins({})
+        logins.watch(path)
+        reading, go_on, add_from, written = threading.Event(), threading.Event(), logins._add_from, []
+
+        def slowly(*arguments):
+            reading.set()
+            go_on.wait(30)
+            add_from(*arguments)
+
+        def write():
+            written.append(logins.struck_from("renewed-login-renewed"))
+
+        with mock.patch.object(logins, "_add_from", slowly):
+            threads = [threading.Thread(target=write) for _ in range(2)]
+            threads[0].start()
+            self.assertTrue(reading.wait(30))
+            threads[1].start()
+            threads[1].join(0.5)
+            go_on.set()
+            for thread in threads:
+                thread.join(30)
+        self.assertEqual(written, ["[login]"] * 2)
 
     def test_a_login_an_earlier_run_renewed_is_kept(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="wa")))
@@ -605,6 +646,52 @@ class AnswerAgentTest(unittest.TestCase):
         waldos = self.panel("Tool", "query (server: waldo_waldo)\nDo you want to proceed?",
                             "Yes, proceed", "No, cancel")
         self.assertEqual(read(f"{screen}● Called 1 MCP tool\n\n{waldos}", told), [*said, None])
+
+
+class ConfineTest(unittest.TestCase):
+    def test_a_hidden_login_cannot_be_read_wherever_it_is(self):
+        if shutil.which("bwrap") is None:
+            self.skipTest("missing on PATH: bwrap")
+        if subprocess.run(["bwrap", "--bind", "/", "/", "true"], capture_output=True).returncode:
+            self.skipTest("bwrap may not make namespaces here")
+        # All of /tmp is hidden from a confined program.
+        parent = Path(self.enterContext(
+            tempfile.TemporaryDirectory(prefix="wc", dir="/var/tmp"))).resolve()
+        root = parent / "d"
+        names = ("d/agent/home-codex/login", "d/agent/home-claude/login", "own/login",
+                 "other/login", "file")
+        for name in names:
+            (parent / name).parent.mkdir(parents=True, exist_ok=True)
+            (parent / name).write_text(f"{name}\n")
+        for directory in ("host", "journey"):
+            (root / directory).mkdir()
+        (root / "journey/controller.sock").touch()
+
+        def read(hidden):
+            done = subprocess.run(
+                answer_agent.confined(
+                    root, ["sh", "-c", 'cat "$@"', "sh", *(str(parent / name) for name in names)],
+                    writable=[parent / "own/login"], hidden=[parent / name for name in hidden]),
+                capture_output=True, text=True, timeout=60)
+            return done.stdout.split(), done.stderr
+
+        self.assertEqual(read([])[0], [*names])
+        shown, errors = read(["d/agent/home-codex", "own", "other", "file", "absent"])
+        self.assertEqual(shown, ["d/agent/home-claude/login", "own/login"], errors)
+
+
+class WithoutLoginsTest(unittest.TestCase):
+    def test_a_program_is_started_with_no_login(self):
+        kept = {"PATH": os.environ["PATH"], "LANG": "C.UTF-8", "XDG_DATA_HOME": "/data"}
+        logins = dict.fromkeys(("ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+                                "OPENAI_API_KEY", "GEMINI_API_KEY", "some_password"), "x")
+        self.assertEqual(without_logins.without_logins({**kept, **logins}), kept)
+        started = subprocess.run([TOOLS / "without_logins.py", "env"], env={**kept, **logins},
+                                 capture_output=True, text=True, timeout=30)
+        self.assertEqual(started.returncode, 0, started.stderr)
+        names = {line.partition("=")[0] for line in started.stdout.splitlines()}
+        self.assertFalse(names & {*logins}, names)
+        self.assertLessEqual({*kept}, names)
 
 
 class SignedInBrowserTest(unittest.TestCase):
@@ -827,7 +914,7 @@ class DisposableDesktopTest(unittest.TestCase):
         desktop = subprocess.Popen(
             [sys.executable, TOOLS / "disposable_desktop.py", "--bin-dir", self.binaries,
              "--root", self.root], stdout=self.log, stderr=self.log,
-            env={**os.environ, "ANTHROPIC_AUTH_TOKEN": "whoever-runs-this"})
+            env={**self.CLEAN, "ANTHROPIC_AUTH_TOKEN": "whoever-runs-this"})
         self.addCleanup(self.end, desktop)
         wait_until(lambda: desktop.poll() is not None or "ready" in self.said())
         self.assertIsNone(desktop.poll(), self.said())
@@ -842,16 +929,24 @@ class DisposableDesktopTest(unittest.TestCase):
         for pid in pids:
             self.assertFalse(Path(f"/proc/{pid}").exists(), self.said())
 
+    # No login but made-up ones, since a test that fails prints what it read.
+    CLEAN = without_logins.without_logins(os.environ)
+    # The shell a program is launched from is not the one that stood the desktop up.
+    SHELL = {**CLEAN, "ANTHROPIC_AUTH_TOKEN": "whoever-launches-this",
+             "SOME_FORGES_TOKEN": "whoever-launches-this"}
+
     def waldo(self, *arguments):
-        done = subprocess.run([self.root / "agent/bin/waldo", *arguments], capture_output=True,
-                              text=True, timeout=60)
+        done = subprocess.run([self.root / "agent/bin/waldo", *arguments], env=self.SHELL,
+                              capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
         return done.stdout
 
-    def test_the_controllers_are_given_no_session_bus_of_whoever_runs_them(self):
+    def test_the_controllers_are_given_no_session_bus_or_login_of_whoever_runs_them(self):
         runtime = os.environ["XDG_RUNTIME_DIR"]
         pids = [line.split() for line in (self.root / "pids").read_text().splitlines()]
         for pid, name in pids:
+            self.assertFalse(
+                b"whoever-runs-this" in Path(f"/proc/{pid}/environ").read_bytes(), name)
             if name == "recorder":
                 continue  # It asks the systemd user manager only.
             variables = Path(f"/proc/{pid}/environ").read_bytes().decode().split("\0")
@@ -864,7 +959,11 @@ class DisposableDesktopTest(unittest.TestCase):
 
     def test_a_program_launched_through_the_recorder_ends_with_its_desktop(self):
         desktop = json.loads(self.waldo("--desktop", "private", "query"))["result"]["desktop_id"]
-        self.assertNotIn("whoever-runs-this", self.waldo("launch", desktop, "--", "env"))
+        on_desktop = subprocess.run([self.root / "on-desktop", "env"], env=self.SHELL,
+                                    capture_output=True, text=True, timeout=60)
+        for variables in (self.waldo("launch", desktop, "--", "env"), on_desktop.stdout):
+            self.assertIn("WAYLAND_DISPLAY=", variables)
+            self.assertNotIn("whoever-", variables)
         program = subprocess.Popen(
             [self.root / "agent/bin/waldo", "launch", desktop, "--", "sleep", "300"])
         self.addCleanup(program.wait)
@@ -924,8 +1023,8 @@ class DisposableDesktopTest(unittest.TestCase):
             self.skipTest("bwrap may not make namespaces here")
 
         def as_agent(*command):
-            return subprocess.run([self.root / "as-agent", *command], capture_output=True,
-                                  text=True, timeout=60)
+            return subprocess.run([self.root / "as-agent", *command], env=self.CLEAN,
+                                  capture_output=True, text=True, timeout=60)
 
         reached = as_agent("waldo", "--desktop", "live", "query")
         self.assertEqual(reached.returncode, 0, reached.stderr)
@@ -938,17 +1037,10 @@ class DisposableDesktopTest(unittest.TestCase):
         hidden = as_agent("sh", "-c", f'ls -A "{runtime}" "{self.root}/host"; env')
         for name in ("WAYLAND_DISPLAY", "NIRI_SOCKET", "DISPLAY=", "bus", ".sock:"):
             self.assertNotIn(name, hidden.stdout.replace("controller.sock", ""))
-        others = self.root.parent / "others"
-        others.mkdir()
-        for name in ("shown", "file", "in/a-directory"):
-            (others / name).parent.mkdir(exist_ok=True)
-            (others / name).write_text(f"login in {name}")
-        read = subprocess.run(
-            answer_agent.confined(self.root, ["sh", "-c", 'cat "$@"', "sh", *(
-                str(others / name) for name in ("shown", "file", "in/a-directory"))],
-                writable=[others / "shown"], hidden=[others / "file", others / "in"]),
-            capture_output=True, text=True, timeout=60)
-        self.assertEqual(read.stdout, "login in shown", read.stderr)
+        renewed = self.root / "agent/home-codex/login"
+        renewed.parent.mkdir()
+        renewed.write_text("renewed")
+        self.assertNotEqual(as_agent("cat", renewed).returncode, 0)
         outside = subprocess.Popen(["sleep", "300"])
         self.addCleanup(outside.wait)
         self.addCleanup(outside.kill)

@@ -64,6 +64,7 @@ from urllib.parse import parse_qs
 
 from disposable_desktop import wait_for, without_foreign
 from record_requests import Record
+from without_logins import without_logins
 
 NAME = "rowan.test"
 
@@ -267,7 +268,7 @@ def prepare(browser, directory, address, account, signed_in):
     with open(directory / "first-run.log", "w") as log:
         first_run = subprocess.Popen(
             [*command, "--headless=new", "--remote-debugging-port=0", first],
-            env=without_foreign(os.environ), stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+            env=without_logins(without_foreign(os.environ)), stdin=subprocess.DEVNULL, stdout=log, stderr=log)
     try:
         wait_for(lambda: account.front_page_shown.is_set() and has_table(login_store, "logins"),
                  f"the profile, by {browser},", first_run)
