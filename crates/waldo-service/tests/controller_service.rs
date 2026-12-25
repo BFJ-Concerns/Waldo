@@ -2119,6 +2119,8 @@ struct CaptureStopProbe {
     resume_cleanup: Mutex<mpsc::Receiver<()>>,
     captures: AtomicUsize,
     blocked_capture: usize,
+    /// Whether the blocked capture was asked for without the pointer.
+    blocked_cursor_free: AtomicBool,
     capture_returning: AtomicBool,
     fail_capture: bool,
 }
@@ -2155,14 +2157,12 @@ impl ActionExecutor for CaptureStopProbe {
     }
 }
 
-impl ScreenCapturer for CaptureStopProbe {
-    fn available(&self) -> bool {
-        true
-    }
-
-    fn capture_output(&self, output_name: &str) -> Result<Capture, CaptureError> {
+impl CaptureStopProbe {
+    fn capture(&self, output_name: &str, cursor_free: bool) -> Result<Capture, CaptureError> {
         let mut capture = FixedCapturer.capture_output(output_name)?;
         if self.captures.fetch_add(1, Ordering::SeqCst) == self.blocked_capture {
+            self.blocked_cursor_free
+                .store(cursor_free, Ordering::SeqCst);
             let token = self.token.lock().unwrap().take().unwrap();
             self.capture_started
                 .lock()
@@ -2184,6 +2184,20 @@ impl ScreenCapturer for CaptureStopProbe {
             capture.png = b"application-changed".to_vec();
         }
         Ok(capture)
+    }
+}
+
+impl ScreenCapturer for CaptureStopProbe {
+    fn available(&self) -> bool {
+        true
+    }
+
+    fn capture_output(&self, output_name: &str) -> Result<Capture, CaptureError> {
+        self.capture(output_name, false)
+    }
+
+    fn capture_application_output(&self, output_name: &str) -> Result<Capture, CaptureError> {
+        self.capture(output_name, true)
     }
 
     fn capture_region(
@@ -2264,6 +2278,7 @@ async fn stop_during_capture(during: StopDuringCapture) -> ActResult {
         // Observe takes two reads. Block the first read of the second
         // post-action sample, or the last read of the controller-owned action.
         blocked_capture: if sampling { 4 } else { 3 },
+        blocked_cursor_free: AtomicBool::new(false),
         capture_returning: AtomicBool::new(false),
         fail_capture: matches!(
             during,
@@ -2276,7 +2291,7 @@ async fn stop_during_capture(during: StopDuringCapture) -> ActResult {
         Duration::from_secs(30),
         Arc::new(FixedInspector),
         probe.clone(),
-        probe,
+        probe.clone(),
     )
     .unwrap();
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -2308,6 +2323,11 @@ async fn stop_during_capture(during: StopDuringCapture) -> ActResult {
         .await
         .expect("Act must reach the blocked capture")
         .unwrap();
+    assert_eq!(
+        probe.blocked_cursor_free.load(Ordering::SeqCst),
+        !sampling,
+        "a frame's first read has the pointer in it, and its second has not"
+    );
 
     let (mut reader, mut writer) = stream.into_split();
     let (responses_tx, mut responses) = async_mpsc::channel(2);
