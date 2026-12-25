@@ -2,7 +2,9 @@
 //! for the daemon's ambient desktop.
 
 use std::{
-    env, fs,
+    env,
+    ffi::OsStr,
+    fs,
     io::Write,
     os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
@@ -19,8 +21,8 @@ use waldo_protocol::{
     ApplicationOutcome, ClientId, ClientMessage, DesktopId, DesktopSelector, ElementHandle,
     EndDesktopRequest, ErrorCode, InputState, LogicalPoint, LogicalRect, MAX_ACTION_DURATION_MS,
     Observation, ObserveRequest, PointerButton, Predicate, QueryRequest, QueryResult,
-    ReceiptStatus, RequestId, SCHEMA_MAJOR_VERSION, ServerMessage, SourceSelector, WindowId,
-    WindowOperation, WindowState, WorkspaceOperation,
+    ReceiptStatus, RequestId, SCHEMA_MAJOR_VERSION, ServerMessage, SourceSelector, StopReason,
+    StopRequest, WindowId, WindowOperation, WindowState, WorkspaceOperation,
 };
 use waldo_socket::{ControllerClient, read_message, write_message};
 
@@ -144,29 +146,30 @@ async fn observe_elements(
     desktop: &QueryResult,
     window: Option<&WindowId>,
 ) -> Observation {
-    let reply = request_patiently(
-        client,
-        ClientMessage::Observe {
-            request_id: RequestId::new(3),
-            request: ObserveRequest {
-                source: SourceSelector::Output {
-                    output_id: desktop.outputs[0].id.clone(),
-                },
-                continue_from: None,
-                include_accessibility: true,
-                accessibility_window: window.cloned(),
-                desktop: Some(DesktopSelector::Existing {
-                    desktop_id: desktop.desktop_id,
-                }),
-            },
-        },
-    )
-    .await;
+    let reply = request_patiently(client, observe_output(desktop, window)).await;
     let ServerMessage::Observed { observation, .. } = reply else {
         panic!("Observe failed: {reply:?}");
     };
     assert_eq!(observation.desktop_id, desktop.desktop_id);
     observation
+}
+
+/// The request [`observe_elements`] makes.
+fn observe_output(desktop: &QueryResult, window: Option<&WindowId>) -> ClientMessage {
+    ClientMessage::Observe {
+        request_id: RequestId::new(3),
+        request: ObserveRequest {
+            source: SourceSelector::Output {
+                output_id: desktop.outputs[0].id.clone(),
+            },
+            continue_from: None,
+            include_accessibility: true,
+            accessibility_window: window.cloned(),
+            desktop: Some(DesktopSelector::Existing {
+                desktop_id: desktop.desktop_id,
+            }),
+        },
+    }
 }
 
 async fn act(
@@ -1027,6 +1030,75 @@ async fn text_typed_into_a_field_settles_while_its_caret_blinks() {
     assert_application_unchanged(&still);
     assert_eq!(still.verification, [false]);
     assert_eq!(still.application_outcome, ApplicationOutcome::Failed);
+
+    // An Act that a Stop reaches while it samples returns no observation,
+    // though it has frames to show: the elements it would read for the last
+    // of them were never read. A Stop can come before the first comparison
+    // or after the last on a busy machine, and another is then sent.
+    let released = request_patiently(
+        &mut client,
+        ClientMessage::Stop {
+            request_id: RequestId::new(5),
+            request: StopRequest {},
+        },
+    )
+    .await;
+    assert!(
+        matches!(released, ServerMessage::Stopped { .. }),
+        "{released:?}"
+    );
+    let driver = waldo_socket::PipelinedControllerClient::connect(
+        &socket,
+        ClientId::new("caret-blink-stop").unwrap(),
+    )
+    .await
+    .unwrap();
+    let mut before_stop = Duration::from_millis(400);
+    let stopped = tokio::time::timeout(FIXTURE_DEADLINE, async {
+        for corner in [8.0, 4.0].map(corner).iter().cycle() {
+            let reply = driver.request(observe_output(&desktop, None)).await;
+            let ServerMessage::Observed { observation, .. } = reply.unwrap() else {
+                panic!("Observe failed");
+            };
+            let acting = driver
+                .send(ClientMessage::Act {
+                    request_id: RequestId::new(4),
+                    request: ActRequest {
+                        observation_id: observation.id,
+                        actions: vec![corner.clone()],
+                        verification: vec![],
+                    },
+                })
+                .await;
+            tokio::time::sleep(before_stop).await;
+            let reply = driver
+                .request(ClientMessage::Stop {
+                    request_id: RequestId::new(5),
+                    request: StopRequest {},
+                })
+                .await
+                .unwrap();
+            assert!(matches!(reply, ServerMessage::Stopped { .. }), "{reply:?}");
+            let reply = acting.response().await.unwrap();
+            let ServerMessage::Acted { result, .. } = reply else {
+                panic!("Act failed: {reply:?}");
+            };
+            if result.stop_reason != StopReason::Cancelled {
+                before_stop = before_stop * 2 / 3;
+            } else if result.completion_evidence.frames_compared < Some(2) {
+                before_stop = before_stop * 3 / 2;
+            } else {
+                return result;
+            }
+        }
+        unreachable!("the corners repeat")
+    })
+    .await
+    .expect("a Stop reaches the Act while it samples");
+    assert!(
+        stopped.observation.is_none(),
+        "the interrupted Act returned an observation"
+    );
 }
 
 /// Observes until the frame itself shows field A of the text entry fixture
@@ -1457,15 +1529,21 @@ const HUNG_APPLICATION_DEADLINE: Duration = Duration::from_secs(60);
 /// Opens a window of two labelled fields that keeps what they hold in
 /// `record`.
 fn launch_text_entry(ambient: &PrivateDesktop, record: &Path) -> Process {
+    launch_gtk(ambient, "text_entry.py", &[record.as_os_str()])
+}
+
+/// Opens the GTK 4 window that `fixture` draws, given `arguments`.
+fn launch_gtk(ambient: &PrivateDesktop, fixture: &str, arguments: &[&OsStr]) -> Process {
     let environment = ambient.launch_environment();
     let mut command = Command::new("python3");
     command
         .arg(
-            Path::new("tests/fixtures/text_entry.py")
+            Path::new("tests/fixtures")
+                .join(fixture)
                 .canonicalize()
                 .unwrap(),
         )
-        .arg(record);
+        .args(arguments);
     for name in environment.unset {
         command.env_remove(name);
     }
@@ -3156,4 +3234,307 @@ async fn a_clipboard_reader_that_stops_reading_holds_neither_the_paste_nor_the_s
         largest > "previous selection".len() && largest < payload.len(),
         "the stalled watcher read {largest} bytes"
     );
+}
+
+/// The first of `programs` on `PATH`.
+fn installed(programs: &[&'static str]) -> &'static str {
+    let path = env::var_os("PATH").unwrap_or_default();
+    programs
+        .iter()
+        .copied()
+        .find(|program| env::split_paths(&path).any(|directory| directory.join(program).is_file()))
+        .unwrap_or_else(|| panic!("none of {programs:?} is on PATH"))
+}
+
+#[tokio::test]
+#[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
+async fn a_list_takes_a_choice_and_a_drop_down_that_would_only_highlight_it_refuses() {
+    let root = TestDirectory::new("wdchoices");
+    let ambient =
+        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+    let socket = root.0.join("controller.sock");
+    let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
+    let mut client = connect_daemon(&socket, "choices").await;
+    let _window = launch_gtk(&ambient, "choices.py", &[]);
+    let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
+
+    // GTK leaves a row unnamed, so the last of its list is taken, and only an
+    // open drop-down's rows can be scrolled to.
+    async fn last(
+        client: &mut ControllerClient,
+        desktop: &QueryResult,
+        found: impl Fn(&AccessibilityNode) -> bool,
+    ) -> (Observation, AccessibilityNode) {
+        let deadline = Instant::now() + FIXTURE_DEADLINE;
+        loop {
+            let frame = observe_elements(client, desktop, None).await;
+            if let Some(node) = frame.accessibility.iter().rfind(|node| found(node)) {
+                let node = node.clone();
+                return (frame, node);
+            }
+            assert!(Instant::now() < deadline, "{:?}", frame.accessibility);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    let act_on = |node: AccessibilityNode, operation| Action::Accessibility {
+        element: node.handle,
+        operation,
+    };
+    let select = || waldo_protocol::AccessibilityOperation::Select {};
+    let scrolls = |node: &AccessibilityNode| {
+        node.role == "list item" && node.actions.iter().any(|name| name == "listitem.scroll-to")
+    };
+
+    let (frame, banana) = last(&mut client, &desktop, |node| node.role == "list item").await;
+    act(&mut client, &frame, vec![act_on(banana, select())]).await;
+    let (frame, small) = last(&mut client, &desktop, |node| {
+        node.role == "toggle button" && node.name.as_deref() == Some("Small")
+    })
+    .await;
+    let open = waldo_protocol::AccessibilityOperation::Invoke {
+        action: small.actions[0].clone(),
+    };
+    act(&mut client, &frame, vec![act_on(small, open)]).await;
+    let (frame, medium) = last(&mut client, &desktop, scrolls).await;
+    let error = refused(&mut client, &frame, act_on(medium, select())).await;
+    assert_eq!(error.code, ErrorCode::UnsupportedCapability, "{error:?}");
+
+    let current = query(&mut client, Some(DesktopSelector::Live {})).await;
+    let titles: Vec<_> = current.windows.iter().map(|w| w.title.as_deref()).collect();
+    assert_eq!(titles, [Some("Waldo choices: Banana, Small")]);
+}
+
+/// A browser showing `order.html` beside a window that has focus, and what
+/// the page was told.
+struct OrderPage {
+    client: ControllerClient,
+    desktop: QueryResult,
+    window: WindowId,
+    focused: WindowId,
+}
+
+impl OrderPage {
+    /// Opens the page in `browser` on `ambient`, then a window that takes the
+    /// focus from it.
+    async fn open(
+        root: &TestDirectory,
+        ambient: &PrivateDesktop,
+        mut client: ControllerClient,
+        mut browser: Command,
+    ) -> (Self, [Process; 2]) {
+        let environment = ambient.launch_environment();
+        for name in environment.unset {
+            browser.env_remove(name);
+        }
+        let page = Path::new("tests/fixtures/order.html")
+            .canonicalize()
+            .unwrap();
+        let browser = Process(
+            browser
+                .arg(format!("file://{}", page.display()))
+                .envs(environment.set)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
+        let deadline = Instant::now() + FIXTURE_DEADLINE;
+        let window = loop {
+            let current = query(&mut client, Some(DesktopSelector::Live {})).await;
+            let opened = current.windows.iter().find(|window| {
+                window
+                    .title
+                    .as_deref()
+                    .is_some_and(|title| title.starts_with("Waldo order"))
+            });
+            if let Some(window) = opened {
+                break window.id.clone();
+            }
+            assert!(Instant::now() < deadline, "no page: {:?}", current.windows);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        let other = launch_text_entry(ambient, &root.0.join("other.json"));
+        let (_, focused, _) = observe_field_b(&mut client, &desktop, None, None).await;
+        let page = Self {
+            client,
+            desktop,
+            window,
+            focused,
+        };
+        (page, [browser, other])
+    }
+
+    /// An observation listing the page's element `name` in `role`, and that
+    /// element, once there is one.
+    async fn element(&mut self, role: &str, name: &str) -> (Observation, AccessibilityNode) {
+        let deadline = Instant::now() + FIXTURE_DEADLINE;
+        loop {
+            let frame = observe_elements(&mut self.client, &self.desktop, Some(&self.window)).await;
+            assert_eq!(frame.focus.window_id.as_ref(), Some(&self.focused));
+            let found = frame
+                .accessibility
+                .iter()
+                .find(|node| node.role == role && node.name.as_deref() == Some(name))
+                .cloned();
+            if let Some(found) = found {
+                return (frame, found);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no {role} {name:?}: {:?} {:?}",
+                frame.accessibility_limitation,
+                frame.accessibility
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Works the element `name` in `role`, and waits for the page to have
+    /// been told `told`, all it was told so far.
+    async fn work(
+        &mut self,
+        role: &str,
+        name: &str,
+        operation: waldo_protocol::AccessibilityOperation,
+        told: &str,
+    ) {
+        let (frame, element) = self.element(role, name).await;
+        if let waldo_protocol::AccessibilityOperation::Invoke { action } = &operation {
+            assert!(element.actions.contains(action), "{element:?}");
+        }
+        let action = Action::Accessibility {
+            element: element.handle,
+            operation,
+        };
+        act(&mut self.client, &frame, vec![action]).await;
+        let deadline = Instant::now() + FIXTURE_DEADLINE;
+        loop {
+            let current = query(&mut self.client, Some(DesktopSelector::Live {})).await;
+            assert_eq!(current.focused_window.as_ref(), Some(&self.focused));
+            let title = current
+                .windows
+                .iter()
+                .find(|window| window.id == self.window)
+                .and_then(|window| window.title.clone())
+                .unwrap_or_default();
+            // The browser puts its own name after the page's title.
+            let heard = title
+                .split(['-', '—'])
+                .next()
+                .unwrap_or_default()
+                .trim_end();
+            if heard == format!("Waldo order: {told}") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{title:?}, awaiting {told:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+/// Chooses a tab, a tree item and a row that a page draws itself, after the
+/// page has been told `told`.
+async fn choose_what_the_page_draws(page: &mut OrderPage, told: &str) {
+    let mut told = told.to_owned();
+    for (role, name, heard) in [
+        ("page tab", "Delivery", "tab Delivery"),
+        ("tree item", "Archive", "treeitem Archive"),
+        ("table row", "Courier", "row Courier"),
+    ] {
+        told = format!("{told}, {heard}");
+        let select = waldo_protocol::AccessibilityOperation::Select {};
+        page.work(role, name, select, &told).await;
+    }
+}
+
+fn press() -> waldo_protocol::AccessibilityOperation {
+    waldo_protocol::AccessibilityOperation::Invoke {
+        action: "press".into(),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject, a Chromium browser and a systemd user manager"]
+async fn a_chromium_page_is_read_and_worked_beside_the_focused_window() {
+    let root = TestDirectory::new("wdchromium");
+    let ambient =
+        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+    let socket = root.0.join("controller.sock");
+    let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
+    let client = connect_daemon(&socket, "chromium-page").await;
+    let mut browser = Command::new(installed(&[
+        "google-chrome-stable",
+        "google-chrome",
+        "chromium",
+        "chromium-browser",
+        "brave",
+    ]));
+    browser
+        .args([
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-gpu",
+            "--password-store=basic",
+            "--ozone-platform=wayland",
+        ])
+        .arg(format!(
+            "--user-data-dir={}",
+            root.0.join("profile").display()
+        ));
+    let (mut page, _windows) = OrderPage::open(&root, &ambient, client, browser).await;
+
+    let select = || waldo_protocol::AccessibilityOperation::Select {};
+    page.work("button", "Place order", press(), "placed").await;
+    page.work("list item", "Banana", select(), "placed, fruit Banana")
+        .await;
+    // Choosing it again would clear it, were the page asked to.
+    page.work("list item", "Banana", select(), "placed, fruit Banana")
+        .await;
+    // A closed drop-down lists its options.
+    page.work(
+        "menu item",
+        "Medium",
+        select(),
+        "placed, fruit Banana, size Medium",
+    )
+    .await;
+
+    choose_what_the_page_draws(&mut page, "placed, fruit Banana, size Medium").await;
+
+    let (frame, field) = page.element("entry", "Name").await;
+    let error = refused(&mut page.client, &frame, set_text(&field.handle, "Ada")).await;
+    assert_eq!(error.code, ErrorCode::UnsupportedCapability, "{error:?}");
+}
+
+#[tokio::test]
+#[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject, Firefox and a systemd user manager"]
+async fn a_firefox_page_is_read_and_worked_beside_the_focused_window() {
+    let root = TestDirectory::new("wdfirefox");
+    let ambient =
+        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+    let socket = root.0.join("controller.sock");
+    let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
+    let client = connect_daemon(&socket, "firefox-page").await;
+    let profile = root.0.join("profile");
+    fs::create_dir(&profile).unwrap();
+    let mut browser = Command::new(installed(&["firefox"]));
+    browser
+        .args(["--no-remote", "--profile"])
+        .arg(&profile)
+        .env("MOZ_ENABLE_WAYLAND", "1");
+    let (mut page, _windows) = OrderPage::open(&root, &ambient, client, browser).await;
+
+    let select = || waldo_protocol::AccessibilityOperation::Select {};
+    page.work("button", "Place order", press(), "placed").await;
+    page.work("list item", "Banana", select(), "placed, fruit Banana")
+        .await;
+    page.work(
+        "entry",
+        "Name",
+        waldo_protocol::AccessibilityOperation::SetText { text: "Ada".into() },
+        "placed, fruit Banana, name Ada",
+    )
+    .await;
+    choose_what_the_page_draws(&mut page, "placed, fruit Banana, name Ada").await;
 }

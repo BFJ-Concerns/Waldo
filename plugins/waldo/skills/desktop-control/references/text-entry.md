@@ -28,9 +28,9 @@ say what happened:
 - `verification_failed`: the field gives no text to read; or it did not
   hold exactly the text within the second, which a field that shows its
   text otherwise than it was given, masked or reformatted, never does; or
-  the batch was stopped between two reads of the field;
-- `cancelled`: the batch was stopped while a read of the field was
-  unanswered;
+  the batch was stopped just as a read of the field was answered;
+- `cancelled`: the batch was stopped between two reads of the field, or
+  while one was unanswered;
 - `backend_failure`: a read of the field failed, or, marked retryable,
   went unanswered, which `references/errors-and-limitations.md` covers
   under *An application that has stopped answering*.

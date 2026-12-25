@@ -225,7 +225,7 @@ pub(crate) async fn act(
         );
     let PostActionObservation {
         captured,
-        frame_state,
+        mut frame_state,
         frames_compared,
         settle_deadline_reached,
         mut completion_error,
@@ -251,7 +251,12 @@ pub(crate) async fn act(
             .evaluate(captured, &desktop, &cancellation)
             .await
         {
-            Ok(results) => verification_results = results,
+            Ok(measured) => {
+                verification_results = measured.results;
+                if measured.unplaced_blink {
+                    frame_state = ApplicationFrameState::Changing;
+                }
+            }
             // The Stop that interrupted it is reported as the batch's own.
             Err(error) if error.code == ErrorCode::Cancelled => {}
             Err(error) => {
@@ -389,20 +394,18 @@ async fn capture_post_action_observation(
             .is_some_and(|previous| previous != frame.1);
         let pixels = match previous_pixels.take() {
             Some(previous) if expect_visual_change && differs => {
-                let (current, scale) = (sampled.application_png(), sampled.scale());
-                let token = cancellation.clone();
-                let measured = tokio::task::spawn_blocking(move || {
-                    difference(&previous, &current, scale, || token.is_cancelled())
-                })
-                .await;
-                if cancellation.is_cancelled() {
+                let current = sampled.application_png();
+                let Some(measured) =
+                    compare(previous, current, sampled.scale(), cancellation).await
+                else {
                     break;
-                }
-                // A comparison that did not finish counts as a change.
-                Some(measured.ok().flatten().unwrap_or(Difference::Wider))
+                };
+                Some(measured)
             }
             // Where the cited observation's pixels are no longer kept, its
-            // fingerprint alone is compared.
+            // fingerprint alone is compared. A caret that has blinked since
+            // then counts as a change: that something differs is all the
+            // fingerprints show, and it is said rather than hidden.
             _ => None,
         };
         previous_pixels = Some(sampled.application_png());
@@ -443,6 +446,27 @@ async fn capture_post_action_observation(
         settle_deadline_reached: settling.deadline_reached,
         completion_error,
     }
+}
+
+/// How the application pixels of two frames captured at `scale` differ, or
+/// `None` where a Stop came before that was known: an interrupted comparison
+/// says nothing of the frame, and must not be taken for a change.
+async fn compare(
+    previous: Arc<[u8]>,
+    current: Arc<[u8]>,
+    scale: f64,
+    cancellation: &ExecutionToken,
+) -> Option<Difference> {
+    let token = cancellation.clone();
+    let measured = tokio::task::spawn_blocking(move || {
+        difference(&previous, &current, scale, || token.is_cancelled())
+    })
+    .await;
+    if cancellation.is_cancelled() {
+        return None;
+    }
+    // A comparison that failed counts as a change.
+    Some(measured.ok().flatten().unwrap_or(Difference::Wider))
 }
 
 struct PostActionObservation {
@@ -591,7 +615,34 @@ mod tests {
         Action, ApplicationOutcome, LogicalPoint, Predicate, StopReason, WindowId,
     };
 
-    use super::{actions_expect_visual_change, application_outcome, validate_action_order};
+    use super::{
+        Difference, actions_expect_visual_change, application_outcome, compare,
+        validate_action_order,
+    };
+
+    #[tokio::test]
+    async fn a_comparison_a_stop_interrupts_is_not_taken_for_a_change() {
+        let mut controller = waldo_controller::Controller::new(std::time::Duration::from_secs(30));
+        let connection = controller.connect();
+        let authority = controller
+            .begin_execution(
+                controller.live_desktop(),
+                connection,
+                std::time::Duration::ZERO,
+            )
+            .unwrap();
+        let token = authority.cancellation();
+        let frames = || (b"before".as_slice().into(), b"after".as_slice().into());
+
+        let (before, after) = frames();
+        assert_eq!(
+            compare(before, after, 1.0, token).await,
+            Some(Difference::Wider)
+        );
+        token.cancel();
+        let (before, after) = frames();
+        assert_eq!(compare(before, after, 1.0, token).await, None);
+    }
 
     #[test]
     fn insufficient_frame_evidence_is_inconclusive() {

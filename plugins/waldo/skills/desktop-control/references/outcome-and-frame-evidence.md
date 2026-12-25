@@ -85,8 +85,8 @@ with `wait_failed`, and not after one that stopped with any other code
   and sooner where a Stop or a capture that failed ends it.
 - `cursor_only`: only the pointer's own image changed.
 - `unchanged`: no difference between frames was taken for a change: none
-  differed from the one it was compared with, or only as narrowly as a
-  caret and never shown to be a change.
+  differed from the one it was compared with, or only as a caret or a
+  terminal's block cursor does and never shown to be a change.
 
 A text caret's blink is not counted as a change. A field with the focus
 blinks its caret for some seconds after its last input, so a difference
@@ -102,9 +102,17 @@ starting captures until a second and one capture after the first such
 difference, or up to five captures after it where frames come that far apart and go
 on differing, to see which it is, and the last of them may end later. A batch that types into a
 field is therefore `settled` once the text holds still, and one after
-which only the caret blinked is `unchanged`. Anything wider that goes on
-changing still counts: a terminal's block cursor that blinks, a spinner or
-a clock keeps the frame `changing`, and the outcome `inconclusive`. A thin
+which only the caret blinked is `unchanged`. A terminal's block cursor
+that blinks in an empty cell, turning the whole cell from one flat colour
+to another, is judged in the same way, but one such cell that changes and
+then holds still is a change once a second has passed. Where the first
+frame compared does not show the cursor and a later one does, it may have
+blinked there or have come there, as it does when a space is typed: the frame is `changing`, and the
+outcome `inconclusive`. Anything else wider
+that goes on changing still counts: a spinner, a clock or a block cursor
+blinking over a character keeps the frame `changing`, and the outcome
+`inconclusive`, unless it holds each look for long enough to be `settled`
+between two changes. A thin
 element that changes once and then holds still is never shown to be either
 and keeps the frame from `settled`; one that pulses in place is taken for a
 blink.
@@ -118,7 +126,8 @@ What `unchanged` tells you depends on what was compared:
 - **`frames_compared` is 0.** This is the count after a batch holding no
   action that can change the screen, only waits, clipboard actions and
   captures, for which Waldo takes one frame; after a batch that stopped
-  with any code but `wait_failed`, for which it also takes one; and
+  with any code but `wait_failed`, for which it also takes one, or none
+  where a Stop cut the batch short; and
   in a result whose first capture failed, so that it carries no
   observation. A capture that fails later also leaves the result with
   no observation, but keeps the count and the `frame_state` of the frames
@@ -156,7 +165,8 @@ A batch stops at the first action whose receipt is `failed` or
   at once and returns it with the receipts, so `frames_compared` is 0,
   `frame_state` is `unchanged` and `settle_deadline_reached` is false
   whatever the screen was doing. Where that frame cannot be taken, the
-  result has no observation and `completion_error` says why.
+  result has no observation and `completion_error` says why. Where a Stop
+  cut the batch short, Waldo takes no frame, and the result has neither.
 
 That one frame is taken without waiting for anything to finish. The
 actions before the one that stopped the batch ran, and that one may have
@@ -179,6 +189,9 @@ A `frame_changed` predicate makes a comparison of its own, apart from the
 one behind `frame_state`. Like that one, it does not count a change in the
 pointer's image alone, and it holds only where the application's pixels
 differ by more than a caret's strip, so a caret's blink never makes it hold.
+Where they differ only in one flat cell, as a block cursor makes them,
+Waldo goes on capturing the source for up to a second, and the predicate
+does not hold where that cell turns back.
 
 - **In `verification`** it compares the result's observation with the
   observation its `from` names, which must be one of the source the result
