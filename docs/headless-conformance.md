@@ -86,8 +86,9 @@ also fails is told by its name, beside everything the checks found. Interrupting
 or sending it SIGTERM, asks its controller to end first, so that it releases
 held keys and gives back a clipboard it holds, and then ends the fixtures. That
 can take some 25 seconds. A
-campaign that could not end its controller still writes its summary, with
-the reason under `controller_shutdown_error`.
+campaign fails where its controller had to be killed, crashed or exited with a
+failure. It still writes its summary, with the reason under
+`controller_shutdown_error`.
 
 Each toolkit journey types a private text. The saved request holds a label
 in its place, and the campaign ends by looking for that text in everything

@@ -76,9 +76,34 @@ in_each_place() {
     done
 }
 
+# Ends the run where the directory it was told to look in has nothing of the
+# Waldo it was pointed at, and says where that Waldo is, if anywhere.
+stop_with_nothing_there() {
+    local again found
+    if [[ "$install_mode" == redirected ]]; then
+        printf '%s does not hold the programs of the rehearsal in %s, so nothing was removed.\n' \
+            "$cargo_root" "$install_root" >&2
+        found="$install_root/cargo"
+        if [[ "$cargo_root" != "$found" && -e "$found/share/waldo/installation.json" ]]; then
+            printf -v again 'env -u WALDO_CARGO_INSTALL_ROOT WALDO_INSTALL_ROOT=%q ./uninstall-local' "$install_root"
+            printf 'They are in %s. To remove that rehearsal, run:\n  %s\n' "$found" "$again" >&2
+        else
+            printf 'If you gave WALDO_CARGO_INSTALL_ROOT when you rehearsed, set it to the same directory.\n' >&2
+        fi
+        exit 1
+    fi
+    printf 'There is no Waldo in %s, so nothing was removed.\n' "$cargo_root" >&2
+    WALDO_CARGO_INSTALL_ROOT="" find_installed || exit 1
+    found="$(installed_place cargo_root)"
+    [[ -n "$found" ]] || exit 0
+    printf 'There is one in %s. To remove that one, run:\n  env -u WALDO_CARGO_INSTALL_ROOT ./uninstall-local\n' "$found" >&2
+    exit 1
+}
+
 # Finds what to remove as the installer finds what to upgrade, save that a
 # Cargo directory named for this run is where to look and nowhere else.
 find_installation() {
+    local entry
     if [[ -n "${WALDO_CARGO_INSTALL_ROOT:-}" && -z "${WALDO_INSTALL_ROOT:-}" ]]; then
         installed="$(read_installation "$(realpath -m -- "$WALDO_CARGO_INSTALL_ROOT")")" || return 1
         installed="${installed:-{\}}"
@@ -90,10 +115,22 @@ find_installation() {
     created=()
     recorded_agents=()
     places=()
+    own_roots=("$cargo_root")
+    if [[ "$install_mode" == redirected ]]; then
+        # A rehearsal's own record is not looked for above.
+        read_installation "$cargo_root" >/dev/null || return 1
+        is_rehearsals_cargo_root || stop_with_nothing_there
+    elif [[ -n "${WALDO_CARGO_INSTALL_ROOT:-}" && "$installed" == '{}' ]] \
+        && ! is_plugin_copy "$plugin_home" "$mcp_bin"; then
+        # Its programs can have gone in a run that stopped after them. A plugin
+        # copy that starts them is then what is left of it.
+        stop_with_nothing_there
+    fi
     [[ -f "$installation_record" ]] || return 0
-    # A rehearsal's own record is not looked for above.
-    read_installation "$cargo_root" >/dev/null || return 1
     mapfile -t places < <(jq -c '(.earlier[]? | objects), del(.earlier)' "$installation_record")
+    for entry in "${places[@]}"; do
+        own_roots+=("$(jq -r '.cargo_root // empty | strings' <<<"$entry")")
+    done
     mapfile -t created < <(jq -r '.created[]? | strings' "$installation_record")
     mapfile -t recorded_agents < <(jq -r '.agents[]? | strings' "$installation_record")
 }
@@ -105,6 +142,21 @@ contains() {
         [[ "$item" != "$wanted" ]] || return 0
     done
     return 1
+}
+
+# Whether a server is one this installation has started, from where its
+# programs are or were.
+is_own_server() {
+    [[ "$1" == */bin/waldo-mcp ]] && contains "${1%/bin/waldo-mcp}" "${own_roots[@]}"
+}
+
+# Whether the plugin copy here has become another Waldo's, installed over this
+# one's. The agents then load that Waldo, and what leads them to it stays. A
+# copy cut short before it named its server is this one's.
+is_anothers_plugin_copy() {
+    local server
+    server="$(jq -r '.mcpServers.waldo.command // empty | strings' "$plugin_home/.mcp.json" 2>/dev/null)" || return 1
+    [[ "$server" == /* ]] && ! is_own_server "$server"
 }
 
 # The entry an installation wrote for its own plugin copy. Another plugin
@@ -183,6 +235,7 @@ agent_command() {
 remove_from_claude() {
     # A rehearsal loads the plugin for one turn and registers nothing.
     [[ "$install_mode" == canonical ]] || return 0
+    ! is_anothers_plugin_copy || return 0
     local name="" registered=unknown plugins by_hand alone=false claude
     claude="$(agent_command claude)"
     if is_waldos_alone "$claude_marketplace"; then
@@ -231,6 +284,7 @@ codex_here() {
 
 remove_from_codex() {
     local root name registered plugins by_hand alone=false codex
+    ! is_anothers_plugin_copy || return 0
     codex="$(agent_command codex)"
     root="${marketplace%/.agents/plugins/marketplace.json}"
     has_waldo_entry "$marketplace" "${root:-/}" || return 0
@@ -272,7 +326,7 @@ agy_here() {
 }
 
 remove_from_agy() {
-    local plugins path by_hand
+    local plugins path by_hand server
     by_hand="$(agent_command agy) plugin uninstall waldo"
     if ! command -v agy >/dev/null; then
         if contains agy "${recorded_agents[@]}"; then
@@ -287,7 +341,8 @@ remove_from_agy() {
     fi
     [[ -n "$path" ]] || return 0
     # The copy names the server it starts, which says whose it is.
-    if ! jq -e --arg command "$mcp_bin" '.mcpServers.waldo.command == $command' "$path/mcp_config.json" >/dev/null 2>&1; then
+    server="$(jq -r '.mcpServers.waldo.command // empty | strings' "$path/mcp_config.json" 2>/dev/null)" || server=""
+    if ! is_own_server "$server"; then
         left+=("the Antigravity CLI's plugin called waldo, which does not start this installation's server.")
     elif agy_here plugin uninstall waldo >/dev/null; then
         removed+=("the plugin from the Antigravity CLI")
@@ -297,9 +352,14 @@ remove_from_agy() {
 }
 
 remove_service() {
-    local managed
+    local managed root own=false
     [[ -f "$service_file" ]] || return 0
-    if ! grep -qxF -- "ExecStart=$(systemd_argument "$waldod_bin")" "$service_file"; then
+    for root in "${own_roots[@]}"; do
+        if grep -qxF -- "ExecStart=$(systemd_argument "$root/bin/waldod")" "$service_file"; then
+            own=true
+        fi
+    done
+    if [[ "$own" == false ]]; then
         left+=("$service_file, which does not run this installation's waldod.")
         return 0
     fi
@@ -364,7 +424,9 @@ remove_programs() {
 
 remove_plugin_copy() {
     [[ -d "$plugin_home" && -n "$(ls -A -- "$plugin_home")" ]] || return 0
-    if check_plugin_home 2>/dev/null; then
+    if is_anothers_plugin_copy; then
+        left+=("$plugin_home, the plugin copy of another Waldo, and what your agents have of it.")
+    elif check_plugin_home 2>/dev/null; then
         find "$plugin_home" -mindepth 1 -delete || return 1
         # An empty directory the person provided stays theirs.
         if [[ ! -f "$installation_record" ]] || contains "$plugin_home" "${created[@]}"; then
@@ -377,6 +439,8 @@ remove_plugin_copy() {
 }
 
 remove_profile() {
+    # The installer writes one with each plugin copy, for the same Waldo.
+    ! is_anothers_plugin_copy || return 0
     if [[ -f "$profile_file" ]] && jq -e '.installation.mode | strings' "$profile_file" >/dev/null 2>&1; then
         rm -f -- "$profile_file" || return 1
         removed+=("the record of your desktop in $profile_file")
@@ -406,8 +470,11 @@ note_what_is_the_persons() {
     fi
 }
 
+# Ends a run that is not finished, with the command that finishes it. The
+# second argument says what comes before running it, where that is not putting
+# something right, and the third is the exit status.
 stop_here() {
-    local again="./uninstall-local"
+    local again="./uninstall-local" before="${2:-Put that right and run this again}"
     # With the service gone, nothing else leads to programs kept elsewhere.
     local usual_root="$operator_home/.cargo"
     [[ "$install_mode" == canonical ]] || usual_root="$install_root/cargo"
@@ -418,7 +485,7 @@ stop_here() {
     if [[ "$install_mode" == redirected ]]; then
         printf -v again 'WALDO_INSTALL_ROOT=%q %s' "$install_root" "$again"
     fi
-    printf '%s Put that right and run this again:\n  %s\n' "$1" "$again" >&2
+    printf '%s %s:\n  %s\n' "$1" "$before" "$again" >&2
     if ((${#removed[@]} > 0)); then
         printf 'Removed so far:\n' >&2
         print_once "${removed[@]}" >&2
@@ -427,11 +494,12 @@ stop_here() {
         printf 'Not finished:\n' >&2
         print_once "${unfinished[@]}" >&2
     fi
-    exit 1
+    exit "${3:-1}"
 }
 
 remove_marketplace_entries() {
     local codex_root codex_link
+    ! is_anothers_plugin_copy || return 0
     codex_root="${marketplace%/.agents/plugins/marketplace.json}"
     remove_marketplace_entry "$claude_marketplace" "$claude_marketplace_root" \
         || stop_here "Waldo's entry could not be removed from $claude_marketplace."
@@ -469,6 +537,11 @@ if [[ -z "${XDG_RUNTIME_DIR:-}" ]]; then
 fi
 find_installation
 
+interrupted="Interrupted before all of Waldo was removed."
+trap 'stop_here "$interrupted" "Run this again to finish" 130' INT
+trap 'stop_here "$interrupted" "Run this again to finish" 129' HUP
+trap 'stop_here "$interrupted" "Run this again to finish" 143' TERM
+
 # Each agent is asked before the files it reads go. One that fails keeps
 # nobody from removing the rest, and is named at the end.
 for agent in "${supported_agents[@]}"; do
@@ -480,6 +553,8 @@ in_each_place remove_marketplace_entries
 in_each_place remove_plugin_copy || stop_here "The plugin copy in $plugin_home could not be removed."
 in_each_place remove_profile || stop_here "The record of your desktop in $profile_file could not be removed."
 remove_records || stop_here "Waldo's own records could not be removed."
+# Only the account of what was done is left.
+trap - INT HUP TERM
 
 if ((${#removed[@]} == 0 && ${#unfinished[@]} == 0)); then
     printf 'No installation of Waldo was found, so nothing was removed.\n'
