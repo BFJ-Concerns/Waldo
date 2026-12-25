@@ -1170,10 +1170,12 @@ click, for which it has to know where the window is. Niri says that of a
 floating window, and a tiled window as large as its output leaves no doubt. Any
 other tiled window Waldo looks for in a picture of the output, by what surrounds
 it: a focus ring, a border or a gap, of one plain colour on every side. It does
-not find a window that has a gradient or a wallpaper straight round it, that
-touches another of the same colour, or that lies partly outside the output. Any
-other click with nothing to show has the text after it refused, as it may open a
-menu or another window.
+not find a window that has a wallpaper or most gradients straight round it, that
+touches another of the same colour, or that lies partly outside the output. Nor
+does it find one that reaches the edge of the output and shows only one of its
+sides, as a window of full height in a layout without gaps, since a line inside
+another window can look the same. Any other click with nothing to show has the
+text after it refused, as it may open a menu or another window.
 
 A click in the field that has the focus also lets text follow where the input
 before the click showed nothing, as a drag across an empty part of a window
