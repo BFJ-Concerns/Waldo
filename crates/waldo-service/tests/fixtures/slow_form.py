@@ -54,8 +54,8 @@ class LateInput:
         event = controller.get_current_event()
         if event.get_event_type() not in HELD_BACK:
             return False
-        if self.given_back is not None:
-            # Nothing else arrives between an event's return and its handling.
+        # Input that arrived before the event was given back can come ahead of it.
+        if event == self.given_back:
             self.given_back = None
             GLib.idle_add(self.handled)
             return False

@@ -685,6 +685,8 @@ test_private_desktops() {
         "$gtk_runtime" -p waldo-service --test nested_service
     test_with_prerequisites text_entry_finds_the_focus_input_gave_without_observing_it \
         "$gtk_runtime" -p waldo-service --test nested_service
+    test_with_prerequisites an_application_that_stands_still_as_text_is_typed_gets_it_all \
+        "$gtk_runtime" -p waldo-service --test nested_service
     test_with_prerequisites long_text_goes_in_whole_and_its_receipt_says_so \
         "$gtk_runtime" -p waldo-service --test nested_service
     test_with_prerequisites typing_stops_where_its_window_loses_the_focus \

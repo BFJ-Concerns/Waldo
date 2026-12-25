@@ -56,6 +56,14 @@ const CONFIRM_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long a compositor that has fallen behind is waited for partway
 /// through an action's keys, each time it falls behind.
 const CATCH_UP_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long after one burst of an action's keys the next goes out, at the
+/// soonest. A compositor takes keys in far faster than an application may, and
+/// disconnects one that leaves too many unread, which ends it with whatever
+/// was open in it. Niri was seen to keep a frozen GTK window that 10,000
+/// characters were typed into, and to disconnect one at 30,000. At this pace,
+/// some 2,000 characters a second, an application can stand still for about
+/// five seconds.
+pub(crate) const BURST_INTERVAL: Duration = Duration::from_millis(4);
 /// How soon a compositor with nothing else in hand answers. One that takes
 /// longer was busy, as with a frame, and has the input that came meanwhile to
 /// see to next.
@@ -75,6 +83,8 @@ pub(crate) struct Device {
     _seat_keyboard: Option<wl_keyboard::WlKeyboard>,
     /// [`CATCH_UP_TIMEOUT`], which a test shortens.
     pub(crate) catch_up_timeout: Duration,
+    /// [`BURST_INTERVAL`], which a test of something else shortens.
+    pub(crate) burst_interval: Duration,
     /// Called with each key as it is queued, so a test can act partway
     /// through a dispatch.
     #[cfg(test)]
@@ -186,6 +196,7 @@ impl Device {
                 registry,
                 _seat_keyboard: seat_keyboard,
                 catch_up_timeout: CATCH_UP_TIMEOUT,
+                burst_interval: BURST_INTERVAL,
                 #[cfg(test)]
                 on_key: None,
             },

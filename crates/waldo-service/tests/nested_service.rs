@@ -47,11 +47,28 @@ impl TestDirectory {
         fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
         Self(path)
     }
+
+    /// Where a window of the test keeps the record `name` of what reached
+    /// it: in memory, since a window that waits for a busy disk to take its
+    /// record answers nobody meanwhile.
+    fn record(&self, name: &str) -> PathBuf {
+        let records = self.records();
+        fs::create_dir_all(&records).unwrap();
+        records.join(name)
+    }
+
+    fn records(&self) -> PathBuf {
+        let runtime = env::var_os("XDG_RUNTIME_DIR").expect("a systemd user manager sets it");
+        Path::new(&runtime).join(self.0.file_name().unwrap())
+    }
 }
 
 impl Drop for TestDirectory {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+        if env::var_os("XDG_RUNTIME_DIR").is_some() {
+            let _ = fs::remove_dir_all(self.records());
+        }
     }
 }
 
@@ -927,7 +944,7 @@ async fn text_typed_into_a_field_settles_while_its_caret_blinks() {
     let mut client = connect_daemon(&socket, "caret-blink").await;
     let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
 
-    let record = root.0.join("text-entry.json");
+    let record = root.record("text-entry.json");
     let environment = ambient.launch_environment();
     let mut command = Command::new("python3");
     command
@@ -1249,7 +1266,7 @@ async fn text_entry_finds_the_focus_input_gave_without_observing_it() {
     let mut client = connect_daemon(&socket, "text-entry").await;
     let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
 
-    let record = root.0.join("text-entry.json");
+    let record = root.record("text-entry.json");
     let environment = ambient.launch_environment();
     let mut command = Command::new("python3");
     command
@@ -1504,7 +1521,7 @@ async fn long_text_goes_in_whole_and_its_receipt_says_so() {
     let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
     let mut client = connect_daemon(&socket, "long-text").await;
     let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
-    let record = root.0.join("text-entry.json");
+    let record = root.record("text-entry.json");
     let _app = launch_text_entry(&ambient, &record);
     let (mut frame, ..) = observe_field_b(&mut client, &desktop, None, None).await;
 
@@ -1578,6 +1595,54 @@ async fn long_text_goes_in_whole_and_its_receipt_says_so() {
     }
 }
 
+/// An application that stands still for some seconds as long text is typed
+/// into it, as a busy one does, is still connected when it goes on, and takes
+/// in the whole text.
+#[tokio::test]
+#[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
+async fn an_application_that_stands_still_as_text_is_typed_gets_it_all() {
+    let root = TestDirectory::new("wdfroze");
+    let ambient =
+        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+    let socket = root.0.join("controller.sock");
+    let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
+    let mut client = connect_daemon(&socket, "frozen-window").await;
+    let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
+    let record = root.record("text-entry.json");
+    let app = launch_text_entry(&ambient, &record);
+    let (frame, ..) = observe_field_b(&mut client, &desktop, None, None).await;
+    // The key sink, two Tabs on, takes keys in faster than a field does.
+    let tab = pressed(&["Tab"]);
+    let result = send_act(&mut client, &frame, vec![tab.clone(), tab]).await;
+    assert_executed(&result, 2);
+
+    // Sent as fast as the compositor takes it, all of this would be waiting
+    // for the application long before it went on.
+    let text = "0123456789".repeat(3_000);
+    let arrived = || {
+        let recorded = recorded_fields(&record);
+        recorded["typed"].as_str().unwrap_or("").to_owned()
+    };
+    let standstill = async {
+        eventually("the typing to begin", || {
+            (!arrived().is_empty()).then_some(())
+        })
+        .await;
+        let stopped = Stopped::stop(&app);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        drop(stopped);
+    };
+    let long_text = typed(&text, waldo_protocol::TextRoutePreference::VirtualKeyboard);
+    let typing = send_act(&mut client, &frame, vec![long_text]);
+    let (result, ()) = tokio::join!(typing, standstill);
+    assert_executed(&result, 1);
+    eventually("the whole text to arrive", || {
+        (arrived().len() >= text.len()).then_some(())
+    })
+    .await;
+    assert!(arrived() == text, "the text arrived changed");
+}
+
 /// What a person does to the windows of their desktop as an agent types.
 #[derive(Clone, Copy, Debug)]
 enum Turn {
@@ -1615,7 +1680,7 @@ async fn typing_stops_where_its_window_loses_the_focus() {
     let text = "0123456789".repeat(6_000);
 
     for turn in [Turn::Away, Turn::Closes, Turn::Opens] {
-        let named = |name: &str| root.0.join(format!("{turn:?}-{name}"));
+        let named = |name: &str| root.record(&format!("{turn:?}-{name}"));
         let (other_record, typed_record) = (named("other.json"), named("typed.json"));
         let opens = named("opens");
         let _other = launch_gtk(
@@ -1779,7 +1844,7 @@ impl SlowForm {
         let daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
         let mut client = connect_daemon(&socket, test).await;
         let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
-        let record = root.0.join("slow-form.json");
+        let record = root.record("slow-form.json");
         let delay = delay.as_millis().to_string();
         let mut app = launch_gtk(
             &ambient,
@@ -2010,14 +2075,14 @@ async fn an_accessibility_action_reaches_only_the_window_its_observation_had_foc
     let mut client = connect_daemon(&socket, "grounded-window").await;
     let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
 
-    let first_record = root.0.join("first.json");
+    let first_record = root.record("first.json");
     let mut first = launch_text_entry(&ambient, &first_record);
     let probe = test_probe(&root, "Waldo text entry probe");
     wait_for_window(&mut client, &desktop, &probe, &mut first).await;
     let (_, first_window, first_field) = observe_field_b(&mut client, &desktop, None, None).await;
 
     // A second window opens and takes focus.
-    let second_record = root.0.join("second.json");
+    let second_record = root.record("second.json");
     let mut second = launch_text_entry(&ambient, &second_record);
     // An observation that names no window reads the focused one alone.
     let (focused_second, _, second_field) =
@@ -2071,12 +2136,12 @@ async fn an_element_action_reaches_a_window_beside_the_focused_one_and_leaves_fo
     let mut client = connect_daemon(&socket, "beside-the-focus").await;
     let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
 
-    let first_record = root.0.join("first.json");
+    let first_record = root.record("first.json");
     let mut first = launch_text_entry(&ambient, &first_record);
     let probe = test_probe(&root, "Waldo text entry probe");
     wait_for_window(&mut client, &desktop, &probe, &mut first).await;
     let (_, first_window, _) = observe_field_b(&mut client, &desktop, None, None).await;
-    let second_record = root.0.join("second.json");
+    let second_record = root.record("second.json");
     let _second = launch_text_entry(&ambient, &second_record);
     let (opened, second_window, _) =
         observe_field_b(&mut client, &desktop, None, Some(&first_window)).await;
@@ -2233,7 +2298,7 @@ async fn a_qt_applications_elements_are_named_and_worked_in_the_window_they_were
     let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
 
     // One process has both windows, each with the same controls.
-    let record = root.0.join("qt.json");
+    let record = root.record("qt.json");
     let mut app = Process(qt_controls(&ambient, &record).spawn().unwrap());
     for name in ["Waldo Qt window one", "Waldo Qt window two"] {
         wait_for_window(&mut client, &desktop, &test_probe(&root, name), &mut app).await;
@@ -2355,7 +2420,7 @@ async fn qt_windows_of_one_title_are_given_their_own_elements_or_none() {
     // Two of the windows have the same controls. The third has none, and Qt
     // publishes no accessible window for it. With no title bar of Qt's own,
     // the others' extents are their windows' sizes.
-    let record = root.0.join("plain.json");
+    let record = root.record("plain.json");
     let mut command = qt_controls(&ambient, &record);
     command
         .arg("Document")
@@ -2416,7 +2481,7 @@ async fn qt_windows_of_one_title_are_given_their_own_elements_or_none() {
         (1.0, [(620, 460), (560, 400)]),
         (1.5, [(900, 640), (600, 480)]),
     ] {
-        let record = root.0.join(format!("scaled-{scale}.json"));
+        let record = root.record(&format!("scaled-{scale}.json"));
         let mut command = qt_controls(&ambient, &record);
         command
             .args(["Document", "two"])
@@ -2582,7 +2647,7 @@ async fn an_application_that_stopped_answering_holds_no_call_and_no_stop() {
     let mut client = connect_daemon(&socket, "hung-application").await;
     let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
 
-    let record = root.0.join("text-entry.json");
+    let record = root.record("text-entry.json");
     let environment = ambient.launch_environment();
     let mut command = Command::new("python3");
     command
@@ -3303,7 +3368,7 @@ async fn a_clipboard_reader_that_stops_reading_holds_neither_the_paste_nor_the_s
     let mut client = connect_daemon(&socket, "stalled-reader").await;
     let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
 
-    let record = root.0.join("text-entry.json");
+    let record = root.record("text-entry.json");
     let environment = ambient.launch_environment();
     let mut command = Command::new("python3");
     command
@@ -3587,7 +3652,7 @@ impl OrderPage {
             assert!(Instant::now() < deadline, "no page: {:?}", current.windows);
             tokio::time::sleep(Duration::from_millis(100)).await;
         };
-        let other = launch_text_entry(ambient, &root.0.join("other.json"));
+        let other = launch_text_entry(ambient, &root.record("other.json"));
         let (_, focused, _) = observe_field_b(&mut client, &desktop, None, None).await;
         let page = Self {
             client,
