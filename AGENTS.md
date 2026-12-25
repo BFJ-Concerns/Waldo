@@ -166,8 +166,9 @@ them:
   What only a reader of the code needs goes in a `//` comment there. The Codex CLI
   gives the model a schema whole only up to 5,000 bytes, and a test holds each
   tool's below that. `act` therefore takes a request of its own, in `act.rs`, that
-  says in less room what the protocol's `ActRequest` does. An action added to the
-  protocol is added there as well.
+  says in less room what the protocol's `ActRequest` does. Its comments say only
+  what a value is, and the tool's description says what the actions do. An action
+  added to the protocol is added there as well.
 - A refusal, an error or a limitation says what to do next, where it is worded.
 
 The server's instructions, in `guidance.rs` as well, are for a client with no
