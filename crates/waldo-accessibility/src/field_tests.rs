@@ -356,6 +356,34 @@ fn an_entry_answered_slowly_is_confirmed_and_one_never_answered_ends() {
 }
 
 #[test]
+fn an_entry_waits_for_an_application_that_is_slow_over_every_answer() {
+    // The field's place takes longer to read than half a second, and the text
+    // shows more than two seconds after it was entered.
+    let shown_after = Mutex::new(None);
+    let bus = ScriptedBus::start("before", (6, 6), move |call, field| {
+        let mut shown_after = shown_after.lock().unwrap();
+        match (call, &mut *shown_after) {
+            ("EditableText.InsertText", _) => {
+                *shown_after = Some(9);
+                return Answer::Unchanged;
+            }
+            ("Text.CharacterCount", Some(0)) => {
+                (field.text, field.selection) = ("beforeXY".into(), (8, 8));
+            }
+            ("Text.CharacterCount", Some(reads)) => {
+                *reads -= 1;
+                thread::sleep(Duration::from_millis(250));
+            }
+            ("Text.CharacterCount", None) => thread::sleep(Duration::from_millis(600)),
+            _ => {}
+        }
+        Answer::AsUsual
+    });
+    enter(&bus, "XY").unwrap();
+    assert_eq!(bus.field().text, "beforeXY");
+}
+
+#[test]
 fn a_stop_gives_up_an_entry_the_field_does_not_answer() {
     let bus = ScriptedBus::start("before", (6, 6), |call, _| match call {
         "EditableText.InsertText" => Answer::Never,
@@ -496,20 +524,17 @@ fn a_call_given_up_after_it_changed_the_field_is_followed_by_none() {
         assert!(after_edit(&bus, unanswered).is_empty(), "{:?}", bus.calls());
     }
 
-    // The deadline gives up a caret the field has moved and not answered.
+    // A caret the field has moved and not answered is seen where it was sent,
+    // and is not sent again.
     let bus = ScriptedBus::start("ab", (1, 1), |call, _| match call {
         "Text.SetCaretOffset" => Answer::Unanswered,
         _ => Answer::AsUsual,
     });
-    let failure = enter(&bus, "XY").unwrap_err();
-    assert!(
-        matches!(failure, ActionExecutionFailure::Indeterminate { .. }),
-        "{failure:?}"
-    );
-    assert_eq!(failure.error().code, ErrorCode::VerificationFailed);
+    enter(&bus, "XY").unwrap();
     let field = bus.field();
     assert_eq!((field.text.as_str(), field.selection), ("aXYb", (3, 3)));
-    assert!(after_edit(&bus, "Text.SetCaretOffset").is_empty());
+    let sent = |call: &&String| *call == "Text.SetCaretOffset";
+    assert_eq!(bus.calls().iter().filter(sent).count(), 1);
 }
 
 #[test]

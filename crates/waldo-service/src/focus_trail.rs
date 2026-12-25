@@ -28,7 +28,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use waldo_accessibility::{FocusView, FocusedElement, TextPlace, Unshown};
+use waldo_accessibility::{FocusView, FocusedElement, Patience, TextPlace, Unshown};
 use waldo_action::{ActionExecution, ActionExecutionFailure};
 use waldo_controller::ExecutionToken;
 use waldo_protocol::{
@@ -37,8 +37,9 @@ use waldo_protocol::{
 };
 
 /// How long a window may show nothing new before the input sent to it counts
-/// as not seen to be handled. Text after it is then refused, so an application
-/// slower than this has nothing entered in the wrong place.
+/// as not seen to be handled, and longer where its application is slow to
+/// answer. Text after it is then refused, so an application slower than this
+/// has nothing entered in the wrong place.
 const SHOWN_DEADLINE: Duration = Duration::from_secs(2);
 /// How much longer it may show nothing new for each character typed, as a
 /// page that is busy with every key may show none of them before the last.
@@ -452,9 +453,10 @@ fn settle(
     sight: &dyn FocusSight,
     cancellation: &ExecutionToken,
 ) -> Result<Standing, ActionExecutionFailure> {
-    let patience = sent.patience();
-    let limit = Instant::now() + patience + WATCH_LIMIT;
-    let mut last = (sent.before.clone(), Instant::now());
+    let time = sent.time_to_show();
+    let limit = Instant::now() + time + WATCH_LIMIT;
+    let mut patience = Patience::new(time);
+    let mut last = sent.before.clone();
     let mut known = sent.before.as_ref().and_then(focused_handle);
     loop {
         if cancellation.is_cancelled() {
@@ -481,12 +483,17 @@ fn settle(
         if unseen && known.is_some() && sent.behind_unseen.is_none() {
             return Ok(Standing::Unseen);
         }
-        let now = Instant::now();
-        if !unseen && last.0.as_ref() != Some(&view) {
-            last = (Some(view.clone()), now);
+        if unseen || last.as_ref() == Some(&view) {
+            patience.answered();
+        } else {
+            last = Some(view.clone());
+            patience.restart();
         }
-        let unchanged = now.duration_since(last.1);
-        let out_of_time = unchanged >= patience || now >= limit;
+        let unchanged = patience.waited();
+        // A browser that has yet to list its page was asked many times over
+        // for that one view.
+        let asked_enough = matches!(view, FocusView::Pending(_)) && unchanged >= time;
+        let out_of_time = patience.is_spent() || asked_enough || Instant::now() >= limit;
         let effect = sent.effect(&view, sight)?;
         let usable = !for_text || sent.takes_text(&view);
         let (steady, owed) = match effect {
@@ -566,7 +573,7 @@ impl Sent {
 
     /// How long the window may show nothing new before this input counts as
     /// not seen to be handled.
-    fn patience(&self) -> Duration {
+    fn time_to_show(&self) -> Duration {
         // A field that gives no text to read never shows what is typed.
         let typed = match (&self.before, self.input) {
             (Some(FocusView::On(FocusedElement { place: Some(_), .. })), Input::Text(typed)) => {
@@ -803,6 +810,8 @@ mod tests {
         places: RefCell<Vec<Option<LogicalRect>>>,
         /// How many looks the window keeps the focus for.
         held_for: usize,
+        /// How long its application takes over each look.
+        answers_in: Duration,
     }
 
     impl Shows {
@@ -813,6 +822,7 @@ mod tests {
                 under: None,
                 places: RefCell::new(vec![Some(whole_screen())]),
                 held_for: usize::MAX,
+                answers_in: Duration::ZERO,
             }
         }
     }
@@ -838,6 +848,7 @@ mod tests {
     impl FocusSight for Shows {
         fn view(&self, _: Option<&ElementHandle>) -> Result<FocusView, ProtocolError> {
             self.looks.set(self.looks.get() + 1);
+            thread::sleep(self.answers_in);
             Ok(next(&self.views))
         }
 
@@ -964,6 +975,18 @@ mod tests {
             run(&sight, &[chord(&["ctrl", "n"]), text("note")]).unwrap_err(),
             (1, ErrorCode::WaitFailed)
         );
+    }
+
+    #[test]
+    fn a_window_slow_to_answer_is_given_longer_to_show_where_the_focus_went() {
+        // The key's effect shows only after the two seconds that a window
+        // quick to answer has.
+        let mut views = vec![field("name", 5); 10];
+        views.push(field("password", 0));
+        let mut sight = Shows::new(views);
+        sight.answers_in = Duration::from_millis(250);
+        run(&sight, &[chord(&["tab"]), text("secret")]).unwrap();
+        assert_eq!(sight.looks.get(), 11);
     }
 
     #[test]
@@ -1396,19 +1419,13 @@ mod tests {
             behind_unseen: None,
         };
         let typed = Input::Text(19);
-        let patience = |sent: Sent| sent.patience().as_millis();
-        assert_eq!(
-            patience(sent(field("name", 0), Owed::Nothing, typed)),
-            11_500
-        );
+        let time = |sent: Sent| sent.time_to_show().as_millis();
+        assert_eq!(time(sent(field("name", 0), Owed::Nothing, typed)), 11_500);
         let owed = Owed::Characters(19);
-        assert_eq!(patience(sent(field("name", 4), owed, Input::Other)), 11_500);
+        assert_eq!(time(sent(field("name", 4), owed, Input::Other)), 11_500);
+        assert_eq!(time(sent(FocusView::Nowhere, Owed::Nothing, typed)), 2_000);
         assert_eq!(
-            patience(sent(FocusView::Nowhere, Owed::Nothing, typed)),
-            2_000
-        );
-        assert_eq!(
-            patience(sent(field("name", 0), Owed::Nothing, Input::Text(i32::MAX))),
+            time(sent(field("name", 0), Owed::Nothing, Input::Text(i32::MAX))),
             32_000
         );
     }
