@@ -40,8 +40,8 @@ up to date when you upgrade.
 3. If you would rather have everything in the prompt, add the files after
    `SKILL.md`, each under its path, and say that this is where to look for them.
    Together they are several times as long as `SKILL.md`.
-4. After you upgrade Waldo, copy `SKILL.md` into the prompt again. It changes
-   with what Waldo does.
+4. After you upgrade Waldo, copy `SKILL.md` into the prompt again, and the
+   other files too if you put them there. They change with what Waldo does.
 
 If your agent's prompt has no room for the whole of `SKILL.md`, keep its opening
 and the sections *The operator's permission*, *Naming the desktop*, *Control
@@ -50,4 +50,5 @@ what it may not use, and from acting on a desktop that has changed. Send it to
 the file for the rest.
 
 Keep the JSON examples as they are. Agents otherwise make up actions and fields
-that Waldo doesn't have. `waldo schema` prints the full schema of every request.
+that Waldo doesn't have. `waldo schema` prints the full schema of every request
+but the `permission` tool's, which the MCP server gives with its list of tools.
