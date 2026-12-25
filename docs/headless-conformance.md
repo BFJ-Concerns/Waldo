@@ -52,6 +52,30 @@ the versions those binaries require.
 
 ## Reading the evidence
 
+The verdict and the evidence use these names:
+
+- A **cell** is one thing the campaign judges. It ends as passed, failed or
+  unavailable. The verdict counts inconclusive cells too, but no check gives that
+  result to a cell.
+- **Admission**, or the preflight, is the check that a toolkit's fixture can run
+  here and that its window can be seen from outside it. The campaign tries the
+  toolkit only where it is admitted.
+- A **toolkit journey** types text, presses keys, clicks, and changes workspace
+  and window focus in one toolkit's fixture. There is one for each toolkit.
+- The **legacy circuits** are three sets of checks on GTK fixtures:
+  - the **coordinate circuits**, `legacy-coordinate-completion`, click a grid four
+    ways: one that changes late, one that keeps changing after the click, one
+    under an invisible widget that takes the click, and one where of two checks
+    asked for with the click one holds and the other does not;
+  - the **accessibility circuit**, `legacy-accessibility`, tries each
+    accessibility action, and has one refused on an element that was replaced;
+  - the **clipboard circuit**, `legacy-clipboard`, is
+    [described below](#the-clipboard-circuit).
+- The **coherent Act**, `coherent-act`, is one batch on the GTK fixture that
+  drags, clicks, types, waits for a process to end and takes a picture.
+- The **mixed-application task** goes through all four fixtures in one journey,
+  [described below](#the-mixed-application-task).
+
 The command ends with the campaign's verdict: whether it passed; a row
 for each of GTK, Qt, Electron and XWayland, and one for the desktop's own
 cells, counting the cells passed, failed, inconclusive and unavailable;
@@ -73,26 +97,28 @@ also as `fixture-output.log`. Every fixture runs in English whatever the
 session's language, since the circuits find some controls by the names a
 toolkit gives them.
 
-A journey or coherent Act that fell short names everything it lacked, judged
-from the fixture's last state where an input it waited for never came. An Act
-that stopped part-way is told first, with its stop reason, the action that
-failed and why. In the coherent Act that is how a wait that ran out is told,
-beside the awaited process not being seen to end. An Act that Waldo refused
-whole left nothing to judge, and the cell gives the refusal. A circuit that
-could not go on names the checks that had failed before that, and the
-coordinate circuits after it are told as not judged. Where the first of those is
-the one that could not go on, the others are not mentioned. An error that ends the
-campaign before its verdict names the cells that had failed by then.
+What a failed cell gives as its reason depends on how it failed:
+
+| What happened | What the verdict shows |
+| --- | --- |
+| A journey or the coherent Act fell short | Everything it lacked, judged from the fixture's last state where an input it waited for never came |
+| An Act stopped part-way | First its stop reason, the action that failed and why, then what was lacking. In the coherent Act, a wait that ran out is reported this way, beside the awaited process not being seen to end |
+| Waldo refused an Act whole | The refusal alone, since there was nothing to judge |
+| The accessibility or clipboard circuit could not go on | The error, and the checks that had failed before it |
+| The first coordinate circuit, [the delayed change](#the-delayed-change), could not go on | That error, and the checks that had failed before it. The other three were not tried, and are not mentioned |
+| A later coordinate circuit failed or could not go on | Every check that failed. A circuit that gave no result, or was not tried because of an earlier one, is `not judged` |
+
+An error that ends the campaign before its verdict names the cells that had
+failed by then.
 
 An error, an Act that stopped part-way or a toolkit journey that fell short
-sends Stop. Every clean-up step then
-runs, and one that also fails is told by its name, beside everything the checks
-found. Interrupting the verifier, or sending it SIGTERM, asks its controller to end first, so that it releases
-held keys and gives back a clipboard it holds, and then ends the fixtures. That
-can take some 25 seconds. A
-campaign fails where its controller had to be killed, crashed or exited with a
-failure. It still writes its summary, with the reason under
-`controller_shutdown_error`.
+sends Stop. Every clean-up step then runs, and one that also fails is reported by
+its name, beside everything the checks found. Interrupting the verifier, or
+sending it SIGTERM, asks its controller to end first, so that it releases held
+keys and gives back a clipboard it holds, and then ends the fixtures. That can
+take some 25 seconds. A campaign fails where its controller had to be killed,
+crashed or exited with a failure. It still writes its summary, with the reason
+under `controller_shutdown_error`.
 
 Each toolkit journey types a private text. The saved request holds a label
 in its place, and the campaign ends by looking for that text in everything
@@ -112,7 +138,7 @@ the fixture through a window focus Act. The workspace and window focus
 records give Niri's focused ID before and after each Act and the target
 ID. Each Act must have moved focus to its target, and the window must end
 on the workspace it began on, with that workspace focused. A focus Act that
-stopped part-way is told, and Niri's focus is judged all the same.
+stopped part-way is reported, and Niri's focus is judged all the same.
 
 The coherent Act checks where the pointer ended on the GTK surface after the
 entry click. It also checks that the process named by its Wait was reaped
@@ -141,7 +167,7 @@ separate process holds what was there from before the first change. It goes
 on serving the clipboard after the verifier has exited, until something
 else is copied, and gives it back by itself if the verifier is killed. A
 clipboard that could not be given back fails the circuit, and so does any
-other check its summary names. Each is told, whichever others failed. A read
+other check its summary names. Each is reported, whichever others failed. A read
 that gets no answer fails with its time limit instead of holding the
 campaign. The cancelled paste counts only where the Stop came while it was
 waiting. On a machine so busy that the paste ran out its own second first,

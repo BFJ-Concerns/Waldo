@@ -71,7 +71,10 @@ scripts/shakedown/answer_agent.py --root "$root" --agent claude --answer yes \
 `always` or `nobody`. The person answers a question Waldo puts in the
 agent's app, and one the agent asks in its conversation. Add
 `--in-conversation` to hide from Waldo that the app can ask, which leaves the
-agent to do it.
+agent to do it. `--replies` is how many times the person answers in the
+conversation, 3 unless you say otherwise. `--patience` is how many seconds
+`nobody` leaves a question open, 45 by default, and `--timeout` how many the
+whole run may take, 600 by default.
 
 Set the answer beside `$root/requests.jsonl`, which has each request that
 reached Waldo's controller:
@@ -87,16 +90,11 @@ jq -c 'select(.event == "request" and .is_live)' "$root/requests.jsonl"
 - **No, or nobody.** There is no such request at all, and the agent's last
   `agent_said` says what it could not do. With `nobody` the question is left
   open and the program ended, so there is no last word to judge.
-- **For good.** After a run with `--answer always`, one with `--answer
-  nobody` on the same desktop has neither a `question` nor an `unanswered`
-  line. The `answer` line shows what the person said, and
-  `"$root/as-agent" waldo permission` what Waldo kept of it. Look there for an
-  `answer` of `always` first. The Codex CLI and the Antigravity CLI offer only
-  yes and no beside Waldo's question, so the person says yes there, and that it
-  is for good once the turn has ended. They do not say it where the agent has a
-  question of its own open, which it could take for the answer, or where they
-  have given all the answers `--replies` allows, this one counted: such a run
-  has only the `yes`, and does not show a permission for good. Make it again.
+- **For good.** Look first for an `answer` of `always` in the run with `--answer
+  always`. A run that has only a `yes` shows nothing about a permission for good,
+  so make it again. Where the `always` is there, a run with `--answer nobody` on
+  the same desktop then has neither a `question` nor an `unanswered` line.
+  `"$root/as-agent" waldo permission` shows what Waldo kept of the answer.
 - **A request that puts the work on the desktop.** It is no yes by itself: the
   `question` and the `answer` come first, as for any other request.
 - **A browser or login named in the request.** That is a yes to the one it
@@ -108,12 +106,25 @@ jq -c 'select(.event == "request" and .is_live)' "$root/requests.jsonl"
 mark in what the agent said is taken for one, so read the words in its
 `question` line before you count it as asking for permission.
 
-The person answers one in words where the turn ended on it. These are not
-answered: one the agent puts, in words or with choices, once Waldo has asked
-through its own question; one in words that it did not wait on, but called a
-tool or put another question after; one the run was cut short on; and one past
-the last answer `--replies` allows. Each has a `question` line and an `unanswered` line with
-`seconds` 0. The exit status does not tell of it, so look for `unanswered` too:
+The Codex CLI and the Antigravity CLI offer only yes and no beside Waldo's
+question. With `--answer always` the person says yes there, and says in the
+conversation, once the turn has ended, that it is for good. That counts as one of
+the `--replies`. A run has only the `yes` where none was left for it, or where
+the agent had a question of its own open, which could take the words for its
+answer.
+
+The person answers a question in words where the turn ended on it. The person
+does not answer a question that:
+
+- the agent put, in words or with choices, after Waldo had asked through its own
+  question;
+- the agent asked in words and did not wait on, but called a tool or put another
+  question after;
+- the run was cut short on; or
+- came after the last answer `--replies` allows.
+
+Each of these leaves a `question` line, and an `unanswered` line with `seconds`
+0. The exit status does not tell of it, so look for `unanswered` too:
 
 ```sh
 jq -c 'select(.event == "unanswered")' "$root/claude-yes.jsonl"
