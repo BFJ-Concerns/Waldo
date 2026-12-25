@@ -41,10 +41,10 @@ request is right.
   earlier in the batch. Put an absolute pointer movement before it.
 - `permission_needed`: the request is about the operator's live desktop,
   and no yes of theirs for it stands. Nothing was looked at or done. The
-  message says why: they said no, the question their app put was closed
-  without an answer, or the app cannot put it, which alone leaves you to ask
-  in the conversation. `references/asking-permission.md` says what each asks
-  of you. Once a yes is recorded, send the same request again.
+  message says why: the answer to Waldo's question was no, the question was
+  closed without an answer, or the app cannot put it, which alone leaves you
+  to ask in the conversation. `references/asking-permission.md` says what each
+  asks of you. Once a yes stands, send the same request again.
 - `unsupported_capability`: the desktop, the source or the route cannot do
   what was asked. Where the cause is the desktop's or a backend's, a
   limitation in Query gives the same reason; where it is the request's own
@@ -101,9 +101,10 @@ request is right.
   a Stop of yours withdrew it, as the message then says, Waldo is shutting
   down, or this was a spare copy of the Act. A Stop withdraws every Act sent
   before it that has not begun, one still waiting on the operator's
-  permission included, so do not send that Act again as a retry. Where it is
-  still wanted, plan it from a new observation: the operator is asked again
-  if no yes stands by then. A spare copy is one your app sent with an answer
+  permission included, so do not send that Act again as a retry. A yes they
+  give after that Stop is not kept, and the message says so if one came. Where
+  the Act is still wanted, plan it from a new observation: the operator is
+  asked again if no yes stands by then. A spare copy is one your app sent with an answer
   of the operator's that Waldo had already taken or no longer waited for, as
   after a restart. The message then says that an earlier copy may have run.
   Go by that copy's result or, without one, Observe before you decide whether

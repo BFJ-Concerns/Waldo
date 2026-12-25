@@ -1,5 +1,5 @@
 ---
-description: What ./install-local does, how it proves the installation in each supported agent, and rehearsal installs
+description: What ./install-local does, how it proves the installation in each supported agent, upgrading, removing Waldo, and rehearsal installs
 ---
 
 # Installing Waldo
@@ -50,8 +50,8 @@ whether or not a supported one is present.
 Where the machine lacks something a private desktop needs, such as Xvfb, the
 installer still installs Waldo and the plugin, but no agent is asked to try
 it. It says so and names what is missing, and the environment file has
-`plugin_loaded` and `mcp_image_delivery` false, with the reason in
-`proof_limitation`. Where the controller says it can run a private desktop
+`installation.plugin_loaded` and `installation.mcp_image_delivery` false, with
+the reason in `installation.proof_limitation`. Where the controller says it can run a private desktop
 and the one for the proofs does not start, the installation fails with the
 controller's reason.
 
@@ -62,8 +62,10 @@ the summary of its proof turn. It also requires the binary checksum, the
 source revision and working-tree status to have been obtained. Once
 building has begun, a failure at any later step, a failed proof or a failed
 metadata probe included, replaces the file with one that records the
-installation as unavailable and names the step that failed; that file holds
-no agent records. A refusal before building leaves the file as it was, as for
+installation as unavailable and has the step that failed, and the reason where
+the installer knows it, in `installation.diagnostic`; that file holds
+no agent records. An interruption is recorded there as one, with nothing to
+correct. A refusal before building leaves the file as it was, as for
 an argument, a missing command, no Niri session, an unsuitable setting or an
 unreadable marketplace manifest.
 
@@ -79,7 +81,8 @@ If an agent's proof is still running after five minutes, the installer
 terminates the turn, allowing up to five seconds for it to shut down.
 The installer names the agent that timed out and continues with the
 remaining agents. If an agent command fails before the deadline, the
-installer reports its exit status.
+installer reports its exit status. Either way it passes on what the agent said
+last, such as that you are not signed in.
 
 The environment file records the live desktop's outputs and keyboard layout,
 from the installer's own `waldo query`, which takes no picture. It marks as
@@ -91,30 +94,116 @@ see what the controller currently offers.
 
 ## Checking the installation
 
-A normal installation ends by printing a command that queries the controller
-from a shell. It includes the installed `waldo` path, the configuration home
-and any explicit socket override. Add `--include-windows` to include the live
-desktop's window list.
+`waldo --version` prints the release and the commit it was built from, with
+`-modified` after a commit whose checkout had changes of its own.
 
-A new agent session starts the plugin's `waldo-mcp` by absolute path with the
-installation's runtime overrides.
+A normal installation ends by printing a command that queries the controller
+from a shell. Add `--include-windows` to include the live desktop's window
+list.
+
+To see what the installer proved, with the environment file in its usual place:
+
+```sh
+jq '.installation | {available, plugin_loaded, mcp_image_delivery, proof_limitation}' \
+    ~/.local/state/waldo/environment.json
+```
+
+The first three are `true` and the last is `null` where the agents on `PATH`
+loaded the plugin and were given a picture. With none on `PATH`, the second and third are
+`false` and `installation.server_proof` has the result instead.
+
+The installer records what it was given and where it put things in
+`share/waldo/installation.json`, beside the `bin` directory the programs are
+in. The programs read their configuration home and any overrides there, so
+`waldo` in any shell uses the same controller and the same permissions as your
+agents.
+
+An agent starts the plugin's `waldo-mcp` by absolute path with the
+installation's runtime overrides. Many apps keep that server running from one
+session to the next, so after an upgrade a new session can still have the old
+one, until you quit the app.
 
 ## Upgrading
 
 1. Pull the new changes into your checkout.
 2. Run `./install-local` again from a terminal inside your Niri session. It
    goes through every step above, and restarts the `waldod` service, which ends
-   any private desktop still running.
-3. Start a new session in each agent you use, so that it starts the new MCP
-   server.
+   any private desktop still running. It needs none of the
+   [settings](configuration.md#installer-settings) you installed with.
+3. Quit each app you use an agent in, and open it again. Many apps keep Waldo's
+   server running from one session to the next, and go on with the old one
+   until you quit them.
+
+The installer finds the Waldo your `waldod` service runs, or else the one in the
+usual Cargo directory, and prints where it is. Everything goes back where it
+was, from any shell, and the runtime settings you gave before are kept and
+listed.
+
+If you do give a setting, it wins. The installer then says what moves, and from
+where to where. What was in the earlier place stays until you run
+`./uninstall-local`, which clears both.
+
+Only `WALDO_` settings move anything. Where your shell has another
+`XDG_CONFIG_HOME`, `CLAUDE_CONFIG_DIR` or `CODEX_HOME` than Waldo was installed
+with, the installer says so and stays with the first. To change over, run
+`./uninstall-local` and then `./install-local`. Your settings and the permissions
+you gave for good stay in the earlier configuration home, and are not used from
+the new one.
+
+An installation made before the installer kept a record is found too, by its
+service, its environment file and your agents' marketplaces. Two things leave no
+trace: an environment file you had put somewhere else is written in the usual
+place this time, and the plugin goes into the Claude Code and Codex CLI
+directories of the shell you run this in.
 
 Other plugins in the marketplaces the installer writes to keep their entries.
 
+## Removing Waldo
+
+Run `./uninstall-local` in your checkout. It needs no settings, even if you
+installed with some: it goes by what the installer recorded, including the
+places it used before an upgrade with other settings. If you deleted the
+checkout, clone Waldo again and run it there. It does not have to be the same
+version.
+
+It removes:
+
+- the plugin from each supported agent, with the marketplace the installer made
+  for it;
+- the `waldod` service, which ends any private desktop still running;
+- `waldod`, `waldo` and `waldo-mcp`; and
+- the plugin copy, the environment file, the installer's own record, and the
+  directories the installer made, where nothing else is in them.
+
+It ends by listing what it left, and why:
+
+- **Your settings and the permissions you gave for good** are yours, and are
+  there if you install Waldo again. An agent you allowed always then goes ahead
+  without asking. To be asked again, delete `waldo/permissions` in your
+  configuration home, which is `~/.config` unless you set another.
+- **A marketplace file with other plugins in it, or one the installer did not
+  make**, keeps everything but Waldo's entry.
+- **Anything it cannot tell is Waldo's**, such as a `waldo` program that Cargo
+  has no record of installing.
+- **What you set up yourself in an agent**, such as an MCP server entry, a link
+  to the skill, or approvals for Waldo's tools, is for you to take out.
+
+If an agent's command is missing or fails, the rest is still removed. The
+uninstaller then names that agent, prints the command to run once it works, and
+exits with status 1. If the service cannot be stopped or Cargo cannot delete the
+programs, it stops there, and prints the command to run once you have put that
+right.
+
+An installation made before the installer kept a record is found as an
+[upgrade](#upgrading) finds it. A marketplace file and the directories stay
+then, since nothing shows who made them.
+
 ## If the installation fails
 
-The installer prints what went wrong and does not undo the steps already done.
-Put the cause right and run `./install-local` again: it starts from the first
-step. What you are left with until then depends on where it stopped:
+The installer prints what went wrong and at which step, and does not undo the
+steps already done. Put the cause right and run `./install-local` again: it
+starts from the first step. If you interrupted it with Ctrl+C there is nothing
+to put right, and it says so. What you are left with until then depends on where it stopped:
 
 - **Before building**, as for a missing command or no Niri session: nothing has
   changed.
@@ -151,11 +240,12 @@ the server reaches the controller, and names what is missing. Where the
 controller says it can run a private desktop and it does not start, the
 installation fails with the controller's reason.
 
-The environment file then has `plugin_loaded` and `mcp_image_delivery` false,
-since no agent has loaded the plugin or been given a picture. It holds the
-result of the check under `installation.server_proof`, and what was missing,
-if anything, in `proof_limitation`. Where a supported agent is present,
-`server_proof` is null.
+The environment file then has `installation.plugin_loaded` and
+`installation.mcp_image_delivery` false, since no agent has loaded the plugin or
+been given a picture. It holds the result of the check under
+`installation.server_proof`, and what was missing, if anything, in
+`installation.proof_limitation`. Where a supported agent is present,
+`installation.server_proof` is null.
 
 No check shows that your agent passes a tool's pictures to its model. If the
 agent says in your first session that it cannot see a picture,
@@ -230,3 +320,9 @@ before the service file is written. A directory shared with a binary
 installation destination is made private by the binary installation stage,
 so keep these paths separate. Cleanup removes only directories the
 rehearsal created.
+
+To rehearse the removal too, run `./uninstall-local` with the same
+`WALDO_INSTALL_ROOT`, and the same `WALDO_CARGO_INSTALL_ROOT` if you set one.
+It takes the rehearsal's programs, plugin and service file
+out of that tree, and leaves your installation and your agents alone. What is
+left of the directory is yours to delete.

@@ -60,20 +60,23 @@ printing these steps with your own paths filled in.
    If it doesn't load skills, Waldo tells the agent where to read the same
    guidance from the MCP server.
 3. Make sure `~/.cargo/bin` is on the `PATH` your agent runs with. It opens
-   applications by running the `waldo` command there. If you installed with
-   `WALDO_SOCKET_PATH` or an `XDG_CONFIG_HOME` of your own set, start your
-   agent with the same, so that the command finds your controller.
+   applications by running the `waldo` command there. The command finds your
+   controller by itself, also where you installed with a `WALDO_SOCKET_PATH`
+   or an `XDG_CONFIG_HOME` of your own.
 
 ## Try it
 
-Start a new session in your agent and ask:
+Quit your agent if it is running, open it again, and ask:
 
 ```text
 Use Waldo to open a calculator on a private desktop, work out 17 × 23 with its buttons, and tell me what it shows.
 ```
 
 If the installer said this machine cannot run private desktops, ask this
-instead. The agent asks for [your permission](permission.md) first:
+instead. You are asked for [your permission](permission.md) before the agent
+looks, by your app or by the agent in the conversation. A yes covers everything
+open on your desktop, and lasts until you quit the app or tell the agent to
+stop:
 
 ```text
 Use Waldo to look at my own desktop, and tell me what is open there.
@@ -104,8 +107,16 @@ The pictures Waldo takes go to the service your agent uses.
 - **None of these helps.** Some agents don't pass a tool's pictures on to the
   model at all. Waldo needs one that does.
 
-After an upgrade, start a new session in your agent. The settings stay the
-same unless you installed with different ones.
+After an upgrade, quit your agent's app and open it again. A new session alone
+can go on with the old server. What you gave your agent stays right, unless the
+installer said that a setting moved or changed something. It prints the new
+details either way.
+
+## Removing it again
+
+`./uninstall-local` [removes Waldo](installation.md#removing-waldo) but does not
+know about an agent you connected yourself. Take the `waldo` entry out of its
+MCP servers and delete the link you made in its skills directory.
 
 ## Adapting Waldo further
 

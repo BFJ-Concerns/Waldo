@@ -60,6 +60,7 @@ fn runtime_sources() -> Vec<std::path::PathBuf> {
         collect_rust_files(&path.join("src"), &mut files);
     }
     files.push(repository_root().join("install-local"));
+    files.push(repository_root().join("uninstall-local"));
     collect_files(&repository_root().join("plugins"), &mut files);
     files
 }
