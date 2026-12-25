@@ -165,7 +165,8 @@ What you find decides what to send:
   nothing took the text from the clipboard, the application probably does
   not paste on the chord Waldo sent, which is the operator's setting and
   often not the one a terminal pastes on: the `virtual_keyboard` route
-  types the text instead.
+  types the text instead, any line break or tab in it as a key press
+  (`references/text-entry.md`, *Line breaks and tabs*).
 - **The field changed, but not to what the edit should have left.** The
   field now needs its own correction. Plan that edit from what the field
   holds.

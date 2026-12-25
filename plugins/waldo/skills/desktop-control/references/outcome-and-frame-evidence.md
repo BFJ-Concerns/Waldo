@@ -138,7 +138,11 @@ What `unchanged` tells you depends on what was compared:
   them. Three things leave them so: the batch changed nothing visible
   there, its effect has yet to appear, or its effect came and went between
   samples, as a menu that opened and closed again does. `unchanged`
-  therefore does not show that nothing happened.
+  therefore does not show that nothing happened. Where Waldo no longer
+  keeps the cited observation's pixels (*`frame_changed` predicates* says how
+  long it does), a caret or a terminal's cursor that has blinked since then
+  can count as a change: `settled` then does not show that the batch changed
+  anything, so go by the image.
 - **A `capture` made the result show another source.** The cited
   observation is no frame of that source, so the comparison starts from the
   first frame taken after the batch. `unchanged` then says only that the

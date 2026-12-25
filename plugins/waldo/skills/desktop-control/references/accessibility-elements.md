@@ -13,11 +13,11 @@ and `accessibility_limitation` says in sentences what is missing and why.
 Read both before relying on the list. The frame stays the authority for what
 is visible.
 
-Act on an element only where the frame shows it, by its handle as much as
-by a pointer position. Waldo acts only on what is visible, and the list is
-no evidence of that: it holds elements that are scrolled out of view or
-covered by something else as well as those the frame shows. An action by
-handle reaches such an element and is not refused, so an `executed` receipt
+Act on an element only where the frame shows it, by its handle as much as by a
+pointer position. That is for you to see: Waldo does not check it, and the
+list is no evidence of it, since it holds elements that are scrolled out of
+view or covered by something else as well as those the frame shows. An action
+by handle reaches such an element and is not refused, so an `executed` receipt
 is no sign that the element was visible. The one element you may act on
 without seeing it is an option of a drop-down, where the frame shows the
 drop-down itself, open or closed. *Choosing an option* says how.
@@ -31,6 +31,20 @@ there, uncovered, before clicking it.
 Where the limitation says the window has more elements than are listed, the
 list stops short: an element missing from it is not thereby absent from the
 window.
+
+## Which handles an action takes
+
+The element an accessibility action names must be in the window that had
+focus in the observation its batch cites or, for any operation but `focus`,
+in the window that observation named in `accessibility_window`. One in any
+other window is refused `stale_accessibility_target` with nothing sent, and
+the message names the element's window. The same code comes for a handle that
+no longer resolves to the element it was issued for.
+
+After either, observe again with `include_accessibility` true and the
+element's window in `accessibility_window`, and take the handle from that
+observation. Only the `focus` operation needs the window focused before you
+observe.
 
 ## Working in a window without focus
 
@@ -118,10 +132,10 @@ it off a drop-down's options even while the drop-down is open.
 
 ## Choosing an option
 
-`select` chooses an option anywhere in a browser or an Electron application,
-and in a list, a tree or a set of tabs in any other. For a drop-down or a
-menu in any other application, see *A drop-down or a menu outside a browser*
-below.
+`select` chooses an option, a tab, a tree item or a row anywhere in a browser
+or an Electron application, and in a list, a tree or a set of tabs in any
+other. For a drop-down or a menu in any other application, see *A drop-down or
+a menu outside a browser* below.
 
 `select` is `executed` once the option shows as chosen, or has left the
 screen with the menu it was in. Where Waldo sees neither within a second, it
@@ -131,9 +145,18 @@ all the same, so look at the frame before you try again.
 
 ### In a browser or an Electron application
 
-Use `select` and not the option's own action: in Chromium, which Chrome,
-Brave and Electron are built on, invoking an option that is already chosen
-clears it, and `select` leaves it chosen.
+`select` does what a click on the element would. So it can do more than
+choose: where a page opens a row that is clicked, such as a message in a list,
+`select` opens it. To mark such a row and not open it, use what the page gives
+for that, such as a tick box.
+
+To choose, use `select` and not the option's own action: in Chromium, which
+Chrome, Brave and Electron are built on, invoking an option that is already
+chosen clears it, and `select` leaves it chosen.
+
+An element that the browser does not list as one that can be selected, such as
+a button, is refused `unsupported_capability` with nothing sent. One of the
+actions the element lists may do what is wanted.
 
 An option missing from the list may be in a closed drop-down. Firefox lists a
 drop-down's options only while it is open, and then only those in view.
@@ -143,6 +166,22 @@ action, and take the option's handle from an observation made after it.
 
 In a list that takes several choices, `select` adds to what is chosen in
 Chromium and replaces it in Firefox.
+
+### A list, a tree or tabs outside a browser
+
+Here `select` names the element to its parent by its place there.
+
+- Where another element has that place by now, `select` is refused
+  `stale_accessibility_target` with nothing sent: observe again for a fresh
+  handle.
+- Where the element has no parent or gives no place in it, or the parent
+  offers no selection, `select` is refused `unsupported_capability`. A fresh
+  handle cannot change that: use the pointer or keyboard.
+- Where the list changes as `select` runs, the choice may land on a neighbour.
+  The receipt is then `indeterminate`, with `verification_failed` where Waldo
+  sees that the element moved, `backend_failure` where the application stops
+  answering first, or `cancelled` where a Stop comes first. A move undone
+  before Waldo looks is not seen, and the receipt says `executed`.
 
 ### A drop-down or a menu outside a browser
 
@@ -187,12 +226,9 @@ where it has no name, and then reach it in either of two ways:
   `action` is spelled as the element's `actions` lists it, and the other
   accessibility operations in `references/action-shapes.md` reach the
   element the same way. Prefer this route where it serves: it needs no
-  position, and it lands on the element the handle names or fails as stale.
-  Only a `select` whose list changes as it runs may land on a neighbour. Its
-  receipt is then `indeterminate`, with `verification_failed` where Waldo
-  sees that the element moved, `backend_failure` where the application stops
-  answering first, or `cancelled` where a Stop comes first. A move undone
-  before Waldo looks is not seen, and the receipt says `executed`.
+  position, and it lands on the element the handle names or fails as stale,
+  save for a `select` in a list that is changing (*A list, a tree or tabs
+  outside a browser*).
 - **By a pointer position**, where no listed action serves. Convert the
   image point where you found it to a pointer position as step 3 of the
   control loop in `SKILL.md` sets out. Its position comes from the image

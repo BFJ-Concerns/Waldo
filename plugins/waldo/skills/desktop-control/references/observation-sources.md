@@ -1,4 +1,4 @@
-# Observing a region or a single window
+# Pictures in parts, regions and single windows
 
 Observe a whole output, as `SKILL.md` shows, to find things and to see the
 general layout. Observe a region of it to read detail, and while the work
@@ -6,6 +6,24 @@ stays in one part of the screen. A single window can be observed only in the
 cases given below. A batch that cites an observation can point only inside
 the pixels it shows, so a pointer position outside a region or window
 observation is refused with `invalid_request`.
+
+## A picture sent in parts
+
+The picture of an observation, an Act result's included, arrives as one image
+or, where your client shows only small ones, as several parts. Before each
+part comes a line such as `Part 2 of 4:` that gives the part's own
+`logical_bounds` and `image_pixels`.
+
+The parts are one observation. Look at them all before you conclude that
+something is absent, expect what an edge cuts to continue in the adjoining
+part, and cite the observation's one identifier whichever parts your points
+are in.
+
+Map a point as step 3 of the control loop in `SKILL.md` does, but with every
+number from the line before the part the point is in: `origin` and `width`
+from its `logical_bounds`, and the width in its `image_pixels` as
+`image_width`. Where the part itself reached you resized, use its received
+width. The whole picture's numbers would misplace the point.
 
 ## A region of an output
 

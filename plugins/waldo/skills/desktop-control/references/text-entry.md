@@ -5,6 +5,23 @@ into the field that has keyboard focus when the action runs, and makes the
 edit `SKILL.md` describes, the one a person typing would make. Text sent
 into a field that already holds text therefore adds to it.
 
+## Line breaks and tabs
+
+The virtual keyboard, named in the action or chosen by `automatic`, types a
+line break (`\n`, `\r` or `\r\n`) as one Return press and a tab as one Tab
+press. The application does what it does for those keys: it sends the message,
+submits the form, or moves the focus, so that the rest of the text goes
+somewhere else. The receipt says `executed` all the same. `automatic` types
+ASCII text first where other input comes before it in its batch, and can come
+to typing elsewhere, so it is no safeguard.
+
+The other two routes insert the characters. Where you mean the characters,
+name `clipboard_paste`, which also serves after other input:
+`{"type":"text","text":"First paragraph.\n\nSecond paragraph.","route":"clipboard_paste"}`.
+The `accessibility` route serves for ASCII text with no other input before it.
+Then read what the field holds, since a single-line field may drop a line
+break. Where you mean the key, send it as a `key_chord` of its own.
+
 ## Replacing what a field holds
 
 - **With the field's handle**, from an observation taken with
@@ -118,15 +135,16 @@ that route could check:
   `failed` for such text.
 - **`clipboard_paste`** pastes the text. `references/clipboard-paste.md`
   covers this route and says what each of its receipts means.
-- **`virtual_keyboard`** types the text. `executed` means the keys were
-  sent: Waldo does not read the field. It refuses text holding a character
-  the active keyboard layout cannot produce, and text sent while an earlier
-  action holds a key that typing it would disturb, which *A receipt that is
-  not `executed`* sets out. Named in the action, it looks
-  for no field, beyond the wait that text after other input has: the keys go
-  to whatever has focus in the focused window as they are sent. A character
-  the layout produces only through a dead key, as an accented letter often is,
-  is typed as the dead key and then the base key, and it arrives only where the application composes dead keys,
+- **`virtual_keyboard`** types the text. `executed` means the keys were sent:
+  Waldo does not read the field. It refuses text holding a character the
+  active keyboard layout cannot produce, and text sent while an earlier action
+  holds a key that typing it would disturb, which *Keys an earlier action
+  holds* sets out. It presses keys for line breaks and tabs (*Line breaks and
+  tabs*). Named in the action, it looks for no field, beyond the wait that
+  text after other input has: the keys go to whatever has focus in the focused
+  window as they are sent. A character the layout produces only through a dead
+  key, as an accented letter often is, is typed as the dead key and then the
+  base key, and it arrives only where the application composes dead keys,
   which not every one does. The receipt is `executed` either way. So send
   text beyond plain ASCII by `clipboard_paste`, which offers the string
   whole, in place of typing it; and after typing such text, read in the
@@ -144,10 +162,11 @@ that route could check:
 
 ## A receipt that is not `executed`
 
-**`failed`** means no route entered anything, and the receipt's `error`
-says why. *Text after other input in its batch* gives the refusals that
-come before any route is tried. After three codes `automatic` tries no
-other route:
+### `failed`: nothing was entered
+
+No route entered anything, and the receipt's `error` says why. *Text after
+other input in its batch* gives the refusals that come before any route is
+tried. After three codes `automatic` tries no other route:
 
 - `focus_changed`: focus was not where the text was to go. Either the
   focused window is no longer the one the cited observation recorded, as
@@ -198,6 +217,8 @@ and send it. Any other code from a route says that it could not run. The
 message gives the cause, and where the action named its route another route
 may serve.
 
+### When the keyboard refuses
+
 Three refusals come from the keyboard, for typed text and for a paste's
 chord alike, and for `key` and `key_chord` actions too:
 
@@ -228,22 +249,24 @@ chord alike, and for `key` and `key_chord` actions too:
   it again after a moment; where the refusal comes back, tell the operator
   what the message says.
 
-Those two refusals say that the refused action's own keys were not sent.
-They do not say that Waldo sent nothing. Before it takes up a keymap the
-compositor has newly sent, Waldo releases every key an earlier `key`
-action left `pressed`, and it takes one up as a keyboard action begins and
-when it reads the keymap again. So after either refusal such a key
-may be up: where the action you send again needs it down, press it again
-in the same batch. A keymap taken up as an action begins brings no refusal
-by itself: the action is planned on the new keymap and sent with those
+### Keys an earlier action holds
+
+**A new keymap lets them up.** Before it takes up a keymap the compositor has
+newly sent, Waldo releases every key an earlier `key` action left `pressed`,
+and it takes one up as a keyboard action begins and when it reads the keymap
+again. So the two `backend_failure` refusals above say that the refused
+action's own keys were not sent, not that Waldo sent nothing. After either,
+such a key may be up: where the action you send again needs it down, press it
+again in the same batch. A keymap taken up as an action begins brings no
+refusal by itself: the action is planned on the new keymap and sent with those
 keys up, and its receipt can be `executed`. So where an action needs a key
 that an earlier batch pressed, press the key in that action's own batch.
 
-One more refusal is typed text's alone, and comes from what earlier actions,
-in this batch or one before it, left the keyboard holding. Typing presses
-and releases every key it types with, and plans each character for a
-keyboard with no modifier down. So the `virtual_keyboard` route refuses
-with `unsupported_capability`, before it sends any key:
+**Typing is refused over them.** This refusal is typed text's alone, and comes
+from what earlier actions, in this batch or one before it, left the keyboard
+holding. Typing presses and releases every key it types with, and plans each
+character for a keyboard with no modifier down. So the `virtual_keyboard`
+route refuses with `unsupported_capability`, before it sends any key:
 
 - all text, while a `key` action holds a modifier `pressed`, as `shift` or
   `ctrl`, or while a lock an earlier action turned on is still on.
@@ -264,14 +287,30 @@ refusal to a paste where it has not already tried one. So release what
 earlier actions hold before a text action by any route, and press it again
 afterwards where later actions need it down.
 
-**`indeterminate`** means the text may be in the field. The batch stops
-there, and `automatic` tries no other route. By the `accessibility` route
-it is the receipt for every entry into a password field, which shows no
-text to read, for a field that did not show the text within a second, and
-for one that did not answer the entry within a second, which may not have
-taken it.
-An entry that was to replace a selection can have removed the selection
-and not entered the text, and the message says so. Look at the field
-before sending anything again: `references/clipboard-paste.md`, from *Look
-at the destination before sending the text again*, says how, and what it
-says of a paste holds for text entered by any route.
+### `indeterminate`: some or all of the text may be in the field
+
+The batch stops there, and `automatic` tries no other route. Look at the field
+before sending anything again: `references/clipboard-paste.md`, from *Look at
+the destination before sending the text again*, says how, and what it says of
+a paste holds for text entered by any route. The receipt's `route` and code
+say what happened:
+
+- **`virtual_keyboard` with `focus_changed`**: the window lost the focus while
+  the text was being typed, as when a person turns to another window or one
+  opens, and Waldo stopped typing. The message says how many of the text's
+  characters were sent, and how many of the last of those may have gone to
+  another window. Observe, read what the field holds, and type only the rest,
+  once the focus is back in the field. Never send the whole text again: its
+  start would be there twice.
+- **`virtual_keyboard` with any other code**: some of the keys may have
+  arrived, and the message does not say how many.
+- **`accessibility`**: this is the receipt for every entry into a password
+  field, which shows no text to read, for a field that did not show the text
+  within a second, and for one that did not answer the entry within a second,
+  which may not have taken it. An entry that was to replace a selection can
+  have removed the selection and not entered the text, and the message says
+  so.
+- **`clipboard_paste`**: `references/clipboard-paste.md` says what each cause
+  means. With `focus_changed` or `stale_accessibility_target` no chord was
+  sent, and the paste is `indeterminate` only because the earlier clipboard
+  was not put back.

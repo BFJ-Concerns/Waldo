@@ -72,14 +72,12 @@ and plan from the new observation.
 
 ## The program's home directory
 
-The home `SKILL.md` describes is one directory for the whole desktop: with
-nothing of the operator's when the desktop starts, and shared by every
-program launched into it.
-`XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME` and `XDG_STATE_HOME`
-are removed from the program's environment, so its settings, data, cache
-and state lie under that home too. Its working directory is still your
-shell's. `waldo launch <desktop_id> -- printenv HOME` prints the home's
-path. In applying the rules `SKILL.md` gives:
+The home `SKILL.md` describes is one directory for the whole desktop, shared
+by every program launched into it. `XDG_CONFIG_HOME`, `XDG_DATA_HOME`,
+`XDG_CACHE_HOME` and `XDG_STATE_HOME` are removed from the program's
+environment, so its settings, data, cache and state lie under that home too.
+Its working directory is still your shell's. `waldo launch <desktop_id> --
+printenv HOME` prints the home's path. In applying the rules `SKILL.md` gives:
 
 - **Opening the operator's files.** To the program `~` means that home, as
   does Home in a file manager or a file dialog, and either may open on it.
@@ -90,30 +88,28 @@ path. In applying the rules `SKILL.md` gives:
   directory — and the desktop can end before the task does. Save to the
   directory the task names, or one you recorded for the task's output, and
   confirm from the shell that the file is there.
-- **Settings and logins.** The application starts as on a first run, then
-  with whatever earlier launches into the desktop left in the home. Waldo
-  also gives the program the desktop's own display, compositor and session
-  bus, removes the variables that would reach another session's, sets
+- **Settings and logins.** The application starts as on a first run, then with
+  whatever earlier launches into the desktop left in the home. Waldo also
+  gives the program the desktop's own display, compositor and session bus,
+  removes the variables that would reach another session's, sets
   `XDG_RUNTIME_DIR` to a directory of the desktop's own, where the program
   finds none of the sockets the operator's session keeps in its own, and
-  removes `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME` and
-  `XDG_STATE_HOME`, and Chrome's `CHROME_CONFIG_HOME` and
-  `CHROME_USER_DATA_DIR`. It also sets and removes a few that decide how a
-  program draws. Every other variable your shell exports reaches the program
-  unchanged. One naming the application's own profile or
-  configuration therefore points it at the operator's. Where the task needs
-  the operator's settings or logins, that, or an option on its command line,
-  is a way to give them, though an application that keeps one instance per
-  profile may already be running on theirs (*At a profile of the operator's*).
-  Pointing it at a profile of theirs, or at anything that holds a login, uses
-  their accounts: call `permission` with `{"needed":["accounts"]}` first,
-  unless their request itself hands you that browser, profile or login.
-  Where the task does not need them, or you have no yes, launch with the
-  variable removed, as in `waldo launch <desktop_id> -- env -u <variable>
-  <program>`. A task that needs the operator's settings or logins in an
-  application that cannot be given them this way is one your private
-  desktop cannot serve, which `references/private-desktop-cannot-serve.md`
-  covers.
+  removes Chrome's `CHROME_CONFIG_HOME` and `CHROME_USER_DATA_DIR`. It also
+  sets and removes a few that decide how a program draws. Every other variable
+  your shell exports reaches the program unchanged. One naming the
+  application's own profile or configuration therefore points it at the
+  operator's. Where the task needs the operator's settings or logins, that, or
+  an option on its command line, is a way to give them, though an application
+  that keeps one instance per profile may already be running on theirs (*At a
+  profile of the operator's*). Pointing it at a profile of theirs, or at
+  anything that holds a login, uses their accounts: call `permission` with
+  `{"needed":["accounts"]}` first, unless their request itself hands you that
+  browser, profile or login. Where the task does not need them, or you have no
+  yes, launch with the variable removed, as in `waldo launch <desktop_id> --
+  env -u <variable> <program>`. A task that needs the operator's settings or
+  logins in an application that cannot be given them this way is one your
+  private desktop cannot serve, which
+  `references/private-desktop-cannot-serve.md` covers.
 
 ## X11 programs
 
@@ -158,21 +154,29 @@ you launch it again.
 
 ### At a profile of the operator's
 
-The operator's own browser may be running on their live desktop. The command
-that opens it, or any launch at the same profile, then hands the page to that
-copy, which opens a tab in front of them, even where you launched it with
-`waldo launch` onto your private desktop. Their handing you the browser is a
-yes to use it, not to do that on their desktop.
+A launch is at a profile of the operator's where its command line names that
+profile, where a variable that reaches the program does, or where the command
+is a script that does either, as the one that opens their browser may be. A
+plain command given to `waldo launch` is not: it looks under the desktop's own
+home and starts a fresh profile there. Started from your shell without
+`waldo launch`, it finds theirs.
+
+Where a copy is already running on that profile, as their browser may be on
+their live desktop, it takes the launch and opens it in front of them, a
+browser as a new tab, even where you launched with `waldo launch` onto your
+private desktop. Any application that keeps one instance per profile does so.
+Their handing you the browser is a yes to use it, not to do that on their
+desktop.
 
 So before such a launch find out from the shell, which needs no permission,
-whether the browser is already running on that profile. Where the command is a
-script, read which program and profile it opens, then look for a process of
-that program using that profile. A lock left in the profile directory does not
-settle it, since it can outlive the browser that made it.
+whether the application is already running on that profile. Where the command
+is a script, read which program and profile it opens, then look for a process
+of that program using that profile. A lock left in the profile directory does
+not settle it, since it can outlive the program that made it.
 
 - **It is running, or you cannot tell**: call `permission` with
   `{"needed":["live_desktop"]}`, and launch only once a yes stands. Then work
-  where the page opened. A tab in their running browser is yours to close, and
-  the browser stays theirs.
-- **It is not running**: launch it with `waldo launch`, and it runs on your
-  private desktop with their profile.
+  where it opened. A tab you opened in their running browser is yours to close,
+  and the browser stays theirs.
+- **It is not running**: launch it with `waldo launch` in a way that names the
+  profile, as above, and it runs on your private desktop with their profile.
