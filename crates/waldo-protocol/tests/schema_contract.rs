@@ -1,7 +1,7 @@
 use waldo_protocol::{
     ActRequest, Action, ClientMessage, ClipboardPreservationId, ClipboardRepresentation,
-    LogicalPoint, LogicalSize, ObservationId, PointerButton, RequestId, ServerMessage, StopResult,
-    WindowId, published_schema,
+    LogicalPoint, LogicalSize, ObservationId, PointerButton, PublishedSchema, RequestId,
+    ServerMessage, StopResult, WindowId, published_schema,
 };
 
 #[test]
@@ -280,6 +280,17 @@ fn published_schema_names_every_top_level_operation() {
     }
     let client = value["client_messages"].to_string();
     assert!(client.contains("Reserved for wire compatibility; unread by the controller"));
+}
+
+/// A program that depends on this crate reads what `waldo schema` prints.
+#[test]
+fn a_published_schema_is_read_back_as_it_was_written() {
+    let schema = published_schema();
+    let printed = serde_json::to_string_pretty(&schema).unwrap();
+    assert_eq!(
+        serde_json::from_str::<PublishedSchema>(&printed).unwrap(),
+        schema
+    );
 }
 
 #[test]

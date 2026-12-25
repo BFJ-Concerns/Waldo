@@ -1,10 +1,11 @@
 use schemars::{Schema, schema_for};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{ClientMessage, SCHEMA_MAJOR_VERSION, ServerMessage};
 
-/// The single published schema document consumed by every Waldo binding.
-#[derive(Debug, Serialize)]
+/// The single published schema document consumed by every Waldo binding, as
+/// `waldo schema` prints it.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct PublishedSchema {
     pub schema_major: u16,
     pub client_messages: Schema,

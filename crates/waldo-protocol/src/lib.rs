@@ -61,7 +61,10 @@ pub use selector::*;
 /// Two other things carry the number and move with it. The saved request
 /// corpus sits in `crates/waldo-verification/corpus/v<major>` with
 /// `schema_major` in its manifest, and every document in it that the new
-/// major would refuse or read differently is rewritten. The entry for the
+/// major would refuse or read differently is rewritten. One of them,
+/// `every-request.json`, holds every operation and field a request can have,
+/// and this crate's tests fail where a change under the same number breaks
+/// one or a new one is missing. The entry for the
 /// major under *Schema majors* in `docs/usage.md` tells an operator what to
 /// change in a request document they kept. Everything else reads this
 /// constant.
