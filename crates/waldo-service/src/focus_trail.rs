@@ -10,8 +10,8 @@
 //! it shows nothing the text is refused, since the input may yet move focus
 //! to another field or open another window. The exceptions are a click that
 //! can do no more than place the caret in the field that has the focus
-//! already, and the keys that go to a browser's address bar from the address
-//! bar. A window that does not show its focus at all leaves the order of the
+//! already, the keys that select all a text field holds, and those that go to
+//! a browser's address bar from the address bar. A window that does not show its focus at all leaves the order of the
 //! input to rely on; one that has yet to show it does not.
 
 use std::{
@@ -88,8 +88,11 @@ enum Owed {
     Nothing,
     /// A click that may still place the caret.
     Caret,
-    /// The keys to an address bar, which may still select what it holds.
+    /// The keys to an address bar, or those to select all, which may still
+    /// select what the element holds.
     Selection,
+    /// A click and the keys to select all, which may still do either.
+    CaretAndSelection,
     /// Typing of so many characters, the last of which may still arrive.
     Characters(i32),
 }
@@ -104,6 +107,11 @@ struct Sent {
     input: Input,
     /// The element a wait of the batch has since seen focused.
     awaited: Option<ElementHandle>,
+    /// Whether this is a click that the keys to select all have followed.
+    /// They leave the focus where the click puts it, so the two are looked
+    /// for as one: a selection made in the element that had the focus shows
+    /// that the click was handled and did not take the focus from it.
+    then_select_all: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -121,6 +129,9 @@ enum Input {
     AddressBar {
         new_tab: bool,
     },
+    /// The keys that select all a text field holds, which leave the focus
+    /// where it is.
+    SelectAll,
     Other,
 }
 
@@ -161,6 +172,8 @@ impl Input {
                 Some(Self::AddressBar { new_tab: false })
             } else if is_chord(&["ctrl", "t"]) {
                 Some(Self::AddressBar { new_tab: true })
+            } else if is_chord(&["ctrl", "a"]) {
+                Some(Self::SelectAll)
             } else {
                 Some(Self::Other)
             }
@@ -221,7 +234,8 @@ impl FocusTrail {
         cancellation: &ExecutionToken,
     ) -> Result<(), ActionExecutionFailure> {
         let is_text = matches!(action, Action::Text { .. });
-        if Input::of(action, None, &self.held).is_none() || self.texts == 0 {
+        let input = Input::of(action, None, &self.held);
+        if input.is_none() || self.texts == 0 || self.click_before(input).is_some() {
             return Ok(());
         }
         self.texts -= usize::from(is_text);
@@ -300,6 +314,10 @@ impl FocusTrail {
         if !confirmed {
             self.input_sent = true;
         }
+        if let Some(click) = self.click_before(Some(input)) {
+            click.then_select_all = true;
+            return;
+        }
         let Standing::Seen { view, owed } = &mut self.standing else {
             return;
         };
@@ -311,10 +329,23 @@ impl FocusTrail {
                 owed,
                 input,
                 awaited: None,
+                then_select_all: false,
             })
         } else {
             Standing::Seen { view: None, owed }
         };
+    }
+
+    /// The click just sent, where `input` is the keys to select all.
+    fn click_before(&mut self, input: Option<Input>) -> Option<&mut Sent> {
+        match &mut self.standing {
+            Standing::Sent(sent)
+                if input == Some(Input::SelectAll) && matches!(sent.input, Input::Click { .. }) =>
+            {
+                Some(sent)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -383,7 +414,7 @@ fn settle(
         let effect = sent.effect(&view, sight)?;
         let usable = !for_text || sent.takes_text(&view);
         let (steady, owed) = match effect {
-            Effect::Whole => (true, sent.owed_after_all()),
+            Effect::Whole => (true, sent.owed_after_all(&view)),
             Effect::Partial(owed) => (unchanged >= STEADY, owed),
             Effect::None if out_of_time => {
                 return Err(not_shown(match &sent.before {
@@ -410,6 +441,13 @@ fn settle(
         known = focused_handle(&view);
         thread::sleep(POLL);
     }
+}
+
+/// Whether all that the focused element is seen to hold is selected, be it
+/// nothing, so that the keys to select all have no more to show.
+fn holds_only_selected(view: &FocusView) -> bool {
+    matches!(view, FocusView::On(FocusedElement { place: Some(place), .. })
+        if place.selection == (0, place.characters))
 }
 
 fn focused_handle(view: &FocusView) -> Option<ElementHandle> {
@@ -462,18 +500,21 @@ impl Sent {
         };
         let owed = match self.owed {
             Owed::Characters(owed) => owed,
-            Owed::Nothing | Owed::Caret | Owed::Selection => 0,
+            Owed::Nothing | Owed::Caret | Owed::Selection | Owed::CaretAndSelection => 0,
         };
         let characters = typed.saturating_add(owed).clamp(0, PATIENT_CHARACTERS);
         SHOWN_DEADLINE + TYPED_KEY * characters.unsigned_abs()
     }
 
     /// What may still come of the input before this one, once all of this
-    /// one's effect was seen: nothing, as the application comes to them in
-    /// order, unless this one went past it, by accessibility.
-    fn owed_after_all(&self) -> Owed {
+    /// one's effect was seen in `view`: nothing, as the application comes to
+    /// them in order, unless this one went past it, by accessibility. The
+    /// keys that followed a click may still select what the element holds.
+    fn owed_after_all(&self, view: &FocusView) -> Owed {
         if self.before.is_none() {
             self.owed
+        } else if self.then_select_all && !holds_only_selected(view) {
+            Owed::Selection
         } else {
             Owed::Nothing
         }
@@ -507,8 +548,12 @@ impl Sent {
         if before.handle != now.handle || self.awaited.as_ref() == Some(&now.handle) {
             return Ok(Effect::Whole);
         }
+        // Those keys show nothing in a field that gives no text to read.
+        let selects_all = self.input == Input::SelectAll
+            && now.takes_text
+            && !matches!(self.owed, Owed::Characters(_));
         let (Some(from), Some(to)) = (before.place, now.place) else {
-            return Ok(if before.place == now.place {
+            return Ok(if before.place == now.place && !selects_all {
                 Effect::None
             } else {
                 Effect::Partial(Owed::Nothing)
@@ -521,6 +566,7 @@ impl Sent {
                 Owed::Selection => {
                     to.selection.0 == to.selection.1 || to.characters != from.characters
                 }
+                Owed::CaretAndSelection => to.characters != from.characters,
                 // Typing only adds, once the first of it replaced what was
                 // selected. It selects only what a field proposes to complete
                 // it with, which begins after it and so ever further on.
@@ -535,12 +581,32 @@ impl Sent {
             Input::Text(typed) if from != to => {
                 let owed = match self.owed {
                     Owed::Characters(owed) => owed,
-                    Owed::Nothing | Owed::Caret | Owed::Selection => 0,
+                    Owed::Nothing | Owed::Caret | Owed::Selection | Owed::CaretAndSelection => 0,
                 };
                 Effect::Partial(Owed::Characters(owed.saturating_add(typed)))
             }
             Input::Text(_) => Effect::None,
+            // The keys may have made the selection by themselves, after a
+            // click that shows nothing, so what else it did is given time.
+            Input::Click { at, .. }
+                if own_change && self.then_select_all && to.selection.0 != to.selection.1 =>
+            {
+                if self.lands_on(&now.handle, at, sight)? {
+                    Effect::Whole
+                } else {
+                    Effect::Partial(self.owed_after_all(view))
+                }
+            }
             _ if own_change => Effect::Whole,
+            // There is nothing to select in an empty field, and nothing more
+            // in one selected whole. Another may yet show its selection.
+            Input::SelectAll if selects_all => match self.owed {
+                Owed::Caret | Owed::CaretAndSelection if to.characters > 0 => {
+                    Effect::Partial(Owed::CaretAndSelection)
+                }
+                _ if holds_only_selected(view) => Effect::Whole,
+                _ => Effect::Partial(Owed::Selection),
+            },
             // The browser comes to these keys and to the text after them in
             // order, by itself, so the text goes to an address bar that shows
             // nothing of them, being empty or already selected whole.
@@ -552,23 +618,33 @@ impl Sent {
                     (_, true) => Effect::None,
                 }
             }
-            Input::Click {
-                at: Some(at),
-                count,
-            } if to.characters == 0 || count == 1 => {
-                let under = sight
-                    .under(&now.handle, at)
-                    .map_err(ActionExecutionFailure::not_executed)?;
+            Input::Click { at, count } if to.characters == 0 || count == 1 => {
+                let under = self.lands_on(&now.handle, at, sight)?;
                 // Such a click leaves the focus where it is whenever it is
                 // handled, and may have shown all there is to show: nothing in
                 // an empty field, and nothing where the caret was there before.
                 match (under, to.characters) {
                     (false, _) => Effect::None,
                     (true, 0) => Effect::Whole,
+                    (true, _) if self.then_select_all => Effect::Partial(Owed::CaretAndSelection),
                     (true, _) => Effect::Partial(Owed::Caret),
                 }
             }
             _ => Effect::None,
+        })
+    }
+
+    /// Whether a click `at` this place is shown to be on `element`.
+    fn lands_on(
+        &self,
+        element: &ElementHandle,
+        at: Option<LogicalPoint>,
+        sight: &dyn FocusSight,
+    ) -> Result<bool, ActionExecutionFailure> {
+        at.map_or(Ok(false), |at| {
+            sight
+                .under(element, at)
+                .map_err(ActionExecutionFailure::not_executed)
         })
     }
 
@@ -827,9 +903,133 @@ mod tests {
         ] {
             let mut sight = Shows::new(unmoved.iter().cloned().chain([after]));
             sight.under = Some("name");
-            let actions = [plain.clone(), chord(&["ctrl", "a"]), text("x")];
+            let actions = [plain.clone(), chord(&["F8"]), text("x")];
             assert_eq!(run(&sight, &actions).is_ok(), handled);
         }
+    }
+
+    const ALL: [&str; 2] = ["ctrl", "a"];
+
+    #[test]
+    fn a_field_with_nothing_more_to_select_takes_the_text_after_the_keys_to_select_all() {
+        // Empty, or selected whole by the Tab that led to it, it shows
+        // nothing. One that shows no selection at all is given time to.
+        let unread = FocusView::On(FocusedElement {
+            handle: ElementHandle("name".into()),
+            takes_text: true,
+            place: None,
+            browser_control: false,
+        });
+        for (held, looks) in [
+            (field("name", 0), Some(2)),
+            (element("name", true, 5, 5), Some(2)),
+            (field("name", 5), None),
+            (unread, None),
+        ] {
+            let sight = Shows::new([held]);
+            run(&sight, &[chord(&ALL), text("bob")]).unwrap();
+            assert!(looks.is_none_or(|looks| looks == sight.looks.get()));
+        }
+        // The keys may be pressed one by one.
+        let hold = |key: &str| Action::Key {
+            key: key.into(),
+            state: InputState::Pressed,
+        };
+        let sight = Shows::new([field("name", 0)]);
+        run(&sight, &[hold("ctrl"), hold("a"), text("bob")]).unwrap();
+
+        // What takes no text may do anything with them.
+        let list = Shows::new([element("list", false, 0, 0)]);
+        assert_eq!(
+            run(&list, &[chord(&ALL), text("bob")]).unwrap_err(),
+            (1, ErrorCode::WaitFailed)
+        );
+    }
+
+    #[test]
+    fn a_selection_made_after_a_click_shows_that_the_click_left_the_focus() {
+        // Nothing shows where the click was, as in most tiled windows.
+        let actions = [click(), chord(&ALL), text("bob")];
+        let held = || vec![field("name", 5); 20];
+        let mut views = held();
+        views.push(element("name", true, 5, 5));
+        run(&Shows::new(views), &actions).unwrap();
+
+        // The click may have been in another field that takes its time, or
+        // on something that opens a window.
+        for unshown in [field("name", 5), field("name", 0)] {
+            assert_eq!(
+                run(&Shows::new([unshown]), &actions).unwrap_err(),
+                (2, ErrorCode::WaitFailed)
+            );
+        }
+        let mut views = held();
+        views.push(element("open", false, 0, 0));
+        assert_eq!(
+            run(&Shows::new(views), &actions).unwrap_err(),
+            (2, ErrorCode::WaitFailed)
+        );
+        // A window that it opens just after is waited for.
+        let mut opens = Shows::new([field("name", 5), element("name", true, 5, 5)]);
+        opens.held_for = 10;
+        assert_eq!(
+            run(&opens, &actions).unwrap_err(),
+            (2, ErrorCode::FocusChanged)
+        );
+
+        // In the field it is known to be in, an empty one too, it needs
+        // neither sign.
+        for held in [field("name", 0), field("name", 5)] {
+            let mut sight = Shows::new([held]);
+            sight.under = Some("name");
+            run(&sight, &actions).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_late_selection_of_all_is_not_taken_for_the_effect_of_a_key_after_it() {
+        let selected = || element("name", true, 5, 5);
+        let caret = FocusView::On(FocusedElement {
+            handle: ElementHandle("name".into()),
+            takes_text: true,
+            place: Some(TextPlace {
+                characters: 5,
+                caret: 2,
+                selection: (2, 2),
+            }),
+            browser_control: false,
+        });
+        let refused = |under, actions: &[Action], shown: Vec<FocusView>| {
+            let mut sight = Shows::new(shown.clone());
+            sight.under = under;
+            let last = actions.len() - 1;
+            assert_eq!(
+                run(&sight, actions).unwrap_err(),
+                (last, ErrorCode::WaitFailed),
+                "{shown:?}"
+            );
+            // The field the Tab leads to is the one the text is for.
+            let mut sight = Shows::new(shown.into_iter().chain([field("password", 0)]));
+            sight.under = under;
+            run(&sight, actions).unwrap();
+        };
+        let unmoved = || vec![field("name", 5); 30];
+        let then = |views: Vec<FocusView>, late: &[FocusView]| {
+            views.into_iter().chain(late.iter().cloned()).collect()
+        };
+        let tabbed = [chord(&ALL), chord(&["tab"]), text("secret")];
+        refused(None, &tabbed, then(unmoved(), &[selected()]));
+
+        let clicked = [&[click()], &tabbed[..]].concat();
+        // The click has moved the focus, and the selection comes after.
+        let moved = vec![field("other", 3), field("name", 5)];
+        refused(None, &clicked, then(moved, &[selected()]));
+        // The click has placed the caret.
+        let placed = vec![field("name", 5), caret.clone()];
+        refused(None, &clicked, then(placed, &[selected()]));
+        // Neither the click nor the keys have shown anything.
+        let late = [caret, selected()];
+        refused(Some("name"), &clicked, then(unmoved(), &late));
     }
 
     fn address_bar(characters: i32, selected: i32) -> FocusView {
@@ -919,6 +1119,7 @@ mod tests {
             owed,
             input,
             awaited: None,
+            then_select_all: false,
         };
         let typed = Input::Text(19);
         let patience = |sent: Sent| sent.patience().as_millis();

@@ -1023,7 +1023,7 @@ movement, scrolling, releases and modifier keys on their own are not waited
 for. An accessibility action that sets the focus or a field's text is confirmed
 by its own receipt.
 
-Some input can leave everything as it was, and there are two kinds that text
+Some input can leave everything as it was, and there are three kinds that text
 may follow with nothing shown, at once where the field is empty and after half
 a second where it holds text.
 
@@ -1034,7 +1034,15 @@ field is under the click, which it cannot in a tiled window smaller than its
 output. Any other click with nothing to show has the text after it refused, as
 it may open a menu or another window.
 
-The second is `ctrl+l` or `alt+d` in Chromium or Firefox while the address bar,
+The second is `ctrl+a` in a text field, which selects what the field holds and
+leaves the focus where it is. It changes nothing in an empty field, or in one
+that Tab has just selected whole, and text follows at once in both. After a
+click, the selection it makes also shows that the click left the focus in the
+field, so clicking a field that holds text, `ctrl+a` and the new text replace
+what it holds in any window. In an empty field no selection is made, so there
+the click has to be one that text may follow by itself.
+
+The third is `ctrl+l` or `alt+d` in Chromium or Firefox while the address bar,
 or another text field of the browser's own, already has the focus, as the
 address bar has in a new window. `ctrl+t` counts too where that field is empty.
 So `ctrl+l`, an address and Return in one batch open a page from wherever the
@@ -1044,10 +1052,11 @@ The text is refused, and nothing of it entered, where:
 
 - **the window shows nothing in time**, or the focus ends on something that
   takes no text, or on nothing: `wait_failed`. The input may still be about to
-  move the focus. It may also have had nothing to change, as `ctrl+a` has in an
-  empty field. The time is two seconds. Behind typed text it is half a second
-  more for each character, for up to 60 of them, so a page that takes longer
-  than that over a key has the text after it refused;
+  move the focus. It may also have had nothing to change, as a click has in
+  an empty field that already had the focus. The time is two seconds. Behind
+  typed text it is half a second more for each character, for up to 60 of
+  them, so a page that takes longer than that over a key has the text after it
+  refused;
 - **a browser does not show where its focus was** before the input: also
   `wait_failed`. Its page may still be loading, or two of its windows may have
   the same title and size, which leaves Waldo unable to tell them apart. An
