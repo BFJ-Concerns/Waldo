@@ -69,6 +69,13 @@ agent needs it.
   before launching it again. On the live desktop the agent gives such an
   application a profile directory created for the task, so the launch does not
   land in the operator's running instance.
+- **Launching at the operator's own profile.** The agent does this only where
+  the task needs that profile. The command that opens the operator's browser is
+  such a launch. A browser already running on the profile takes it, from
+  `waldo launch` too, and opens a tab in front of the operator on the live
+  desktop. So the agent first finds out from the shell whether one is running
+  there, which needs no permission. If it is, or the agent cannot tell, it calls
+  `permission` with `{"needed":["live_desktop"]}` and launches only on a yes.
 - **The home of a launched program.** A program launched onto a private
   desktop has a `HOME` made for that desktop: empty when the desktop
   starts, and removed with everything in it when the desktop ends. The
@@ -176,44 +183,52 @@ needs to know this:
   question is put, the agent tells the operator in its conversation what it
   covers: the whole of their desktop with everything open there, or all their
   saved passwords and accounts.
-- **A yes that is already given.** A request that puts the work on the
-  operator's desktop has given permission for this once, and the agent records
-  it with `{"live_desktop":"once"}` before its first request there. The
-  operator is told that a yes for this once ends when they quit the app, and
-  it ends with the server. So where one the agent had earlier in the
-  conversation, a request it had recorded included, no longer stands, the
-  agent has the operator asked again and does not record it again itself. A
-  new request that puts work on the live desktop is a new yes; being told to
-  carry on, as in a resumed conversation, is not. A server that restarted
-  within the app costs one more question. A yes for good survives a restart,
-  so one that no longer stands has been taken back.
+- **A request is no yes to the desktop.** Nothing the operator asks the agent
+  to do is itself a yes to their live desktop, even where it plainly puts the
+  work there, and nor is a standing instruction. The agent has them asked.
+- **Reporting what the operator says.** The agent tells `permission` only what
+  the operator has said in the conversation about permission: that it may, where
+  it had to ask there, `{"live_desktop":"always"}` whenever they say always, or
+  that it may after all, after a no. Where the app can ask, it then asks them to
+  confirm, and that answer counts. Declining always leaves standing a `once`
+  they gave before. Where they take a yes back, as by telling the agent to stop,
+  it sends `ask`, which counts at once: until it does, the yes stands.
+- **A yes that is over.** A yes for this once ends with the server, usually when
+  the operator quits the app the agent runs in, and the agent calls that app by
+  its own name when it tells them so. A yes for good survives a restart, so one
+  that no longer stands has been taken back. Either way the agent has the
+  operator asked again and does not report the earlier yes. Being told to carry
+  on, as in a resumed conversation, does not renew it.
+- **A yes just given.** `asked_now` in a `permission` result, or
+  `permission_asked_now` in another tool's, is true where the operator was asked
+  during that call. The agent never tells them that such a yes was there already.
 - **When permission is refused.** `permission_needed` means that nothing was
-  looked at or done, and its message says which case it is. Where the operator
-  said no, or the question was closed unanswered, the agent leaves the live
-  desktop alone, says what it could not do, and does not ask again itself.
-  After an unanswered question it first checks that the operator's request had
-  not already given a yes which it never recorded, since any further request
-  there puts the question again. Where the app cannot put the question, the
-  agent asks in its conversation, for this once or always, leaving out
-  whatever the result of `permission` shows as `declined`, and records the
-  answer with `{"live_desktop":"once"}` or `{"live_desktop":"always"}`.
-  Whenever the operator says always in the conversation, the agent records
-  that, and where they take a yes back, as by telling it to stop, it records
-  `ask`: until it does, the yes stands.
+  looked at or done, and its message says which case it is. Where the answer
+  was no, or the question was closed unanswered, the agent leaves the live
+  desktop alone, does what it can without it, does not ask again itself, and
+  ends with a message that says what it could not do and why. Some apps answer
+  no by themselves with nobody there, so it says that the answer was no, not
+  that the operator refused. It may add that they can allow the desktop before
+  an unattended run with `waldo permission live-desktop always`. Where the app
+  cannot put the question, the agent asks in its conversation, for this once or
+  always, leaving out whatever the result of `permission` shows as `declined`,
+  and what it reports with `{"live_desktop":"once"}` or
+  `{"live_desktop":"always"}` is recorded as sent.
 - **Permission for passwords and accounts.** The agent also has permission
-  before it uses the operator's saved passwords or an account they are signed
-  in to, on a private desktop as on the live one: launching an application at
+  before it uses the operator's saved passwords, profiles or logins, on a
+  private desktop as on the live one: launching an application at
   the operator's own profile, letting a password manager fill in a login, or
   signing in as them. Waldo cannot tell when an agent does this and refuses
   nothing, so the agent calls `permission` with `{"needed":["accounts"]}` first
   and goes by the `outcome`. A task that needs the live desktop too names both,
-  so that one question covers them. A request that itself tells the agent to
-  use a password, profile or login has already given permission for what it
-  names, for this once. The agent goes ahead without asking and records
-  nothing, because a recorded `once` would cover every account until the
-  server ends. The same holds where the agent asks in its conversation: a yes
-  to one login is for that login and is not recorded, and `accounts` is
-  recorded only for a yes that was plainly to all of them. Waldo keeps no
+  so that one question covers them. A request that hands the agent the
+  operator's own browser, or names a password, profile or login, has already
+  given permission for that one, for this once. The agent goes ahead without
+  asking and reports nothing, because a `once` would cover every account until
+  the server ends. The same holds where the agent asks in its conversation: a
+  yes to one login is for that login and is not reported, and `accounts` is
+  reported only for a yes that was plainly to all of them. A browser, password,
+  profile or login that the request did not mention still needs a yes. Waldo keeps no
   yes for good for a single login. A task that merely turns out to need a
   login has not given it. A yes for the live desktop covers the windows
   already open on it, signed in or not. It does not cover a saved password or
@@ -319,8 +334,8 @@ needs to know this:
   ordinary.
   `accessibility_available` says whether the elements were read, and
   `accessibility_limitation` what is missing and why; where it says the
-  tree was too large to read whole, an element missing from the list is not
-  thereby absent. Where the limitation says the application's coordinates
+  window has more elements than are listed, or that its page lists none, an
+  element missing from the list is not thereby absent. Where the limitation says the application's coordinates
   could not be anchored to the window's place on the screen, as is usual
   for a tiled window, the elements below the window carry no bounds while
   their handles, names, states and actions still hold. The agent finds
@@ -352,6 +367,24 @@ needs to know this:
   the pointer only where the elements cannot do the job or could not be read,
   where something has to be brought into view, or where the task needs keys,
   typed text, a paste, pointer input or the accessibility `focus` operation.
+- **Pages in a browser.** The agent chooses an option, a tab, a tree item or a
+  row with `select` and not by invoking its own action, which on one already
+  chosen can clear it. `select` does what a click there would, so it can also
+  open a row. An element the browser does not list as one that can be selected
+  is refused with `unsupported_capability`, and takes an action it lists. An
+  option of a drop-down is the one element the agent may act on
+  without seeing it in the frame, where the drop-down itself is in view. An
+  option missing from the list may be in a drop-down that has to be opened
+  first, with an observation after it. `set_text` is refused with
+  `unsupported_capability` for a field in the page of a Chromium browser or an
+  Electron application, so there the agent focuses the window and the field
+  and enters the text with a text action.
+- **Drop-downs outside a browser.** `select` on an option of a drop-down or an
+  item of a menu in a Qt or GTK application is refused with
+  `unsupported_capability`, since the application would only highlight it. The
+  agent invokes the option's own `Click` action where it lists one, as in
+  GTK 3. Otherwise it focuses the window, opens the drop-down and chooses with
+  the keyboard or the pointer, and checks the value the drop-down then shows.
 - **Element predicates.** `element_exists` and `element_state` are measured
   on accessibility evidence. In `verification` that is the batch's
   resulting observation, taken after the actions the way the cited one was,
@@ -460,11 +493,15 @@ needs to know this:
     checks some other way before it repeats anything.
 
   A text caret's blink does not count as a change, so typing settles once the
-  text holds still. Something wider that keeps changing, such as a terminal's
-  block cursor or a spinner, keeps the frame `changing`. Where the cited
-  observation has lost its pixels, as once eight newer ones are kept, a
-  caret's blink since then can count as a change, so `settled` does not show
-  that the batch changed anything.
+  text holds still. Nor does a terminal's block cursor blinking in an empty
+  cell, though the frame is `changing` where the first frame compared does not
+  show the cursor: it may have blinked there, or have come there with a typed
+  space. One empty cell that changes colour and stays so is a change after
+  about a second. Something wider that keeps changing, such as a spinner or a
+  block cursor blinking over a character, keeps the frame `changing`. Where
+  the cited observation has lost its pixels, as once eight newer ones are
+  kept, a caret's or a cursor's blink since then can count as a change, so
+  `settled` does not show that the batch changed anything.
 - **When no frames were compared.** Where `frames_compared` is 0, `unchanged`
   says nothing about the screen. That is so after a batch of only waits,
   clipboard actions and captures, after one that an action other than a
@@ -507,7 +544,9 @@ the cause can pass. Where it stands says what ran:
   the batch ran: the agent observes before sending anything again. An Act sent
   again with the answer to a permission question that Waldo has already taken
   is refused `cancelled`: none of that copy ran, but an earlier copy may have,
-  so the agent goes by that copy's result or observes.
+  so the agent goes by that copy's result or observes. An Act that a Stop
+  withdrew while the operator was being asked is `cancelled` too. None of it
+  ran, and a yes that came after the Stop was not kept.
 - **A `failed` receipt** means that action was not carried out, and **an
   `indeterminate` one** that it may have been. The actions before it ran, and
   those after it are `not_executed`. MCP marks such a result as an error, and
@@ -573,9 +612,18 @@ and each needs its own observation with `include_accessibility`:
 An element of a named window that the observed output no longer shows is
 refused with `target_lost`, and one of a named window that has closed, with
 either code. A selection whose element has no parent, gives no index in its
-parent, or has a parent without selection support is refused with
-`unsupported_capability`. A new handle does not change that, so the agent uses
-the pointer or keyboard.
+parent, has a parent without selection support, is in a drop-down or menu that
+would only highlight it, or is not listed as selectable by its browser is refused
+with `unsupported_capability`. A new handle does not change that, so the agent
+uses the element's own `Click` action, or in a browser whichever action it lists,
+and otherwise the pointer or keyboard.
+
+A selection can reach another element where the one it names moves among those
+beside it as the selection is made. Where Waldo sees the move, the receipt is
+`indeterminate` with `verification_failed`. Where the application stops
+answering or a Stop arrives first, it is `indeterminate` with
+`backend_failure` or `cancelled`. A move undone before Waldo looks is not seen,
+and the receipt says `executed`.
 
 A limitation is a sentence saying why something is unavailable, partial or not
 put back:

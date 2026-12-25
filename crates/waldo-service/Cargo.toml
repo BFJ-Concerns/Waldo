@@ -33,6 +33,7 @@ waldo-virtual-keyboard = { path = "../waldo-virtual-keyboard" }
 path = "src/lib.rs"
 
 [dev-dependencies]
+waldo-accessibility = { path = "../waldo-accessibility", features = ["scripted-bus"] }
 waldo-virtual-keyboard = { path = "../waldo-virtual-keyboard", features = ["scripted-compositor"] }
 niri-ipc.workspace = true
 

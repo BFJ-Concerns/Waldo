@@ -321,15 +321,17 @@ pub(crate) async fn record_sampled_frame(
                 Some(no_backend_limitation(desktop)),
             ),
             (Some(_), Err(limitation)) => (Vec::new(), None, false, false, Some(limitation)),
-            (Some(backend), Ok((window, process_windows))) => {
+            (Some(backend), Ok(window)) => {
                 let backend = std::sync::Arc::clone(backend);
                 let cancellation = cancellation.cloned();
+                let window = window.clone();
+                let desktop_windows = inspected.windows.clone();
                 match tokio::task::spawn_blocking(move || {
                     check_capture_cancellation(cancellation.as_ref())?;
                     Ok(
                         match backend.snapshot(
                             &window,
-                            process_windows,
+                            &desktop_windows,
                             logical_bounds,
                             cancellation.as_ref(),
                         ) {
@@ -447,15 +449,14 @@ const NO_FOCUSED_WINDOW_LIMITATION: &str = "no window has focus and the observat
 /// Tells the agent why the window's semantics were not read.
 const UNKNOWN_PROCESS_LIMITATION: &str = "Niri does not report the window's process, so its accessible application could not be identified";
 
-/// The window whose elements `semantics` asks for, with how many windows
-/// Niri shows its process to have; otherwise the limitation saying why its
-/// elements cannot be read. A window named for its elements has to be on the
-/// workspace that `output`, the one observed, shows.
-fn window_to_read(
+/// The window whose elements `semantics` asks for; otherwise the limitation
+/// saying why its elements cannot be read. A window named for its elements
+/// has to be on the workspace that `output`, the one observed, shows.
+fn window_to_read<'a>(
     semantics: Semantics<'_>,
-    inspected: &NiriSnapshot,
+    inspected: &'a NiriSnapshot,
     output: &OutputId,
-) -> Result<(WindowState, usize), String> {
+) -> Result<&'a WindowState, String> {
     let open = |id: &WindowId| inspected.windows.iter().find(|window| &window.id == id);
     let window = match semantics.named_window() {
         Some(named) => {
@@ -482,7 +483,7 @@ fn window_to_read(
     if window.pid.is_none() {
         return Err(UNKNOWN_PROCESS_LIMITATION.to_owned());
     }
-    Ok((window.clone(), inspected.windows_of_process(window)))
+    Ok(window)
 }
 
 pub(crate) struct CapturedFrame {
@@ -788,14 +789,14 @@ mod tests {
             TreeCoverage::CutShort,
             &[
                 waldo_accessibility::UNANCHORED_BOUNDS_LIMITATION,
-                waldo_accessibility::INCOMPLETE_TREE_LIMITATION,
+                waldo_accessibility::HIDDEN_LEFT_OUT_LIMITATION,
             ],
         ));
         assert!(available);
         assert!(!complete);
         let limitation = limitation.expect("a cut-short tree must be explained");
         assert!(
-            limitation.contains("too large to read whole"),
+            limitation.contains("more elements than are listed"),
             "{limitation}"
         );
         assert!(limitation.contains("could not be anchored"), "{limitation}");
@@ -909,15 +910,14 @@ mod tests {
         ];
         snapshot.focused_window = Some(WindowId("10".into()));
         let read = |semantics: Semantics<'_>, snapshot: &NiriSnapshot| {
-            window_to_read(semantics, snapshot, &output)
-                .map(|(window, process_windows)| (window.id.0, process_windows))
+            window_to_read(semantics, snapshot, &output).map(|window| window.id.0.clone())
         };
         let named = |id: &str| WindowId(id.into());
 
-        assert_eq!(read(Semantics::Focused, &snapshot), Ok(("10".into(), 1)));
+        assert_eq!(read(Semantics::Focused, &snapshot), Ok("10".into()));
         assert_eq!(
             read(Semantics::Named(&named("11")), &snapshot),
-            Ok(("11".into(), 2))
+            Ok("11".into())
         );
         for (id, cause) in [
             ("12", "is not on the workspace"),

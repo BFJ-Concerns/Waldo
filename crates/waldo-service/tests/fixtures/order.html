@@ -1,0 +1,46 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Waldo order</title>
+<!-- The title says what the page itself was told, in order, for a test to
+     read without the accessibility tree. -->
+<script>
+const told = [];
+function tell(what) {
+  told.push(what);
+  document.title = "Waldo order: " + told.join(", ");
+}
+</script>
+<!-- Firefox gives an action's shortcut where its name belongs. -->
+<button accesskey="p" onclick="tell('placed')">Place order</button>
+<label>Name <input oninput="tell('name ' + this.value)"></label>
+<label>Size
+  <select onchange="tell('size ' + this.value)">
+    <option>Small<option>Medium<option>Large
+  </select>
+</label>
+<label>Fruit
+  <select size="3" onchange="tell('fruit ' + this.value)">
+    <option>Apple<option>Banana<option>Cherry
+  </select>
+</label>
+<!-- Tabs, a tree and rows the page draws itself. The tabs' list listens for
+     them, and the others listen for themselves. -->
+<div role="tablist" onclick="choose(event.target)">
+  <div role="tab" aria-selected="true">Basket</div>
+  <div role="tab" aria-selected="false">Delivery</div>
+</div>
+<div role="tree">
+  <div role="treeitem" aria-selected="false" onclick="choose(this)">Archive</div>
+</div>
+<div role="grid">
+  <div role="row" aria-label="Courier" aria-selected="false" onclick="choose(this)">
+    <div role="gridcell">By hand</div>
+  </div>
+</div>
+<script>
+function choose(element) {
+  for (const other of element.parentElement.children)
+    other.setAttribute("aria-selected", other === element);
+  tell(element.role + " " + (element.ariaLabel ?? element.textContent));
+}
+</script>

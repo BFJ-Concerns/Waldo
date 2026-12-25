@@ -246,8 +246,7 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
                 ProtocolError::focus_changed("the focused window disappeared before text dispatch"),
             ));
         }
-        let window = window.map(|window| (window, snapshot.windows_of_process(window)));
-        let focus = self.text_focus(snapshot.focused_window.clone(), window, cancellation)?;
+        let focus = self.text_focus(&snapshot, window, cancellation)?;
         match route {
             TextRoutePreference::Accessibility => {
                 self.accessibility_text(&focus, text, cancellation)
@@ -279,20 +278,20 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
     }
 
     /// Where text entry lands, read as the action runs: `window` is the
-    /// focused window with how many windows Niri shows its process to have.
+    /// focused window of `snapshot`.
     /// A cancellation during the search for the focused element ends the
     /// action with nothing entered.
     fn text_focus(
         &self,
-        window_id: Option<WindowId>,
-        window: Option<(&WindowState, usize)>,
+        snapshot: &waldo_niri::NiriSnapshot,
+        window: Option<&WindowState>,
         cancellation: &ExecutionToken,
     ) -> Result<TextFocus, ActionExecutionFailure> {
         let element = match (&self.accessibility, window) {
             (None, _) => Err("this desktop has no accessibility backend".to_owned()),
             (Some(_), None) => Err("no window has focus".to_owned()),
-            (Some(accessibility), Some((window, process_windows))) => {
-                match accessibility.focused_element(window, process_windows, cancellation) {
+            (Some(accessibility), Some(window)) => {
+                match accessibility.focused_element(window, &snapshot.windows, cancellation) {
                     Ok(found) => found,
                     Err(error) if error.code == ErrorCode::Cancelled => {
                         return Err(ActionExecutionFailure::not_executed(error));
@@ -305,7 +304,7 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
             }
         };
         Ok(TextFocus {
-            window: window_id,
+            window: snapshot.focused_window.clone(),
             element,
         })
     }
@@ -847,6 +846,8 @@ fn restore_after_failure<C: PasteClipboard>(
 
 #[cfg(test)]
 mod tests {
+    mod scripted_field;
+
     use std::{
         cell::Cell,
         sync::{
@@ -1471,6 +1472,87 @@ mod tests {
         assert!(observed.lock().unwrap().is_empty());
     }
 
+    /// The batch hands a window action a check to make once its wait for
+    /// Niri is over, and this executor has to pass it on. The wait is real: a
+    /// Niri socket whose accept queue is full until the test makes room.
+    #[test]
+    fn a_window_action_that_waited_for_niri_is_rechecked_before_it_is_sent() {
+        use nix::sys::socket::{Backlog, listen};
+        use std::{
+            os::unix::net::{UnixListener, UnixStream},
+            thread,
+            time::Duration,
+        };
+        use waldo_action::ActionExecutor;
+
+        let settings = waldo_settings::Settings::from_sources(
+            None,
+            std::iter::empty::<(std::ffi::OsString, std::ffi::OsString)>(),
+            None,
+        )
+        .unwrap();
+        let mut controller = waldo_controller::Controller::new(Duration::from_secs(30));
+        let connection = controller.connect();
+        let authority = controller
+            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
+            .unwrap();
+        let focus = waldo_protocol::Action::Window {
+            window_id: waldo_protocol::WindowId("17".into()),
+            operation: waldo_protocol::WindowOperation::Focus {},
+        };
+        let refusal = ActionExecutionFailure::not_executed(error());
+
+        // A busy machine can make room before the action has asked for a
+        // place, and it then has no wait to recheck after. Each round leaves
+        // it longer, within the second Niri is given to take a connection.
+        let waited = (0..4).any(|round| {
+            let directory =
+                nix::unistd::mkdtemp(&std::env::temp_dir().join("waldo-recheck-XXXXXX")).unwrap();
+            let socket = directory.join("niri.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            listen(&listener, Backlog::new(0).unwrap()).unwrap();
+            let queued = UnixStream::connect(&socket).unwrap();
+            let executor = super::DesktopActionExecutor::with_backends(
+                waldo_endpoints::DesktopEndpoints::new(Default::default(), socket, String::new()),
+                focused_on("17"),
+                None,
+                Arc::new(|| panic!("a window action needs no keyboard layout")),
+                &settings,
+                Err(error()),
+                Ok(TestKeyboard {
+                    observed: Default::default(),
+                    refusal: None,
+                    release_limitation: None,
+                }),
+                Ok(TestClipboard::default()),
+            )
+            .unwrap();
+            let rechecked = AtomicBool::new(false);
+            let result = thread::scope(|scope| {
+                scope.spawn(|| {
+                    thread::sleep(Duration::from_millis(50 << round));
+                    drop(queued);
+                    drop(listener.accept().unwrap());
+                });
+                executor.execute_with_recheck(
+                    &focus,
+                    &|| {
+                        rechecked.store(true, Ordering::Relaxed);
+                        Err(refusal.clone())
+                    },
+                    authority.cancellation(),
+                )
+            });
+            std::fs::remove_dir_all(directory).unwrap();
+            let rechecked = rechecked.into_inner();
+            if rechecked {
+                assert_eq!(result, Err(refusal.clone()));
+            }
+            rechecked
+        });
+        assert!(waited, "no window action was rechecked after its wait");
+    }
+
     #[test]
     fn a_paste_whose_window_lost_focus_sends_nothing() {
         use waldo_action::ActionExecutor;
@@ -1820,8 +1902,6 @@ mod tests {
         let focus_driver = Arc::new(
             VirtualKeyboardExecutor::initialise(endpoints.clone(), Arc::new(read_layout)).unwrap(),
         );
-        // The probe's window is the only one its process opens.
-        let process_windows = 1;
         let window = answered("the probe's window to have focus", || {
             assert!(application.0.try_wait().unwrap().is_none());
             let snapshot = inspector.inspect(true).map_err(|error| error.to_string())?;
@@ -1837,7 +1917,7 @@ mod tests {
         let focused = || {
             answered("an element of the window to have focus", || {
                 accessibility
-                    .focused_element(&window, process_windows, cancellation)
+                    .focused_element(&window, std::slice::from_ref(&window), cancellation)
                     .map_err(|error| error.message)?
             })
         };
