@@ -88,6 +88,8 @@ enum Owed {
     Nothing,
     /// A click that may still place the caret.
     Caret,
+    /// The keys to an address bar, which may still select what it holds.
+    Selection,
     /// Typing of so many characters, the last of which may still arrive.
     Characters(i32),
 }
@@ -460,7 +462,7 @@ impl Sent {
         };
         let owed = match self.owed {
             Owed::Characters(owed) => owed,
-            Owed::Nothing | Owed::Caret => 0,
+            Owed::Nothing | Owed::Caret | Owed::Selection => 0,
         };
         let characters = typed.saturating_add(owed).clamp(0, PATIENT_CHARACTERS);
         SHOWN_DEADLINE + TYPED_KEY * characters.unsigned_abs()
@@ -516,6 +518,9 @@ impl Sent {
             && match self.owed {
                 Owed::Nothing => true,
                 Owed::Caret => to.selection.0 != to.selection.1 || to.characters != from.characters,
+                Owed::Selection => {
+                    to.selection.0 == to.selection.1 || to.characters != from.characters
+                }
                 // Typing only adds, once the first of it replaced what was
                 // selected. It selects only what a field proposes to complete
                 // it with, which begins after it and so ever further on.
@@ -529,7 +534,7 @@ impl Sent {
             Input::Text(typed) if from != to => {
                 let owed = match self.owed {
                     Owed::Characters(owed) => owed,
-                    Owed::Nothing | Owed::Caret => 0,
+                    Owed::Nothing | Owed::Caret | Owed::Selection => 0,
                 };
                 Effect::Partial(Owed::Characters(owed.saturating_add(typed)))
             }
@@ -541,7 +546,7 @@ impl Sent {
             Input::AddressBar { new_tab } if now.browser_control => {
                 match (to.characters, new_tab) {
                     (0, _) => Effect::Whole,
-                    (_, false) => Effect::Partial(Owed::Caret),
+                    (_, false) => Effect::Partial(Owed::Selection),
                     // A new tab shows an address bar with nothing in it.
                     (_, true) => Effect::None,
                 }
@@ -862,6 +867,15 @@ mod tests {
             run(&Shows::new([bar]), &[hold.clone(), l.clone(), text("x")]).unwrap();
         }
         run_from(address_bar(0, 0), &["ctrl", "t"]).unwrap();
+        // The selection the first keys may still make is no sign of the next,
+        // which may yet open a window. An end to it is.
+        let (caret, whole) = (address_bar(9, 0), address_bar(9, 9));
+        for (before, after, handled) in [(&caret, &whole, false), (&whole, &caret, true)] {
+            let mut views = vec![before.clone(); 30];
+            views.push(after.clone());
+            let actions = [chord(&["ctrl", "l"]), chord(&["F8"]), text("x")];
+            assert_eq!(run(&Shows::new(views), &actions).is_ok(), handled);
+        }
         for (view, keys) in [
             (address_bar(9, 9), ["ctrl", "t"]),
             (address_bar(0, 0), ["ctrl", "n"]),
