@@ -1541,10 +1541,13 @@ async fn long_text_goes_in_whole_and_its_receipt_says_so() {
 
     // Field A has the focus as the window opens. GTK takes many seconds over
     // each key in an entry of thousands of characters, so the paste that
-    // moves the caret first comes while the field is shorter.
+    // moves the caret first comes while the field is shorter. Its text is
+    // already selected then, so Home gives ctrl+a something to change, which
+    // text behind it waits to see.
     let steps = [
         (
             vec![
+                chord(&["Home"]),
                 chord(&["ctrl", "a"]),
                 enter(&pasted, waldo_protocol::TextRoutePreference::ClipboardPaste),
             ],
@@ -1672,6 +1675,7 @@ async fn typing_stops_where_its_window_loses_the_focus() {
             }
         };
         // The key sink, two Tabs on, takes keys in faster than a field does.
+        // It is no text field, so text goes there in an Act of its own.
         let tab = Action::KeyChord {
             keys: vec!["Tab".into()],
         };
@@ -1679,10 +1683,12 @@ async fn typing_stops_where_its_window_loses_the_focus() {
             text: text.clone(),
             route: waldo_protocol::TextRoutePreference::VirtualKeyboard,
         };
-        let typing = vec![tab.clone(), tab, long_text];
-        let (result, typed_in) = tokio::join!(send_act(&mut client, &frame, typing), person);
+        let result = send_act(&mut client, &frame, vec![tab.clone(), tab]).await;
+        assert_executed(&result, 2);
+        let typing = send_act(&mut client, &frame, vec![long_text]);
+        let (result, typed_in) = tokio::join!(typing, person);
 
-        let receipt = &result.receipts[2];
+        let receipt = &result.receipts[0];
         assert_eq!(
             receipt.status,
             ReceiptStatus::Indeterminate,
