@@ -12,8 +12,8 @@ use std::{
 };
 
 use crate::{
-    DesktopSpec, FOREIGN_DESKTOP_VARIABLES, StartError, USER_DIRECTORY_OVERRIDES,
-    compositor::Compositor, display,
+    DesktopSpec, FOREIGN_DESKTOP_VARIABLES, StartError, compositor::Compositor, display,
+    removed_variables, surroundings,
 };
 use nix::poll::PollFlags;
 use waldo_endpoints::{DesktopEndpoints, deadline::wait_ready};
@@ -228,6 +228,8 @@ impl Runtime {
             .then_some(()))
         })?;
 
+        surroundings::furnish(&self.directory)
+            .map_err(|error| process_error("runtime directory", error))?;
         let bus = self.start_session_bus(Some((&wayland, &ipc)), None)?;
         Ok(DesktopEndpoints::new(wayland, ipc, bus))
     }
@@ -312,12 +314,12 @@ impl Runtime {
         let mut command = Command::new(program);
         for name in ["WAYLAND_DISPLAY", "NIRI_SOCKET", "DBUS_SESSION_BUS_ADDRESS"]
             .into_iter()
-            .chain(FOREIGN_DESKTOP_VARIABLES.iter().copied())
-            .chain(USER_DIRECTORY_OVERRIDES.iter().copied())
+            .chain(removed_variables())
         {
             command.env_remove(name);
         }
         command
+            .envs(surroundings::drawing())
             .env("XDG_RUNTIME_DIR", &self.directory)
             .env("HOME", self.directory.join("home"))
             // Avoid the libdbus autolaunch fallback while the private bus

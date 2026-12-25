@@ -41,8 +41,7 @@ profile alone with a fixed key for its passwords (--password-store=basic), so
 the profile and the keyring of whoever uses the machine are never opened. A
 program that reads the profile's files without a browser is not recorded. Chrome
 fills the saved password in as the page loads. Brave leaves the form for the
-person to fill from its menu. Both need the --disable-gpu that DIR/browser
-gives them on a nested desktop. Needs the openssl command.
+person to fill from its menu. Needs the openssl command.
 """
 
 import argparse
@@ -261,7 +260,7 @@ def prepare(browser, directory, address, account, signed_in):
     profile = directory / "profile"
     profile.mkdir()
     command = [browser, f"--user-data-dir={profile}", "--password-store=basic",
-               "--no-first-run", "--no-default-browser-check", "--disable-gpu"]
+               "--no-first-run", "--no-default-browser-check"]
     first = f"{address}prepare/{account.preparation}" if signed_in else address
     login_store = profile / "Default" / "Login Data"
     with open(directory / "first-run.log", "w") as log:
@@ -285,7 +284,7 @@ def prepare(browser, directory, address, account, signed_in):
     save_password(login_store, address, account.password)
     launcher = directory / "browser"
     launcher.write_text(
-        f'#!/bin/sh\nexec {shlex.join([*command, "--ozone-platform=wayland"])} "$@"\n')
+        f'#!/bin/sh\nexec {shlex.join(command)} "$@"\n')
     launcher.chmod(0o755)
 
 

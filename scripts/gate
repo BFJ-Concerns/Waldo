@@ -384,15 +384,23 @@ missing_programs() {
     fi
 }
 
-# The browser test takes the first of these it finds.
+# The browser tests take these.
 missing_chromium() {
     local program
-    for program in google-chrome-stable google-chrome chromium chromium-browser brave; do
+    for program in google-chrome-stable google-chrome chromium chromium-browser brave brave-browser; do
         if type -P "$program" >/dev/null; then
             return
         fi
     done
     printf 'no Chromium browser on PATH'
+}
+
+missing_chromium_or_electron() {
+    local missing
+    missing=$(missing_chromium)
+    if [[ -n "$missing" ]] && ! compgen -c electron | grep -Eqx 'electron[0-9]*'; then
+        printf '%s, nor Electron' "$missing"
+    fi
 }
 
 # Print what is missing. A failed probe is a gate error.
@@ -658,6 +666,15 @@ test_private_desktops() {
         "$gtk_runtime" -p waldo-clipboard --lib
     test_with_prerequisites failed_start_removes_its_runtime_directory \
         "$runtime" -p waldo-private-desktop --test nested
+    local browsers="${runtime:-$(missing_chromium_or_electron)}"
+    test_with_prerequisites browsers_show_their_page_by_their_plain_command_with_nothing_over_it \
+        "$browsers" -p waldo-private-desktop --test nested
+    if [[ -z "$not_reached" && -z "$browsers" && ! -e /proc/driver/nvidia/version ]]; then
+        printf '%s\n' "In part: browsers_show_their_page_by_their_plain_command_with_nothing_over_it (without an NVIDIA card it cannot show a browser dying for drawing with the card)" \
+            >>"$test_omissions"
+    fi
+    test_with_prerequisites a_program_can_keep_a_password_without_anybody_being_asked \
+        "${runtime:-$(missing_programs gnome-keyring-daemon)}" -p waldo-private-desktop --test nested
     private_desktop_cleanup_test real_backends_address_three_nested_desktops_independently \
         "$gtk_runtime" "$x11" -p waldo-service --test nested_service
     test_with_prerequisites a_held_pointer_moves_and_is_released_in_the_application \
