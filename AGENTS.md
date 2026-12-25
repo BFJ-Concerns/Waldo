@@ -69,10 +69,11 @@ layout, capabilities — as the installation's profile. It needs the active
 Niri session. `./uninstall-local` takes an installation away again, and changes
 with the installer: whatever one puts in place, the other removes or names. The
 installer writes what it was given and where it put things to
-`share/waldo/installation.json` beside the installed `bin`. The uninstaller
-reads it, and so does each installed program, so that `waldo` in any shell
-goes by the agents' configuration home and socket. `plugins/waldo/` is the plugin source; never patch the installed
-copy. With the service running, `waldo --desktop live query` shows the
+`share/waldo/installation.json` beside the installed `bin`. The uninstaller and
+the next upgrade read it, so that both go where Waldo is whatever the shell
+has set, and so does each installed program, so that `waldo` in any shell
+goes by the agents' configuration home and socket. `plugins/waldo/` is the
+plugin source; never patch the installed copy. With the service running, `waldo --desktop live query` shows the
 live desktop's profile, capabilities, outputs and keyboard layout.
 
 ## Architecture

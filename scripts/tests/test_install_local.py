@@ -1226,6 +1226,144 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse(manifest.exists())
         self.assertFalse((Path(self.env["HOME"]) / ".local").exists())
 
+    # Another shell: nothing the installer was given, and other places for
+    # everything a shell can set for programs in general.
+    def another_shell(self):
+        elsewhere = self.root / "elsewhere"
+        return {name: None for name in self.invocation if name.startswith("WALDO_")} | {
+            name: str(elsewhere / name) for name in (
+                "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "CARGO_HOME", "CLAUDE_CONFIG_DIR")}
+
+    def installed_files(self):
+        """What is there but for Codex's cache, which has a copy for each run."""
+        return {name for name in self.files() if not name.startswith("entry") and "/plugins/cache/" not in name}
+
+    def forget_record(self, cargo):
+        """Leave an installation as one made before there was a record."""
+        (cargo / "share/waldo/installation.json").unlink()
+        (cargo / ".crates.toml").write_text(
+            '[v1]\n"waldo-service 0.1.0 (path+file:///checkout/crates/waldo-service)" = ["waldod"]\n')
+
+    def test_an_upgrade_goes_where_waldo_is_from_any_shell(self):
+        for recorded in (True, False):
+            with self.subTest(recorded=recorded):
+                place = self.root / f"places {recorded}"
+                service, cargo = place / "unit/waldod.service", place / "cargo"
+                socket = self.root / "entry/runtime/waldo/controller.sock"
+                state = Path(self.env["HOME"]) / ".local/state/waldo/environment.json"
+                codex = place / "codex"
+                codex.mkdir(parents=True)
+                result, _, _ = self.rehearsal_entry(agents=("codex", "agy"), canonical=True, settings={
+                    "CODEX_HOME": str(codex), "XDG_CONFIG_HOME": str(place / "100% \"config\""), "WALDO_CARGO_INSTALL_ROOT": str(cargo),
+                    "WALDO_PLUGIN_HOME": str(place / "plugin"), "WALDO_SERVICE_FILE": str(service),
+                    "WALDO_MARKETPLACE": str(place / "market/.agents/plugins/marketplace.json"),
+                    "WALDO_PROFILE_FILE": str(state), "WALDO_MODEL_IMAGE_MAX_EDGE": "800"})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("Upgrading", result.stdout)
+                record = cargo / "share/waldo/installation.json"
+                first, unit = json.loads(record.read_text()), service.read_text()
+                if not recorded:
+                    self.forget_record(cargo)
+                before = self.installed_files()
+
+                result, _, _ = self.rehearsal_entry(
+                    agents=("codex", "agy"), canonical=True, managed_unit=service,
+                    settings=self.another_shell() | {"CODEX_HOME": str(codex)})
+
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"Upgrading the Waldo in {cargo / 'bin'}.", result.stdout)
+                self.assertNotIn("you gave", result.stdout)
+                for name in ("WALDO_MODEL_IMAGE_MAX_EDGE=800", f"WALDO_SOCKET_PATH={socket}"):
+                    self.assertIn(f"  - {name}\n", result.stdout)
+                self.assertIn(f"Waldo stays with {first['environment']['XDG_CONFIG_HOME']}", result.stdout)
+                self.assertFalse((self.root / "elsewhere").exists())
+                after = self.installed_files()
+                self.assertEqual(after - before, set() if recorded else {str(record.relative_to(self.root))})
+                self.assertEqual(before - after, set())
+                self.assertEqual(service.read_text(), unit)
+                second = json.loads(record.read_text())
+                for name in ("environment", "cargo_root", "plugin_home", "marketplace", "service_file", "profile_file",
+                             "codex_home"):
+                    self.assertEqual(second[name], first[name], name)
+                state.unlink()
+
+    def test_an_upgrade_reaches_the_agent_directories_waldo_is_in(self):
+        result, _, _ = self.rehearsal_entry(agents=("claude", "codex"), canonical=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        home = Path(self.env["HOME"])
+        codex = json.loads((home / ".cargo/share/waldo/installation.json").read_text())["codex_home"]
+        other = self.root / "other"
+        other.mkdir()
+        result, _, _ = self.rehearsal_entry(
+            agents=("claude", "codex"), canonical=True, managed_unit=home / ".config/systemd/user/waldod.service",
+            settings=self.another_shell() | {"CODEX_HOME": str(other)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(other.iterdir()), [])
+        self.assertFalse((self.root / "elsewhere").exists())
+        self.assertIn(f"This shell has CODEX_HOME as {other}. Waldo stays with {codex}.", result.stdout)
+        self.assertIn(f"Waldo stays with {home / '.claude'}.", result.stdout)
+
+    def test_settings_given_for_an_upgrade_win_and_what_they_move_is_told(self):
+        home = Path(self.env["HOME"])
+        for recorded in (True, False):
+            with self.subTest(recorded=recorded):
+                result, _, _ = self.rehearsal_entry(agents=("agy",), canonical=True, settings={
+                    "WALDO_MODEL_IMAGE_MAX_EDGE": "800", "WALDO_MODEL_IMAGE_FORMAT": "png"})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                usual = home / ".cargo"
+                if not recorded:
+                    self.forget_record(usual)
+                cargo, plugin = self.root / "new cargo", self.root / "new plugin"
+                result, _, _ = self.rehearsal_entry(
+                    agents=("agy",), canonical=True, managed_unit=home / ".config/systemd/user/waldod.service",
+                    settings=self.another_shell() | {
+                        "WALDO_CARGO_INSTALL_ROOT": str(cargo), "WALDO_PLUGIN_HOME": str(plugin),
+                        "WALDO_MODEL_IMAGE_MAX_EDGE": "", "WALDO_MODEL_IMAGE_FORMAT": "webp"})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                for told in (f"the programs, from {usual} to {cargo}",
+                             f"the plugin copy, from {home / '.local/share/waldo/plugins/waldo'} to {plugin}",
+                             "until you run ./uninstall-local, which clears both",
+                             "WALDO_MODEL_IMAGE_MAX_EDGE, from 800 to its default",
+                             "WALDO_MODEL_IMAGE_FORMAT, from png to webp"):
+                    self.assertIn(told, result.stdout)
+                record = json.loads((cargo / "share/waldo/installation.json").read_text())
+                self.assertNotIn("WALDO_MODEL_IMAGE_MAX_EDGE", record["environment"])
+                self.assertTrue((usual / "bin/waldo").exists())
+
+                removed = self.uninstall()
+                self.assertEqual(removed.returncode, 0, removed.stderr)
+                (usual / ".crates.toml").unlink(missing_ok=True)
+                # Nothing shows who made the directories of an old installation.
+                left = {name for name, content in self.files().items()
+                        if ("waldo" in name.lower() or name.startswith("new")) and (recorded or content is not None)}
+                self.assertEqual(left, set())
+
+    def test_an_unreadable_record_stops_an_upgrade_before_anything_changes(self):
+        record = Path(self.env["HOME"]) / ".cargo/share/waldo/installation.json"
+        record.parent.mkdir(parents=True)
+        record.write_text("not JSON")
+        result, profile, _ = self.rehearsal_entry(canonical=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"{record}. Nothing was changed. Move it aside", result.stderr)
+        self.assertIsNone(profile)
+        self.assertFalse((self.root / "entry/builds").exists())
+        removed = self.uninstall()
+        self.assertEqual(removed.returncode, 1)
+        self.assertEqual(record.read_text(), "not JSON")
+
+    def test_another_origins_programs_are_not_taken_for_an_installation(self):
+        # A package's service, say, whose directory is not the person's.
+        packaged = self.root / "usr/bin/waldod"
+        packaged.parent.mkdir(parents=True)
+        packaged.touch()
+        (self.root / "commands").mkdir()
+        stub = self.root / "commands/systemctl"
+        stub.write_text(f'#!{BASH}\necho "{{ path={packaged} ; argv[]={packaged} ; }}"\n')
+        stub.chmod(0o755)
+        found = self.successful_steps('find_installed\nprintf %s "$installed"',
+                                      PATH=f"{stub.parent}:{os.environ['PATH']}")
+        self.assertEqual(found, "{}")
+
     def test_uninstalling_a_rehearsal_leaves_the_real_installation_alone(self):
         real = Path(self.env["HOME"]) / ".cargo/share/waldo/installation.json"
         real.parent.mkdir(parents=True)

@@ -81,16 +81,31 @@ typing, and when each refuses.
 ## Installer settings
 
 Installer settings are read from the environment of the `./install-local`
-invocation only. The installer passes an explicit Cargo install root: the
+invocation only.
+
+An upgrade needs none of them. It goes where your Waldo already is, whatever
+the defaults below say, and keeps the runtime settings you installed it with. A
+setting you give wins, and the installer says what it moves or changes. To put
+a runtime setting back to its default, give it with nothing after the `=`, as
+in `WALDO_MODEL_IMAGE_FORMAT= ./install-local`.
+[Upgrading](installation.md#upgrading) has the details.
+
+The variables that other programs read too, such as `XDG_CONFIG_HOME`,
+`CARGO_HOME` and `CODEX_HOME`, choose where a first installation goes. They do
+not move one you have.
+
+The installer passes an explicit Cargo install root: the
 default for a normal installation is `CARGO_INSTALL_ROOT`, then `CARGO_HOME`,
 then `~/.cargo` (the usual Cargo location); Cargo's `install.root` configuration is not used.
 Binaries land in `<root>/bin`, and that directory supplies the service and
 proof clients regardless of the caller's `PATH`.
 
 The installed service and MCP server use the configuration home and runtime
-environment overrides from the installation. A new agent session loads that
-configuration from the installed plugin, and any other agent from the
-settings the installer prints for it. The installed programs find both in the
+environment overrides from the installation. An agent the installer set up
+takes that configuration from the installed plugin when it starts the server,
+and any other agent from the settings the installer prints for it. An app that
+keeps a server running goes on with the configuration it started with until you
+quit the app. The installed programs find both in the
 installer's record beside them, so `waldo` needs neither set in your shell.
 Settings in that configuration home's `waldo/settings` apply to all three
 binaries unless overridden.
@@ -100,7 +115,7 @@ for `waldo --version` to print. It is not yours to set.
 
 `./uninstall-local` finds an installation through the installer's record, and
 needs `WALDO_INSTALL_ROOT` only to remove a rehearsal. Where there is no record,
-it reads the settings below for where things are.
+it finds things as an [upgrade](installation.md#upgrading) does.
 
 Rehearsals use `<install root>/home/.config` and default to a private socket
 beneath `WALDO_RUNTIME_DIR`.

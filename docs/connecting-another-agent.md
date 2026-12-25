@@ -108,8 +108,9 @@ The pictures Waldo takes go to the service your agent uses.
   model at all. Waldo needs one that does.
 
 After an upgrade, quit your agent's app and open it again. A new session alone
-can go on with the old server. The settings stay the same unless you installed
-with different ones.
+can go on with the old server. What you gave your agent stays right, unless the
+installer said that a setting moved or changed something. It prints the new
+details either way.
 
 ## Removing it again
 

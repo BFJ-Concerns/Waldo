@@ -51,6 +51,13 @@ use_places() {
     fi
     value="$(jq -r '.environment.XDG_CONFIG_HOME // empty | strings' <<<"$1")" || return 1
     [[ -z "$value" ]] || export XDG_CONFIG_HOME="$value"
+    # A setting can have moved the programs too.
+    value="$(jq -r '.cargo_root // empty | strings' <<<"$1")" || return 1
+    cargo_root="${value:-$cargo_root}"
+    bin_dir="$cargo_root/bin"
+    waldod_bin="$bin_dir/waldod"
+    waldo_bin="$bin_dir/waldo"
+    mcp_bin="$bin_dir/waldo-mcp"
     claude_marketplace_root="$(realpath -m -- "$(dirname -- "$plugin_home")")"
     claude_marketplace="$claude_marketplace_root/.claude-plugin/marketplace.json"
 }
@@ -69,32 +76,23 @@ in_each_place() {
     done
 }
 
-# An installation whose directories were chosen by hand is found through the
-# service it runs, whatever this shell has set.
+# Finds what to remove as the installer finds what to upgrade, save that a
+# Cargo directory named for this run is where to look and nowhere else.
 find_installation() {
-    local command root
-    resolve_installation || return 1
-    if [[ ! -f "$installation_record" && "$install_mode" == canonical && ! -v WALDO_CARGO_INSTALL_ROOT ]]; then
-        command="$(systemctl --user show --property=ExecStart --value waldod.service 2>/dev/null)" || command=""
-        if [[ "$command" == *"path="*"/bin/waldod ;"* ]]; then
-            root="${command#*path=}"
-            root="${root%%/bin/waldod ;*}"
-            if [[ -f "$root/share/waldo/installation.json" ]]; then
-                WALDO_CARGO_INSTALL_ROOT="$root"
-                resolve_installation || return 1
-            fi
-        fi
+    if [[ -n "${WALDO_CARGO_INSTALL_ROOT:-}" && -z "${WALDO_INSTALL_ROOT:-}" ]]; then
+        installed="$(read_installation "$(realpath -m -- "$WALDO_CARGO_INSTALL_ROOT")")" || return 1
+        installed="${installed:-{\}}"
+    else
+        find_installed || return 1
     fi
-    shell_claude_config_dir="${CLAUDE_CONFIG_DIR:-}"
+    resolve_installation || return 1
+    main_cargo_root="$cargo_root"
     created=()
     recorded_agents=()
     places=()
     [[ -f "$installation_record" ]] || return 0
-    jq -es 'length == 1 and (.[0] | type == "object")' "$installation_record" >/dev/null 2>&1 || {
-        printf 'Could not read the record of the installation: %s. Nothing was removed. Run ./install-local again, or move the record aside to remove what is in the usual places.\n' \
-            "$installation_record" >&2
-        return 1
-    }
+    # A rehearsal's own record is not looked for above.
+    read_installation "$cargo_root" >/dev/null || return 1
     mapfile -t places < <(jq -c '(.earlier[]? | objects), del(.earlier)' "$installation_record")
     mapfile -t created < <(jq -r '.created[]? | strings' "$installation_record")
     mapfile -t recorded_agents < <(jq -r '.agents[]? | strings' "$installation_record")
@@ -112,10 +110,7 @@ contains() {
 # The entry an installation wrote for its own plugin copy. Another plugin
 # called waldo, from somewhere else, is not Waldo's to remove.
 has_waldo_entry() {
-    local manifest="$1" root="$2" source
-    source="$(jq -r '[.plugins[]? | select(.name == "waldo") | .source | (.path? // .) | strings] | first // empty' \
-        "$manifest" 2>/dev/null)" || return 1
-    [[ -n "$source" && "$(realpath -m -- "$root/$source")" == "$(realpath -m -- "$plugin_home")" ]]
+    lists_plugin_copy "$1" "$2" "$plugin_home"
 }
 
 # A marketplace the installer made goes once it holds nothing but Waldo and
@@ -332,6 +327,11 @@ remove_programs() {
     for program in "$waldod_bin" "$waldo_bin" "$mcp_bin"; do
         [[ ! -f "$program" ]] || programs+=("$program")
     done
+    # The record of programs moved from here goes with them. The present one
+    # goes last of all.
+    if [[ "$cargo_root" != "$main_cargo_root" ]]; then
+        rm -f -- "$cargo_root/share/waldo/installation.json" || return 1
+    fi
     ((${#programs[@]} > 0)) || return 0
     # Without Cargo, the list it kept still says whose the programs are.
     if ! command -v cargo >/dev/null; then
@@ -409,8 +409,10 @@ note_what_is_the_persons() {
 stop_here() {
     local again="./uninstall-local"
     # With the service gone, nothing else leads to programs kept elsewhere.
-    if [[ -v WALDO_CARGO_INSTALL_ROOT ]]; then
-        printf -v again 'WALDO_CARGO_INSTALL_ROOT=%q %s' "$cargo_root" "$again"
+    local usual_root="$operator_home/.cargo"
+    [[ "$install_mode" == canonical ]] || usual_root="$install_root/cargo"
+    if [[ "$main_cargo_root" != "$(realpath -m -- "$usual_root")" ]]; then
+        printf -v again 'WALDO_CARGO_INSTALL_ROOT=%q %s' "$main_cargo_root" "$again"
     fi
     # Without it, the same command would remove the person's own installation.
     if [[ "$install_mode" == redirected ]]; then
@@ -473,7 +475,7 @@ for agent in "${supported_agents[@]}"; do
     in_each_place "remove_from_$agent"
 done
 in_each_place remove_service || stop_here "The waldod service could not be stopped and removed."
-remove_programs || stop_here "Cargo could not remove Waldo's programs from $bin_dir."
+in_each_place remove_programs || stop_here "Cargo could not remove Waldo's programs from $bin_dir."
 in_each_place remove_marketplace_entries
 in_each_place remove_plugin_copy || stop_here "The plugin copy in $plugin_home could not be removed."
 in_each_place remove_profile || stop_here "The record of your desktop in $profile_file could not be removed."

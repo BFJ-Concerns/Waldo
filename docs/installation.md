@@ -118,20 +118,43 @@ in. The programs read their configuration home and any overrides there, so
 `waldo` in any shell uses the same controller and the same permissions as your
 agents.
 
-A new agent session starts the plugin's `waldo-mcp` by absolute path with the
-installation's runtime overrides.
+An agent starts the plugin's `waldo-mcp` by absolute path with the
+installation's runtime overrides. Many apps keep that server running from one
+session to the next, so after an upgrade a new session can still have the old
+one, until you quit the app.
 
 ## Upgrading
 
 1. Pull the new changes into your checkout.
 2. Run `./install-local` again from a terminal inside your Niri session. It
    goes through every step above, and restarts the `waldod` service, which ends
-   any private desktop still running. If you set any
-   [installer settings](configuration.md#installer-settings) or an
-   `XDG_CONFIG_HOME` the first time, set them again.
+   any private desktop still running. It needs none of the
+   [settings](configuration.md#installer-settings) you installed with.
 3. Quit each app you use an agent in, and open it again. Many apps keep Waldo's
    server running from one session to the next, and go on with the old one
    until you quit them.
+
+The installer finds the Waldo your `waldod` service runs, or else the one in the
+usual Cargo directory, and prints where it is. Everything goes back where it
+was, from any shell, and the runtime settings you gave before are kept and
+listed.
+
+If you do give a setting, it wins. The installer then says what moves, and from
+where to where. What was in the earlier place stays until you run
+`./uninstall-local`, which clears both.
+
+Only `WALDO_` settings move anything. Where your shell has another
+`XDG_CONFIG_HOME`, `CLAUDE_CONFIG_DIR` or `CODEX_HOME` than Waldo was installed
+with, the installer says so and stays with the first. To change over, run
+`./uninstall-local` and then `./install-local`. Your settings and the permissions
+you gave for good stay in the earlier configuration home, and are not used from
+the new one.
+
+An installation made before the installer kept a record is found too, by its
+service, its environment file and your agents' marketplaces. Two things leave no
+trace: an environment file you had put somewhere else is written in the usual
+place this time, and the plugin goes into the Claude Code and Codex CLI
+directories of the shell you run this in.
 
 Other plugins in the marketplaces the installer writes to keep their entries.
 
@@ -171,9 +194,9 @@ exits with status 1. If the service cannot be stopped or Cargo cannot delete the
 programs, it stops there, and prints the command to run once you have put that
 right.
 
-An installation made before the installer kept a record is removed from the
-usual places, or from those your installer settings name. A marketplace file
-stays then, since nothing shows who made it.
+An installation made before the installer kept a record is found as an
+[upgrade](#upgrading) finds it. A marketplace file and the directories stay
+then, since nothing shows who made them.
 
 ## If the installation fails
 

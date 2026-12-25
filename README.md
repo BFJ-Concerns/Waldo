@@ -70,10 +70,11 @@ one fails, and rehearsal installs into a disposable directory.
 
 `waldo --version` says which Waldo you have.
 
-To upgrade, pull the new changes and run `./install-local` again. Then quit
-each app you use an agent in and open it again. A new session is not always
-enough, because many apps keep Waldo's server running from one session to the
-next.
+To upgrade, pull the new changes and run `./install-local` again. It finds the
+Waldo you have, wherever you put it, and keeps the settings you installed it
+with. Then quit each app you use an agent in and open it again. A new session
+is not always enough, because many apps keep Waldo's server running from one
+session to the next.
 
 To remove Waldo, run this in the same checkout:
 
