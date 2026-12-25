@@ -114,13 +114,11 @@ binaries unless overridden.
 The installer sets `WALDO_SOURCE_REVISION` for Cargo to the commit it builds,
 for `waldo --version` to print. It is not yours to set.
 
-`./uninstall-local` finds an installation through the installer's record, and
-needs `WALDO_INSTALL_ROOT` only to remove a rehearsal. Where there is no record,
-it finds things as an [upgrade](installation.md#upgrading) does. With
-`WALDO_CARGO_INSTALL_ROOT` set, it looks in that directory alone. Where it finds
-no Waldo there, it removes nothing, unless a removal cut short has left other
-parts of that Waldo behind. A rehearsal's removal stops at a directory outside the
-rehearsal that is not its own.
+`./uninstall-local` reads two of these settings. `WALDO_INSTALL_ROOT` has it
+remove the [rehearsal](installation.md#rehearsal-installs) in that directory, and
+`WALDO_CARGO_INSTALL_ROOT` has it look for a Waldo in that directory alone.
+[Removing Waldo](installation.md#removing-waldo) says what it takes away and what
+it leaves.
 
 Rehearsals use `<install root>/home/.config` and default to a private socket
 beneath `WALDO_RUNTIME_DIR`.
@@ -134,7 +132,7 @@ beneath `WALDO_RUNTIME_DIR`.
 | `WALDO_PLUGIN_HOME` | `${XDG_DATA_HOME:-~/.local/share}/waldo/plugins/waldo` | Where the plugin source is copied for the agents' marketplaces. Each install replaces the directory's contents, so it must be absent, empty or an earlier Waldo plugin copy, and outside the checkout. Its parent directory is the Claude Code marketplace, whose manifest `<parent>/.claude-plugin/marketplace.json` keeps any other plugins it lists. |
 | `WALDO_MARKETPLACE` | `~/.agents/plugins/marketplace.json` | The Codex marketplace manifest. For a custom marketplace, use `<marketplace root>/.agents/plugins/marketplace.json`. The installer registers the root with Codex. If the plugin directory lives outside the root, the marketplace uses a link beneath it. Other plugin entries are kept. |
 | `WALDO_SERVICE_FILE` | `$XDG_CONFIG_HOME/systemd/user/waldod.service` where `XDG_CONFIG_HOME` is an absolute path, else `~/.config/systemd/user/waldod.service` | Where the user service file is written. Use the name `waldod.service`. If the user manager already loads a writable unit from a different path, use that path. For a read-only unit, choose a writable path earlier in the user manager's search order (`systemctl --user show -p UnitPath`). If the user manager reports a mask, run `systemctl --user unmask waldod.service` before retrying. If only the configured file resolves to `/dev/null`, choose a writable, unmasked path. When no unit already takes precedence, systemd can link the configured file into its search path. The file must be accessible whenever the user manager starts. |
-| `WALDO_PROFILE_FILE` | `${XDG_STATE_HOME:-~/.local/state}/waldo/environment.json` | Where the installer writes the [environment file](installation.md), which says what the last installation found and proved. |
+| `WALDO_PROFILE_FILE` | `${XDG_STATE_HOME:-~/.local/state}/waldo/environment.json` | Where the installer writes the [environment file](installation.md#the-environment-file), which says what the last installation found and proved. |
 | `WALDO_CODEX_HOME` | `<install root>/codex` | Rehearsal installs with `codex` present only: the Codex home the plugin is installed and proved in. |
 | `WALDO_CODEX_AUTH_SOURCE` | `${CODEX_HOME:-~/.codex}/auth.json` | Rehearsal installs with `codex` present only: the existing Codex login linked into that home. |
 | `WALDO_ANTIGRAVITY_AUTH_SOURCE` | `~/.gemini/antigravity-cli/antigravity-oauth-token` | Rehearsal installs with `agy` present only: the existing Antigravity CLI login linked into `<install root>/home/.gemini/antigravity-cli`. The plugin is installed and proved under that home, in `<install root>/home/.gemini/config/plugins/waldo`. |

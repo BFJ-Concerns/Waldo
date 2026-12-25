@@ -31,9 +31,8 @@ The installer:
 5. for each supported agent on `PATH`, installs the plugin in that agent and
    proves it with one real headless turn on a private desktop, which ends
    once every agent has been proved; and
-6. records the outputs, scale, transforms, keyboard layout and capabilities
-   it found in the *environment file*,
-   `${XDG_STATE_HOME:-$HOME/.local/state}/waldo/environment.json`.
+6. records what it found and proved in the
+   [environment file](#the-environment-file).
 
 Every agent on `PATH` is installed and proved, even after another has
 failed, and the installation fails if any of them fails, naming each one
@@ -49,25 +48,9 @@ whether or not a supported one is present.
 
 Where the machine lacks something a private desktop needs, such as Xvfb, the
 installer still installs Waldo and the plugin, but no agent is asked to try
-it. It says so and names what is missing, and the environment file has
-`installation.plugin_loaded` and `installation.mcp_image_delivery` false, with
-the reason in `installation.proof_limitation`. Where the controller says it can run a private desktop
-and the one for the proofs does not start, the installation fails with the
-controller's reason.
-
-A successful installation records every supported agent under
-`installation.agents` in the environment file: an agent that is not on
-`PATH` as `{"present": false}`, and each proved agent with its version and
-the summary of its proof turn. It also requires the binary checksum, the
-source revision and working-tree status to have been obtained. Once
-building has begun, a failure at any later step, a failed proof or a failed
-metadata probe included, replaces the file with one that records the
-installation as unavailable and has the step that failed, and the reason where
-the installer knows it, in `installation.diagnostic`; that file holds
-no agent records. An interruption is recorded there as one, with nothing to
-correct unless an agent had failed before it. A refusal before building leaves the file as it was, as for
-an argument, a missing command, no Niri session, an unsuitable setting or an
-unreadable marketplace manifest.
+it. It says so and names what is missing. Where the controller says it can run a
+private desktop and the one for the proofs does not start, the installation
+fails with the controller's reason.
 
 ## The proof turn
 
@@ -84,14 +67,6 @@ remaining agents. If an agent command fails before the deadline, the
 installer reports its exit status. Either way it passes on what the agent said
 last, such as that you are not signed in.
 
-The environment file records the live desktop's outputs and keyboard layout,
-from the installer's own `waldo query`, which takes no picture. It marks as
-available the Niri IPC capability that query exercises and, where the proofs
-ran, the private desktop they ran on. Other capabilities that Query reports as
-available on the live desktop are marked as unexercised. Capabilities that
-Query reports as unavailable keep the limitation Query returned. Use Query to
-see what the controller currently offers.
-
 ## Checking the installation
 
 `waldo --version` prints the release and, where your checkout is a Git one, the
@@ -101,17 +76,6 @@ changes of its own.
 A normal installation ends by printing a command that queries the controller
 from a shell. Add `--include-windows` to include the live desktop's window
 list.
-
-To see what the installer proved, with the environment file in its usual place:
-
-```sh
-jq '.installation | {available, plugin_loaded, mcp_image_delivery, proof_limitation}' \
-    ~/.local/state/waldo/environment.json
-```
-
-The first three are `true` and the last is `null` where the agents on `PATH`
-loaded the plugin and were given a picture. With none on `PATH`, the second and third are
-`false` and `installation.server_proof` has the result instead.
 
 The installer records what it was given and where it put things in
 `share/waldo/installation.json`, beside the `bin` directory the programs are
@@ -123,6 +87,49 @@ An agent starts the plugin's `waldo-mcp` by absolute path with the
 installation's runtime overrides. Many apps keep that server running from one
 session to the next, so after an upgrade a new session can still have the old
 one, until you quit the app.
+
+## The environment file
+
+The installer writes what it found and proved to
+`${XDG_STATE_HOME:-$HOME/.local/state}/waldo/environment.json`, or to the file
+`WALDO_PROFILE_FILE` names. A [rehearsal](#rehearsal-installs) keeps its own in
+its directory. To see what was proved, with the file in its usual place:
+
+```sh
+jq '.installation | {available, plugin_loaded, mcp_image_delivery, server_proof, proof_limitation, diagnostic}' \
+    ~/.local/state/waldo/environment.json
+```
+
+What the fields hold depends on how the installation went:
+
+| Field of `installation` | Every agent on `PATH` proved | No supported agent on `PATH` | No private desktop on this machine | Failed or interrupted |
+| --- | --- | --- | --- | --- |
+| `available` | `true` | `true` | `true` | `false` |
+| `plugin_loaded`, `mcp_image_delivery` | `true` | `false` | `false` | not there |
+| `server_proof` | `null` | The result of [the server's own check](#without-a-supported-agent) | That result with no supported agent on `PATH`, otherwise `null` | not there |
+| `proof_limitation` | `null` | `null` | What a private desktop lacks here | not there |
+| `agents` | Each agent with its version and the summary of its proof turn | Each agent as `{"present": false}` | Each agent with its version, and no proof | not there |
+| `diagnostic` | not there | not there | not there | The step that failed, and the reason where the installer knows it |
+
+An agent that is not on `PATH` is `{"present": false}` in every case but the
+last. The command above prints `null` for a field that is not there.
+
+A successful installation also records the commit it was built from, whether the
+checkout had changes of its own, and the path and checksum of `waldo-mcp`, and
+fails where it cannot obtain them. Beside `installation`, the file then has the
+live desktop's outputs with their scale and transform, its keyboard layouts and
+its capabilities, from the installer's own `waldo query`, which takes no picture.
+Of the capabilities, only Niri IPC, which that query uses, and the private
+desktop, where the proofs ran on one, are marked available. Any other that
+Query reports as available is marked as not exercised, and one it reports as
+unavailable keeps Query's reason. Use Query to see what the controller offers
+now.
+
+Once building has begun, a failure at any later step replaces the whole file.
+An interruption does too, and its `diagnostic` says that nothing needs
+correcting, unless an agent had failed before it. A refusal before building
+leaves the file as it was, as for an argument, a missing command, no Niri
+session, an unsuitable setting or an unreadable marketplace manifest.
 
 ## Upgrading
 
@@ -203,25 +210,45 @@ programs, it stops there, and prints the command to run once you have put that
 right. If you interrupt it with Ctrl+C, it prints the command that finishes the
 removal.
 
-To remove one of several, set `WALDO_CARGO_INSTALL_ROOT` to the directory whose
-`bin` holds its programs. Give it again if you have to run the uninstaller a
-second time, even where the command it printed leaves it out. Another Waldo keeps
-its programs, its plugin and its service. The Waldo you name goes from every
-place an upgrade moved it from, though, and so does one you have since moved back
-to such a place. If there is no Waldo in that directory, nothing is removed, and
-the uninstaller says where it found one.
-
 An installation made before the installer kept a record is found as an
 [upgrade](#upgrading) finds it. A marketplace file and the directories stay
 then, since nothing shows who made them.
+
+### Removing one of several
+
+An upgrade that moves Waldo leaves the earlier programs where they were, so a
+computer can have more than one. To remove one of them, name the directory whose
+`bin` holds its programs. For programs in `~/.cargo/bin`:
+
+```sh
+WALDO_CARGO_INSTALL_ROOT=~/.cargo ./uninstall-local
+```
+
+Give the setting again if you have to run the uninstaller a second time, even
+where the command it printed leaves it out.
+
+Say an upgrade moved Waldo from `~/.cargo` to `~/waldo`:
+
+- Naming `~/.cargo`, the earlier place, removes the programs there. The Waldo in
+  `~/waldo` keeps its programs, its plugin and its service.
+- Naming `~/waldo`, the later place, clears both, because a Waldo is also removed
+  from every place an upgrade moved it from. If you have since moved Waldo back
+  to `~/.cargo`, that takes the one you use.
+- If there is no Waldo in the directory, nothing is removed, and the uninstaller
+  says where it found one. The exception is a removal that was cut short after
+  the programs had gone: the rest of that Waldo is then removed.
 
 ## If the installation fails
 
 The installer prints what went wrong and at which step, and does not undo the
 steps already done. Put the cause right and run `./install-local` again: it
-starts from the first step. If you interrupted it with Ctrl+C there is nothing
-to put right, and it says so, or names the agents whose plugin installation or
-proof had failed by then. What you are left with until then depends on where it stopped:
+starts from the first step.
+
+If you interrupted it with Ctrl+C, there is nothing to put right unless an
+agent's plugin installation or proof had already failed. The installer names any
+that had.
+
+Until you run it again, what you have depends on where it stopped:
 
 - **Before building**, as for a missing command or no Niri session: nothing has
   changed.
@@ -257,14 +284,8 @@ Where the machine lacks something a private desktop needs, such as Xvfb, the
 installer takes no picture. It has the server answer a Stop, which shows that
 the server reaches the controller, and names what is missing. Where the
 controller says it can run a private desktop and it does not start, the
-installation fails with the controller's reason.
-
-The environment file then has `installation.plugin_loaded` and
-`installation.mcp_image_delivery` false, since no agent has loaded the plugin or
-been given a picture. It holds the result of the check under
-`installation.server_proof`, and what was missing, if anything, in
-`installation.proof_limitation`. Where a supported agent is present,
-`installation.server_proof` is null.
+installation fails with the controller's reason. The
+[environment file](#the-environment-file) records the result of the check.
 
 No check shows that your agent passes a tool's pictures to its model. If the
 agent says in your first session that it cannot see a picture,
