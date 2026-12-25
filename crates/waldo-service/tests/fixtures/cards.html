@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Waldo cards</title>
+<!-- As many cards as fill half of an observation's list, as a shop or a feed
+     lays them out: each listens for a click, has no words of its own, and
+     holds its words and a button within wrappers. All that they hold is more
+     than an observation reads in one go. -->
+<style>
+  #cards > div { display: inline-block; width: 70px; font-size: 9px }
+</style>
+<div id="cards"></div>
+<script>
+const card = (number) => `
+  <div onclick="document.title = 'Waldo cards: ${number}'">
+    <div role="group"><div role="group"><div role="group"></div></div></div>
+    <div role="group"><div role="group"><h3>Card ${number}</h3><p>£${number}</p></div></div>
+    <div role="group"><button>Buy</button></div>
+  </div>`;
+document.querySelector("#cards").innerHTML =
+  Array.from({ length: 128 }, (_, number) => card(number)).join("");
+</script>

@@ -6,19 +6,23 @@
 //! showing is read first, and is listed before the rest.
 
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ops::ControlFlow,
 };
 
 use waldo_protocol::ProtocolError;
 
-use crate::{ObjectKey, RawNode};
+use crate::{MAX_TEXT_CHARACTERS, ObjectKey, RawNode, focused_field::EMBEDDED};
 
 /// How many elements a snapshot lists, and how many a walk reads before it
 /// leaves hidden ones unread.
 pub(crate) const MAX_NODES: usize = 256;
 /// How many elements a walk reads where the window shows that many.
 pub(crate) const MAX_READS: usize = 1024;
+
+/// How many unread elements within one that an agent can act on are asked for
+/// at a time, so that one holding a whole page leaves room for the rest.
+const WORD_READS_EACH: usize = 8;
 
 /// What applications name the action that does what a click on an element
 /// does, where the element takes the click itself. It is all that tells an
@@ -180,29 +184,77 @@ pub(crate) fn walk<K: Clone, N>(
     }
 }
 
+/// Reads on where a walk stopped at [`MAX_READS`], for the words that say what
+/// the elements are that an agent can act on and that have none of their own:
+/// up to as many elements again. A page can lay a card out in so many that a
+/// walk ends above every card's words. The first words within each are looked
+/// for before any more of them. `read` is given up to `at_once` nodes, as in
+/// [`walk`], and what it gives is added to `visited`.
+pub(crate) fn read_for_words(
+    visited: &mut Vec<(ObjectKey, RawNode, Reach)>,
+    at_once: usize,
+    mut read: impl FnMut(&[ObjectKey]) -> Result<Vec<Option<RawNode>>, ProtocolError>,
+) -> Result<(), ProtocolError> {
+    let mut asked = BTreeSet::new();
+    let mut looking_for = LookingFor::FirstWords;
+    while asked.len() < MAX_READS {
+        let mut unread = Tree::of(visited).unread_words(looking_for, &asked);
+        unread.truncate(at_once.min(MAX_READS - asked.len()));
+        if unread.is_empty() {
+            if looking_for == LookingFor::AllWords {
+                break;
+            }
+            looking_for = LookingFor::AllWords;
+            continue;
+        }
+        let nodes = read(&unread)?;
+        asked.extend(unread.iter().cloned());
+        for (key, node) in unread.into_iter().zip(nodes) {
+            visited.extend(node.map(|node| (key, node, Reach::Showing)));
+        }
+    }
+    Ok(())
+}
+
+/// How much is read of the words within an element.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum LookingFor {
+    FirstWords,
+    AllWords,
+}
+
 /// The nodes of a walk that a snapshot lists, in the order they were read:
 /// all of them up to [`MAX_NODES`], and otherwise first the choices of a
-/// drop-down that has focus, then the rest an agent can act on, then the words
-/// that say what those are, then the rest that tell it something. Returns with
-/// them whether any was dropped.
+/// drop-down that has focus, then the rest an agent can act on, then the rest
+/// that tell it something. Returns with them whether any was dropped.
+///
+/// Where any is, what would have said which element is which can be among
+/// them. So one that an agent can act on and that has no words of its own is
+/// given those within it as its text, and an element whose child was dropped
+/// has what is listed from within that child in its place.
 pub(crate) fn most_useful(
     mut visited: Vec<(ObjectKey, RawNode, Reach)>,
 ) -> (Vec<(ObjectKey, RawNode)>, bool) {
     let dropped = visited.len() > MAX_NODES;
     if dropped {
-        let labels = labels(&visited);
         let mut ranked: Vec<_> = visited
             .iter()
             .enumerate()
-            .map(|(place, (key, node, reach))| {
-                let label = labels.contains(key);
-                (use_to_an_agent(place, node, *reach, label), place)
-            })
+            .map(|(place, (_, node, reach))| (use_to_an_agent(place, node, *reach), place))
             .collect();
         ranked.sort_unstable();
         let mut kept = vec![false; visited.len()];
         for (_, place) in &ranked[..MAX_NODES] {
             kept[*place] = true;
+        }
+        let tree = Tree::of(&visited);
+        let texts: Vec<_> = (0..visited.len())
+            .map(|place| kept[place].then(|| tree.text_from_within(place)).flatten())
+            .collect();
+        let children = tree.children_kept(&kept);
+        for (((_, node, _), text), children) in visited.iter_mut().zip(texts).zip(children) {
+            node.text = text.or(node.text.take());
+            node.children = children;
         }
         let mut kept = kept.into_iter();
         visited.retain(|_| kept.next().unwrap_or(false));
@@ -214,24 +266,196 @@ pub(crate) fn most_useful(
     (listed, dropped)
 }
 
-/// What lies within the elements that take a click and have no words of their
-/// own, down to the first words: a page often puts those in an element beneath
-/// the one that listens, and without them an agent cannot tell what it would
-/// click. What lies between the two is one of them, since without it the words
-/// would not be listed as within the element. `visited` holds an element
-/// before its children.
-fn labels(visited: &[(ObjectKey, RawNode, Reach)]) -> BTreeSet<&ObjectKey> {
-    let mut labels = BTreeSet::new();
-    for (key, node, _) in visited {
-        if !has_words(node) && (takes_click(node) || labels.contains(key)) {
-            labels.extend(&node.children);
+/// What a walk read, with where each node is in it. A node comes before its
+/// children, and what an application lists as a child of something within it
+/// is passed over.
+struct Tree<'a> {
+    visited: &'a [(ObjectKey, RawNode, Reach)],
+    places: BTreeMap<&'a ObjectKey, usize>,
+}
+
+impl<'a> Tree<'a> {
+    fn of(visited: &'a [(ObjectKey, RawNode, Reach)]) -> Self {
+        let places = visited
+            .iter()
+            .enumerate()
+            .map(|(place, (key, _, _))| (key, place))
+            .collect();
+        Self { visited, places }
+    }
+
+    fn node(&self, place: usize) -> &'a RawNode {
+        &self.visited[place].1
+    }
+
+    /// The places of the children of the node at `place` that were read.
+    fn children(&self, place: usize) -> impl Iterator<Item = usize> {
+        self.node(place)
+            .children
+            .iter()
+            .filter_map(|child| self.places.get(child).copied())
+            .filter(move |child| *child > place)
+    }
+
+    /// For each node, those of `kept` that are its children or lie nearest
+    /// within a child that is not. Each is given to one node alone.
+    fn children_kept(&self, kept: &[bool]) -> Vec<Vec<ObjectKey>> {
+        let mut nearest: Vec<Vec<ObjectKey>> = vec![Vec::new(); self.visited.len()];
+        for place in (0..self.visited.len()).rev() {
+            let mut children = Vec::new();
+            for child in self.children(place) {
+                if kept[child] {
+                    children.push(self.visited[child].0.clone());
+                } else {
+                    children.append(&mut nearest[child]);
+                }
+            }
+            nearest[place] = children;
+        }
+        nearest
+    }
+
+    /// The text of the node at `place` with the words within it, where an
+    /// agent can act on it and it has no name and either no text or one that
+    /// something is embedded in.
+    fn text_from_within(&self, place: usize) -> Option<String> {
+        let node = self.node(place);
+        if !needs_words(node) {
+            return None;
+        }
+        let mut words = Words::default();
+        self.read_within(place, &mut words);
+        Some(words.0).filter(|words| !words.is_empty())
+    }
+
+    /// The elements to read next for the words within those an agent can act
+    /// on, each once and none of `asked`.
+    fn unread_words(&self, looking_for: LookingFor, asked: &BTreeSet<ObjectKey>) -> Vec<ObjectKey> {
+        let mut unread = Vec::new();
+        let mut found = BTreeSet::new();
+        let listable = (0..self.visited.len())
+            .filter(|place| {
+                let node = self.node(*place);
+                node.is("showing") && needs_words(node)
+            })
+            .take(MAX_NODES);
+        for place in listable {
+            let mut within = Vec::new();
+            let _ = self.look_within(place, looking_for, asked, &mut within);
+            unread.extend(within.into_iter().filter(|key| found.insert(key.clone())));
+        }
+        unread
+    }
+
+    /// Adds to `unread` what is to be read next within the node at `place`, in
+    /// the order of its words, and breaks off once that is enough.
+    fn look_within(
+        &self,
+        place: usize,
+        looking_for: LookingFor,
+        asked: &BTreeSet<ObjectKey>,
+        unread: &mut Vec<ObjectKey>,
+    ) -> ControlFlow<()> {
+        for key in &self.node(place).children {
+            let Some(&child) = self.places.get(key) else {
+                if !asked.contains(key) {
+                    unread.push(key.clone());
+                    if looking_for == LookingFor::FirstWords || unread.len() == WORD_READS_EACH {
+                        return ControlFlow::Break(());
+                    }
+                }
+                continue;
+            };
+            let node = self.node(child);
+            if child <= place || !node.is("showing") {
+                continue;
+            }
+            if has_words(node) && looking_for == LookingFor::FirstWords {
+                return ControlFlow::Break(());
+            }
+            if !speaks_for_itself(node) {
+                self.look_within(child, looking_for, asked, unread)?;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Adds the words of what the node at `place` holds, in their order.
+    fn read_within(&self, place: usize, words: &mut Words) {
+        let node = self.node(place);
+        let mut children = self
+            .children(place)
+            .filter(|child| self.node(*child).is("showing") || !node.is("showing"));
+        let Some(text) = &node.text else {
+            for child in children {
+                if words.are_enough() {
+                    return;
+                }
+                self.read(child, words);
+            }
+            return;
+        };
+        for (index, part) in text.split(EMBEDDED).enumerate() {
+            if index > 0 {
+                // Chromium lists the text itself among the children too.
+                let embedded = children.find(|child| self.node(*child).role != "static");
+                if let Some(child) = embedded {
+                    self.read(child, words);
+                }
+            }
+            words.add(part);
         }
     }
-    labels
+
+    /// Adds the words of the node at `place`, its name where it has one.
+    fn read(&self, place: usize, words: &mut Words) {
+        match &self.node(place).name {
+            Some(name) => words.add(name),
+            None => self.read_within(place, words),
+        }
+    }
+}
+
+/// Words from one element after another, up to as many characters as a
+/// snapshot gives of a text.
+#[derive(Default)]
+struct Words(String);
+
+impl Words {
+    fn add(&mut self, text: &str) {
+        for word in text.split_whitespace() {
+            if self.are_enough() {
+                return;
+            }
+            if !self.0.is_empty() {
+                self.0.push(' ');
+            }
+            let room = MAX_TEXT_CHARACTERS.saturating_sub(self.0.chars().count());
+            self.0.extend(word.chars().take(room));
+        }
+    }
+
+    fn are_enough(&self) -> bool {
+        self.0.chars().count() >= MAX_TEXT_CHARACTERS
+    }
 }
 
 fn has_words(node: &RawNode) -> bool {
     node.name.is_some() || node.text.is_some()
+}
+
+/// Whether the words `node` has are all of those within it.
+fn speaks_for_itself(node: &RawNode) -> bool {
+    let whole = |text: &String| !text.contains(EMBEDDED);
+    node.name.is_some() || node.text.as_ref().is_some_and(whole)
+}
+
+/// Whether `node` is one that an agent can act on and that says what it is only
+/// by the words within it.
+fn needs_words(node: &RawNode) -> bool {
+    // What a field holds is given as it holds it.
+    let field = node.is("editable") && node.text.is_some();
+    takes_actions(node) && !field && !speaks_for_itself(node)
 }
 
 fn takes_click(node: &RawNode) -> bool {
@@ -242,11 +466,9 @@ fn takes_click(node: &RawNode) -> bool {
     })
 }
 
-/// How a node ranks for listing, the most useful lowest. `label` says that it
-/// is one of the [`labels`].
-fn use_to_an_agent(place: usize, node: &RawNode, reach: Reach, label: bool) -> u8 {
-    let is = |state| node.is(state);
-    let takes_actions = [
+/// Whether an agent can act on `node`.
+fn takes_actions(node: &RawNode) -> bool {
+    [
         "focusable",
         "selectable",
         "checkable",
@@ -254,20 +476,24 @@ fn use_to_an_agent(place: usize, node: &RawNode, reach: Reach, label: bool) -> u
         "expandable",
     ]
     .into_iter()
-    .any(is)
-        || takes_click(node);
+    .any(|state| node.is(state))
+        || takes_click(node)
+}
+
+/// How a node ranks for listing, the most useful lowest.
+fn use_to_an_agent(place: usize, node: &RawNode, reach: Reach) -> u8 {
+    let takes_actions = takes_actions(node);
+    let showing = node.is("showing");
     if place == 0 || node.focused {
         0
     } else if takes_actions && reach == Reach::FocusedChoices {
         1
-    } else if takes_actions && is("showing") {
+    } else if takes_actions && showing {
         2
-    } else if label && is("showing") {
+    } else if showing && has_words(node) {
         3
-    } else if is("showing") && has_words(node) {
-        4
     } else {
-        5
+        4
     }
 }
 
@@ -277,7 +503,7 @@ mod tests {
 
     use waldo_protocol::ProtocolError;
 
-    use super::{LeftOut, MAX_NODES, MAX_READS, Reach, most_useful, walk};
+    use super::{LeftOut, MAX_NODES, MAX_READS, Reach, most_useful, read_for_words, walk};
     use crate::{ObjectKey, RawNode};
 
     /// A tree given as each node's reach and children, and what a walk of it
@@ -566,22 +792,6 @@ mod tests {
             .collect();
         assert_eq!(last, [257, 258].map(|place| format!("/{place}")));
 
-        // The words within one that has none are kept before other words.
-        let (key, mut card, reach) = listing(MAX_NODES + 1, "click");
-        card.name = None;
-        let (inner, mut wrapper, _) = node(MAX_NODES + 2, None, &["showing"]);
-        let (words, label, _) = node(MAX_NODES + 3, Some("Buy"), &["showing"]);
-        card.children = vec![inner.clone()];
-        wrapper.children = vec![words.clone()];
-        let mut visited = vec![node(0, None, &[])];
-        visited.extend((1..=MAX_NODES).map(|place| node(place, Some("words"), &["showing"])));
-        visited.push((key.clone(), card, reach));
-        visited.push((inner.clone(), wrapper, reach));
-        visited.push((words.clone(), label, reach));
-        let (listed, _) = most_useful(visited);
-        let last: Vec<_> = listed[MAX_NODES - 3..].iter().map(|(key, _)| key).collect();
-        assert_eq!(last, [&key, &inner, &words]);
-
         // The choices of the drop-down being used outlast a page of links.
         let mut visited = vec![node(0, None, &[])];
         visited.extend((1..=MAX_NODES).map(|place| node(place, None, &["showing", "focusable"])));
@@ -591,5 +801,157 @@ mod tests {
 
         let (listed, dropped) = most_useful(vec![node(0, None, &[]), node(1, None, &[])]);
         assert_eq!((listed.len(), dropped), (2, false));
+    }
+
+    fn key(place: usize) -> ObjectKey {
+        ObjectKey {
+            name: ":1.7".into(),
+            path: format!("/{place}"),
+        }
+    }
+
+    /// An element that shows, with its text, where it has one, and children.
+    fn shown(text: Option<&str>, action: &str, children: &[usize]) -> RawNode {
+        RawNode {
+            accessible_id: None,
+            role: "section".into(),
+            name: None,
+            value: None,
+            text: text.map(str::to_owned),
+            states: vec!["showing".into()],
+            bounds: None,
+            actions: vec![action.to_owned()],
+            children: children.iter().copied().map(key).collect(),
+            focused: false,
+        }
+    }
+
+    /// A page of `cards` that only listen for a click. Each holds a picture, a
+    /// wrapper about its words, and a button. A tree's place is its key.
+    fn page_of_cards(cards: usize) -> Vec<RawNode> {
+        const EACH: usize = 5;
+        let first = |card: usize| 1 + card * EACH;
+        let all: Vec<_> = (0..cards).map(first).collect();
+        let mut page = vec![shown(None, "", &all)];
+        for card in 0..cards {
+            let at = first(card);
+            let words = format!("Card {card} \u{fffc}");
+            page.extend([
+                shown(None, "click", &[at + 1, at + 2, at + 4]),
+                shown(None, "clickAncestor", &[]),
+                shown(None, "clickAncestor", &[at + 3]),
+                shown(Some(&words), "clickAncestor", &[]),
+                shown(Some("Buy"), "press", &[]),
+            ]);
+        }
+        page
+    }
+
+    fn visited(
+        page: &[RawNode],
+        places: impl IntoIterator<Item = usize>,
+    ) -> Vec<(ObjectKey, RawNode, Reach)> {
+        places
+            .into_iter()
+            .map(|place| (key(place), page[place].clone(), Reach::Showing))
+            .collect()
+    }
+
+    #[test]
+    fn a_cut_list_says_what_each_element_to_click_is_and_what_it_holds() {
+        let page = page_of_cards(120);
+        let (listed, dropped) = most_useful(visited(&page, 0..page.len()));
+        assert!(dropped);
+        assert_eq!(listed.len(), MAX_NODES);
+        let cards: Vec<_> = listed
+            .iter()
+            .filter(|(_, node)| node.actions == ["click"])
+            .collect();
+        assert_eq!(cards.len(), 120);
+        for (card, (at, node)) in cards.into_iter().enumerate() {
+            assert_eq!(node.text, Some(format!("Card {card} Buy")));
+            // Its button is its own, and its words where there was room.
+            let place = 1 + card * 5;
+            assert_eq!(*at, key(place));
+            let words = key(place + 3);
+            let mut held = vec![key(place + 4)];
+            if listed.iter().any(|(listed, _)| *listed == words) {
+                held.insert(0, words);
+            }
+            assert_eq!(node.children, held);
+        }
+
+        // A list that holds everything is left as the application gives it.
+        let page = page_of_cards(3);
+        let (listed, dropped) = most_useful(visited(&page, 0..page.len()));
+        assert!(!dropped);
+        assert!(
+            listed.iter().zip(&page).all(|((_, node), page)| {
+                node.text == page.text && node.children == page.children
+            })
+        );
+    }
+
+    #[test]
+    fn a_field_and_what_is_named_keep_their_own_words() {
+        let mut page = vec![shown(None, "", &[1, 3, 5])];
+        page.extend([
+            shown(Some("see \u{fffc} now"), "click", &[2]),
+            shown(Some("this"), "jump", &[]),
+            shown(Some("see \u{fffc} now"), "activate", &[4]),
+            shown(Some("that"), "jump", &[]),
+            shown(None, "press", &[6]),
+            shown(Some("hidden"), "", &[]),
+        ]);
+        page[3].states.push("editable".into());
+        page[6].states.clear();
+        page.extend((0..MAX_NODES).map(|_| shown(None, "", &[])));
+        let (listed, _) = most_useful(visited(&page, 0..page.len()));
+        let text = |place| {
+            let node = listed.iter().find(|(listed, _)| *listed == key(place));
+            node.and_then(|(_, node)| node.text.clone())
+        };
+        assert_eq!(text(1).as_deref(), Some("see this now"));
+        assert_eq!(text(3).as_deref(), Some("see \u{fffc} now"));
+        assert_eq!(text(5), None);
+    }
+
+    #[test]
+    fn words_a_walk_ended_above_are_read_for_every_card_before_more_of_any() {
+        let page = page_of_cards(120);
+        let read_on = |cards: usize, room: usize| {
+            let tops = (0..=cards * 5).filter(|place| *place == 0 || place % 5 == 1);
+            let mut walked = visited(&page, tops);
+            let mut reads = 0;
+            read_for_words(&mut walked, room, |keys| {
+                assert!(keys.len() <= room);
+                reads += keys.len();
+                Ok(keys
+                    .iter()
+                    .map(|key| Some(page[key.path[1..].parse::<usize>().unwrap()].clone()))
+                    .collect())
+            })
+            .unwrap();
+            (walked, reads)
+        };
+        // A picture, a wrapper and the words of each, and then its button.
+        let (walked, reads) = read_on(120, 128);
+        assert_eq!(reads, 480);
+        let places: Vec<usize> = walked[121..]
+            .iter()
+            .map(|(key, _, _)| key.path[1..].parse().unwrap())
+            .collect();
+        assert!(places[..360].iter().all(|place| place % 5 != 0));
+        assert!(places[360..].iter().all(|place| place % 5 == 0));
+
+        // One that has gone is not asked for again.
+        let mut walked = visited(&page, [0, 1]);
+        let mut reads = 0;
+        read_for_words(&mut walked, 128, |keys| {
+            reads += keys.len();
+            Ok(vec![None; keys.len()])
+        })
+        .unwrap();
+        assert_eq!((reads, walked.len()), (3, 2));
     }
 }

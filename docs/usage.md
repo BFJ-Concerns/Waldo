@@ -889,13 +889,18 @@ that lists an action that does what a click on it does:
 1. the window itself and the element that has the focus;
 2. the usable choices of a drop-down list that has the focus, shown or not;
 3. other usable elements that are showing;
-4. the first words that are showing within a usable element that takes a click
-   and has no words of its own, with the elements between the two;
-5. other elements that are showing and have a name or text; and
-6. the rest.
+4. other elements that are showing and have a name or text; and
+5. the rest.
+
+In a list filled this way a usable element that has no words of its own, as a
+card in a shop or a feed has none, gives the words within it as its `text`, up to
+512 characters. Its `children` are the listed elements that lie nearest within
+it, whether or not others lie between.
 
 In a window with more than 1,024 elements showing, a button deep inside it can
-be missing. Where an application publishes nothing, no elements are listed, and
+be missing. For the words within its usable elements, Waldo reads up to 1,024
+more, the first words of each before any others. On a page so large that these
+run out, the elements read last can be listed without words. Where an application publishes nothing, no elements are listed, and
 an agent works in its window from the picture, with pointer and keyboard.
 
 Many applications publish their elements only while accessibility is turned on
@@ -1299,9 +1304,16 @@ it: the field sets neither `isError` nor a failing exit status.
 
 Readback needs an editable field that is not a password
 field, with a readable selection or caret; the receipt says why readback was
-unavailable. A field that holds up to 512 characters before and after the paste
-is compared whole. A longer one is checked by its length and by the pasted text at its place, and
-Waldo waits longer for it, by a tenth of a second for each thousand characters.
+unavailable. Waldo compares the text around the place, up to 512 characters on
+either side of it, and the length of what lies beyond that. It waits longer for
+a long field, by a tenth of a second for each thousand characters.
+
+In rich text, as a mail or chat box in a browser holds, Waldo reads the
+paragraph, list or link the caret is in, and any paragraphs the paste makes. How
+many breaks part two paragraphs, and which kind of space stands between two
+words, are left out of the comparison. The paste is `indeterminate` where the
+editor arranges the text otherwise, as Chrome does with several lines pasted into
+a list, and where too much is embedded around the place to be read in time.
 
 ### When text entry refuses
 

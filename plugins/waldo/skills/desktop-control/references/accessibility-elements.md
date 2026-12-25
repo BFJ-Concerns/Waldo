@@ -4,10 +4,12 @@ An observation taken with `include_accessibility` true lists the elements of
 the focused window, or of the window its `accessibility_window` names in
 place of it, and of no other, in `accessibility`. Each has a `handle`,
 a `role`, its `states` and the `actions` it offers. An element has a `name`,
-a `value` or `text` only where its application gives it one, so an element
-with no name is an ordinary one, told from its neighbours by its role and by
-what else it carries. It has `bounds` where Waldo could place it on the
-screen. Two fields beside the list say what it is worth:
+a `value` or `text` only where its application gives it one, save that in a
+list cut short an element you can act on that has no words of its own has those
+within it as its `text`. So an element with no name is an ordinary one, told
+from its neighbours by its role and by what else it carries. It has `bounds`
+where Waldo could place it on the screen. Two fields beside the list say what
+it is worth:
 `accessibility_available` is whether the window's elements were read at all,
 and `accessibility_limitation` says in sentences what is missing and why.
 Read both before relying on the list. The frame stays the authority for what
