@@ -100,10 +100,14 @@ The pictures Waldo takes go to the service your agent uses.
 - **The agent gets a saved file instead of a picture, or says the picture is
   too large.** Some agents show their model only small pictures. Add
   `WALDO_MODEL_IMAGE_MAX_BYTES` in the same place, with the most bytes your
-  agent shows. Waldo then cuts a larger picture into parts of that size, up to
-  nine. A picture that nine parts can't hold still arrives whole. If that
-  happens often, set `WALDO_MODEL_IMAGE_MAX_EDGE` to fewer pixels than its
-  default of `2048`. Small text is then harder to read.
+  agent shows. Waldo then sends a picture in up to nine parts of that size, at
+  full size where they can hold it and smaller where they can't. A very full
+  screen can still arrive whole. If that happens often, have the agent look at
+  one region of the screen at a time.
+- **Clicks land a little off, or small text is misread.** The agent may be
+  shrinking pictures before its model sees them. Waldo sends at most 2,000
+  pixels on the longest edge. If your agent takes less, add
+  `WALDO_MODEL_IMAGE_MAX_EDGE` in the same place, with the most pixels it takes.
 - **None of these helps.** Some agents don't pass a tool's pictures on to the
   model at all. Waldo needs one that does.
 

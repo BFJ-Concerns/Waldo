@@ -17,14 +17,15 @@ const LOSSY_QUALITY: f32 = 60.0;
 /// photographic background 200,000.
 const PHOTOGRAPHIC_COLOURS: usize = 32_768;
 
+/// Whether WebP can hold a picture of this size.
+pub(crate) fn holds(width: u32, height: u32) -> bool {
+    width.max(height) <= MAX_EDGE
+}
+
 /// Encodes a picture both losslessly and lossily and returns the smaller.
 /// Windows and text come out smaller lossless, and photographs and
 /// gradients lossy, and which a desktop holds shows only in the result.
-/// Returns `None` for a picture larger than WebP can hold.
-pub(crate) fn encode(picture: &RgbaImage) -> Result<Option<Vec<u8>>, String> {
-    if picture.width() > MAX_EDGE || picture.height() > MAX_EDGE {
-        return Ok(None);
-    }
+pub(crate) fn encode(picture: &RgbaImage) -> Result<Vec<u8>, String> {
     let (lossless, lossy) = std::thread::scope(|scope| {
         let lossless = scope
             .spawn(|| (!is_photographic(picture)).then(|| encode_as(picture, Encoding::Lossless)));
@@ -37,10 +38,10 @@ pub(crate) fn encode(picture: &RgbaImage) -> Result<Option<Vec<u8>>, String> {
         )
     });
     let lossy = lossy?;
-    Ok(Some(match lossless.transpose()? {
+    Ok(match lossless.transpose()? {
         Some(lossless) if lossless.len() <= lossy.len() => lossless,
         _ => lossy,
-    }))
+    })
 }
 
 /// Whether a picture holds more colours than windows and text do. A photograph
@@ -76,7 +77,7 @@ fn encode_as(picture: &RgbaImage, encoding: Encoding) -> Result<Vec<u8>, String>
 mod tests {
     use image::{ImageFormat, Rgba, RgbaImage};
 
-    use super::{Encoding, MAX_EDGE, encode, encode_as, is_photographic};
+    use super::{Encoding, MAX_EDGE, encode, encode_as, holds, is_photographic};
 
     /// Flat panels with one-pixel strokes, as windows and text are.
     fn interface() -> RgbaImage {
@@ -108,14 +109,14 @@ mod tests {
     #[test]
     fn an_interface_is_delivered_without_loss() {
         let picture = interface();
-        let encoded = encode(&picture).unwrap().unwrap();
+        let encoded = encode(&picture).unwrap();
         assert_eq!(decode(&encoded), picture);
     }
 
     #[test]
     fn a_photograph_takes_the_lossy_encoding_at_its_own_size() {
         let picture = photograph();
-        let encoded = encode(&picture).unwrap().unwrap();
+        let encoded = encode(&picture).unwrap();
         assert!(encoded.len() < encode_as(&picture, Encoding::Lossless).unwrap().len());
         assert_eq!(decode(&encoded).dimensions(), picture.dimensions());
     }
@@ -130,8 +131,8 @@ mod tests {
     }
 
     #[test]
-    fn a_picture_beyond_the_format_is_left_to_the_caller() {
-        assert!(encode(&RgbaImage::new(MAX_EDGE, 1)).unwrap().is_some());
-        assert!(encode(&RgbaImage::new(MAX_EDGE + 1, 1)).unwrap().is_none());
+    fn the_format_holds_a_picture_up_to_its_longest_edge() {
+        assert!(holds(MAX_EDGE, 1) && encode(&RgbaImage::new(MAX_EDGE, 1)).is_ok());
+        assert!(!holds(MAX_EDGE + 1, 1) && encode(&RgbaImage::new(MAX_EDGE + 1, 1)).is_err());
     }
 }

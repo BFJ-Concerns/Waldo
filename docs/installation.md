@@ -344,10 +344,10 @@ proof turn runs `agy -p` with its terminal sandboxed, Waldo's `query` and
 `observe` tools allowed and `act` and `stop` denied; any other tool asks for
 approval, which a headless turn cannot obtain. The CLI saves every tool
 result's image to a file beside the conversation, and its transcript names
-only that file. It also shows the model an image of 10,240 bytes or fewer in
-the turn; the model has to open the file of a larger one. The turn passes only
-where the Observe result names such a file and the file holds a WebP or a PNG,
-and the recorded summary counts these as `saved_images`. It does not show
+only that file. It also shows the model an image in the turn, if it has 10,240
+bytes or fewer and about 4.19 million pixels or fewer; the model has to open the
+file of any other. The turn passes only where the Observe result names such a
+file and the file holds a WebP or a PNG, and the recorded summary counts these as `saved_images`. It does not show
 whether the model saw the image. That screenshot stays with the conversation,
 as any Antigravity CLI session's images do.
 

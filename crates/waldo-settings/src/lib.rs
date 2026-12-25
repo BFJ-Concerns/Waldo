@@ -68,10 +68,12 @@ pub const CLIPBOARD_PASTE_CHORD: SettingSpec = SettingSpec {
     default: Some("ctrl+v"),
 };
 
-/// Longest edge of images delivered through MCP, in pixels.
+/// Longest edge of a whole picture delivered through MCP, in pixels. The
+/// default follows from the sizes clients leave untouched and from whether
+/// the picture goes in parts, which `waldo-mcp` decides.
 pub const MODEL_IMAGE_MAX_EDGE: SettingSpec = SettingSpec {
     name: "WALDO_MODEL_IMAGE_MAX_EDGE",
-    default: Some("2048"),
+    default: None,
 };
 
 /// Format of images delivered through MCP: `webp` or `png`.
@@ -80,8 +82,8 @@ pub const MODEL_IMAGE_FORMAT: SettingSpec = SettingSpec {
     default: Some("webp"),
 };
 
-/// Bytes above which an image delivered through MCP is cut into parts, for a
-/// client that shows its model no larger picture. Unset, none is cut.
+/// The most bytes of one image a client shows its model. Pictures delivered
+/// through MCP then go in parts within it. Unset, none is cut.
 pub const MODEL_IMAGE_MAX_BYTES: SettingSpec = SettingSpec {
     name: "WALDO_MODEL_IMAGE_MAX_BYTES",
     default: None,
@@ -357,22 +359,16 @@ impl Settings {
         Ok(keys)
     }
 
-    /// Maximum delivered MCP image edge: a positive whole number of pixels.
-    pub fn model_image_max_edge(&self) -> Result<NonZeroU32, SettingsError> {
-        let (value, source) = match self.text(MODEL_IMAGE_MAX_EDGE)? {
-            Some((value, source)) => (value, source),
-            None => {
-                return Ok(MODEL_IMAGE_MAX_EDGE
-                    .default
-                    .expect("image edge declares a default")
-                    .parse()
-                    .expect("the declared default parses"));
-            }
+    /// The longest edge a delivered MCP picture may have, where one is set: a
+    /// positive whole number of pixels.
+    pub fn model_image_max_edge(&self) -> Result<Option<NonZeroU32>, SettingsError> {
+        let Some((value, source)) = self.text(MODEL_IMAGE_MAX_EDGE)? else {
+            return Ok(None);
         };
         value
-            .parse::<NonZeroU32>()
-            .ok()
-            .ok_or_else(|| SettingsError::InvalidValue {
+            .parse()
+            .map(Some)
+            .map_err(|_| SettingsError::InvalidValue {
                 name: MODEL_IMAGE_MAX_EDGE.name,
                 source: source.clone(),
                 value: value.to_owned(),
@@ -474,7 +470,7 @@ fn declared(name: &str) -> Option<SettingSpec> {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroUsize;
+    use std::num::{NonZeroU32, NonZeroUsize};
 
     use std::{
         ffi::{OsStr, OsString},
@@ -594,35 +590,20 @@ mod tests {
     }
 
     #[test]
-    fn model_image_edge_defaults_to_2048() {
-        assert_eq!(
-            settings(None, &[])
+    fn model_image_edge_is_unset_by_default_and_the_environment_wins_over_the_file() {
+        let resolve = |file, environment: &[(&str, &str)]| {
+            settings(file, environment)
                 .unwrap()
                 .model_image_max_edge()
                 .unwrap()
-                .get(),
-            2048
-        );
-    }
-
-    #[test]
-    fn model_image_edge_resolves_environment_over_file() {
-        let file = "WALDO_MODEL_IMAGE_MAX_EDGE=640\n";
+                .map(NonZeroU32::get)
+        };
+        let file = Some("WALDO_MODEL_IMAGE_MAX_EDGE=640\n");
+        assert_eq!(resolve(None, &[]), None);
+        assert_eq!(resolve(file, &[]), Some(640));
         assert_eq!(
-            settings(Some(file), &[])
-                .unwrap()
-                .model_image_max_edge()
-                .unwrap()
-                .get(),
-            640
-        );
-        assert_eq!(
-            settings(Some(file), &[("WALDO_MODEL_IMAGE_MAX_EDGE", "1280")])
-                .unwrap()
-                .model_image_max_edge()
-                .unwrap()
-                .get(),
-            1280
+            resolve(file, &[("WALDO_MODEL_IMAGE_MAX_EDGE", "1280")]),
+            Some(1280)
         );
     }
 

@@ -663,10 +663,14 @@ established.
 
 `source_pixels` gives the desktop-oriented capture dimensions.
 `model_image_pixels` gives the delivered image dimensions. MCP preserves aspect
-ratio and limits the longest image edge to `WALDO_MODEL_IMAGE_MAX_EDGE`
-(default 2048 pixels), leaving smaller images unscaled; the CLI returns the
-controller's own PNG at its captured size. An image point maps into
-`logical_bounds` as follows:
+ratio and sends a picture as one image that Claude Code passes to its model
+untouched: at most 2,000 pixels on the longest edge, and at most 4,784 squares
+of 28 pixels, so that a square picture goes at 1,932 by 1,932. Smaller pictures
+are left unscaled. Claude Code shrinks anything larger without saying so, and
+the dimensions given here would then be wrong.
+[`WALDO_MODEL_IMAGE_MAX_EDGE`](configuration.md#runtime-settings) sets another
+limit. The CLI returns the controller's own PNG at its captured size. An image
+point maps into `logical_bounds` as follows:
 
 ```text
 logical_x = origin.x + image_x * width / model_image_pixels.width
@@ -684,24 +688,26 @@ model that cannot read WebP, set `WALDO_MODEL_IMAGE_FORMAT=png` (see
 [Configuration](configuration.md#runtime-settings)). An image with an edge
 over 16,383 pixels, which WebP cannot hold, is sent as a PNG.
 
-Small text is lost first when a picture is scaled down, by
-`WALDO_MODEL_IMAGE_MAX_EDGE` or by the client. An Observe of a region
-returns that part of the screen as a picture of its own, unscaled where it
-fits the limit.
+Small text is lost first when a picture is scaled down. An Observe of a
+region returns that part of the screen as a picture of its own, unscaled where
+it fits the limit.
 
-Some clients show their model only a small picture: the Antigravity CLI
-shows one of 10,240 bytes or fewer in the call that took it, and saves a
-larger one to a file the model has to open. Its plugin therefore sets
-`WALDO_MODEL_IMAGE_MAX_BYTES`, and MCP cuts a larger picture, at its full
-resolution, into up to nine parts within that size. The result then carries
+Some clients show their model only a small picture. The Antigravity CLI shows
+an image in the call that took it only if it has 10,240 bytes or fewer and
+about 4.19 million pixels or fewer, and saves any other to a file the model has
+to open. One that it shows it first shrinks to 2,000 pixels on the longest edge.
+Its plugin therefore sets `WALDO_MODEL_IMAGE_MAX_BYTES`, and MCP sends a picture
+in up to nine parts, each within that many bytes and within the size Claude Code
+leaves untouched. The picture goes at full size where the parts can hold that,
+and otherwise at the largest size Waldo finds that they can, after a few tries
+so that an Observe stays quick. The result then carries
 one image content block for each part, each after a line of text such as
 `Part 2 of 4: {"image_pixels":{…},"logical_bounds":{…}}`, and the observation's
 `image.parts` lists the same in order. An image point in a part maps into that
 part's `logical_bounds` by the formula above, with the part's `image_pixels`
 in place of `model_image_pixels`, which still describes the whole picture. A
-picture is sent whole where nine parts would not bring it within that size, or
-where a part still over it is less than 128 pixels both ways and is not cut
-again. A smaller `WALDO_MODEL_IMAGE_MAX_EDGE`, or an Observe of a region,
+very full screen, which nine parts can't hold even at half its size, is sent
+whole, within the size Claude Code leaves untouched. An Observe of a region
 makes a picture with fewer bytes.
 
 Geometry-dependent actions cite the observation used for their coordinates,

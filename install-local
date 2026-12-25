@@ -1336,11 +1336,11 @@ codex_turn_proves() {
 # step_update whose tool_info names call_mcp_tool with the server, namespaced
 # as <plugin>_<server>, and the tool. An MCP tool result reaches the
 # transcript as its text, and an image in it as a line naming the file the
-# CLI saved it to. The CLI shows the model an image of 10,240 bytes or fewer
-# in the same turn and leaves it to open the file of a larger one, but the
-# transcript shows only the saved file either way, so the summary counts what it
-# shows: saved files that open as a WebP or a PNG does, the two formats Waldo
-# delivers.
+# CLI saved it to. The CLI shows the model an image of 10,240 bytes and about
+# 4.19 million pixels or fewer in the same turn and leaves it to open the file
+# of any other, but the transcript shows only the saved file either way, so the
+# summary counts what it shows: saved files that open as a WebP or a PNG does,
+# the two formats Waldo delivers.
 summarise_agy_turn() {
     local transcript="$1" proof_id="$2" summary path saved_images=0
     summary="$(jq -s --arg proof_id "$proof_id" '
