@@ -103,8 +103,8 @@ including the clipboard snapshot, also need Python 3 with PyGObject and
 GTK 4. The two tests that work a page in a browser also need Firefox, and one
 of Chrome, Chromium and Brave. The test that browsers open on their page by
 their plain command runs each of those three that is installed, and Electron
-where it is on `PATH`. It leaves out, by name, a browser that does not run on
-the computer at all. A browser that draws with the graphics card dies there
+where it is on `PATH`. It leaves out, by name, a browser that the computer
+refuses a sandbox, which runs on no desktop there. A browser that draws with the graphics card dies there
 only on a computer with an NVIDIA card, so on any other the gate says that
 the test ran in part. The keyring test needs GNOME Keyring. The tests of Qt
 applications' elements need

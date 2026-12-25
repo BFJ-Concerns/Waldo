@@ -128,14 +128,7 @@ fn browsers_show_their_page_by_their_plain_command_with_nothing_over_it() {
             .iter()
             .map(|program| {
                 let directory = root.0.join(program);
-                let headless = root.0.join(format!("{program}-headless"));
-                scope.spawn(move || {
-                    let runs = runs_without_a_desktop(program, &headless);
-                    if runs {
-                        shows_its_page_alone(program, &directory);
-                    }
-                    runs
-                })
+                scope.spawn(move || shows_its_page_alone(program, &directory))
             })
             .collect();
         shows
@@ -146,50 +139,10 @@ fn browsers_show_their_page_by_their_plain_command_with_nothing_over_it() {
     assert!(shown.contains(&true), "no Chromium browser that runs here");
 }
 
-/// Whether a browser runs on this machine at all. Ubuntu refuses its sandbox
-/// to one installed without an AppArmor profile, which then ends at once on
-/// any desktop. Electron has no such mode to ask in and is taken to run.
-fn runs_without_a_desktop(program: &str, home: &Path) -> bool {
-    if program.starts_with("electron") {
-        return true;
-    }
-    let mut command = Command::new("timeout");
-    for name in ["WAYLAND_DISPLAY", "DISPLAY", "XDG_CONFIG_HOME"] {
-        command.env_remove(name);
-    }
-    let output = command
-        .args([
-            "--kill-after=2s",
-            "10s",
-            program,
-            "--headless",
-            "--dump-dom",
-        ])
-        .arg(format!(
-            "--user-data-dir={}",
-            home.join("profile").display()
-        ))
-        .arg("about:blank")
-        .env("HOME", home)
-        // Neither the operator's session nor their keyring is asked.
-        .env("DBUS_SESSION_BUS_ADDRESS", "disabled:")
-        .output()
-        .unwrap();
-    // Some stay up once they have run, and `timeout` ends those.
-    let runs = output.status.success() || matches!(output.status.code(), Some(124 | 137));
-    if !runs {
-        // Written past the capture of a passing test's output.
-        let _ = writeln!(
-            std::io::stderr(),
-            "{program} left out, as it does not run here even without a desktop: {}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    runs
-}
-
-fn shows_its_page_alone(program: &str, directory: &Path) {
+/// Whether the machine lets the browser run, having seen it show its page
+/// alone if so. Ubuntu refuses its sandbox to a browser installed without an
+/// AppArmor profile, which then ends at once on any desktop, saying so.
+fn shows_its_page_alone(program: &str, directory: &Path) -> bool {
     const TITLE: &str = "Waldo plain page";
     let desktop = PrivateDesktop::start(&DesktopSpec::in_directory(directory)).unwrap();
     let home = desktop.directory().join("home");
@@ -217,7 +170,10 @@ fn shows_its_page_alone(program: &str, directory: &Path) {
     } else {
         command.arg(&page);
     }
+    let said = home.join("said");
+    command.stderr(fs::File::create(&said).unwrap());
     let mut browser = launch_scoped(&desktop, command);
+    let said = || String::from_utf8_lossy(&fs::read(&said).unwrap()).into_owned();
 
     let inspector = NiriInspector::new(desktop.endpoints().clone());
     let titles = || {
@@ -229,14 +185,34 @@ fn shows_its_page_alone(program: &str, directory: &Path) {
                 .collect::<Vec<_>>()
         })
     };
+    let mut refused = false;
     wait_until(&format!("{program} to show its page"), || {
-        assert_eq!(browser.try_wait().unwrap(), None, "{program} ended");
+        if let Some(status) = browser.try_wait().unwrap() {
+            let said = said();
+            refused = said.contains("No usable sandbox!");
+            assert!(refused, "{program} ended with {status}: {said}");
+            return true;
+        }
         titles().is_some_and(|titles| titles.iter().any(|title| title.starts_with(TITLE)))
     });
+    if refused {
+        // Written past the capture of a passing test's output.
+        let _ = writeln!(
+            std::io::stderr(),
+            "{program} left out: this machine refuses it a sandbox"
+        );
+        assert_eq!(desktop.end(), None);
+        return false;
+    }
     // A prompt comes with the page or shortly after it.
     let watched = Instant::now() + Duration::from_secs(4);
     while Instant::now() < watched {
-        assert_eq!(browser.try_wait().unwrap(), None, "{program} ended");
+        assert_eq!(
+            browser.try_wait().unwrap(),
+            None,
+            "{program} ended: {}",
+            said()
+        );
         if let Some(titles) = titles() {
             assert!(
                 titles.len() == 1 && titles[0].starts_with(TITLE),
@@ -247,6 +223,7 @@ fn shows_its_page_alone(program: &str, directory: &Path) {
     }
     assert_eq!(desktop.end(), None);
     browser.wait().unwrap();
+    true
 }
 
 /// Every Chromium browser and Electron on `PATH`, one of each. Electron may
