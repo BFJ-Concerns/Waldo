@@ -21,8 +21,10 @@ FILE gets one JSON object to a line, with `time` in seconds since the epoch:
                  titles of the windows beside it
   typed          a letter the person pressed
   focus_lost     their window lost the keyboard focus, and focus_gained
-  took_back      a second after losing it they noticed, stopped typing and went
+  took_back      a second after losing it they noticed, stopped typing and got
                  back to their window
+  kept_out       they went back and the window did not get the focus. They try
+                 again, and type nothing until it has it
   pointer        the pointer moved in their window, or left it, while they were
                  not touching it. A change of view under a resting pointer sends
                  this too
@@ -32,11 +34,18 @@ FILE gets one JSON object to a line, with `time` in seconds since the epoch:
                  edge, which shows here as about a quarter of the frame gone
   text_replaced  their text was changed other than by adding to its end
   window_closed  their window was closed, which ends the run
+  watch_failed   this script could no longer see the screen or hear from the
+                 window, and why, which ends the run
   summary        the last line, and what is printed: the counts of these, with
                  pointer events that came with a change of view apart; `lost`,
                  the letters they typed that never reached their window; and
                  `stray`, what was added there that they did not type.
-                 `undisturbed` is true where there is none of it
+                 `undisturbed` is true where there is none of it, and null
+                 where there is none but the watch failed, which leaves unknown
+                 what else happened
+
+Exits 0 where the person was watched for as long as they worked, however they
+were disturbed, and 1 where they could not begin or the watch failed.
 
 The keyboard layout does not matter: it first presses each letter and learns
 what arrives. Needs GTK 4 for Python, libX11 and libXtst.
@@ -244,6 +253,7 @@ class Person:
         self._focused = threading.Event()
         self._lost_at = None
         self._closed = threading.Event()
+        self._watch_failure = None
         self._working = False
         self._typed = []
         self._entered = []
@@ -262,6 +272,20 @@ class Person:
     def _note(self, event, **fields):
         self._events.append((time.time(), event, fields))
         self._record.write(event, **fields)
+
+    def _watching(self, watch):
+        """Run `watch` in a thread. Where it fails, nothing more is known."""
+        def run():
+            try:
+                watch()
+            except Exception as error:  # Whatever it was, the watch is over.
+                self._watch_failure = f"{type(error).__name__}: {error}"
+                self._note("watch_failed", reason=self._watch_failure)
+                self.stop.set()
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        return thread
 
     def _listen(self):
         for line in self._window.stdout:
@@ -305,7 +329,7 @@ class Person:
         self._window = self._on_desktop(
             sys.executable, str(Path(__file__).resolve()), "--window",
             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-        threading.Thread(target=self._listen, daemon=True).start()
+        self._watching(self._listen)
         self._wait_focus()
         windows = self._niri("windows")
         self._beside = [window["title"] for window in windows if not window["is_focused"]]
@@ -361,9 +385,9 @@ class Person:
 
     def work(self, seconds, begun):
         """Type until told to stop."""
+        self._wait_focus()
         self._working = True
-        watch = threading.Thread(target=self._watch, daemon=True)
-        watch.start()
+        watch = self._watching(self._watch)
         self._record.write("at_work", frame=self._frame, beside=self._beside)
         begun()
         end = None if seconds is None else time.monotonic() + seconds
@@ -372,7 +396,7 @@ class Person:
             for letter in WORDS[word % len(WORDS)] + " ":
                 if letter not in self._keys:
                     continue
-                self._mind_the_focus()
+                self._mind_the_focus(end)
                 if self._over(end):
                     break
                 self._typed.append((time.time(), letter))
@@ -392,16 +416,24 @@ class Person:
         return (self.stop.is_set() or self._closed.is_set()
                 or (end is not None and time.monotonic() > end))
 
-    def _mind_the_focus(self):
+    def _mind_the_focus(self, end):
+        """Once the focus has been gone a while, get it back before typing on."""
         lost_at = self._lost_at
         if lost_at is None or time.monotonic() - lost_at < NOTICES_AFTER:
             return
-        self._note("took_back")
-        try:
-            self._niri("action", "focus-window", "--id", self._id)
-        except (RuntimeError, subprocess.TimeoutExpired):
-            pass  # The window has closed, or the next letter tries again.
-        self._focused.wait(2)
+        kept_out = False
+        while not self._over(end):
+            try:
+                self._niri("action", "focus-window", "--id", self._id)
+            except (RuntimeError, subprocess.TimeoutExpired):
+                pass  # The window has closed, or the next try may do it.
+            if self._focused.wait(2):
+                if not self._closed.is_set():
+                    self._note("took_back")
+                return
+            if not kept_out:
+                self._note("kept_out")
+                kept_out = True
 
     def _watch(self):
         last = (self._frame, self._whole)
@@ -433,8 +465,10 @@ class Person:
             "pointer_events_with_view_change": counts["pointer_with_view_change"],
             "window_closed": self._closed.is_set(),
         }
-        summary["undisturbed"] = not any(
-            value for name, value in summary.items() if name != "typed")
+        disturbed = any(value for name, value in summary.items() if name != "typed")
+        summary["watch_failed"] = self._watch_failure
+        summary["undisturbed"] = (
+            None if self._watch_failure and not disturbed else not disturbed)
         self._record.write("summary", **summary)
         return summary
 
@@ -466,6 +500,9 @@ def main():
     finally:
         person.leave()
     print(json.dumps(summary, indent=2))
+    if summary["watch_failed"]:
+        print(f"person_at_work: the watch failed: {summary['watch_failed']}", file=sys.stderr)
+        return 1
     return 0
 
 

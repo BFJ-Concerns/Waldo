@@ -7,17 +7,24 @@
 //! Waldo cannot see it use names it as `needed` in a call of the `permission`
 //! tool, which puts the same question.
 //!
+//! An agent may also report with that tool a yes it had in its conversation.
+//! Agents read a yes into requests that hold none, and the same words one way
+//! in one run and another in the next, so where the app can ask, the report is
+//! no yes by itself: the app puts the question, and its answer counts. A yes
+//! reported as for good is asked for as one, whatever stands already, since it
+//! lets in every agent.
+//!
 //! A client that cannot take the question leaves the agent to ask in its own
-//! conversation, and to tell Waldo the answer with that tool. A request on the
-//! live desktop is then refused with words that say what to do, as it is where
-//! the person says no or nobody answers, so a run with nobody at it ends with
-//! the desktop left alone and an agent that knows why.
+//! conversation, and what the agent then reports is taken at its word. A
+//! request on the live desktop is refused meanwhile with words that say what
+//! to do, as it is where the person says no or nobody answers, so a run with
+//! nobody at it ends with the desktop left alone and an agent that knows why.
 //!
 //! Waldo enforces the answer for the live desktop, which it serves. It cannot
 //! tell an application holding the person's logins from any other, so for
 //! their passwords and accounts it only remembers the answer, for the agent
-//! to look up. None of this is a defence against an agent that reports a yes
-//! nobody gave.
+//! to look up. None of this is a defence against an agent that sets out to
+//! get round it.
 //!
 //! A yes for this once lasts as long as this process, which a client starts
 //! for its agent and may keep for more than one session. One given for good is a [`StandingPermissions`]
@@ -36,20 +43,21 @@ use waldo_settings::{Permission, StandingPermissions};
 
 use crate::{
     guidance,
-    question::{Channel, Form, Question, Reply},
+    question::{Channel, Form, Made, Question, Reply},
     result::tool_failure,
     tools::ToolResult,
 };
 
-/// What the operator has said, and for how long it holds.
+/// What the operator has said to you in the conversation, and for how long it
+/// holds. Being asked to do something is no such answer.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Answer {
     /// No yes stands. Send it when the operator takes a yes back, as by
-    /// telling you to stop.
+    /// telling you to stop. It counts at once.
     Ask,
-    /// Yes, until this server process ends, often when the operator quits the
-    /// app. Also for a yes that does not say how long.
+    /// Yes, until this server process ends, usually when the operator quits
+    /// the app you run in. Also for a yes that does not say how long.
     Once,
     /// Yes, for every agent using Waldo on this computer, until the operator
     /// takes it back.
@@ -57,22 +65,25 @@ pub(crate) enum Answer {
 }
 
 /// What the task needs permission for, and what the operator has told you in
-/// the conversation. An answer left out changes nothing; with every field left
-/// out the call only reports what stands.
+/// the conversation about permission. Where their app can ask, a yes sent here
+/// has it ask them to confirm, and counts once they do. An answer left out
+/// changes nothing; with every field left out the call only reports what
+/// stands.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PermissionRequest {
     /// The operator's answer on their live desktop: looking at it, working on
-    /// it and launching programs onto it, with everything open there.
+    /// it and launching programs onto it, with everything open there. To have
+    /// them asked, name it in `needed` and leave this out.
     pub live_desktop: Option<Answer>,
     /// The operator's answer on all their accounts: using any of their saved
     /// passwords, application profiles or logins, or signing in as them, on
-    /// any desktop. A yes to one they or you named is not recorded.
+    /// any desktop. A yes to one they or you named is not reported.
     pub accounts: Option<Answer>,
     /// What you are about to use. Where no yes stands for some of it, the
     /// operator's app puts one question to them for all of that, and `outcome`
     /// in the result says what came of it. Answers sent in the same call are
-    /// recorded first.
+    /// dealt with first.
     #[serde(default)]
     pub needed: Vec<Needed>,
 }
@@ -95,14 +106,35 @@ impl From<Needed> for Permission {
     }
 }
 
+/// A yes a call wants to stand.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Want {
+    pub permission: Permission,
+    /// Whether only a yes for good will do, as for one the agent reports.
+    pub for_good: bool,
+}
+
+impl Want {
+    /// Any yes at all.
+    pub(crate) const fn any(permission: Permission) -> Self {
+        Self {
+            permission,
+            for_good: false,
+        }
+    }
+}
+
 /// What the person has said in this session alone.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum Said {
     #[default]
     Nothing,
     Yes,
-    /// No, to a question of Waldo's, which is not put again until an answer
-    /// is recorded.
+    /// Yes for good, which could not be kept and so holds as [`Said::Yes`]
+    /// does. A call that wants a yes for good has had the person's.
+    AlwaysNotKept,
+    /// No, to a question of Waldo's, which is not put again until the agent
+    /// reports an answer.
     No,
 }
 
@@ -110,6 +142,10 @@ enum Said {
 struct ThisSession {
     live_desktop: Said,
     accounts: Said,
+    /// Whether the app failed to put the last question, though it says that it
+    /// can. The agent was then told to ask in its conversation, so what it
+    /// reports is taken at its word until the app gets an answer again.
+    app_failed_to_ask: bool,
 }
 
 impl ThisSession {
@@ -142,6 +178,8 @@ pub(crate) struct SoFar {
     pub outcome: Option<Outcome>,
     /// What of the answers could not be kept.
     pub limitations: Vec<String>,
+    /// Whether a question put for this call has been answered or closed.
+    pub asked_now: bool,
 }
 
 /// What asking for permission came to.
@@ -149,6 +187,8 @@ pub(crate) enum Asked {
     Settled {
         outcome: Outcome,
         limitations: Vec<String>,
+        /// Whether the answer came just now, and not from an earlier call.
+        asked_now: bool,
     },
     /// The call is to be answered with this question, which has the client
     /// put it and make the call again.
@@ -156,12 +196,14 @@ pub(crate) enum Asked {
         question: &'static Question,
         form: Form,
         limitations: Vec<String>,
+        /// Whether an earlier question of this call's has been answered.
+        asked_now: bool,
     },
 }
 
 /// A call of the `permission` tool, with what it had to record recorded.
 pub(crate) struct Told {
-    pub needed: Vec<Permission>,
+    pub wanted: Vec<Want>,
     pub limitations: Vec<String>,
 }
 
@@ -182,33 +224,30 @@ impl Permissions {
     /// Has the person asked for whatever of `wanted` no yes stands for, and
     /// says what came of it. Nobody is asked for what stands already, or
     /// again for what they have said no to in this session.
-    pub(crate) async fn ask(
-        &self,
-        wanted: &[Permission],
-        channel: &Channel,
-        so_far: SoFar,
-    ) -> Asked {
+    pub(crate) async fn ask(&self, wanted: &[Want], channel: &Channel, so_far: SoFar) -> Asked {
         let SoFar {
             mut outcome,
             mut limitations,
+            mut asked_now,
         } = so_far;
         loop {
             if let Some(outcome) = outcome {
                 return Asked::Settled {
                     outcome,
                     limitations,
+                    asked_now,
                 };
             }
             let open = self.open(wanted);
             if open.is_empty() {
-                outcome = Some(if self.missing(wanted).is_empty() {
-                    Outcome::Permitted
-                } else {
+                outcome = Some(if wanted.iter().any(|&want| self.lacks(want)) {
                     Outcome::Declined
+                } else {
+                    Outcome::Permitted
                 });
                 continue;
             }
-            let question = Question::about(&open);
+            let question = Question::first_of(&open);
             match channel {
                 Channel::Unavailable => outcome = Some(Outcome::AskInConversation),
                 Channel::Retry(form) => {
@@ -216,31 +255,43 @@ impl Permissions {
                         question,
                         form: *form,
                         limitations,
+                        asked_now,
                     };
                 }
-                Channel::Session(form, questions) => {
+                Channel::Session(form, questions, act) => {
                     let _turn = questions.turn().await;
                     // The answer to a question that was out meanwhile may
                     // have settled this one.
                     if self.open(wanted) != open {
+                        asked_now = true;
                         continue;
                     }
-                    let answered = questions.put(question, *form).await;
+                    let answered = questions.put(question, *form, *act).await;
                     outcome = answered.outcome;
+                    asked_now |= answered.asked_now;
                     limitations.extend(answered.limitations);
                 }
             }
         }
     }
 
+    /// Notes whether the app has put a question and got an answer to it.
+    pub(crate) fn note_app_asked(&self, asked: bool) {
+        self.this_session().app_failed_to_ask = !asked;
+    }
+
     /// Records the reply to a question. A yes has no outcome yet, since it
     /// may leave something still to ask for.
     pub(crate) fn settle(&self, question: &Question, reply: Reply) -> SoFar {
-        let mut so_far = SoFar::default();
+        let mut so_far = SoFar {
+            asked_now: reply != Reply::Unusable,
+            ..SoFar::default()
+        };
+        self.note_app_asked(reply != Reply::Unusable);
         match reply {
             Reply::Accepted { always } => {
                 for &permission in question.about {
-                    let answer = if always.contains(&permission) {
+                    let answer = if question.for_good || always.contains(&permission) {
                         Answer::Always
                     } else {
                         Answer::Once
@@ -250,7 +301,11 @@ impl Permissions {
             }
             Reply::Declined => {
                 for &permission in question.about {
-                    *self.this_session().said(permission) = Said::No;
+                    // Whoever turns down a yes for good keeps the one for
+                    // this once that they have given.
+                    if !question.for_good || self.lacks(Want::any(permission)) {
+                        *self.this_session().said(permission) = Said::No;
+                    }
                 }
                 so_far.outcome = Some(Outcome::Declined);
             }
@@ -260,22 +315,26 @@ impl Permissions {
         so_far
     }
 
-    /// What of `wanted` no yes stands for. One that cannot be read is not
-    /// taken for a yes.
-    fn missing(&self, wanted: &[Permission]) -> Vec<Permission> {
-        wanted
-            .iter()
-            .copied()
-            .filter(|&permission| matches!(self.stands(permission), Ok(Answer::Ask) | Err(_)))
-            .collect()
+    /// Whether no such yes stands. One that cannot be read is not taken for a
+    /// yes.
+    fn lacks(&self, want: Want) -> bool {
+        match self.stands(want.permission) {
+            Ok(Answer::Always) => false,
+            Ok(Answer::Once) => {
+                want.for_good && *self.this_session().said(want.permission) != Said::AlwaysNotKept
+            }
+            Ok(Answer::Ask) | Err(_) => true,
+        }
     }
 
     /// What of `wanted` is still to be asked for: no yes stands for it, and
     /// the person has not said no to it.
-    fn open(&self, wanted: &[Permission]) -> Vec<Permission> {
-        let mut open = self.missing(wanted);
-        open.retain(|&permission| !self.is_declined(permission));
-        open
+    fn open(&self, wanted: &[Want]) -> Vec<Want> {
+        wanted
+            .iter()
+            .copied()
+            .filter(|&want| self.lacks(want) && !self.is_declined(want.permission))
+            .collect()
     }
 
     fn is_declined(&self, permission: Permission) -> bool {
@@ -284,7 +343,7 @@ impl Permissions {
 
     /// Whether a yes stands for the live desktop.
     pub(crate) fn live_desktop_is_permitted(&self) -> bool {
-        self.missing(&[Permission::LiveDesktop]).is_empty()
+        !self.lacks(Want::any(Permission::LiveDesktop))
     }
 
     /// The refusal a request on the live desktop gets where asking for it
@@ -306,42 +365,79 @@ impl Permissions {
         }
     }
 
-    /// Records what a call of the `permission` tool says the person has
-    /// said, or returns the tool result to refuse it with. A call made before,
-    /// which brings the reply to a question, had its answers recorded when it
-    /// was first made, and the person may have changed one since.
-    pub(crate) fn tell(&self, arguments: Value, made_before: bool) -> Result<Told, Value> {
+    /// Takes in what a call of the `permission` tool says the person has said,
+    /// or returns the tool result to refuse it with. A yes is recorded at the
+    /// agent's word only where the app cannot ask. Where it can, the call
+    /// wants that yes from the person, and an earlier no of theirs no longer
+    /// keeps the question from being put.
+    ///
+    /// A call made before had its answers recorded when it was first made, and
+    /// the person may have changed one since. A second copy of it wants none
+    /// of them either.
+    pub(crate) fn tell(
+        &self,
+        arguments: Value,
+        made: &Made,
+        app_can_ask: bool,
+    ) -> Result<Told, Value> {
         let request: PermissionRequest =
             crate::server::decode_tool_arguments(arguments, "PermissionRequest")
                 .map_err(tool_failure)?;
+        // A call made again brings the answer to a question the app did put,
+        // whatever became of another since.
+        let app_asks = app_can_ask
+            && (matches!(made, Made::Again(_)) || !self.this_session().app_failed_to_ask);
+        let afresh = matches!(made, Made::Afresh);
         let mut limitations = Vec::new();
+        let mut wanted: Vec<Want> = Vec::new();
         for (permission, answer) in [
             (Permission::LiveDesktop, request.live_desktop),
             (Permission::Accounts, request.accounts),
         ] {
-            if let Some(answer) = answer
-                && !made_before
-            {
-                limitations.extend(self.record(permission, answer));
+            let Some(answer) = answer else { continue };
+            if answer == Answer::Ask || !app_asks {
+                if afresh {
+                    limitations.extend(self.record(permission, answer));
+                }
+            } else if !matches!(made, Made::Repeated) {
+                if afresh {
+                    let mut session = self.this_session();
+                    let said = session.said(permission);
+                    *said = match *said {
+                        Said::No => Said::Nothing,
+                        // A new report of it is confirmed like the first.
+                        Said::AlwaysNotKept => Said::Yes,
+                        said => said,
+                    };
+                }
+                wanted.push(Want {
+                    permission,
+                    for_good: answer == Answer::Always,
+                });
             }
         }
-        let mut needed: Vec<Permission> = Vec::new();
         for permission in request.needed.into_iter().map(Permission::from) {
-            if !needed.contains(&permission) {
-                needed.push(permission);
+            if wanted.iter().all(|want| want.permission != permission) {
+                wanted.push(Want::any(permission));
             }
         }
         Ok(Told {
-            needed,
+            wanted,
             limitations,
         })
     }
 
     /// The `permission` tool's result: what stands now, and what came of
-    /// asking where the call had anybody asked. `declined` stands for a no the
-    /// person has given in this session, so that an agent left to ask in its
+    /// asking where the call wanted anything, with whether the person was asked
+    /// just now, so that an agent does not tell them of the yes they have just
+    /// given as one that stood already. `declined` stands for a no the person
+    /// has given in this session, so that an agent left to ask in its
     /// conversation does not ask for that as well.
-    pub(crate) fn report(&self, mut limitations: Vec<String>, outcome: Option<Outcome>) -> Value {
+    pub(crate) fn report(
+        &self,
+        mut limitations: Vec<String>,
+        came_of_it: Option<(Outcome, bool)>,
+    ) -> Value {
         let mut stands = |permission| match self.stands(permission) {
             Ok(Answer::Ask) if self.is_declined(permission) => json!("declined"),
             Ok(answer) => json!(answer),
@@ -355,8 +451,9 @@ impl Permissions {
             "live_desktop": stands(Permission::LiveDesktop),
             "accounts": stands(Permission::Accounts),
         });
-        if let Some(outcome) = outcome {
+        if let Some((outcome, asked_now)) = came_of_it {
             structured["outcome"] = json!(outcome);
+            structured["asked_now"] = json!(asked_now);
         }
         let limited = !limitations.is_empty();
         if limited {
@@ -394,7 +491,7 @@ impl Permissions {
             Answer::Always => {
                 let kept = self.standing.give(permission);
                 *self.this_session().said(permission) = if kept.is_err() {
-                    Said::Yes
+                    Said::AlwaysNotKept
                 } else {
                     Said::Nothing
                 };
@@ -408,7 +505,10 @@ impl Permissions {
     }
 
     fn stands(&self, permission: Permission) -> io::Result<Answer> {
-        if *self.this_session().said(permission) == Said::Yes {
+        if matches!(
+            *self.this_session().said(permission),
+            Said::Yes | Said::AlwaysNotKept
+        ) {
             return Ok(Answer::Once);
         }
         Ok(if self.standing.is_given(permission)? {
@@ -439,7 +539,7 @@ mod tests {
     use tokio::sync::mpsc;
     use waldo_settings::{Permission, StandingPermissions};
 
-    use super::{PermissionRequest, Permissions, SoFar};
+    use super::{PermissionRequest, Permissions, SoFar, Want};
     use crate::{
         guidance::{
             LIVE_DESKTOP_DECLINED, LIVE_DESKTOP_DISMISSED, LIVE_DESKTOP_REFUSAL, PERMISSION_TOOL,
@@ -458,13 +558,21 @@ mod tests {
         for (action, stands) in [("accept", "once"), ("decline", "declined")] {
             let permissions = Arc::new(Permissions::new(StandingPermissions::none()));
             let (outgoing, mut sent) = mpsc::unbounded_channel();
-            let questions = Arc::new(Questions::new(outgoing, Arc::clone(&permissions)));
+            let questions = Arc::new(Questions::new(
+                outgoing,
+                Arc::clone(&permissions),
+                Arc::default(),
+            ));
             let asking = tokio::spawn({
                 let permissions = Arc::clone(&permissions);
-                let channel = Channel::Session(Form::WithAlways, Arc::clone(&questions));
+                let channel = Channel::Session(Form::WithAlways, Arc::clone(&questions), None);
                 async move {
                     permissions
-                        .ask(&[Permission::Accounts], &channel, SoFar::default())
+                        .ask(
+                            &[Want::any(Permission::Accounts)],
+                            &channel,
+                            SoFar::default(),
+                        )
                         .await
                 }
             });
@@ -490,9 +598,10 @@ mod tests {
         let calls = AnsweredCalls::default();
         let put = || {
             calls.answer_with(
-                Question::about(&[Permission::Accounts]),
+                Question::first_of(&[Want::any(Permission::Accounts)]),
                 Form::WithAlways,
                 vec!["an earlier limitation".into()],
+                false,
                 3,
             )["requestState"]
                 .clone()

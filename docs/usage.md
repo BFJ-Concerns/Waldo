@@ -273,7 +273,7 @@ whatever gave it:
 | Answer | What follows |
 | --- | --- |
 | Accepted | A yes for this once, or for good where the optional "always" is set. The request is served |
-| Declined | The request is refused, and so is every later one while this `waldo-mcp` process runs, without another question, until the agent records something new with `permission` or the person gives a yes for good, here or in another session |
+| Declined | The request is refused, and so is every later one while this `waldo-mcp` process runs, without another question, until the agent reports a yes with `permission`, which puts the question again, or the person gives a yes for good, here or in another session |
 | Cancelled | The request is refused. The next one puts the question again |
 
 Under MCP 2026-07-28 the question comes as an `input_required` result, and the
@@ -283,20 +283,22 @@ again. A value serves once. An `act` that brings one already used, or one the
 server does not hold, as after a restart, is answered `cancelled`, not
 retryable, and none of the actions in that copy runs. An earlier copy of the
 same `act` may have run. Any other call that does is served as
-a new one, and nothing it says of the person's answers is recorded. Under the
+a new one, and nothing it reports of the person's answers counts. Under the
 earlier revisions the server sends an `elicitation/create` request while the
 call waits.
 
-Under all of them an answer is kept as soon as it arrives, whatever becomes of
-the call it was for, and a `stop` sent while the person is being asked
-withdraws the `act` that asked. An answer given after that differs:
+Under all of them an answer is kept as soon as it arrives. The exception is an
+answer to a question that has been withdrawn. A `stop` sent while the person is
+being asked withdraws the `act` that asked, and the question with it, so a yes
+that comes later allows nothing and the next request that needs one puts the
+question again:
 
-- Under 2026-07-28 it still counts. Accepting allows what the agent does next,
-  and does not run the withdrawn `act`.
-- Under the earlier revisions the question goes with the call. When the `act`
-  is withdrawn, or the call is cancelled, the server withdraws the question
-  with `notifications/cancelled` and drops any reply that comes later, so the
-  next request that needs a yes puts the question again.
+- Under 2026-07-28 the client may show the question until it is answered. The
+  `act` made again with a yes is answered `cancelled`, in a message that says
+  the yes was not kept. A no is kept.
+- Under the earlier revisions the server withdraws the question with
+  `notifications/cancelled`, there and where the call is cancelled, and drops
+  any reply that comes later.
 
 The question never has a required field. Clients differ in what they do with
 it, as tried with Claude Code 2.1.358, Codex CLI 0.180.0 and Antigravity CLI
@@ -315,7 +317,7 @@ it, as tried with Claude Code 2.1.358, Codex CLI 0.180.0 and Antigravity CLI
 
 A client that does not declare form elicitation, or fails to put the question,
 leaves it to the agent: the request is refused, and the message tells the agent
-to ask in its conversation and record the answer. Every refusal has the code
+to ask in its conversation and report the answer. Every refusal has the code
 `permission_needed` and is not retryable, and nothing has been looked at or
 done.
 
@@ -323,11 +325,21 @@ An `act` that cites an observation this server never returned, such as that of
 a cancelled `observe`, may be about the live desktop. Without a yes for that
 desktop it is refused with `stale_observation`, and nobody is asked.
 
-The agent records an answer given in conversation with `permission`:
+The agent reports an answer given in conversation with `permission`:
 
 ```json
 {"live_desktop":"once"}
 ```
+
+Where the client can put the question, a yes the agent reports does not count
+by itself, because agents take requests for a yes that were none. The client
+asks the person to confirm it, unless such a yes stands already, and the call
+is answered as one with `needed` is. For `always` that question says that
+accepting is for good, and it has no field to fill in, so every client can put
+it. Declining it leaves a yes for this once that was given before. Where the
+client cannot put the question, what the agent reports is recorded as it
+stands. So it is after a client has failed to put one, until it gets an answer
+to one again.
 
 | Value | Means |
 | --- | --- |
@@ -335,9 +347,10 @@ The agent records an answer given in conversation with `permission`:
 | `always` | A yes for good, for every agent that uses this configuration home |
 | `ask` | Any yes is taken back, and the person is asked first |
 
-`accounts` takes the same values, for the person's saved passwords and the
-accounts they are signed in to, on any desktop. Waldo cannot tell when an
-agent uses one of those, so it refuses nothing on that account and relies on
+`accounts` takes the same values, for using the person's saved passwords,
+signing in as them and opening a program with their own profile, on any
+desktop. What is already signed in on their live desktop comes under
+`live_desktop`. Waldo cannot tell when an agent does one of those, so it refuses nothing on that account and relies on
 the agent to say when it needs them. A call that names neither changes nothing.
 
 `needed` lists what the agent's task needs, `live_desktop`, `accounts` or both.
@@ -347,15 +360,20 @@ Where no yes stands for some of it, the person is asked, in one question:
 {"needed":["accounts"]}
 ```
 
-The result gives what stands, and with `needed` the `outcome`: `permitted`,
-`declined`, `dismissed`, or `ask_in_conversation` where the client cannot put
-the question. Beside the values above, a permission reads `declined` where the
+The result gives what stands. Where the call wanted a yes, it also gives the
+`outcome`: `permitted`, `declined`, `dismissed`, or `ask_in_conversation` where
+the client cannot put the question. `asked_now` then says whether the person
+was asked during this call, or the outcome comes from what they had said
+before. Beside the values above, a permission reads `declined` where the
 person has said no to it since this `waldo-mcp` process started. An agent left
 to ask in its conversation does not ask for that one again.
 
 ```json
-{"type":"permission","live_desktop":"ask","accounts":"once","outcome":"permitted"}
+{"type":"permission","live_desktop":"ask","accounts":"once","outcome":"permitted","asked_now":true}
 ```
+
+Another tool's result carries `permission_asked_now`, always `true`, where the
+person was asked for that request and it was then served.
 
 Where a yes for good could not be kept, or one could not be taken back, the
 result carries `isError` and a `limitation` that says why. A yes that could
@@ -364,7 +382,8 @@ request, that request is served and its result says so in
 `permission_limitation`.
 
 A yes for good is a file, `live-desktop` or `accounts`, in
-`${XDG_CONFIG_HOME:-$HOME/.config}/waldo/permissions`. The file being there
+`${XDG_CONFIG_HOME:-$HOME/.config}/waldo/permissions`, by the
+`XDG_CONFIG_HOME` that Waldo was installed with. The file being there
 is the permission, whatever is in it. The server looks for it at each
 request, so one taken back holds from an agent's next request. An `act`
 already running is not interrupted: use `stop`. `waldo permission` shows and
@@ -377,7 +396,8 @@ as for a tool call, and has it before the command runs.
 ## Command-line client
 
 `waldo` speaks the same protocol as the MCP server. Run
-`waldo <command> --help` for a command's options.
+`waldo <command> --help` for a command's options, and `waldo --version` for the
+release and the commit it was built from.
 
 | Command | Does | Prints |
 | --- | --- | --- |
@@ -1134,8 +1154,8 @@ connection with, and `waldo schema` prints the major as `schema_major`. The
 controller serves only a client that names the controller's own major; any
 other gets an `incompatible_schema` error that gives both numbers.
 `./install-local` installs both ends together, so that error means one of them
-is still running from an earlier build: start a new agent session, so that it
-launches the installed MCP server, or restart the controller with
+is still running from an earlier build: quit the app the agent runs in and open
+it again, so that it launches the installed MCP server, or restart the controller with
 `systemctl --user restart waldod`.
 
 A request document you kept under an earlier major may need changing before

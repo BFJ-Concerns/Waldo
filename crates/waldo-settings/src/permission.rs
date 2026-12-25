@@ -1,7 +1,7 @@
 //! What agents may use of the person's own without asking each time.
 //!
 //! An agent asks before it looks at or works on the person's live desktop,
-//! and before it uses their passwords or the accounts they are signed in to.
+//! and before it uses their passwords or signs in as them.
 //! A person who answers "always" is not asked again, and that answer is kept
 //! here: one file for each thing permitted, in
 //! `${XDG_CONFIG_HOME:-$HOME/.config}/waldo/permissions`. The file being there
@@ -18,7 +18,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use crate::config_directory;
+use crate::{SettingsError, config_directory, installation::Installation};
 
 /// Something of the person's an agent needs their permission to use.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -26,7 +26,8 @@ pub enum Permission {
     /// Looking at and working on the live desktop, everything open there
     /// included.
     LiveDesktop,
-    /// Saved passwords, and the accounts the person is signed in to.
+    /// Using the person's saved passwords and profiles, and signing in as
+    /// them. What is signed in on the live desktop comes under that.
     Accounts,
 }
 
@@ -45,7 +46,7 @@ impl Permission {
                 "While this file exists, agents using Waldo may look at and work on your\ndesktop without asking you. Delete it, or run\n`waldo permission live-desktop ask`, to be asked again.\n"
             }
             Self::Accounts => {
-                "While this file exists, agents using Waldo may use your saved passwords and\nthe accounts you are signed in to without asking you. Delete it, or run\n`waldo permission accounts ask`, to be asked again.\n"
+                "While this file exists, agents using Waldo may use your saved passwords, sign\nin to anything as you and open programs with your own profile, on any desktop,\nwithout asking you. Delete it, or run\n`waldo permission accounts ask`, to be asked again.\n"
             }
         }
     }
@@ -60,11 +61,14 @@ pub struct StandingPermissions {
 }
 
 impl StandingPermissions {
-    /// The permissions beside this process's settings file.
-    pub fn from_environment() -> Self {
-        Self {
-            directory: config_directory().map(|directory| directory.join("permissions")),
-        }
+    /// The permissions beside this process's settings file, which are the
+    /// ones every agent of the same installation goes by.
+    pub fn load() -> Result<Self, SettingsError> {
+        let installation = Installation::of_this_program()?;
+        Ok(Self {
+            directory: config_directory(installation.as_ref())
+                .map(|directory| directory.join("permissions")),
+        })
     }
 
     /// The permissions kept in `directory`, which need not exist yet.
