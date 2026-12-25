@@ -241,6 +241,7 @@ fn backend(connection: Connection) -> (AccessibilityBackend, ElementHandle) {
             registry,
         }),
         endpoints: DesktopEndpoints::new("unused".into(), "unused".into(), "unused".into()),
+        presses: Presses::default(),
     };
     (backend, handle)
 }
@@ -823,6 +824,57 @@ fn carry_out(
 ) -> Result<ActionExecution, ActionExecutionFailure> {
     let (backend, handle) = backend(connection);
     backend.execute_accessibility(&handle, operation, &[&window()], &|_| Ok(()), cancellation)
+}
+
+/// The calls of one press of the peer's object.
+fn press_script() -> Script {
+    let mut script = confirmed(&[ACCESSIBLE, ACTION]);
+    script.extend([
+        (
+            ACTION,
+            "GetActions",
+            Reply::Actions(&[("click", "Clicks the button", "")]),
+        ),
+        (ACTION, "DoAction", Reply::Bool(true)),
+    ]);
+    script
+}
+
+#[test]
+fn a_button_is_pressed_again_only_once_it_has_let_go() {
+    let mut script = press_script();
+    script.extend(press_script());
+    with_script(script, |connection| {
+        let (backend, handle) = backend(connection);
+        let press = || {
+            backend
+                .execute_accessibility(&handle, &invoke(), &[&window()], &|_| Ok(()), &token())
+                .unwrap();
+        };
+        press();
+        // The press was noted a moment before this.
+        let first = Instant::now();
+        press();
+        assert!(first.elapsed() > presses::HELD_DOWN - Duration::from_millis(50));
+    });
+}
+
+#[test]
+fn only_the_button_held_down_is_waited_for_and_a_stop_ends_the_wait() {
+    let presses = Presses::default();
+    presses.sent(&key());
+    let started = Instant::now();
+    let other = ObjectKey {
+        path: "/org/a11y/atspi/accessible/43".into(),
+        ..key()
+    };
+    presses.wait_let_go(&other, &token()).unwrap();
+    let stopped = token();
+    stopped.cancel();
+    let error = presses.wait_let_go(&key(), &stopped).unwrap_err();
+    assert!(matches!(error, ActionExecutionFailure::NotExecuted { .. }));
+    assert_eq!(error.error().code, ErrorCode::Cancelled);
+    assert!(started.elapsed() < presses::HELD_DOWN / 2);
 }
 
 #[test]

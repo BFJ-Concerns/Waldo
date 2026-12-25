@@ -2192,8 +2192,15 @@ async fn an_element_action_reaches_a_window_beside_the_focused_one_and_leaves_fo
         .iter()
         .find(|node| node.name.as_deref() == Some("Waldo button") && !node.actions.is_empty())
         .unwrap_or_else(|| panic!("the button offers no action: {:?}", beside.accessibility));
+    let press_button = Action::Accessibility {
+        element: button.handle.clone(),
+        operation: AccessibilityOperation::Invoke {
+            action: button.actions[0].clone(),
+        },
+    };
 
-    // Text and a press reach it in view, and focus stays where it was.
+    // Text and two presses reach it in view, each press though the button
+    // still shows the one before, and focus stays where it was.
     let reply = request(
         &mut client,
         ClientMessage::Act {
@@ -2204,12 +2211,8 @@ async fn an_element_action_reaches_a_window_beside_the_focused_one_and_leaves_fo
                     beside.id,
                     vec![
                         set_text(&first_field, "beside"),
-                        Action::Accessibility {
-                            element: button.handle.clone(),
-                            operation: AccessibilityOperation::Invoke {
-                                action: button.actions[0].clone(),
-                            },
-                        },
+                        press_button.clone(),
+                        press_button,
                     ],
                 )
             },
@@ -2219,14 +2222,14 @@ async fn an_element_action_reaches_a_window_beside_the_focused_one_and_leaves_fo
     let ServerMessage::Acted { result, .. } = reply else {
         panic!("Act failed: {reply:?}");
     };
-    assert_eq!(result.receipts.len(), 2, "{result:?}");
+    assert_eq!(result.receipts.len(), 3, "{result:?}");
     for receipt in &result.receipts {
         assert_eq!(receipt.status, ReceiptStatus::Executed, "{result:?}");
     }
     assert_eq!(result.verification, [true]);
-    eventually("the text and the press to reach the first window", || {
+    eventually("the text and the presses to reach the first window", || {
         let first = recorded_fields(&first_record);
-        (first["b"] == "beside" && first["pressed"] == 1).then_some(())
+        (first["b"] == "beside" && first["pressed"] == 2).then_some(())
     })
     .await;
     let second = recorded_fields(&second_record);
@@ -2353,6 +2356,12 @@ async fn a_qt_applications_elements_are_named_and_worked_in_the_window_they_were
             node
         };
         let button = element("Waldo Qt button");
+        let press_button = Action::Accessibility {
+            element: button.handle.clone(),
+            operation: AccessibilityOperation::Invoke {
+                action: button.actions[0].clone(),
+            },
+        };
         let on = |name: &str, operation| Action::Accessibility {
             element: element(name).handle.clone(),
             operation,
@@ -2367,17 +2376,16 @@ async fn a_qt_applications_elements_are_named_and_worked_in_the_window_they_were
                     "Waldo Qt level",
                     AccessibilityOperation::SetValue { value: "7".into() },
                 ),
-                Action::Accessibility {
-                    element: button.handle.clone(),
-                    operation: AccessibilityOperation::Invoke {
-                        action: button.actions[0].clone(),
-                    },
-                },
+                // Each press is one of its own, though the button shows the
+                // one before for a moment.
+                press_button.clone(),
+                press_button.clone(),
+                press_button,
             ],
         )
         .await;
         let worked = serde_json::json!({
-            "text": "\u{e9}t\u{e9}", "pressed": 1, "chosen": "Beta", "level": 7,
+            "text": "\u{e9}t\u{e9}", "pressed": 3, "chosen": "Beta", "level": 7,
         });
         eventually("the window's controls to show the actions", || {
             (recorded_fields(&record)[key] == worked).then_some(())
