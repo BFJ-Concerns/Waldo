@@ -100,11 +100,43 @@ stop_with_nothing_there() {
     exit 1
 }
 
+# Whether the Waldo found without the Cargo directory named for this run is
+# another than the one in it, and in use. The one the service runs is. With no
+# service, an earlier place of the named Waldo is not, unless it was installed
+# into again since.
+is_another_in_use() {
+    local other_root other_record
+    other_root="$(in_use_place cargo_root)" || return 1
+    [[ -n "$other_root" && "$other_root" != "$cargo_root" ]] || return 1
+    other_record="$other_root/share/waldo/installation.json"
+    if [[ "$other_root" != "$(service_root)" && "$installation_record" -nt "$other_record" ]] \
+        && jq -e --arg root "$other_root" 'any(.earlier[]?; .cargo_root? == $root)' \
+            "$installation_record" >/dev/null 2>&1; then
+        return 1
+    fi
+}
+
+in_use_place() {
+    jq -r --arg name "$1" '.[$name] // empty | strings' <<<"$in_use"
+}
+
+# Whether one of the places taken up is one the Waldo in use has too.
+is_in_use() {
+    local used
+    used="$(in_use_place "$1")"
+    [[ -n "$used" && "$(realpath -m -- "$used")" == "$(realpath -m -- "${!1}")" ]]
+}
+
 # Finds what to remove as the installer finds what to upgrade, save that a
 # Cargo directory named for this run is where to look and nowhere else.
 find_installation() {
-    local entry
+    local entry in_use_root
+    # The Waldo the person uses, where this run was pointed at another. Nothing
+    # here may touch it.
+    in_use='{}'
     if [[ -n "${WALDO_CARGO_INSTALL_ROOT:-}" && -z "${WALDO_INSTALL_ROOT:-}" ]]; then
+        WALDO_CARGO_INSTALL_ROOT="" find_installed || return 1
+        in_use="$installed"
         installed="$(read_installation "$(realpath -m -- "$WALDO_CARGO_INSTALL_ROOT")")" || return 1
         installed="${installed:-{\}}"
     else
@@ -126,8 +158,15 @@ find_installation() {
         # copy that starts them is then what is left of it.
         stop_with_nothing_there
     fi
-    [[ -f "$installation_record" ]] || return 0
-    mapfile -t places < <(jq -c '(.earlier[]? | objects), del(.earlier)' "$installation_record")
+    is_another_in_use || in_use='{}'
+    if [[ ! -f "$installation_record" ]]; then
+        mapfile -t created < <(unrecorded_creations "$plugin_home" "$marketplace" "$profile_file")
+        return 0
+    fi
+    in_use_root="$(in_use_place cargo_root)"
+    mapfile -t places < <(jq -c --arg in_use "$in_use_root" '
+        (.earlier[]? | objects | select($in_use == "" or .cargo_root != $in_use)), del(.earlier)
+    ' "$installation_record")
     for entry in "${places[@]}"; do
         own_roots+=("$(jq -r '.cargo_root // empty | strings' <<<"$entry")")
     done
@@ -155,6 +194,7 @@ is_own_server() {
 # copy cut short before it named its server is this one's.
 is_anothers_plugin_copy() {
     local server
+    ! is_in_use plugin_home || return 0
     server="$(jq -r '.mcpServers.waldo.command // empty | strings' "$plugin_home/.mcp.json" 2>/dev/null)" || return 1
     [[ "$server" == /* ]] && ! is_own_server "$server"
 }
@@ -168,12 +208,7 @@ has_waldo_entry() {
 # A marketplace the installer made goes once it holds nothing but Waldo and
 # what the installer wrote beside it.
 is_waldos_alone() {
-    contains "$1" "${created[@]}" && jq -e '
-        (.plugins | map(select(.name != "waldo")) | length == 0)
-        and (keys - ["interface", "name", "owner", "plugins"] == [])
-        and (.owner | keys == ["name"])
-        and (.interface == null or .interface == {"displayName": "Personal"})
-    ' "$1" >/dev/null 2>&1
+    contains "$1" "${created[@]}" && holds_waldo_alone "$1"
 }
 
 remove_marketplace_entry() {
@@ -236,6 +271,12 @@ remove_from_claude() {
     # A rehearsal loads the plugin for one turn and registers nothing.
     [[ "$install_mode" == canonical ]] || return 0
     ! is_anothers_plugin_copy || return 0
+    # Two copies side by side share a marketplace, which lists the later one.
+    local used
+    used="$(in_use_place plugin_home)"
+    if [[ -n "$used" ]] && lists_plugin_copy "$claude_marketplace" "$claude_marketplace_root" "$used"; then
+        return 0
+    fi
     local name="" registered=unknown plugins by_hand alone=false claude
     claude="$(agent_command claude)"
     if is_waldos_alone "$claude_marketplace"; then
@@ -439,8 +480,9 @@ remove_plugin_copy() {
 }
 
 remove_profile() {
-    # The installer writes one with each plugin copy, for the same Waldo.
-    ! is_anothers_plugin_copy || return 0
+    # The installer writes one with each plugin copy, for the same Waldo. An
+    # upgrade that moved the copy can have left the file where it was.
+    ! is_anothers_plugin_copy && ! is_in_use profile_file || return 0
     if [[ -f "$profile_file" ]] && jq -e '.installation.mode | strings' "$profile_file" >/dev/null 2>&1; then
         rm -f -- "$profile_file" || return 1
         removed+=("the record of your desktop in $profile_file")
@@ -478,7 +520,9 @@ stop_here() {
     # With the service gone, nothing else leads to programs kept elsewhere.
     local usual_root="$operator_home/.cargo"
     [[ "$install_mode" == canonical ]] || usual_root="$install_root/cargo"
-    if [[ "$main_cargo_root" != "$(realpath -m -- "$usual_root")" ]]; then
+    # A directory named for this run is named again, or the same command could
+    # remove the Waldo in use.
+    if [[ -n "${WALDO_CARGO_INSTALL_ROOT:-}" || "$main_cargo_root" != "$(realpath -m -- "$usual_root")" ]]; then
         printf -v again 'WALDO_CARGO_INSTALL_ROOT=%q %s' "$main_cargo_root" "$again"
     fi
     # Without it, the same command would remove the person's own installation.
@@ -565,6 +609,9 @@ else
     fi
 fi
 in_each_place note_what_is_the_persons
+if [[ "$in_use" != '{}' ]]; then
+    left+=("the Waldo in $(in_use_place cargo_root), and all it uses, since you named another.")
+fi
 if [[ "$install_mode" == redirected ]]; then
     left+=("the rest of the rehearsal's directory, $install_root, which you can delete.")
 else

@@ -214,8 +214,12 @@ removal.
 ### Removing an installation without a record
 
 An installation made before the installer kept a record is found as an
-[upgrade](#upgrading) finds it. A marketplace file and the directories stay
-then, since nothing shows who made them.
+[upgrade](#upgrading) finds it. Nothing shows who made its marketplace files and
+directories, and the uninstaller goes by what is in them, as it also does once
+you have upgraded such an installation. A marketplace file that lists no plugin
+but Waldo, and otherwise holds only what the installer writes, is removed. So
+are the directories Waldo was in, where they are named `waldo` or held such a
+file, and nothing else is in them.
 
 If you installed it with any of `WALDO_PLUGIN_HOME`, `WALDO_MARKETPLACE`,
 `WALDO_SERVICE_FILE` and `WALDO_PROFILE_FILE`, give the same ones again. Here a
@@ -234,16 +238,15 @@ computer can have more than one. To remove one of them, name the directory whose
 WALDO_CARGO_INSTALL_ROOT=~/.cargo ./uninstall-local
 ```
 
-Give the setting again if you have to run the uninstaller a second time, even
-where the command it printed leaves it out.
-
 Say an upgrade moved Waldo from `~/.cargo` to `~/waldo`:
 
 - Naming `~/.cargo`, the earlier place, removes the programs there. The Waldo in
-  `~/waldo` keeps its programs, its plugin and its service.
+  `~/waldo` keeps its programs, its plugin, its service and its environment
+  file.
 - Naming `~/waldo`, the later place, clears both, because a Waldo is also removed
   from every place an upgrade moved it from. If you have since moved Waldo back
-  to `~/.cargo`, that takes the one you use.
+  to `~/.cargo`, only `~/waldo` is cleared. The Waldo your service runs is never
+  removed unless you name its own directory, or none.
 - If there is no Waldo in the directory, nothing is removed, and the uninstaller
   says where it found one. The exception is a removal that was cut short after
   the programs had gone: the rest of that Waldo is then removed, if its plugin
