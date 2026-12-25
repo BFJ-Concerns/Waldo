@@ -284,6 +284,32 @@ resolve_installation() {
     claude_marketplace="$claude_marketplace_root/.claude-plugin/marketplace.json"
 }
 
+# Whether the Cargo directory of a rehearsal is that rehearsal's own. A record
+# there says which Waldo it is of, by the configuration home, which every
+# rehearsal has in its own directory. Without a record, only a directory inside
+# the rehearsal's is its own.
+is_rehearsals_cargo_root() {
+    if [[ -e "$installation_record" ]]; then
+        jq -e --arg home "$install_home/.config" '.environment.XDG_CONFIG_HOME == $home' \
+            "$installation_record" >/dev/null 2>&1
+    else
+        [[ "$cargo_root" == "$install_root"/* ]]
+    fi
+}
+
+# A rehearsal pointed at the programs of another Waldo would replace them, and
+# have them go by the rehearsal's settings.
+check_rehearsal_cargo_root() {
+    [[ "$install_mode" == redirected ]] || return 0
+    read_installation "$cargo_root" >/dev/null || return 1
+    if ! is_rehearsals_cargo_root \
+        && { [[ -e "$installation_record" ]] || grep -q '^"waldo-service ' "$cargo_root/.crates.toml" 2>/dev/null; }; then
+        printf '%s holds a Waldo that is not part of the rehearsal in %s, and rehearsing there would replace it. Nothing was changed. Unset WALDO_CARGO_INSTALL_ROOT, or set it to a directory for this rehearsal alone.\n' \
+            "$cargo_root" "$install_root" >&2
+        return 1
+    fi
+}
+
 # A marketplace that already exists keeps its own name, which is the name its
 # plugins are installed under; an unreadable one is refused.
 existing_marketplace_name() {
@@ -1634,6 +1660,7 @@ if [[ -z "${XDG_RUNTIME_DIR:-}" || -z "${WAYLAND_DISPLAY:-}" || -z "${NIRI_SOCKE
 fi
 find_installed
 resolve_installation
+check_rehearsal_cargo_root
 check_plugin_home
 check_agent_marketplaces
 

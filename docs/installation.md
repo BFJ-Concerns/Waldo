@@ -200,6 +200,11 @@ programs, it stops there, and prints the command to run once you have put that
 right. If you interrupt it with Ctrl+C, it prints the command that finishes the
 removal.
 
+To remove one of several, set `WALDO_CARGO_INSTALL_ROOT` to the directory whose
+`bin` holds its programs. Any other Waldo stays as it is, with its plugin and
+its service. If there is no Waldo in that directory, nothing is removed, and the
+uninstaller says where it found one.
+
 An installation made before the installer kept a record is found as an
 [upgrade](#upgrading) finds it. A marketplace file and the directories stay
 then, since nothing shows who made them.
@@ -331,6 +336,8 @@ rehearsal created.
 
 To rehearse the removal too, run `./uninstall-local` with the same
 `WALDO_INSTALL_ROOT`, and the same `WALDO_CARGO_INSTALL_ROOT` if you set one.
+Neither script accepts a `WALDO_CARGO_INSTALL_ROOT` that holds a Waldo from
+outside the rehearsal: each stops, says so and changes nothing.
 It takes the rehearsal's programs, plugin and service file
 out of that tree, and leaves your installation and your agents alone. What is
 left of the directory is yours to delete.
