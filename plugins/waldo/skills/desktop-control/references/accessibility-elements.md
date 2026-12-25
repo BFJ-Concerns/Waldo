@@ -181,7 +181,7 @@ Here `select` names the element to its parent by its place there.
   The receipt is then `indeterminate`, with `verification_failed` where Waldo
   sees that the element moved, `backend_failure` where the application stops
   answering first, or `cancelled` where a Stop comes first. A move undone
-  before Waldo looks is not seen, and the receipt says `executed`.
+  before Waldo looks is not seen, and the receipt can say `executed`.
 
 ### A drop-down or a menu outside a browser
 
