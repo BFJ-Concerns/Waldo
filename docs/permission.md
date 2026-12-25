@@ -5,7 +5,9 @@ description: What an agent's question about your desktop or your accounts covers
 # Giving an agent permission
 
 An agent that uses Waldo works on a private desktop of its own, and needs no
-permission for that. It asks you before it uses either of two things of yours:
+permission for that. Unless you have [already told it that it
+may](#saying-yes-in-your-own-words), it asks you before it uses either of two
+things of yours:
 
 - **your desktop**, with everything open on it, windows you are signed in to
   included, or
@@ -69,30 +71,36 @@ use, with no question first.
 > with their approvals bypassed. An agent there can use your desktop without
 > your seeing a question.
 
-## Saying yes in the request
+## Saying yes in your own words
 
-Your app still asks you about your desktop where your request put the work
-there, as in "finish the letter I have open". Only your answer to that question
-counts, so an agent cannot take a request for a yes you did not mean. If you
-tell the agent that it may always use your desktop, your app asks you to
-confirm that too.
+Tell the agent that it may, and your app doesn't ask you. It can be in the
+request or later in the conversation:
 
-An app that can't show Waldo's question leaves all this to the agent, which
+- "You may use my desktop for this" holds as long as a yes in the app does. So
+  it covers your whole desktop, and ends when you quit the app.
+- "You can always use my desktop" lets in every agent that uses Waldo on this
+  computer, until you [take it back](#see-or-take-back-what-you-allowed).
+- "You may use my passwords and accounts" covers all of them.
+
+A request that only gives the agent a job isn't a yes, even where the job is
+plainly on your desktop, as in "finish the letter I have open". Your app asks
+you then. An app that can't show Waldo's question leaves it to the agent, which
 asks you in the conversation.
 
 If you tell the agent to use your own browser or a particular login, as in
 "look it up in my browser" or "sign in to the wiki with my saved password", it
 takes that as a yes for that browser or login, this once. It asks before it uses
 any other, even one you mentioned without telling it to use it. Where the
-browser is already open on your desktop, your app asks you about the desktop as
+browser is already open on your desktop, the agent needs a yes to the desktop as
 well.
 
 A yes to one named login that the agent asks you about in the conversation is
 for that login alone too. It asks again before it uses another.
 
-To let an agent use your desktop while you are away, allow it beforehand with
-`waldo permission live-desktop always`. A request alone won't do, because
-nobody is there to answer the question.
+To let an agent use your desktop while you are away, say in the request that it
+may, or allow every agent beforehand with
+`waldo permission live-desktop always`. A request that only gives the job won't
+do, because nobody is there to answer the question.
 
 ## See or take back what you allowed
 
@@ -122,8 +130,11 @@ installed it elsewhere.
 
 For your desktop, Waldo refuses the agent's requests until there is a yes. It
 cannot tell when an agent uses a saved password or signs in as you, so there it
-relies on the agent to ask. It also relies on the agent to report that you have
-taken a yes back. If you doubt that it has, quit its app.
+relies on the agent to ask. It can't read your conversation either, so it relies
+on the agent to report what you said there: that it may, or that it no longer
+may. To report a yes, the agent has to quote your words and say whether they
+give permission or only give it a job. If you doubt that it has told Waldo to
+stop, quit its app.
 
 Neither is a defence against an agent that sets out to get round it. The
 `waldo` command, for one, asks nobody: it is there for you, and an agent that

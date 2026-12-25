@@ -27,7 +27,7 @@ use crate::{
         INVALID_REQUEST, Incoming, JsonRpcMessage, METHOD_NOT_FOUND, RpcFailure, parse_message,
         rpc_error,
     },
-    permission::{Asked, Outcome, Permissions, SoFar, Told, Want},
+    permission::{Asked, Outcome, Permissions, SoFar, Told},
     question::{AnsweredCalls, Channel, Made, Questions},
     resources,
     result::{
@@ -436,14 +436,7 @@ impl McpServer {
             Era::Modern => modern_question_form(params.as_ref()),
             Era::Handshake => handshake.question_form(),
         };
-        let answer = match self.answer(
-            era,
-            &method,
-            params.as_ref(),
-            handshake,
-            &made,
-            form.is_some(),
-        ) {
+        let answer = match self.answer(era, &method, params.as_ref(), handshake, &made) {
             Answer::Now(Ok(result)) => {
                 let response = json!({ "jsonrpc": "2.0", "id": id, "result": result });
                 return Some(self.with_cancelled_calls(response));
@@ -561,7 +554,6 @@ impl McpServer {
         params: Option<&Value>,
         handshake: &mut Handshake,
         made: &Made,
-        app_can_ask: bool,
     ) -> Answer {
         if era == Era::Modern {
             if let Err(failure) = check_modern_request(params) {
@@ -603,7 +595,7 @@ impl McpServer {
                 Ok(ToolCall {
                     tool: Tool::Permission,
                     arguments,
-                }) => match self.permissions.tell(arguments, made, app_can_ask) {
+                }) => match self.permissions.tell(arguments, made) {
                     Ok(told) if told.wanted.is_empty() => Answer::Now(Ok(
                         era.complete(self.permissions.report(told.limitations, None))
                     )),
@@ -784,7 +776,7 @@ impl McpServer {
                 return Some(tool_failure(unknown_observation(observation_id)).into());
             }
             About::LiveDesktop => {
-                let wanted = [Want::any(Permission::LiveDesktop)];
+                let wanted = [Permission::LiveDesktop];
                 let asked = tokio::select! {
                     biased;
                     () = cancel.requested() => return None,

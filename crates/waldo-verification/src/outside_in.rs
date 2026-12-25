@@ -944,7 +944,11 @@ impl McpClient {
         // verifier has said so.
         let permitted = client.call(
             "tools/call",
-            json!({"name": "permission", "arguments": {"live_desktop": "once"}}),
+            json!({"name": "permission", "arguments": {"said": [{
+                "exact_words": "You may use my desktop.",
+                "meaning": "gives_permission",
+                "subjects": ["live_desktop"]
+            }]}}),
         )?;
         if !tool_succeeded(&permitted, "permission") {
             return Err(format!("waldo-mcp did not take the permission: {permitted}").into());

@@ -32,25 +32,25 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use waldo_settings::Permission;
 
-use crate::permission::{Outcome, Permissions, SoFar, Want};
+use crate::permission::{Outcome, Permissions, SoFar};
 
 /// One question, for the permissions a call still wants.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct Question {
     pub about: &'static [Permission],
-    /// Whether accepting is a yes for good. An agent that reports such a yes
-    /// has this one put, which any app can: it has nothing to fill in.
-    pub for_good: bool,
 }
 
 /// Every question there is.
-const QUESTIONS: [Question; 6] = [
-    Question::on(&[Permission::LiveDesktop, Permission::Accounts], false),
-    Question::on(&[Permission::LiveDesktop], false),
-    Question::on(&[Permission::Accounts], false),
-    Question::on(&[Permission::LiveDesktop, Permission::Accounts], true),
-    Question::on(&[Permission::LiveDesktop], true),
-    Question::on(&[Permission::Accounts], true),
+const QUESTIONS: [Question; 3] = [
+    Question {
+        about: &[Permission::LiveDesktop, Permission::Accounts],
+    },
+    Question {
+        about: &[Permission::LiveDesktop],
+    },
+    Question {
+        about: &[Permission::Accounts],
+    },
 ];
 
 /// What came back.
@@ -99,26 +99,14 @@ impl Form {
 }
 
 impl Question {
-    const fn on(about: &'static [Permission], for_good: bool) -> Self {
-        Self { about, for_good }
-    }
-
-    /// The question to put first where these are wanted, of which there is at
-    /// least one: for those wanted for good, where there are any, and
-    /// otherwise for all of them.
-    pub(crate) fn first_of(wanted: &[Want]) -> &'static Self {
-        let for_good = wanted.iter().any(|want| want.for_good);
-        let about: Vec<_> = wanted
-            .iter()
-            .filter(|want| want.for_good == for_good)
-            .map(|want| want.permission)
-            .collect();
+    /// The question for all of these, of which there is at least one.
+    pub(crate) fn about(wanted: &[Permission]) -> &'static Self {
         QUESTIONS
             .iter()
             .find(|question| {
-                question.for_good == for_good
-                    && question.about.len() == about.len()
-                    && question.about.iter().all(|one| about.contains(one))
+                [Permission::LiveDesktop, Permission::Accounts]
+                    .iter()
+                    .all(|one| question.about.contains(one) == wanted.contains(one))
             })
             .expect("a question is about one or both permissions")
     }
@@ -126,35 +114,23 @@ impl Question {
     /// The name a 2026-07-28 result gives the question. It says what was
     /// asked, so that a reply is never taken for more than that.
     const fn key(&self) -> &'static str {
-        match (self.about, self.for_good) {
-            ([Permission::LiveDesktop], false) => "live_desktop",
-            ([Permission::Accounts], false) => "accounts",
-            (_, false) => "live_desktop_and_accounts",
-            ([Permission::LiveDesktop], true) => "always_live_desktop",
-            ([Permission::Accounts], true) => "always_accounts",
-            (_, true) => "always_live_desktop_and_accounts",
+        match self.about {
+            [Permission::LiveDesktop] => "live_desktop",
+            [Permission::Accounts] => "accounts",
+            _ => "live_desktop_and_accounts",
         }
     }
 
     const fn message(&self) -> &'static str {
-        match (self.about, self.for_good) {
-            ([Permission::LiveDesktop], false) => {
+        match self.about {
+            [Permission::LiveDesktop] => {
                 "Let the agent use your desktop? It can then see everything open there, windows you are signed in to included, and work in it with your pointer, keyboard and clipboard. Accepting allows this until you quit the app the agent runs in, or tell the agent to stop."
             }
-            ([Permission::Accounts], false) => {
+            [Permission::Accounts] => {
                 "Let the agent use your saved passwords, sign in to anything as you and open programs with your own profile? This is apart from your desktop: if you allow that, the agent can use what is already signed in there, whatever you answer here. Accepting allows this until you quit the app the agent runs in, or tell the agent to stop."
             }
-            (_, false) => {
+            _ => {
                 "Let the agent use your desktop and your saved passwords, and sign in to anything as you? It can then see everything open on your desktop, windows you are signed in to included, work there with your pointer, keyboard and clipboard, and open programs with your own profile. Accepting allows this until you quit the app the agent runs in, or tell the agent to stop."
-            }
-            ([Permission::LiveDesktop], true) => {
-                "Always let agents use your desktop? Every agent that uses Waldo on this computer can then see everything open there, windows you are signed in to included, and work in it with your pointer, keyboard and clipboard, without asking you first. Undo it with: waldo permission live-desktop ask"
-            }
-            ([Permission::Accounts], true) => {
-                "Always let agents use your saved passwords, sign in to anything as you and open programs with your own profile? Every agent that uses Waldo on this computer can then do so without asking you first. This is apart from your desktop: an agent you allow there can use what is already signed in there, whatever you answer here. Undo it with: waldo permission accounts ask"
-            }
-            (_, true) => {
-                "Always let agents use your desktop and your saved passwords, and sign in to anything as you? Every agent that uses Waldo on this computer can then see everything open on your desktop, windows you are signed in to included, work there with your pointer, keyboard and clipboard, and open programs with your own profile, without asking you first. Undo it with: waldo permission live-desktop ask, and waldo permission accounts ask"
             }
         }
     }
@@ -163,14 +139,9 @@ impl Question {
     /// revision reads its absence as a form, and the older ones have no such
     /// field.
     fn params(&self, form: Form) -> Value {
-        if self.for_good || form == Form::Bare {
-            let message = if self.for_good {
-                self.message().to_owned()
-            } else {
-                format!("{} To allow it always, tell the agent so.", self.message())
-            };
+        if form == Form::Bare {
             return json!({
-                "message": message,
+                "message": format!("{} To allow it always, tell the agent so.", self.message()),
                 "requestedSchema": { "type": "object", "properties": {} },
             });
         }
@@ -373,10 +344,7 @@ impl AnsweredCall {
         permissions: &Permissions,
     ) -> bool {
         match self.reply(params) {
-            Some(Reply::Accepted { .. }) => {
-                permissions.note_app_asked(true);
-                true
-            }
+            Some(Reply::Accepted { .. }) => true,
             Some(reply) => {
                 permissions.settle(self.question, reply);
                 false
@@ -487,7 +455,6 @@ impl Questions {
         let reply = result.map_or(Reply::Unusable, |result| question.read(&result));
         let withdrawn = act.is_some_and(|read| read != self.stops_read.load(Ordering::SeqCst));
         let so_far = if withdrawn && matches!(reply, Reply::Accepted { .. }) {
-            self.permissions.note_app_asked(true);
             // The Act is answered as withdrawn, whatever this says.
             SoFar {
                 outcome: Some(Outcome::Dismissed),
@@ -542,11 +509,10 @@ mod tests {
     use waldo_settings::Permission::{Accounts, LiveDesktop};
 
     use super::{Form, QUESTIONS, Question, Reply};
-    use crate::permission::Want;
 
     #[test]
     fn no_question_has_a_required_field_and_each_offers_a_yes_for_good() {
-        for question in QUESTIONS.iter().filter(|question| !question.for_good) {
+        for question in &QUESTIONS {
             let params = question.params(Form::WithAlways);
             let schema = &params["requestedSchema"];
             assert!(schema.get("required").is_none(), "{params}");
@@ -582,56 +548,25 @@ mod tests {
                 "everything open on your desktop, windows you are signed in to included",
             ),
         ] {
-            let questions: Vec<_> = QUESTIONS.iter().filter(|one| one.about == about).collect();
-            assert_eq!(questions.len(), 2, "for once and for good");
-            for question in questions {
-                let message = question.message();
-                assert!(message.contains(says), "{message}");
-            }
+            let message = Question::about(about).message();
+            assert!(message.contains(says), "{message}");
         }
     }
 
     #[test]
-    fn a_question_for_good_says_so_to_every_app_and_has_nothing_to_fill_in() {
-        let mut keys: Vec<_> = QUESTIONS.iter().map(Question::key).collect();
-        keys.sort_unstable();
-        keys.dedup();
-        assert_eq!(keys.len(), QUESTIONS.len(), "two questions share a name");
-
-        for question in QUESTIONS.iter().filter(|question| question.for_good) {
-            let params = question.params(Form::WithAlways);
-            assert_eq!(params, question.params(Form::Bare));
-            assert_eq!(
-                params["requestedSchema"],
-                json!({"type": "object", "properties": {}})
-            );
-            let message = params["message"].as_str().unwrap();
-            assert!(message.starts_with("Always let agents"), "{message}");
-            assert!(message.contains("without asking you first"), "{message}");
-            for permission in question.about {
-                let undo = match permission {
-                    LiveDesktop => "waldo permission live-desktop ask",
-                    Accounts => "waldo permission accounts ask",
-                };
-                assert!(message.contains(undo), "{message}");
-            }
+    fn a_question_is_about_what_is_wanted_however_it_was_named() {
+        for (wanted, about) in [
+            (&[LiveDesktop][..], &[LiveDesktop][..]),
+            (&[Accounts, Accounts], &[Accounts]),
+            (&[Accounts, LiveDesktop, Accounts], &[LiveDesktop, Accounts]),
+        ] {
+            assert_eq!(Question::about(wanted).about, about);
         }
-    }
-
-    #[test]
-    fn what_is_wanted_for_good_is_asked_for_first_and_apart() {
-        let always = Want {
-            permission: LiveDesktop,
-            for_good: true,
-        };
-        let question = Question::first_of(&[Want::any(Accounts), always]);
-        assert_eq!(question.about, [LiveDesktop]);
-        assert!(question.for_good);
     }
 
     #[test]
     fn an_acceptance_is_for_this_once_unless_it_says_always() {
-        let both = Question::first_of(&[Want::any(Accounts), Want::any(LiveDesktop)]);
+        let both = Question::about(&[Accounts, LiveDesktop]);
         for (result, reply) in [
             (
                 json!({"action": "accept"}),
