@@ -1,11 +1,10 @@
-//! The MCP resources the server serves: every file of the desktop-control
-//! skill, so that a client without the plugin can read the whole of the
-//! driving guidance.
+//! The MCP resource the server serves: the desktop-control skill, so that a
+//! client without the plugin can read the driving guidance.
 
 use serde_json::{Value, json};
 
 use crate::{
-    guidance::{SKILL_URI, read_resource, skill_resources},
+    guidance::{SKILL_URI, read_resource, skill_resource},
     jsonrpc::RpcFailure,
     revision::Era,
 };
@@ -16,7 +15,7 @@ const RESOURCE_NOT_FOUND: i32 = -32002;
 
 /// The `resources/list` result.
 pub(crate) fn list(era: Era) -> Value {
-    era.complete(era.cacheable(json!({ "resources": skill_resources() })))
+    era.complete(era.cacheable(json!({ "resources": [skill_resource()] })))
 }
 
 /// The `resources/templates/list` result: the server serves no templated

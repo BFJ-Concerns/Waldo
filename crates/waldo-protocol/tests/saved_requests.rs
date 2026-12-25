@@ -89,7 +89,7 @@ impl<'a> Part<'a> {
     /// enum, or the one form of anything else.
     fn forms(&self) -> Vec<(String, &'a Value)> {
         match self.schema["oneOf"].as_array() {
-            Some(variants) => variants
+            Some(variants) if self.words().is_empty() => variants
                 .iter()
                 .map(|variant| {
                     let tag = variant["properties"]["type"]["const"]
@@ -98,7 +98,7 @@ impl<'a> Part<'a> {
                     (format!("{}::{tag}", self.name), variant)
                 })
                 .collect(),
-            None => vec![(self.name.clone(), self.schema)],
+            _ => vec![(self.name.clone(), self.schema)],
         }
     }
 
@@ -117,10 +117,14 @@ impl<'a> Part<'a> {
             .collect()
     }
 
-    /// The words a value can be, where it is one of a set.
-    fn words(&self) -> impl Iterator<Item = String> {
-        let words = self.schema["enum"].as_array().into_iter().flatten();
-        words.map(|word| format!("{}::{}", self.name, word.as_str().expect("a word")))
+    /// The words a value can be, where it is one of a set. The schema lists them
+    /// bare, or each beside its description where they have one.
+    fn words(&self) -> Vec<String> {
+        let bare = self.schema["enum"].as_array().into_iter().flatten();
+        let described = self.schema["oneOf"].as_array().into_iter().flatten();
+        bare.chain(described.filter_map(|variant| variant.get("const")))
+            .map(|word| format!("{}::{}", self.name, word.as_str().expect("a word")))
+            .collect()
     }
 
     /// Adds the name of every form, field and word there is.
@@ -142,7 +146,7 @@ impl<'a> Part<'a> {
             items.iter().for_each(|item| self.collect_used(item, used));
             return;
         }
-        if self.schema["enum"].is_array() {
+        if !self.words().is_empty() {
             used.insert(format!("{}::{}", self.name, value.as_str().unwrap()));
         }
         let forms = self.forms();

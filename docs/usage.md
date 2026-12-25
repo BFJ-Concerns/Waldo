@@ -275,15 +275,14 @@ connection, and `stop` releases it on every desktop the server drives.
 
 The instructions are the driving guidance a client without the plugin gets
 before its first tool call: which desktop to work on, how to launch
-programs onto a private desktop and what to do when one ends. They name the
-`desktop-control` skill, which carries the rest, and the server serves every
-file of the skill as a resource at its path under `skill://desktop-control/`:
-the body at `skill://desktop-control/SKILL.md` and each file it names, such as
-`skill://desktop-control/references/action-shapes.md` (`resources/list` and
-`resources/read`, under both revisions), so a client without the plugin can
-read the whole of it.
-[Guidance for driving agents](agent-guidance.md) says how to give the skill's
-files to an agent that cannot read a server's resources either.
+programs onto a private desktop and end it, and what needs the person's
+permission. They name the
+`desktop-control` skill, which says how to work with the tools, and the server
+serves that as the resource `skill://desktop-control/SKILL.md` (`resources/list`
+and `resources/read`, under both revisions), so a client without the plugin can
+read it.
+[Guidance for driving agents](agent-guidance.md) says how to give the skill
+to an agent that cannot read a server's resources either.
 
 The server sends the controller one `act` at a time, in the order their
 lines arrive, each after every `stop` that arrived before it. A `stop`

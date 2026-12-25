@@ -605,14 +605,8 @@ mod tests {
     use tokio::sync::mpsc;
     use waldo_settings::{Permission, StandingPermissions};
 
-    use super::{Asked, Outcome, PermissionRequest, Permissions, SoFar, Statement, Told};
-    use crate::{
-        guidance::{
-            PERMISSION_ASK_IN_CONVERSATION, PERMISSION_DECLINED, PERMISSION_DISMISSED,
-            PERMISSION_TOOL, SKILL_FILES,
-        },
-        question::{AnsweredCalls, Channel, Form, Made, Question, Questions},
-    };
+    use super::{Asked, Outcome, Permissions, SoFar, Statement, Told};
+    use crate::question::{AnsweredCalls, Channel, Form, Made, Question, Questions};
 
     /// What stands for the person's accounts, as the tool reports it.
     fn accounts(permissions: &Permissions) -> Value {
@@ -810,64 +804,5 @@ mod tests {
         let place = |field: &str| listed.find(&format!(r#""{field}":{{"#)).unwrap();
         assert!(place("exact_words") < place("meaning"), "{schema}");
         assert!(place("meaning") < place("subjects"), "{schema}");
-    }
-
-    /// The JSON objects in a text the server gives a model as it stands, each
-    /// whole: what one holds is no example by itself.
-    fn objects_in(mut text: &str) -> Vec<Value> {
-        let mut found = Vec::new();
-        while let Some(start) = text.find('{') {
-            let mut objects = serde_json::Deserializer::from_str(&text[start..]).into_iter();
-            match objects.next().unwrap() {
-                Ok(object) => found.push(object),
-                Err(error) => panic!("{error}: {}", &text[start..]),
-            }
-            text = &text[start + objects.byte_offset()..];
-        }
-        found
-    }
-
-    /// A span with only one of its braces, or with a field's name wrong, is
-    /// still an example an agent would copy, so any span with a brace at
-    /// either end counts, wherever its lines break. A request of the
-    /// controller's carries a field that no `permission` request has, and the
-    /// protocol crate's tests decode those.
-    #[test]
-    fn every_permission_example_an_agent_is_shown_is_one_the_tool_takes() {
-        let mut shown = 0;
-        for (path, text) in SKILL_FILES {
-            for span in text.split('`') {
-                // A fenced block's text follows its language.
-                let span = span.strip_prefix("json").unwrap_or(span).trim();
-                if !span.starts_with('{') && !span.ends_with('}') {
-                    continue;
-                }
-                let example: Value = serde_json::from_str(span)
-                    .unwrap_or_else(|error| panic!("{path}: {error}: {span}"));
-                if ["type", "source", "observation_id", "include_windows"]
-                    .iter()
-                    .all(|field| example.get(field).is_none())
-                {
-                    shown += 1;
-                    if let Err(error) = serde_json::from_value::<PermissionRequest>(example) {
-                        panic!("{path}: {error}: {span}");
-                    }
-                }
-            }
-        }
-        assert!(shown > 0, "the skill shows no permission request");
-
-        for text in [
-            PERMISSION_TOOL,
-            PERMISSION_ASK_IN_CONVERSATION,
-            PERMISSION_DECLINED,
-            PERMISSION_DISMISSED,
-        ] {
-            for example in objects_in(text) {
-                if let Err(error) = serde_json::from_value::<PermissionRequest>(example.clone()) {
-                    panic!("{error}: {example}");
-                }
-            }
-        }
     }
 }

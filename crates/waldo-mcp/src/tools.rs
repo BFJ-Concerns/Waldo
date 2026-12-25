@@ -152,12 +152,6 @@ mod tests {
         assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
         assert_eq!(tools[1]["annotations"]["readOnlyHint"], false);
         assert_eq!(tools[1]["annotations"]["destructiveHint"], true);
-        assert!(
-            tools[1]["description"]
-                .as_str()
-                .unwrap()
-                .contains("desktop-control skill")
-        );
         assert_eq!(tools[2]["annotations"]["readOnlyHint"], true);
         assert_eq!(tools[3]["annotations"]["readOnlyHint"], false);
         assert_eq!(tools[3]["annotations"]["destructiveHint"], false);

@@ -1,24 +1,20 @@
 //! The driving guidance the server gives the model of a client that has no
-//! Waldo plugin.
+//! Waldo plugin, and what the tools say to every model.
 //!
-//! The guidance is two texts. The server instructions are short enough for
-//! every client to keep, and say what a model must know before its first
-//! tool call. The desktop-control skill carries everything else, and is the
-//! file the plugin ships, embedded here and served as it stands: the server
-//! holds no second copy of anything the skill says.
+//! The server instructions are short enough for every client to keep, and say
+//! what a model must know before its first tool call. The tools' descriptions,
+//! with those in their schemas, say how each is called. The desktop-control
+//! skill says how to work with them, and is the file the plugin ships, embedded
+//! here and served as it stands.
 //!
-//! The skill is its directory, of which `SKILL.md` is the body and, today, the
-//! whole. Each file in it is served as an MCP resource at
-//! `skill://desktop-control/<path>`, its path from the skill's directory,
-//! [`SKILL_URI`] for `SKILL.md` itself. The URIs and the resources' metadata
-//! follow the MCP Skills extension (`io.modelcontextprotocol/skills`), so a
-//! host that loads skills from a server finds a skill where it expects one,
-//! and a host that does not reads ordinary resources. The instructions name
-//! [`SKILL_URI`], which is how a model with no skill of that name learns where
-//! the rest of the guidance is.
+//! The skill is served as an MCP resource at [`SKILL_URI`]. The URI and the
+//! resource's metadata follow the MCP Skills extension
+//! (`io.modelcontextprotocol/skills`), so a host that loads skills from a server
+//! finds one where it expects it, and a host that does not reads an ordinary
+//! resource. The instructions name [`SKILL_URI`], which is how a model with no
+//! skill of that name learns where the rest of the guidance is.
 //!
-//! A text the server gives a model is added here: its words beside the
-//! others, and whatever is derived from a shipped file read from that file.
+//! A text the server gives a model is added here, beside the others.
 
 use serde_json::{Value, json};
 
@@ -147,174 +143,100 @@ const fn char_count(text: &str) -> usize {
     count
 }
 
-/// Every file of the desktop-control skill as the plugin ships it, byte for
-/// byte, by its path from the skill's directory, `SKILL.md` first. A test
-/// checks the table against the directory, so a file added to the skill and
-/// not here fails the build's tests rather than going unserved.
-pub(crate) const SKILL_FILES: &[(&str, &str)] = &[("SKILL.md", SKILL)];
-
-/// The skill's body, `SKILL.md`, as the plugin ships it.
+/// The desktop-control skill, `SKILL.md`, as the plugin ships it, byte for byte.
+/// It is the whole of the skill: a test fails on any other file beside it, which
+/// would go unserved.
 const SKILL: &str = include_str!("../../../plugins/waldo/skills/desktop-control/SKILL.md");
 
-/// The prefix of every URI the skill's files are read from. Its segment is
-/// the skill's `name`, as the Skills extension requires of a skill's URI.
-pub(crate) const SKILL_URI_PREFIX: &str = "skill://desktop-control/";
-
-/// The resource the skill's body is read from.
+/// The resource the skill is read from. Its first segment is the skill's
+/// `name`, as the Skills extension requires of a skill's URI.
 pub(crate) const SKILL_URI: &str = "skill://desktop-control/SKILL.md";
 
 const SKILL_MIME_TYPE: &str = "text/markdown";
 
-/// The `resources/list` entries, one for each of the skill's files, the same
-/// in every revision. The body's name and description are the skill's own,
-/// read from its frontmatter; a reference file is named by its path and
-/// titled by its first heading, and ranked below the body, which says when
-/// each is to be read.
-pub(crate) fn skill_resources() -> Vec<Value> {
-    SKILL_FILES
-        .iter()
-        .map(|&(path, text)| {
-            if path == "SKILL.md" {
-                json!({
-                    "uri": SKILL_URI,
-                    "name": skill_frontmatter("name"),
-                    "title": "Waldo desktop control",
-                    "description": skill_frontmatter("description"),
-                    "mimeType": SKILL_MIME_TYPE,
-                    "size": text.len(),
-                    "annotations": { "audience": ["assistant"], "priority": 1.0 }
-                })
-            } else {
-                json!({
-                    "uri": format!("{SKILL_URI_PREFIX}{path}"),
-                    "name": path,
-                    "title": first_heading(path, text),
-                    "description": "Part of the desktop-control skill, read where `SKILL.md` names it.",
-                    "mimeType": SKILL_MIME_TYPE,
-                    "size": text.len(),
-                    "annotations": { "audience": ["assistant"], "priority": 0.5 }
-                })
-            }
-        })
-        .collect()
+/// The skill's `resources/list` entry, the same in every revision. Its name and
+/// description are the skill's own, read from its frontmatter.
+pub(crate) fn skill_resource() -> Value {
+    json!({
+        "uri": SKILL_URI,
+        "name": skill_frontmatter("name"),
+        "title": "Waldo desktop control",
+        "description": skill_frontmatter("description"),
+        "mimeType": SKILL_MIME_TYPE,
+        "size": SKILL.len(),
+        "annotations": { "audience": ["assistant"], "priority": 1.0 }
+    })
 }
 
-/// The file at `uri` as `resources/read` returns it in `contents`, the same
+/// The resource at `uri` as `resources/read` returns it in `contents`, the same
 /// in every revision. `None` for a URI that names nothing the server serves.
 pub(crate) fn read_resource(uri: &str) -> Option<Value> {
-    let path = uri.strip_prefix(SKILL_URI_PREFIX)?;
-    SKILL_FILES
-        .iter()
-        .find(|&&(served, _)| served == path)
-        .map(|&(_, text)| {
-            json!([{
-                "uri": uri,
-                "mimeType": SKILL_MIME_TYPE,
-                "text": text
-            }])
-        })
-}
-
-/// The text of a reference file's first line, a `# ` heading.
-fn first_heading(path: &str, text: &'static str) -> &'static str {
-    text.lines()
-        .next()
-        .and_then(|line| line.strip_prefix("# "))
-        .unwrap_or_else(|| panic!("the skill's {path} opens with a `# ` heading"))
+    (uri == SKILL_URI).then(|| {
+        json!([{
+            "uri": uri,
+            "mimeType": SKILL_MIME_TYPE,
+            "text": SKILL
+        }])
+    })
 }
 
 /// One field of the skill's YAML frontmatter, which holds each field as
 /// `name: value` on a line of its own.
 fn skill_frontmatter(field: &str) -> &'static str {
+    skill_parts()
+        .0
+        .lines()
+        .find_map(|line| line.strip_prefix(field)?.strip_prefix(": "))
+        .unwrap_or_else(|| panic!("the shipped skill's frontmatter has a one-line `{field}`"))
+}
+
+/// The skill's frontmatter and its body.
+fn skill_parts() -> (&'static str, &'static str) {
     SKILL
         .strip_prefix("---\n")
         .and_then(|rest| rest.split_once("\n---\n"))
-        .and_then(|(frontmatter, _)| {
-            frontmatter
-                .lines()
-                .find_map(|line| line.strip_prefix(field)?.strip_prefix(": "))
-        })
-        .unwrap_or_else(|| panic!("the shipped skill's frontmatter has a one-line `{field}`"))
+        .expect("the shipped skill opens with frontmatter")
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
-    use super::{
-        INSTRUCTIONS_ROOM, SERVER_INSTRUCTIONS, SKILL, SKILL_FILES, SKILL_URI, SKILL_URI_PREFIX,
-        read_resource, skill_resources,
+    use serde::de::DeserializeOwned;
+    use serde_json::Value;
+    use waldo_protocol::{
+        ActRequest, Action, DesktopSelector, ObserveRequest, Predicate, QueryRequest,
+        SourceSelector,
     };
 
-    /// The skill's directory in the repository.
-    fn skill_directory() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/waldo/skills/desktop-control")
-    }
+    use super::{
+        PERMISSION_ASK_IN_CONVERSATION, PERMISSION_DECLINED, PERMISSION_DISMISSED,
+        SERVER_INSTRUCTIONS, SKILL, SKILL_URI, read_resource, skill_parts, skill_resource,
+    };
+    use crate::{permission::PermissionRequest, tools::tools};
 
-    /// Every file under `directory`, by its path from `root`.
-    fn files_under(root: &Path, directory: &Path, found: &mut Vec<String>) {
-        for entry in std::fs::read_dir(directory).expect("the skill's directory is readable") {
-            let path = entry.expect("a directory entry").path();
-            if path.is_dir() {
-                files_under(root, &path, found);
-            } else {
-                found.push(
-                    path.strip_prefix(root)
-                        .expect("under the root")
-                        .to_string_lossy()
-                        .into_owned(),
-                );
-            }
-        }
-    }
+    /// The most of a skill's body that the Antigravity CLI loads, in bytes. It
+    /// drops the rest without telling the agent.
+    const SKILL_BODY_ROOM: usize = 24_000;
 
     #[test]
-    fn server_instructions_fit_the_room_a_client_keeps() {
+    fn the_skill_body_fits_what_every_app_loads() {
+        let bytes = skill_parts().1.len();
         assert!(
-            SERVER_INSTRUCTIONS.chars().count() <= INSTRUCTIONS_ROOM,
-            "the server instructions are {} characters",
-            SERVER_INSTRUCTIONS.chars().count()
+            bytes <= SKILL_BODY_ROOM,
+            "the skill's body is {bytes} bytes"
         );
     }
 
-    /// Each of these is a fact a client with no plugin needs before it has
-    /// read the skill, and the text has little room left, so a cut for room
-    /// must not take one unnoticed.
+    /// It is how a client with no plugin finds the rest of the guidance.
     #[test]
-    fn server_instructions_hold_what_a_model_needs_before_the_skill() {
-        for held in [
-            // Where the rest of the guidance is.
-            "read the MCP resource `skill://desktop-control/SKILL.md` from this server",
-            // A private desktop is started once and named by its identifier.
-            r#"then {"type":"existing","desktop_id":"ID"} with the `desktop_id` returned"#,
-            "`private` again can start another, empty one",
-            "`HOME` there is the desktop's own, deleted with it, without the operator's settings or logins: reach their files by full path; save what must last outside it.",
-            // The live desktop is the exception, and why.
-            "only where yours cannot do the task or the operator wants it there, as input takes over their pointer, focus and clipboard",
-            // What is the operator's to allow, and how a yes is had.
-            "Before first using the live desktop or the operator's accounts, look in the conversation for words of theirs saying you may: report them to `permission` in `said`; nobody is asked.",
-            "No task is such a yes, wherever its work is, nor are words already reported or followed by a no or stop.",
-            "With none, just send the live request: their app asks.",
-            r#"Before a shell launch or `waldo` command there, or using a login, password, profile or browser their task did not hand you, call `permission` with {"needed":["live_desktop"]}, ["accounts"] or both; go on only if `permitted`."#,
-            "Before they are asked, say a yes covers all open there or all their accounts; don't wait.",
-            "If their browser may be running (check from the shell), a launch at its profile opens there and needs `live_desktop`.",
-            "On a no or no answer, leave it alone, don't ask again and end by saying what you could not do.",
-            // A private desktop that ended is replaced by another.
-            "`unknown_desktop` for yours means it ended with all in it: redo lost work in a new `private` one, not the live one.",
-            // An act cut short may have taken effect. What an interruption
-            // does is in the `act` tool's description.
-            "Never repeat on a guess an act cut short that would take effect twice: without evidence, ask the operator.",
-        ] {
-            assert!(SERVER_INSTRUCTIONS.contains(held), "missing: {held}");
-        }
+    fn the_server_instructions_name_the_skill_resource() {
         assert!(SERVER_INSTRUCTIONS.contains(SKILL_URI));
     }
 
     #[test]
-    fn the_skill_resource_is_named_and_described_by_the_shipped_skill() {
-        let resources = skill_resources();
-        let resource = &resources[0];
-        assert_eq!(resource["uri"], SKILL_URI);
+    fn the_skill_resource_is_the_shipped_skill() {
+        let resource = skill_resource();
         // The Skills extension has the URI's last directory be the skill's name.
         assert_eq!(
             SKILL_URI,
@@ -327,56 +249,99 @@ mod tests {
                 .starts_with("Observe and operate graphical applications")
         );
         assert_eq!(resource["size"], SKILL.len());
-    }
-
-    /// A file added to the skill, or one removed from it, fails here until the
-    /// table matches the directory.
-    #[test]
-    fn every_file_of_the_skill_directory_is_served_and_nothing_else() {
-        let root = skill_directory();
-        let mut on_disk = Vec::new();
-        files_under(&root, &root, &mut on_disk);
-        on_disk.sort();
-        let mut served: Vec<String> = SKILL_FILES
-            .iter()
-            .map(|&(path, _)| path.to_owned())
-            .collect();
-        served.sort();
-        assert_eq!(served, on_disk);
-        for &(path, text) in SKILL_FILES {
-            let shipped = std::fs::read_to_string(root.join(path)).expect("a shipped file");
-            assert_eq!(text, shipped, "{path} is served as the plugin ships it");
-        }
-        assert_eq!(SKILL_FILES[0].0, "SKILL.md");
-    }
-
-    #[test]
-    fn each_file_is_listed_and_read_at_its_path_under_the_skill_uri() {
-        let resources = skill_resources();
-        assert_eq!(resources.len(), SKILL_FILES.len());
-        for (resource, &(path, text)) in resources.iter().zip(SKILL_FILES) {
-            let uri = format!("{SKILL_URI_PREFIX}{path}");
-            assert_eq!(resource["uri"], uri);
-            assert_eq!(resource["size"], text.len());
-            let contents = read_resource(&uri).unwrap();
-            assert_eq!(contents[0]["text"], text);
-            assert_eq!(contents[0]["uri"], uri);
-        }
-        assert_eq!(resources[1]["title"], "Accessibility elements");
-    }
-
-    #[test]
-    fn nothing_but_the_skill_files_is_served() {
+        assert_eq!(read_resource(SKILL_URI).unwrap()[0]["text"], SKILL);
         for uri in [
             "skill://desktop-control",
             "skill://desktop-control/",
-            "skill://desktop-control/references",
-            "skill://desktop-control/references/",
             "skill://desktop-control/../Cargo.toml",
             "skill://other/SKILL.md",
             "SKILL.md",
         ] {
             assert!(read_resource(uri).is_none(), "{uri}");
         }
+    }
+
+    /// A file added to the skill would be shipped to an agent with the plugin and
+    /// not served to one without.
+    #[test]
+    fn the_skill_is_one_file() {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../plugins/waldo/skills/desktop-control");
+        let files: Vec<_> = std::fs::read_dir(directory)
+            .expect("the skill's directory is readable")
+            .map(|entry| entry.expect("a directory entry").file_name())
+            .collect();
+        assert_eq!(files, ["SKILL.md"]);
+    }
+
+    /// Every description in the tools' list, with where it is.
+    fn descriptions(place: &str, value: &Value, found: &mut Vec<(String, String)>) {
+        match value {
+            Value::Object(fields) => {
+                for (field, value) in fields {
+                    match value {
+                        Value::String(text) if field == "description" => {
+                            found.push((place.to_owned(), text.clone()));
+                        }
+                        value => descriptions(&format!("{place}.{field}"), value, found),
+                    }
+                }
+            }
+            Value::Array(items) => items
+                .iter()
+                .enumerate()
+                .for_each(|(index, item)| descriptions(&format!("{place}[{index}]"), item, found)),
+            _ => {}
+        }
+    }
+
+    fn is<T: DeserializeOwned>(example: &Value) -> bool {
+        serde_json::from_value::<T>(example.clone()).is_ok()
+    }
+
+    /// An agent copies what it is shown. So each JSON object in a text it reads
+    /// is a whole request of some tool's, or a part of one, and a brace that
+    /// belongs to no such object is an example gone wrong.
+    #[test]
+    fn every_example_an_agent_is_shown_is_one_the_tools_take() {
+        let mut texts: Vec<(String, String)> = [
+            ("the skill", SKILL),
+            ("the instructions", SERVER_INSTRUCTIONS),
+            ("the refusal to ask by", PERMISSION_ASK_IN_CONVERSATION),
+            ("the refusal after a no", PERMISSION_DECLINED),
+            ("the refusal after no answer", PERMISSION_DISMISSED),
+        ]
+        .map(|(place, text)| (place.to_owned(), text.to_owned()))
+        .into();
+        for tool in tools() {
+            descriptions(tool["name"].as_str().unwrap(), &tool, &mut texts);
+        }
+        let mut shown = Vec::new();
+        for (place, text) in &texts {
+            let mut rest = text.as_str();
+            while let Some(brace) = rest.find(['{', '}']) {
+                let mut objects = serde_json::Deserializer::from_str(&rest[brace..]).into_iter();
+                let example: Value = match objects.next() {
+                    Some(Ok(example)) => example,
+                    other => panic!("{place}: {other:?}: {}", &rest[brace..]),
+                };
+                rest = &rest[brace + objects.byte_offset()..];
+                assert!(
+                    is::<QueryRequest>(&example)
+                        || is::<ObserveRequest>(&example)
+                        || is::<ActRequest>(&example)
+                        || is::<PermissionRequest>(&example)
+                        || is::<DesktopSelector>(&example)
+                        || is::<SourceSelector>(&example)
+                        || is::<Action>(&example)
+                        || is::<Predicate>(&example),
+                    "{place}: no tool takes {example}"
+                );
+                shown.push(example);
+            }
+        }
+        // The requests an agent begins with, which it would otherwise guess at.
+        assert!(shown.iter().any(is::<QueryRequest>), "{shown:?}");
+        assert!(shown.iter().any(is::<PermissionRequest>), "{shown:?}");
     }
 }

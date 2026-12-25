@@ -888,8 +888,8 @@ async fn stdio_lost_act_reply_requires_observation_before_replay() {
     let error = &result["structuredContent"]["error"];
     assert_eq!(error["retryable"], false, "{response}");
     let message = error["message"].as_str().unwrap();
-    assert!(message.contains("action may have executed"), "{message}");
-    assert!(message.contains("fresh Observe is required"), "{message}");
+    assert!(message.contains("may have run"), "{message}");
+    assert!(message.contains("Observe before you decide"), "{message}");
 }
 
 #[tokio::test]
@@ -907,7 +907,7 @@ async fn stdio_act_that_never_connected_remains_retryable() {
         response["result"]["structuredContent"]["error"]["retryable"],
         true
     );
-    assert!(!response.to_string().contains("may have executed"));
+    assert!(!response.to_string().contains("may have run"));
 }
 
 struct UnrestoredExecutor;
@@ -3438,7 +3438,7 @@ async fn a_no_or_no_answer_in_the_app_leaves_the_live_desktop_alone() {
     let refused = client.next().await["result"].clone();
     assert!(needs_permission(&refused));
     let message = &refused["structuredContent"]["error"]["message"];
-    assert!(message.as_str().unwrap().contains("answered no"));
+    assert!(message.as_str().unwrap().contains("the answer was no"));
     client.call(4, "observe", observe_live()).await;
     assert!(needs_permission(&client.next().await["result"]));
     client
@@ -3582,7 +3582,12 @@ async fn an_app_that_fails_to_put_the_question_has_the_agent_ask_in_the_conversa
     let refused = client.next().await["result"].clone();
     assert!(needs_permission(&refused));
     let message = &refused["structuredContent"]["error"]["message"];
-    assert!(message.as_str().unwrap().contains("in your conversation"));
+    assert!(
+        message
+            .as_str()
+            .unwrap()
+            .contains("Otherwise ask them yourself")
+    );
 
     client
         .call(3, "permission", told_it_may("live_desktop", "once"))
@@ -3887,7 +3892,7 @@ async fn under_2026_07_28_the_question_comes_as_the_result_and_the_call_made_aga
         .await;
     for (id, action, words) in [
         (3, "cancel", "without an answer"),
-        (4, "decline", "answered no"),
+        (4, "decline", "the answer was no"),
     ] {
         let reply = json!({"live_desktop": {"action": action}});
         let refused = client

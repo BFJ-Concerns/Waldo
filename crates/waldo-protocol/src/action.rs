@@ -216,9 +216,10 @@ pub enum Action {
         keys: Vec<String>,
     },
     /// Enter text at the caret of the focused field, or over its selection. It
-    /// may follow a click, `tab` or `ctrl` `a` in the same act: Waldo waits for
-    /// the program to take that input, and enters nothing if it does not see it
-    /// do so. Text for a window that the act itself opens goes in the next act.
+    /// may follow a click, `tab` or `ctrl` `a` in the same act: in a window that
+    /// lists its elements, Waldo waits for the program to take that input, and
+    /// enters nothing if it cannot tell where the text would go. Text for a
+    /// window that the act itself opens goes in the next act.
     Text {
         text: String,
         route: TextRoutePreference,

@@ -2133,7 +2133,6 @@ class InstallerTests(unittest.TestCase):
                               for path in root.rglob("*") if path.is_file()}
         repository = files(source)
         self.assertIn(Path("desktop-control/SKILL.md"), repository)
-        self.assertTrue(any(path.parts[1] == "references" for path in repository))
         self.assertEqual(files(plugin_home / "skills"), repository)
 
     def test_claude_turn_proof_needs_an_observe_result_with_a_delivered_image(self):
