@@ -284,9 +284,10 @@ async fn a_desktop_whose_compositor_died_is_closed_and_its_owner_given_a_new_one
     };
     assert_eq!(refused.code, ErrorCode::UnknownDesktop);
     assert!(refused.retryable);
-    assert_eq!(
-        refused.message,
-        format!("your private desktop {first} has ended")
+    assert!(
+        refused.message.contains(&first.to_string()) && refused.message.contains("stopped running"),
+        "{}",
+        refused.message
     );
 
     // Allow for the sweep's 30-second cadence plus time to end the lease

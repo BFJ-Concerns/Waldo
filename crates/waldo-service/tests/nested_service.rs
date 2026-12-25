@@ -1505,6 +1505,90 @@ async fn text_entry_finds_the_focus_input_gave_without_observing_it() {
     assert_eq!(recorded()["a"], "alpha");
 }
 
+/// Text longer than an observation reads whole, and than the compositor's
+/// connection takes at once: pasted over all a field holds and into the middle
+/// of a field already too long to read whole, and typed.
+#[tokio::test]
+#[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
+async fn long_text_goes_in_whole_and_its_receipt_says_so() {
+    let root = TestDirectory::new("wdlong");
+    let ambient =
+        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+    let socket = root.0.join("controller.sock");
+    let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
+    let mut client = connect_daemon(&socket, "long-text").await;
+    let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
+    let record = root.0.join("text-entry.json");
+    let _app = launch_text_entry(&ambient, &record);
+    let (mut frame, ..) = observe_field_b(&mut client, &desktop, None, None).await;
+
+    let numbered = |line: &str, count: usize| -> String {
+        (0..count)
+            .map(|number| format!("{line} {number:04}. "))
+            .collect()
+    };
+    let typed = numbered("typed", 340);
+    let pasted = numbered("naïve – pasté", 50);
+    let longest = numbered("naïve – pasté", 1000);
+    let within = numbered("within", 50);
+    assert!(typed.len() > 4000 && longest.chars().count() >= 20_000);
+    let enter = |text: &str, route| Action::Text {
+        text: text.into(),
+        route,
+    };
+    let chord = |keys: &[&str]| Action::KeyChord {
+        keys: keys.iter().map(|&key| key.into()).collect(),
+    };
+
+    // Field A has the focus as the window opens. GTK takes many seconds over
+    // each key in an entry of thousands of characters, so the paste that
+    // moves the caret first comes while the field is shorter.
+    let steps = [
+        (
+            vec![
+                chord(&["ctrl", "a"]),
+                enter(&pasted, waldo_protocol::TextRoutePreference::ClipboardPaste),
+            ],
+            pasted.clone(),
+        ),
+        (
+            vec![
+                chord(&["Home"]),
+                chord(&["Right"]),
+                enter(&within, waldo_protocol::TextRoutePreference::ClipboardPaste),
+            ],
+            format!("n{within}{}", &pasted[1..]),
+        ),
+        (
+            vec![
+                chord(&["ctrl", "a"]),
+                enter(&typed, waldo_protocol::TextRoutePreference::VirtualKeyboard),
+            ],
+            typed.clone(),
+        ),
+        (
+            vec![
+                chord(&["ctrl", "a"]),
+                enter(
+                    &longest,
+                    waldo_protocol::TextRoutePreference::ClipboardPaste,
+                ),
+            ],
+            longest.clone(),
+        ),
+    ];
+    for (actions, expected) in steps {
+        let count = actions.len();
+        let result = send_act(&mut client, &frame, actions).await;
+        assert_executed(&result, count);
+        eventually("the field to hold the whole text", || {
+            (recorded_fields(&record)["a"] == expected.as_str()).then_some(())
+        })
+        .await;
+        frame = observe_elements(&mut client, &desktop, None).await;
+    }
+}
+
 /// Keeps a process stopped with SIGSTOP, as a hung application is, and
 /// lets it go on when dropped.
 struct Stopped(nix::unistd::Pid);

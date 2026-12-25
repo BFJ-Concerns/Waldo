@@ -34,6 +34,13 @@ use xkbcommon::xkb;
 /// its own, larger limit.
 const MAX_TEXT_CHARACTERS: usize = 65_536;
 
+/// How many key and modifier events are sent before the compositor is waited
+/// for. The Wayland client drops the connection where a request finds both
+/// the socket and its own 4096-byte buffer full, so a burst, at 24 bytes an
+/// event at most, has to leave that buffer room for the releases a Stop
+/// sends. It is also all that a Stop finds still on its way.
+const BURST: usize = 128;
+
 fn require_typeable_length(text: &str) -> Result<(), ProtocolError> {
     let length = text.chars().count();
     if length > MAX_TEXT_CHARACTERS {
@@ -134,6 +141,9 @@ pub struct VirtualKeyboardExecutor {
     endpoints: DesktopEndpoints,
     active_layout: ActiveLayoutSource,
     state: Mutex<Option<KeyboardState>>,
+    /// What a device given up partway through the lease may have left held,
+    /// kept for the end of the lease to report.
+    left_held: Mutex<Option<String>>,
 }
 
 impl VirtualKeyboardExecutor {
@@ -149,6 +159,7 @@ impl VirtualKeyboardExecutor {
             endpoints,
             active_layout,
             state: Mutex::new(Some(state)),
+            left_held: Mutex::new(None),
         })
     }
 
@@ -174,10 +185,18 @@ impl VirtualKeyboardExecutor {
             &result,
             Err(ActionExecutionFailure::Indeterminate { error, .. })
                 if error.code != ErrorCode::Cancelled
-        ) {
-            guard.take();
+        ) && let Some(state) = guard.take()
+            && let Some(left) = state.let_go()
+        {
+            self.left_held().get_or_insert(left);
         }
         result
+    }
+
+    fn left_held(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.left_held
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -258,19 +277,10 @@ impl ActionExecutor for VirtualKeyboardExecutor {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut state = guard.take()?;
-        let released = if state.queue_release() {
-            state.device.confirm()
-        } else {
-            Ok(())
-        };
-        drop(state);
-        released.err().map(|error| {
-            format!(
-                "virtual-keyboard release did not complete, so keys may still be held: {}",
-                error.message
-            )
-        })
+        let now = guard.take().and_then(KeyboardState::let_go);
+        // A device that failed earlier in the lease left what it held to no
+        // later release, whatever its replacement confirms.
+        self.left_held().take().or(now)
     }
 }
 
@@ -284,6 +294,10 @@ struct KeyboardState {
     /// is refused with this until a usable keymap arrives.
     stale: Option<ProtocolError>,
     pending_upload: Option<CompiledKeymap>,
+    /// Whether keys were sent that the compositor has not been seen to have
+    /// read. Their releases can be among them, so a keyboard whose model
+    /// holds nothing may still have one down.
+    unconfirmed: bool,
 }
 
 impl KeyboardState {
@@ -339,6 +353,7 @@ impl KeyboardState {
             model,
             stale: None,
             pending_upload: None,
+            unconfirmed: false,
         })
     }
 
@@ -411,29 +426,49 @@ impl KeyboardState {
         cancellation: &ExecutionToken,
         mut emit: impl FnMut(&Self, KeyboardTransition),
     ) -> Result<(), ActionExecutionFailure> {
-        if let Err(sent) =
-            emit_until_cancelled(transitions, cancellation, |event| emit(self, event))
-        {
-            if sent == 0 {
-                return Err(ActionExecutionFailure::not_executed(cancelled()));
+        let mut sent = 0;
+        let mut bursts = transitions.chunks(BURST).peekable();
+        let stopped = || cancellation.is_cancelled();
+        let outcome = loop {
+            let Some(burst) = bursts.next() else {
+                break self.device.settle(&stopped);
+            };
+            let queued = emit_until_cancelled(burst, cancellation, |event| emit(self, event));
+            sent += queued.err().unwrap_or(burst.len());
+            self.unconfirmed |= sent > 0;
+            if queued.is_err() {
+                break Ok(false);
             }
-            // The Wayland backend can flush as its buffer fills. Treat the
-            // queued prefix as possibly delivered and record it for
-            // the lease's explicit release.
+            if bursts.peek().is_some() {
+                match self.device.catch_up(&stopped) {
+                    Ok(true) => {}
+                    ended => break ended,
+                }
+            }
+        };
+        if sent == 0 && matches!(outcome, Ok(false)) {
+            return Err(ActionExecutionFailure::not_executed(cancelled()));
+        }
+        if sent == transitions.len() {
+            self.model = model;
+        } else {
+            // The queued prefix may have been delivered, so it is recorded
+            // for the release that follows.
             for &transition in &transitions[..sent] {
                 self.model.record_emitted(transition);
             }
-            return Err(ActionExecutionFailure::indeterminate(
-                ActionRoute::VirtualKeyboard,
-                ProtocolError::cancelled(
-                    "the action batch was cancelled during virtual-keyboard dispatch",
-                ),
-            ));
         }
-        self.model = model;
-        self.device.settle().map_err(|error| {
-            ActionExecutionFailure::indeterminate(ActionRoute::VirtualKeyboard, error)
-        })
+        let error = match outcome {
+            Ok(true) => return Ok(()),
+            Ok(false) => ProtocolError::cancelled(
+                "the action batch was cancelled during virtual-keyboard dispatch",
+            ),
+            Err(error) => error,
+        };
+        Err(ActionExecutionFailure::indeterminate(
+            ActionRoute::VirtualKeyboard,
+            error,
+        ))
     }
 
     /// Resolves an action's keys on `table`, the active layout's, looking
@@ -538,13 +573,27 @@ impl KeyboardState {
     /// complete: the compositor may still hold what was released.
     fn release_held(&mut self) -> Result<(), ProtocolError> {
         self.queue_release();
-        self.device.settle()
+        self.device.flush_release()
     }
 
-    /// Queues what [`Self::release_held`] sends; whether there was anything
-    /// to release.
-    fn queue_release(&mut self) -> bool {
-        let mut queued = false;
+    /// Lets go of the keyboard: releases what it holds and waits for the
+    /// compositor to have read that and every key sent before it. Returns
+    /// why a key may still be down where it was not seen to.
+    fn let_go(mut self) -> Option<String> {
+        self.queue_release();
+        if !self.unconfirmed {
+            return None;
+        }
+        self.device.confirm().err().map(|error| {
+            format!(
+                "virtual-keyboard release did not complete, so keys may still be held: {}",
+                error.message
+            )
+        })
+    }
+
+    /// Queues the releases [`Self::release_held`] and [`Self::let_go`] send.
+    fn queue_release(&mut self) {
         for keycode in self.model.held_keys() {
             let transitions = self
                 .model
@@ -559,13 +608,12 @@ impl KeyboardState {
             for transition in transitions {
                 self.emit(transition);
             }
-            queued = true;
+            self.unconfirmed = true;
         }
         if let Some(transition) = self.model.clear_modifier_state() {
             self.emit(transition);
-            queued = true;
+            self.unconfirmed = true;
         }
-        queued
     }
 }
 
@@ -1294,6 +1342,141 @@ mod recorded_dispatch_tests {
         keyboard.stop_answering();
         assert_eq!(keyboard.executor().release_all(), None);
         assert!(keyboard.finish().is_empty());
+    }
+
+    fn typed(text: &str) -> Action {
+        Action::Text {
+            text: text.into(),
+            route: TextRoutePreference::VirtualKeyboard,
+        }
+    }
+
+    /// Runs `after` once the keyboard has queued `count` key events.
+    fn once_queued(keyboard: &ScriptedKeyboard, count: usize, after: impl Fn() + Send + 'static) {
+        let queued = AtomicU32::new(0);
+        keyboard
+            .executor()
+            .with_state(|state| {
+                state.device.on_key = Some(Box::new(move |_, _| {
+                    if queued.fetch_add(1, Ordering::Relaxed) as usize + 1 == count {
+                        after();
+                    }
+                }));
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn long_text_waits_for_a_compositor_that_falls_behind_and_arrives_whole() {
+        let keyboard = ScriptedKeyboard::start("us");
+        let (a, b) = (keyboard.keycode("a"), keyboard.keycode("b"));
+        let text = "ab".repeat(10_000);
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let stop = token(&mut controller);
+        keyboard.set_reading(false);
+        std::thread::scope(|scope| {
+            let executor = keyboard.executor();
+            let (stop, text) = (&stop, typed(&text));
+            let typing = scope.spawn(move || executor.execute(&text, stop));
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!typing.is_finished(), "the keyboard outran the compositor");
+            keyboard.set_reading(true);
+            typing.join().unwrap().unwrap();
+        });
+        let expected = [(a, true), (a, false), (b, true), (b, false)];
+        let sent = keys(&keyboard.checkpoint());
+        assert_eq!(sent.len(), 40_000);
+        assert!(sent.chunks(4).all(|pair| pair == expected));
+    }
+
+    #[test]
+    fn a_stop_ends_the_wait_for_a_compositor_that_has_fallen_behind() {
+        let keyboard = ScriptedKeyboard::start("us");
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let stop = token(&mut controller);
+        keyboard.set_reading(false);
+        std::thread::scope(|scope| {
+            let executor = keyboard.executor();
+            let (stop, text) = (&stop, typed(&"a".repeat(5_000)));
+            let typing = scope.spawn(move || executor.execute(&text, stop));
+            std::thread::sleep(Duration::from_millis(100));
+            let stopped = std::time::Instant::now();
+            stop.cancel();
+            let interrupted = typing.join().unwrap().unwrap_err();
+            assert!(
+                stopped.elapsed() < Duration::from_secs(5),
+                "the Stop waited {:?} for the compositor",
+                stopped.elapsed()
+            );
+            assert!(
+                matches!(
+                    &interrupted,
+                    ActionExecutionFailure::Indeterminate { error, .. }
+                        if error.code == ErrorCode::Cancelled && !error.retryable
+                ),
+                "{interrupted:?}"
+            );
+        });
+        keyboard.set_reading(true);
+        assert_eq!(keyboard.executor().release_all(), None);
+        let sent = keys(&keyboard.finish());
+        assert!(!sent.is_empty() && sent.len() <= super::BURST, "{sent:?}");
+        assert!(!sent.last().unwrap().1, "the last key was left down");
+    }
+
+    #[test]
+    fn a_compositor_that_takes_no_more_keys_fails_the_text_and_the_lease_end_says_so() {
+        let keyboard = ScriptedKeyboard::start("us");
+        let executor = keyboard.executor();
+        executor
+            .with_state(|state| {
+                state.device.catch_up_timeout = Duration::from_millis(50);
+                Ok(())
+            })
+            .unwrap();
+        let mut controller = Controller::new(Duration::from_secs(30));
+        keyboard.stop_answering();
+        let failure = executor
+            .execute(&typed(&"a".repeat(1_000)), &token(&mut controller))
+            .unwrap_err();
+        let ActionExecutionFailure::Indeterminate { error, .. } = failure else {
+            panic!("part of the text was sent: {failure:?}");
+        };
+        assert_eq!(error.code, ErrorCode::BackendFailure);
+        assert!(!error.retryable, "a retry would enter the start twice");
+        assert!(error.message.contains("may have arrived"), "{error:?}");
+        // The device was given up with the failure, and what it may have left
+        // down is still told at the end of the lease, once.
+        let limitation = executor.release_all().expect("the lost release is told");
+        assert!(
+            limitation.contains("keys may still be held"),
+            "{limitation}"
+        );
+        assert_eq!(executor.release_all(), None);
+    }
+
+    #[test]
+    fn a_stop_just_after_the_last_release_is_queued_still_waits_for_it_to_be_read() {
+        for answers in [true, false] {
+            let keyboard = ScriptedKeyboard::start("us");
+            let a = keyboard.keycode("a");
+            let mut controller = Controller::new(Duration::from_secs(30));
+            let stop = token(&mut controller);
+            once_queued(&keyboard, 2, {
+                let stop = stop.clone();
+                move || stop.cancel()
+            });
+            if !answers {
+                keyboard.stop_answering();
+            }
+            let executor = keyboard.executor();
+            executor.execute(&typed("a"), &stop).unwrap_err();
+            let limitation = executor.release_all();
+            assert_eq!(limitation.is_some(), !answers, "{limitation:?}");
+            drop(executor);
+            assert_eq!(keys(&keyboard.finish()), [(a, true), (a, false)]);
+        }
     }
 
     #[test]

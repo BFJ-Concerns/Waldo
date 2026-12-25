@@ -4714,6 +4714,33 @@ async fn the_next_driver_is_told_once_what_an_expired_lease_left() {
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }
 
+/// Waits for the live desktop's lease to end with its driver's connection.
+async fn until_undriven(client: &mut ControllerClient) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let queried = client
+                .request(&ClientMessage::Query {
+                    request_id: RequestId::new(10),
+                    request: QueryRequest {
+                        include_windows: false,
+                        desktop: Some(DesktopSelector::Live {}),
+                    },
+                })
+                .await
+                .unwrap();
+            let ServerMessage::Queried { result, .. } = queried else {
+                panic!("controller did not return lease state: {queried:?}")
+            };
+            if result.driving_session.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the first driver's lease did not end with its connection");
+}
+
 #[tokio::test]
 async fn a_refused_act_leaves_a_disconnected_drivers_report_for_the_next() {
     let path = test_socket();
@@ -4740,29 +4767,7 @@ async fn a_refused_act_leaves_a_disconnected_drivers_report_for_the_next() {
         .await
         .unwrap();
     drop(first);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let queried = second
-                .request(&ClientMessage::Query {
-                    request_id: RequestId::new(10),
-                    request: QueryRequest {
-                        include_windows: false,
-                        desktop: Some(DesktopSelector::Live {}),
-                    },
-                })
-                .await
-                .unwrap();
-            let ServerMessage::Queried { result, .. } = queried else {
-                panic!("controller did not return lease state: {queried:?}")
-            };
-            if result.driving_session.is_none() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the first driver's lease did not end with its connection");
+    until_undriven(&mut second).await;
 
     // A position off the observed output is refused before anything runs.
     let refused = observe_and_act(
@@ -4787,6 +4792,182 @@ async fn a_refused_act_leaves_a_disconnected_drivers_report_for_the_next() {
         previous_lease_limitation(observe_and_act(&mut second, Vec::new()).await),
         None
     );
+
+    drop(second);
+    shutdown_tx.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// Loses the clipboard at the first lease's end, and acts until cancelled.
+struct ActsUntilCancelled {
+    started: mpsc::Sender<()>,
+    failed: FirstCleanupFails,
+}
+
+impl ActionExecutor for ActsUntilCancelled {
+    fn execute(
+        &self,
+        action: &Action,
+        cancellation: &ExecutionToken,
+    ) -> Result<ActionExecution, ActionExecutionFailure> {
+        self.started.send(()).unwrap();
+        while !cancellation.is_cancelled() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.failed.execute(action, cancellation)
+    }
+
+    fn release_all(&self) -> Option<String> {
+        self.failed.release_all()
+    }
+}
+
+#[tokio::test]
+async fn a_report_whose_act_was_answered_to_nobody_waits_for_the_next_driver() {
+    let path = test_socket();
+    let (started_tx, started_rx) = mpsc::channel();
+    let service = ControllerService::bind_with_all_backends(
+        &path,
+        Duration::from_secs(30),
+        Arc::new(FixedInspector),
+        Arc::new(FixedCapturer),
+        Arc::new(ActsUntilCancelled {
+            started: started_tx,
+            failed: FirstCleanupFails::default(),
+        }),
+    )
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(service.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
+    let connect = |name: &str| ControllerClient::connect(&path, ClientId::new(name).unwrap());
+    let mut first = connect("first-driver").await.unwrap();
+    let mut second = connect("second-driver").await.unwrap();
+    let mut third = connect("third-driver").await.unwrap();
+    observe_and_act(&mut first, Vec::new()).await;
+    drop(first);
+    until_undriven(&mut third).await;
+
+    // Its batch takes the first driver's report, and it goes before it is
+    // answered.
+    let acting = tokio::spawn(async move {
+        let chord = Action::KeyChord {
+            keys: vec!["Return".into()],
+        };
+        observe_and_act(&mut second, vec![chord]).await
+    });
+    tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(30)))
+        .await
+        .unwrap()
+        .unwrap();
+    acting.abort();
+    assert!(acting.await.unwrap_err().is_cancelled());
+    until_undriven(&mut third).await;
+    assert_eq!(
+        previous_lease_limitation(observe_and_act(&mut third, Vec::new()).await).as_deref(),
+        Some(LAPSE_REPORT)
+    );
+
+    drop(third);
+    shutdown_tx.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// Loses the clipboard at the first lease's end, once it may finish.
+struct SlowCleanupFails {
+    begun: mpsc::Sender<()>,
+    finish: Mutex<mpsc::Receiver<()>>,
+    failed: FirstCleanupFails,
+}
+
+impl ActionExecutor for SlowCleanupFails {
+    fn execute(
+        &self,
+        action: &Action,
+        cancellation: &ExecutionToken,
+    ) -> Result<ActionExecution, ActionExecutionFailure> {
+        self.failed.execute(action, cancellation)
+    }
+
+    fn release_all(&self) -> Option<String> {
+        let limitation = self.failed.release_all();
+        if limitation.is_some() {
+            self.begun.send(()).unwrap();
+            self.finish
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap();
+        }
+        limitation
+    }
+}
+
+// The clean-up holds the thread it runs on.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_stop_left_is_told_to_the_next_driver_where_its_client_has_gone() {
+    let path = test_socket();
+    let (begun_tx, begun_rx) = mpsc::channel();
+    let (finish_tx, finish_rx) = mpsc::channel();
+    let service = ControllerService::bind_with_all_backends(
+        &path,
+        Duration::from_secs(30),
+        Arc::new(FixedInspector),
+        Arc::new(FixedCapturer),
+        Arc::new(SlowCleanupFails {
+            begun: begun_tx,
+            finish: Mutex::new(finish_rx),
+            failed: FirstCleanupFails::default(),
+        }),
+    )
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(service.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
+    let mut first = ControllerClient::connect(&path, ClientId::new("first-driver").unwrap())
+        .await
+        .unwrap();
+    let mut second = ControllerClient::connect(&path, ClientId::new("second-driver").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        previous_lease_limitation(observe_and_act(&mut first, Vec::new()).await),
+        None
+    );
+
+    let stopping = tokio::spawn(async move {
+        first
+            .request(&ClientMessage::Stop {
+                request_id: RequestId::new(30),
+                request: StopRequest::default(),
+            })
+            .await
+    });
+    tokio::task::spawn_blocking(move || begun_rx.recv_timeout(Duration::from_secs(30)))
+        .await
+        .unwrap()
+        .unwrap();
+    stopping.abort();
+    assert!(stopping.await.unwrap_err().is_cancelled());
+    finish_tx.send(()).unwrap();
+
+    // Its Act is refused while the Stop still ends the first lease.
+    let told = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let acted = observe_and_act(&mut second, Vec::new()).await;
+            if matches!(acted, ServerMessage::Acted { .. }) {
+                break previous_lease_limitation(acted);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(told.as_deref(), Some(LAPSE_REPORT));
 
     drop(second);
     shutdown_tx.send(()).unwrap();

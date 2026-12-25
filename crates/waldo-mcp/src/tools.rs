@@ -3,7 +3,11 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use waldo_protocol::{ActRequest, ObserveRequest, QueryRequest, StopRequest};
 
-use crate::{guidance::PERMISSION_TOOL, jsonrpc::RpcFailure, permission::PermissionRequest};
+use crate::{
+    guidance::{ACT_TOOL, PERMISSION_TOOL},
+    jsonrpc::RpcFailure,
+    permission::PermissionRequest,
+};
 
 /// A `tools/call` request's tool name and arguments.
 #[derive(Debug)]
@@ -95,13 +99,7 @@ pub(crate) fn tools() -> Vec<Value> {
             true,
             false,
         ),
-        tool::<ActRequest>(
-            "act",
-            "Act on desktop",
-            "Execute one ordered desktop action batch grounded in a cited observation, on the desktop that observation was taken on, and return receipts plus the resulting screenshot. The desktop-control skill documents each action variant's exact shape with examples.",
-            false,
-            true,
-        ),
+        tool::<ActRequest>("act", "Act on desktop", ACT_TOOL, false, true),
         tool::<QueryRequest>(
             "query",
             "Query desktop state",

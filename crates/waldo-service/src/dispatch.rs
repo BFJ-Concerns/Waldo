@@ -6,21 +6,38 @@ use waldo_protocol::{
 };
 
 use crate::{
-    act::act,
+    act::{LAPSED_LEASE_LEFT, act},
+    desktop::DesktopEnd,
     observe::{observe, validate_observe_shape},
     server::{ServiceState, enable_capture_capability},
 };
 
+/// A request's answer, as it is to be written.
+pub(crate) struct Reply {
+    pub message: ServerMessage,
+    /// What the message says a clean-up left undone on each desktop, for telling
+    /// it elsewhere where the message cannot be written.
+    pub unrestored: Vec<(DesktopId, String)>,
+}
+
+impl From<ServerMessage> for Reply {
+    fn from(message: ServerMessage) -> Self {
+        Self {
+            message,
+            unrestored: Vec::new(),
+        }
+    }
+}
+
 /// Serves one request. `peer_process` is the kernel-reported process of the
 /// connection's client, which a launch records as the launched program.
-pub(crate) async fn dispatch(
+pub(crate) async fn answer(
     message: ClientMessage,
     state: &ServiceState,
     connection_id: ConnectionId,
     peer_process: u32,
     act_ready: Option<tokio::sync::oneshot::Sender<()>>,
-) -> ServerMessage {
-    let request_id = message.request_id();
+) -> Reply {
     if !matches!(message, ClientMessage::ListDesktops { .. }) {
         {
             let mut controller = state.controller.lock().await;
@@ -30,6 +47,56 @@ pub(crate) async fn dispatch(
         }
         state.cleanup_expired_lease().await;
     }
+    if let ClientMessage::Stop { request_id, .. } = message {
+        return stop(request_id, state, connection_id).await;
+    }
+    let act_desktop = match &message {
+        ClientMessage::Act { request, .. } => state
+            .controller
+            .lock()
+            .await
+            .observation_desktop(connection_id, request.observation_id),
+        _ => None,
+    };
+    let message = dispatch(message, state, connection_id, peer_process, act_ready).await;
+    let unrestored = match &message {
+        // An earlier lease's, which this reply was the only one to carry.
+        ServerMessage::Acted { result, .. } => act_desktop.zip(
+            result
+                .previous_lease_limitation
+                .as_deref()
+                .and_then(|told| told.strip_prefix(LAPSED_LEASE_LEFT))
+                .map(str::to_owned),
+        ),
+        ServerMessage::HandedOver { result, .. } => {
+            let states = state.controller.lock().await.desktop_states();
+            states
+                .iter()
+                .find(|desktop| desktop.driving_session == Some(result.driving_session))
+                .map(|desktop| desktop.id)
+                .zip(result.cleanup_limitation.clone())
+        }
+        ServerMessage::DesktopEnded { result, .. } => result
+            .cleanup_limitation
+            .clone()
+            .map(|limitation| (result.desktop_id, limitation)),
+        _ => None,
+    };
+    Reply {
+        unrestored: unrestored.into_iter().collect(),
+        ..Reply::from(message)
+    }
+}
+
+/// Serves any request but a Stop, which [`answer`] serves itself.
+async fn dispatch(
+    message: ClientMessage,
+    state: &ServiceState,
+    connection_id: ConnectionId,
+    peer_process: u32,
+    act_ready: Option<tokio::sync::oneshot::Sender<()>>,
+) -> ServerMessage {
+    let request_id = message.request_id();
     match message {
         ClientMessage::Hello { .. } => ServerMessage::Error {
             request_id: Some(request_id),
@@ -39,14 +106,30 @@ pub(crate) async fn dispatch(
             if let Err(error) = validate_observe_shape(&request) {
                 return error_response(request_id, error);
             }
-            let desktop = match state.select_desktop(request.desktop, connection_id).await {
+            let asked = request.desktop;
+            let desktop = match state.select_desktop(asked, connection_id).await {
                 Ok(desktop) => desktop,
                 Err(error) => return error_response(request_id, error),
             };
-            observe(request_id, request, state, &desktop, connection_id).await
+            let answer = observe(request_id, request, state, &desktop, connection_id).await;
+            state.desktops.tell_of_end(desktop.id, asked, answer)
         }
         ClientMessage::Act { request, .. } => {
-            act(request_id, request, state, connection_id, act_ready).await
+            let desktop = state
+                .controller
+                .lock()
+                .await
+                .observation_desktop(connection_id, request.observation_id);
+            let answer = act(request_id, request, state, connection_id, act_ready).await;
+            match desktop {
+                // Its observation names the desktop: no other can serve it.
+                Some(desktop_id) => state.desktops.tell_of_end(
+                    desktop_id,
+                    Some(DesktopSelector::Existing { desktop_id }),
+                    answer,
+                ),
+                None => answer,
+            }
         }
         ClientMessage::Query { request, .. } => {
             let desktop = match state.select_desktop(request.desktop, connection_id).await {
@@ -55,6 +138,13 @@ pub(crate) async fn dispatch(
             };
             let inspector = std::sync::Arc::clone(&desktop.inspector);
             let live = desktop.id == state.desktops.live().id;
+            let failed = |message| {
+                state.desktops.tell_of_end(
+                    desktop.id,
+                    request.desktop,
+                    inspection_error(request_id, message),
+                )
+            };
             let mut snapshot = match tokio::task::spawn_blocking(move || {
                 if live {
                     inspector.inspect_for_query(request.include_windows)
@@ -65,8 +155,8 @@ pub(crate) async fn dispatch(
             .await
             {
                 Ok(Ok(snapshot)) => snapshot,
-                Ok(Err(error)) => return inspection_error(request_id, error.to_string()),
-                Err(error) => return inspection_error(request_id, error.to_string()),
+                Ok(Err(error)) => return failed(error.to_string()),
+                Err(error) => return failed(error.to_string()),
             };
             enable_capture_capability(&mut snapshot.capabilities, desktop.capturer.as_ref());
             crate::server::enable_action_capabilities(
@@ -100,7 +190,7 @@ pub(crate) async fn dispatch(
                 }),
             }
         }
-        ClientMessage::Stop { .. } => stop(request_id, state, connection_id).await,
+        ClientMessage::Stop { .. } => unreachable!("a Stop is served by itself"),
         ClientMessage::Handover { request, .. } => {
             let desktop = match request.desktop {
                 Some(selector) => state.select_desktop(Some(selector), connection_id).await,
@@ -189,7 +279,10 @@ pub(crate) async fn dispatch(
             }
         }
         ClientMessage::EndDesktop { request, .. } => {
-            match state.end_private_desktop(request.desktop_id).await {
+            match state
+                .end_private_desktop(request.desktop_id, DesktopEnd::Requested)
+                .await
+            {
                 Ok(cleanup_limitation) => ServerMessage::DesktopEnded {
                     request_id,
                     result: EndDesktopResult {
@@ -270,11 +363,7 @@ fn inspection_error(request_id: RequestId, message: String) -> ServerMessage {
     }
 }
 
-async fn stop(
-    request_id: RequestId,
-    state: &ServiceState,
-    connection_id: ConnectionId,
-) -> ServerMessage {
+async fn stop(request_id: RequestId, state: &ServiceState, connection_id: ConnectionId) -> Reply {
     // Stop ends the caller's driving on every desktop it drives and reaches
     // no other: the controller grants cleanup for the caller's own leases,
     // and a caller that holds none is granted none, so its Stop succeeds
@@ -283,7 +372,7 @@ async fn stop(
     // every lease it names has ended.
     let endings = match state.controller.lock().await.begin_stop(connection_id) {
         Ok(endings) => endings,
-        Err(error) => return lease_error(request_id, error),
+        Err(error) => return lease_error(request_id, error).into(),
     };
     let released_sessions = endings
         .iter()
@@ -292,16 +381,27 @@ async fn stop(
             driving_session: ending.session(),
         })
         .collect();
-    let mut limitations = Vec::new();
+    let mut unrestored = Vec::new();
     for ending in endings {
-        limitations.extend(state.end_lease(ending).await);
+        let desktop = ending.desktop();
+        if let Some(limitation) = state.end_lease(ending).await {
+            unrestored.push((desktop, limitation));
+        }
     }
-    ServerMessage::Stopped {
+    let limitations: Vec<&str> = unrestored
+        .iter()
+        .map(|(_, limitation)| limitation.as_str())
+        .collect();
+    let message = ServerMessage::Stopped {
         request_id,
         result: StopResult {
             released_sessions,
             cleanup_limitation: (!limitations.is_empty()).then(|| limitations.join("; ")),
         },
+    };
+    Reply {
+        unrestored,
+        ..Reply::from(message)
     }
 }
 

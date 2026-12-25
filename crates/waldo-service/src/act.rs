@@ -23,6 +23,9 @@ use crate::{
     verification::{VerificationPlan, failed_verification, validate_predicate_shape},
 };
 
+/// What a result says ahead of what an earlier lease left undone.
+pub(crate) const LAPSED_LEASE_LEFT: &str = "an earlier driving lease on this desktop lapsed or lost its connection, and its clean-up left something unrestored: ";
+
 pub(crate) async fn act(
     request_id: RequestId,
     request: ActRequest,
@@ -278,11 +281,7 @@ pub(crate) async fn act(
         .lock()
         .await
         .take_lapse_report(desktop.id)
-        .map(|left| {
-            format!(
-                "an earlier driving lease on this desktop lapsed or lost its connection, and its clean-up left something unrestored: {left}"
-            )
-        });
+        .map(|left| format!("{LAPSED_LEASE_LEFT}{left}"));
     // Stop can mark this token until the controller removes the active batch.
     // Finish only after all backend calls have returned, then read its final state.
     state.finish_execution(connection_id).await;
