@@ -934,10 +934,12 @@ impl FocusMoves {
     }
 }
 
-// These non-printing keys cannot be produced by the text action.
+// These non-printing keys cannot be produced by the text action. They come
+// after it, as Waldo sends no text behind a key that shows nothing.
 const JOURNEY_KEY: &str = "F6";
 const JOURNEY_CHORD_KEY: &str = "F7";
 
+/// The explicit keys are the last that reach the entry, behind the text.
 fn explicit_keys_seen(events: &[FixtureEvent]) -> Result<bool, Box<dyn std::error::Error>> {
     let digest = |key: &str| crate::digest::sha256_bytes(key.as_bytes());
     let key = digest(JOURNEY_KEY)?;
@@ -965,11 +967,11 @@ fn explicit_keys_seen(events: &[FixtureEvent]) -> Result<bool, Box<dyn std::erro
         ),
         ("key_released", &control, None),
     ];
-    let mut keys = events.iter().filter(|event| {
+    let mut keys = events.iter().rev().filter(|event| {
         event.control == "text-entry"
             && matches!(event.kind.as_str(), "key_pressed" | "key_released")
     });
-    Ok(expected.into_iter().all(|(kind, digests, modifier)| {
+    Ok(expected.into_iter().rev().all(|(kind, digests, modifier)| {
         keys.next().is_some_and(|event| {
             event.kind == kind
                 && event
@@ -1080,10 +1082,10 @@ fn run_fixture_checks(
             {"type": "pointer_path", "points": [point(targets.drag_to), point(targets.centre)], "duration_ms": 120},
             {"type": "scroll", "delta": {"x": 5.0, "y": 7.0}},
             {"type": "pointer_click", "position": point(targets.entry), "button": "primary", "count": 1},
+            {"type": "text", "text": marker, "route": "virtual_keyboard"},
             {"type": "key", "key": JOURNEY_KEY, "state": "pressed"},
             {"type": "key", "key": JOURNEY_KEY, "state": "released"},
-            {"type": "key_chord", "keys": ["ctrl", JOURNEY_CHORD_KEY]},
-            {"type": "text", "text": marker, "route": "virtual_keyboard"}
+            {"type": "key_chord", "keys": ["ctrl", JOURNEY_CHORD_KEY]}
         ],
         "verification": []
     });
@@ -1116,9 +1118,13 @@ fn run_fixture_checks(
         retain_failed_fixture_oracle(harness.evidence(), spec.name, paths, &error.to_string())?;
         Err(with_unpassed(error, &act_trouble))
     })?;
-    let events = read_events(&paths.events)
-        .map_err(|error| trouble.push(format!("the fixture's journal is unusable: {error}")))
-        .unwrap_or_default();
+    let events = settled_events(&paths.events, INPUT_REACHES_THE_JOURNAL, |events| {
+        events
+            .get(prior_events..)
+            .map_or(Ok(true), explicit_keys_seen)
+    })
+    .map_err(|error| trouble.push(format!("the fixture's journal is unusable: {error}")))
+    .unwrap_or_default();
     harness
         .evidence()
         .write_json(format!("toolkits/{}/final-state.json", spec.name), &state)?;
@@ -1154,10 +1160,6 @@ fn run_fixture_checks(
         focus,
         trouble,
     })
-}
-
-fn read_events(journal: &Path) -> Result<Vec<FixtureEvent>, Box<dyn std::error::Error>> {
-    Ok(complete_fixture_events(&fs::read_to_string(journal)?)?)
 }
 
 /// A copy of `value` to keep, with `payloads` replaced by their labels.
@@ -1629,7 +1631,7 @@ fn run_coherent_act(
         &paths.events,
         prior_events,
         targets,
-        Duration::from_secs(10),
+        INPUT_REACHES_THE_JOURNAL,
     )
     .map_err(|error| trouble.push(format!("the fixture's journal is unusable: {error}")))
     .unwrap_or_default();
@@ -1670,28 +1672,47 @@ fn reap_in_background(
     })
 }
 
+/// How long an Act's last input may take to reach the fixture's journal after
+/// the Act has returned.
+const INPUT_REACHES_THE_JOURNAL: Duration = Duration::from_secs(10);
+
+/// The fixture's journal once `settled` holds of it, or as it is after
+/// `limit`.
+fn settled_events(
+    journal: &Path,
+    limit: Duration,
+    settled: impl Fn(&[FixtureEvent]) -> Result<bool, Box<dyn std::error::Error>>,
+) -> Result<Vec<FixtureEvent>, Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + limit;
+    loop {
+        let events = complete_fixture_events(&fs::read_to_string(journal)?)?;
+        if settled(&events)? || Instant::now() >= deadline {
+            return Ok(events);
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 /// Reads the journal past `prior_events` until it shows the coherent Act's
-/// pointer move, whose events can reach it after the Act has returned, or
-/// until `limit`. Returns what the journal held and whether the move was in it.
+/// pointer move, or until `limit`. Returns what the journal held and whether
+/// the move was in it.
 fn wait_for_standalone_move(
     journal: &Path,
     prior_events: usize,
     targets: LogicalTargets,
     limit: Duration,
 ) -> Result<(Vec<FixtureEvent>, bool), Box<dyn std::error::Error>> {
-    let deadline = Instant::now() + limit;
-    loop {
-        let mut events = complete_fixture_events(&fs::read_to_string(journal)?)?;
-        if events.len() < prior_events {
-            return Err("GTK fixture event journal shrank during the coherent Act".into());
-        }
-        let events = events.split_off(prior_events);
-        let move_seen = standalone_move_seen(&events, targets);
-        if move_seen || Instant::now() >= deadline {
-            return Ok((events, move_seen));
-        }
-        thread::sleep(Duration::from_millis(25));
+    let mut events = settled_events(journal, limit, |events| {
+        Ok(events
+            .get(prior_events..)
+            .is_none_or(|events| standalone_move_seen(events, targets)))
+    })?;
+    if events.len() < prior_events {
+        return Err("GTK fixture event journal shrank during the coherent Act".into());
     }
+    let events = events.split_off(prior_events);
+    let move_seen = standalone_move_seen(&events, targets);
+    Ok((events, move_seen))
 }
 
 /// The Wait must report success and the verifier must have reaped the process
@@ -3088,17 +3109,17 @@ mod targeting_tests {
             event
         };
         let keys = vec![
+            key("key_pressed", "a", &[]),
+            key("key_released", "a", &[]),
             key("key_pressed", "F6", &[]),
             key("key_released", "F6", &[]),
             key("key_pressed", "Control_L", &[]),
             key("key_pressed", "F7", &["control"]),
             key("key_released", "F7", &["control"]),
             key("key_released", "Control_L", &["control"]),
-            key("key_pressed", "a", &[]),
-            key("key_released", "a", &[]),
         ];
         assert!(explicit_keys_seen(&keys).unwrap());
-        for index in 0..6 {
+        for index in 2..keys.len() {
             let mut missing = keys.clone();
             missing.remove(index);
             assert!(
@@ -3107,7 +3128,7 @@ mod targeting_tests {
             );
         }
         let mut no_control = keys;
-        no_control[3].modifiers.clear();
+        no_control[5].modifiers.clear();
         assert!(!explicit_keys_seen(&no_control).unwrap());
     }
 
