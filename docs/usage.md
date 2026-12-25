@@ -1178,7 +1178,8 @@ menu or another window.
 A click in the field that has the focus also lets text follow where the input
 before the click showed nothing, as a drag across an empty part of a window
 does. The application comes to that input first and to the click after it, so
-the click puts the focus back in the field whatever the earlier input did. The
+the click puts the focus back in the field whatever the earlier input did. Where
+the window no longer shows its focus after the click, the text is refused. The
 text, or `ctrl+a` and the text, must come straight after the click.
 
 The second is `ctrl+a` in a text field, which in most applications selects what

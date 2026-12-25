@@ -476,7 +476,9 @@ fn settle(
         let unseen = matches!(view, FocusView::Unseen(_));
         // The element last seen with the focus has lost it, so the input was
         // handled, and moved the focus to where the window does not show it.
-        if unseen && known.is_some() {
+        // Behind input that went unseen, that may be the earlier one's doing,
+        // and nothing shows that the click was on a field.
+        if unseen && known.is_some() && sent.behind_unseen.is_none() {
             return Ok(Standing::Unseen);
         }
         let now = Instant::now();
@@ -1081,6 +1083,20 @@ mod tests {
         // The input after it may still move the focus.
         let then_key = [drag(), click(), chord(&["F8"]), text("x")];
         refused(Some("name"), field("name", 0), &then_key);
+        // The window stops showing its focus, which the input before the click
+        // may have moved.
+        for before in [field("name", 5), FocusView::Nowhere] {
+            let mut trail = FocusTrail::new(1);
+            let mut shown = Shows::new([before]);
+            shown.under = Some("name");
+            send(&mut trail, &shown, &drag()).unwrap();
+            send(&mut trail, &shown, &click()).unwrap();
+            shown.views = RefCell::new(vec![FocusView::Unseen("not searched whole".into())]);
+            assert_eq!(
+                send(&mut trail, &shown, &text("x")),
+                Err(ErrorCode::WaitFailed)
+            );
+        }
 
         // A window that took the focus keeps it from the text.
         let mut left = Shows::new([field("name", 0)]);
