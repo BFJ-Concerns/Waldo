@@ -28,7 +28,7 @@ use waldo_protocol::{
 };
 use waldo_screencopy::{Capture, CaptureError, ScreenCapturer};
 use waldo_service::ControllerService;
-use waldo_verification::saved_corpus_directory_name;
+use waldo_verification::{act_tool_arguments, saved_corpus_directory_name};
 
 static NEXT_PATH: AtomicU64 = AtomicU64::new(1);
 
@@ -384,7 +384,7 @@ async fn saved_corpus_has_stable_cli_mcp_semantics_and_final_consumers() {
         })
         .await
         .unwrap();
-        let cli_actions = cli_harness.actions();
+        let cli_actions = with_each_write_as_an_offer(cli_harness.actions());
 
         let mcp_harness = Harness::start().await;
         let mut mcp = McpClient::start(mcp_harness.path.clone()).await;
@@ -403,6 +403,7 @@ async fn saved_corpus_has_stable_cli_mcp_semantics_and_final_consumers() {
         let mut request: Value =
             serde_json::from_slice(&fs::read(root.join(&document.file)).unwrap()).unwrap();
         request["observation_id"] = observation_id;
+        let request = act_tool_arguments(&serde_json::from_value(request).unwrap()).unwrap();
 
         let (mcp_act, mcp_stop) = if let Some(delay_ms) = document.stop_after_ms {
             mcp.send(
@@ -459,6 +460,21 @@ async fn saved_corpus_has_stable_cli_mcp_semantics_and_final_consumers() {
         cli_harness.stop().await;
         mcp_harness.stop().await;
     }
+}
+
+/// `actions` with a write of one form told as an offer of that form. The MCP
+/// tool has the one action for both, and the clipboard is written the same.
+fn with_each_write_as_an_offer(actions: Vec<Value>) -> Vec<Value> {
+    actions
+        .into_iter()
+        .map(|mut action| {
+            if action["type"] != "clipboard_write" {
+                return action;
+            }
+            action.as_object_mut().unwrap().remove("type");
+            json!({"type": "clipboard_write_offer", "representations": [action]})
+        })
+        .collect()
 }
 
 fn normalise(value: &mut Value, observed_desktop: &str) {

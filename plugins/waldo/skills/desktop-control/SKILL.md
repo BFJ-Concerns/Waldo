@@ -32,11 +32,16 @@ at it.
 
 ## Permission
 
-Call `permission` before you first touch the live desktop, and before you use a
-password, login or browser profile of the user's, on either kind of desktop,
-that they did not tell you to use. Its description says what counts as a yes.
-Waldo cannot see what you start from the shell or which login you use, so for
-those the call is the only check there is.
+Call `permission` before you first touch the live desktop. A yes to it covers
+everything open there, with whatever the user is signed in to.
+
+On either kind of desktop, call it for `accounts` before you use a saved
+password of the user's, sign in to anything else as them or open a program on
+their own profile, unless they told you to use that one.
+
+The tool's description says what counts as a yes. Waldo cannot see what you
+start from the shell or which login you use, so for those the call is the only
+check there is.
 
 Without a yes, do what you can, and finish by telling the user what you could
 not do and why.
@@ -52,9 +57,8 @@ long as the program does, so run it in the background. A program started
 without `waldo launch` opens on the live desktop, in front of the user.
 
 - **A new window fills a private desktop's screen and hides the one before
-  it.** The others are still open: bring one forward with the window action
-  `focus`, or show two together by giving each part of the width with
-  `set_size`.
+  it.** The others are still open: bring one forward with `focus_window`, or
+  show two together by giving each part of the width with `resize_window`.
 - **Keys go to the earlier window until the new one has focus**, which can be a
   moment after it appears. Check that a query shows the new window `focused`
   before you observe it and type.
@@ -110,7 +114,7 @@ which closes the desktop and every program in it. Leave it open if the user
 wants to go on with anything there.
 
 On the live desktop, close what you opened and nothing of the user's, then
-`stop`. Close windows by their own `close`: the `pid` of an X11 window is
+`stop`. Close windows with `close_window`: the `pid` of an X11 window is
 shared with every other X11 window there, so killing it would close the user's
 too.
 

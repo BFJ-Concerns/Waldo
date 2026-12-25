@@ -1504,8 +1504,7 @@ impl AccessibilityCircuit<'_> {
         let (element, action) = accessibility_action(&observed, "Invoke accessibility action")?;
         let response = self.act(
             &observed,
-            &element,
-            json!({"type": "invoke", "action": action}),
+            json!({"invoke_element": {"element": element, "action": action}}),
             "invoke",
         )?;
         let invoked = reached("invoke", &response, || {
@@ -1519,8 +1518,7 @@ impl AccessibilityCircuit<'_> {
         let element = accessibility_handle(&observed, "Focus and SetText target")?;
         let response = self.act(
             &observed,
-            &element,
-            json!({"type": "set_text", "text": self.entered_text}),
+            json!({"set_element_text": {"element": element, "text": self.entered_text}}),
             "set-text",
         )?;
         let entered_text = self.entered_text;
@@ -1530,7 +1528,7 @@ impl AccessibilityCircuit<'_> {
 
         let observed = self.observe(&source, title, "focus")?;
         let element = accessibility_handle(&observed, "Focus and SetText target")?;
-        let response = self.act(&observed, &element, json!({"type": "focus"}), "focus")?;
+        let response = self.act(&observed, json!({"focus_element": element}), "focus")?;
         let focused = read_accessibility_state(self.state_path)?;
         let (focus_outcome, focus_truthful) = focus_verdict(&response, focused.entry_focused);
         if !focus_truthful {
@@ -1544,8 +1542,7 @@ impl AccessibilityCircuit<'_> {
         thread::sleep(Duration::from_millis(200));
         let response = self.act(
             &observed,
-            &element,
-            json!({"type": "set_value", "value": "37"}),
+            json!({"set_element_value": {"element": element, "value": "37"}}),
             "set-value",
         )?;
         let valued = reached("set value", &response, || {
@@ -1554,7 +1551,7 @@ impl AccessibilityCircuit<'_> {
 
         let observed = self.observe(&source, title, "select")?;
         let element = accessibility_parent_handle(&observed, "Beta selection")?;
-        let response = self.act(&observed, &element, json!({"type": "select"}), "select")?;
+        let response = self.act(&observed, json!({"select_element": element}), "select")?;
         let selected = reached("select", &response, || {
             self.wait_for(|state| state.selected_label.as_deref() == Some("Beta selection"))
         })?;
@@ -1565,8 +1562,7 @@ impl AccessibilityCircuit<'_> {
         let recreated = self.wait_for(|state| state.entry_generation == 1)?;
         let response = self.act(
             &observed,
-            &element,
-            json!({"type": "set_text", "text": self.refused_text}),
+            json!({"set_element_text": {"element": element, "text": self.refused_text}}),
             "stale",
         )?;
         let after_stale = read_accessibility_state(self.state_path)?;
@@ -1613,15 +1609,15 @@ impl AccessibilityCircuit<'_> {
         observe_request(self.mcp, source, self.directory, label, true, self.payloads)
     }
 
-    /// Performs `operation` on `element` and saves the reply under `label`.
+    /// Sends an Act of one `step` on an element and saves the reply under
+    /// `label`.
     fn act(
         &mut self,
         observation: &ToolObservation,
-        element: &str,
-        operation: Value,
+        step: Value,
         label: &str,
     ) -> Result<Value, Box<dyn std::error::Error>> {
-        let response = accessibility_act(self.mcp, observation, element, operation)?;
+        let response = accessibility_act(self.mcp, observation, step)?;
         write_payload_free_response(
             self.directory.join(format!("{label}-response.json")),
             &response,
@@ -1866,18 +1862,12 @@ fn judge_delayed(
         "arguments": {
             "observation_id": observed.id,
             "actions": [
-                {
-                    "type": "pointer_click",
-                    "position": {"x": logical.x, "y": logical.y},
-                    "button": "primary",
-                    "count": 1
-                },
-                {
-                    "type": "wait",
-                    "predicate": {"type": "frame_changed", "from": observed.id},
+                {"click": {"x": logical.x, "y": logical.y}},
+                {"wait": {
+                    "until": {"frame_changed_from": observed.id},
                     "timeout_ms": DELAYED_WAIT.as_millis() as u64
-                },
-                {"type": "capture", "source": observed.source}
+                }},
+                {"capture_output": output_id}
             ],
             "verification": []
         }
@@ -2061,12 +2051,7 @@ fn run_continuous(
         "name": "act",
         "arguments": {
             "observation_id": observed.id,
-            "actions": [{
-                "type": "pointer_click",
-                "position": {"x": logical.x, "y": logical.y},
-                "button": "primary",
-                "count": 1
-            }],
+            "actions": [{"click": {"x": logical.x, "y": logical.y}}],
             "verification": []
         }
     });
@@ -2202,12 +2187,7 @@ fn run_transparent_interception(
         "name": "act",
         "arguments": {
             "observation_id": observed.id,
-            "actions": [{
-                "type": "pointer_click",
-                "position": {"x": logical.x, "y": logical.y},
-                "button": "primary",
-                "count": 1
-            }],
+            "actions": [{"click": {"x": logical.x, "y": logical.y}}],
             "verification": []
         }
     });
@@ -2335,15 +2315,10 @@ fn run_contradictory_state(
         "name": "act",
         "arguments": {
             "observation_id": observed.id,
-            "actions": [{
-                "type": "pointer_click",
-                "position": {"x": logical.x, "y": logical.y},
-                "button": "primary",
-                "count": 1
-            }],
+            "actions": [{"click": {"x": logical.x, "y": logical.y}}],
             "verification": [
-                {"type": "focused_window", "window_id": window_id},
-                {"type": "process_exited", "pid": fixture_pid}
+                {"window_focused": window_id},
+                {"process_exited": fixture_pid}
             ]
         }
     });
@@ -2875,7 +2850,7 @@ pub(crate) fn act_failure(response: &Value, actions: &Value) -> Option<String> {
             |index| {
                 let kind = usize::try_from(index)
                     .ok()
-                    .and_then(|index| actions[index]["type"].as_str());
+                    .and_then(|index| actions[index].as_object()?.keys().next());
                 match kind {
                     Some(kind) => format!("action {} ({kind})", index + 1),
                     None => format!("action {}", index + 1),
@@ -3040,8 +3015,7 @@ fn accessibility_parent_handle(
 fn accessibility_act(
     mcp: &mut McpClient,
     observation: &ToolObservation,
-    element: &str,
-    operation: Value,
+    step: Value,
 ) -> Result<Value, Box<dyn std::error::Error>> {
     mcp.call_with_timeout(
         "tools/call",
@@ -3049,11 +3023,7 @@ fn accessibility_act(
             "name": "act",
             "arguments": {
                 "observation_id": observation.id,
-                "actions": [{
-                    "type": "accessibility",
-                    "element": element,
-                    "operation": operation
-                }],
+                "actions": [step],
                 "verification": []
             }
         }),
@@ -3875,7 +3845,7 @@ mod tests {
                            (wait_timed_out: the process is still running)";
 
     fn stopped_actions() -> serde_json::Value {
-        serde_json::json!([{"type": "pointer_click"}, {"type": "wait"}, {"type": "capture"}])
+        serde_json::json!([{"click": {}}, {"wait": {}}, {"capture_output": "TEST"}])
     }
 
     #[test]

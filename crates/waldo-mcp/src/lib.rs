@@ -38,6 +38,8 @@
 //! speaks. It has the model send `private` once and name the desktop by its
 //! identifier from then on, which is right under each.
 
+mod act;
+mod arguments;
 mod error;
 mod guidance;
 mod jsonrpc;

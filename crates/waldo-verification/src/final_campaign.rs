@@ -20,8 +20,8 @@ use waldo_protocol::{
 use waldo_verification::{
     AdmissionOutcome, CONFORMANCE_SCHEMA_VERSION, CampaignCell, CampaignOutcome, EvidenceMaturity,
     FinalCampaignRecord, FixtureEvent, FixtureState, FixtureTargetGeometry, FixtureToolkit,
-    PrivacyScan, PrivateRoot, complete_fixture_events, saved_corpus_directory_name,
-    scan_private_root,
+    PrivacyScan, PrivateRoot, act_tool_arguments, complete_fixture_events,
+    saved_corpus_directory_name, scan_private_root,
 };
 
 use crate::{
@@ -1072,20 +1072,20 @@ fn run_fixture_checks(
     let request = json!({
         "observation_id": observation.id,
         "actions": [
-            {"type": "pointer_move_absolute", "position": point(targets.boundary_a)},
-            {"type": "pointer_move_absolute", "position": point(targets.boundary_b)},
-            {"type": "pointer_move_relative", "delta": {"x": RELATIVE_MOVE.0, "y": RELATIVE_MOVE.1}},
-            {"type": "pointer_button", "button": "primary", "state": "pressed"},
-            {"type": "pointer_button", "button": "primary", "state": "released"},
-            {"type": "pointer_click", "position": point(targets.centre), "button": "primary", "count": 1},
-            {"type": "pointer_drag", "from": point(targets.drag_from), "to": point(targets.drag_to), "button": "primary", "duration_ms": 160},
-            {"type": "pointer_path", "points": [point(targets.drag_to), point(targets.centre)], "duration_ms": 120},
-            {"type": "scroll", "delta": {"x": 5.0, "y": 7.0}},
-            {"type": "pointer_click", "position": point(targets.entry), "button": "primary", "count": 1},
-            {"type": "text", "text": marker, "route": "virtual_keyboard"},
-            {"type": "key", "key": JOURNEY_KEY, "state": "pressed"},
-            {"type": "key", "key": JOURNEY_KEY, "state": "released"},
-            {"type": "key_chord", "keys": ["ctrl", JOURNEY_CHORD_KEY]}
+            {"move_pointer": point(targets.boundary_a)},
+            {"move_pointer": point(targets.boundary_b)},
+            {"move_pointer_by": point(RELATIVE_MOVE)},
+            {"button_down": "left"},
+            {"button_up": "left"},
+            {"click": point(targets.centre)},
+            {"drag": {"from": point(targets.drag_from), "to": point(targets.drag_to), "duration_ms": 160}},
+            {"move_pointer_along": {"points": [point(targets.drag_to), point(targets.centre)], "duration_ms": 120}},
+            {"scroll": {"dx": 5.0, "dy": 7.0}},
+            {"click": point(targets.entry)},
+            {"enter_text": {"text": marker, "route": "virtual_keyboard"}},
+            {"key_down": JOURNEY_KEY},
+            {"key_up": JOURNEY_KEY},
+            {"press_keys": ["ctrl", JOURNEY_CHORD_KEY]}
         ],
         "verification": []
     });
@@ -1187,11 +1187,7 @@ fn run_compositor_actions(
         directory,
         "workspace-focus",
         &observation,
-        json!({
-            "type": "workspace",
-            "workspace_id": destination,
-            "operation": {"type": "focus"}
-        }),
+        json!({"focus_workspace": destination}),
         trouble,
     )?;
     let workspace = FocusReading {
@@ -1220,11 +1216,7 @@ fn run_compositor_actions(
         directory,
         "window-focus",
         &workspace_observation,
-        json!({
-            "type": "window",
-            "window_id": window_id.to_string(),
-            "operation": {"type": "focus"}
-        }),
+        json!({"focus_window": window_id.to_string()}),
         trouble,
     )?;
     let moves = FocusMoves {
@@ -1560,14 +1552,15 @@ fn run_coherent_act(
             "saved/{}/coherent-act-exact.json",
             saved_corpus_directory_name()
         );
-        let actions = serde_json::to_value(&request.actions)?;
+        let arguments = act_tool_arguments(&request)?;
+        let actions = arguments["actions"].clone();
         let saved_path = harness.evidence().write_json(&saved_document, &request)?;
         let saved_document_sha256 = crate::digest::sha256_bytes(&fs::read(&saved_path)?)?;
         let prior_events = complete_fixture_events(&fs::read_to_string(&paths.events)?)?.len();
         let sent_at = Instant::now();
         let id = harness
             .mcp
-            .send("tools/call", json!({"name": "act", "arguments": request}))?;
+            .send("tools/call", json!({"name": "act", "arguments": arguments}))?;
         trigger.write_all(b"\n")?;
         drop(trigger);
         let (response, received_at) = harness
@@ -3039,13 +3032,13 @@ mod targeting_tests {
     #[test]
     fn the_saved_request_does_not_hold_the_private_text() {
         let marker = super::private_marker(7);
-        let request = serde_json::json!({"actions": [{"type": "text", "text": marker}]});
+        let request = serde_json::json!({"actions": [{"enter_text": {"text": marker}}]});
         let kept = super::without_payloads(&request, &super::marker_payload(&marker));
         assert_eq!(
-            kept["actions"][0]["text"],
+            kept["actions"][0]["enter_text"]["text"],
             "<redacted:final-private-marker>"
         );
-        assert_eq!(request["actions"][0]["text"], marker);
+        assert_eq!(request["actions"][0]["enter_text"]["text"], marker);
     }
 
     #[test]

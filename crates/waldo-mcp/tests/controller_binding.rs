@@ -319,7 +319,7 @@ async fn invalid_tool_arguments_are_structured_and_do_not_touch_controller_state
             "act",
             json!({
                 "observation_id": 1,
-                "actions": [{"type": "future_action"}],
+                "actions": [{"future_action": {}}],
                 "verification": []
             }),
             None,
@@ -463,10 +463,7 @@ async fn stop_overtakes_and_quiesces_an_active_mcp_act() {
                 "name": "act",
                 "arguments": {
                     "observation_id": observation_id,
-                    "actions": [{
-                        "type": "key_chord",
-                        "keys": ["Return"]
-                    }],
+                    "actions": [{"press_keys": ["Return"]}],
                     "verification": []
                 }
             }
@@ -623,12 +620,7 @@ async fn resized_model_grid_maps_to_the_exact_final_pointer_consumer() {
                 "name": "act",
                 "arguments": {
                     "observation_id": observation_id,
-                    "actions": [{
-                        "type": "pointer_click",
-                        "position": {"x": target.x, "y": target.y},
-                        "button": "primary",
-                        "count": 1
-                    }],
+                    "actions": [{"click": {"x": target.x, "y": target.y}}],
                     "verification": []
                 }
             }
@@ -816,7 +808,7 @@ async fn start_test_mcp(
 
 fn act_call() -> Value {
     json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
-        "name":"act","arguments":{"observation_id":1,"actions":[{"type":"key_chord","keys":["Return"]}],"verification":[]}
+        "name":"act","arguments":{"observation_id":1,"actions":[{"press_keys": ["Return"]}],"verification":[]}
     }})
 }
 
@@ -972,7 +964,7 @@ async fn the_next_result_says_what_a_cancelled_stop_left() {
     let observed = receive_within(&mut reader).await;
     let observation_id = observed["result"]["structuredContent"]["observation"]["id"].clone();
     send(&mut writer, json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
-        "name":"act","arguments":{"observation_id":observation_id,"actions":[{"type":"key_chord","keys":["Return"]}],"verification":[]}
+        "name":"act","arguments":{"observation_id":observation_id,"actions":[{"press_keys": ["Return"]}],"verification":[]}
     }}))
     .await;
     assert_eq!(receive_within(&mut reader).await["id"], 3);
@@ -1072,12 +1064,12 @@ async fn stdio_stop_with_failed_cleanup_retains_release_and_reports_error() {
 }
 
 #[tokio::test]
-async fn stdio_decode_errors_do_not_repeat_client_values() {
+async fn stdio_decode_errors_do_not_repeat_text_values() {
     let (mut writer, mut reader, task) = start_test_mcp(test_socket()).await;
     for arguments in [
         json!({"observation_id":"secret\"escaped secret","actions":[],"verification":[]}),
-        json!({"observation_id":1,"actions":[{"type":"secret`variant"}],"verification":[]}),
-        json!({"observation_id":1,"actions":[],"verification":[],"secret`field":true}),
+        json!({"observation_id":1,"actions":[{"click":{"x":"secret, expected x","y":1}}]}),
+        json!({"observation_id":1,"actions":"secret`text"}),
     ] {
         send(&mut writer, json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"act","arguments":arguments}})).await;
         let response = tokio::time::timeout(Duration::from_secs(30), receive(&mut reader))
@@ -1223,7 +1215,7 @@ async fn running_act() -> RunningAct {
     let observed = receive(&mut reader).await;
     let observation_id = observed["result"]["structuredContent"]["observation"]["id"].clone();
     send(&mut writer, json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
-        "name":"act","arguments":{"observation_id":observation_id,"actions":[{"type":"key_chord","keys":["Return"]}],"verification":[]}
+        "name":"act","arguments":{"observation_id":observation_id,"actions":[{"press_keys": ["Return"]}],"verification":[]}
     }}))
     .await;
     let started = tokio::task::spawn_blocking(move || {
@@ -1357,7 +1349,7 @@ async fn an_act_cancelled_while_another_runs_never_runs_and_leaves_the_other_run
     } = running_act().await;
 
     send(&mut writer, json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{
-        "name":"act","arguments":{"observation_id":observation_id,"actions":[{"type":"key_chord","keys":["Return"]}],"verification":[]}
+        "name":"act","arguments":{"observation_id":observation_id,"actions":[{"press_keys": ["Return"]}],"verification":[]}
     }}))
     .await;
     send(
@@ -1516,7 +1508,7 @@ async fn a_2026_07_28_client_drives_every_tool_without_a_handshake() {
         "act",
         json!({
             "observation_id": observation_id,
-            "actions": [{"type": "pointer_click", "position": {"x": 960, "y": 540}, "button": "primary", "count": 1}],
+            "actions": [{"click": {"x": 960, "y": 540}}],
             "verification": []
         }),
     )
@@ -1951,7 +1943,7 @@ async fn a_stop_withdraws_every_act_read_before_it_that_had_not_reached_the_cont
 
     for id in [4, 5] {
         send(&mut writer, json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
-            "name":"act","arguments":{"observation_id":observation_id,"actions":[{"type":"key_chord","keys":["Return"]}],"verification":[]}
+            "name":"act","arguments":{"observation_id":observation_id,"actions":[{"press_keys": ["Return"]}],"verification":[]}
         }}))
         .await;
     }
@@ -2040,7 +2032,7 @@ async fn acts_reach_the_controller_in_the_order_their_lines_arrived() {
             &mut writer,
             json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
                 "name":"act","arguments":{"observation_id":observation_id,"actions":[
-                    {"type":"pointer_click","position":{"x":x,"y":100},"button":"primary","count":1}
+                    {"click": {"x": x, "y": 100}}
                 ],"verification":[]}
             }}),
         )
@@ -2236,10 +2228,10 @@ async fn an_interrupted_act_tells_nothing_of_what_it_read_from_the_clipboard() {
         &mut writer,
         json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
             "name":"act","arguments":{"observation_id":1,"verification":[],"actions":[
-                {"type":"clipboard_read","mime_type":"text/plain"},
-                {"type":"clipboard_preserve"},
-                {"type":"clipboard_read","mime_type":"image/png"},
-                {"type":"key_chord","keys":["a"]}
+                {"clipboard_read":"text/plain"},
+                {"clipboard_preserve":{}},
+                {"clipboard_read":"image/png"},
+                {"press_keys": ["a"]}
             ]}
         }}),
     )
@@ -2422,7 +2414,7 @@ async fn an_observe_cancelled_while_its_picture_is_encoded_leaves_nothing_to_act
 
     let act = json!({
         "observation_id": 7,
-        "actions": [{"type": "key_chord", "keys": ["a"]}],
+        "actions": [{"press_keys": ["a"]}],
         "verification": []
     });
     send(&mut writer, call(5, "act", act)).await;
@@ -2546,7 +2538,7 @@ impl ScriptedController {
 /// controller says which call it came from.
 fn act_pressing(id: u64, key: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
-        "name":"act","arguments":{"observation_id":1,"actions":[{"type":"key_chord","keys":[key]}],"verification":[]}
+        "name":"act","arguments":{"observation_id":1,"actions":[{"press_keys": [key]}],"verification":[]}
     }})
 }
 
@@ -2921,7 +2913,7 @@ impl AskingSession {
             "act",
             json!({
                 "observation_id": observation["structuredContent"]["observation"]["id"],
-                "actions": [{"type": "key_chord", "keys": ["Return"]}],
+                "actions": [{"press_keys": ["Return"]}],
                 "verification": []
             }),
         )
@@ -3782,7 +3774,7 @@ async fn a_call_that_ends_takes_its_question_with_it() {
             "act",
             json!({
                 "observation_id": seen["structuredContent"]["observation"]["id"],
-                "actions": [{"type": "key_chord", "keys": ["Return"]}],
+                "actions": [{"press_keys": ["Return"]}],
                 "verification": []
             }),
         )
@@ -3826,7 +3818,7 @@ async fn a_yes_that_comes_straight_behind_a_stop_allows_nothing() {
     let touched = controller.live.touched();
     let act = json!({
         "observation_id": seen["structuredContent"]["observation"]["id"],
-        "actions": [{"type": "key_chord", "keys": ["Return"]}],
+        "actions": [{"press_keys": ["Return"]}],
         "verification": []
     });
     client.call(4, "act", act).await;
@@ -4004,7 +3996,7 @@ async fn under_2026_07_28_a_stop_while_the_person_is_asked_withdraws_the_act() {
     client.modern(3, "permission", ask, None).await;
     let act = json!({
         "observation_id": seen["structuredContent"]["observation"]["id"],
-        "actions": [{"type": "key_chord", "keys": ["Return"]}],
+        "actions": [{"press_keys": ["Return"]}],
         "verification": []
     });
 
@@ -4052,7 +4044,7 @@ async fn under_2026_07_28_a_reply_sent_twice_runs_its_act_once_and_records_nothi
     client.modern(3, "permission", ask.clone(), None).await;
     let act = json!({
         "observation_id": seen["structuredContent"]["observation"]["id"],
-        "actions": [{"type": "key_chord", "keys": ["Return"]}],
+        "actions": [{"press_keys": ["Return"]}],
         "verification": []
     });
 

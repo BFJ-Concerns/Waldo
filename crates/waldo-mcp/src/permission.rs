@@ -50,6 +50,7 @@ use waldo_protocol::{ErrorCode, ProtocolError};
 use waldo_settings::{Permission, StandingPermissions};
 
 use crate::{
+    arguments::decode,
     guidance,
     question::{Channel, Form, Made, Question, Reply},
     result::tool_failure,
@@ -140,12 +141,13 @@ pub(crate) enum Term {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Subject {
-    /// The user's own screen, with everything open there. Needed as well to
-    /// start a program on a profile of theirs that is already in use, since it
-    /// opens in the copy they are running.
+    /// The user's own screen, with everything open and signed in there. Needed
+    /// as well to start a program on a profile of theirs that is already in
+    /// use, since it opens in the copy they are running.
     LiveDesktop,
-    /// All the user's saved passwords, logins and program profiles, on any
-    /// desktop.
+    /// The user's saved passwords, signing in as them, and programs opened on
+    /// their own profile, on either kind of desktop. What they are already
+    /// signed in to on their screen is `live_desktop`.
     Accounts,
 }
 
@@ -506,8 +508,7 @@ impl Permissions {
     /// say when the first was made, so there any time counts.
     pub(crate) fn tell(&self, arguments: Value, made: &Made) -> Result<Told, Value> {
         let request: PermissionRequest =
-            crate::server::decode_tool_arguments(arguments, "PermissionRequest")
-                .map_err(tool_failure)?;
+            decode(arguments, "").map_err(|faults| tool_failure(faults.into()))?;
         let mut limitations = Vec::new();
         let mut wanted: Vec<Permission> = Vec::new();
         if matches!(made, Made::Afresh) {

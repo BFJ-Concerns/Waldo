@@ -23,6 +23,8 @@ use waldo_socket::{PipelinedControllerClient, TransportError};
 
 use crate::{
     McpError,
+    act::ActArguments,
+    arguments::{Faults, decode},
     jsonrpc::{
         INVALID_REQUEST, Incoming, JsonRpcMessage, METHOD_NOT_FOUND, RpcFailure, parse_message,
         rpc_error,
@@ -502,10 +504,9 @@ impl McpServer {
             Answer::Call(tool, arguments) => {
                 let message = match self.tool_message(tool, arguments) {
                     Ok(message) => message,
-                    Err(failure) => {
-                        return Some(
-                            json!({ "jsonrpc": "2.0", "id": id, "result": era.complete(failure) }),
-                        );
+                    Err(faults) => {
+                        let refused = era.complete(tool_failure(faults.into()));
+                        return Some(json!({ "jsonrpc": "2.0", "id": id, "result": refused }));
                     }
                 };
                 // The places of Acts and Stops in the sending order are
@@ -933,27 +934,30 @@ impl McpServer {
         })
     }
 
-    /// The controller request a tool call makes, or the tool result to
-    /// answer with when its arguments do not decode.
-    fn tool_message(&self, tool: ControllerTool, arguments: Value) -> Result<ClientMessage, Value> {
+    /// The controller request a tool call makes, or what is wrong with its
+    /// arguments.
+    fn tool_message(
+        &self,
+        tool: ControllerTool,
+        arguments: Value,
+    ) -> Result<ClientMessage, Faults> {
         let request_id = self.next_controller_request_id();
         Ok(match tool {
             ControllerTool::Observe => ClientMessage::Observe {
                 request_id,
-                request: decode_tool_arguments(arguments, "ObserveRequest")
-                    .map_err(tool_failure)?,
+                request: decode(arguments, "")?,
             },
             ControllerTool::Act => ClientMessage::Act {
                 request_id,
-                request: decode_tool_arguments(arguments, "ActRequest").map_err(tool_failure)?,
+                request: ActArguments::read(arguments)?.into_request(),
             },
             ControllerTool::Query => ClientMessage::Query {
                 request_id,
-                request: decode_tool_arguments(arguments, "QueryRequest").map_err(tool_failure)?,
+                request: decode(arguments, "")?,
             },
             ControllerTool::Stop => ClientMessage::Stop {
                 request_id,
-                request: decode_tool_arguments(arguments, "StopRequest").map_err(tool_failure)?,
+                request: decode(arguments, "")?,
             },
         })
     }
@@ -1422,20 +1426,6 @@ fn unknown_observation(observation_id: ObservationId) -> ProtocolError {
         ),
         retryable: true,
     }
-}
-
-pub(crate) fn decode_tool_arguments<T: serde::de::DeserializeOwned>(
-    value: Value,
-    schema: &str,
-) -> Result<T, waldo_protocol::ProtocolError> {
-    serde_json::from_value(value).map_err(|error| waldo_protocol::ProtocolError {
-        code: waldo_protocol::ErrorCode::InvalidRequest,
-        message: format!(
-            "tool arguments do not match the {schema} schema: {}",
-            waldo_protocol::decode_error_detail(&error)
-        ),
-        retryable: false,
-    })
 }
 
 /// Checks a listing's parameters. Every listing is served whole in one
