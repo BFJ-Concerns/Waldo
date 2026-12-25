@@ -517,8 +517,12 @@ impl Sent {
                 Owed::Nothing => true,
                 Owed::Caret => to.selection.0 != to.selection.1 || to.characters != from.characters,
                 // Typing only adds, once the first of it replaced what was
-                // selected.
-                Owed::Characters(_) => to.characters < from.characters,
+                // selected. It selects only what a field proposes to complete
+                // it with, which begins after it and so ever further on.
+                Owed::Characters(_) => {
+                    to.characters < from.characters
+                        || to.selection.0 != to.selection.1 && to.selection.0 < from.selection.0
+                }
             };
         Ok(match self.input {
             Input::Text(typed) if self.holds_typed(from, to, typed) => Effect::Whole,
@@ -989,6 +993,25 @@ mod tests {
         );
         views.push(field("password", 0));
         run(&Shows::new(views), &actions).unwrap();
+    }
+
+    #[test]
+    fn a_selection_is_told_from_typing_that_still_arrives() {
+        // The field stops short of the five characters, and the rest arrives
+        // only after the key that follows them.
+        let shown_after = |last: FocusView| {
+            let mut views = vec![field("name", 0)];
+            views.extend(vec![field("name", 3); 40]);
+            views.extend([field("name", 5), last]);
+            let actions = [text("alice"), chord(&["ctrl", "a"]), text("bob")];
+            run(&Shows::new(views), &actions)
+        };
+        shown_after(element("name", true, 5, 5)).unwrap();
+        // The field proposes to complete what was typed, which it selects.
+        assert_eq!(
+            shown_after(element("name", true, 9, 4)).unwrap_err(),
+            (2, ErrorCode::WaitFailed)
+        );
     }
 
     #[test]
