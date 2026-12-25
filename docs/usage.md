@@ -249,8 +249,11 @@ that `act` is never answered. The next tool result says what became of it
 instead, once, in `cancelled_acts`: a list with a `message` for each such
 `act`, and with its `receipts`, its `completion_error`, the `error` it was
 refused with, its `previous_lease_limitation` and the `cleanup_limitation` of the stop where
-there are any. A cancelled `stop` that had been sent takes effect all the same
-and is told of in the same way, in `cancelled_stops`. One naming an `act`
+there are any. The receipts leave out what a `clipboard_read` returned, and of
+one that failed they give the error's code but not what the clipboard offered,
+since whoever interrupts an `act` may be taking back their permission. A
+cancelled `stop` that had been sent takes effect all the same and is told of in
+the same way, in `cancelled_stops`. One naming an `act`
 still waiting its turn withdraws it unsent, and the running one carries on. A cancelled `observe`
 or `query` is not answered either, and a private desktop started for it is
 ended, or left to its idle timeout where the controller will not end it.
