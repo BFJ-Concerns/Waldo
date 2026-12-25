@@ -36,6 +36,8 @@ pub(crate) struct ActArguments<S = Step, C = Condition> {
     #[schemars(with = "u64")]
     pub observation_id: ObservationId,
     pub actions: Vec<S>,
+    /// Checked once the actions have finished. A condition on an element needs
+    /// the cited observation to have listed elements.
     #[serde(default = "Vec::<C>::new")]
     pub verification: Vec<C>,
 }
@@ -87,6 +89,7 @@ pub(crate) enum Step {
     },
     InvokeElement {
         element: ElementHandle,
+        /// One of the element's `actions`.
         action: String,
     },
     SetElementText {
@@ -113,14 +116,17 @@ pub(crate) enum Step {
     },
     MoveWindowToOutput {
         window_id: WindowId,
+        /// The output's `name` from a query.
         output: String,
     },
     FocusWorkspace(#[schemars(with = "u64")] WorkspaceId),
     MoveWorkspaceToOutput {
         #[schemars(with = "u64")]
         workspace_id: WorkspaceId,
+        /// The output's `name` from a query.
         output: String,
     },
+    /// A MIME type, such as `text/plain`.
     ClipboardRead(String),
     ClipboardWrite(Vec<ClipboardForm>),
     ClipboardPreserve {},
@@ -131,6 +137,7 @@ pub(crate) enum Step {
         #[schemars(range(max = MAX_ACTION_DURATION_MS))]
         timeout_ms: u32,
     },
+    /// The output's `id` from a query.
     CaptureOutput(#[schemars(with = "String")] OutputId),
     CaptureWindow(WindowId),
 }
@@ -138,15 +145,18 @@ pub(crate) enum Step {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Condition {
+    /// The `id` of one of your eight newest observations.
     FrameChangedFrom(#[schemars(with = "u64")] ObservationId),
     ElementExists(ElementHandle),
     ElementState {
         element: ElementHandle,
+        /// As in an element's `states`, such as `focused`.
         state: String,
         present: bool,
     },
     WindowExists(WindowId),
     WindowFocused(WindowId),
+    /// The pid of a process you started, not a window's `pid`.
     ProcessExited(u32),
 }
 
