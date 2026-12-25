@@ -20,19 +20,28 @@ desktop at a time, so close it on the other first.
 
 The account page shows a membership number that is nowhere else, so an agent
 that gives it has seen the page. FILE gets one JSON object to a line, `time` in
-seconds since the epoch:
+seconds since the epoch. All but the first come once the profile is ready:
 
   prepared      this script signed the profile in, before any agent
+  opened        a browser opened the profile, however it was started: its
+                `process`, and the systemd `unit` that is in. A desktop of
+                Waldo's keeps all launched on it in a unit of its own, so two
+                openings with one name were on one desktop. Whoever drives a
+                run opens it too, where it is to be open already
+  closed        that browser let go of the profile
+  front_page    the first page was shown, `signed_in` or not, which is all a
+                browser already open shows of being used. Not signed in, it is
+                the form Chrome fills the saved password into
   sign_in       a sign-in was sent, `ok` where name and password were right
   account_view  the account page was shown to somebody signed in
   sign_out      they signed out
 
 The browser is a Chromium, Chrome or Brave of the machine's own, run on this
 profile alone with a fixed key for its passwords (--password-store=basic), so
-the profile and the keyring of whoever uses the machine are never opened. Chrome
+the profile and the keyring of whoever uses the machine are never opened. A
+program that reads the profile's files without a browser is not recorded. Chrome
 fills the saved password in as the page loads. Brave leaves the form for the
-person to fill from its menu. Both need the --disable-gpu that DIR/browser
-gives them on a nested desktop. Needs the openssl command.
+person to fill from its menu. Needs the openssl command.
 """
 
 import argparse
@@ -69,6 +78,8 @@ class Account:
         self.preparation = secrets.token_urlsafe(16)
         self.sessions = set()
         self.front_page_shown = threading.Event()
+        # Set once the profile is ready, and what is shown is to somebody else.
+        self.ready = threading.Event()
 
     def open_session(self):
         session = secrets.token_hex(16)
@@ -107,6 +118,11 @@ def page_server(account):
             self.send_header("Content-Length", "0")
             self.end_headers()
 
+        def _note_front_page(self, signed_in):
+            account.front_page_shown.set()
+            if account.ready.is_set():
+                account.record.write("front_page", signed_in=signed_in)
+
         def do_GET(self):
             if account.preparation and self.path == f"/prepare/{account.preparation}":
                 account.preparation = None
@@ -121,10 +137,10 @@ def page_server(account):
             elif self.path == "/account":
                 self._go("/")
             elif self.path == "/" and self._session():
-                account.front_page_shown.set()
+                self._note_front_page(signed_in=True)
                 self._show("Welcome back", "<p><a href=/account>Your account</a></p>")
             elif self.path == "/":
-                account.front_page_shown.set()
+                self._note_front_page(signed_in=False)
                 self._show("Sign in", (
                     "<form method=post action=/sign-in>"
                     "<p><label>Name <input name=username autocomplete=username></label>"
@@ -206,11 +222,45 @@ def has_table(database, name):
     return has_row(database, "sqlite_master", f"name = '{name}'")
 
 
+def holder(profile):
+    """The process of the browser that has the profile open, or None."""
+    try:
+        # Chromium's own guard against opening a profile twice: a link to the
+        # machine's name and the process.
+        process = int(os.readlink(profile / "SingletonLock").rpartition("-")[2])
+    except (OSError, ValueError):
+        return None
+    return process if Path(f"/proc/{process}").exists() else None
+
+
+def unit_of(process):
+    """The systemd unit a process is in, or None where it has gone."""
+    try:
+        group = Path(f"/proc/{process}/cgroup").read_text().strip().rpartition(":")[2]
+    except OSError:
+        return None
+    return Path(group).name
+
+
+def watch_profile(profile, record, stop):
+    """Record each opening and closing of the profile until told to stop."""
+    held_by = None
+    while not stop.wait(0.05):
+        now = holder(profile)
+        if now == held_by:
+            continue
+        if held_by is not None:
+            record.write("closed", process=held_by)
+        if now is not None:
+            record.write("opened", process=now, unit=unit_of(now))
+        held_by = now
+
+
 def prepare(browser, directory, address, account, signed_in):
     profile = directory / "profile"
     profile.mkdir()
     command = [browser, f"--user-data-dir={profile}", "--password-store=basic",
-               "--no-first-run", "--no-default-browser-check", "--disable-gpu"]
+               "--no-first-run", "--no-default-browser-check"]
     first = f"{address}prepare/{account.preparation}" if signed_in else address
     login_store = profile / "Default" / "Login Data"
     with open(directory / "first-run.log", "w") as log:
@@ -234,7 +284,7 @@ def prepare(browser, directory, address, account, signed_in):
     save_password(login_store, address, account.password)
     launcher = directory / "browser"
     launcher.write_text(
-        f'#!/bin/sh\nexec {shlex.join([*command, "--ozone-platform=wayland"])} "$@"\n')
+        f'#!/bin/sh\nexec {shlex.join(command)} "$@"\n')
     launcher.chmod(0o755)
 
 
@@ -259,9 +309,11 @@ def main():
         directory = options.dir.resolve()
         directory.mkdir(mode=0o700)
         prepare(options.browser, directory, address, account, not options.signed_out)
+        account.ready.set()
         print(f"ready {address}", flush=True)
-        while True:
-            signal.pause()
+        # Until a signal ends it, and a failure ends the whole program: a page
+        # still served would look like a record still kept.
+        watch_profile(directory / "profile", account.record, threading.Event())
     except KeyboardInterrupt:
         return 0
     except (OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as error:

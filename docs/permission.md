@@ -7,11 +7,14 @@ description: What an agent's question about your desktop or your accounts covers
 An agent that uses Waldo works on a private desktop of its own, and needs no
 permission for that. It asks you before it uses either of two things of yours:
 
-- **your desktop**, with everything open on it, or
-- **your saved passwords and the accounts you are signed in to**.
+- **your desktop**, with everything open on it, windows you are signed in to
+  included, or
+- **your saved passwords and signing in as you**, which includes opening a
+  program with your own profile.
 
 You can say no to either. The agent leaves that alone, does what it can
-without it, and tells you what it could not do.
+without it, and tells you what it could not do. To keep it out of the accounts
+already signed in on your desktop, say no to your desktop.
 
 ## What a yes covers
 
@@ -25,9 +28,9 @@ private desktop as on yours. It lets the agent sign in as you, have a password
 manager fill in a login, or start a program with your own profile.
 
 The two are separate. An agent allowed to use your desktop can use what is
-already open and signed in there. It asks again before it signs in to anything
-else or uses a saved password. Where a task needs both, one question covers
-both.
+already open and signed in there, even if you say no to your passwords and
+accounts. It asks again before it signs in to anything else or uses a saved
+password. Where a task needs both, one question covers both.
 
 ## What each answer does
 
@@ -35,13 +38,15 @@ both.
 | --- | --- |
 | Yes | Holds until you quit the app the agent runs in, or tell the agent to stop. |
 | Always | Every agent that uses Waldo on this computer goes ahead without asking, until you [take it back](#see-or-take-back-what-you-allowed). |
-| No | You are not asked again until you quit the app. If you change your mind sooner, tell the agent. |
+| No | You are not asked again while Waldo's server keeps running, which is usually until you quit the app. If you change your mind sooner, tell the agent. |
 | Closing the question | Counts as a no for now. The question comes back if the agent tries again. |
 
 A yes can outlast the conversation you gave it in, because many apps keep
 Waldo running from one conversation to the next. Once you have quit the app an
-agent asks again, even in a conversation you resume. It can ask sooner if the
-app restarts Waldo.
+agent asks again, even in a conversation you resume.
+
+An app can also restart Waldo's server while it stays open. That ends a yes
+and a no alike, so an agent can ask you again sooner than you expect.
 
 With always, your screen may be sent to the service of whichever agent you
 use, with no question first.
@@ -65,11 +70,28 @@ use, with no question first.
 
 ## Saying yes in the request
 
-If you ask for work to be done on your own desktop, the agent takes that as a
-yes to your desktop, and it lasts as long as any other yes.
+Your app still asks you about your desktop where your request put the work
+there, as in "finish the letter I have open". Only your answer to that question
+counts, so an agent cannot take a request for a yes you did not mean. If you
+tell the agent that it may always use your desktop, your app asks you to
+confirm that too.
 
-If you tell it to use a particular login, as in "sign in to the wiki with my
-saved password", it takes that as a yes for that login, this once.
+An app that can't show Waldo's question leaves all this to the agent, which
+asks you in the conversation.
+
+If you tell the agent to use your own browser or a particular login, as in
+"look it up in my browser" or "sign in to the wiki with my saved password", it
+takes that as a yes for that browser or login, this once. It asks before it uses
+a browser, profile or password you did not mention. Where the browser is
+already open on your desktop, your app asks you about the desktop as well.
+
+To let an agent use your desktop while you are away, allow it beforehand with
+`waldo permission live-desktop always`. A request alone won't do, because
+nobody is there to answer the question.
+
+The same goes for a yes in the conversation. If the agent asks there to use one
+login that it names, your yes is for that login alone, and it asks again before
+it uses another.
 
 ## See or take back what you allowed
 
@@ -86,7 +108,8 @@ waldo permission live-desktop ask
 waldo permission accounts ask
 ```
 
-The change holds from an agent's next request. It does not end a plain yes,
+The command changes what the agents of the same installation go by, whichever
+shell you run it in. The change holds from an agent's next request. It does not end a plain yes,
 which holds until you quit the app or tell the agent to stop. Put `always` in
 place of `ask` to allow something for good.
 
@@ -95,9 +118,9 @@ installed it elsewhere.
 
 ## What Waldo can and cannot hold an agent to
 
-For your desktop, Waldo refuses the agent's requests until there is a yes. For
-passwords and accounts it cannot tell when an agent uses one, so it relies on
-the agent to ask.
+For your desktop, Waldo refuses the agent's requests until there is a yes. It
+cannot tell when an agent uses a saved password or signs in as you, so there it
+relies on the agent to ask.
 
 Neither is a defence against an agent that sets out to get round it. The
 `waldo` command, for one, asks nobody: it is there for you, and an agent that

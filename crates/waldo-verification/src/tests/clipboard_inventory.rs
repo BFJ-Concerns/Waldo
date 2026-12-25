@@ -226,6 +226,7 @@ fn passing_summary() -> ClipboardSummary {
         },
         unpreservable_prior_offer: UnpreservableOfferEvidence {
             receipt_status: "failed".into(),
+            error_code: Some(UNPRESERVABLE_CODE.into()),
             key_chords_unchanged: true,
             clipboard_unchanged: true,
         },
@@ -241,6 +242,7 @@ fn passing_summary() -> ClipboardSummary {
         }],
         cancellation: CancellationEvidence {
             receipt_status: "indeterminate".into(),
+            error_code: Some("cancelled".into()),
             application_outcome: "inconclusive".into(),
             stop_released_session: true,
             destination_digest_matched: false,
@@ -261,6 +263,7 @@ fn passing_summary() -> ClipboardSummary {
             restore_after_keep_failed_without_mutation: true,
         },
         controller_socket_removed: true,
+        problems: Vec::new(),
         teardown_error: None,
         privacy_scan: PrivacyScan {
             files_scanned: 0,
@@ -282,6 +285,14 @@ fn each_failed_clipboard_check_is_named_alone() {
         (
             |summary| summary.unpreservable_prior_offer.receipt_status = "executed".into(),
             "paste over an unpreservable clipboard refused",
+        ),
+        (
+            |summary| summary.unpreservable_prior_offer.error_code = Some("internal".into()),
+            "paste over an unpreservable clipboard refused",
+        ),
+        (
+            |summary| summary.cancellation.error_code = Some("backend_failure".into()),
+            "Stop came while the paste was waiting",
         ),
         (
             |summary| summary.text_routes[0].destination_digest_matched = false,
@@ -316,6 +327,54 @@ fn each_failed_clipboard_check_is_named_alone() {
         fail(&mut summary);
         assert_eq!(summary.failures(), [expected]);
     }
+}
+
+#[test]
+fn a_clipboard_not_given_back_at_the_end_hides_no_failed_check() {
+    let root = PrivateRoot::create_scratch("not-given-back").unwrap();
+    let mut summary = passing_summary();
+    summary.direct_values.utf8_exact = false;
+    let lost = || Err("no answer".into());
+
+    let told = with_clipboard_given_back(root.path(), Ok(summary), lost()).unwrap();
+
+    assert_eq!(
+        told.failures(),
+        [
+            "UTF-8 text exact",
+            "circuit ended cleanly (restoring the operator's clipboard: no answer)",
+        ]
+    );
+    let saved: Value =
+        serde_json::from_slice(&fs::read(root.path().join("summary.json")).unwrap()).unwrap();
+    assert_eq!(
+        saved["teardown_error"],
+        "restoring the operator's clipboard: no answer"
+    );
+    let error = with_clipboard_given_back(root.path(), Err("no fixture".into()), lost())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("no fixture") && error.contains("no answer"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_refusal_counts_only_for_its_own_reason() {
+    let refused = |code: &str| {
+        json!({"result": {"structuredContent": {"result": {"receipts": [
+            {"status": "failed", "error": {"code": code}}
+        ]}}}})
+    };
+    assert!(first_refused_with(
+        &refused("invalid_request"),
+        "invalid_request"
+    ));
+    assert!(!first_refused_with(
+        &refused("backend_failure"),
+        "invalid_request"
+    ));
 }
 
 #[test]

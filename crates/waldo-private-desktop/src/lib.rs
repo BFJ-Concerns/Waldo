@@ -35,6 +35,7 @@ use std::{
 mod compositor;
 mod display;
 mod runtime;
+mod surroundings;
 
 use runtime::Runtime;
 use waldo_endpoints::DesktopEndpoints;
@@ -374,7 +375,23 @@ const USER_DIRECTORY_OVERRIDES: &[&str] = &[
     "XDG_DATA_HOME",
     "XDG_CACHE_HOME",
     "XDG_STATE_HOME",
+    "CHROME_CONFIG_HOME",
+    "CHROME_USER_DATA_DIR",
 ];
+
+/// Every variable taken from a program that belongs to a private desktop,
+/// before what the desktop sets.
+fn removed_variables() -> impl Iterator<Item = &'static str> {
+    [
+        FOREIGN_DESKTOP_VARIABLES,
+        USER_DIRECTORY_OVERRIDES,
+        surroundings::FOREIGN_KEYRING_VARIABLES,
+        surroundings::DRIVER_CHOICES,
+    ]
+    .into_iter()
+    .flatten()
+    .copied()
+}
 
 /// One running private desktop and every process that belongs to it.
 #[derive(Debug)]
@@ -427,7 +444,8 @@ impl PrivateDesktop {
 
     /// The environment that places a launched program on this desktop and
     /// nowhere else: its runtime directory, Wayland display, Niri socket
-    /// and session bus set, the X11 display when available, and every variable
+    /// and session bus set, the X11 display when available, drawing held to
+    /// software as the desktop's compositor needs, and every variable
     /// that would lead the program to another desktop removed.
     /// A program that finds no display it can
     /// use under this environment fails to start; it never opens on the
@@ -482,11 +500,9 @@ fn launch_environment(
     x11_display: Option<&str>,
 ) -> LaunchEnvironment {
     let mut environment = LaunchEnvironment {
-        unset: FOREIGN_DESKTOP_VARIABLES
-            .iter()
-            .chain(USER_DIRECTORY_OVERRIDES)
-            .filter(|&&name| name != "DISPLAY" || x11_display.is_none())
-            .map(|name| (*name).to_owned())
+        unset: removed_variables()
+            .filter(|&name| name != "DISPLAY" || x11_display.is_none())
+            .map(str::to_owned)
             .collect(),
         ..LaunchEnvironment::default()
     };
@@ -498,6 +514,9 @@ fn launch_environment(
         "HOME",
         directory.join("home").to_string_lossy().into_owned(),
     );
+    for (name, value) in surroundings::drawing() {
+        set(name, value);
+    }
     if let Some(display) = x11_display {
         set("DISPLAY", display.to_owned());
     }
@@ -570,13 +589,19 @@ mod tests {
             "DISPLAY",
             "XAUTHORITY",
             "AT_SPI_BUS_ADDRESS",
+            "GNOME_KEYRING_CONTROL",
+            "GBM_BACKEND",
             "XDG_CONFIG_HOME",
             "XDG_DATA_HOME",
             "XDG_CACHE_HOME",
             "XDG_STATE_HOME",
+            "CHROME_CONFIG_HOME",
         ] {
             assert!(environment.unset.iter().any(|name| name == foreign));
             assert!(!environment.set.contains_key(foreign));
+        }
+        for name in environment.set.keys() {
+            assert!(!environment.unset.contains(name), "{name}");
         }
     }
 

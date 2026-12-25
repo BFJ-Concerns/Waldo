@@ -32,7 +32,7 @@ jobs:
           # Niri's windowed backend loads libxkbcommon-x11 at runtime.
           sudo apt-get install -y --no-install-recommends \
             libxkbcommon-dev libxkbcommon-x11-0 libx11-data \
-            systemd dbus-user-session at-spi2-core jq rsync wl-clipboard \
+            systemd dbus-user-session at-spi2-core gnome-keyring jq rsync wl-clipboard \
             xvfb xauth xwayland python3-gi gir1.2-gtk-4.0 \
             python3-pyside6.qttest python3-pyside6.qtwidgets qt6-wayland libgl1-mesa-dri \
             language-pack-gnome-fr-base \
@@ -74,6 +74,12 @@ jobs:
             target
           key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-
+
+      # Cargo goes by timestamps, and another commit's build output can be
+      # newer than this checkout. Sources touched now are newer than any of it,
+      # so Cargo builds every workspace crate from this commit.
+      - name: Have Cargo build the checked-out sources
+        run: git ls-files -z | xargs -0 touch --no-create --
 
       - name: Run the gate
         env:
