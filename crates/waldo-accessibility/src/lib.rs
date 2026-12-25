@@ -1526,10 +1526,32 @@ fn select_window_root(
             windows.push(other);
         }
     }
+    set_popups_aside(&mut candidates, windows.len());
     let nodes: Vec<_> = candidates.iter().map(|(_, node)| node).collect();
     let sole = nodes.len() == 1 && others.is_empty();
     let picked = pick_window_root(&nodes, &windows, sole);
     Ok(picked.map(|picked| candidates.swap_remove(picked)))
+}
+
+/// The roles that applications give a popup, such as a menu, which Niri does
+/// not list. GTK 3 calls its windows `frame`, `dialog` and the like, and its
+/// menus, drop-down lists and popups `window`.
+const POPUP_ROLES: [&str; 3] = ["window", "popup menu", "tool tip"];
+
+/// Takes what its application calls a popup out of `candidates`, where the
+/// rest that are showing are enough for the process to have one for each of
+/// the `windows` Niri lists. Where they are too few, one of those windows may
+/// be what is called a popup, as a GTK 3 splash screen can be, so all are left
+/// to be told apart by name and size.
+fn set_popups_aside(candidates: &mut Vec<(ObjectKey, RawNode)>, windows: usize) {
+    let is_popup = |node: &RawNode| POPUP_ROLES.contains(&node.role.as_str());
+    let shown = candidates
+        .iter()
+        .filter(|(_, node)| !is_popup(node) && node.is("showing"))
+        .count();
+    if shown >= windows {
+        candidates.retain(|(_, node)| !is_popup(node));
+    }
 }
 
 /// The index in `nodes` of the accessible window that is the first of
@@ -1549,8 +1571,8 @@ fn select_window_root(
 /// exactly. An application's extents are all larger than its windows or all
 /// smaller, so were any of those pairs wrong, some window would have none.
 ///
-/// An accessible window left over then is a popup, such as a menu, which
-/// Niri does not list, where it has no name and is not near the size of any
+/// An accessible window left over then is a popup that its application does not
+/// call one, as Qt's and Chromium's do not, where it has no name and is not near the size of any
 /// of those windows. One that is near may be that window with its shadow, and
 /// one that is named may be a window the application has hidden, so that the
 /// exact size is another's by chance: neither leaves the pairs certain.
@@ -3896,6 +3918,85 @@ mod tests {
             &[(None, 300.0, 150.0), palette],
             &[(Some("Hint"), 340.0, 170.0)],
             &[None, None],
+        );
+    }
+
+    #[test]
+    fn what_an_application_calls_a_popup_is_no_window_where_the_rest_account_for_them() {
+        // Each tree's role, name, size and whether it is showing.
+        type Tree<'a> = (&'a str, Option<&'a str>, f64, f64, bool);
+        let taken = |windows: &[Sized<'_>], trees: &[Tree<'_>]| -> Vec<Option<usize>> {
+            let listed: Vec<_> = windows
+                .iter()
+                .enumerate()
+                .map(|(id, (title, width, height))| {
+                    another(&id.to_string(), *title, rect(0.0, 0.0, *width, *height))
+                })
+                .collect();
+            listed
+                .iter()
+                .map(|window| {
+                    let others: Vec<_> = listed
+                        .iter()
+                        .filter(|other| other.id != window.id)
+                        .collect();
+                    let candidates = trees.iter().enumerate();
+                    let candidates =
+                        candidates.map(|(index, (role, name, width, height, showing))| {
+                            let mut tree = node(*name, Some(rect(0.0, 0.0, *width, *height)));
+                            tree.role = (*role).to_owned();
+                            tree.states =
+                                showing.then(|| "showing".to_owned()).into_iter().collect();
+                            (FakeDesktop::window_key(":1.1", index), tree)
+                        });
+                    super::select_window_root(candidates.collect(), window, &others, &|_| Ok(false))
+                        .unwrap()
+                        .ok()
+                        .map(|(key, _)| {
+                            (0..trees.len())
+                                .find(|index| key == FakeDesktop::window_key(":1.1", *index))
+                                .unwrap()
+                        })
+                })
+                .collect()
+        };
+        // GTK 3 tiled, with a header bar: no name, and a shadow in the size.
+        let window = (Some("editor"), 1920.0, 1080.0);
+        let frame = ("frame", None, 1968.0, 1128.0, true);
+        let menu = ("window", None, 1932.0, 86.0, true);
+        assert_eq!(taken(&[window], &[frame, menu]), [Some(0)]);
+        assert_eq!(taken(&[window], &[menu, frame]), [Some(1)]);
+        // A popup of just the window's size, or of its title, is not it.
+        for name in [None, Some("editor")] {
+            for role in ["window", "popup menu", "tool tip"] {
+                let popup = (role, name, 1920.0, 1080.0, true);
+                assert_eq!(taken(&[window], &[popup, frame]), [Some(1)]);
+            }
+        }
+        // What the application does not call a popup may be a window.
+        let unsaid = ("filler", None, 1932.0, 86.0, true);
+        assert_eq!(taken(&[window], &[frame, unsaid]), [None]);
+        // Beside a dialog the shadows leave the two in doubt, menu or none.
+        let dialog = (Some("Find"), 300.0, 150.0);
+        let its_tree = ("dialog", Some("Find"), 352.0, 202.0, true);
+        assert_eq!(
+            taken(&[window, dialog], &[frame, its_tree, menu]),
+            taken(&[window, dialog], &[frame, its_tree]),
+        );
+        assert_eq!(
+            taken(&[window, dialog], &[frame, its_tree, menu])[1],
+            Some(1)
+        );
+        // Niri lists a popup that GTK 3 opens with no window to belong to.
+        let splash = (None, 400.0, 300.0);
+        let its_tree = ("window", None, 400.0, 300.0, true);
+        assert_eq!(taken(&[splash], &[its_tree]), [Some(0)]);
+        let hidden = ("frame", None, 1920.0, 1080.0, false);
+        assert_eq!(taken(&[splash], &[hidden, its_tree]), [Some(1)]);
+        let named = ("frame", Some("editor"), 1968.0, 1128.0, true);
+        assert_eq!(
+            taken(&[window, splash], &[named, its_tree]),
+            [Some(0), Some(1)]
         );
     }
 
