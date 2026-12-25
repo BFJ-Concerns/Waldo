@@ -82,8 +82,9 @@ asks you in the conversation.
 If you tell the agent to use your own browser or a particular login, as in
 "look it up in my browser" or "sign in to the wiki with my saved password", it
 takes that as a yes for that browser or login, this once. It asks before it uses
-a browser, profile or password you did not mention. Where the browser is
-already open on your desktop, your app asks you about the desktop as well.
+any other, even one you mentioned without telling it to use it. Where the
+browser is already open on your desktop, your app asks you about the desktop as
+well.
 
 To let an agent use your desktop while you are away, allow it beforehand with
 `waldo permission live-desktop always`. A request alone won't do, because

@@ -122,6 +122,6 @@ MCP servers and delete the link you made in its skills directory.
 
 [Other MCP clients](usage.md#other-mcp-clients) describes the server itself:
 the MCP versions it speaks, how a session maps onto desktops, and the
-resources it serves. [Guidance for driving agents](agent-guidance.md) gives
-what an agent needs to be told, for an agent that takes instructions in a form
-of its own.
+resources it serves. [Guidance for driving agents](agent-guidance.md) says
+how to give an agent the skill's text where it can neither load a skill nor
+read those resources.

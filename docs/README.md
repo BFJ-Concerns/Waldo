@@ -9,7 +9,7 @@ may use your desktop or your accounts, read
 <!-- doc-index:start (generated region; do not hand-edit; regenerate with doc-indexes.sh) -->
 ## General
 
-- **[Guidance for driving agents](agent-guidance.md)** — What an agent driving Waldo needs to be told, for anyone adapting Waldo to another agent
+- **[Guidance for driving agents](agent-guidance.md)** — Giving Waldo's driving guidance to an agent that can neither load a skill nor read what an MCP server serves
 - **[Configuration](configuration.md)** — Every runtime and installer setting, with its default and effect, and how the keyboard layout is found
 - **[Connecting another agent](connecting-another-agent.md)** — Setting up an agent the installer does not set up itself, trying it, and what to do if it does not work
 - **[Building and testing Waldo](development.md)** — Building Waldo from source and running the gate, the live, private desktop and outside-in tests that prove a build
