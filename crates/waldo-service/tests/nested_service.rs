@@ -3588,7 +3588,7 @@ async fn a_login_page_is_filled_in(name: &str, browser: fn(&TestDirectory) -> Co
                 text("secret"),
                 pressed(&["Return"]),
             ],
-            "Waldo login: alice secret",
+            "Waldo login: alice secret.",
         ),
         // The page goes on showing the focus in its password field while the
         // address bar has the keyboard.
@@ -3605,7 +3605,7 @@ async fn a_login_page_is_filled_in(name: &str, browser: fn(&TestDirectory) -> Co
                 text("hidden"),
                 pressed(&["Return"]),
             ],
-            "Waldo login: someone@example.org hidden",
+            "Waldo login: someone@example.org hidden.",
         ),
         // The password field has the focus, so the click shows nothing.
         (
@@ -3617,7 +3617,7 @@ async fn a_login_page_is_filled_in(name: &str, browser: fn(&TestDirectory) -> Co
                 text("carol"),
                 pressed(&["Return"]),
             ],
-            "Waldo login: carol changed",
+            "Waldo login: carol changed.",
         ),
     ];
     for (actions, title) in acts {
@@ -3647,13 +3647,17 @@ async fn a_browser_is_worked_from_its_first_act(
     // What a refusal asks for next: the text as the first action. No route but
     // the clipboard's and the keyboard's takes these letters.
     page.act(vec![text("Zoë")]).await;
+    // Where the keyboard has no such letter the text is pasted, which only a
+    // field that gives its text can confirm, so the password goes without.
     page.act(vec![
         pressed(&["Tab"]),
-        text("pässword"),
+        text("secret"),
+        pressed(&["shift", "Tab"]),
+        text("Çelik"),
         pressed(&["Return"]),
     ])
     .await;
-    page.titled("Waldo login: Zoë pässword").await;
+    page.titled("Waldo login: Çelik secret.").await;
 
     // A new tab opens with the focus in its address bar, which the second of
     // these finds empty, and the third holding the address just entered.
