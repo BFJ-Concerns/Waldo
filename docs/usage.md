@@ -459,9 +459,9 @@ The result gives what stands. Where the call wanted a yes, it also gives the
 the client cannot put the question. It is `declined` too where the person ended
 their yes to something the call wants after it was sent. Where it is not
 `permitted`, a `message` tells the agent what to do, in the words of the refusal a
-request for the live desktop gets. Beside `permitted` there is one only after a
-yes in the Antigravity CLI, as above. `asked_now` says whether
-the person was asked during this call, or the outcome comes from what they had
+request for the live desktop gets. After a yes for this once in the Antigravity
+CLI the `message` also has the agent tell the person how to give an always, as
+above, whatever the `outcome`. `asked_now` says whether the person was asked during this call, or the outcome comes from what they had
 said before. Each permission reads `once` or `always` where such a yes stands,
 `ask` where none does, and `declined` where the person has said no to it since
 this `waldo-mcp` process started. An agent left to ask in its conversation does
@@ -780,8 +780,8 @@ executed.
 An error has a `code`, a `message` that gives the cause, and `retryable`, which
 says that another try may succeed. Go by the message as well: some requests that
 have to be changed first are marked retryable, such as a click outside the cited
-picture, and `lease_held` is not while a batch is running. Where an error stands
-says what ran:
+picture, and `lease_held` is not while a batch of the caller's own is running.
+Where an error stands says what ran:
 
 - An error with no receipts means the whole request was refused and nothing
   ran, with two exceptions after an `act`: a `backend_failure` whose message

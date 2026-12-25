@@ -909,10 +909,15 @@ impl Controller {
     ) -> Result<ExecutionAuthority, LeaseError> {
         self.require_connection(connection)?;
         let slot = self.slot(desktop)?;
-        if slot.active_execution.is_some() || self.execution_in_progress(connection) {
+        if self.execution_in_progress(connection) {
             return Err(LeaseError::ExecutionInProgress);
         }
-        if slot.ending.is_some() {
+        // Another connection's batch either runs under the lease that connection
+        // still holds, or is stopping after losing it.
+        let held_by_another = slot
+            .driving_session
+            .is_some_and(|session| session.owner != connection);
+        if slot.ending.is_some() || (slot.active_execution.is_some() && !held_by_another) {
             return Err(LeaseError::CleanupInProgress);
         }
         let acquired_lease = slot.driving_session.is_none();
@@ -1632,7 +1637,7 @@ mod tests {
         assert!(authority.cancellation().is_cancelled());
         assert!(matches!(
             begin(&mut controller, live, competitor, Duration::from_secs(1)),
-            Err(LeaseError::ExecutionInProgress | LeaseError::HeldBy(_))
+            Err(LeaseError::CleanupInProgress)
         ));
         controller.finish_execution(owner, Duration::from_secs(1));
         assert!(matches!(
@@ -1796,7 +1801,7 @@ mod tests {
 
         assert!(matches!(
             begin(&mut controller, live, next, Duration::from_secs(1)),
-            Err(LeaseError::ExecutionInProgress)
+            Err(LeaseError::CleanupInProgress)
         ));
 
         controller.finish_execution(owner, Duration::from_secs(1));
@@ -1829,6 +1834,16 @@ mod tests {
             begin(&mut controller, live, owner, Duration::from_secs(1)),
             Err(LeaseError::ExecutionInProgress)
         ));
+
+        // Another connection waits for the lease, which outlasts the batch.
+        let other = controller.connect();
+        for _ in 0..2 {
+            assert!(matches!(
+                begin(&mut controller, live, other, Duration::from_secs(1)),
+                Err(LeaseError::HeldBy(holder)) if holder == owner
+            ));
+            controller.finish_execution(owner, Duration::from_secs(1));
+        }
     }
 
     #[test]

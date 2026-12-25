@@ -12,8 +12,9 @@ use crate::{ConnectionId, DesktopId, DrivingSessionId};
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DesktopSelector {
-    /// Start a private desktop of your own. Send it once, and name the desktop
-    /// as `existing` afterwards: sent again, it can start another, empty one.
+    /// Start a private desktop of your own, or return the one you have already.
+    /// Send it once, and name the desktop as `existing` afterwards: sent again,
+    /// it can start another, empty one.
     // Where the caller is one connection, later requests that select it find
     // it as it was left; where each request is a caller of its own, as under
     // MCP 2026-07-28, each starts a new desktop.

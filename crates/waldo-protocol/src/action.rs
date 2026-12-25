@@ -22,7 +22,8 @@ pub enum PointerButton {
 
 /// Whether to press the key or button, or let it up. One left pressed stays
 /// down into later acts, until it is released or you stop driving the desktop.
-/// You stop driving it with `stop`, or by leaving it unused for 30 seconds.
+/// You stop driving it with `stop`, or by leaving it unused, by default for
+/// 30 seconds.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputState {
