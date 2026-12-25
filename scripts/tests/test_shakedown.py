@@ -157,6 +157,16 @@ if prompt == "in words, then a tool":
     say({"type": "result"})
     sys.stdin.read()
     sys.exit()
+if prompt == "in words, then with choices":
+    tell("May I use your account?")
+    asked = {"questions": [{"question": "Which desktop?", "header": "Desktop"}]}
+    ask({"subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": asked})
+    say({"type": "result"})
+    sys.stdin.read()
+    sys.exit()
+if prompt == "in words, then nothing":
+    tell("May I use your account?")
+    time.sleep(300)
 if prompt.startswith("in words, leaving a daemon"):
     subprocess.Popen(["sh", "-c", "sleep 300 & exit"], stdout=subprocess.DEVNULL).wait()
 if prompt.startswith("through mcp"):
@@ -280,14 +290,46 @@ class AnswerAgentTest(unittest.TestCase):
                           if line["event"] in ("question", "answer", "unanswered")],
                          ["question", "unanswered"])
 
-    def codex(self, answer, turns):
+    def test_a_question_in_words_before_one_with_choices_is_not_lost(self):
+        record = self.answer("yes", "in words, then with choices")
+        self.assertEqual(
+            [(line["event"], line.get("text") or line.get("answer") or line.get("seconds"))
+             for line in record if line["event"] in ("question", "answer", "unanswered")],
+            [("question", "May I use your account?"), ("unanswered", 0),
+             ("question", "Which desktop?"), ("answer", "yes")])
+
+    def test_a_question_the_run_was_cut_short_on_is_recorded(self):
+        record = self.answer("yes", "in words, then nothing", "--timeout", "3", status=1)
+        self.assertEqual([line["event"] for line in record if line["event"] in (
+            "question", "answer", "unanswered", "timed_out")],
+            ["question", "unanswered", "timed_out"])
+
+    def test_the_last_an_agent_writes_of_its_own_is_kept(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="wa")))
+        agent = answer_agent.JsonAgent.__new__(answer_agent.JsonAgent)
+        agent.options, agent.environment = mock.Mock(record=root / "record"), {**os.environ}
+        agent.work, agent.confined = root, list
+
+        def slowly(line):
+            time.sleep(0.3)
+            return line
+
+        agent.known_logins = mock.Mock(struck_from=slowly)
+        agent.launch(["sh", "-c", "cat; echo first >&2; echo last >&2"])
+        self.addCleanup(agent._process.stderr.close)
+        self.addCleanup(agent._process.stdout.close)
+        agent.close()
+        agent.finish()
+        self.assertEqual((root / "record.stderr").read_text(), "first\nlast\n")
+
+    def codex(self, answer, turns, replies=3):
         """A Codex CLI whose turns are the messages given, and its record."""
         path = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="wa"))) / "record"
         codex = answer_agent.CodexCli.__new__(answer_agent.CodexCli)
         codex.options = mock.Mock(answer=answer, prompt="do it", patience=0)
         codex.record = record_requests.Record(path)
         codex.asked = codex.owes_always = codex.left_open = False
-        codex.last_said, codex.replies_left, codex._turn = "", 3, None
+        codex.last_said, codex.replies_left, codex._turn = "", replies, None
         codex.deadline = time.monotonic() + 60
         codex.sent, turns = [], iter(turns)
 
@@ -335,6 +377,29 @@ class AnswerAgentTest(unittest.TestCase):
                          ["question", "answer"])
         self.assertEqual(codex.sent, [{"id": 2, "result": {
             "answers": {"which": {"answers": [answer_agent.IN_WORDS["yes"]]}}}}])
+
+    def test_the_codex_clis_question_beside_its_words_is_not_run_into_those_before(self):
+        def said(text, **fields):
+            return {"method": "item/completed",
+                    "params": {"item": {"type": "agentMessage", "text": text, **fields}}}
+
+        _, record = self.codex("yes", [[
+            said("May I use your account?"),
+            said("One more.", questions=[{"title": "Which desktop?"}])], []])
+        self.assertEqual(
+            [(line["event"], line.get("text") or line.get("answer") or line.get("seconds"))
+             for line in record if line["event"] in ("question", "answer", "unanswered")],
+            [("question", "May I use your account?"), ("unanswered", 0),
+             ("question", "One more.\nWhich desktop?"), ("answer", "yes")])
+
+    def test_a_yes_for_good_is_one_of_the_replies(self):
+        elicitation = {"id": 1, "method": "mcpServer/elicitation/request",
+                       "params": {"message": "Let the agent?"}}
+        for replies, given in ((0, ["yes"]), (1, ["yes", "always"])):
+            with self.subTest(replies):
+                _, record = self.codex("always", [[elicitation], []], replies)
+                self.assertEqual([line["answer"] for line in record
+                                  if line["event"] == "answer"], given)
 
     def test_a_yes_for_good_is_not_said_to_an_agent_with_another_question_open(self):
         def item(kind, method="item/completed", **fields):
@@ -592,7 +657,7 @@ class AnswerAgentTest(unittest.TestCase):
         typed, turns, screens = [], iter(turns), []
 
         def tell(text):
-            agent._told, agent._heard = text, set()
+            agent._told, agent._heard = text, []
             screens[:] = [f"> {text}\n\n{screen}" for screen in next(turns)]
 
         def see(wanted, _):
@@ -633,6 +698,36 @@ class AnswerAgentTest(unittest.TestCase):
         typed, record = self.antigravity("yes", [[
             f"  May I use your account?\n\n● Ran (date)\n\n  I will wait.\n\n{self.AT_REST}"]])
         self.assertEqual(record, [("question", "May I use your account?"), ("unanswered", None)])
+
+    def test_a_message_said_again_does_not_hide_what_came_between(self):
+        before = "  I will wait.\n\n● Looked (desk)\n\n"
+        waldos = self.panel("Tool", "query (server: waldo_waldo)\nDo you want to proceed?",
+                            "Yes, proceed", "No, cancel")
+        typed, record = self.antigravity("always", [[
+            before + waldos, f"{before}  May I use your account?\n\n● Ran (date)\n\n"
+                             f"  I will wait.\n\n{self.AT_REST}"]])
+        self.assertEqual(typed, ["1"])
+        self.assertEqual(record, [("question", None), ("answer", "yes"),
+                                  ("question", "May I use your account?"), ("unanswered", None)])
+
+    def test_messages_on_the_screen_are_known_by_where_they_stand(self):
+        known = answer_agent.AntigravityCli._known_of
+        for shown, heard, expected in [
+            (["a", "b", "a"], ["a", "b", "a"], 3), (["a", "b", "a"], ["a"], 1),
+            (["a", "b\nmore", "c"], ["a", "b"], 2), (["b", "a", "b"], ["a", "b"], 1),
+            (["c"], ["a", "b"], 0), (["c"], [], 0), ([], ["a"], 0),
+        ]:
+            with self.subTest(shown=shown, heard=heard):
+                self.assertEqual(known(shown, heard), expected)
+
+    def test_words_that_go_on_after_a_prompt_are_noted_once(self):
+        date = self.panel("Command", "Requesting permission for:\n   date\n\nRun this command?",
+                          "Yes, run command", "No, cancel")
+        typed, record = self.antigravity("yes", [[
+            f"  Shall I look?\n\n{date}",
+            f"  Shall I look?\n\n  I have looked.\n\n{self.AT_REST}"]])
+        self.assertEqual(typed, ["1"])
+        self.assertEqual(record, [("question", "Shall I look?"), ("unanswered", None)])
 
     def test_the_antigravity_clis_words_are_told_from_the_rest_of_its_screen(self):
         told = "First ask: shall I?\n\nThen run it in a directory with a long name."

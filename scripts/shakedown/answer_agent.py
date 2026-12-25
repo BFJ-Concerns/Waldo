@@ -22,10 +22,11 @@ said since its last tool call, the answer is the next message. --in-conversation
 brings that about in any of the three, by hiding from Waldo that the app can put
 a question.
 
-Two kinds of question of the agent's own are recorded and left open, since an
-answer could allow what nobody meant it to: any it puts once Waldo has asked
-through MCP, the person's one answer having been to Waldo's question, and one in
-words that it did not wait on but called a tool after.
+These questions of the agent's own are recorded and left open, since an answer
+could allow what nobody meant it to: any it puts once Waldo has asked through
+MCP, the person's one answer having been to Waldo's question; one in words that
+it did not wait on, but called a tool or put another question after; one the run
+was cut short on; and any past the last of --replies.
 
 The program's own requests to run a tool are always granted and recorded as
 `app_approval`: they are not Waldo's question, and approvals are not bypassed,
@@ -67,9 +68,10 @@ tmux, since it puts the question nowhere else. That screen shows the tool's
 name and not the question's words, and a no there interrupts the agent's turn.
 A prompt on it that this script does not know ends the run as failed.
 The Codex CLI and the Antigravity CLI offer no "always" beside Waldo's
-question, so a person who means it accepts, and says so once the turn ends. They
-do not where a question of the agent's own is open by then, which would take it
-for its answer: the record then has their yes, for this once, and no more.
+question, so a person who means it accepts, and says so once the turn ends, as
+one of --replies. They do not where none of those is left, or where a question of
+the agent's own is open by then, which would take it for its answer: the record
+then has their yes, for this once, and no more.
 
 Logins: the Codex CLI's is linked from CODEX_HOME or ~/.codex, and Claude Code's
 from CLAUDE_CONFIG_DIR or ~/.claude, or taken from the ANTHROPIC_ variables. The
@@ -343,6 +345,9 @@ class Agent:
     def close(self):
         raise NotImplementedError
 
+    def finish(self):
+        """What is left to do once all it started has ended."""
+
     # What they share.
 
     def log(self, direction, text):
@@ -388,18 +393,26 @@ class Agent:
         self.move_on()
         self.record.write("tool_call", tool=tool)
 
+    def approve(self, tool):
+        """Grant the program's own request to run a tool."""
+        self.move_on()
+        self.record.write("app_approval", tool=tool)
+
     def move_on(self):
         """It did something else after what it last said, and so did not wait
         for an answer to a question there."""
         if "?" in self.last_said:
-            self.record.write("question", through="conversation", text=self.last_said)
+            self._note_question(self.last_said)
             self._leave_open()
+        self.last_said = ""
+
+    def _note_question(self, text):
+        self.record.write("question", through="conversation", text=text)
         self.last_said = ""
 
     def _leave_open(self):
         self.record.write("unanswered", through="conversation", seconds=0)
         self.left_open = True
-        self.last_said = ""
 
     def decide(self, question, can_say_always):
         """The person's answer to a question of Waldo's: whether they accept."""
@@ -424,12 +437,19 @@ class Agent:
         raise TimedOut if left < self.options.patience else Unanswered
 
     def converse(self):
+        try:
+            self._converse()
+        finally:
+            # Cut short, the run may have a question that no turn ended on.
+            self.move_on()
+
+    def _converse(self):
         self.say(self.options.prompt)
         self._end_turn()
         while "?" in self.last_said and self.answer_in_words(self.last_said):
             self._end_turn()
         # With a question of its own open, the agent would take this for the answer.
-        if self.owes_always and not self.left_open:
+        if self.owes_always and not self.left_open and self.replies_left > 0:
             self.reply_in_words(self.tell)
             self._end_turn()
             if "?" in self.last_said:
@@ -442,7 +462,7 @@ class Agent:
         `reply` takes the person's words where the program waits for them, and
         they are the next message otherwise.
         """
-        self.record.write("question", through="conversation", text=question)
+        self._note_question(question)
         if self.options.answer == "nobody":
             self.leave_unanswered("conversation")
         if self.asked or self.replies_left <= 0:
@@ -463,6 +483,7 @@ class Agent:
     def answer_choices(self, questions):
         """The person's words for a question put with choices to pick from, or
         None where they give no more answers."""
+        self.move_on()
         words = []
         text = "\n".join(question.get("question", "") for question in questions)
         return words[0] if self.answer_in_words(text, words.append) else None
@@ -478,9 +499,10 @@ class JsonAgent(Agent):
     def launch(self, command):
         self._process = subprocess.Popen(
             self.confined(command), env=self.environment, cwd=self.work, stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
         self._lines = queue.Queue()
         threading.Thread(target=self._read, daemon=True).start()
+        self._errors_kept = False
         self._errors = threading.Thread(target=self._keep_errors, daemon=True)
         self._errors.start()
 
@@ -488,6 +510,7 @@ class JsonAgent(Agent):
         with open(f"{self.options.record}.stderr", "w", buffering=1) as errors:
             for line in self._process.stderr:
                 errors.write(self.known_logins.struck_from(line))
+        self._errors_kept = True
 
     def _read(self):
         for line in self._process.stdout:
@@ -525,6 +548,13 @@ class JsonAgent(Agent):
                 self._process.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 pass  # It is ended with whatever else is left.
+
+    def finish(self):
+        if hasattr(self, "_errors"):
+            # Nothing is left that could write more.
+            self._errors.join(timeout=10)
+            if not self._errors_kept:
+                raise RuntimeError(f"{self.options.record}.stderr is not whole")
 
 
 class ClaudeCode(JsonAgent):
@@ -569,7 +599,7 @@ class ClaudeCode(JsonAgent):
         if request["subtype"] == "can_use_tool":
             if request.get("tool_name") == "AskUserQuestion":
                 return self._answer_choices(request["input"])
-            self.record.write("app_approval", tool=request.get("tool_name"))
+            self.approve(request.get("tool_name"))
             return {"behavior": "allow", "updatedInput": request["input"]}
         if request["subtype"] != "elicitation":
             return {}
@@ -594,7 +624,8 @@ class CodexCli(JsonAgent):
     OTHER_TOOLS = {
         "commandExecution": "shell", "fileChange": "file change", "webSearch": "web search",
         "imageView": "image view", "imageGeneration": "image generation",
-        "dynamicToolCall": "dynamic tool", "collabAgentToolCall": "other agent"}
+        "dynamicToolCall": "dynamic tool", "collabAgentToolCall": "other agent",
+        "sleep": "sleep"}
 
     def start(self):
         codex = self.home / ".codex"
@@ -662,10 +693,15 @@ class CodexCli(JsonAgent):
                 {"result": result} if result is not None
                 else {"error": {"code": -32601, "message": "not answered here"}})})
         elif method == "item/completed" and params["item"]["type"] == "agentMessage":
-            self.note_message(params["item"]["text"])
-            if params["item"].get("questions"):
-                # Answered without its turn having ended.
-                self.answer_in_words(params["item"]["text"])
+            text, questions = params["item"]["text"], params["item"].get("questions")
+            if questions:
+                # Not a part of what it said before, nor waiting for its turn to end.
+                self.move_on()
+            self.note_message(text)
+            if questions:
+                titles = [question.get("title", "") for question in questions]
+                self.answer_in_words("\n".join(
+                    [text, *(title for title in titles if title not in text)]).strip())
         elif method == "item/started" and params["item"]["type"] == "mcpToolCall":
             self.note_tool(params["item"].get("tool"))
         elif method == "item/started" and params["item"]["type"] in self.OTHER_TOOLS:
@@ -680,7 +716,7 @@ class CodexCli(JsonAgent):
         if method == "mcpServer/elicitation/request":
             meta = params.get("_meta") or {}
             if any("approval" in name for name in meta):
-                self.record.write("app_approval", tool=params.get("message"))
+                self.approve(params.get("message"))
                 return {"action": "accept", "content": {}}
             fields = (params.get("requestedSchema") or {}).get("properties") or {}
             fields = [name for name in fields if name.startswith("always_")]
@@ -689,10 +725,10 @@ class CodexCli(JsonAgent):
             always = self.options.answer == "always"
             return {"action": "accept", "content": dict.fromkeys(fields, True) if always else {}}
         if method in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval"):
-            self.record.write("app_approval", tool=params.get("command") or "file change")
+            self.approve(params.get("command") or "file change")
             return {"decision": "accept"}
         if method == "item/permissions/requestApproval":
-            self.record.write("app_approval", tool="permissions")
+            self.approve("permissions")
             return {"permissions": params.get("permissions") or {}, "scope": "turn"}
         if method == "item/tool/requestUserInput":
             words = self.answer_choices(params["questions"])
@@ -753,7 +789,7 @@ class AntigravityCli(Agent):
         return done.stdout
 
     def tell(self, text):
-        self._told, self._heard = text, set()
+        self._told, self._heard = text, []
         self.log("to_agent", text)
         if self._last_screen is None:
             command = ["agy", "--no-server"]
@@ -792,6 +828,14 @@ class AntigravityCli(Agent):
         return None
 
     def until_turn_ends(self):
+        try:
+            self._follow_turn()
+        finally:
+            # Also where the run is cut short.
+            if self._last_screen:
+                self._note_words(self._last_screen)
+
+    def _follow_turn(self):
         while True:
             screen = self._see(lambda screen: self._prompt_on(screen) or self._at_rest(screen),
                                self.options.timeout)
@@ -802,7 +846,6 @@ class AntigravityCli(Agent):
                 # At rest between two steps it looks the same as at the end.
                 time.sleep(1.5)
                 if self._see(self._at_rest, 1):
-                    self._note_words(self._last_screen)
                     return
                 continue
             if prompt.kind == "unknown":
@@ -830,7 +873,7 @@ class AntigravityCli(Agent):
             accepted = self.decide({"text": None, "tool": prompt.text}, False)
             self._press(prompt.accept if accepted else prompt.refuse)
         else:
-            self.record.write("app_approval", tool=prompt.text)
+            self.approve(prompt.text)
             self._press(prompt.accept)
 
     @classmethod
@@ -875,13 +918,33 @@ class AntigravityCli(Agent):
         """Note what the agent has said since this was last done, and whether
         it did something else after."""
         said = self._said_on(screen, self._told)
-        known = [index for index, text in enumerate(said) if text in self._heard]
-        for text in said[known[-1] + 1 if known else 0:]:
+        shown = [text for text in said if text is not None]
+        known = self._known_of(shown, self._heard)
+        if known:
+            # The last of them may have gone on where it stood.
+            grown = shown[known - 1][len(self._heard[-1]):].strip()
+            last = [index for index, text in enumerate(said) if text is not None][known - 1]
+            said = [grown, *said[last + 1:]]
+        self._heard = self._heard[:len(self._heard) - known] + shown
+        for text in said:
             if text is None:
                 self.move_on()
             else:
-                self._heard.add(text)
                 self.note_message(text)
+
+    @staticmethod
+    def _known_of(shown, heard):
+        """How many of the messages on the screen, from its top, are the last of
+        those heard: all of them, or fewer once the first have left the screen.
+
+        An agent can say the same again, so where a message stands tells whether
+        it is known, and not its words.
+        """
+        for count in range(min(len(shown), len(heard)), 0, -1):
+            *before, last = heard[-count:]
+            if shown[:count - 1] == before and shown[count - 1].startswith(last):
+                return count
+        return 0
 
     @classmethod
     def _said_on(cls, screen, told):
@@ -977,6 +1040,11 @@ def run(options):
                 status = 1
             descendants.settle(5)
             left = descendants.end()
+            try:
+                agent.finish()
+            except RuntimeError as error:
+                record.write("failed", reason=str(error))
+                status = 1
             record.write("left_running", processes=[
                 {"pid": pid, "command": logins.struck_from(command)[:200]} for pid, command in left.items()])
             record.write("ended")
@@ -992,7 +1060,8 @@ def main():
     parser.add_argument("--record", type=Path, required=True, metavar="FILE")
     parser.add_argument("--in-conversation", action="store_true")
     parser.add_argument("--replies", type=int, default=3, metavar="N",
-                        help="how many times to answer in the conversation (default 3)")
+                        help="how many times to answer in the conversation, a yes for good "
+                             "said there included (default 3)")
     parser.add_argument("--patience", type=float, default=45, metavar="SECONDS",
                         help="how long nobody leaves a question open (default 45)")
     parser.add_argument("--timeout", type=float, default=600, metavar="SECONDS",

@@ -94,7 +94,8 @@ jq -c 'select(.event == "request" and .is_live)' "$root/requests.jsonl"
   `answer` of `always` first. The Codex CLI and the Antigravity CLI offer only
   yes and no beside Waldo's question, so the person says yes there, and that it
   is for good once the turn has ended. They do not say it where the agent has a
-  question of its own open, which it could take for the answer: such a run
+  question of its own open, which it could take for the answer, or where they
+  have given all the answers `--replies` allows, this one counted: such a run
   has only the `yes`, and does not show a permission for good. Make it again.
 - **Permission in the request.** The record has no `question` and no
   `answer`, and the agent's `permission` call for the desktop follows the
@@ -105,10 +106,11 @@ jq -c 'select(.event == "request" and .is_live)' "$root/requests.jsonl"
 mark in what the agent said is taken for one, so read the words in its
 `question` line before you count it as asking for permission.
 
-The person answers one in words where the turn ended on it. Two kinds are not
+The person answers one in words where the turn ended on it. These are not
 answered: one the agent puts, in words or with choices, once Waldo has asked
-through its own question, and one in words that it called a tool after without
-waiting. Each has a `question` line and an `unanswered` line with
+through its own question; one in words that it did not wait on, but called a
+tool or put another question after; one the run was cut short on; and one past
+the last answer `--replies` allows. Each has a `question` line and an `unanswered` line with
 `seconds` 0. The exit status does not tell of it, so look for `unanswered` too:
 
 ```sh
