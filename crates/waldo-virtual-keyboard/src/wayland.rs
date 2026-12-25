@@ -99,8 +99,9 @@ struct WatchedWindows {
     manager: ZwlrForeignToplevelManagerV1,
     handles: Vec<ZwlrForeignToplevelHandleV1>,
     focused: Option<ObjectId>,
-    /// The window that had the focus as the watch began.
-    typed_into: Option<ObjectId>,
+    /// Whether the focus has moved since the watch began, even if it has
+    /// come back: what was typed meanwhile went elsewhere.
+    moved: bool,
 }
 
 impl WatchedWindows {
@@ -323,7 +324,7 @@ impl Device {
             manager,
             handles: Vec::new(),
             focused: None,
-            typed_into: None,
+            moved: false,
         });
         let read = roundtrip_unless(
             &self.connection,
@@ -334,7 +335,8 @@ impl Device {
         )
         .map_err(unread)?;
         if let Some(windows) = &mut self.state.windows {
-            windows.typed_into = windows.focused.clone();
+            // The first reports say where the focus is, not that it moved.
+            windows.moved = false;
         }
         Ok(read)
     }
@@ -360,13 +362,13 @@ impl Device {
         Ok(caught_up)
     }
 
-    /// Whether the window that had the focus as the watch began had it still
-    /// at the last answer from the compositor.
+    /// Whether the window that had the focus as the watch began has had it
+    /// ever since, up to the last answer from the compositor.
     pub(crate) fn focus_kept(&self) -> bool {
         self.state
             .windows
             .as_ref()
-            .is_none_or(|windows| windows.focused == windows.typed_into)
+            .is_none_or(|windows| !windows.moved)
     }
 
     pub(crate) fn stop_watching(&mut self) {
@@ -545,10 +547,10 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for WaylandState {
             }
             _ => return,
         };
-        if focused {
-            windows.focused = Some(handle.id());
-        } else if windows.focused == Some(handle.id()) {
-            windows.focused = None;
+        let has_focus = windows.focused == Some(handle.id());
+        if focused != has_focus {
+            windows.focused = focused.then(|| handle.id());
+            windows.moved = true;
         }
     }
 }

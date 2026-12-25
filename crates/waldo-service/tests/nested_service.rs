@@ -1708,9 +1708,10 @@ async fn typing_stops_where_its_window_loses_the_focus() {
             })
             .await;
         }
+        // No more than one burst, which is eight digits, is ever in doubt.
         let strayed = digits(&other_record);
         assert!(
-            strayed <= doubtful,
+            strayed <= doubtful && doubtful <= 8,
             "{turn:?}: {strayed} strayed: {error:?}"
         );
     }

@@ -1498,6 +1498,30 @@ mod recorded_dispatch_tests {
     }
 
     #[test]
+    fn a_focus_that_went_and_came_back_within_a_burst_still_stops_the_text() {
+        let keyboard = ScriptedKeyboard::start("us");
+        let mut controller = Controller::new(Duration::from_secs(30));
+        let move_focus = keyboard.focus_switch();
+        once_queued(&keyboard, 2, move || {
+            move_focus();
+            move_focus();
+        });
+        let failure = keyboard
+            .executor()
+            .execute(&typed(&"a".repeat(200)), &token(&mut controller))
+            .unwrap_err();
+        assert_eq!(failure.error().code, ErrorCode::FocusChanged);
+        assert!(
+            failure
+                .error()
+                .message
+                .contains("the last 7 of those may have gone to another window"),
+            "{failure:?}"
+        );
+        assert_eq!(keys(&keyboard.finish()).len(), 14);
+    }
+
+    #[test]
     fn text_that_loses_its_window_leaves_an_earlier_actions_key_held() {
         let keyboard = ScriptedKeyboard::start("us");
         let b = keyboard.keycode("b");
@@ -1639,6 +1663,10 @@ mod recorded_dispatch_tests {
             .executor()
             .execute(&typed("a line\n"), &token(&mut controller))
             .unwrap();
+        let enter = keyboard.keycode("Return");
+        let sent = keys(&keyboard.finish());
+        assert_eq!(sent.len(), 14);
+        assert_eq!(sent[12..], [(enter, true), (enter, false)]);
     }
 
     #[test]
