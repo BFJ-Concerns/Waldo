@@ -7,27 +7,25 @@ use crate::{
     Predicate, ProtocolError, RequestId, SourceSelector, WindowId, WindowState, WorkspaceState,
 };
 
-/// Parameters for a fresh or continued visual observation.
+/// What to picture, on which desktop.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObserveRequest {
     pub source: SourceSelector,
+    /// An earlier observation of the same source, to have the result's
+    /// `continuation` say whether the picture, layout or focus has changed since.
     pub continue_from: Option<ObservationId>,
+    /// Whether to list the elements of the focused window, with the handles
+    /// that act takes. `accessibility_limitation` in the result says what is
+    /// missing from the list, and why.
     pub include_accessibility: bool,
-    /// The window whose elements to read in place of the focused window's, by
-    /// its `id` from a Query with `include_windows` true. It has to be on the
-    /// workspace the observed output shows, and needs no focus. Nor do the
-    /// accessibility operations `invoke`, `set_text`, `set_value` and
-    /// `select` on its elements, in a batch citing this observation. The
-    /// operation `focus`, keys, text, pastes and pointer input still need the
-    /// window focused. Waldo cannot tell whether a tiled window is scrolled
-    /// out of view or covered, so act on an element only where the image
-    /// shows it in plain sight. Refused as `invalid_request` unless
-    /// `include_accessibility` is true.
+    /// List this window's elements instead of the focused one's, with no need
+    /// to focus it. It has to be on the workspace that the observed output
+    /// shows, and `include_accessibility` has to be true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accessibility_window: Option<WindowId>,
-    /// The desktop to observe. A request naming none observes the caller's
-    /// own private desktop, standing it up as `private` would.
+    /// The desktop to observe. Always name it: left out, it is taken as
+    /// `private`.
     pub desktop: Option<DesktopSelector>,
 }
 
@@ -46,15 +44,16 @@ impl ObserveRequest {
     }
 }
 
-/// One ordered, observation-grounded action batch.
-///
-/// It runs on the desktop its cited observation was taken on, and names no
-/// desktop of its own.
+/// Input for the desktop that the cited observation was taken on.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActRequest {
+    /// The observation you planned this from: its `id`, from observe or from an
+    /// earlier act. Points have to lie inside what it shows.
     pub observation_id: ObservationId,
     pub actions: Vec<Action>,
+    /// Conditions to check once the actions have run, which
+    /// `application_outcome` then reports on. May be empty.
     pub verification: Vec<Predicate>,
 }
 
@@ -70,15 +69,14 @@ impl ActRequest {
     }
 }
 
-/// Selects optional detail for a read-only desktop-state query.
+/// What to list, for which desktop.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueryRequest {
+    /// Whether to list the open windows.
     pub include_windows: bool,
-    /// The desktop whose outputs, windows, focus and lease to report. A
-    /// request naming none reports the caller's own private desktop,
-    /// standing it up as `private` would. The list of desktops is reported
-    /// either way.
+    /// The desktop to report on. Always name it: left out, it is taken as
+    /// `private`.
     pub desktop: Option<DesktopSelector>,
 }
 
@@ -93,8 +91,7 @@ impl QueryRequest {
     }
 }
 
-/// Requests cancellation and lease release for the caller's driving session
-/// on every desktop it drives.
+/// Takes nothing: it covers every desktop you are driving.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StopRequest {}

@@ -1,7 +1,13 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// A position in the compositor's logical desktop coordinate space.
+/// A position in logical desktop coordinates, not in pixels of the picture.
+///
+/// A point that is a fraction `f` of the way across the picture is at
+/// `logical_bounds.origin.x + f * logical_bounds.width`, and likewise down.
+/// `logical_bounds` is in the observation's `coordinates` or, where the
+/// picture came in parts, in the line before the part the point is in. An
+/// element's `bounds` are in these coordinates already.
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LogicalPoint {
@@ -17,7 +23,7 @@ pub struct LogicalDelta {
     pub y: f64,
 }
 
-/// A rectangle in the compositor's logical desktop coordinate space.
+/// A rectangle in logical desktop coordinates, the same that points are in.
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LogicalRect {

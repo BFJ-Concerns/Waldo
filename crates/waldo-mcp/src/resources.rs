@@ -5,7 +5,7 @@
 use serde_json::{Value, json};
 
 use crate::{
-    guidance::{SKILL_URI, SKILL_URI_PREFIX, read_resource, skill_resources},
+    guidance::{SKILL_URI, read_resource, skill_resources},
     jsonrpc::RpcFailure,
     revision::Era,
 };
@@ -40,8 +40,7 @@ pub(crate) fn read(era: Era, params: Option<&Value>) -> Result<Value, RpcFailure
     };
     let contents = read_resource(uri).ok_or_else(|| {
         let message = format!(
-            "no resource at {uri}: this server serves the desktop-control skill, \
-             {SKILL_URI} and the files it names under {SKILL_URI_PREFIX}"
+            "no resource at {uri}: this server serves the desktop-control skill, at {SKILL_URI}"
         );
         match era {
             Era::Modern => RpcFailure::invalid_params(message),
