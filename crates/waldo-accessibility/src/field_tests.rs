@@ -13,7 +13,7 @@ use waldo_controller::test_batch::token;
 use waldo_protocol::ErrorCode;
 
 use super::*;
-use crate::scripted::{Answer, Field, ScriptedBus};
+use crate::scripted::{Answer, Embedded, Field, ScriptedBus};
 
 /// The backend on `bus`, with the handle of the field that has focus.
 fn focused_field(bus: &ScriptedBus) -> (AccessibilityBackend, ElementHandle) {
@@ -543,5 +543,116 @@ fn text_that_may_belong_inside_something_embedded_is_refused() {
         // Which leaves the automatic route another to try.
         assert_eq!(failure.error().code, ErrorCode::UnsupportedCapability);
         assert_nothing_entered(&bus, text);
+    }
+}
+
+/// A paragraph with the caret at `caret`, or without it at -1.
+fn paragraph(text: &str, caret: i32) -> Embedded {
+    Embedded {
+        text: text.into(),
+        caret,
+        selection: None,
+        role: atspi_common::Role::Paragraph,
+    }
+}
+
+/// A field whose text holds `embedded` alone, with its own caret or selection
+/// at `selection`.
+fn rich_text(
+    selection: (i32, i32),
+    embedded: Vec<Embedded>,
+    script: impl Fn(&str, &mut Field) -> Answer + Send + Sync + 'static,
+) -> ScriptedBus {
+    let bus = ScriptedBus::start(&"\u{fffc}".repeat(embedded.len()), selection, script);
+    bus.change(|field| field.embedded = embedded);
+    bus
+}
+
+/// Whether a paste of `text` is confirmed once it has left the field on `bus`
+/// holding `after`.
+fn pasted(bus: &ScriptedBus, text: &str, after: Vec<Embedded>) -> bool {
+    let (backend, field) = focused_field(bus);
+    let Ok(PasteReadback::Expected(paste)) = block_on(backend.prepare_paste(&field, text)) else {
+        panic!("no readback for {text:?}: {:?}", bus.calls());
+    };
+    assert!(!block_on(paste.confirmed()), "confirmed before the paste");
+    bus.change(|field| {
+        field.text = "\u{fffc}".repeat(after.len());
+        field.embedded = after;
+    });
+    block_on(paste.confirmed())
+}
+
+#[test]
+fn a_paste_into_a_paragraph_is_confirmed_by_what_the_paragraph_holds() {
+    let long = "x".repeat(9);
+    let paragraphs = |second: &[&str]| {
+        let mut all = vec![paragraph(&long, -1)];
+        all.extend(second.iter().map(|text| paragraph(text, -1)));
+        all.push(paragraph("three", -1));
+        all
+    };
+    let cases: [(&str, &[&str], bool); 6] = [
+        ("XY", &["twXYo"], true),
+        ("XY", &["XYtwo"], false),
+        ("XY", &["twXY"], false),
+        // Paragraphs of their own, and breaks within the one.
+        ("A\n\nB", &["twA", "\n", "Bo"], true),
+        ("A\n\nB", &["twA\n\nBo"], true),
+        ("A\n\nB", &["twA", "\n"], false),
+    ];
+    for (text, after, confirmed) in cases {
+        let mut before = paragraphs(&["two"]);
+        before[1].caret = 2;
+        let bus = rich_text((1, 1), before, |_, _| Answer::AsUsual);
+        assert_eq!(
+            pasted(&bus, text, paragraphs(after)),
+            confirmed,
+            "{after:?}"
+        );
+    }
+}
+
+#[test]
+fn a_paste_over_a_selection_across_paragraphs_is_confirmed_by_the_one_it_leaves() {
+    let selected = |text, caret, selection| Embedded {
+        selection,
+        ..paragraph(text, caret)
+    };
+    // "ne", what is between and "tw"; and "one" with the break after it.
+    let across = vec![
+        selected("one", -1, Some((1, 3))),
+        selected("and", -1, Some((0, 3))),
+        selected("two", 2, Some((0, 2))),
+    ];
+    let bus = rich_text((0, 3), across, |_, _| Answer::AsUsual);
+    assert!(pasted(&bus, "XY", vec![paragraph("oXYo", 3)]));
+    let first = vec![selected("one", -1, Some((0, 3))), selected("two", 0, None)];
+    let bus = rich_text((0, 1), first, |_, _| Answer::AsUsual);
+    assert!(pasted(&bus, "XY", vec![paragraph("XYtwo", 2)]));
+}
+
+#[test]
+fn an_empty_editors_hint_goes_as_the_paste_arrives() {
+    // As Chrome lists Quill's, and as Firefox lists Tiptap's.
+    let beside = vec![paragraph("Write here", -1), paragraph("\n", 0)];
+    let inside = vec![paragraph("Write here\n", 10)];
+    for (caret, before) in [(1, beside), (0, inside)] {
+        let bus = rich_text((caret, caret), before, |_, _| Answer::AsUsual);
+        assert!(pasted(&bus, "XY", vec![paragraph("XY", 2)]));
+    }
+}
+
+#[test]
+fn rich_text_that_cannot_be_read_down_is_pasted_into_and_not_confirmed() {
+    let unread = |answer: fn() -> Answer| {
+        move |call: &str, _: &mut Field| match call {
+            "Hypertext.GetLink" => answer(),
+            _ => Answer::AsUsual,
+        }
+    };
+    for script in [unread(|| Answer::Error), unread(|| Answer::Never)] {
+        let bus = rich_text((0, 0), vec![paragraph("two", 2)], script);
+        assert!(!pasted(&bus, "XY", vec![paragraph("twXYo", 4)]));
     }
 }

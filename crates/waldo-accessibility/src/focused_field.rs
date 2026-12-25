@@ -45,11 +45,6 @@ impl FieldPlace {
             .ok()?
             .checked_add(self.characters - (self.end - self.start))
     }
-
-    /// Whether the field holds more than is read of it whole.
-    pub(crate) fn is_long(&self) -> bool {
-        usize::try_from(self.characters).is_ok_and(|characters| characters > MAX_TEXT_CHARACTERS)
-    }
 }
 
 /// Why the place of an entry into the focused field was not read.
@@ -113,7 +108,7 @@ pub(crate) async fn read_place(
 }
 
 /// What a field's text holds in the place of each thing embedded in it.
-const EMBEDDED: char = '\u{fffc}';
+pub(crate) const EMBEDDED: char = '\u{fffc}';
 
 /// The offset past the character that follows a place ending at `end`, which
 /// is where a caret inside something embedded is said to be.
@@ -220,16 +215,8 @@ pub(crate) async fn text_proxy<'a>(
         .ok()
 }
 
-/// The whole text a Text proxy holds, where it is no longer than an
-/// observation shows.
-pub(crate) async fn read_text(proxy: &Proxy<'_>) -> Result<String, &'static str> {
-    let length: i32 = proxy
-        .get_property("CharacterCount")
-        .await
-        .map_err(|_| UNREADABLE)?;
-    read_whole_text(proxy, length).await
-}
-
+/// The whole text a Text proxy of `length` characters holds, where that is no
+/// more than an observation shows.
 async fn read_whole_text(proxy: &Proxy<'_>, length: i32) -> Result<String, &'static str> {
     let characters = usize::try_from(length).map_err(|_| UNREADABLE)?;
     if characters > MAX_TEXT_CHARACTERS {
