@@ -487,7 +487,15 @@ impl McpServer {
                 return Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
             }
             Made::Repeated | Made::Afresh => {
-                (self.stops_read.load(Ordering::SeqCst), SoFar::default())
+                let taken_back = match &answer {
+                    Answer::Ask(told) => told.taken_back,
+                    _ => self.permissions.taken_back(),
+                };
+                let so_far = SoFar {
+                    taken_back,
+                    ..SoFar::default()
+                };
+                (self.stops_read.load(Ordering::SeqCst), so_far)
             }
         };
         let work = match answer {
@@ -619,12 +627,11 @@ impl McpServer {
             Asked::PutByClient {
                 question,
                 form,
-                limitations,
-                asked_now,
+                so_far,
             } => {
                 let stops_read = self.stops_read.load(Ordering::SeqCst);
                 self.answered_calls
-                    .answer_with(question, form, limitations, asked_now, stops_read)
+                    .answer_with(question, form, so_far, stops_read)
             }
             Asked::Settled {
                 outcome,
@@ -789,18 +796,13 @@ impl McpServer {
                     Asked::PutByClient {
                         question,
                         form,
-                        limitations,
-                        asked_now,
+                        so_far,
                     } => {
                         // Only an Act is withdrawn by a Stop.
                         let stops_read = turn.as_ref().map_or(0, |turn| turn.stops_read);
-                        let result = self.answered_calls.answer_with(
-                            question,
-                            form,
-                            limitations,
-                            asked_now,
-                            stops_read,
-                        );
+                        let result = self
+                            .answered_calls
+                            .answer_with(question, form, so_far, stops_read);
                         return Some(result.into());
                     }
                     Asked::Settled {

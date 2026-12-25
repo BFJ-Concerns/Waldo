@@ -346,9 +346,11 @@ server does not hold, as after a restart, is answered `cancelled`, not
 retryable, and none of the actions in that copy runs. An earlier copy of the
 same `act` may have run. A `query`, `observe` or `permission` call that brings
 such a value is served as a new call. The answer that came with it is ignored,
-and so is any yes or `taken_back` that a `permission` call reports. The person is asked again only
-where a `query` or `observe`, or what `needed` lists, still lacks a yes. Under
-the earlier revisions the server sends an `elicitation/create` request while the
+and so is any `taken_back` that a `permission` call reports. A yes it reports is
+not recorded again: where that yes no longer stands, the person is asked, unless
+they have taken it back since this process started. They are asked too where a
+`query` or `observe`, or what `needed` lists, still lacks a yes. Under the
+earlier revisions the server sends an `elicitation/create` request while the
 call waits.
 
 Under all of them an answer is kept as soon as it arrives. The exception is an
@@ -427,6 +429,13 @@ it needs them.
 included, which is then gone for every agent, and so is a no. In one call
 `taken_back` is dealt with first, then `said`, then `needed`.
 
+It also holds for calls sent before it that still wait, as behind another
+question. They do not have the person asked for what was taken back: a request
+for the live desktop is refused, and a `permission` call answers `declined`.
+Only a yes given after it lets them go on, such as the person's answer to a
+question that was already on their screen. A request sent after it has the
+person asked as usual.
+
 `needed` lists what the agent's task needs, `live_desktop`, `accounts` or both.
 Where no yes stands for some of it, the person is asked, in one question:
 
@@ -436,12 +445,13 @@ Where no yes stands for some of it, the person is asked, in one question:
 
 The result gives what stands. Where the call wanted a yes, it also gives the
 `outcome`: `permitted`, `declined`, `dismissed`, or `ask_in_conversation` where
-the client cannot put the question. `asked_now` then says whether the person
-was asked during this call, or the outcome comes from what they had said
-before. Each permission reads `once` or `always` where such a yes stands, `ask`
-where none does, and `declined` where the
-person has said no to it since this `waldo-mcp` process started. An agent left
-to ask in its conversation does not ask for that one again.
+the client cannot put the question. It is `declined` too where the person took
+back something the call wants after it was sent. `asked_now` then says whether
+the person was asked during this call, or the outcome comes from what they had
+said before. Each permission reads `once` or `always` where such a yes stands,
+`ask` where none does, and `declined` where the person has said no to it since
+this `waldo-mcp` process started. An agent left to ask in its conversation does
+not ask for that one again.
 
 ```json
 {"type":"permission","live_desktop":"ask","accounts":"once","outcome":"permitted","asked_now":true}
@@ -452,7 +462,8 @@ person was asked for that request and it was then served.
 
 Where a yes for good could not be kept, or one could not be taken back, the
 result carries `isError` and a `limitation` that says why. A yes that could
-not be kept for good holds as `once`. Where the yes came with another tool's
+not be kept for good holds as `once`. Where one for good stood already, it still
+does, and there is no `limitation`. Where the yes came with another tool's
 request, that request is served and its result says so in
 `permission_limitation`.
 
