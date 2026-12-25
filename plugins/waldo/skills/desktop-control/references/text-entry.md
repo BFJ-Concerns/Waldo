@@ -307,7 +307,8 @@ say what happened:
 - **`accessibility`**: this is the receipt for every entry into a password
   field, which shows no text to read, for a field that did not show the text
   within two seconds, and for one that did not answer the entry within two
-  seconds, which may not have taken it. An entry that was to replace a selection can
+  seconds, which may not have taken it. It is also the receipt, with
+  `cancelled`, where the batch was stopped before the field showed the text. An entry that was to replace a selection can
   have removed the selection and not entered the text, and the message says
   so.
 - **`clipboard_paste`**: `references/clipboard-paste.md` says what each cause

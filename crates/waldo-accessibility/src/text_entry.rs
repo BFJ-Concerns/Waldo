@@ -17,7 +17,7 @@ use super::{
     bus::{self, CALL_LIMIT, Unfinished},
     focused_field::{
         FieldPlace, MASKED, PlaceUnread, UNREADABLE, edited_value, holds_at, read_as_it_is,
-        read_place, text_proxy,
+        read_offsets, read_place, text_proxy,
     },
     stale_target,
 };
@@ -341,14 +341,19 @@ async fn read_back(
     let mut moved = false;
     loop {
         if holds_edit(&field, place, text).await? {
-            let caret: i32 = field
-                .get_property("CaretOffset")
+            // The field may have come to hold less since it was last asked,
+            // so the place is not held to its length.
+            let shown = read_offsets(&field, i32::MAX)
                 .await
                 .map_err(|_| "the field's caret could not be read")?;
-            if caret == after {
+            if shown == (after, after) {
                 return Ok(());
             }
-            if !moved {
+            // Text equal to the selection it replaces leaves the field as it
+            // was but for the selection. While that stands, the edit has yet
+            // to be made.
+            let replaced = place.start == place.end || shown != (place.start, place.end);
+            if replaced && !moved {
                 // The caret is read again, whatever this answers.
                 moved = field
                     .call("SetCaretOffset", &(after,))
@@ -380,7 +385,10 @@ async fn holds_edit(
     }
     // Rich text that was emptied holds a line break, which the first text
     // entered can take the place of.
-    if place.text.as_deref() == Ok("\n") && holds_at(field, 0, text, characters - 1).await? {
+    if place.text.as_deref() == Ok("\n")
+        && text != "\n"
+        && holds_at(field, 0, text, characters - 1).await?
+    {
         return Ok(true);
     }
     if !holds_at(field, place.start, text, characters).await? {

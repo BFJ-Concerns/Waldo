@@ -141,7 +141,10 @@ fn unread(_: zbus::Error) -> PlaceUnread {
     PlaceUnread::NoPlace(UNREADABLE)
 }
 
-async fn read_offsets(text: &Proxy<'_>, characters: i32) -> Result<(i32, i32), PlaceUnread> {
+pub(crate) async fn read_offsets(
+    text: &Proxy<'_>,
+    characters: i32,
+) -> Result<(i32, i32), PlaceUnread> {
     let (start, end) = match text
         .call::<_, _, i32>("GetNSelections", &())
         .await

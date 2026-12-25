@@ -411,6 +411,97 @@ fn a_field_read_as_it_changes_is_read_again() {
         Answer::AsUsual
     });
     enter(&bus, "XY").unwrap();
+    assert_eq!(bus.field().text, "abXY");
+}
+
+#[test]
+fn a_call_given_up_after_it_changed_the_field_is_followed_by_none() {
+    let after_edit = |bus: &ScriptedBus, last: &str| {
+        let calls = bus.calls();
+        let at = calls.iter().rposition(|call| call == last).unwrap();
+        calls[at + 1..].to_vec()
+    };
+    // A Stop gives up an edit the field has made and not answered.
+    for (unanswered, left) in [
+        ("EditableText.DeleteText", "abef"),
+        ("EditableText.InsertText", "abXYef"),
+    ] {
+        let bus = ScriptedBus::start("abcdef", (2, 4), move |call, _| {
+            if call == unanswered {
+                Answer::Unanswered
+            } else {
+                Answer::AsUsual
+            }
+        });
+        let (backend, field) = focused_field(&bus);
+        let token = token();
+        let failure = thread::scope(|scope| {
+            let entry = scope.spawn(|| {
+                block_on(backend.enter_focused_text(&field, "XY", &token, || Ok(()))).unwrap_err()
+            });
+            bus.wait_for(unanswered);
+            token.cancel();
+            entry.join().unwrap()
+        });
+        assert!(
+            matches!(failure, ActionExecutionFailure::Indeterminate { .. }),
+            "{failure:?}"
+        );
+        assert_eq!(failure.error().code, ErrorCode::Cancelled);
+        assert_eq!(bus.field().text, left);
+        assert!(after_edit(&bus, unanswered).is_empty(), "{:?}", bus.calls());
+    }
+
+    // The deadline gives up a caret the field has moved and not answered.
+    let bus = ScriptedBus::start("ab", (1, 1), |call, _| match call {
+        "Text.SetCaretOffset" => Answer::Unanswered,
+        _ => Answer::AsUsual,
+    });
+    let failure = enter(&bus, "XY").unwrap_err();
+    assert!(
+        matches!(failure, ActionExecutionFailure::Indeterminate { .. }),
+        "{failure:?}"
+    );
+    assert_eq!(failure.error().code, ErrorCode::VerificationFailed);
+    let field = bus.field();
+    assert_eq!((field.text.as_str(), field.selection), ("aXYb", (3, 3)));
+    assert!(after_edit(&bus, "Text.SetCaretOffset").is_empty());
+}
+
+#[test]
+fn text_equal_to_what_it_replaces_is_confirmed_only_once_the_selection_is_gone() {
+    // The field answers both edits, and makes them only some reads later.
+    for password in [false, true] {
+        let reads = Mutex::new(None);
+        let bus = ScriptedBus::start("beforeXY", (6, 8), move |call, field| {
+            let mut reads = reads.lock().unwrap();
+            match (call, *reads) {
+                ("EditableText.DeleteText" | "EditableText.InsertText", _) => {
+                    *reads = Some(3);
+                    return Answer::Unchanged;
+                }
+                ("Text.CharacterCount", Some(0)) => field.selection = (8, 8),
+                ("Text.CharacterCount", Some(left)) => *reads = Some(left - 1),
+                _ => {}
+            }
+            Answer::AsUsual
+        });
+        bus.change(|field| field.password = password);
+        assert_eq!(enter(&bus, "XY").is_ok(), !password);
+        assert_eq!(bus.field().selection, (8, 8));
+        assert!(!bus.was_asked("Text.SetCaretOffset"), "{:?}", bus.calls());
+    }
+}
+
+#[test]
+fn a_line_break_a_field_does_not_take_is_not_confirmed_by_the_one_it_held() {
+    let bus = ScriptedBus::start("\n", (0, 0), |call, _| match call {
+        "EditableText.InsertText" => Answer::Unchanged,
+        _ => Answer::AsUsual,
+    });
+    let failure = enter(&bus, "\n").unwrap_err();
+    assert_eq!(failure.error().code, ErrorCode::VerificationFailed);
+    assert!(!bus.was_asked("Text.SetCaretOffset"), "{:?}", bus.calls());
 }
 
 #[test]

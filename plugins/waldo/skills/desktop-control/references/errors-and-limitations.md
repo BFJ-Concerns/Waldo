@@ -122,7 +122,7 @@ request is right.
   the application had accepted the request, as with an element given focus
   that does not report itself focused, or a field set to text it does not
   show. From a text action's `accessibility` route the code also comes
-  where the field did not answer the entry within a second, or answered
+  where the field did not answer the entry within two seconds, or answered
   it with an error, and so may not have taken it. The receipt is
   `indeterminate`: look at the element before sending anything again. In a
   `completion_error`
