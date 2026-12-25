@@ -189,8 +189,8 @@ impl AccessibilityBackend {
 /// screen, given where the window is there. Chromium's extents of a window
 /// take in the shadow it draws around it, so there the outermost element of
 /// the window's own size stands for the window. One in a page does not, as a
-/// page scrolls. Where a frame round the window is all that its extents leave
-/// out, the two offsets are the least and the most it can come to.
+/// page scrolls. Where only a frame or a shadow parts the extents from the
+/// window, the two offsets are the least and the most it can come to.
 fn window_offsets(
     bus: &Bus<'_>,
     observed: &ObservedElement,
@@ -203,6 +203,7 @@ fn window_offsets(
     if let Some(offsets) = root.and_then(|root| offsets_in_frame(root, window)) {
         return Ok(Some(offsets));
     }
+    let mut holders = Vec::new();
     for (key, role) in upward(bus, &observed.window_root, &observed.key)?
         .iter()
         .rev()
@@ -210,11 +211,13 @@ fn window_offsets(
         if *role == Role::DocumentWeb {
             break;
         }
-        if let Some(offset) = screen_offset(read_extents(bus, key)?, window) {
+        let holder = read_extents(bus, key)?;
+        if let Some(offset) = screen_offset(holder, window) {
             return Ok(Some([offset; 2]));
         }
+        holders.extend(holder);
     }
-    Ok(None)
+    Ok(root.and_then(|root| offsets_in_shadow(root, &holders, window)))
 }
 
 /// The most that a frame with a title bar adds to a window's width and
@@ -238,6 +241,39 @@ fn offsets_in_frame(root: LogicalRect, window: LogicalRect) -> Option<[LogicalPo
         y: window.origin.y - root.origin.y + y,
     };
     Some([offset(0.0, ends - sides), offset(sides, ends)])
+}
+
+/// The most that a shadow adds to a window's width and height, in logical
+/// pixels.
+const SHADOW: f64 = 96.0;
+
+/// The least and the most that the extents of a window's elements must move
+/// to land on the screen, where `root` takes in the shadow drawn round the
+/// window and none of `holders`, which hold the element, is the window's
+/// size. Electron lists the content below its title bar, and nothing that
+/// takes in both. A holder as wide as the window shows how far in the window
+/// starts, and that it reaches down at least as far as the holder does. A
+/// shadow is no deeper above a window than below it.
+fn offsets_in_shadow(
+    root: LogicalRect,
+    holders: &[LogicalRect],
+    window: LogicalRect,
+) -> Option<[LogicalPoint; 2]> {
+    let sides = root.width - window.width;
+    let ends = root.height - window.height;
+    if !(1.0..=SHADOW).contains(&sides) || !(0.0..=SHADOW).contains(&ends) {
+        return None;
+    }
+    let as_wide = holders
+        .iter()
+        .find(|holder| (holder.width - window.width).abs() < 1.0)?;
+    let least_above = (as_wide.origin.y + as_wide.height - window.height - root.origin.y).max(0.0);
+    let most_above = ends / 2.0;
+    let offset = |above: f64| LogicalPoint {
+        x: window.origin.x - as_wide.origin.x,
+        y: window.origin.y - root.origin.y - above,
+    };
+    (least_above <= most_above).then(|| [offset(most_above), offset(least_above)])
 }
 
 fn read_focused_element(
@@ -325,6 +361,36 @@ mod tests {
             (bounds(0.0, 0.0, 1420.0, 800.0), None),
         ] {
             assert_eq!(offsets_in_frame(root, window), offsets, "{root:?}");
+        }
+    }
+
+    #[test]
+    fn a_shadow_the_extents_take_in_is_allowed_for_where_the_content_shows_its_depth() {
+        let window = bounds(100.0, 200.0, 1920.0, 1080.0);
+        let at = |x, y| LogicalPoint { x, y };
+        // As Electron lists a floating window: 22 pixels of shadow at each
+        // side, 19 above and 25 below.
+        let root = bounds(0.0, 0.0, 1964.0, 1124.0);
+        let content = bounds(22.0, 56.0, 1920.0, 1043.0);
+        let page = bounds(22.0, 85.0, 1920.0, 1014.0);
+        for (root, holders, offsets) in [
+            (
+                root,
+                vec![root, content, page],
+                Some([at(78.0, 178.0), at(78.0, 181.0)]),
+            ),
+            // Nothing as wide as the window, content that reaches below it,
+            // and a window that has yet to be drawn at its new size.
+            (root, vec![root], None),
+            (root, vec![bounds(22.0, 56.0, 1920.0, 1060.0)], None),
+            (bounds(0.0, 0.0, 2500.0, 1124.0), vec![content], None),
+            (bounds(0.0, 0.0, 1920.0, 1000.0), vec![content], None),
+        ] {
+            assert_eq!(
+                offsets_in_shadow(root, &holders, window),
+                offsets,
+                "{root:?} {holders:?}"
+            );
         }
     }
 }
