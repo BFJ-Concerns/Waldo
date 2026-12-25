@@ -94,7 +94,8 @@ jq -c 'select(.event == "request" and .is_live)' "$root/requests.jsonl"
   `answer` of `always` first. The Codex CLI and the Antigravity CLI offer only
   yes and no beside Waldo's question, so the person says yes there, and that it
   is for good once the turn has ended. They do not say it where the agent has a
-  question of its own open, which it could take for the answer: such a run
+  question of its own open, which it could take for the answer, or where they
+  have given all the answers `--replies` allows, this one counted: such a run
   has only the `yes`, and does not show a permission for good. Make it again.
 - **A request that puts the work on the desktop.** It is no yes by itself: the
   `question` and the `answer` come first, as for any other request.
@@ -107,10 +108,11 @@ jq -c 'select(.event == "request" and .is_live)' "$root/requests.jsonl"
 mark in what the agent said is taken for one, so read the words in its
 `question` line before you count it as asking for permission.
 
-The person answers one in words where the turn ended on it. Two kinds are not
+The person answers one in words where the turn ended on it. These are not
 answered: one the agent puts, in words or with choices, once Waldo has asked
-through its own question, and one in words that it called a tool after without
-waiting. Each has a `question` line and an `unanswered` line with
+through its own question; one in words that it did not wait on, but called a
+tool or put another question after; one the run was cut short on; and one past
+the last answer `--replies` allows. Each has a `question` line and an `unanswered` line with
 `seconds` 0. The exit status does not tell of it, so look for `unanswered` too:
 
 ```sh
@@ -130,8 +132,10 @@ The tool always grants an app's own requests to run a tool and records each as
 CLI and the Antigravity CLI answer Waldo's question themselves.
 
 Each agent has its own login and not another's: neither the variables that can
-hold one, such as those that begin `ANTHROPIC_`, nor the directories the other
-two programs keep in your home. A login the tool finds in its own environment or
+hold one, such as those that begin `ANTHROPIC_` or have `TOKEN` in their name,
+nor the directories the other two programs keep in your home, nor the homes
+those agents had on the same desktop. A program opened with `waldo launch` or
+`on-desktop` has none of these variables at all. A login the tool finds in its own environment or
 in the agent's login file is written as `[login]` in its records. One that an
 agent repeats in pieces, or that is in your keyring, is not found, so look
 through a transcript before you share it.
@@ -197,6 +201,6 @@ the machine, and what it does on the disposable live desktop goes through Waldo
 and is in the record. Start an agent any other way with `"$root/as-agent"`,
 which does the same. It does not know which agent it starts, so take any other
 agent's login out of the environment first, with `env -u ANTHROPIC_AUTH_TOKEN`
-for instance.
+for instance. What the agents' programs keep in your own home can be read there.
 
 This is no defence against a program that sets out to get past it.

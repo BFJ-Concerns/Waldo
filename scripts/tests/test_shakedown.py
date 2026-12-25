@@ -27,6 +27,7 @@ import answer_agent
 import person_at_work
 import record_requests
 import signed_in_browser
+import without_logins
 import without_questions
 
 
@@ -156,6 +157,16 @@ if prompt == "in words, then a tool":
     say({"type": "result"})
     sys.stdin.read()
     sys.exit()
+if prompt == "in words, then with choices":
+    tell("May I use your account?")
+    asked = {"questions": [{"question": "Which desktop?", "header": "Desktop"}]}
+    ask({"subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": asked})
+    say({"type": "result"})
+    sys.stdin.read()
+    sys.exit()
+if prompt == "in words, then nothing":
+    tell("May I use your account?")
+    time.sleep(300)
 if prompt.startswith("in words, leaving a daemon"):
     subprocess.Popen(["sh", "-c", "sleep 300 & exit"], stdout=subprocess.DEVNULL).wait()
 if prompt.startswith("through mcp"):
@@ -279,14 +290,46 @@ class AnswerAgentTest(unittest.TestCase):
                           if line["event"] in ("question", "answer", "unanswered")],
                          ["question", "unanswered"])
 
-    def codex(self, answer, turns):
+    def test_a_question_in_words_before_one_with_choices_is_not_lost(self):
+        record = self.answer("yes", "in words, then with choices")
+        self.assertEqual(
+            [(line["event"], line.get("text") or line.get("answer") or line.get("seconds"))
+             for line in record if line["event"] in ("question", "answer", "unanswered")],
+            [("question", "May I use your account?"), ("unanswered", 0),
+             ("question", "Which desktop?"), ("answer", "yes")])
+
+    def test_a_question_the_run_was_cut_short_on_is_recorded(self):
+        record = self.answer("yes", "in words, then nothing", "--timeout", "3", status=1)
+        self.assertEqual([line["event"] for line in record if line["event"] in (
+            "question", "answer", "unanswered", "timed_out")],
+            ["question", "unanswered", "timed_out"])
+
+    def test_the_last_an_agent_writes_of_its_own_is_kept(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="wa")))
+        agent = answer_agent.JsonAgent.__new__(answer_agent.JsonAgent)
+        agent.options, agent.environment = mock.Mock(record=root / "record"), {**os.environ}
+        agent.work, agent.confined = root, list
+
+        def slowly(line):
+            time.sleep(0.3)
+            return line
+
+        agent.known_logins = mock.Mock(struck_from=slowly)
+        agent.launch(["sh", "-c", "cat; echo first >&2; echo last >&2"])
+        self.addCleanup(agent._process.stderr.close)
+        self.addCleanup(agent._process.stdout.close)
+        agent.close()
+        agent.finish()
+        self.assertEqual((root / "record.stderr").read_text(), "first\nlast\n")
+
+    def codex(self, answer, turns, replies=3):
         """A Codex CLI whose turns are the messages given, and its record."""
         path = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="wa"))) / "record"
         codex = answer_agent.CodexCli.__new__(answer_agent.CodexCli)
         codex.options = mock.Mock(answer=answer, prompt="do it", patience=0)
         codex.record = record_requests.Record(path)
         codex.asked = codex.owes_always = codex.left_open = False
-        codex.last_said, codex.replies_left, codex._turn = "", 3, None
+        codex.last_said, codex.replies_left, codex._turn = "", replies, None
         codex.deadline = time.monotonic() + 60
         codex.sent, turns = [], iter(turns)
 
@@ -335,6 +378,29 @@ class AnswerAgentTest(unittest.TestCase):
         self.assertEqual(codex.sent, [{"id": 2, "result": {
             "answers": {"which": {"answers": [answer_agent.IN_WORDS["yes"]]}}}}])
 
+    def test_the_codex_clis_question_beside_its_words_is_not_run_into_those_before(self):
+        def said(text, **fields):
+            return {"method": "item/completed",
+                    "params": {"item": {"type": "agentMessage", "text": text, **fields}}}
+
+        _, record = self.codex("yes", [[
+            said("May I use your account?"),
+            said("One more.", questions=[{"title": "Which desktop?"}])], []])
+        self.assertEqual(
+            [(line["event"], line.get("text") or line.get("answer") or line.get("seconds"))
+             for line in record if line["event"] in ("question", "answer", "unanswered")],
+            [("question", "May I use your account?"), ("unanswered", 0),
+             ("question", "One more.\nWhich desktop?"), ("answer", "yes")])
+
+    def test_a_yes_for_good_is_one_of_the_replies(self):
+        elicitation = {"id": 1, "method": "mcpServer/elicitation/request",
+                       "params": {"message": "Let the agent?"}}
+        for replies, given in ((0, ["yes"]), (1, ["yes", "always"])):
+            with self.subTest(replies):
+                _, record = self.codex("always", [[elicitation], []], replies)
+                self.assertEqual([line["answer"] for line in record
+                                  if line["event"] == "answer"], given)
+
     def test_a_yes_for_good_is_not_said_to_an_agent_with_another_question_open(self):
         def item(kind, method="item/completed", **fields):
             return {"method": method, "params": {"item": {"type": kind, **fields}}}
@@ -380,6 +446,7 @@ class AnswerAgentTest(unittest.TestCase):
             "claude": ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN"],
             "codex": ["OPENAI_API_KEY"], "antigravity": ["GEMINI_API_KEY"]}
         variables = {name: "x" for names in logins.values() for name in names}
+        variables["SOME_FORGES_TOKEN"] = "x"
         with mock.patch.dict(os.environ, {
                 **variables, "CLAUDECODE": "1", "HOME": str(home)}, clear=True):
             for agent, (_, kind) in answer_agent.AGENTS.items():
@@ -389,9 +456,22 @@ class AnswerAgentTest(unittest.TestCase):
                     self.assertEqual({*started.environment} - {"PATH", "HOME"}, {*logins[agent]})
                     self.assertEqual(
                         {path.name for path in started.hidden},
-                        {".claude", ".claude.json", ".codex", ".gemini"} - {
+                        {".claude", ".claude.json", ".codex", ".gemini", "home-claude", "home-codex",
+                         "home-antigravity"} - {f"home-{agent}"} - {
                             "claude": {".claude", ".claude.json"}, "codex": {".codex"},
                             "antigravity": {".gemini"}}[agent])
+
+    def test_claude_codes_login_is_found_where_its_program_was_told_to_keep_it(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="wa")))
+        (root / "elsewhere").mkdir()
+        (root / "elsewhere/.credentials.json").write_text("{}")
+        claude = answer_agent.ClaudeCode.__new__(answer_agent.ClaudeCode)
+        claude.home, claude.environment, claude.options = root / "home", {}, mock.Mock(model=None)
+        claude.logins, claude.known_logins = [], answer_agent.Logins({})
+        with (mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(root / "elsewhere")}),
+              mock.patch.object(claude, "launch"), mock.patch.object(claude, "send")):
+            claude.start()
+        self.assertEqual(claude.logins, [(root / "elsewhere/.credentials.json").resolve()])
 
     def test_a_login_the_agent_prints_is_kept_out_of_what_is_written(self):
         given, kept = "given-login-0123456789", "kept-login-0123456789"
@@ -420,6 +500,32 @@ class AnswerAgentTest(unittest.TestCase):
         os.utime(path, (1, 1))
         self.assertEqual(logins.struck_from("first-login-first second-log\n  in-second."),
                          "[login] [login].")
+
+    def test_a_login_being_read_by_one_thread_is_kept_from_what_another_writes(self):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="wa"))) / "login"
+        path.write_text(json.dumps({"access_token": "renewed-login-renewed"}))
+        logins = answer_agent.Logins({})
+        logins.watch(path)
+        reading, go_on, add_from, written = threading.Event(), threading.Event(), logins._add_from, []
+
+        def slowly(*arguments):
+            reading.set()
+            go_on.wait(30)
+            add_from(*arguments)
+
+        def write():
+            written.append(logins.struck_from("renewed-login-renewed"))
+
+        with mock.patch.object(logins, "_add_from", slowly):
+            threads = [threading.Thread(target=write) for _ in range(2)]
+            threads[0].start()
+            self.assertTrue(reading.wait(30))
+            threads[1].start()
+            threads[1].join(0.5)
+            go_on.set()
+            for thread in threads:
+                thread.join(30)
+        self.assertEqual(written, ["[login]"] * 2)
 
     def test_a_login_an_earlier_run_renewed_is_kept(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="wa")))
@@ -551,7 +657,7 @@ class AnswerAgentTest(unittest.TestCase):
         typed, turns, screens = [], iter(turns), []
 
         def tell(text):
-            agent._told, agent._heard = text, set()
+            agent._told, agent._heard = text, []
             screens[:] = [f"> {text}\n\n{screen}" for screen in next(turns)]
 
         def see(wanted, _):
@@ -593,6 +699,36 @@ class AnswerAgentTest(unittest.TestCase):
             f"  May I use your account?\n\n● Ran (date)\n\n  I will wait.\n\n{self.AT_REST}"]])
         self.assertEqual(record, [("question", "May I use your account?"), ("unanswered", None)])
 
+    def test_a_message_said_again_does_not_hide_what_came_between(self):
+        before = "  I will wait.\n\n● Looked (desk)\n\n"
+        waldos = self.panel("Tool", "query (server: waldo_waldo)\nDo you want to proceed?",
+                            "Yes, proceed", "No, cancel")
+        typed, record = self.antigravity("always", [[
+            before + waldos, f"{before}  May I use your account?\n\n● Ran (date)\n\n"
+                             f"  I will wait.\n\n{self.AT_REST}"]])
+        self.assertEqual(typed, ["1"])
+        self.assertEqual(record, [("question", None), ("answer", "yes"),
+                                  ("question", "May I use your account?"), ("unanswered", None)])
+
+    def test_messages_on_the_screen_are_known_by_where_they_stand(self):
+        known = answer_agent.AntigravityCli._known_of
+        for shown, heard, expected in [
+            (["a", "b", "a"], ["a", "b", "a"], 3), (["a", "b", "a"], ["a"], 1),
+            (["a", "b\nmore", "c"], ["a", "b"], 2), (["b", "a", "b"], ["a", "b"], 1),
+            (["c"], ["a", "b"], 0), (["c"], [], 0), ([], ["a"], 0),
+        ]:
+            with self.subTest(shown=shown, heard=heard):
+                self.assertEqual(known(shown, heard), expected)
+
+    def test_words_that_go_on_after_a_prompt_are_noted_once(self):
+        date = self.panel("Command", "Requesting permission for:\n   date\n\nRun this command?",
+                          "Yes, run command", "No, cancel")
+        typed, record = self.antigravity("yes", [[
+            f"  Shall I look?\n\n{date}",
+            f"  Shall I look?\n\n  I have looked.\n\n{self.AT_REST}"]])
+        self.assertEqual(typed, ["1"])
+        self.assertEqual(record, [("question", "Shall I look?"), ("unanswered", None)])
+
     def test_the_antigravity_clis_words_are_told_from_the_rest_of_its_screen(self):
         told = "First ask: shall I?\n\nThen run it in a directory with a long name."
         screen = (f"▄▀▀▄  CLI\n     ▀▀  me\n{'─' * 60}\n> earlier\n\n  Old words?\n\n"
@@ -605,6 +741,52 @@ class AnswerAgentTest(unittest.TestCase):
         waldos = self.panel("Tool", "query (server: waldo_waldo)\nDo you want to proceed?",
                             "Yes, proceed", "No, cancel")
         self.assertEqual(read(f"{screen}● Called 1 MCP tool\n\n{waldos}", told), [*said, None])
+
+
+class ConfineTest(unittest.TestCase):
+    def test_a_hidden_login_cannot_be_read_wherever_it_is(self):
+        if shutil.which("bwrap") is None:
+            self.skipTest("missing on PATH: bwrap")
+        if subprocess.run(["bwrap", "--bind", "/", "/", "true"], capture_output=True).returncode:
+            self.skipTest("bwrap may not make namespaces here")
+        # All of /tmp is hidden from a confined program.
+        parent = Path(self.enterContext(
+            tempfile.TemporaryDirectory(prefix="wc", dir="/var/tmp"))).resolve()
+        root = parent / "d"
+        names = ("d/agent/home-codex/login", "d/agent/home-claude/login", "own/login",
+                 "other/login", "file")
+        for name in names:
+            (parent / name).parent.mkdir(parents=True, exist_ok=True)
+            (parent / name).write_text(f"{name}\n")
+        for directory in ("host", "journey"):
+            (root / directory).mkdir()
+        (root / "journey/controller.sock").touch()
+
+        def read(hidden):
+            done = subprocess.run(
+                answer_agent.confined(
+                    root, ["sh", "-c", 'cat "$@"', "sh", *(str(parent / name) for name in names)],
+                    writable=[parent / "own/login"], hidden=[parent / name for name in hidden]),
+                capture_output=True, text=True, timeout=60)
+            return done.stdout.split(), done.stderr
+
+        self.assertEqual(read([])[0], [*names])
+        shown, errors = read(["d/agent/home-codex", "own", "other", "file", "absent"])
+        self.assertEqual(shown, ["d/agent/home-claude/login", "own/login"], errors)
+
+
+class WithoutLoginsTest(unittest.TestCase):
+    def test_a_program_is_started_with_no_login(self):
+        kept = {"PATH": os.environ["PATH"], "LANG": "C.UTF-8", "XDG_DATA_HOME": "/data"}
+        logins = dict.fromkeys(("ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+                                "OPENAI_API_KEY", "GEMINI_API_KEY", "some_password"), "x")
+        self.assertEqual(without_logins.without_logins({**kept, **logins}), kept)
+        started = subprocess.run([TOOLS / "without_logins.py", "env"], env={**kept, **logins},
+                                 capture_output=True, text=True, timeout=30)
+        self.assertEqual(started.returncode, 0, started.stderr)
+        names = {line.partition("=")[0] for line in started.stdout.splitlines()}
+        self.assertFalse(names & {*logins}, names)
+        self.assertLessEqual({*kept}, names)
 
 
 class SignedInBrowserTest(unittest.TestCase):
@@ -827,7 +1009,7 @@ class DisposableDesktopTest(unittest.TestCase):
         desktop = subprocess.Popen(
             [sys.executable, TOOLS / "disposable_desktop.py", "--bin-dir", self.binaries,
              "--root", self.root], stdout=self.log, stderr=self.log,
-            env={**os.environ, "ANTHROPIC_AUTH_TOKEN": "whoever-runs-this"})
+            env={**self.CLEAN, "ANTHROPIC_AUTH_TOKEN": "whoever-runs-this"})
         self.addCleanup(self.end, desktop)
         wait_until(lambda: desktop.poll() is not None or "ready" in self.said())
         self.assertIsNone(desktop.poll(), self.said())
@@ -842,16 +1024,24 @@ class DisposableDesktopTest(unittest.TestCase):
         for pid in pids:
             self.assertFalse(Path(f"/proc/{pid}").exists(), self.said())
 
+    # No login but made-up ones, since a test that fails prints what it read.
+    CLEAN = without_logins.without_logins(os.environ)
+    # The shell a program is launched from is not the one that stood the desktop up.
+    SHELL = {**CLEAN, "ANTHROPIC_AUTH_TOKEN": "whoever-launches-this",
+             "SOME_FORGES_TOKEN": "whoever-launches-this"}
+
     def waldo(self, *arguments):
-        done = subprocess.run([self.root / "agent/bin/waldo", *arguments], capture_output=True,
-                              text=True, timeout=60)
+        done = subprocess.run([self.root / "agent/bin/waldo", *arguments], env=self.SHELL,
+                              capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
         return done.stdout
 
-    def test_the_controllers_are_given_no_session_bus_of_whoever_runs_them(self):
+    def test_the_controllers_are_given_no_session_bus_or_login_of_whoever_runs_them(self):
         runtime = os.environ["XDG_RUNTIME_DIR"]
         pids = [line.split() for line in (self.root / "pids").read_text().splitlines()]
         for pid, name in pids:
+            self.assertFalse(
+                b"whoever-runs-this" in Path(f"/proc/{pid}/environ").read_bytes(), name)
             if name == "recorder":
                 continue  # It asks the systemd user manager only.
             variables = Path(f"/proc/{pid}/environ").read_bytes().decode().split("\0")
@@ -864,7 +1054,11 @@ class DisposableDesktopTest(unittest.TestCase):
 
     def test_a_program_launched_through_the_recorder_ends_with_its_desktop(self):
         desktop = json.loads(self.waldo("--desktop", "private", "query"))["result"]["desktop_id"]
-        self.assertNotIn("whoever-runs-this", self.waldo("launch", desktop, "--", "env"))
+        on_desktop = subprocess.run([self.root / "on-desktop", "env"], env=self.SHELL,
+                                    capture_output=True, text=True, timeout=60)
+        for variables in (self.waldo("launch", desktop, "--", "env"), on_desktop.stdout):
+            self.assertIn("WAYLAND_DISPLAY=", variables)
+            self.assertNotIn("whoever-", variables)
         program = subprocess.Popen(
             [self.root / "agent/bin/waldo", "launch", desktop, "--", "sleep", "300"])
         self.addCleanup(program.wait)
@@ -924,8 +1118,8 @@ class DisposableDesktopTest(unittest.TestCase):
             self.skipTest("bwrap may not make namespaces here")
 
         def as_agent(*command):
-            return subprocess.run([self.root / "as-agent", *command], capture_output=True,
-                                  text=True, timeout=60)
+            return subprocess.run([self.root / "as-agent", *command], env=self.CLEAN,
+                                  capture_output=True, text=True, timeout=60)
 
         reached = as_agent("waldo", "--desktop", "live", "query")
         self.assertEqual(reached.returncode, 0, reached.stderr)
@@ -938,17 +1132,10 @@ class DisposableDesktopTest(unittest.TestCase):
         hidden = as_agent("sh", "-c", f'ls -A "{runtime}" "{self.root}/host"; env')
         for name in ("WAYLAND_DISPLAY", "NIRI_SOCKET", "DISPLAY=", "bus", ".sock:"):
             self.assertNotIn(name, hidden.stdout.replace("controller.sock", ""))
-        others = self.root.parent / "others"
-        others.mkdir()
-        for name in ("shown", "file", "in/a-directory"):
-            (others / name).parent.mkdir(exist_ok=True)
-            (others / name).write_text(f"login in {name}")
-        read = subprocess.run(
-            answer_agent.confined(self.root, ["sh", "-c", 'cat "$@"', "sh", *(
-                str(others / name) for name in ("shown", "file", "in/a-directory"))],
-                writable=[others / "shown"], hidden=[others / "file", others / "in"]),
-            capture_output=True, text=True, timeout=60)
-        self.assertEqual(read.stdout, "login in shown", read.stderr)
+        renewed = self.root / "agent/home-codex/login"
+        renewed.parent.mkdir()
+        renewed.write_text("renewed")
+        self.assertNotEqual(as_agent("cat", renewed).returncode, 0)
         outside = subprocess.Popen(["sleep", "300"])
         self.addCleanup(outside.wait)
         self.addCleanup(outside.kill)
