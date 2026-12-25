@@ -517,7 +517,7 @@ fn find(
     let preserved = act_chained(
         &mut harness.mcp,
         &mut clipboard_observation_id,
-        vec![json!({"type": "clipboard_preserve"})],
+        vec![json!({"clipboard_preserve": {}})],
         Vec::new(),
     )?;
     require_receipt(&preserved, "executed")?;
@@ -626,10 +626,10 @@ fn find(
     let over = act_chained(
         &mut harness.mcp,
         &mut clipboard_observation_id,
-        vec![clipboard_write(
+        vec![clipboard_offer(&[(
             "application/x-waldo-boundary",
             &over_maximum,
-        )],
+        )])],
         Vec::new(),
     )?;
     let over_refused = is_invalid_request(&over) && clipboard_inventory(&seat)? == before_over;
@@ -659,11 +659,7 @@ fn find(
     let copied = act(
         &mut harness.mcp,
         source_observation.id,
-        vec![json!({
-            "type": "accessibility",
-            "element": copy_handle,
-            "operation": {"type": "invoke", "action": copy_action}
-        })],
+        vec![json!({"invoke_element": {"element": copy_handle, "action": copy_action}})],
         Vec::new(),
     )?;
     require_receipt(&copied, "executed")?;
@@ -686,13 +682,10 @@ fn find(
     let pasted = act(
         &mut harness.mcp,
         destination_observation.id,
-        vec![json!({"type": "key_chord", "keys": ["Control", "v"]})],
-        vec![json!({
-            "type": "element_state",
-            "element": digest_handle,
-            "state": "checked",
-            "present": true
-        })],
+        vec![json!({"press_keys": ["Control", "v"]})],
+        vec![
+            json!({"element_state": {"element": digest_handle, "state": "checked", "present": true}}),
+        ],
     )?;
     let pasted_state = reached("the paste into the masked field", &pasted, || {
         wait_for_fixture(&state_path, |state| state.digest_matches)
@@ -718,17 +711,10 @@ fn find(
     let submitted = act(
         &mut harness.mcp,
         submit_observation.id,
-        vec![json!({
-            "type": "accessibility",
-            "element": submit_handle,
-            "operation": {"type": "invoke", "action": submit_action}
-        })],
-        vec![json!({
-            "type": "element_state",
-            "element": accepted_handle,
-            "state": "checked",
-            "present": true
-        })],
+        vec![json!({"invoke_element": {"element": submit_handle, "action": submit_action}})],
+        vec![
+            json!({"element_state": {"element": accepted_handle, "state": "checked", "present": true}}),
+        ],
     )?;
     let submitted_state = reached("the submission", &submitted, || {
         wait_for_fixture(&state_path, |state| state.accepted)
@@ -750,10 +736,7 @@ fn find(
     let restored = act(
         &mut harness.mcp,
         restore_observation.id,
-        vec![json!({
-            "type": "clipboard_restore",
-            "preservation_id": preservation_id
-        })],
+        vec![json!({"clipboard_restore": preservation_id})],
         Vec::new(),
     )?;
     require_receipt(&restored, "executed")?;
@@ -795,11 +778,7 @@ fn find(
     let unpreservable = act(
         &mut harness.mcp,
         unpreservable_observation.id,
-        vec![json!({
-            "type": "text",
-            "text": refused_payload,
-            "route": "clipboard_paste"
-        })],
+        vec![json!({"enter_text": {"text": refused_payload, "route": "clipboard_paste"}})],
         Vec::new(),
     )?;
     check(
@@ -848,17 +827,10 @@ fn find(
         let response = act(
             &mut harness.mcp,
             observed.id,
-            vec![json!({
-                "type": "text",
-                "text": payload,
-                "route": "clipboard_paste"
-            })],
-            vec![json!({
-                "type": "element_state",
-                "element": status_handle,
-                "state": "checked",
-                "present": true
-            })],
+            vec![json!({"enter_text": {"text": payload, "route": "clipboard_paste"}})],
+            vec![
+                json!({"element_state": {"element": status_handle, "state": "checked", "present": true}}),
+            ],
         )?;
         let action = format!("the paste into the {scenario} field");
         let final_state = reached(&action, &response, || {
@@ -903,7 +875,7 @@ fn find(
     let cancellation_guard = act(
         &mut harness.mcp,
         cancellation_observation.id,
-        vec![json!({"type": "clipboard_preserve"})],
+        vec![json!({"clipboard_preserve": {}})],
         Vec::new(),
     )?;
     require_receipt(&cancellation_guard, "executed")?;
@@ -927,17 +899,8 @@ fn find(
             "name": "act",
             "arguments": {
                 "observation_id": observed.id,
-                "actions": [{
-                    "type": "text",
-                    "text": cancelled_payload,
-                    "route": "clipboard_paste"
-                }],
-                "verification": [{
-                    "type": "element_state",
-                    "element": status_handle,
-                    "state": "checked",
-                    "present": true
-                }]
+                "actions": [{"enter_text": {"text": cancelled_payload, "route": "clipboard_paste"}}],
+                "verification": [{"element_state": {"element": status_handle, "state": "checked", "present": true}}]
             }
         }),
     )?;
@@ -1040,7 +1003,7 @@ fn find(
     let keep_guard = act_chained(
         &mut harness.mcp,
         &mut keep_observation_id,
-        vec![json!({"type": "clipboard_preserve"})],
+        vec![json!({"clipboard_preserve": {}})],
         Vec::new(),
     )?;
     require_receipt(&keep_guard, "executed")?;
@@ -1060,10 +1023,7 @@ fn find(
     let kept = act_chained(
         &mut harness.mcp,
         &mut keep_observation_id,
-        vec![json!({
-            "type": "clipboard_keep",
-            "preservation_id": keep_id
-        })],
+        vec![json!({"clipboard_keep": keep_id})],
         Vec::new(),
     )?;
     require_receipt(&kept, "executed")?;
@@ -1072,10 +1032,7 @@ fn find(
     let repeated_keep = act_chained(
         &mut harness.mcp,
         &mut keep_observation_id,
-        vec![json!({
-            "type": "clipboard_keep",
-            "preservation_id": keep_id
-        })],
+        vec![json!({"clipboard_keep": keep_id})],
         Vec::new(),
     )?;
     let repeated_keep_failed_without_mutation =
@@ -1085,10 +1042,7 @@ fn find(
     let restore_after_keep = act_chained(
         &mut harness.mcp,
         &mut keep_observation_id,
-        vec![json!({
-            "type": "clipboard_restore",
-            "preservation_id": keep_id
-        })],
+        vec![json!({"clipboard_restore": keep_id})],
         Vec::new(),
     )?;
     let restore_after_keep_failed_without_mutation =
@@ -1235,7 +1189,7 @@ impl CleanupContext<'_> {
             let preserve = act_chained(
                 mcp,
                 &mut observation_id,
-                vec![json!({"type": "clipboard_preserve"})],
+                vec![json!({"clipboard_preserve": {}})],
                 Vec::new(),
             )?;
             require_receipt(&preserve, "executed")?;
@@ -1243,7 +1197,7 @@ impl CleanupContext<'_> {
             let write = act_chained(
                 mcp,
                 &mut observation_id,
-                vec![clipboard_write(&mime_type, payload)],
+                vec![clipboard_offer(&[(&mime_type, payload)])],
                 Vec::new(),
             )?;
             require_receipt(&write, "executed")?;
@@ -1255,7 +1209,7 @@ impl CleanupContext<'_> {
                     let read = act_chained(
                         mcp,
                         &mut observation_id,
-                        vec![json!({"type": "clipboard_read", "mime_type": mime_type})],
+                        vec![json!({"clipboard_read": mime_type})],
                         Vec::new(),
                     )?;
                     require_receipt(&read, "executed")?;
@@ -1265,10 +1219,7 @@ impl CleanupContext<'_> {
                         mcp,
                         &mut observation_id,
                         // A valid read for a type the provisional offer does not have.
-                        vec![json!({
-                            "type": "clipboard_read",
-                            "mime_type": "application/x-waldo-absent"
-                        })],
+                        vec![json!({"clipboard_read": "application/x-waldo-absent"})],
                         Vec::new(),
                     )?;
                     let failure = result(&failed);
@@ -1389,19 +1340,10 @@ fn is_pre_dispatch_focus_changed(response: &Value) -> bool {
 
 fn clipboard_offer(representations: &[(&str, &[u8])]) -> Value {
     json!({
-        "type": "clipboard_write_offer",
-        "representations": representations.iter().map(|(mime_type, data)| json!({
+        "clipboard_write": representations.iter().map(|(mime_type, data)| json!({
             "mime_type": mime_type,
             "data_base64": BASE64.encode(data)
         })).collect::<Vec<_>>()
-    })
-}
-
-fn clipboard_write(mime_type: &str, data: &[u8]) -> Value {
-    json!({
-        "type": "clipboard_write",
-        "mime_type": mime_type,
-        "data_base64": BASE64.encode(data)
     })
 }
 
@@ -1424,7 +1366,7 @@ fn write_and_read_digest(
     let response = act_chained(
         mcp,
         observation_id,
-        vec![clipboard_write(mime_type, data)],
+        vec![clipboard_offer(&[(mime_type, data)])],
         Vec::new(),
     )?;
     require_receipt(&response, "executed")?;
@@ -1439,7 +1381,7 @@ fn read_digest(
     let response = act_chained(
         mcp,
         observation_id,
-        vec![json!({"type": "clipboard_read", "mime_type": mime_type})],
+        vec![json!({"clipboard_read": mime_type})],
         Vec::new(),
     )?;
     require_receipt(&response, "executed")?;
@@ -1461,7 +1403,7 @@ fn read_representations(
         let response = act_chained(
             mcp,
             observation_id,
-            vec![json!({"type": "clipboard_read", "mime_type": mime_type})],
+            vec![json!({"clipboard_read": mime_type})],
             Vec::new(),
         )?;
         require_receipt(&response, "executed")?;

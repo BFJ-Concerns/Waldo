@@ -52,9 +52,8 @@ long as the program does, so run it in the background. A program started
 without `waldo launch` opens on the live desktop, in front of the user.
 
 - **A new window fills a private desktop's screen and hides the one before
-  it.** The others are still open: bring one forward with the window action
-  `focus`, or show two together by giving each part of the width with
-  `set_size`.
+  it.** The others are still open: bring one forward with `focus_window`, or
+  show two together by giving each part of the width with `resize_window`.
 - **Keys go to the earlier window until the new one has focus**, which can be a
   moment after it appears. Check that a query shows the new window `focused`
   before you observe it and type.
@@ -110,7 +109,7 @@ which closes the desktop and every program in it. Leave it open if the user
 wants to go on with anything there.
 
 On the live desktop, close what you opened and nothing of the user's, then
-`stop`. Close windows by their own `close`: the `pid` of an X11 window is
+`stop`. Close windows with `close_window`: the `pid` of an X11 window is
 shared with every other X11 window there, so killing it would close the user's
 too.
 

@@ -65,7 +65,7 @@ where it can, a clipboard it had saved.
 | --- | --- | --- |
 | `query` | `include_windows`, optional `desktop` | One desktop's outputs, workspaces, focus, keyboard layout and lease state, with capabilities and the list of every desktop the controller serves |
 | `observe` | `source`, `include_accessibility`, optional `accessibility_window`, `continue_from` and `desktop` | An observation identifier, coordinates, an image and any available accessibility state; where requested accessibility state is missing or partial, `accessibility_limitation` says what and why (see [Accessibility limitations](#accessibility-limitations)) |
-| `act` | `observation_id`, ordered [`actions`](#actions), [`verification`](#verification) predicates | A receipt for each action, the application outcome and, when available, a resulting observation |
+| `act` | `observation_id`, ordered [`actions`](#actions), optional [`verification`](#verification) predicates | A receipt for each action, the application outcome and, when available, a resulting observation |
 | `stop` | Empty object | Cancels the client's batch, withdraws each `act` sent before it that has not begun, answered `cancelled`, and releases its driving lease and any held input on every desktop it drives, and touches no desktop the client does not drive; `released_sessions` lists each driving session it ended with its `desktop_id`, and `cleanup_limitation` says what cleanup could not restore, such as a preserved clipboard |
 
 A fifth tool, `permission`, takes optional `said`, `taken_back`, `told_to_stop`
@@ -119,42 +119,54 @@ server keeps one connection to the controller and, if that connection
 fails, opens a new one at the next tool call.
 
 An observation source is a whole output, a window, or a region of an output.
-Actions are tagged by `type`, for example:
+
+MCP `tools/list` gives each tool's input schema. `waldo schema` prints the
+complete versioned protocol schema without connecting to a controller, and is
+the authority on every action and predicate variant of the protocol.
+
+### Actions
+
+An act is written in one of two ways. The protocol's is what `waldo act` and
+the controller take, and the one this page names actions by. Each action is an
+object tagged by `type`, with every field given:
 
 ```json
 {"type":"pointer_click","position":{"x":226,"y":156},"button":"primary","count":1}
 ```
 
-MCP `tools/list` gives each tool's input schema. `waldo schema` prints the
-complete versioned protocol schema without connecting to a controller, and is
-the authority on every action and predicate variant.
+The MCP server's `act` tool takes a shorter one, because some agents' apps leave
+out what a large schema says of its actions. Each action is an object with one
+key, the action's name:
 
-### Actions
+```json
+{"click":{"x":226,"y":156}}
+```
 
-Each action in a batch is an object with a `type`. `waldo schema` gives the
-exact fields of each.
+There a click uses the left button once, a drag or a path takes half a second, text goes
+by the `automatic` route and nothing is verified, unless the call says
+otherwise. The server turns each action into the protocol's one beside it here:
 
-| `type` | Does |
-| --- | --- |
-| `pointer_move_absolute`, `pointer_move_relative` | Moves the pointer to a position, or by an offset from where it is |
-| `pointer_button` | Presses a pointer button where the pointer is, which stays held until released, or releases it |
-| `pointer_click` | Clicks at a position, once or several times |
-| `pointer_drag` | Drags from one position to another, moving steadily |
-| `pointer_path` | Sends the pointer to each of a list of points in turn |
-| `scroll` | Scrolls where the pointer is |
-| `key` | Presses one key, which stays held until released, or releases it |
-| `key_chord` | Presses several keys together and releases them |
-| `text` | Enters text in the field that has focus ([Text entry](#text-entry)) |
-| `accessibility` | Acts on one element: `invoke` one of its own actions, `set_text`, `set_value`, `focus` or `select` ([Choosing an option](#choosing-an-option)) |
-| `clipboard_read` | Reads the clipboard as one type ([Clipboard reads](#clipboard-reads)) |
-| `clipboard_write`, `clipboard_write_offer` | Puts data on the clipboard, as one type or as several at once |
-| `clipboard_preserve` | Saves what the clipboard holds, as a guard named by the `preservation_id` in its receipt. A driving session has one guard at a time |
-| `clipboard_restore` | Puts back what a guard saved, and ends the guard |
-| `clipboard_keep` | Ends a guard and leaves the clipboard as it is |
-| `window` | Focuses, closes or resizes a window, or moves it to a workspace or an output |
-| `workspace` | Focuses a workspace, or moves it to an output |
-| `wait` | Waits until a [predicate](#verification) holds or its timeout passes |
-| `capture` | Makes the batch's result show another source |
+| `type` in the protocol | In the `act` tool | Does |
+| --- | --- | --- |
+| `pointer_move_absolute`, `pointer_move_relative` | `move_pointer`, `move_pointer_by` | Moves the pointer to a position, or by an offset from where it is |
+| `pointer_button` | `button_down`, `button_up` | Presses a pointer button where the pointer is, which stays held until released, or releases it |
+| `pointer_click` | `click` | Clicks at a position, once or several times |
+| `pointer_drag` | `drag` | Drags from one position to another, moving steadily |
+| `pointer_path` | `move_pointer_along` | Sends the pointer to each of a list of points in turn |
+| `scroll` | `scroll` | Scrolls where the pointer is |
+| `key` | `key_down`, `key_up` | Presses one key, which stays held until released, or releases it |
+| `key_chord` | `press_keys` | Presses several keys together and releases them |
+| `text` | `enter_text` | Enters text in the field that has focus ([Text entry](#text-entry)) |
+| `accessibility` | `invoke_element`, `set_element_text`, `set_element_value`, `focus_element`, `select_element` | Acts on one element: `invoke` one of its own actions, `set_text`, `set_value`, `focus` or `select` ([Choosing an option](#choosing-an-option)) |
+| `clipboard_read` | `clipboard_read` | Reads the clipboard as one type ([Clipboard reads](#clipboard-reads)) |
+| `clipboard_write`, `clipboard_write_offer` | `clipboard_write` | Puts data on the clipboard, as one type or as several at once |
+| `clipboard_preserve` | `clipboard_preserve` | Saves what the clipboard holds, as a guard named by the `preservation_id` in its receipt. A driving session has one guard at a time |
+| `clipboard_restore` | `clipboard_restore` | Puts back what a guard saved, and ends the guard |
+| `clipboard_keep` | `clipboard_keep` | Ends a guard and leaves the clipboard as it is |
+| `window` | `focus_window`, `close_window`, `resize_window`, `move_window_to_workspace`, `move_window_to_output` | Focuses, closes or resizes a window, or moves it to a workspace or an output |
+| `workspace` | `focus_workspace`, `move_workspace_to_output` | Focuses a workspace, or moves it to an output |
+| `wait` | `wait` | Waits until a [predicate](#verification) holds or its timeout passes |
+| `capture` | `capture_output`, `capture_window` | Makes the batch's result show another source. The tool has none for a region, which `observe` pictures |
 
 A guard still held when the lease ends is put back then, as
 [Clipboard paste](#clipboard-paste) describes.
@@ -184,6 +196,10 @@ What an action may follow in the same batch is limited:
 `verification` lists predicates for Act to check once the actions have
 finished. A `wait` takes one of the same predicates and checks it repeatedly
 until it holds or its timeout passes.
+
+The `act` tool writes one as an object with one key, as in
+`{"window_exists":"7"}`, and calls `frame_changed` `frame_changed_from` and
+`focused_window` `window_focused`.
 
 | Predicate | Holds when | Checked in `verification` against |
 | --- | --- | --- |
@@ -1141,9 +1157,10 @@ Text that follows a click or a key in the same batch is held back until the
 window shows where that input put the focus, and is refused where it does not
 show it in time ([Text after other input](#text-after-other-input)).
 
-A text action names its route in `route`, which is required:
-`automatic`, `accessibility`, `clipboard_paste` or `virtual_keyboard`. A
-text action without it is refused as an invalid request. Except after other
+A text action names its route in `route`:
+`automatic`, `accessibility`, `clipboard_paste` or `virtual_keyboard`. The
+protocol refuses a text action without it as an invalid request, and the MCP
+tool takes one as `automatic`. Except after other
 input, the automatic route tries the accessibility route first. Where that is unavailable, it pastes
 where it could read the focused field, and so can check the paste
 afterwards, and otherwise types with the virtual keyboard, trying the

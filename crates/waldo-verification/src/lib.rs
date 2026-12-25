@@ -1,5 +1,6 @@
 //! Deterministic fixtures and evidence records for Waldo's consumer journeys.
 
+mod act_tool;
 mod conformance;
 mod fixture;
 mod private_root;
@@ -7,6 +8,7 @@ mod run;
 mod saved_corpus;
 mod topology;
 
+pub use act_tool::act_tool_arguments;
 pub use conformance::{
     AdmissionOutcome, CONFORMANCE_SCHEMA_VERSION, CampaignCell, CampaignOutcome,
     ConformanceRecordError, DisplayRoute, EvidenceMaturity, FinalCampaignRecord,

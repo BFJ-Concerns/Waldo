@@ -65,7 +65,7 @@ pub(crate) const STOP_TOOL: &str = concat!(
 pub(crate) const ACT_TOOL: &str = concat!(
     "Send input to a desktop as one ordered batch of actions, and get back a receipt for each and a picture of what followed. The batch runs on the desktop that `observation_id` was taken on. The picture is an observation too, so the next act can cite it.\n\n",
     "Put in one act the steps that do not depend on something you have yet to see: click a field, enter text, press tab, enter more. Give a step that cannot be undone, such as sending, paying or deleting, an act of its own, once a picture shows that everything before it came out right.\n\n",
-    "Two things need a new act, citing a new observation: a pointer action or scroll after a `wait`, and pointer, key, text or accessibility input after a `window` or `workspace` action.\n\n",
+    "Two things need a new act, citing a new observation: a pointer action or scroll after a `wait`, and pointer, key, text or element input after an action on a window or workspace.\n\n",
     "The batch stops at the first action that does not succeed, and what ran before it stays done. `executed` means that the input was sent, not that the program did what you wanted: the picture shows that. `indeterminate` means that it may have taken effect, so look before you send it again. `application_outcome` reports on `verification`, or on a `wait` that ends the batch, and is `inconclusive` where there is neither. Where `frame_state` is `changing`, the picture caught the program part way: observe again.\n\n",
     "An act that the user interrupts returns nothing, though some of it may have run. If it had begun, Waldo has stopped it and let go of every desktop you were driving, and the next result from any of these tools says in `cancelled_acts` how far it got.",
 );
@@ -213,17 +213,18 @@ mod tests {
 
     use serde::de::DeserializeOwned;
     use serde_json::Value;
-    use waldo_protocol::{
-        ActRequest, Action, DesktopSelector, ObserveRequest, Predicate, QueryRequest,
-        SourceSelector,
-    };
+    use waldo_protocol::{DesktopSelector, ObserveRequest, QueryRequest, SourceSelector};
 
     use super::{
         PERMISSION_ASK_IN_CONVERSATION, PERMISSION_DECLINED, PERMISSION_DISMISSED,
         PERMISSION_ONLY_FOR_ONCE, SERVER_INSTRUCTIONS, SKILL, SKILL_URI, read_resource,
         skill_parts, skill_resource,
     };
-    use crate::{permission::PermissionRequest, tools::tools};
+    use crate::{
+        act::{ActArguments, Condition, Step},
+        permission::PermissionRequest,
+        tools::tools,
+    };
 
     /// The most of a skill's body that the Antigravity CLI loads, in bytes. It
     /// drops the rest without telling the agent.
@@ -340,12 +341,12 @@ mod tests {
                 assert!(
                     is::<QueryRequest>(&example)
                         || is::<ObserveRequest>(&example)
-                        || is::<ActRequest>(&example)
+                        || is::<ActArguments>(&example)
                         || is::<PermissionRequest>(&example)
                         || is::<DesktopSelector>(&example)
                         || is::<SourceSelector>(&example)
-                        || is::<Action>(&example)
-                        || is::<Predicate>(&example),
+                        || is::<Step>(&example)
+                        || is::<Condition>(&example),
                     "{place}: no tool takes {example}"
                 );
                 shown.push(example);

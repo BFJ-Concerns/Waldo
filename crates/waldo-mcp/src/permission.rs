@@ -50,6 +50,7 @@ use waldo_protocol::{ErrorCode, ProtocolError};
 use waldo_settings::{Permission, StandingPermissions};
 
 use crate::{
+    arguments::decode,
     guidance,
     question::{Channel, Form, Made, Question, Reply},
     result::tool_failure,
@@ -506,8 +507,7 @@ impl Permissions {
     /// say when the first was made, so there any time counts.
     pub(crate) fn tell(&self, arguments: Value, made: &Made) -> Result<Told, Value> {
         let request: PermissionRequest =
-            crate::server::decode_tool_arguments(arguments, "PermissionRequest")
-                .map_err(tool_failure)?;
+            decode(arguments, "").map_err(|faults| tool_failure(faults.into()))?;
         let mut limitations = Vec::new();
         let mut wanted: Vec<Permission> = Vec::new();
         if matches!(made, Made::Afresh) {

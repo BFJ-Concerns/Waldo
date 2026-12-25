@@ -487,11 +487,7 @@ fn accessibility_step(
     let (element, action) = accessibility_action(&observation, DELAYED_BUTTON)?;
     let request = json!({
         "observation_id": observation.id,
-        "actions": [{
-            "type": "accessibility",
-            "element": element,
-            "operation": {"type": "invoke", "action": action}
-        }],
+        "actions": [{"invoke_element": {"element": element, "action": action}}],
         "verification": []
     });
     let (dispatched, evidence) = act(harness, "accessibility", &request)?;
@@ -524,10 +520,10 @@ fn copy_step(
     let request = json!({
         "observation_id": observation,
         "actions": [
-            {"type": "pointer_click", "position": point(targets), "button": "primary", "count": 1},
-            {"type": "text", "text": marker, "route": "virtual_keyboard"},
-            {"type": "key_chord", "keys": ["ctrl", "a"]},
-            {"type": "key_chord", "keys": ["ctrl", "c"]}
+            {"click": point(targets)},
+            {"enter_text": {"text": marker, "route": "virtual_keyboard"}},
+            {"press_keys": ["ctrl", "a"]},
+            {"press_keys": ["ctrl", "c"]}
         ],
         "verification": []
     });
@@ -565,8 +561,8 @@ fn paste_step(
     let request = json!({
         "observation_id": observation,
         "actions": [
-            {"type": "pointer_click", "position": point(targets), "button": "primary", "count": 1},
-            {"type": "key_chord", "keys": ["ctrl", "v"]}
+            {"click": point(targets)},
+            {"press_keys": ["ctrl", "v"]}
         ],
         "verification": []
     });
@@ -600,8 +596,8 @@ fn staleness_steps(
     move_window(xwayland.window_id)?;
     let actions = |targets: (f64, f64)| {
         json!([
-            {"type": "pointer_click", "position": point(targets), "button": "primary", "count": 1},
-            {"type": "text", "text": marker, "route": "virtual_keyboard"}
+            {"click": point(targets)},
+            {"enter_text": {"text": marker, "route": "virtual_keyboard"}}
         ])
     };
     let before =
@@ -951,7 +947,7 @@ mod tests {
     };
 
     fn actions(count: usize) -> Value {
-        vec![json!({"type": "text"}); count].into()
+        vec![json!({"enter_text": {}}); count].into()
     }
 
     fn acted_response(actions: usize) -> Value {
@@ -1021,7 +1017,7 @@ mod tests {
         assert_eq!(outcome, CampaignOutcome::Failed);
         let reason = reason.unwrap();
         for expected in [
-            "action 2 (text) was failed (unsupported_capability: no keyboard)",
+            "action 2 (enter_text) was failed (unsupported_capability: no keyboard)",
             "ClipboardHandOff was dispatched but did not complete",
             "ending the qt fixture failed",
         ] {

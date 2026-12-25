@@ -1,9 +1,11 @@
-use schemars::{JsonSchema, schema_for};
+use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Value, json};
-use waldo_protocol::{ActRequest, ObserveRequest, QueryRequest, StopRequest};
+use waldo_protocol::{ObserveRequest, QueryRequest, StopRequest};
 
 use crate::{
+    act::ActArguments,
+    arguments,
     guidance::{ACT_TOOL, OBSERVE_TOOL, PERMISSION_TOOL, QUERY_TOOL, STOP_TOOL},
     jsonrpc::RpcFailure,
     permission::PermissionRequest,
@@ -93,7 +95,7 @@ fn is_false(value: &bool) -> bool {
 pub(crate) fn tools() -> Vec<Value> {
     vec![
         tool::<ObserveRequest>("observe", "Observe desktop", OBSERVE_TOOL, true, false),
-        tool::<ActRequest>("act", "Act on desktop", ACT_TOOL, false, true),
+        tool::<ActArguments>("act", "Act on desktop", ACT_TOOL, false, true),
         tool::<QueryRequest>("query", "Query desktop state", QUERY_TOOL, true, false),
         tool::<StopRequest>("stop", "Stop desktop control", STOP_TOOL, false, false),
         tool::<PermissionRequest>(
@@ -117,7 +119,7 @@ fn tool<T: JsonSchema>(
         "name": name,
         "title": title,
         "description": description,
-        "inputSchema": schema_for!(T),
+        "inputSchema": arguments::schema::<T>(),
         "annotations": {
             "title": title,
             "readOnlyHint": read_only,
@@ -133,6 +135,26 @@ mod tests {
     use serde_json::json;
 
     use super::{ControllerTool, Tool, ToolCall, tools};
+
+    /// The room a tool's schema is kept within, in bytes of JSON. The Codex CLI
+    /// gives its model one of up to 5,000. From a larger one it drops every
+    /// description, and then what the shared definitions say, so that the model
+    /// learns neither the names of the actions nor their fields. It counts after
+    /// changes of its own that can add a few bytes, such as a `const` written as
+    /// an `enum`, and this leaves room for those. Measured on version 0.180.0.
+    const SCHEMA_ROOM: usize = 4_900;
+
+    #[test]
+    fn every_tools_schema_fits_what_every_app_passes_on() {
+        for tool in tools() {
+            let bytes = tool["inputSchema"].to_string().len();
+            assert!(
+                bytes <= SCHEMA_ROOM,
+                "the schema of {} is {bytes} bytes, more than {SCHEMA_ROOM}",
+                tool["name"]
+            );
+        }
+    }
 
     #[test]
     fn tool_list_exposes_every_operation_and_its_risk_hints() {

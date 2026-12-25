@@ -42,5 +42,5 @@ installed file for the rest: any agent that drives Waldo can run shell commands,
 since that is how it opens applications, and a shell command can read the file.
 
 Keep the JSON examples as they are. Agents otherwise make up actions and fields
-that Waldo doesn't have. `waldo schema` prints the full schema of every request
-but the `permission` tool's, which the MCP server gives with its list of tools.
+that Waldo doesn't have. The MCP server gives the schema of each tool with its
+list of tools.
