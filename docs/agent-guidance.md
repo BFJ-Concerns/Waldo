@@ -77,18 +77,19 @@ agent needs it.
   there, which needs no permission. If it is, or the agent cannot tell, it calls
   `permission` with `{"needed":["live_desktop"]}` and launches only on a yes.
 - **The home of a launched program.** A program launched onto a private
-  desktop has a `HOME` made for that desktop: empty when the desktop
-  starts, and removed with everything in it when the desktop ends. The
-  agent reaches the operator's files by their full paths, saves anything
-  that must outlast the desktop outside that home, and expects each
-  application to start with none of the operator's settings or logins
-  where it looks for them under `HOME` or the XDG directories. Only the
-  variables [Launching onto a private desktop](usage.md#launching-onto-a-private-desktop)
-  lists are changed: a launch command that names the operator's own
-  profile or settings directory, or a variable inherited from the agent's
-  shell that names one, still leads the application to it, and an instance
-  of the operator's already using that profile may then take the launch
-  and open nothing on the private desktop, as the item above describes.
+  desktop has a `HOME` made for that desktop: it holds nothing of the
+  operator's when the desktop starts, and is removed with everything in it
+  when the desktop ends. The agent reaches the operator's files by their full
+  paths, saves anything that must outlast the desktop outside that home, and
+  expects each application to start with none of the operator's settings or
+  logins where it looks for them under `HOME` or the XDG directories. Only the
+  variables [Launching onto a private
+  desktop](usage.md#launching-onto-a-private-desktop) lists are changed: a
+  launch command that names the operator's own profile or settings directory,
+  or a variable inherited from the agent's shell that names one, still leads
+  the application to it, and an instance of the operator's already using that
+  profile may then take the launch and open nothing on the private desktop, as
+  the item above describes.
 - **The windows of a launched program.** A window's `pid` in Query is the
   process Niri reports for the window, which need not be the process the
   agent launched; Waldo passes on Niri's value unchanged. So the agent
@@ -247,6 +248,11 @@ needs to know this:
   `handle` or `condition` fields. The skill carries literal JSON examples of
   the tagged variants, and `waldo schema` is the authority when an example
   and a guess disagree.
+- **Where the pointer is.** `scroll`, `pointer_button` and
+  `pointer_move_relative` act where the pointer is, and only an earlier
+  pointer action in the same batch tells Waldo where that is: an observation
+  and an Act's result do not. The agent puts a `pointer_move_absolute`
+  before them in every batch that has them.
 - **Gestures and waits longer than a minute.** `duration_ms` on a pointer drag
   or path and `timeout_ms` on a wait are each at most 60,000 milliseconds, and
   a batch carrying a larger value is refused with `invalid_request` before any
@@ -431,7 +437,8 @@ needs to know this:
   read back where the keyboard refuses before sending anything, as for a
   character the layout cannot type; `clipboard_paste` has nothing to read
   back; and the accessibility route refuses with
-  `unsupported_capability`. Pointer, keyboard and window actions are still
+  `unsupported_capability`. Text that follows other input in its batch is
+  refused by every route with this `backend_failure`. Pointer, keyboard and window actions are still
   sent, and the application may handle them all once it answers again, so
   the agent does not repeat input because the frame did not change: it
   observes until the application answers and repeats an action only where
@@ -477,7 +484,7 @@ needs to know this:
   describes the source the result's observation shows: the cited
   observation's source, or the one the batch's last `capture` action named.
   Where a batch holds an action that can change the screen, and ran to its end
-  or stopped at a `wait` that timed out, Waldo then watches that source for
+  or stopped with `wait_failed`, Waldo then watches that source for
   about a second, and longer where captures are slow, comparing each frame
   with the one before.
   - `settled`: the application's pixels changed and then held still. The agent
@@ -504,9 +511,9 @@ needs to know this:
   `settled` does not show that the batch changed anything.
 - **When no frames were compared.** Where `frames_compared` is 0, `unchanged`
   says nothing about the screen. That is so after a batch of only waits,
-  clipboard actions and captures, after one that an action other than a
-  timed-out `wait` stopped, and where the first capture failed. The agent goes
-  by the image, where there is one, and observes where there is none.
+  clipboard actions and captures, after one that stopped with any code but
+  `wait_failed`, and where the first capture failed. The agent goes by the
+  image, where there is one, and observes where there is none.
 - **When a `capture` changed the source.** The cited observation shows another
   source, so the comparison starts from the first frame taken after the batch.
   `unchanged` then means only that the source held still while Waldo watched
@@ -575,7 +582,7 @@ the agent:
 | `unknown_desktop` | Go by [When a private desktop ends](#when-a-private-desktop-ends) |
 | `lease_held` | Wait, then Query, whose `desktops` names the connection driving. Where it stays held, tell the operator |
 | `cancelled` | Do not send the Act again as a retry, and observe before planning (*Stop's scope*) |
-| `wait_failed` | Look for the change in the newest image, and wait again as *Gestures and waits longer than a minute* says |
+| `wait_failed` | From a wait, look for the change in the newest image, and wait again as *Gestures and waits longer than a minute* says. From a text action, go by *Where entered text lands* |
 | `verification_failed` | In a receipt, look at the element before sending anything again. In `completion_error`, read the image and wait for an effect that is only late |
 | `backend_failure` | Where nothing ran and `retryable` is true, send the request again. Where any action ran or may have run, observe and plan only what is still to do |
 | `internal` | Observe before sending anything again |
@@ -583,11 +590,12 @@ the agent:
 An Observe can be refused too, and the same Observe is refused again until its
 cause changes:
 
-- **`focus_changed`**: the window named as its `source` does not have focus.
-  The agent observes the output instead, or focuses the window first.
-- **`target_lost`**: that window has closed or is on no workspace an output
-  shows, or the output named has gone. The agent finds out with Query what is
-  there, and focuses the window if it is still open.
+- **`focus_changed`**: the window named as its `source` is shown but does not
+  have focus. The agent observes the output instead, or focuses the window
+  first.
+- **`target_lost`**: that window has closed or is on a workspace its output
+  does not show, or the output named has gone. The agent finds out with Query
+  what is there, and focuses the window if it is still open.
 - **`stale_observation`**: Waldo no longer holds the observation named in
   `continue_from`. The agent leaves that out.
 
@@ -637,8 +645,23 @@ put back:
   `waldo end-desktop` that ended a lease: what could not be put back. The agent
   tells the operator. A handover that fails after the clean-up puts the report
   in its error's message.
+- **`cancelled_acts`** on any result: what became of each Act whose call the
+  client cancelled while it ran, as when the operator interrupts the agent.
+  Such a call is never answered, so this comes once, on the next result. Waldo
+  stopped the batch and released every desktop the server was driving, and the
+  entry's `receipts` say how far the batch got. Its `completion_error`, where
+  the batch had one, reads as on an Act's own result, and is where an ended
+  desktop is told of. It can carry a
+  `cleanup_limitation` of its own, read as the one above. It carries a
+  `previous_lease_limitation` too where the Act's own result would have. An
+  interruption with neither an Act nor a Stop running releases nothing: an
+  agent that was driving a desktop still is, and sends a Stop to hand it back.
+- **`cancelled_stops`** on any result: the same for each Stop whose call the
+  client cancelled once it was sent. The Stop took effect all the same, and the
+  entry's `cleanup_limitation` says what it could not put back.
 - **`previous_lease_limitation`** on an Act result: the same for an earlier
-  lease on that desktop that lapsed or lost its connection. It comes once and
+  lease on that desktop that lapsed or lost its connection, or whose Stop was
+  answered to a client that had gone. It comes once and
   is no failure of this batch. The agent tells the operator, and where it names
   a key or button that may still be held, reads the image with that in mind. A
   private desktop that ends on its own leaves its report only in the
@@ -696,17 +719,37 @@ put back:
   anything else: always for a field that masks its text, and for a field that
   reformats, whenever it changes the value sent; a value already in the
   field's format comes back unchanged and is `executed`.
-- **Where entered text lands.** Waldo finds the field, and reads its caret
-  and selection, as the text action runs, in the window that has focus
-  then, so the agent need not observe with `include_accessibility` first.
-  Input sent earlier in the same batch counts only once the application has
-  handled it: text straight after a click can find the field that had focus
-  before the click, be entered there and be receipted `executed`, and a
-  chord that selects can still be unhandled when the selection is read. The
-  agent reads in the result where the text went. Where text in the wrong
-  field would be hard to put right, it puts a wait for the field's
-  `focused` state between the click and the text, or sends the click in a
-  batch of its own and the text in the next.
+- **Where entered text lands.** Waldo finds the field, and reads its caret and
+  selection, as the text action runs, in the window that has focus then, so the
+  agent need not observe with `include_accessibility` first. The agent can fill
+  in a form in one batch: click, text, Tab, text. Text after a click or a key
+  waits until the window shows that it handled that input, by moving the focus
+  or changing the focused field's length, caret or selection, and is then typed
+  or pasted behind it. Where the window shows nothing in time, two seconds and
+  half a second more for each character typed just before, or the focus is on
+  something that takes no text, the text is refused with `wait_failed` and none
+  of it is entered: the agent looks at the returned picture and sends the text
+  as the first action of the next batch. An input with nothing to change is
+  refused the same way, so the agent leaves out a `ctrl+a` in an empty field,
+  or puts a wait for the field's `focused` state after it. There are two
+  exceptions. Text follows a click with the primary button in the field that
+  already has the focus though nothing changed, unless Waldo cannot tell that
+  the field is under the click, as in a tiled window smaller than its output.
+  It also follows `ctrl+l` or `alt+d` in a browser whose address bar already
+  has the focus, and `ctrl+t` where that is empty. The agent uses the wait too
+  before text for a canvas or anything else that is no text field. The
+  `accessibility` route is refused after other input, since it could overtake
+  it.
+- **Text after input that opens a window.** Text after a click or a key that
+  opened another window is refused with `focus_changed`. A window that lists no
+  elements, or too many to reach the focused one, gives Waldo nothing to wait
+  for, so its text follows the input at once: right for moving between fields,
+  but a dialog that opens later than the text was sent does not receive it. The
+  text is refused with `wait_failed` in a window that lists its elements with
+  the focus on none of them, in a browser whose page is not listed yet, and in
+  one of two browser windows with the same title and size. The agent sends a
+  click or key that may open a window in a batch of its own, and the text in
+  the next, once the picture shows where the focus is.
 - **What a text receipt means.** A receipt that is `executed` or
   `indeterminate` names in `route` the route that acted, and `executed`
   means what that route could check, for `automatic` as for a named route.
@@ -730,7 +773,9 @@ put back:
   the field: named in the action it comes back `failed` for such text, and
   `automatic` goes on to paste or type it. It receipts `indeterminate`
   every entry into a password field, and one the field does not show within
-  a second. `automatic` tries the accessibility route first; where that is
+  a second. `automatic` tries the accessibility route first, except after
+  other input in the same batch, where it types ASCII text and pastes other
+  text where it can check the paste; where the accessibility route is
   unavailable, it pastes if it could read the focused field, and so can
   check the paste afterwards, and otherwise types with the keyboard, trying
   the other of the two only where the first refused before sending
@@ -744,7 +789,12 @@ put back:
   field still had focus; and `cancelled`, where the batch was stopped while
   the action looked for the field or checked its focus. Every route checks
   the focused window, `virtual_keyboard` included: it has to be the one
-  the cited observation recorded. An accessibility edit checks the window
+  the cited observation recorded. Typed text is also stopped where its
+  window loses the focus partway, as when a person turns to another. That
+  receipt is `indeterminate` with `focus_changed`, and its message says how
+  many characters were sent and how many of the last of those may have gone
+  to another window. The agent observes and reads what the field holds before
+  typing the rest. An accessibility edit checks the window
   before
   reading the selection and checks field focus after reading the offsets.
   Keyboard input checks focus before and after the final layout and keymap
@@ -754,7 +804,8 @@ put back:
   the three it takes. `virtual_keyboard` named in the action looks for no
   field and types into whatever has focus within that window, and
   `automatic` types with only the window checked where it found no field,
-  as in a terminal. A paste checks the field and the window before it
+  as in a terminal, and where the text follows other input in its batch. A
+  paste checks the field and the window before it
   replaces the clipboard. Once its text is on offer, Waldo reads the
   caret and selection, probes ownership of the offer, and checks the
   field and window before and after the final layout and keymap read.
@@ -770,8 +821,9 @@ put back:
   a paste's text is on offer leaves the receipt `indeterminate`, because
   the clipboard has not yet been put back. Its code is `cancelled` where
   the Stop itself ended the action; where a check had already refused the
-  chord, the receipt keeps that refusal's code, its message adds the
-  restoration's error, and no chord was sent. Where the Stop came after
+  chord, the receipt keeps that refusal's code and message, and no chord was
+  sent. Either way the message says that the clipboard is put back as the
+  lease ends. Where the Stop came after
   the chord, the text may be in the field.
   `automatic` also tries no other route once a route is `indeterminate`: the
   text may be in the field, and the agent checks the destination, as for a
@@ -876,8 +928,8 @@ put back:
 - **What an unconfirmed paste establishes.** Readback goes through
   accessibility alone, in the element Waldo found with focus as the action
   ran; that element has to be an editable field that lets its text be read.
-  A terminal, a canvas, a password field, a field whose text would pass 512
-  characters and a window with no accessibility tree all yield
+  A terminal, a canvas, a password field and a window with no accessibility
+  tree all yield
   `indeterminate` from `clipboard_paste` however the paste went.
   `automatic` pastes with nothing to read back only where no other route
   could enter the text. When the paste times out, the receipt’s error
@@ -898,8 +950,7 @@ put back:
   find exactly that value there before the deadline. It does not show that
   the field holds something else, nor that Waldo read the field after the
   paste: focus that moved once the chord was sent, a field that stopped
-  being readable or passed 512
-  characters, an application that changed the text as it took it, and a
+  being readable, an application that changed the text as it took it, and a
   paste that never arrived all produce it.
 - **Checking the destination before sending the text again.** A paste puts
   its text at the caret or in place of the selection and leaves the rest of
@@ -967,8 +1018,8 @@ put back:
   connection's batch is still running there, or a lease on it is still being
   released. It does not close applications, remove files or end a private
   desktop. A batch cut short while it ran returns a result whose `stop_reason`
-  is `cancelled`, which does not say what ended it; its receipts say how far
-  it got. The action the Stop interrupted is `failed` with the code
+  is `cancelled`; its receipts say how far it got. Where the end of its private
+  desktop cut it short, *When a private desktop ends* says what differs. The action the Stop interrupted is `failed` with the code
   `cancelled` where it had sent nothing, a wait or a capture included, and
   `indeterminate` with `cancelled` where something may have reached the
   application. Four receipts read otherwise: a `set_text` the application has
@@ -1012,7 +1063,14 @@ request naming it by its `desktop_id` answers `unknown_desktop`, and Query's
   ended. (A request made just as the compositor stops may instead get a
   retryable `backend_failure`, which is repeated.) An Act names no desktop,
   so it fails as ordinary staleness does, with `stale_observation`; an
-  Observe of the desktop then answers `unknown_desktop`.
+  Observe of the desktop then answers `unknown_desktop`. The message says how
+  the desktop ended: closed on request with `waldo end-desktop`, closed after a
+  long time unused, or stopped with its compositor. One the operator closed is
+  no fault of Waldo's to report.
+- **A `completion_error` with `unknown_desktop` on an Act's result.** The
+  desktop ended while the batch ran, and the message says how. Keyboard and
+  pointer input the batch had sent is `indeterminate`, since the window may
+  have closed before taking it in.
 - **A retryable `unknown_desktop` on the Query that asks for a new one.**
   The agent starts a new private desktop with a Query naming `private`, the
   one time it sends `private` again. Until the controller has begun closing

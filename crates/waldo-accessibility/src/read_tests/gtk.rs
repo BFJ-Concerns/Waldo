@@ -72,6 +72,11 @@ fn a_removed_gtk_element_is_stale_with_a_french_dbus_reply() {
         accessible.call::<_, _, String>("GetRoleName", &()).is_ok(),
         "the fixture button must answer before it is removed"
     );
+    let source = BusSource {
+        bus,
+        endpoints: desktop.endpoints(),
+    };
+    assert!(matches!(source.exists(&button), Ok(true)));
     let handle = backend.state.lock().unwrap().registry.handle_for(
         button.clone(),
         application.clone(),
@@ -115,6 +120,10 @@ fn a_removed_gtk_element_is_stale_with_a_french_dbus_reply() {
         peer_pid(&bus, &application.name).unwrap(),
         Some(pid),
         "the GTK application must still own its bus name"
+    );
+    assert!(
+        matches!(source.exists(&button), Ok(false)),
+        "a snapshot must be able to learn that the button is gone"
     );
 
     let error = backend

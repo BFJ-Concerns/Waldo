@@ -10,9 +10,9 @@ Waldo lets you see and operate graphical applications through `query`,
 
 - **Your private desktop** is a desktop of your own that Waldo runs beside the
   operator's Niri session, with its own screen, pointer, keyboard focus and
-  clipboard. Nothing you do on it is drawn on the operator's screen or touches
-  their pointer, focus or clipboard, and it holds only the applications
-  launched into it. Work here unless the task needs the live desktop.
+  clipboard: nothing you do on it reaches the operator's. It holds only the
+  applications launched into it. Work here unless the task needs the live
+  desktop.
 - **The live desktop** is the operator's own Niri session, where they may be
   working: your input there moves their pointer and focus, and the clipboard
   is theirs. It is for work they have asked to have done there, or a task
@@ -78,9 +78,8 @@ no, take a yes back or tell you to stop, and when a yes you had is gone.
 
 ## Naming the desktop
 
-Query and Observe say which desktop they mean in a `desktop` field. Name it in
-every one: a request with no `desktop` is taken as `private`, and can start a
-desktop.
+Name the desktop in the `desktop` field of every Query and Observe: a request
+without one is taken as `private`, and can start a desktop.
 
 - `{"type":"private"}` starts your private desktop. Send it once, in the Query
   that opens the task, and keep the `desktop_id` in its result, which names
@@ -107,14 +106,13 @@ desktop or their accounts.
 
 ### When your private desktop ends
 
-A private desktop can end while the task still needs it, with everything
-launched in it. The sign is `unknown_desktop` from a request naming its
-`desktop_id`. An Act, which names no desktop, only fails as stale, and the
-Observe after it gives the sign. Read `references/private-desktop-ended.md`
-then, before your next request. Whatever it leads to, the task does not move to the live desktop,
-and an act that would happen a second time if repeated — a form submitted,
-a message sent, an order placed — is not sent again on a guess when the
-desktop ended before anything showed whether it took effect.
+A private desktop can end mid-task, with everything launched in it. The sign
+is `unknown_desktop`, from a request naming it or in the `completion_error` of
+an Act it cut short. A later Act may only fail as stale, and the Observe after
+it gives the sign. Read `references/private-desktop-ended.md` before your next
+request. Do not move the task to the live desktop, nor repeat on a guess an act
+that would then happen twice: a form submitted, a message sent, an order
+placed.
 
 ## Control loop
 
@@ -165,11 +163,10 @@ desktop ended before anything showed whether it took effect.
    verified target and preconditions. After a `wait`, the same batch may hold
    only actions that do not depend on coordinates — accessibility handles,
    window or workspace operations, text into the already-focused element; a
-   coordinate action after a wait starts a new batch from a fresh observation.
+   coordinate action after a wait needs a new batch from a fresh observation.
    A window or workspace action changes what the observation recorded, so a
    pointer, key, text or accessibility action after one in the same batch
-   fails as stale without running: it too starts a new batch from a fresh
-   observation.
+   fails as stale without running: it needs the same.
 5. Inspect every receipt and the resulting image. An `executed` receipt
    confirms dispatch, not the application's completion; `application_outcome`
    and `completion_evidence` report what post-action evidence supports
@@ -180,11 +177,11 @@ desktop ended before anything showed whether it took effect.
    Waldo says why wherever it refuses a request or returns less than was
    asked, in an `error`, a `completion_error` or a limitation. Read
    `references/errors-and-limitations.md` before you send anything again
-   after one: it says what ran and what the error asks of you.
+   after one, or after an interrupted Act: it says what ran and what to do.
 6. Ground the next batch in fresh evidence. The Act result's own
    post-action observation is grounding when it is present, shows the
-   source the next batch needs, and the batch ran to its end or stopped at
-   a `wait` whose timeout passed; otherwise Observe again, unless
+   source the next batch needs, and the batch ran to its end or stopped
+   with `wait_failed`; otherwise Observe again, unless
    `references/outcome-and-frame-evidence.md` says the frame of a batch
    that another action stopped still serves. Grounding goes
    stale: changed output layout, geometry or relevant focus, or a wait,
@@ -238,7 +235,8 @@ action:
   `{"type":"pointer_move_absolute","position":{"x":3600,"y":250}}`;
 - a scroll run is `{"type":"scroll","delta":{"x":0,"y":-120}}`, in
   logical pixels along each axis; positive values scroll down and to the
-  right;
+  right. In every batch, put an absolute movement to a point over what is to
+  scroll before it: with no pointer action earlier in its batch it is refused;
 - text entry targets the focused element and has no element field:
   `{"type":"text","text":"Waldo 42!","route":"automatic"}` (routes are
   `automatic`, `accessibility`, `clipboard_paste` and `virtual_keyboard`);
@@ -260,11 +258,10 @@ accessibility actions, captures and clipboard actions.
 By every route a text action puts its text at the caret, or in place of the
 selection, and keeps the rest of the field. Read `references/text-entry.md`
 before a task's first text action: it says how to replace what a field
-holds, where text sent straight after a click can land, what each route's
-receipt shows, and why typed accented text has to be checked.
-`automatic` text may paste. Read `references/clipboard-paste.md` before
-using the paste route or resending text that was not `executed`: a resend
-can double it.
+holds, how one batch can fill in a form, why text can be refused, what each
+route's receipt shows, and why to check typed accented text. `automatic`
+text may paste. Read `references/clipboard-paste.md` before using the paste
+route or resending text that was not `executed`: a resend can double it.
 
 A drag's or path's `duration_ms` and a wait's `timeout_ms` are each at most
 60000. Read `references/long-gestures-and-waits.md` before sending a longer
@@ -293,6 +290,9 @@ are `{"type":"window_exists","window_id":"16"}`,
   `owner` and the connection driving it. On the live desktop the operator and
   other agents share that one lease. When the operator asks for control,
   stop and wait until they hand it back.
+- An Act the operator interrupts returns nothing, but Waldo has stopped it,
+  maybe part done, and released every desktop you were driving: never say you
+  still hold one.
 
 ## Applications you launch
 

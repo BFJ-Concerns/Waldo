@@ -125,7 +125,7 @@ exact fields of each.
 | `pointer_click` | Clicks at a position, once or several times |
 | `pointer_drag` | Drags from one position to another, moving steadily |
 | `pointer_path` | Sends the pointer to each of a list of points in turn |
-| `scroll` | Scrolls where the pointer is |
+| `scroll` | Scrolls where the pointer is, which a pointer action earlier in the same batch has to have set |
 | `key` | Presses one key, which stays held until released, or releases it |
 | `key_chord` | Presses several keys together and releases them |
 | `text` | Enters text in the field that has focus ([Text entry](#text-entry)) |
@@ -245,8 +245,13 @@ none of its actions runs, so no `act` sent before a `stop` reaches the
 desktop after that `stop` has returned. An `act` sent after the `stop`
 runs in its turn. `notifications/cancelled` naming a running `act`
 stops its batch as `stop` does, releasing the server's driving lease, and
-that `act` is never answered. One naming an `act` still waiting its turn
-withdraws it unsent, and the running one carries on. A cancelled `observe`
+that `act` is never answered. The next tool result says what became of it
+instead, once, in `cancelled_acts`: a list with a `message` for each such
+`act`, and with its `receipts`, its `completion_error`, the `error` it was
+refused with, its `previous_lease_limitation` and the `cleanup_limitation` of the stop where
+there are any. A cancelled `stop` that had been sent takes effect all the same
+and is told of in the same way, in `cancelled_stops`. One naming an `act`
+still waiting its turn withdraws it unsent, and the running one carries on. A cancelled `observe`
 or `query` is not answered either, and a private desktop started for it is
 ended, or left to its idle timeout where the controller will not end it.
 When the client closes the server's standard input, the server answers
@@ -511,10 +516,28 @@ runs in the desktop's environment:
 - `HOME` is a home directory created for the desktop and removed when it
   ends, and `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME` and
   `XDG_STATE_HOME` are removed, so applications start with fresh profiles.
+  `CHROME_CONFIG_HOME` and `CHROME_USER_DATA_DIR` are removed for the same
+  reason.
+- `XDG_SESSION_TYPE` is `wayland`, and programs that use OpenGL are told to
+  draw in software, as the private desktop itself does, whatever graphics
+  card the computer has. `LIBGL_ALWAYS_SOFTWARE` and `GBM_ALWAYS_SOFTWARE`
+  are set for this, and `__EGL_VENDOR_LIBRARY_FILENAMES` where the file that
+  names Mesa's EGL driver is found. `GBM_BACKEND`,
+  `GALLIUM_DRIVER`, `MESA_LOADER_DRIVER_OVERRIDE` and
+  `__GLX_VENDOR_LIBRARY_NAME` are removed.
 - The variables that would lead the program to the live desktop are
   removed: `WAYLAND_SOCKET`, `XAUTHORITY`, `AT_SPI_BUS_ADDRESS`,
   `DBUS_STARTER_ADDRESS`, `DBUS_STARTER_BUS_TYPE`, `SESSION_MANAGER`,
-  `DESKTOP_STARTUP_ID` and `XDG_ACTIVATION_TOKEN`.
+  `DESKTOP_STARTUP_ID` and `XDG_ACTIVATION_TOKEN`. So are
+  `GNOME_KEYRING_CONTROL` and `GNOME_KEYRING_PID`, which lead to your own
+  keyring.
+
+A browser or an Electron application opens on its page by its usual command.
+Where GNOME Keyring is installed, a program that saves a password finds an
+empty keyring there that opens without asking and is deleted with the desktop.
+Otherwise it finds none. It never reaches yours. Google Chrome shows its terms
+of service before its first page unless you have already been through them in
+your own Chrome, so an agent may ask you about them if you never have.
 
 Only the environment changes: the program sees the same files as the shell
 that launched it. An application that keeps one instance per profile, as
@@ -541,7 +564,8 @@ a machine with no graphical session.
 
 `waldo end-desktop DESKTOP_ID` ends a private desktop, with every
 application launched in it, whoever drives it: its batch is cancelled and
-its lease released first. The desktop leaves the list as soon as its ending
+its lease released first. A request it cuts short says that the desktop was
+closed this way. The desktop leaves the list as soon as its ending
 begins, and a repeated command for that identifier returns
 `unknown_desktop`, even while the ending is still under way. The live
 desktop cannot be ended.
@@ -656,15 +680,15 @@ same one again can repeat it. Observe, and send only what is still to do.
 | `invalid_request` | The request is malformed or asks for something Waldo does not do, as the message says. Change it before sending it again |
 | `unsupported_capability` | The desktop, the source or the route cannot do this. Query's `limitation` gives the reason where a backend is the cause |
 | `permission_needed` | The request is about the live desktop and the person has not said yes ([Permission](#permission)) |
-| `unknown_desktop` | The controller serves no desktop by that identifier, as once a private desktop has ended |
+| `unknown_desktop` | The controller serves no desktop by that identifier, or served one that has ended, and then the message says how: closed with `waldo end-desktop`, closed by Waldo after a long time unused or as it shuts down, or stopped with its compositor |
 | `stale_observation` | Waldo does not hold an observation the request names, for this connection on that desktop, or no longer keeps the pixels a comparison needs |
-| `focus_changed` | The focused window is not the one the cited observation recorded, or focus left the field text was going to. From an `observe`, the window named as its source does not have focus |
+| `focus_changed` | The focused window is not the one the cited observation recorded, input earlier in the batch gave another window the focus, or focus left the field or the window text was going to. From an `observe`, the window named as its source is shown and does not have focus |
 | `geometry_changed` | The observed window or its output has moved, changed size or been transformed since |
-| `target_lost` | A window, workspace or output the request needs has gone, a window to be observed is on no workspace an output shows, or, for an action on an element, the window the observation named in `accessibility_window` is no longer on the workspace the output shows |
+| `target_lost` | A window, workspace or output the request needs has gone, a window to be observed is on a workspace its output does not show, or, for an action on an element, the window the observation named in `accessibility_window` is no longer on the workspace the output shows |
 | `stale_accessibility_target` | The element is no longer as the observation had it, or is in a window the batch may not act on ([Reading a window beside the focused one](#reading-a-window-beside-the-focused-one)) |
 | `lease_held` | Another connection drives the desktop, a lease on it is still being released, or a batch of the caller's own is still running |
 | `not_lease_owner` | A handover came from a connection that does not hold the lease, or a clipboard guard belongs to another driving session |
-| `wait_failed` | A `wait` reached its timeout before its predicate held |
+| `wait_failed` | A `wait` reached its timeout before its predicate held, or the window did not show that it had handled the input before a `text` action ([Text after other input](#text-after-other-input)) |
 | `verification_failed` | In a receipt, Waldo asked the application for something and did not then see it done. In `completion_error`, a `verification` predicate was false |
 | `cancelled` | A Stop, a cancellation or the controller's shutdown ended it or withdrew it, or it repeats an `act` already answered |
 | `backend_failure` | Something Waldo drives the desktop through failed |
@@ -722,6 +746,12 @@ it from a window's application, that state is read once sampling ends, and a
 Stop then or earlier in the closing observation leaves the result with no
 observation. Verification is skipped unless it had already begun; a Stop that comes
 during verification leaves the closing observation in the result.
+
+A batch cut short because its private desktop ended reads the same, with two
+differences. Its `completion_error` has the code `unknown_desktop` and says how
+the desktop ended. And keyboard and pointer input it had sent is
+`indeterminate` with that code, never `executed`, since the window it went to
+may have closed before taking it in.
 
 ## Reading a window beside the focused one
 
@@ -897,9 +927,11 @@ answer its accessibility bus within 2000 ms", as a retryable
   pastes with nothing to read back where the keyboard refuses before
   sending anything, as for a character the layout cannot type. The
   clipboard-paste route pastes with nothing to read back, and the
-  accessibility route refuses with `unsupported_capability`.
+  accessibility route refuses with `unsupported_capability`. Text that
+  follows other input in its batch is refused by every route instead, since
+  nothing shows where that input led.
 
-Pointer, keyboard and window actions do not use the accessibility bus and
+Pointer, keyboard and window actions do not depend on the accessibility bus and
 are still sent; their receipts confirm dispatch only, and an application
 that is not answering may handle what it was sent once it answers again.
 
@@ -941,14 +973,14 @@ string's contents would exceed 16 MiB after escaping.
 
 Text entry finds the element that has focus when the action runs, in the
 window Niri has focused, so it needs no earlier accessibility observation.
-Focus moved by a click or a key earlier in the same batch counts once the
-application has acted on it; a click it has not yet handled leaves the
-earlier field found.
+Text that follows a click or a key in the same batch goes where that input
+moves the focus, or is refused
+([Text after other input](#text-after-other-input)).
 
 A text action names its route in `route`, which is required:
 `automatic`, `accessibility`, `clipboard_paste` or `virtual_keyboard`. A
-text action without it is refused as an invalid request. The automatic route
-tries the accessibility route first. Where that is unavailable, it pastes
+text action without it is refused as an invalid request. Except after other
+input, the automatic route tries the accessibility route first. Where that is unavailable, it pastes
 where it could read the focused field, and so can check the paste
 afterwards, and otherwise types with the virtual keyboard, trying the
 other of the two only where the first refused before sending anything. It
@@ -972,6 +1004,76 @@ Setting a whole field is the accessibility action's `set_text` operation
 instead. It too reads the field back, and receipts the operation
 `indeterminate` where the field gives no text to read, or does not hold the
 text and nothing else before the deadline.
+
+### Text after other input
+
+An application handles a click or a key when it comes to it, and until then
+shows the focus where it was. So text that follows such input in one batch is
+held back until the window shows that it has handled the input, and is then
+sent as keyboard input itself, typed or pasted, which the application comes
+to after what was sent before it. One batch can fill in a form this way: click
+the first field, enter text, press Tab, enter text, press Return.
+
+The window shows that it handled an input when the focus moves to another
+element, or the focused element's length, caret or selection changes. Pointer
+movement, scrolling, releases and modifier keys on their own are not waited
+for. An accessibility action that sets the focus or a field's text is confirmed
+by its own receipt.
+
+Some input can leave everything as it was, and there are two kinds that text
+may follow with nothing shown, at once where the field is empty and after half
+a second where it holds text.
+
+The first is a click in the field that already has the focus. This holds only
+for the primary button with no key held in the same batch, only for a
+single click where the field holds text, and only where Waldo can tell that the
+field is under the click, which it cannot in a tiled window smaller than its
+output. Any other click with nothing to show has the text after it refused, as
+it may open a menu or another window.
+
+The second is `ctrl+l` or `alt+d` in Chromium or Firefox while the address bar,
+or another text field of the browser's own, already has the focus, as the
+address bar has in a new window. `ctrl+t` counts too where that field is empty.
+So `ctrl+l`, an address and Return in one batch open a page from wherever the
+focus was.
+
+The text is refused, and nothing of it entered, where:
+
+- **the window shows nothing in time**, or the focus ends on something that
+  takes no text, or on nothing: `wait_failed`. The input may still be about to
+  move the focus. It may also have had nothing to change, as `ctrl+a` has in an
+  empty field. The time is two seconds. Behind typed text it is half a second
+  more for each character, for up to 60 of them, so a page that takes longer
+  than that over a key has the text after it refused;
+- **a browser does not show where its focus was** before the input: also
+  `wait_failed`. Its page may still be loading, or two of its windows may have
+  the same title and size, which leaves Waldo unable to tell them apart. An
+  empty page, such as `about:blank`, looks the same as one still loading;
+- **another window has the focus**, as where the input opened a dialog:
+  `focus_changed`;
+- **the application does not answer** its accessibility bus:
+  `backend_failure`;
+- **the action names the `accessibility` route**, which does not go through
+  the keyboard and could overtake the input: `unsupported_capability`.
+
+After a refusal, look at the returned picture and send the text as the first
+action of the next batch. Where an input is known to change nothing, or the
+text goes to something that is not a text field, such as a canvas, put a
+`wait` for that element's `focused` state between the input and the text.
+
+By `automatic`, text after other input is typed where it is all ASCII, and
+pasted where the keyboard refuses before sending anything. Other text is
+pasted where the field can be read, and otherwise typed.
+
+A window that does not show its focus for another reason, because it has no
+accessibility tree or lists too many elements to reach the focused one, gives
+Waldo nothing to wait for. Text is then sent straight after the input. It still
+reaches the field the input moved to, since the application handles both in
+order. If the input opens a window that takes the focus only after the text was
+sent, the text goes to the first window. Send such input in a batch of its own.
+An input that both changes the focused field and later opens a window, as
+Return can, counts as handled at the first of the two, so send that one alone
+as well.
 
 ### Clipboard paste
 
@@ -1036,36 +1138,43 @@ adds it to its error's message. A lease that lapses, whose connection
 closes, whose private desktop ends without `waldo end-desktop`, or that
 the controller's shutdown ends has no reply to carry the report, and the
 controller writes it to its log instead
-(`journalctl --user -u waldod`). Where the lease lapsed or its connection
-closed and the desktop is still served, the next `act` on that desktop to
+(`journalctl --user -u waldod`). So it does where the client of a Stop, a
+handover or `waldo end-desktop`, or of an `act` whose result carries such a
+report, has gone before the reply could be written.
+Where the desktop is still served, the next `act` on that desktop to
 return a result carries the report too, once, as
 `previous_lease_limitation`, whoever sends it. That batch did not fail for
 it: the field sets neither `isError` nor a failing exit status.
 
 Readback needs an editable field that is not a password
-field, with a readable selection or caret, and checks values up to 512
-characters; the receipt says why readback was unavailable.
+field, with a readable selection or caret; the receipt says why readback was
+unavailable. A field that will hold up to 512 characters is compared whole. A
+longer one is checked by its length and by the pasted text at its place, and
+Waldo waits longer for it, by a tenth of a second for each thousand characters.
 
 ### When text entry refuses
 
 A text action that is `failed` entered nothing. One that is `indeterminate`
-may have: read the field before sending the text again, whatever `retryable`
-says. Send the text by itself: the actions before it in the batch have run.
+may have, and is never `retryable`: read the field before sending the text
+again. Send the text by itself: the actions before it in the batch have run.
 
 | Code | Comes from | Means | Next |
 | --- | --- | --- | --- |
-| `focus_changed` | Every route | The focused window is not the one the cited observation recorded or, by a route that checks the field, focus left the field after the action found it | Observe, put focus where the text belongs and send it again |
+| `focus_changed` | Every route | The focused window is not the one the cited observation recorded, input earlier in the batch gave another window the focus or, by a route that checks the field, focus left the field after the action found it | Observe, put focus where the text belongs and send it again |
+| `focus_changed`, `indeterminate` | `virtual_keyboard`, `automatic` | The window lost the focus while the text was being typed: a person turned to another, or one closed or opened. The typing stopped. The message says how many characters were sent, and how many of the last of those may have gone to another window | Observe, and read what the field holds before typing the rest |
 | `stale_accessibility_target` | `accessibility`, `clipboard_paste`, `automatic` | Waldo could no longer read whether the field had focus | The same |
-| `unsupported_capability` | Every route | The route cannot enter this text here: no editable field for `accessibility`, text beyond ASCII by that route, or a [keyboard refusal](#keyboard-refusals). With `retryable` true, the `accessibility` route could not find the focused field | Use another route, or release the key the message names. Where `retryable` is true, the same route can work later |
+| `wait_failed` | Every route, after other input in the batch | The window did not show that it had handled that input, or the focus is on something that takes no text ([Text after other input](#text-after-other-input)) | Look at the returned picture, then send the text as the first action of the next batch |
+| `unsupported_capability` | Every route | The route cannot enter this text here: no editable field for `accessibility`, text beyond ASCII or after other input by that route, or a [keyboard refusal](#keyboard-refusals). With `retryable` true, the `accessibility` route could not find the focused field | Use another route, or release the key the message names. Where `retryable` is true, the same route can work later |
 | `backend_failure`, `failed` | Every route | Something Waldo works through failed, or another program took the clipboard before the paste chord. `retryable` says whether the same request can succeed | Send it again where `retryable` is true |
-| `backend_failure`, `indeterminate` | `clipboard_paste`, `virtual_keyboard`, `automatic` | The paste could not be confirmed in the field, the clipboard could not be put back, or the connection to the compositor failed after the keys were queued | Read the field first, even where `retryable` is true |
+| `backend_failure`, `indeterminate` | `clipboard_paste`, `virtual_keyboard`, `automatic` | The paste could not be confirmed in the field, the clipboard could not be put back, or the connection to the compositor failed after the keys were queued | Read the field first |
 | `verification_failed`, `indeterminate` | `accessibility`, `automatic` | The text was sent and not seen in the field | Read the field first |
 | `cancelled` | Every route | A Stop ended the action. `failed` where nothing had been sent, `indeterminate` where something may have been | Observe before sending anything again |
 
 The `accessibility` and `clipboard_paste` routes check the field they found as
-well as its window, and so does `automatic`, whichever route it takes.
-`virtual_keyboard`, named in the action, checks the window alone and types
-into whatever has focus there.
+well as its window, and so does `automatic`, whichever route it takes, except
+where it types text after other input in the batch. That typing, and
+`virtual_keyboard` named in the action, checks the window alone and goes into
+whatever has focus there.
 
 A paste can be refused after its text was on offer, and a clipboard watcher
 may then have a copy. Waldo puts the earlier clipboard back where the
@@ -1078,8 +1187,9 @@ indeterminate, because the clipboard has not been put back yet: Waldo restores
 it when the Stop ends the lease, as [Clipboard paste](#clipboard-paste)
 describes. Its code is `cancelled` where the Stop itself ended the action.
 Where a check had already refused the chord, the receipt keeps that refusal's
-code and adds the restoration's error to its message, which is then the only
-sign that no chord was sent. The batch's `stop_reason` is `cancelled` either
+code, and its message says what the keys were refused for, which is then the
+only sign that no chord was sent. The message says that the clipboard is put
+back as the lease ends. The batch's `stop_reason` is `cancelled` either
 way.
 
 ### Keyboard refusals
@@ -1113,6 +1223,23 @@ text presses and releases every key it types with, so text that needs a
 key an earlier action is holding is refused with `unsupported_capability`
 before any key is sent, as text is while a modifier or lock is active;
 release the key first.
+
+Typed text goes out in bursts of about eight characters, each once the
+compositor has read the one before, so text of any length waits for a
+compositor that falls behind and goes on as it catches up. No key is down
+between bursts, so nothing repeats during a wait. A compositor that reads
+nothing for ten seconds fails the action.
+
+Before each burst, and once more after the last, Waldo looks whether the window
+the text began in still has the focus, and types no more once it has lost it.
+The compositor can move the focus in the moment between a look and the burst
+that follows, so that one burst can reach the other window. The receipt is then
+`indeterminate` with `focus_changed`, and says how much was sent. A line break
+that ends the text goes out by itself after a look of its own. Waldo does not
+look after it, since it may well close the window.
+
+`executed` says the keys were sent, not that the application has handled them:
+an application can take many seconds more over long text.
 
 A Stop during keyboard preparation leaves the action's keys unsent. If Stop
 interrupts dispatch after keyboard events have been queued, the receipt is

@@ -22,7 +22,8 @@ use waldo_controller::{
 };
 use waldo_niri::SessionInspector;
 use waldo_protocol::{
-    Capabilities, ClientMessage, ProtocolError, RequestId, SCHEMA_MAJOR_VERSION, ServerMessage,
+    Capabilities, ClientMessage, DesktopId, ProtocolError, RequestId, SCHEMA_MAJOR_VERSION,
+    ServerMessage,
 };
 use waldo_screencopy::ScreenCapturer;
 use waldo_socket::{TransportError, read_frame, write_message};
@@ -30,10 +31,10 @@ use waldo_socket::{TransportError, read_frame, write_message};
 use crate::{
     ServiceError,
     desktop::{
-        Desktop, DesktopBackends, Desktops, NestedDesktops, NoPrivateDesktops,
+        Desktop, DesktopBackends, DesktopEnd, Desktops, NestedDesktops, NoPrivateDesktops,
         PRIVATE_DESKTOP_IDLE_TIMEOUT, PrivateDesktopHost,
     },
-    dispatch::dispatch,
+    dispatch::{Reply, answer},
     socket_path,
 };
 
@@ -196,6 +197,19 @@ impl ServiceState {
                 }
                 Some(granted) => granted,
             };
+        }
+    }
+
+    /// Reports what a clean-up left undone where the reply that said so could
+    /// not be written: to the service log, and to the next driver of each
+    /// desktop still served.
+    async fn report_undelivered(&self, unrestored: Vec<(DesktopId, String)>) {
+        for (desktop, limitation) in unrestored {
+            self.controller
+                .lock()
+                .await
+                .leave_lapse_report(desktop, limitation.clone());
+            report_unfinished_cleanup("a request whose client had gone", Some(limitation));
         }
     }
 
@@ -368,8 +382,12 @@ impl ControllerService {
         let mut connections = JoinSet::new();
         let mut lease_reaper = tokio::time::interval(Duration::from_millis(100));
         let desktop_timeout = self.private_desktop_idle_timeout;
+        // The first sweep waits its turn too: there is no private desktop yet
+        // for one to find, and one due at once would run at no certain moment
+        // among the first requests.
+        let sweep_every = Duration::from_secs(30).min(desktop_timeout / 4);
         let mut desktop_reaper =
-            tokio::time::interval(Duration::from_secs(30).min(desktop_timeout / 4));
+            tokio::time::interval_at(tokio::time::Instant::now() + sweep_every, sweep_every);
 
         let result = loop {
             tokio::select! {
@@ -425,7 +443,11 @@ impl ControllerService {
             if desktop.id == live.id {
                 continue;
             }
-            if let Ok(unended) = self.state.end_private_desktop(desktop.id).await {
+            if let Ok(unended) = self
+                .state
+                .end_private_desktop(desktop.id, DesktopEnd::Shutdown)
+                .await
+            {
                 // No private desktop outlives the controller that serves it.
                 report_unfinished_cleanup("controller shutdown", unended);
             }
@@ -650,7 +672,7 @@ async fn serve_connection(
                 let request_writer = Arc::clone(writer);
                 let mut request_shutdown = state.shutdown.subscribe();
                 *active_act = Some(tokio::spawn(async move {
-                    let response = dispatch(
+                    let reply = answer(
                         message,
                         &request_state,
                         connection_id,
@@ -658,9 +680,11 @@ async fn serve_connection(
                         Some(ready_tx),
                     )
                     .await;
-                    write_unless_shutdown(
-                        &mut *request_writer.lock().await,
-                        &response,
+                    write_reply(
+                        &request_writer,
+                        Vec::new(),
+                        reply,
+                        &request_state,
                         &mut request_shutdown,
                     )
                     .await
@@ -670,10 +694,8 @@ async fn serve_connection(
                 // established its cancellation boundary or failed preflight.
                 let _ = ready_rx.await;
             } else {
-                let response = dispatch(message, state, connection_id, peer_process, None).await;
-                if !write_unless_shutdown(&mut *writer.lock().await, &response, &mut shutdown)
-                    .await?
-                {
+                let reply = answer(message, state, connection_id, peer_process, None).await;
+                if !write_reply(writer, Vec::new(), reply, state, &mut shutdown).await? {
                     return Ok(());
                 }
             }
@@ -698,20 +720,17 @@ async fn serve_connection(
                         // Stop had returned. Their answers are written only
                         // once the Stop has been served, so a client slow to
                         // read cannot hold the Stop back.
-                        let mut responses = if matches!(message, ClientMessage::Stop { .. }) {
+                        let withdrawn = if matches!(message, ClientMessage::Stop { .. }) {
                             withdraw_queued_acts(&mut queued)
                         } else {
                             Vec::new()
                         };
                         // Authority-ending operations may overtake an Act to
                         // cancel it, but cannot respond until it has quiesced.
-                        responses.push(
-                            dispatch(message, state, connection_id, peer_process, None).await,
-                        );
-                        for response in responses {
-                            if !write_unless_shutdown(&mut *writer.lock().await, &response, &mut shutdown).await? {
-                                return Ok(());
-                            }
+                        let reply =
+                            answer(message, state, connection_id, peer_process, None).await;
+                        if !write_reply(writer, withdrawn, reply, state, &mut shutdown).await? {
+                            return Ok(());
                         }
                     }
                     Ok(IncomingMessage::Valid(message)) => queued.push_back(message),
@@ -758,6 +777,32 @@ where
             Ok(false)
         }
     }
+}
+
+/// Writes a request's reply after the messages `before` it, each as
+/// [`write_unless_shutdown`] does.
+/// Where it could not be written, what it was to say of an unfinished
+/// clean-up is reported elsewhere.
+async fn write_reply(
+    writer: &Mutex<tokio::net::unix::OwnedWriteHalf>,
+    before: Vec<ServerMessage>,
+    reply: Reply,
+    state: &ServiceState,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<bool, TransportError> {
+    let Reply {
+        message,
+        unrestored,
+    } = reply;
+    let mut written = Ok(true);
+    for message in before.iter().chain(std::iter::once(&message)) {
+        written = write_unless_shutdown(&mut *writer.lock().await, message, shutdown).await;
+        if !matches!(written, Ok(true)) {
+            state.report_undelivered(unrestored).await;
+            break;
+        }
+    }
+    written
 }
 
 /// Takes every Act out of a connection's queue, leaving its other requests
@@ -892,6 +937,21 @@ fn authenticate_peer(stream: &UnixStream) -> Result<u32, ServiceError> {
     }
     u32::try_from(credentials.pid())
         .map_err(|_| ServiceError::PeerCredential("the peer has no process identifier".into()))
+}
+
+/// The message a request is answered with, for tests that serve one without a
+/// connection.
+#[cfg(test)]
+async fn dispatch(
+    message: ClientMessage,
+    state: &ServiceState,
+    connection_id: waldo_protocol::ConnectionId,
+    peer_process: u32,
+    act_ready: Option<tokio::sync::oneshot::Sender<()>>,
+) -> ServerMessage {
+    answer(message, state, connection_id, peer_process, act_ready)
+        .await
+        .message
 }
 
 #[cfg(test)]
@@ -2128,6 +2188,7 @@ mod tests {
         use std::{
             fs,
             io::Write,
+            num::NonZeroU64,
             os::unix::fs::DirBuilderExt,
             path::PathBuf,
             process::{Command, Stdio},
@@ -2159,7 +2220,9 @@ mod tests {
             ))),
             Arc::new(NestedDesktops::new(settings, root.0.join("desktops"))),
         )
-        .unwrap();
+        .unwrap()
+        // The sweep comes round four times in each timeout: here, every second.
+        .with_private_desktop_idle_timeout(NonZeroU64::new(4).unwrap());
         let state = Arc::clone(&service.state);
         let owner = state.controller.lock().await.connect();
         let id = state
@@ -2193,8 +2256,8 @@ mod tests {
         }
         assert!(std::os::unix::net::UnixStream::connect(&wayland).is_ok());
 
-        // The reaper ticks when the service starts. Advance the last-use
-        // timestamp to its deadline before the tick, without waiting hours.
+        // The sweep starts with the service. Put the last use past any
+        // deadline first, so that the first one finds the desktop unused.
         state.desktops.get(id).unwrap().age_to_idle_deadline();
         let (shutdown, stopped) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(service.run_until(async {

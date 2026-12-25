@@ -29,6 +29,9 @@ request is right.
   `observation`, and a batch whose every receipt is `executed` has
   `stop_reason` `execution_failed`: Observe to see what the batch did.
   `references/outcome-and-frame-evidence.md` covers `verification`.
+  With the code `unknown_desktop` it says instead that the private desktop
+  ended while the batch ran, and how: read
+  `references/private-desktop-ended.md`.
 
 ## What a code asks of you
 
@@ -36,9 +39,10 @@ request is right.
   the message says what. Sent again unchanged it is refused again. Three
   cases that the shape of a batch brings on: a pointer action after a
   `wait`; a pointer position outside the pixels the cited observation
-  shows; and a scroll, a button press or a relative movement where nothing
-  places the pointer, neither the cited observation nor a pointer action
-  earlier in the batch. Put an absolute pointer movement before it.
+  shows; and a scroll, a button press or a relative movement with no pointer
+  action earlier in its batch to place the pointer, which neither an
+  observation nor an earlier Act does. Put an absolute pointer movement
+  before it.
 - `permission_needed`: the request is about the operator's live desktop,
   and no yes of theirs for it stands. Nothing was looked at or done. The
   message says why: the answer to Waldo's question was no, the question was
@@ -60,7 +64,10 @@ request is right.
   a window, workspace or output the batch names has gone. On an
   accessibility action `target_lost` means that the window named in
   `accessibility_window` has closed or left the workspace the output shows,
-  and nothing was sent. Observe again and plan the batch from that
+  and nothing was sent. From an Observe of a single window, `focus_changed`
+  and `target_lost` say why it cannot be shown, and
+  `references/observation-sources.md` says what to do under *A single
+  window*. After an Act, observe again and plan the batch from that
   observation, with coordinates taken from it. Where the focus moved and the
   batch does nothing but act on elements, by any operation but `focus`, name
   their window in `accessibility_window` as you observe, instead of focusing
@@ -109,11 +116,15 @@ request is right.
   after a restart. The message then says that an earlier copy may have run.
   Go by that copy's result or, without one, Observe before you decide whether
   anything is still to be sent. A batch cut short while it ran returns a
-  result instead, with `stop_reason` `cancelled`, which does not say what
-  ended it: your own Stop does this, and so does the desktop ending. *A batch
+  result instead, with `stop_reason` `cancelled`: your own Stop does this, and
+  so does the desktop ending, which a `completion_error` with the code
+  `unknown_desktop` then says. *A batch
   cut short while it ran* says what its receipts then show.
-- `wait_failed`: `references/long-gestures-and-waits.md` says what it
-  means and how the wait is repeated.
+- `wait_failed`: from a `wait`, `references/long-gestures-and-waits.md` says
+  what it means and how the wait is repeated. From a text action, the window
+  did not show that it had handled the input before the text, and none of
+  the text was entered: `references/text-entry.md` says what to do under
+  *Text after other input in its batch*.
 - `verification_failed` in a receipt: Waldo asked something of the
   application through accessibility and did not then see it done. Mostly
   the application had accepted the request, as with an element given focus
@@ -127,7 +138,9 @@ request is right.
   predicates were false, which `references/outcome-and-frame-evidence.md`
   covers.
 - `backend_failure`: something Waldo drives the desktop through failed.
-  `retryable` says whether the same request can succeed if sent again.
+  `retryable` says whether what failed can succeed if sent again. Where any
+  action of an Act ran or may have run, do not send the whole Act again,
+  which would repeat it: observe, and send only what is still to do.
 
 For any other code the message says what happened.
 
@@ -137,7 +150,8 @@ The result's `stop_reason` is `cancelled` wherever the batch was cut short,
 and each receipt says what became of its own action:
 
 - **An action that had finished** keeps the receipt it earned, `executed`
-  among them. A Stop that arrives after the last action, while Waldo
+  among them, except that keyboard and pointer input is `indeterminate` with
+  `unknown_desktop` where the desktop ended. A Stop that arrives after the last action, while Waldo
   watches the screen or takes the result's observation, changes no
   receipt: every one can be `executed`, and a final `wait` whose timeout
   had passed stays `failed` with `wait_failed`. The result may then have
@@ -161,6 +175,37 @@ and each receipt says what became of its own action:
 A batch cut short among its actions returns no `observation`, so Observe
 before deciding what to send again.
 
+## An Act the operator interrupted
+
+When the operator interrupts you while an Act runs, your app cancels the
+call, and a cancelled call is never answered. Waldo stops the batch as a Stop
+would and releases every desktop you were driving, the live one included. So
+there is nothing left for you to stop, and nothing you still hold: if you
+speak to the operator before your next call, say that the work was stopped and
+the desktop let go, and that some of the input may have gone in.
+
+The next result from any Waldo tool carries `cancelled_acts`, once. Read it
+before you go on. It has an entry for each Act cancelled while it ran:
+
+- **`message`** says whether Waldo stopped the Act and let the desktops go.
+  Where it could not confirm that, tell the operator so.
+- **`receipts`** say how far the batch got, and read as *A batch cut short
+  while it ran* gives them.
+- **`error`**, in place of receipts, is what the Act was refused with, and
+  *Where an error stands* says whether anything ran.
+- **`cleanup_limitation`** is something Waldo could not put back: tell the
+  operator what it says.
+
+An Act cancelled while it still waited its turn ran nothing and has no entry.
+
+Then Observe, and plan from what the desktop shows now: the operator may have
+changed it since. Input that may have gone in is not sent again on a guess.
+The next Act takes the desktop again by itself.
+
+An interruption that comes while neither an Act nor a Stop is running releases
+nothing. If you
+were driving a desktop then, you still are: Stop to hand it back.
+
 ## An application that has stopped answering
 
 Waldo gives an application 2000 ms to answer each call on the
@@ -179,10 +224,12 @@ anything reached the application:
 - **In an `indeterminate` receipt of an accessibility action.** The
   request to act was sent, and no answer to it, or to a read after it,
   came back. An application that answers again may still carry it out.
-- **In the receipt of a text action.** `automatic` and `clipboard_paste`
-  look for the focused field through accessibility, and the search ends
-  at the first call that goes unanswered. `automatic` then types with the
-  virtual keyboard, its receipt naming that route, and `executed` means
+- **In the receipt of a text action.** Text after other input in its batch
+  is refused by every route, having entered nothing, since nothing shows
+  where that input led. With no input before it, `automatic` and
+  `clipboard_paste` look for the field through accessibility, and the
+  search ends at the first call that goes unanswered. `automatic` then
+  types with the virtual keyboard, its receipt naming that route, and `executed` means
   the keys were sent. Where the keyboard refuses before it sends anything,
   as for a character the layout cannot type, `automatic` pastes instead,
   except after the three codes `references/text-entry.md` names under
@@ -191,7 +238,7 @@ anything reached the application:
   `accessibility` route, named in the action, is `failed` with
   `unsupported_capability`, having entered nothing.
 
-Pointer, keyboard and window actions do not use the accessibility bus, so
+Pointer, keyboard and window actions do not depend on the accessibility bus, so
 Waldo still sends them, and an `executed` receipt still shows no more than
 that. An application that is not answering may not be handling input
 either, and may handle everything it was sent once it answers again. So
@@ -242,7 +289,8 @@ not put back. Read the one that applies instead of inferring the cause.
   and what the limitation leaves unconfirmed.
 - **`previous_lease_limitation` on an Act's result.** An earlier driving
   lease on this desktop, another agent's or one of your own, sat idle too
-  long or lost its connection, and Waldo could not undo everything it had
+  long, lost its connection or was stopped by a client that had gone before
+  the answer, and Waldo could not undo everything it had
   left. This batch did not fail for it: its receipts and outcome stand, so
   send nothing again on that account. Tell the operator what it says.
   Waldo says it once, and has otherwise only written it to its service log.

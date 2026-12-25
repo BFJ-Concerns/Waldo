@@ -7,6 +7,7 @@ mod desktop;
 mod dispatch;
 mod error;
 mod executor;
+mod focus_trail;
 mod observe;
 mod server;
 mod settle;

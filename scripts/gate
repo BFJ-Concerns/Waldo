@@ -384,15 +384,23 @@ missing_programs() {
     fi
 }
 
-# The browser test takes the first of these it finds.
+# The browser tests take these.
 missing_chromium() {
     local program
-    for program in google-chrome-stable google-chrome chromium chromium-browser brave; do
+    for program in google-chrome-stable google-chrome chromium chromium-browser brave brave-browser; do
         if type -P "$program" >/dev/null; then
             return
         fi
     done
     printf 'no Chromium browser on PATH'
+}
+
+missing_chromium_or_electron() {
+    local missing
+    missing=$(missing_chromium)
+    if [[ -n "$missing" ]] && ! compgen -c electron | grep -Eqx 'electron[0-9]*'; then
+        printf '%s, nor Electron' "$missing"
+    fi
 }
 
 # Print what is missing. A failed probe is a gate error.
@@ -658,6 +666,15 @@ test_private_desktops() {
         "$gtk_runtime" -p waldo-clipboard --lib
     test_with_prerequisites failed_start_removes_its_runtime_directory \
         "$runtime" -p waldo-private-desktop --test nested
+    local browsers="${runtime:-$(missing_chromium_or_electron)}"
+    test_with_prerequisites browsers_show_their_page_by_their_plain_command_with_nothing_over_it \
+        "$browsers" -p waldo-private-desktop --test nested
+    if [[ -z "$not_reached" && -z "$browsers" && ! -e /proc/driver/nvidia/version ]]; then
+        printf '%s\n' "In part: browsers_show_their_page_by_their_plain_command_with_nothing_over_it (without an NVIDIA card it cannot show a browser dying for drawing with the card)" \
+            >>"$test_omissions"
+    fi
+    test_with_prerequisites a_program_can_keep_a_password_without_anybody_being_asked \
+        "${runtime:-$(missing_programs gnome-keyring-daemon)}" -p waldo-private-desktop --test nested
     private_desktop_cleanup_test real_backends_address_three_nested_desktops_independently \
         "$gtk_runtime" "$x11" -p waldo-service --test nested_service
     test_with_prerequisites a_held_pointer_moves_and_is_released_in_the_application \
@@ -668,7 +685,19 @@ test_private_desktops() {
         "$gtk_runtime" -p waldo-service --test nested_service
     test_with_prerequisites text_entry_finds_the_focus_input_gave_without_observing_it \
         "$gtk_runtime" -p waldo-service --test nested_service
+    test_with_prerequisites long_text_goes_in_whole_and_its_receipt_says_so \
+        "$gtk_runtime" -p waldo-service --test nested_service
+    test_with_prerequisites typing_stops_where_its_window_loses_the_focus \
+        "$gtk_runtime" -p waldo-service --test nested_service
+    test_with_prerequisites no_key_repeats_while_the_compositor_stands_still \
+        "$gtk_runtime" -p waldo-service --test nested_service
     test_with_prerequisites text_typed_into_a_field_settles_while_its_caret_blinks \
+        "$gtk_runtime" -p waldo-service --test nested_service
+    test_with_prerequisites a_login_filled_in_by_one_act_reaches_its_fields_however_late_they_take_the_focus \
+        "$gtk_runtime" -p waldo-service --test nested_service
+    test_with_prerequisites text_sent_after_a_late_tab_never_enters_the_field_being_left \
+        "$gtk_runtime" -p waldo-service --test nested_service
+    test_with_prerequisites text_is_refused_while_the_input_before_it_may_yet_open_a_window \
         "$gtk_runtime" -p waldo-service --test nested_service
     test_with_prerequisites an_accessibility_action_reaches_only_the_window_its_observation_had_focused \
         "$gtk_runtime" -p waldo-service --test nested_service
@@ -680,6 +709,14 @@ test_private_desktops() {
         "${gtk_runtime:-$(missing_chromium)}" -p waldo-service --test nested_service
     test_with_prerequisites a_firefox_page_is_read_and_worked_beside_the_focused_window \
         "${gtk_runtime:-$(missing_programs firefox)}" -p waldo-service --test nested_service
+    test_with_prerequisites a_login_page_in_chromium_and_its_address_bar_are_each_filled_in_by_one_act \
+        "${runtime:-$(missing_chromium)}" -p waldo-service --test nested_service
+    test_with_prerequisites a_login_page_in_firefox_and_its_address_bar_are_each_filled_in_by_one_act \
+        "${runtime:-$(missing_programs firefox)}" -p waldo-service --test nested_service
+    test_with_prerequisites a_chromium_window_is_worked_from_its_first_act \
+        "${runtime:-$(missing_chromium)}" -p waldo-service --test nested_service
+    test_with_prerequisites a_firefox_window_is_worked_from_its_first_act \
+        "${runtime:-$(missing_programs firefox)}" -p waldo-service --test nested_service
     test_with_prerequisites a_qt_applications_elements_are_named_and_worked_in_the_window_they_were_read_in \
         "${runtime:-$qt}" -p waldo-service --test nested_service
     test_with_prerequisites qt_windows_of_one_title_are_given_their_own_elements_or_none \

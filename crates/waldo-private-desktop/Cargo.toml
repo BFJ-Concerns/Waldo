@@ -12,6 +12,7 @@ description = "Stands up and ends the private desktops Waldo runs beside the liv
 path = "src/lib.rs"
 
 [dependencies]
+serde_json.workspace = true
 nix = { workspace = true, features = ["process", "signal"] }
 x11rb.workspace = true
 waldo-endpoints = { path = "../waldo-endpoints" }

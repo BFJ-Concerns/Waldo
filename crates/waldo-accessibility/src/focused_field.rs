@@ -7,7 +7,10 @@ use zbus::{
     proxy::{Builder, CacheProperties},
 };
 
-use super::{ACCESSIBLE, MAX_TEXT_CHARACTERS, ObjectKey, ObservedElement, TEXT};
+use super::{
+    ACCESSIBLE, APPLICATION, APPLICATION_ROOT, CHROMIUM, MAX_TEXT_CHARACTERS, ObjectKey,
+    ObservedElement, TEXT,
+};
 
 pub(crate) const UNREADABLE: &str = "the focused field could not be read";
 
@@ -25,6 +28,21 @@ pub(crate) struct FieldPlace {
     /// The field's whole text, or why it could not be read: a password
     /// field, or one longer than an observation shows.
     pub text: Result<String, &'static str>,
+}
+
+impl FieldPlace {
+    /// How many characters the field holds once `inserted` of them replace
+    /// the selection, or `None` past what AT-SPI can count.
+    pub(crate) fn characters_after(&self, inserted: usize) -> Option<i32> {
+        i32::try_from(inserted)
+            .ok()?
+            .checked_add(self.characters - (self.end - self.start))
+    }
+
+    /// Whether the field holds more than is read of it whole.
+    pub(crate) fn is_long(&self) -> bool {
+        usize::try_from(self.characters).is_ok_and(|characters| characters > MAX_TEXT_CHARACTERS)
+    }
 }
 
 /// Why the place of an entry into the focused field was not read.
@@ -121,6 +139,8 @@ const UNPLACED: &str = "the focused field's caret or selection lies outside its 
 
 /// Whether `element` has focus and still carries the identity it was found
 /// with, in a window that is active; `None` where that could not be read.
+/// Chromium may go on saying that a window is not active after it was given
+/// the focus, so there that is left to the caller.
 pub(crate) async fn focus_held(connection: &Connection, element: &ObservedElement) -> Option<bool> {
     let accessible = text_proxy(connection, &element.key, ACCESSIBLE).await?;
     if let Some(expected_id) = &element.accessible_id
@@ -135,7 +155,15 @@ pub(crate) async fn focus_held(connection: &Connection, element: &ObservedElemen
     let window = text_proxy(connection, &element.window_root, ACCESSIBLE).await?;
     let states: StateSet = window.call("GetState", &()).await.ok()?;
     if !states.contains(State::Active) {
-        return Some(false);
+        let application = ObjectKey {
+            path: APPLICATION_ROOT.to_owned(),
+            ..element.key.clone()
+        };
+        let application = text_proxy(connection, &application, APPLICATION).await?;
+        let toolkit: Option<String> = application.get_property("ToolkitName").await.ok();
+        if toolkit.as_deref() != Some(CHROMIUM) {
+            return Some(false);
+        }
     }
     let states: StateSet = accessible.call("GetState", &()).await.ok()?;
     Some(states.contains(State::Focused))
@@ -176,6 +204,26 @@ async fn read_whole_text(proxy: &Proxy<'_>, length: i32) -> Result<String, &'sta
         return Err("the focused field holds more than 512 characters");
     }
     read_range(proxy, 0, length).await
+}
+
+/// Whether the field now holds `characters` characters, with `text` at
+/// `start`: what an edit leaves in a field too long to read whole. The length
+/// is asked first, so a long text is read only once it can be there.
+pub(crate) async fn holds_at(
+    field: &Proxy<'_>,
+    start: i32,
+    text: &str,
+    characters: i32,
+) -> Result<bool, &'static str> {
+    let count: i32 = field
+        .get_property("CharacterCount")
+        .await
+        .map_err(|_| UNREADABLE)?;
+    if count != characters {
+        return Ok(false);
+    }
+    let end = start + text.chars().count() as i32;
+    Ok(read_range(field, start, end).await? == text)
 }
 
 /// The characters from `start` to `end` of a Text proxy.

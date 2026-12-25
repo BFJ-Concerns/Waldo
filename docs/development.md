@@ -100,8 +100,14 @@ test needs Niri. The accessibility check needs D-Bus, AT-SPI and a running
 systemd user manager. The remaining tests, save the two supervisor recovery
 tests, need those services plus Niri and Xvfb. The GTK fixture tests,
 including the clipboard snapshot, also need Python 3 with PyGObject and
-GTK 4. The two tests that work a page in a browser also need Firefox, and one
-of Chrome, Chromium and Brave. The tests of Qt applications' elements need
+GTK 4. The six tests that work a page in a browser also need Firefox, for three
+of them, and one of Chrome, Chromium and Brave for the others. The test that
+browsers open on their page by their plain command runs each of those three
+that is installed, and Electron where it is on `PATH`. It leaves out, by name, a
+browser that the computer refuses a sandbox, which runs on no desktop there. A
+browser that draws with the graphics card dies there only on a computer with an
+NVIDIA card, so on any other the gate says that the test ran in part. The
+keyring test needs GNOME Keyring. The tests of Qt applications' elements need
 PySide6 and Qt's Wayland platform plugin. The test for a removed GTK element
 needs the `fr_FR.UTF-8` locale and French GLib message catalogue.
 The stalled clipboard reader test in `nested_service` also needs

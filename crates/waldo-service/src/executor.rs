@@ -216,7 +216,32 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
         .map_err(|unavailable| ActionExecutionFailure::not_executed(unavailable.error))?
     }
 
+    /// Enters text. A failure once some of it may be in the field is never
+    /// one to retry, whatever failed, since the text sent again would enter
+    /// that part twice.
     fn execute_text(
+        &self,
+        text: &str,
+        route: TextRoutePreference,
+        grounded_window: Option<Option<&WindowId>>,
+        cancellation: &ExecutionToken,
+    ) -> Result<ActionExecution, ActionExecutionFailure> {
+        self.enter_text(text, route, grounded_window, cancellation)
+            .map_err(|failure| match failure {
+                ActionExecutionFailure::Indeterminate { route, error } => {
+                    ActionExecutionFailure::indeterminate(
+                        route,
+                        ProtocolError {
+                            retryable: false,
+                            ..error
+                        },
+                    )
+                }
+                refused => refused,
+            })
+    }
+
+    fn enter_text(
         &self,
         text: &str,
         route: TextRoutePreference,
@@ -265,6 +290,46 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
                 },
             ),
             TextRoutePreference::VirtualKeyboard => unreachable!("handled above"),
+        }
+    }
+
+    /// Enters `text` behind the input the batch sent before it, by the
+    /// keyboard or a paste: the application comes to either after that
+    /// input. The accessibility route asks the application at once and can
+    /// overtake it, so it is not used.
+    fn execute_text_behind_input(
+        &self,
+        text: &str,
+        route: TextRoutePreference,
+        window: Option<&WindowId>,
+        cancellation: &ExecutionToken,
+    ) -> Result<ActionExecution, ActionExecutionFailure> {
+        match route {
+            TextRoutePreference::Accessibility => Err(ActionExecutionFailure::not_executed(
+                ProtocolError::unsupported_capability(
+                    "text sent after other input in the same batch is entered as keyboard input, which the accessibility route is not; no text was entered. Send it by the automatic route, or as the first action of the next batch",
+                ),
+            )),
+            TextRoutePreference::Automatic if text.is_ascii() => {
+                let typed = self.execute_text(
+                    text,
+                    TextRoutePreference::VirtualKeyboard,
+                    Some(window),
+                    cancellation,
+                );
+                match typed {
+                    Err(failure) if may_fall_through(&failure) => self.execute_text(
+                        text,
+                        TextRoutePreference::ClipboardPaste,
+                        Some(window),
+                        cancellation,
+                    ),
+                    result => result,
+                }
+            }
+            // The accessibility route takes no text beyond ASCII, so what is
+            // left of the automatic choice is between the other two.
+            route => self.execute_text(text, route, Some(window), cancellation),
         }
     }
 
@@ -496,8 +561,17 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
         }
         clipboard
             .restore_paste(snapshot, cancellation)
-            .map_err(|error| {
-                ActionExecutionFailure::indeterminate(ActionRoute::ClipboardPaste, error)
+            .map_err(|restoration| {
+                ActionExecutionFailure::indeterminate(
+                    ActionRoute::ClipboardPaste,
+                    ProtocolError {
+                        message: format!(
+                            "the text arrived in the focused field; {}",
+                            unrestored(&restoration)
+                        ),
+                        ..restoration
+                    },
+                )
             })?;
         Ok(ActionRoute::ClipboardPaste.into())
     }
@@ -512,7 +586,7 @@ struct TextFocus {
     element: Result<ElementHandle, String>,
 }
 
-fn require_same_window(
+pub(crate) fn require_same_window(
     expected: Option<&WindowId>,
     current: Option<&WindowId>,
 ) -> Result<(), ActionExecutionFailure> {
@@ -525,47 +599,79 @@ fn require_same_window(
 }
 
 const PASTE_DEADLINE: Duration = Duration::from_secs(1);
+/// How much longer each character the field will hold gives a paste, since an
+/// application can lay all of a long field out for each key it takes in.
+const PASTE_TIME_PER_CHARACTER: Duration = Duration::from_micros(100);
 const PASTE_READBACK_TIMEOUT: Duration = Duration::from_millis(200);
+const PASTE_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// How long after its chord a paste may take to be seen in a field that will
+/// then hold `characters`.
+fn paste_deadline(characters: usize) -> Duration {
+    let characters = u32::try_from(characters).unwrap_or(u32::MAX);
+    PASTE_DEADLINE + PASTE_TIME_PER_CHARACTER.saturating_mul(characters)
+}
 
 fn wait_for_paste(
     clipboard: &impl PasteClipboard,
     readback: &PasteReadback,
     cancellation: &ExecutionToken,
 ) -> Result<(), ProtocolError> {
-    let deadline = Instant::now() + PASTE_DEADLINE;
+    let allowed = match readback {
+        PasteReadback::Expected(evidence) => paste_deadline(evidence.characters_expected()),
+        PasteReadback::Unavailable(_) => PASTE_DEADLINE,
+    };
+    let deadline = Instant::now() + allowed;
     loop {
         if cancellation.is_cancelled() {
             return Err(ProtocolError::cancelled(
-                "clipboard paste was cancelled after key dispatch",
+                "clipboard paste was cancelled after key dispatch, so the text may be in the field",
             ));
         }
         let transferred = clipboard.temporary_paste_transferred()?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            let message = match (transferred, readback) {
-                (false, _) => {
-                    "no consumer received the temporary text before the paste deadline".to_owned()
-                }
-                (true, PasteReadback::Unavailable(reason)) => format!(
-                    "could not verify clipboard paste because the focused text was unavailable for readback: {reason}"
-                ),
-                (true, PasteReadback::Expected(_)) => {
-                    "could not confirm the expected text in the focused field before the paste deadline".to_owned()
-                }
-            };
-            return Err(ProtocolError::backend_failure(message, false));
+            return Err(unconfirmed_paste(transferred, readback));
         }
         if transferred && let PasteReadback::Expected(evidence) = readback {
+            // A read is given all the time left, as one of a long text needs
+            // more than a short one, and a Stop ends it.
             let verified = tokio::runtime::Handle::current().block_on(async {
-                tokio::time::timeout(remaining.min(PASTE_READBACK_TIMEOUT), evidence.confirmed())
-                    .await
-                    .unwrap_or(false)
+                tokio::select! {
+                    read = tokio::time::timeout(remaining, evidence.confirmed()) => {
+                        read.unwrap_or(false)
+                    }
+                    () = stopped(cancellation) => false,
+                }
             });
             if verified && !cancellation.is_cancelled() {
                 return Ok(());
             }
         }
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(PASTE_POLL_INTERVAL);
+    }
+}
+
+fn unconfirmed_paste(transferred: bool, readback: &PasteReadback) -> ProtocolError {
+    let message = match (transferred, readback) {
+        (false, _) => {
+            "no consumer received the temporary text before the paste deadline".to_owned()
+        }
+        (true, PasteReadback::Unavailable(reason)) => format!(
+            "could not verify clipboard paste because the focused text was unavailable for readback: {reason}"
+        ),
+        (true, PasteReadback::Expected(_)) => {
+            "could not confirm the expected text in the focused field before the paste deadline"
+                .to_owned()
+        }
+    };
+    ProtocolError::backend_failure(message, false)
+}
+
+/// Resolves once the batch is cancelled.
+async fn stopped(cancellation: &ExecutionToken) {
+    while !cancellation.is_cancelled() {
+        tokio::time::sleep(PASTE_POLL_INTERVAL).await;
     }
 }
 
@@ -678,6 +784,20 @@ impl<C: PasteClipboard, K: PasteKeyboard> ActionExecutor for DesktopActionExecut
                 || Ok(()),
             ),
             _ => self.execute(action, cancellation),
+        }
+    }
+
+    fn execute_behind_input(
+        &self,
+        action: &Action,
+        window: Option<&WindowId>,
+        cancellation: &ExecutionToken,
+    ) -> Result<ActionExecution, ActionExecutionFailure> {
+        match action {
+            Action::Text { text, route } => {
+                self.execute_text_behind_input(text, *route, window, cancellation)
+            }
+            _ => self.execute_with_focus(action, window, cancellation),
         }
     }
 
@@ -814,10 +934,24 @@ fn as_clipboard_paste_failure(failure: ActionExecutionFailure) -> ActionExecutio
     }
 }
 
-/// Restores the operator's clipboard after a failed paste. When restoration
-/// fails too, the clipboard has been mutated, so the result is indeterminate,
-/// but it keeps the paste failure's code and message ahead of the restoration
-/// failure so the caller can still tell what happened to the text.
+/// What a paste's receipt says of a clipboard not put back. A Stop only puts
+/// the restoration off to the end of the lease it brings on, and whatever
+/// ends the lease reports it where it fails then.
+fn unrestored(restoration: &ProtocolError) -> String {
+    if restoration.code == ErrorCode::Cancelled {
+        "what the clipboard held before is put back as the driving lease ends, which reports it if that fails".to_owned()
+    } else {
+        format!(
+            "restoring the clipboard afterwards failed: {}",
+            restoration.message
+        )
+    }
+}
+
+/// Restores the operator's clipboard after a failed paste. Where that fails
+/// too, or a Stop puts it off, the clipboard has been mutated, so the result
+/// is indeterminate, but it keeps the paste failure's code and message first
+/// so the caller can still tell what happened to the text.
 fn restore_after_failure<C: PasteClipboard>(
     clipboard: &C,
     snapshot: C::Snapshot,
@@ -833,10 +967,7 @@ fn restore_after_failure<C: PasteClipboard>(
                 ActionRoute::ClipboardPaste,
                 ProtocolError {
                     code: original.code,
-                    message: format!(
-                        "{}; restoring the clipboard afterwards also failed: {}",
-                        original.message, restoration.message
-                    ),
+                    message: format!("{}; {}", original.message, unrestored(&restoration)),
                     retryable: false,
                 },
             ))
@@ -1175,8 +1306,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_failed_restoration_keeps_the_paste_failure_it_followed() {
+    /// The failure of text entered by `route` where the keyboard refuses
+    /// with `refusal` and the clipboard is put back with `restore_failure`.
+    fn text_failure(
+        route: waldo_protocol::TextRoutePreference,
+        refusal: ActionExecutionFailure,
+        restore_failure: Option<ProtocolError>,
+    ) -> (ActionRoute, ProtocolError) {
         use waldo_action::ActionExecutor;
         let settings = waldo_settings::Settings::from_sources(
             None,
@@ -1200,23 +1336,16 @@ mod tests {
             std::sync::Arc::new(|| panic!("the injected keyboard needs no layout discovery")),
             &settings,
             Err(ProtocolError::backend_failure(
-                "the paste test needs no pointer",
+                "text entry needs no pointer",
                 false,
             )),
             Ok(TestKeyboard {
                 observed: Default::default(),
-                refusal: Some(ActionExecutionFailure::not_executed(
-                    ProtocolError::unsupported_capability(
-                        "key Insert is absent from active layout",
-                    ),
-                )),
+                refusal: Some(refusal),
                 release_limitation: None,
             }),
             Ok(TestClipboard {
-                restore_failure: Some(ProtocolError::backend_failure(
-                    "selection owner vanished",
-                    true,
-                )),
+                restore_failure,
                 ..TestClipboard::default()
             }),
         )
@@ -1224,19 +1353,70 @@ mod tests {
 
         let result = executor.execute(
             &waldo_protocol::Action::Text {
-                text: "paste me".into(),
-                route: waldo_protocol::TextRoutePreference::ClipboardPaste,
+                text: "enter me".into(),
+                route,
             },
             authority.cancellation(),
         );
-
         let Err(ActionExecutionFailure::Indeterminate { route, error }) = result else {
-            panic!("an unrestored clipboard must make the paste indeterminate: {result:?}")
+            panic!("the text or the clipboard may have changed: {result:?}")
         };
+        (route, error)
+    }
+
+    #[test]
+    fn a_failed_restoration_keeps_the_paste_failure_it_followed() {
+        let (route, error) = text_failure(
+            waldo_protocol::TextRoutePreference::ClipboardPaste,
+            ActionExecutionFailure::not_executed(ProtocolError::unsupported_capability(
+                "key Insert is absent from active layout",
+            )),
+            Some(ProtocolError::backend_failure(
+                "selection owner vanished",
+                true,
+            )),
+        );
         assert_eq!(route, ActionRoute::ClipboardPaste);
         assert_eq!(error.code, ErrorCode::UnsupportedCapability);
         assert!(error.message.contains("absent from active layout"));
         assert!(error.message.contains("selection owner vanished"));
+    }
+
+    #[test]
+    fn a_stopped_paste_says_the_clipboard_is_put_back_as_the_lease_ends() {
+        let (route, error) = text_failure(
+            waldo_protocol::TextRoutePreference::ClipboardPaste,
+            ActionExecutionFailure::not_executed(ProtocolError::cancelled(
+                "the keys were not sent",
+            )),
+            Some(ProtocolError::cancelled("clipboard paste was cancelled")),
+        );
+        assert_eq!(route, ActionRoute::ClipboardPaste);
+        assert_eq!(error.code, ErrorCode::Cancelled);
+        assert!(error.message.starts_with("the keys were not sent; "));
+        assert!(
+            error.message.contains("put back as the driving lease ends")
+                && !error
+                    .message
+                    .contains("restoring the clipboard afterwards failed"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn text_that_may_be_partly_in_is_never_one_to_retry() {
+        let (route, error) = text_failure(
+            waldo_protocol::TextRoutePreference::VirtualKeyboard,
+            ActionExecutionFailure::indeterminate(
+                ActionRoute::VirtualKeyboard,
+                ProtocolError::backend_failure("the connection closed part-way", true),
+            ),
+            None,
+        );
+        assert_eq!(route, ActionRoute::VirtualKeyboard);
+        assert_eq!(error.message, "the connection closed part-way");
+        assert!(!error.retryable);
     }
 
     #[test]
