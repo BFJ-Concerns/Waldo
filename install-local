@@ -15,6 +15,13 @@ installed_place() {
     jq -r --arg name "$1" '.[$name] // empty | strings' <<<"$installed"
 }
 
+# A setting the installation was last given. Where an upgrade that changes one
+# stopped before the service changed over, that is what the upgrade was given,
+# so that running the installer again finishes it.
+installed_setting() {
+    jq -r --arg name "$1" '(.next_environment // .environment)[$name]? // empty | strings' <<<"$installed"
+}
+
 # The directory whose bin holds the waldod that the person's service runs.
 service_root() {
     local command
@@ -194,7 +201,7 @@ resolve_installation() {
         # The user manager searches $XDG_CONFIG_HOME/systemd/user when that
         # is an absolute path, and ~/.config/systemd/user otherwise.
         local config_home name value
-        config_home="$(jq -r '.environment.XDG_CONFIG_HOME? // empty | strings' <<<"$installed")"
+        config_home="$(installed_setting XDG_CONFIG_HOME)"
         if [[ -z "$config_home" ]]; then
             config_home="$operator_home/.config"
             if [[ "${XDG_CONFIG_HOME:-}" == /* ]]; then
@@ -210,7 +217,7 @@ resolve_installation() {
         # A setting given with nothing in it goes back to its default.
         for name in "${runtime_settings[@]}"; do
             if [[ ! -v "$name" ]]; then
-                value="$(jq -r --arg name "$name" '.environment[$name]? // empty | strings' <<<"$installed")"
+                value="$(installed_setting "$name")"
                 [[ -z "$value" ]] || export "$name=$value"
             elif [[ -z "${!name}" ]]; then
                 unset "$name"
@@ -506,9 +513,11 @@ missing_paths() {
 # into, and which of the shared files and directories it is about to make, so
 # that removing Waldo takes away those and no others. It is written before
 # anything else is, and an upgrade keeps what earlier installations made and
-# the places they used.
+# the places they used. The installed programs look for the controller by the
+# settings recorded here, so an upgrade leaves those the running service has,
+# with its own beside them, until record_environment.
 record_installation() {
-    local previous environment record_tmp agent created
+    local previous environment serving record_tmp agent created
     local -a destinations=("$installation_record" "$waldod_bin" "$plugin_home" "$service_file" "$profile_file")
     for agent in "${present_agents[@]}"; do
         case "$agent" in
@@ -521,15 +530,16 @@ record_installation() {
     previous="$(read_installation "$cargo_root")" || return 1
     previous="$(jq -s 'unique' <<<"$installed $previous")" || return 1
     environment="$(installation_environment)" || return 1
+    serving="$(jq --argjson given "$environment" '.environment // $given' <<<"$installed")" || return 1
     created="$(for path in "${destinations[@]}"; do missing_paths "$path"; done)" || return 1
     install -d -m 0755 "$(dirname -- "$installation_record")" || return 1
     record_tmp="$(mktemp "$installation_record.XXXXXX")" || return 1
-    jq -n --argjson previous "$previous" --argjson environment "$environment" \
+    jq -n --argjson previous "$previous" --argjson serving "$serving" --argjson environment "$environment" \
         --arg cargo_root "$cargo_root" --arg plugin_home "$plugin_home" --arg marketplace "$marketplace" \
         --arg service_file "$service_file" --arg profile_file "$profile_file" \
         --arg codex_home "$codex_home" --arg claude_config_dir "$claude_config_dir" \
         --arg created "$created" --args '{
-            environment: $environment,
+            environment: $serving,
             cargo_root: $cargo_root,
             plugin_home: $plugin_home,
             marketplace: $marketplace,
@@ -539,9 +549,23 @@ record_installation() {
             claude_config_dir: $claude_config_dir,
             agents: ([$previous[].agents[]?] + $ARGS.positional | unique),
             earlier: ([$previous[].earlier[]?]
-                + [$previous[] | select(.cargo_root) | del(.agents, .created, .earlier)] | unique),
+                + [$previous[] | select(.cargo_root) | del(.agents, .created, .earlier, .next_environment)] | unique),
             created: ([$previous[].created[]?] + ($created | split("\n") | map(select(. != ""))) | unique)
-        }' "${present_agents[@]}" >"$record_tmp" && mv -f -- "$record_tmp" "$installation_record" || {
+        } + (if $serving == $environment then {} else {next_environment: $environment} end)
+        ' "${present_agents[@]}" >"$record_tmp" && mv -f -- "$record_tmp" "$installation_record" || {
+        rm -f -- "$record_tmp"
+        return 1
+    }
+}
+
+# Has the installed programs go by this run's settings, as the service is about
+# to.
+record_environment() {
+    local environment record_tmp
+    environment="$(installation_environment)" || return 1
+    record_tmp="$(mktemp "$installation_record.XXXXXX")" || return 1
+    jq --argjson environment "$environment" '.environment = $environment | del(.next_environment)' \
+        "$installation_record" >"$record_tmp" && mv -f -- "$record_tmp" "$installation_record" || {
         rm -f -- "$record_tmp"
         return 1
     }
@@ -1632,6 +1656,8 @@ failure_reason=""
 interrupted=false
 installation_succeeded=false
 created_runtime_directories=()
+failed_agents=()
+failure_reasons=()
 
 record_unavailable() {
     local diagnostic="$1"
@@ -1745,7 +1771,7 @@ cleanup() {
 }
 
 finish() {
-    local status=$? failed_stage="$failure_stage" cleaned=true diagnostic
+    local status=$? failed_stage="$failure_stage" cleaned=true diagnostic failed_names reasons
     trap - EXIT
     # The terminal may have gone, and what follows is still to be done.
     set +e
@@ -1762,7 +1788,16 @@ finish() {
         failure_reason=""
     fi
     if [[ "$installation_succeeded" != true ]]; then
-        if [[ "$interrupted" == true && "$cleaned" == true ]]; then
+        if [[ "$interrupted" == true && "$cleaned" == true ]] && ((${#failed_agents[@]} > 0)); then
+            # An agent that failed before the interruption still needs its
+            # cause put right.
+            failed_names="$(joined_names "${failed_agents[@]}")"
+            printf -v reasons '%s; ' "${failure_reasons[@]}"
+            reasons="${reasons%; }"
+            diagnostic="install-local was interrupted during $failed_stage. Before that, plugin installation and proof failed in $failed_names: ${reasons%.}. Correct that and run it again."
+            printf 'Waldo is not fully installed: this was interrupted during %s. Before that, plugin installation and proof failed in %s. Correct what is named above and run it again.\n' \
+                "$failed_stage" "$failed_names" >&2
+        elif [[ "$interrupted" == true && "$cleaned" == true ]]; then
             diagnostic="install-local was interrupted during $failed_stage. Nothing needs correcting. Run it again to finish installing Waldo."
             printf 'Waldo is not fully installed: this was interrupted during %s. Nothing needs correcting. Run it again to finish.\n' \
                 "$failed_stage" >&2
@@ -1848,6 +1883,7 @@ else
     }
     managed_unit="$(systemctl --user show --property=FragmentPath --value waldod.service)"
     check_managed_unit "$managed_unit"
+    record_environment
     systemctl --user restart waldod.service
 fi
 
@@ -1884,8 +1920,6 @@ start_proof_desktop "$query_output"
 # so one run names every agent that needs attention.
 agent_records='{}'
 proved_agents=()
-failed_agents=()
-failure_reasons=()
 for agent in "${supported_agents[@]}"; do
     if [[ " ${present_agents[*]} " != *" $agent "* ]]; then
         agent_records="$(jq --arg agent "$agent" '.[$agent] = {present: false}' <<<"$agent_records")"

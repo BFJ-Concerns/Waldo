@@ -183,6 +183,9 @@ elif args[:2] == ["plugin", "list"]:
 elif args == ["plugin", "uninstall", "waldo"]:
     shutil.rmtree(installed)
 elif args[0] == "-p":
+    if probe == "claude-fails-agy-waits":
+        (pathlib.Path(os.environ["ENTRY"]) / "turn").write_text(str(os.getpid()))
+        os.execlp("sleep", "sleep", "50")
     def value(flag):
         return args[args.index(flag) + 1] if flag in args[:-1] else None
     settings = json.loads(value("--settings") or "{}").get("permissions", {})
@@ -405,8 +408,8 @@ class InstallerTests(unittest.TestCase):
         session check is given stand-in paths and the cases run without one.
         Only the named agents' commands are on PATH; FAIL_PROBE names a
         probe to fail, an agent's own included. A setting of None is taken
-        out of the environment. With interrupt, Ctrl+C is pressed once Claude
-        Code's turn has begun, where the probe claude-waits has it stay.
+        out of the environment. With interrupt, Ctrl+C is pressed once the
+        step that a probe such as claude-waits has stay there has begun.
         """
         root = self.root / "entry"
         if root.exists():
@@ -522,15 +525,17 @@ class InstallerTests(unittest.TestCase):
                      'case "$command" in\n'
                      '  "install --list") for package in "${!program[@]}"; do\n'
                      '    if [[ -f "$root/listed-$package" ]]; then printf "%s v0.1.0 (/checkout):\\n    %s\\n" "$package" "${program[$package]}"; fi; done; exit;;\n'
-                     '  uninstall*) [[ "$FAIL_PROBE" != cargo-uninstall ]] || exit 1; for package in "${arguments[@]}"; do\n'
+                     '  uninstall*) if [[ "$FAIL_PROBE" == removal-waits ]]; then echo "$$" > "$ENTRY/turn"; exec sleep 50; fi\n'
+                     '    [[ "$FAIL_PROBE" != cargo-uninstall ]] || exit 1; for package in "${arguments[@]}"; do\n'
                      '    if [[ -v program[$package] ]]; then rm "$root/listed-$package" "$root/bin/${program[$package]}" || exit 1; fi; done; exit;;\n'
                      'esac\n'
+                     'if [[ "$FAIL_PROBE" == build-waits ]]; then echo "$$" > "$ENTRY/turn"; exec sleep 50; fi\n'
                      'printf "cargo\\n" >> "$ENTRY/builds"\nprintf "%s" "$WALDO_SOURCE_REVISION" > "$ENTRY/revision-$package"\n'
                      'install -d "$root/bin"\ninstall -m 0755 "$ENTRY/daemon" "$root/bin/waldod"\n'
                      'install -m 0755 "$ENTRY/query" "$root/bin/waldo"\n'
                      'install -m 0755 "$ENTRY/mcp" "$root/bin/waldo-mcp"\n: > "$root/listed-$package"\n',
             "claude": '#!/bin/bash\necho "claude $1" >> "$ENTRY/calls"\n'
-                      'if [[ "$1" == --version ]]; then [[ "$FAIL_PROBE" != claude ]] || exit 41; echo fixture-version; exit; fi\n'
+                      'if [[ "$1" == --version ]]; then [[ "$FAIL_PROBE" != claude && "$FAIL_PROBE" != claude-fails-* ]] || exit 41; echo fixture-version; exit; fi\n'
                       'if [[ "$1" == plugin ]]; then exec python3 "$ENTRY/claude_plugin.py" "$@"; fi\n'
                       '[[ "$FAIL_PROBE" != claude-turn ]] || exit 1\n'
                       'if [[ "$FAIL_PROBE" == claude-waits ]]; then echo "$$" > "$ENTRY/turn"; exec sleep 50; fi\n'
@@ -608,11 +613,11 @@ class InstallerTests(unittest.TestCase):
         profile = json.loads(profile_file.read_text())
         return result, profile, install_root
 
-    def interrupted(self, command, begun):
+    def interrupted(self, command, begun, env=None):
         """Run a command and press Ctrl+C once a file is there: the terminal
         signals every process of the foreground group."""
         running = subprocess.Popen(
-            command, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.invocation, start_new_session=True,
+            command, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env or self.invocation, start_new_session=True,
             # Bash cannot trap a signal that was ignored where it started.
             preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
         try:
@@ -1078,14 +1083,18 @@ class InstallerTests(unittest.TestCase):
                                         XDG_CONFIG_HOME=str(config_home))
         self.assertEqual(Path(service), config_home / "systemd/user/waldod.service")
 
-    def uninstall(self, *arguments, commands=(), **environment):
+    def uninstall(self, *arguments, commands=(), interrupt=False, **environment):
         """Remove what rehearsal_entry installed, from a shell with none of
-        the settings it was installed with but the rehearsal's own."""
+        the settings it was installed with but the rehearsal's own. With
+        interrupt, Ctrl+C is pressed where the probe removal-waits stays."""
         given = {name: value for name, value in self.invocation.items()
                  if not name.startswith("WALDO_") or name == "WALDO_INSTALL_ROOT"}
         given.pop("XDG_CONFIG_HOME", None)
         for name in commands:
             (self.root / "entry/commands" / name).unlink()
+        if interrupt:
+            return self.interrupted([BASH, str(REPO / "uninstall-local"), *arguments],
+                                    self.root / "entry/turn", given | environment)
         return subprocess.run([BASH, str(REPO / "uninstall-local"), *arguments], text=True,
                               capture_output=True, timeout=60, env=given | environment)
 
@@ -1380,6 +1389,62 @@ class InstallerTests(unittest.TestCase):
         for gone in ("cargo/bin/waldo", "cargo/share", "home/.agents", "home/.local", "home/.config", "state"):
             self.assertFalse((install_root / gone).exists(), gone)
         self.assertEqual(list((install_root / "home/.gemini/config/plugins").iterdir()), [])
+
+    def test_an_interrupted_upgrade_leaves_waldo_with_the_socket_its_service_serves(self):
+        home = Path(self.env["HOME"])
+        record = home / ".cargo/share/waldo/installation.json"
+        unit = home / ".config/systemd/user/waldod.service"
+        old, new = str(self.root / "old/controller.sock"), str(self.root / "new/controller.sock")
+        for recorded in (True, False):
+            with self.subTest(recorded=recorded):
+                result, _, _ = self.rehearsal_entry(canonical=True, settings={"WALDO_SOCKET_PATH": old})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                served = json.loads(record.read_text())["environment"]
+                self.assertEqual(served["WALDO_SOCKET_PATH"], old)
+                if not recorded:
+                    self.forget_record(home / ".cargo")
+
+                result, _, _ = self.rehearsal_entry(failure="build-waits", canonical=True, managed_unit=unit,
+                                                    interrupt=True, settings={"WALDO_SOCKET_PATH": new})
+                self.assertEqual(result.returncode, 130, result.stderr)
+                self.assertIn(old, unit.read_text())
+                self.assertEqual(json.loads(record.read_text())["environment"], served)
+
+                # Run again as it says, it finishes the move it was given.
+                result, _, _ = self.rehearsal_entry(canonical=True, managed_unit=unit,
+                                                    settings={"WALDO_SOCKET_PATH": None})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"WALDO_SOCKET_PATH, from {old} to {new}", result.stdout)
+                self.assertIn(new, unit.read_text())
+                finished = json.loads(record.read_text())
+                self.assertEqual(finished["environment"], served | {"WALDO_SOCKET_PATH": new})
+                self.assertNotIn("next_environment", json.dumps(finished))
+
+    def test_an_interruption_after_a_failed_agent_still_says_what_to_correct(self):
+        result, profile, _ = self.rehearsal_entry(
+            failure="claude-fails-agy-waits", agents=("claude", "agy"), interrupt=True)
+        self.assertEqual(result.returncode, 130, result.stderr)
+        for said in (result.stderr, profile["installation"]["diagnostic"]):
+            self.assertNotIn("Nothing needs correcting", said)
+            self.assertIn("interrupted during Antigravity CLI plugin installation and proof", said)
+            self.assertIn("plugin installation and proof failed in Claude Code", said)
+            self.assertIn("could not obtain the Claude Code version", said)
+
+    def test_an_interrupted_removal_says_how_to_finish_it(self):
+        cargo = self.root / "custom binaries"
+        result, _, _ = self.rehearsal_entry(canonical=True, settings={"WALDO_CARGO_INSTALL_ROOT": str(cargo)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        stopped = self.uninstall(interrupt=True, FAIL_PROBE="removal-waits")
+
+        self.assertEqual(stopped.returncode, 130, stopped.stderr)
+        self.assertIn("Interrupted before all of Waldo was removed. Run this again to finish:\n", stopped.stderr)
+        self.assertIn("  - the waldod service\n", stopped.stderr)
+        again = shlex.split(next(line for line in stopped.stderr.splitlines() if line.endswith("./uninstall-local")))
+        self.assertEqual(again, [f"WALDO_CARGO_INSTALL_ROOT={cargo}", "./uninstall-local"])
+        finished = self.uninstall(WALDO_CARGO_INSTALL_ROOT=str(cargo))
+        self.assertEqual(finished.returncode, 0, finished.stderr)
+        self.assertFalse(cargo.exists())
 
     def test_an_agent_that_does_not_let_go_is_named_with_what_to_run(self):
         for commands, failure in ((("claude",), ""), ((), "claude-uninstall")):
