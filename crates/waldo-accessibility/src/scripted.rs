@@ -31,6 +31,9 @@ use zbus::{
 const APPLICATION: &str = "/application";
 const WINDOW: &str = "/window";
 const FIELD: &str = "/field";
+/// What the path of each thing embedded in the field begins with, before its
+/// place among them.
+const EMBEDDED: &str = "/field/embedded/";
 const NAME: &str = ":1.9";
 const TITLE: &str = "Scripted window";
 const SIZE: (i32, i32) = (600, 400);
@@ -50,6 +53,19 @@ pub struct Field {
     /// Whether the field offers `EditableText`.
     pub editable_text: bool,
     pub password: bool,
+    /// What is embedded in the field, for each `\u{fffc}` in its text.
+    pub embedded: Vec<Embedded>,
+}
+
+/// A paragraph or a link embedded in the field's text.
+#[derive(Clone, Debug)]
+pub struct Embedded {
+    pub text: String,
+    /// Where the caret is in it, or -1 where it is not.
+    pub caret: i32,
+    /// What is selected in it.
+    pub selection: Option<(i32, i32)>,
+    pub role: Role,
 }
 
 /// What the script does with one call.
@@ -109,6 +125,7 @@ impl ScriptedBus {
                 toolkit: "Scripted",
                 editable_text: true,
                 password: false,
+                embedded: Vec::new(),
             }),
             script: Box::new(script),
             calls: (Mutex::new(Vec::new()), Condvar::new()),
@@ -299,8 +316,16 @@ async fn reply(
         Answer::AsUsual | Answer::Unchanged => {}
     }
 
+    if let Some(place) = path.strip_prefix(EMBEDDED) {
+        let place: usize = place.parse().expect("a place among what is embedded");
+        return reply_embedded(connection, message, &call, place, &field.embedded[place]).await;
+    }
     let characters = field.text.chars().count() as i32;
     match (interface, member) {
+        ("Hypertext", "GetLink") => {
+            let index: i32 = body.deserialize()?;
+            connection.reply(&header, &embedded_reference(index)).await
+        }
         ("Accessible", "GetInterfaces") => {
             let mut interfaces = InterfaceSet::new(Interface::Accessible);
             if path != APPLICATION {
@@ -387,6 +412,57 @@ async fn reply(
     }
 }
 
+/// Answers `call` as the thing embedded in the field at `place`.
+async fn reply_embedded(
+    connection: &Connection,
+    message: &Message,
+    call: &str,
+    place: usize,
+    embedded: &Embedded,
+) -> zbus::Result<()> {
+    let header = message.header();
+    match call {
+        "Hyperlink.GetObject" => {
+            let itself = embedded_reference(place as i32);
+            connection.reply(&header, &itself).await
+        }
+        "Accessible.GetRole" => connection.reply(&header, &embedded.role).await,
+        "Text.CharacterCount" => {
+            let characters = embedded.text.chars().count() as i32;
+            connection.reply(&header, &Value::from(characters)).await
+        }
+        "Text.CaretOffset" => {
+            connection
+                .reply(&header, &Value::from(embedded.caret))
+                .await
+        }
+        "Text.GetNSelections" => {
+            let selections = i32::from(embedded.selection.is_some());
+            connection.reply(&header, &selections).await
+        }
+        "Text.GetSelection" => {
+            let selection = embedded.selection.unwrap_or_default();
+            connection.reply(&header, &selection).await
+        }
+        "Text.GetText" => {
+            let (start, end): (i32, i32) = message.body().deserialize()?;
+            connection
+                .reply(&header, &characters_between(&embedded.text, start, end))
+                .await
+        }
+        _ => {
+            connection
+                .reply_dbus_error(&header, fdo::Error::NotSupported(call.to_owned()))
+                .await
+        }
+    }
+}
+
+fn embedded_reference(place: i32) -> (&'static str, ObjectPath<'static>) {
+    let path = format!("{EMBEDDED}{place}");
+    (NAME, ObjectPath::try_from(path).expect("a path of digits"))
+}
+
 /// Makes the change `member` asks for, where it is one.
 fn edit(field: &mut Field, member: &str, body: &zbus::message::Body) -> zbus::Result<()> {
     let length = |text: &str| text.chars().count() as i32;
@@ -426,7 +502,7 @@ fn characters_between(text: &str, start: i32, end: i32) -> String {
 }
 
 fn is_ours(path: &str) -> bool {
-    [APPLICATION, WINDOW, FIELD].contains(&path)
+    [APPLICATION, WINDOW, FIELD].contains(&path) || path.starts_with(EMBEDDED)
 }
 
 fn reference(path: &'static str) -> (&'static str, ObjectPath<'static>) {

@@ -8,6 +8,7 @@ mod handles;
 mod introspection;
 mod listing;
 mod paste;
+mod rich_text;
 #[cfg(any(test, feature = "scripted-bus"))]
 pub mod scripted;
 mod text_entry;
@@ -67,6 +68,8 @@ const SET_TEXT_READBACK_POLL: Duration = Duration::from_millis(20);
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 const APPLICATION: &str = "org.a11y.atspi.Application";
 const ACTION: &str = "org.a11y.atspi.Action";
+const HYPERLINK: &str = "org.a11y.atspi.Hyperlink";
+const HYPERTEXT: &str = "org.a11y.atspi.Hypertext";
 const COMPONENT: &str = "org.a11y.atspi.Component";
 const EDITABLE_TEXT: &str = "org.a11y.atspi.EditableText";
 const SELECTION: &str = "org.a11y.atspi.Selection";

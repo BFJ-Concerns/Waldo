@@ -3965,7 +3965,7 @@ async fn a_login_page_is_filled_in(name: &str, browser: fn(&TestDirectory) -> Co
     page.titled("Waldo login: dora moved.").await;
 
     // Rich text takes text where the caret is, and keeps the rest of the
-    // paragraph. A paste into one cannot be read back.
+    // paragraph. What each of its paragraphs holds shows that a paste arrived.
     let note = page_address("note.html", "");
     page.act(vec![
         pressed(&["ctrl", "l"]),
@@ -3976,14 +3976,14 @@ async fn a_login_page_is_filled_in(name: &str, browser: fn(&TestDirectory) -> Co
     page.titled("Waldo note: one, two.").await;
     page.act(vec![pressed(&["ctrl", "End"]), pressed(&["Left"])])
         .await;
-    let added = page.send(vec![text("XY")]).await;
-    assert_ne!(
-        added.receipts[0].status,
-        ReceiptStatus::Failed,
-        "{:?}",
-        added.receipts[0]
-    );
+    page.act(vec![text("XY")]).await;
     page.titled("Waldo note: one, twXYo.").await;
+    let paste = |text: &str| typed(text, waldo_protocol::TextRoutePreference::ClipboardPaste);
+    page.act(vec![paste("A😀\n\nB")]).await;
+    page.titled("Waldo note: one, twXYA😀, Bo.").await;
+    page.act(vec![all()]).await;
+    page.act(vec![paste("last")]).await;
+    page.titled("Waldo note: last.").await;
 }
 
 /// Works the browser that `browser` starts from its first Act, with the

@@ -1299,9 +1299,16 @@ it: the field sets neither `isError` nor a failing exit status.
 
 Readback needs an editable field that is not a password
 field, with a readable selection or caret; the receipt says why readback was
-unavailable. A field that holds up to 512 characters before and after the paste
-is compared whole. A longer one is checked by its length and by the pasted text at its place, and
-Waldo waits longer for it, by a tenth of a second for each thousand characters.
+unavailable. Waldo compares the text around the place, up to 512 characters on
+either side of it, and the length of what lies beyond that. It waits longer for
+a long field, by a tenth of a second for each thousand characters.
+
+In rich text, as a mail or chat box in a browser holds, Waldo reads the
+paragraph, list or link the caret is in, and any paragraphs the paste makes. How
+many breaks part two paragraphs, and which kind of space stands between two
+words, are left out of the comparison. The paste is `indeterminate` where the
+editor arranges the text otherwise, as Chrome does with several lines pasted into
+a list, and where too much is embedded around the place to be read in time.
 
 ### When text entry refuses
 
