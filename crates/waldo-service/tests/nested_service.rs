@@ -1717,8 +1717,9 @@ async fn typing_stops_where_its_window_loses_the_focus() {
     }
 }
 
-/// Text typed as the compositor stands still for longer than an application
-/// waits to repeat a held key arrives once, whole and with nothing repeated.
+/// Text typed as the compositor stands still, time and again, for longer than
+/// an application waits to repeat a held key arrives once, whole and with
+/// nothing repeated.
 #[tokio::test]
 #[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
 async fn no_key_repeats_while_the_compositor_stands_still() {
@@ -1743,46 +1744,65 @@ async fn no_key_repeats_while_the_compositor_stands_still() {
         let recorded = recorded_fields(&record);
         recorded["typed"].as_str().unwrap_or("").to_owned()
     };
-    let text = "0123456789".repeat(3_000);
+    // The compositor disconnects an application that falls tens of thousands
+    // of keys behind, which a slow machine's can, so the text is shorter and
+    // is typed again where it was all sent before the standstill began.
+    let text = "0123456789".repeat(1_000);
     let tab = Action::KeyChord {
         keys: vec!["Tab".into()],
     };
-    let long_text = Action::Text {
-        text: text.clone(),
-        route: waldo_protocol::TextRoutePreference::VirtualKeyboard,
-    };
-    let standstill = async {
-        eventually("the typing to begin", || {
-            (!typed().is_empty()).then_some(())
+    let result = send_act(&mut client, &frame, vec![tab.clone(), tab]).await;
+    assert_executed(&result, 2);
+    let mut expected = String::new();
+    let mut stood_still = false;
+    for _ in 0..5 {
+        let before = expected.len();
+        expected.push_str(&text);
+        let standstill = async {
+            eventually("the typing to begin", || {
+                (typed().len() > before).then_some(())
+            })
+            .await;
+            // GTK repeats a key held for 600 milliseconds, once it has taken
+            // in the keys before. A standstill can chance on a moment between
+            // keys, so there are several.
+            let mut went_on_at = None;
+            for _ in 0..5 {
+                let stopped = Stopped::stop_pid(compositor);
+                tokio::time::sleep(Duration::from_millis(2500)).await;
+                drop(stopped);
+                went_on_at.get_or_insert_with(Instant::now);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            went_on_at.unwrap()
+        };
+        let typing = async {
+            let long_text = Action::Text {
+                text: text.clone(),
+                route: waldo_protocol::TextRoutePreference::VirtualKeyboard,
+            };
+            let result = send_act(&mut client, &frame, vec![long_text]).await;
+            (result, Instant::now())
+        };
+        let ((result, typed_at), went_on_at) = tokio::join!(typing, standstill);
+        assert_executed(&result, 1);
+        eventually("the whole text to arrive", || {
+            (typed().len() >= expected.len()).then_some(())
         })
         .await;
-        let stopped = Stopped::stop_pid(compositor);
-        // GTK repeats a key held for 600 milliseconds.
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        drop(stopped);
-        Instant::now()
-    };
-    let typing = async {
-        let result = send_act(&mut client, &frame, vec![tab.clone(), tab, long_text]).await;
-        (result, Instant::now())
-    };
-    let ((result, typed_at), went_on_at) = tokio::join!(typing, standstill);
-    assert_executed(&result, 3);
-    assert!(
-        typed_at > went_on_at,
-        "the standstill came after the typing"
-    );
-    eventually("the whole text to arrive", || {
-        (typed().len() >= text.len()).then_some(())
-    })
-    .await;
-    let arrived = typed();
-    assert!(
-        arrived == text,
-        "{} characters arrived of {}",
-        arrived.len(),
-        text.len()
-    );
+        let arrived = typed();
+        assert!(
+            arrived == expected,
+            "{} characters arrived of {}",
+            arrived.len(),
+            expected.len()
+        );
+        stood_still = typed_at > went_on_at;
+        if stood_still {
+            break;
+        }
+    }
+    assert!(stood_still, "every standstill came after the typing");
 }
 
 /// Keeps a process stopped with SIGSTOP, as a hung application is, and
