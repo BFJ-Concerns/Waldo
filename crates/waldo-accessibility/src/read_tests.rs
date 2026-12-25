@@ -610,6 +610,32 @@ fn a_failed_read_ahead_of_the_action_leaves_it_not_executed() {
     );
 }
 
+#[test]
+fn a_text_shorter_than_what_is_asked_for_is_read_from_a_browser_that_answers_with_nothing() {
+    let read = |script: Script| {
+        let text = std::sync::Mutex::new(None);
+        with_script(script, |connection| {
+            *text.lock().unwrap() = read_text(&Bus::uncancelled(&connection), &key())
+                .ok()
+                .flatten();
+        });
+        text.into_inner().unwrap()
+    };
+    let up_to = |end: fn(&zbus::message::Body), text| {
+        let reply = Reply::given(end, Reply::Text(text));
+        (TEXT, "GetText", reply)
+    };
+    let limit: fn(&zbus::message::Body) = |body| {
+        assert_eq!(body.deserialize::<(i32, i32)>().unwrap(), (0, 512));
+    };
+    let end: fn(&zbus::message::Body) = |body| {
+        assert_eq!(body.deserialize::<(i32, i32)>().unwrap(), (0, -1));
+    };
+    assert_eq!(read(vec![up_to(limit, "words")]).unwrap(), "words");
+    let short = vec![up_to(limit, ""), up_to(end, "words")];
+    assert_eq!(read(short).unwrap(), "words");
+}
+
 fn set_text() -> AccessibilityOperation {
     AccessibilityOperation::SetText {
         text: "Waldo".into(),

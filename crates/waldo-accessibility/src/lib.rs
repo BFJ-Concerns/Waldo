@@ -1947,19 +1947,20 @@ fn read_node(bus: &Bus<'_>, key: &ObjectKey) -> Result<RawNode, ReadError> {
         None
     };
     let text = if interfaces.contains(Interface::Text) {
-        optional(
-            &accessible,
-            proxy(bus, key, TEXT)?
-                .call::<_, _, String>("GetText", &(0_i32, MAX_TEXT_CHARACTERS as i32)),
-            "read accessibility text",
-        )?
+        read_text(bus, key)?
     } else {
         None
     }
     .and_then(non_empty)
     // Browsers put this character where an element holds another, so a text
-    // of nothing else says only what the element's children do.
-    .filter(|text| text.chars().any(|character| character != '\u{fffc}'))
+    // of nothing else but the spaces between them says only what the element's
+    // children do.
+    .filter(|text| {
+        !text.contains('\u{fffc}')
+            || text
+                .chars()
+                .any(|character| character != '\u{fffc}' && !character.is_whitespace())
+    })
     // Only the opening characters are asked for, but an application that
     // answers with more is cut to the same limit.
     .map(|text| text.chars().take(MAX_TEXT_CHARACTERS).collect());
@@ -1994,6 +1995,25 @@ fn read_node(bus: &Bus<'_>, key: &ObjectKey) -> Result<RawNode, ReadError> {
         children,
         focused,
     })
+}
+
+/// The opening characters of an object that offers `Text`.
+fn read_text(bus: &Bus<'_>, key: &ObjectKey) -> Result<Option<String>, ReadError> {
+    let element = proxy(bus, key, TEXT)?;
+    let up_to = |end: i32| {
+        optional(
+            &element,
+            element.call::<_, _, String>("GetText", &(0_i32, end)),
+            "read accessibility text",
+        )
+    };
+    let text = up_to(MAX_TEXT_CHARACTERS as i32)?;
+    // Firefox answers with nothing where it is asked for more than there is,
+    // so the whole of such a text is shorter than what was asked for.
+    if text.as_deref() == Some("") {
+        return up_to(-1);
+    }
+    Ok(text)
 }
 
 /// The extents of an object that offers `Component`, relative to its window;
