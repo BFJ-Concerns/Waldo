@@ -3646,7 +3646,8 @@ async fn a_browser_is_worked_from_its_first_act(
 
     // What a refusal asks for next: the text as the first action. No route but
     // the clipboard's and the keyboard's takes these letters.
-    page.act(vec![text("Zoë")]).await;
+    page.act(vec![text("Zoë"), pressed(&["Return"])]).await;
+    page.titled("Waldo login: Zoë .").await;
     // Where the keyboard has no such letter the text is pasted, which only a
     // field that gives its text can confirm, so the password goes without.
     page.act(vec![
