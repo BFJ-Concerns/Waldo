@@ -44,9 +44,12 @@
 //! that rule, and a cell of that size also holds what a program draws: a
 //! spinner turns back just as a blink does. What tells a cursor over an empty
 //! cell is that the whole cell goes from one flat colour to another, which no
-//! character does. kitty and Alacritty both blink so, every pixel of the cell
-//! at once about each half second. Two frames that differ only in a
-//! rectangle that is one colour in each, no larger than [`BLOCK_MAX_WIDTH`]
+//! character does. kitty, Alacritty, foot and VTE, which draws GNOME's
+//! terminals, all blink so, every pixel of the cell at once each half to
+//! three quarters of a second. A shadow that a GTK header bar casts on the
+//! first line below it shades the cell row by row, so its rows may differ
+//! a little ([`CELL_SHADE`]) where each is one colour. Two frames that
+//! differ only in a rectangle that is so in each, no larger than [`BLOCK_MAX_WIDTH`]
 //! by [`CARET_MAX_HEIGHT`] and taller than it is wide, as a cell is, are
 //! judged as a caret's are, by whether the pixels turn back. A cursor that
 //! moves on by a cell fills two, neither flat across both, and is a change.
@@ -62,7 +65,9 @@
 //! Two frames alone cannot say whether a block is a blink, so whether a frame
 //! has changed since an earlier one is answered, where they differ in a block,
 //! by watching that cell on: [`Block::watch`] says it changed unless the cell
-//! turns back.
+//! turns back. That is asked of a frame already taken. A wait asks whether a
+//! change has come by now, so [`change_has_come`] looks at the whole of each
+//! frame it takes meanwhile.
 //!
 //! A cursor seen to blink where the earlier frame shows an empty cell may have
 //! blinked in place or have come there, as it does when a space is typed: the
@@ -95,9 +100,13 @@ const CARET_MAX_HEIGHT: f64 = 64.0;
 /// The widest block cursor, in logical pixels: a cell of large text is about
 /// half as wide as it is tall.
 const BLOCK_MAX_WIDTH: f64 = 32.0;
+/// How far apart the rows of a cell may be, in any channel, and the cell still
+/// be one flat colour: the shadow of a GTK header bar takes 27 of 255 off the
+/// first row of a white cell below it.
+const CELL_SHADE: u8 = 32;
 /// The longest a caret shows one look before it turns back: GTK's default
-/// shows it for 0.8 seconds of each 1.2, and Qt and Chromium for half of a
-/// second.
+/// shows it for 0.8 seconds of each 1.2, Alacritty its cursor for 0.75, Chrome
+/// and Electron, which go by GTK's setting, for 0.6, and Qt for 0.5.
 pub(crate) const CARET_TURN: Duration = Duration::from_secs(1);
 /// The longest time between two frames in which a caret cannot turn back and
 /// turn again unseen: GTK holds its caret solid, and then off, for 0.3 seconds
@@ -217,30 +226,44 @@ pub(crate) fn difference(
     if interrupted() {
         return None;
     }
+    Some(difference_between(
+        previous.as_ref(),
+        current.as_ref(),
+        scale,
+    ))
+}
+
+/// How two decoded frames differ, where `None` is one that could not be
+/// decoded.
+fn difference_between(
+    previous: Option<&RgbaImage>,
+    current: Option<&RgbaImage>,
+    scale: f64,
+) -> Difference {
     let (Some(previous), Some(current)) = (previous, current) else {
-        return Some(Difference::Wider);
+        return Difference::Wider;
     };
     if previous.dimensions() != current.dimensions() {
-        return Some(Difference::Wider);
+        return Difference::Wider;
     }
-    Some(match changed_region(&previous, &current) {
+    match changed_region(previous, current) {
         None => Difference::None,
         Some(region) if region.fits(CARET_MAX_WIDTH, CARET_MAX_HEIGHT, scale) => {
-            Difference::CaretSized(changed_pixels(&previous, &current, region))
+            Difference::CaretSized(changed_pixels(previous, current, region))
         }
         Some(region)
             if region.fits(BLOCK_MAX_WIDTH, CARET_MAX_HEIGHT, scale)
                 && region.bottom - region.top > region.right - region.left
-                && is_flat(&previous, region)
-                && is_flat(&current, region) =>
+                && is_flat(previous, region)
+                && is_flat(current, region) =>
         {
             Difference::Block(Block {
-                pixels: changed_pixels(&previous, &current, region),
-                appeared: is_empty(&previous, region),
+                pixels: changed_pixels(previous, current, region),
+                appeared: is_empty(previous, region),
             })
         }
         Some(_) => Difference::Wider,
-    })
+    }
 }
 
 /// Whether an application's frame has changed since an earlier observation of
@@ -261,6 +284,52 @@ pub(crate) fn changed_beyond_caret<E>(
         Some(Difference::None | Difference::CaretSized(_)) => Some(Watched::Blink),
         Some(Difference::Block(block)) => Some(block.watch(capture)?),
     })
+}
+
+/// Whether an application has come to show a change since an earlier frame of
+/// it, by more than a caret or a block cursor could make. `later` and
+/// `earlier` are PNG frames captured at `scale`, and `capture` takes another
+/// of the same source. Where they differ in a block, frames are taken until
+/// one differs by more or by less, or until every one has differed for longer
+/// than a cursor would make them. Each is looked at whole, so what comes
+/// beside the block meanwhile is seen. `None` where `interrupted` answered
+/// true between the steps of the comparison.
+pub(crate) fn change_has_come<E>(
+    earlier: &[u8],
+    later: Arc<[u8]>,
+    scale: f64,
+    interrupted: impl Fn() -> bool,
+    mut capture: impl FnMut() -> Result<Arc<[u8]>, E>,
+) -> Result<Option<bool>, E> {
+    let earlier = decode(earlier);
+    let mut frame = later;
+    let mut since = None;
+    loop {
+        if interrupted() {
+            return Ok(None);
+        }
+        let current = decode(&frame);
+        if interrupted() {
+            return Ok(None);
+        }
+        match difference_between(earlier.as_ref(), current.as_ref(), scale) {
+            Difference::Wider => return Ok(Some(true)),
+            Difference::None | Difference::CaretSized(_) => return Ok(Some(false)),
+            Difference::Block(_) => {}
+        }
+        // A frame like the last is not compared again.
+        loop {
+            if since.get_or_insert_with(Instant::now).elapsed() >= CARET_TURN {
+                return Ok(Some(true));
+            }
+            std::thread::sleep(BLOCK_WATCH_INTERVAL);
+            let next = capture()?;
+            if next != frame {
+                frame = next;
+                break;
+            }
+        }
+    }
 }
 
 /// What a difference between a frame and the one before it is.
@@ -533,17 +602,25 @@ impl Region {
     }
 }
 
-/// Whether every pixel of `region` is the same colour.
+/// Whether `region` is one flat colour: every row of it the same colour
+/// throughout, and the rows no further apart than [`CELL_SHADE`].
 fn is_flat(image: &RgbaImage, region: Region) -> bool {
-    let colour = image.get_pixel(region.left, region.top);
-    (region.top..=region.bottom)
-        .all(|y| (region.left..=region.right).all(|x| image.get_pixel(x, y) == colour))
+    let (mut least, mut greatest) = ([u8::MAX; 4], [u8::MIN; 4]);
+    (region.top..=region.bottom).all(|y| {
+        let colour = image.get_pixel(region.left, y);
+        for channel in 0..4 {
+            least[channel] = least[channel].min(colour[channel]);
+            greatest[channel] = greatest[channel].max(colour[channel]);
+        }
+        (0..4).all(|channel| greatest[channel] - least[channel] <= CELL_SHADE)
+            && (region.left..=region.right).all(|x| image.get_pixel(x, y) == colour)
+    })
 }
 
-/// Whether `region` is the colour of most of the pixels just outside it, as an
-/// empty cell is and a cursor's is not.
+/// Whether `region`, which is flat, is the colour of most of the pixels just
+/// outside it, each beside the row nearest to it, as an empty cell is and a
+/// cursor's is not.
 fn is_empty(image: &RgbaImage, region: Region) -> bool {
-    let colour = image.get_pixel(region.left, region.top);
     let (left, right) = (region.left.saturating_sub(1), region.right + 1);
     let (top, bottom) = (region.top.saturating_sub(1), region.bottom + 1);
     let (mut around, mut same) = (0, 0);
@@ -555,8 +632,9 @@ fn is_empty(image: &RgbaImage, region: Region) -> bool {
                 continue;
             }
             if let Some(pixel) = image.get_pixel_checked(x, y) {
+                let nearest = image.get_pixel(region.left, y.clamp(region.top, region.bottom));
                 around += 1;
-                same += u32::from(pixel == colour);
+                same += u32::from(pixel == nearest);
             }
         }
     }
@@ -805,6 +883,129 @@ mod tests {
             changed_beyond_caret(&off, &on, &[on.clone(), off.clone()]),
             Watched::UnplacedBlink
         );
+    }
+
+    /// `frame` below a header bar whose shadow takes `depth` in 255 off the
+    /// first row of the line, and less off each row after it.
+    fn below_a_header_bar(mut frame: RgbaImage, depth: u32) -> RgbaImage {
+        for y in 20..40 {
+            let taken = depth >> (y - 20);
+            for x in 0..frame.width() {
+                for channel in &mut frame.get_pixel_mut(x, y).0[..3] {
+                    *channel -= (u32::from(*channel) * taken / 255) as u8;
+                }
+            }
+        }
+        frame
+    }
+
+    #[test]
+    fn a_cell_in_a_header_bars_shadow_is_a_block() {
+        // VTE under GTK 4's header bar, measured: 27 off the first row.
+        let shaded = |cursor| below_a_header_bar(terminal(cursor), 27);
+        let on_paper = |cursor| {
+            let mut frame = terminal(cursor);
+            image::imageops::invert(&mut frame);
+            below_a_header_bar(frame, 27)
+        };
+
+        for (off, on) in [
+            (shaded(None), shaded(Some(4))),
+            (on_paper(None), on_paper(Some(4))),
+        ] {
+            for (before, after, appeared) in [(&off, &on, true), (&on, &off, false)] {
+                let Difference::Block(block) = measure(before, after, 1.0) else {
+                    panic!("a shaded cell is a block");
+                };
+                assert_eq!(block.appeared, appeared);
+            }
+            assert_eq!(
+                changed_beyond_caret(&on, &off, &[off.clone(), on.clone()]),
+                Watched::Blink
+            );
+        }
+    }
+
+    #[test]
+    fn a_cell_whose_rows_or_columns_differ_as_a_picture_does_is_no_block() {
+        let shades = |shade: fn(u32, u32) -> u8| {
+            let mut image = terminal(None);
+            for x in 0..9 {
+                for y in 0..20 {
+                    let shade = shade(x, y);
+                    image.put_pixel(36 + x, 20 + y, Rgba([shade, shade, shade, 255]));
+                }
+            }
+            image
+        };
+        let block = |after| matches!(measure(&terminal(None), &after, 1.0), Difference::Block(_));
+
+        assert!(block(shades(|_, y| if y == 0 { 172 } else { 204 })));
+        // Rows further apart than a shadow makes them, and faint strokes.
+        assert!(!block(shades(|_, y| if y == 0 { 171 } else { 204 })));
+        assert!(!block(shades(|x, _| if x == 4 { 200 } else { 204 })));
+    }
+
+    /// Whether a change has come since `earlier` by the frames after `later`,
+    /// taken as they are asked for. The last of them stays.
+    fn change_has_come(earlier: &RgbaImage, later: &RgbaImage, after: &[RgbaImage]) -> bool {
+        let mut after = after.iter();
+        let mut shown = later;
+        super::change_has_come(
+            &png(earlier),
+            png(later).into(),
+            1.0,
+            || false,
+            || {
+                shown = after.next().unwrap_or(shown);
+                Ok::<_, ()>(png(shown).into())
+            },
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    #[test]
+    fn a_change_beside_a_blinking_cursor_is_seen_while_the_cursor_is_followed() {
+        let (on, off) = (terminal(Some(4)), terminal(None));
+        let with_output = |mut frame: RgbaImage| {
+            fill_cell(&mut frame, 9, |x, y| x == y / 2);
+            fill_cell(&mut frame, 11, |x, y| x == y / 2);
+            frame
+        };
+
+        for (earlier, later) in [(&off, &on), (&on, &off)] {
+            // Whether or not the cell has turned back by then.
+            for output in [with_output(later.clone()), with_output(earlier.clone())] {
+                assert!(change_has_come(earlier, later, &[later.clone(), output]));
+            }
+            assert!(!change_has_come(
+                earlier,
+                later,
+                &[later.clone(), earlier.clone()]
+            ));
+            // A cell that stays, and a cursor that moves on by a cell or more.
+            assert!(change_has_come(earlier, later, &[]));
+            assert!(change_has_come(earlier, later, &[terminal(Some(7))]));
+        }
+    }
+
+    #[test]
+    fn a_wait_interrupted_as_it_follows_a_cursor_answers_nothing() {
+        let (on, off) = (png(&terminal(Some(4))), png(&terminal(None)));
+        let stopped = std::cell::Cell::new(false);
+        let answer = super::change_has_come(
+            &off,
+            on.into(),
+            1.0,
+            || stopped.get(),
+            || {
+                stopped.set(true);
+                Ok::<_, ()>(off.clone().into())
+            },
+        );
+
+        assert_eq!(answer, Ok(None));
     }
 
     #[test]

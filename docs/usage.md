@@ -715,7 +715,9 @@ supports. The outcome is `inconclusive` for a batch that did not run to
 its end, whether stopped or failed; for one whose every action ran but
 whose result observation could not be captured or whose verification could
 not be evaluated; for one whose application frame was still changing when
-sampling ended, however it ended; and for one with an action that changes the
+sampling ended, however it ended; for one where a terminal's cursor blinks in
+a cell that an earlier frame shows empty, so that it may have come there; and
+for one with an action that changes the
 screen (a pointer, key, text, accessibility, window or workspace action) where
 no two frames were compared. Otherwise the batch's condition decides: its
 `verification` predicates, or, where it declares none, a final wait. The

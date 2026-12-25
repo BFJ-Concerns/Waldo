@@ -28,6 +28,8 @@ pub struct CaptureProvenance {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 pub struct ObservationContinuation {
     pub from: ObservationId,
+    /// Whether what the application shows differs, by more than a caret or a
+    /// terminal's block cursor blinking. The pointer's own image is left out.
     pub frame_changed: bool,
     pub geometry_changed: bool,
     pub focus_changed: bool,

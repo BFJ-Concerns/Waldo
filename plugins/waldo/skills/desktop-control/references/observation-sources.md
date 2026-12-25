@@ -118,5 +118,7 @@ A window can be observed on its own only where Query reports that window's
 same desktop and of exactly the same source: for a region, one with the same
 origin, width and height on the same output. The new observation then
 carries `continuation`, which says whether the frame, the geometry or the
-focus changed since that one. An observation of another source, or one
+focus changed since that one. The frame is compared as a `frame_changed`
+predicate compares it, but where Waldo no longer keeps the pixels of the
+earlier one, a caret's blink can count as a change. An observation of another source, or one
 Waldo no longer keeps, is refused.

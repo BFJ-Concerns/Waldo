@@ -5,13 +5,16 @@ use waldo_controller::{ExecutionToken, FramePixels, ObservationGrounding};
 use waldo_niri::NiriSnapshot;
 use waldo_protocol::{
     CaptureProvenance, CaptureRoute, CoordinateMapping, ErrorCode, FocusState, ImageData,
-    LogicalPoint, LogicalRect, Observation, ObservationContinuation, ObservationId, ObserveRequest,
-    OutputId, OutputState, ProtocolError, RequestId, ServerMessage, SourceSelector, WindowId,
-    WindowState,
+    LogicalPoint, LogicalRect, Observation, ObservationContinuation, ObserveRequest, OutputId,
+    OutputState, ProtocolError, RequestId, ServerMessage, SourceSelector, WindowId, WindowState,
 };
 use waldo_screencopy::{Capture, ScreenCapturer};
 
-use crate::{desktop::Desktop, server::ServiceState};
+use crate::{
+    caret::{Watched, changed_beyond_caret},
+    desktop::Desktop,
+    server::ServiceState,
+};
 
 /// Whose elements an observation reads beside its frame.
 #[derive(Clone, Copy, Debug)]
@@ -118,15 +121,14 @@ pub(crate) async fn observe(
     )
     .await
     {
-        Ok(CapturedObservation {
-            mut observation, ..
-        }) => {
+        Ok(captured) => {
+            let mut continuation = None;
             if let Some((previous_id, previous)) = previous {
                 let Some(current) = state
                     .controller
                     .lock()
                     .await
-                    .observation(connection_id, observation.id)
+                    .observation(connection_id, captured.observation.id)
                     .cloned()
                 else {
                     return ServerMessage::Error {
@@ -138,11 +140,19 @@ pub(crate) async fn observe(
                         },
                     };
                 };
-                observation.continuation = Some(continuation(previous_id, &previous, &current));
+                continuation = Some(ObservationContinuation {
+                    from: previous_id,
+                    frame_changed: frame_changed_since(&captured, &previous, desktop).await,
+                    geometry_changed: geometry_changed(&previous, &current),
+                    focus_changed: previous.focused_window != current.focused_window,
+                });
             }
             ServerMessage::Observed {
                 request_id,
-                observation,
+                observation: Observation {
+                    continuation,
+                    ..captured.observation
+                },
             }
         }
         Err(error) => ServerMessage::Error {
@@ -163,6 +173,75 @@ pub(crate) struct CapturedObservation {
     /// Whether the accessibility snapshot covered the whole window tree;
     /// false when it was cut short or no snapshot was taken.
     pub(crate) accessibility_complete: bool,
+}
+
+impl CapturedObservation {
+    /// How the observation's frame compares with an earlier one of its
+    /// source: `fingerprint` and `pixels` are that frame's without the
+    /// pointer's own image. Where they differ as a block cursor's blink would
+    /// make them, the source is captured for up to a second more to see which
+    /// it is. Answers `cancelled` where `cancellation` interrupts that.
+    pub(crate) async fn compared_with(
+        &self,
+        fingerprint: u64,
+        pixels: &FramePixels,
+        desktop: &Desktop,
+        cancellation: Option<&ExecutionToken>,
+    ) -> Result<Watched, ProtocolError> {
+        if fingerprint == self.application_frame_fingerprint {
+            return Ok(Watched::Blink);
+        }
+        let (earlier, later) = (pixels.png(), std::sync::Arc::clone(&self.application_png));
+        let scale = self.observation.coordinates.scale;
+        let source = self.observation.source.clone();
+        let inspector = std::sync::Arc::clone(&desktop.inspector);
+        let capturer = std::sync::Arc::clone(&desktop.capturer);
+        let token = cancellation.cloned();
+        tokio::task::spawn_blocking(move || {
+            changed_beyond_caret(
+                &earlier,
+                &later,
+                scale,
+                || token.as_ref().is_some_and(ExecutionToken::is_cancelled),
+                || {
+                    capture_frame(
+                        &source,
+                        inspector.as_ref(),
+                        capturer.as_ref(),
+                        false,
+                        token.as_ref(),
+                    )
+                    .map(|frame| frame.application_png)
+                },
+            )
+        })
+        .await
+        .map_err(|error| {
+            ProtocolError::backend_failure(format!("could not compare two frames: {error}"), true)
+        })??
+        .ok_or_else(|| ProtocolError::cancelled("a Stop interrupted the frame comparison"))
+    }
+}
+
+/// Whether what the application shows in `captured` has changed since the
+/// observation `previous` records, by more than a caret or a block cursor
+/// blinking.
+async fn frame_changed_since(
+    captured: &CapturedObservation,
+    previous: &ObservationGrounding,
+    desktop: &Desktop,
+) -> bool {
+    let fingerprint = previous.application_frame_fingerprint;
+    match &previous.application_pixels {
+        // Where the source can no longer be captured to tell a cursor's blink
+        // from a change, the difference that was seen is reported.
+        Some(pixels) => captured
+            .compared_with(fingerprint, pixels, desktop, None)
+            .await
+            .map_or(true, |watched| watched == Watched::Change),
+        // Without the pixels, all that is known is whether anything differs.
+        None => fingerprint != captured.application_frame_fingerprint,
+    }
 }
 
 /// A frame captured but not yet recorded as an observation, with no
@@ -648,21 +727,12 @@ fn resolve_capture_source(
     }
 }
 
-fn continuation(
-    from: ObservationId,
-    previous: &ObservationGrounding,
-    current: &ObservationGrounding,
-) -> ObservationContinuation {
-    ObservationContinuation {
-        from,
-        frame_changed: previous.frame_fingerprint != current.frame_fingerprint,
-        geometry_changed: previous.output_id != current.output_id
-            || previous.output_logical_bounds != current.output_logical_bounds
-            || previous.observed_logical_bounds != current.observed_logical_bounds
-            || previous.scale != current.scale
-            || previous.transform != current.transform,
-        focus_changed: previous.focused_window != current.focused_window,
-    }
+fn geometry_changed(previous: &ObservationGrounding, current: &ObservationGrounding) -> bool {
+    previous.output_id != current.output_id
+        || previous.output_logical_bounds != current.output_logical_bounds
+        || previous.observed_logical_bounds != current.observed_logical_bounds
+        || previous.scale != current.scale
+        || previous.transform != current.transform
 }
 
 pub(crate) fn frame_fingerprint(png: &[u8]) -> u64 {

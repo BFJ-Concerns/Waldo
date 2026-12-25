@@ -281,7 +281,8 @@ impl ScreenCapturer for ContinuationCapturer {
     fn capture_output(&self, _output_name: &str) -> Result<Capture, CaptureError> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(Capture {
-            png: if call == 0 {
+            // An observation takes a frame with the pointer and one without.
+            png: if call < 2 {
                 b"seeded-frame-a".to_vec()
             } else {
                 b"seeded-frame-b".to_vec()
@@ -3353,6 +3354,138 @@ async fn a_wait_for_a_frame_change_is_not_met_by_a_block_cursors_blink() {
         assert_eq!(result.stop_reason, StopReason::WaitFailed);
         assert_eq!(result.application_outcome, ApplicationOutcome::Inconclusive);
     }
+}
+
+#[tokio::test]
+async fn a_wait_sees_output_that_comes_as_it_follows_a_cursor_past_its_timeout() {
+    // The cursor comes on just after the frame waited from, and the output
+    // comes a few frames later, when the timeout has passed.
+    let frames = [
+        vec![terminal(0, false)],
+        vec![terminal(0, true); 8],
+        vec![terminal(2, true)],
+    ]
+    .concat();
+    let result = act_on_scripted_frames_with(
+        ScriptedFrameCapturer::images(frames),
+        1.0,
+        |from| vec![frame_change_wait(from, 100)],
+        |_| Vec::new(),
+    )
+    .await;
+
+    assert_eq!(result.receipts[0].status, ReceiptStatus::Executed);
+    assert_eq!(result.receipts[0].predicate_result, Some(true));
+    assert_eq!(result.application_outcome, ApplicationOutcome::Completed);
+}
+
+#[tokio::test]
+async fn an_act_that_compared_no_frames_is_unchanged_where_a_cursor_may_have_come() {
+    // The cursor is off in the frame cited and in the one the capture takes,
+    // then on in the one returned, and goes off again.
+    let result = act_on_scripted_frames_with(
+        ScriptedFrameCapturer::images(only_the_block_cursor_blinking(0, 8).skip(6).collect()),
+        1.0,
+        |_| {
+            vec![Action::Capture {
+                source: SourceSelector::Output {
+                    output_id: OutputId("DP-1".into()),
+                },
+            }]
+        },
+        frame_changed,
+    )
+    .await;
+
+    assert_eq!(result.completion_evidence.frames_compared, Some(0));
+    assert_eq!(
+        result.completion_evidence.frame_state,
+        ApplicationFrameState::Unchanged
+    );
+    assert_eq!(result.verification, [false]);
+    assert_eq!(result.stop_reason, StopReason::Completed);
+    assert_eq!(result.application_outcome, ApplicationOutcome::Inconclusive);
+}
+
+/// Whether an observation that continues from the first of `frames` says the
+/// frame has changed, with `between` others made in between.
+async fn continued_frame_changed(frames: Vec<image::RgbaImage>, between: usize) -> bool {
+    let path = test_socket();
+    let service = ControllerService::bind_with_all_backends(
+        &path,
+        Duration::from_secs(30),
+        Arc::new(FixedInspector),
+        Arc::new(ScriptedFrameCapturer::images(frames)),
+        Arc::new(SuccessfulExecutor),
+    )
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(service.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
+    let mut client = ControllerClient::connect(&path, ClientId::new("continuation-test").unwrap())
+        .await
+        .unwrap();
+    let mut first = None;
+    let mut continuation = None;
+    for observe in 0..between + 2 {
+        let reply = client
+            .request(&ClientMessage::Observe {
+                request_id: RequestId::new(2),
+                request: ObserveRequest {
+                    continue_from: first.filter(|_| observe == between + 1),
+                    ..ObserveRequest::new(
+                        SourceSelector::Output {
+                            output_id: OutputId("DP-1".into()),
+                        },
+                        Some(DesktopSelector::Live {}),
+                    )
+                },
+            })
+            .await
+            .unwrap();
+        let ServerMessage::Observed { observation, .. } = reply else {
+            panic!("Observe failed: {reply:?}")
+        };
+        first.get_or_insert(observation.id);
+        continuation = observation.continuation;
+    }
+
+    drop(client);
+    shutdown_tx.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+    continuation.unwrap().frame_changed
+}
+
+#[tokio::test]
+async fn a_continued_observation_tells_a_blink_from_a_change() {
+    // Every frame is delivered with the pointer in a new place.
+    let still = vec![text_field(40, 1); 2];
+    let caret = vec![text_field(40, 1), text_field(40, 0)];
+    let text = vec![text_field(40, 1), text_field(60, 1)];
+    let cursor_from = |shown: bool| {
+        let looks = [shown, !shown, !shown, !shown, shown];
+        looks.map(|cursor| terminal(0, cursor)).to_vec()
+    };
+
+    assert!(!continued_frame_changed(still, 0).await);
+    assert!(!continued_frame_changed(caret, 0).await);
+    assert!(continued_frame_changed(text, 0).await);
+    for shown in [true, false] {
+        assert!(!continued_frame_changed(cursor_from(shown), 0).await);
+    }
+    for cell in flat_changes() {
+        assert!(continued_frame_changed(cell.to_vec(), 0).await);
+    }
+}
+
+#[tokio::test]
+async fn a_continued_observation_whose_pixels_are_gone_counts_any_difference() {
+    let caret_goes_off_last = [vec![text_field(40, 1); 9], vec![text_field(40, 0)]].concat();
+
+    assert!(continued_frame_changed(caret_goes_off_last, 8).await);
+    assert!(!continued_frame_changed(vec![text_field(40, 1); 10], 8).await);
 }
 
 fn frame_change_wait(from: waldo_protocol::ObservationId, timeout_ms: u32) -> Action {

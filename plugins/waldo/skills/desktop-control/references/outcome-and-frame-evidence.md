@@ -107,8 +107,8 @@ that blinks in an empty cell, turning the whole cell from one flat colour
 to another, is judged in the same way, but one such cell that changes and
 then holds still is a change once a second has passed. Where the first
 frame compared does not show the cursor and a later one does, it may have
-blinked there or have come there, as it does when a space is typed: the frame is `changing`, and the
-outcome `inconclusive`. Anything else wider
+blinked there or have come there, as it does when a space is typed: the frame is `changing`,
+or `unchanged` where `frames_compared` is 0, and the outcome `inconclusive`. Anything else wider
 that goes on changing still counts: a spinner, a clock or a block cursor
 blinking over a character keeps the frame `changing`, and the outcome
 `inconclusive`, unless it holds each look for long enough to be `settled`
@@ -195,7 +195,8 @@ pointer's image alone, and it holds only where the application's pixels
 differ by more than a caret's strip, so a caret's blink never makes it hold.
 Where they differ only in one flat cell, as a block cursor makes them,
 Waldo goes on capturing the source for up to a second, and the predicate
-does not hold where that cell turns back.
+does not hold where that cell turns back, unless in a `wait` more has
+changed by then.
 
 - **In `verification`** it compares the result's observation with the
   observation its `from` names, which must be one of the source the result
