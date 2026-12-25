@@ -869,9 +869,10 @@ Where neither is seen within a second it is `indeterminate`, as with a list a
 page draws itself without marking what is chosen.
 
 In a browser or an Electron application, `select` does what a click on the
-element would, so a page that opens a row when it is clicked opens it. An
-element the browser does not list as one that can be selected, such as a button,
-is refused with `unsupported_capability` and nothing is sent.
+element would, so a page that opens a row when it is clicked opens it. A row
+that is already selected is sent nothing, so it does not open. An element the
+browser does not list as one that can be selected, such as a button, is refused
+with `unsupported_capability` and nothing is sent.
 
 Outside a browser, `select` works in lists, trees and tabs. In a drop-down or a
 menu, Qt and GTK applications only highlight what is selected that way and keep
