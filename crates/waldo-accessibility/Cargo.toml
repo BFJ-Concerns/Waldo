@@ -31,5 +31,6 @@ zbus.workspace = true
 path = "src/lib.rs"
 
 [dev-dependencies]
+waldo-controller = { path = "../waldo-controller", features = ["test-batch"] }
 waldo-private-desktop = { path = "../waldo-private-desktop" }
 zbus = { workspace = true, features = ["p2p"] }

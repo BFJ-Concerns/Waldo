@@ -332,18 +332,13 @@ mod tests {
 
     #[tokio::test]
     async fn edit_uses_the_selection_read_after_the_window_check() {
-        use std::{cell::Cell, time::Duration};
-        use waldo_controller::Controller;
+        use std::cell::Cell;
 
-        let mut controller = Controller::new(Duration::from_secs(30));
-        let connection = controller.connect();
-        let authority = controller
-            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
-            .unwrap();
+        let token = waldo_controller::test_batch::token();
         let selection = Cell::new((0, 0));
         let (_, place) = prepare_edit(
             async { Ok(()) },
-            authority.cancellation(),
+            &token,
             || {
                 selection.set((3, 5));
                 Ok(())
@@ -357,16 +352,8 @@ mod tests {
 
     #[tokio::test]
     async fn stop_during_the_field_or_window_check_leaves_no_prepared_edit() {
-        use std::time::Duration;
-        use waldo_controller::Controller;
-
         for stop_at in 0..3 {
-            let mut controller = Controller::new(Duration::from_secs(30));
-            let connection = controller.connect();
-            let authority = controller
-                .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
-                .unwrap();
-            let cancellation = authority.cancellation();
+            let cancellation = &waldo_controller::test_batch::token();
             let failure = prepare_edit(
                 async {
                     if stop_at == 0 {

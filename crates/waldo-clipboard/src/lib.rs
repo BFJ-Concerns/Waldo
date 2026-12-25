@@ -1098,7 +1098,7 @@ mod tests {
 
     use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
     use waldo_action::{ActionExecutionFailure, ActionExecutor};
-    use waldo_controller::Controller;
+    use waldo_controller::test_batch;
     use waldo_endpoints::DesktopEndpoints;
     use waldo_private_desktop::{DesktopSpec, PrivateDesktop};
     use waldo_protocol::{
@@ -1167,24 +1167,20 @@ mod tests {
             },
             preservation: Mutex::new(PreservationState::default()),
         };
-        let mut controller = Controller::new(Duration::from_secs(30));
-        let connection = controller.connect();
-        let authority = controller
-            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
-            .unwrap();
-        let token = authority.cancellation().clone();
+        let token = test_batch::token();
         let retries = std::rc::Rc::new(std::cell::Cell::new(0));
         let counted = retries.clone();
+        let stop = token.clone();
         super::stable_offer::ON_FULL_QUEUE.set(Some(Box::new(move || {
             counted.set(counted.get() + 1);
-            token.cancel();
+            stop.cancel();
         })));
 
         let result = executor.execute(
             &Action::ClipboardRead {
                 mime_type: "text/plain".into(),
             },
-            authority.cancellation(),
+            &token,
         );
         drop(listener);
         std::fs::remove_dir_all(directory).unwrap();
@@ -1204,12 +1200,7 @@ mod tests {
     #[test]
     fn an_unacknowledged_paste_claim_is_indeterminate_and_reported_at_stop() {
         let executor = unused_seat_executor();
-        let mut controller = Controller::new(Duration::from_secs(30));
-        let connection = controller.connect();
-        let authority = controller
-            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
-            .unwrap();
-        let cancellation = authority.cancellation();
+        let cancellation = &test_batch::token();
         let offer = vec![("text/plain".to_owned(), b"operator copy".to_vec())];
         let make_snapshot = || super::PasteSnapshot {
             contents: ClipboardSnapshot {
@@ -1272,12 +1263,10 @@ mod tests {
 
     #[test]
     fn uncertain_paste_cleanup_retires_the_leases_preservation_guard() {
-        let mut controller = Controller::new(Duration::from_secs(30));
+        let mut controller = test_batch::controller();
         let desktop = controller.live_desktop();
-        let owner = controller.connect();
-        let authority = controller
-            .begin_execution(desktop, owner, Duration::ZERO)
-            .unwrap();
+        let authority = test_batch::begin(&mut controller, desktop);
+        let owner = authority.session().owner();
         let cancellation = authority.cancellation();
         let executor = guarded_executor(owner, cancellation.driving_session());
         let snapshot = super::PasteSnapshot {
@@ -1303,10 +1292,8 @@ mod tests {
         assert!(limitation.contains("preservation guard"), "{limitation}");
         assert!(!limitation.contains("not retained evidence"));
 
-        let next_owner = controller.connect();
-        let next = controller
-            .begin_execution(desktop, next_owner, Duration::ZERO)
-            .unwrap();
+        let next = test_batch::begin(&mut controller, desktop);
+        let next_owner = next.session().owner();
         let failure = executor
             .execute(&Action::ClipboardPreserve {}, next.cancellation())
             .unwrap_err();
@@ -1327,11 +1314,7 @@ mod tests {
     #[test]
     fn an_unacknowledged_restoration_remains_a_failure_even_after_the_temporary_offer_is_lost() {
         let executor = unused_seat_executor();
-        let mut controller = Controller::new(Duration::from_secs(30));
-        let connection = controller.connect();
-        let authority = controller
-            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
-            .unwrap();
+        let token = test_batch::token();
         let mut state = executor.preservation.lock().unwrap();
         state.pending_paste_restore = Some(super::PendingPasteRestore {
             snapshot: ClipboardSnapshot {
@@ -1340,17 +1323,14 @@ mod tests {
             },
             owner: Ok(super::stable_offer::Publication::replaced_for_test()),
         });
-        let failure = ClipboardExecutor::restore_pending_paste(
-            &mut state,
-            Some(authority.cancellation()),
-            |_, _, _, _| {
+        let failure =
+            ClipboardExecutor::restore_pending_paste(&mut state, Some(&token), |_, _, _, _| {
                 Err((
                     ProtocolError::backend_failure("restore acknowledgement failed", true),
                     true,
                 ))
-            },
-        )
-        .unwrap_err();
+            })
+            .unwrap_err();
         assert!(failure.message.contains("restore acknowledgement failed"));
         assert!(state.pending_paste_restore.as_ref().unwrap().owner.is_err());
         drop(state);
@@ -1366,11 +1346,7 @@ mod tests {
     #[test]
     fn a_dead_temporary_worker_reports_the_loss_and_does_not_block_a_new_lease() {
         let executor = unused_seat_executor();
-        let mut controller = Controller::new(Duration::from_secs(30));
-        let connection = controller.connect();
-        let authority = controller
-            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
-            .unwrap();
+        let token = test_batch::token();
         let snapshot = super::PasteSnapshot {
             contents: ClipboardSnapshot {
                 seat: executor.seat.clone(),
@@ -1382,9 +1358,7 @@ mod tests {
             ))),
         };
         executor.preservation.lock().unwrap().fallback_restore = Some(snapshot.contents.clone());
-        executor
-            .restore_paste(snapshot, authority.cancellation())
-            .unwrap_err();
+        executor.restore_paste(snapshot, &token).unwrap_err();
         let limitation = executor.release_all().unwrap();
         assert!(limitation.contains("worker ended"));
         assert!(limitation.contains("deferred clipboard restoration"));
@@ -1403,12 +1377,7 @@ mod tests {
         let desktop =
             PrivateDesktop::start(&DesktopSpec::in_directory(root.desktop_path())).unwrap();
         let executor = ClipboardExecutor::initialise(desktop.endpoints()).unwrap();
-        let mut controller = Controller::new(Duration::from_secs(30));
-        let connection = controller.connect();
-        let authority = controller
-            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
-            .unwrap();
-        let cancellation = authority.cancellation();
+        let cancellation = &test_batch::token();
         let write = Action::ClipboardWrite {
             mime_type: "text/plain".into(),
             data_base64: "cHJpb3I=".into(),
@@ -1470,7 +1439,7 @@ mod tests {
         let desktop =
             PrivateDesktop::start(&DesktopSpec::in_directory(root.desktop_path())).unwrap();
         let executor = ClipboardExecutor::initialise(desktop.endpoints()).unwrap();
-        let mut controller = Controller::new(Duration::from_secs(30));
+        let mut controller = test_batch::controller();
         let session = controller.live_desktop();
         let write = Action::ClipboardWrite {
             mime_type: "text/plain".into(),
@@ -1484,10 +1453,8 @@ mod tests {
         for (probe_unavailable, replacement_arrives) in
             [(false, false), (true, false), (true, true)]
         {
-            let connection = controller.connect();
-            let authority = controller
-                .begin_execution(session, connection, Duration::ZERO)
-                .unwrap();
+            let authority = test_batch::begin(&mut controller, session);
+            let connection = authority.session().owner();
             let cancellation = authority.cancellation();
             executor.execute(&write, cancellation).unwrap();
             if probe_unavailable {
@@ -1590,10 +1557,8 @@ mod tests {
                 }
             }
 
-            let next = controller.connect();
-            let authority = controller
-                .begin_execution(session, next, Duration::ZERO)
-                .unwrap();
+            let authority = test_batch::begin(&mut controller, session);
+            let next = authority.session().owner();
             if !probe_unavailable || replacement_arrives {
                 let outcome = executor.execute(&read, authority.cancellation()).unwrap();
                 let Some(ActionOutput::Clipboard { data_base64, .. }) = outcome.output else {
@@ -1622,12 +1587,7 @@ mod tests {
         let desktop =
             PrivateDesktop::start(&DesktopSpec::in_directory(root.desktop_path())).unwrap();
         let executor = ClipboardExecutor::initialise(desktop.endpoints()).unwrap();
-        let mut controller = Controller::new(Duration::from_secs(30));
-        let connection = controller.connect();
-        let authority = controller
-            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
-            .unwrap();
-        let cancellation = authority.cancellation();
+        let cancellation = &test_batch::token();
         let mut snapshot = executor.snapshot_for_paste(cancellation).unwrap();
         executor
             .offer_paste_text("temporary", &mut snapshot, cancellation)
@@ -1705,12 +1665,7 @@ mod tests {
                 );
             };
             let executor = ClipboardExecutor::initialise(desktop.endpoints()).unwrap();
-            let mut controller = Controller::new(Duration::from_secs(30));
-            let connection = controller.connect();
-            let authority = controller
-                .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
-                .unwrap();
-            let cancellation = authority.cancellation();
+            let cancellation = &test_batch::token();
             let offer = Action::ClipboardWriteOffer {
                 representations: vec![
                     ClipboardRepresentation {
@@ -1800,13 +1755,9 @@ mod tests {
             publication: None,
         };
         let text = "x".repeat(super::MAX_CLIPBOARD_BYTES / super::TEXT_MIME_TYPES.len() + 1);
-        let mut controller = Controller::new(Duration::from_secs(30));
-        let connection = controller.connect();
-        let authority = controller
-            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
-            .unwrap();
+        let token = test_batch::token();
         let failure = executor
-            .offer_paste_text(&text, &mut snapshot, authority.cancellation())
+            .offer_paste_text(&text, &mut snapshot, &token)
             .unwrap_err();
         let ActionExecutionFailure::NotExecuted { error } = failure else {
             panic!("an oversized paste is refused before it acts: {failure:?}");
@@ -2004,17 +1955,13 @@ mod tests {
         let text = "Waldo read λ";
         let mut child = gtk_owner(&desktop, offered, text);
 
-        let mut controller = Controller::new(Duration::from_secs(30));
-        let connection = controller.connect();
-        let authority = controller
-            .begin_execution(controller.live_desktop(), connection, Duration::ZERO)
-            .unwrap();
+        let token = test_batch::token();
         let read = |mime_type: &str| {
             executor.execute(
                 &Action::ClipboardRead {
                     mime_type: mime_type.into(),
                 },
-                authority.cancellation(),
+                &token,
             )
         };
         let plain = read("text/plain");
@@ -2207,12 +2154,10 @@ mod tests {
     /// back fails as it would on one that has stopped answering.
     #[test]
     fn a_guard_its_lease_could_not_restore_does_not_refuse_the_next_lease() {
-        let mut controller = Controller::new(Duration::from_secs(30));
+        let mut controller = test_batch::controller();
         let desktop = controller.live_desktop();
-        let owner = controller.connect();
-        let authority = controller
-            .begin_execution(desktop, owner, Duration::ZERO)
-            .unwrap();
+        let authority = test_batch::begin(&mut controller, desktop);
+        let owner = authority.session().owner();
         let executor = guarded_executor(owner, authority.session().id());
         controller.finish_execution(owner, Duration::ZERO);
 
@@ -2234,10 +2179,7 @@ mod tests {
         executor.forget_ended_lease();
 
         assert_eq!(executor.limitation(), None);
-        let next_owner = controller.connect();
-        let next = controller
-            .begin_execution(desktop, next_owner, Duration::ZERO)
-            .unwrap();
+        let next = test_batch::begin(&mut controller, desktop);
         for action in [
             Action::ClipboardPreserve {},
             Action::ClipboardWrite {
@@ -2364,13 +2306,9 @@ mod tests {
     #[test]
     fn a_live_guard_refuses_a_second_guard_before_wayland_access() {
         let executor = guarded_executor(ConnectionId::new(1), DrivingSessionId::new(1));
-        let mut controller = Controller::new(Duration::from_secs(30));
-        let owner = controller.connect();
-        let authority = controller
-            .begin_execution(controller.live_desktop(), owner, Duration::ZERO)
-            .unwrap();
+        let token = test_batch::token();
 
-        let result = executor.execute(&Action::ClipboardPreserve {}, authority.cancellation());
+        let result = executor.execute(&Action::ClipboardPreserve {}, &token);
 
         assert!(matches!(
             result,
@@ -2383,12 +2321,7 @@ mod tests {
     /// a restore or a keep that differs from it, and leaves the guard live.
     #[test]
     fn restoring_and_keeping_are_refused_where_one_of_number_owner_and_session_differs() {
-        let mut controller = Controller::new(Duration::from_secs(30));
-        let owner = controller.connect();
-        let authority = controller
-            .begin_execution(controller.live_desktop(), owner, Duration::ZERO)
-            .unwrap();
-        let cancellation = authority.cancellation();
+        let cancellation = &test_batch::token();
         let caller_owner = cancellation.owner();
         let caller_session = cancellation.driving_session();
         let other_owner = ConnectionId::new(caller_owner.get() + 1);
@@ -2451,29 +2384,25 @@ mod tests {
     #[test]
     fn keep_consumes_the_guard_without_restoring_and_consumed_actions_fail_closed() {
         let executor = guarded_executor(ConnectionId::new(1), DrivingSessionId::new(1));
-        let mut controller = Controller::new(Duration::from_secs(30));
-        let owner = controller.connect();
-        let authority = controller
-            .begin_execution(controller.live_desktop(), owner, Duration::ZERO)
-            .unwrap();
+        let token = test_batch::token();
         let keep = Action::ClipboardKeep {
             preservation_id: ClipboardPreservationId::new(1),
         };
 
-        executor.execute(&keep, authority.cancellation()).unwrap();
+        executor.execute(&keep, &token).unwrap();
         executor
             .cleanup_with(|_| panic!("a kept clipboard must not be restored at cleanup"))
             .unwrap();
 
         assert!(matches!(
-            executor.execute(&keep, authority.cancellation()),
+            executor.execute(&keep, &token),
             Err(ActionExecutionFailure::NotExecuted { error })
                 if error.code == ErrorCode::InvalidRequest
         ));
         assert!(matches!(
             executor.restore_guard_with(
                 ClipboardPreservationId::new(1),
-                authority.cancellation(),
+                &token,
                 |_| panic!("a consumed guard must fail before restoration"),
             ),
             Err(ActionExecutionFailure::NotExecuted { error })
@@ -2484,18 +2413,10 @@ mod tests {
     #[test]
     fn restore_consumes_the_guard_and_consumed_actions_fail_closed() {
         let executor = guarded_executor(ConnectionId::new(1), DrivingSessionId::new(1));
-        let mut controller = Controller::new(Duration::from_secs(30));
-        let owner = controller.connect();
-        let authority = controller
-            .begin_execution(controller.live_desktop(), owner, Duration::ZERO)
-            .unwrap();
+        let token = test_batch::token();
 
         executor
-            .restore_guard_with(
-                ClipboardPreservationId::new(1),
-                authority.cancellation(),
-                |_| Ok(None),
-            )
+            .restore_guard_with(ClipboardPreservationId::new(1), &token, |_| Ok(None))
             .unwrap();
 
         assert!(matches!(
@@ -2503,7 +2424,7 @@ mod tests {
                 &Action::ClipboardKeep {
                     preservation_id: ClipboardPreservationId::new(1),
                 },
-                authority.cancellation(),
+                &token,
             ),
             Err(ActionExecutionFailure::NotExecuted { error })
                 if error.code == ErrorCode::InvalidRequest
@@ -2511,7 +2432,7 @@ mod tests {
         assert!(matches!(
             executor.restore_guard_with(
                 ClipboardPreservationId::new(1),
-                authority.cancellation(),
+                &token,
                 |_| panic!("a consumed guard must fail before restoration"),
             ),
             Err(ActionExecutionFailure::NotExecuted { error })
@@ -2531,11 +2452,7 @@ mod tests {
 
     fn restore_guard_after_a_failed_paste(restored: Option<super::stable_offer::Publication>) {
         let executor = guarded_executor(ConnectionId::new(1), DrivingSessionId::new(1));
-        let mut controller = Controller::new(Duration::from_secs(30));
-        let owner = controller.connect();
-        let authority = controller
-            .begin_execution(controller.live_desktop(), owner, Duration::ZERO)
-            .unwrap();
+        let token = test_batch::token();
         {
             let mut state = executor.preservation.lock().unwrap();
             state.pending_paste_restore = Some(super::PendingPasteRestore {
@@ -2545,26 +2462,18 @@ mod tests {
                 },
                 owner: Ok(super::stable_offer::Publication::replaced_for_test()),
             });
-            ClipboardExecutor::restore_pending_paste(
-                &mut state,
-                Some(authority.cancellation()),
-                |_, _, _, _| {
-                    Err((
-                        ProtocolError::backend_failure("paste restoration failed", true),
-                        true,
-                    ))
-                },
-            )
+            ClipboardExecutor::restore_pending_paste(&mut state, Some(&token), |_, _, _, _| {
+                Err((
+                    ProtocolError::backend_failure("paste restoration failed", true),
+                    true,
+                ))
+            })
             .unwrap_err();
         }
         assert!(executor.limitation().is_some());
 
         executor
-            .restore_guard_with(
-                ClipboardPreservationId::new(1),
-                authority.cancellation(),
-                |_| Ok(restored),
-            )
+            .restore_guard_with(ClipboardPreservationId::new(1), &token, |_| Ok(restored))
             .unwrap();
 
         assert_eq!(executor.limitation(), None);

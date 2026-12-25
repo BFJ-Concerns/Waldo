@@ -188,10 +188,7 @@ async fn invalid_action_document_returns_structured_error_without_a_lease() {
     let query = observer
         .request(&ClientMessage::Query {
             request_id: RequestId::new(2),
-            request: QueryRequest {
-                include_windows: false,
-                desktop: Some(waldo_protocol::DesktopSelector::Live {}),
-            },
+            request: QueryRequest::new(Some(waldo_protocol::DesktopSelector::Live {})),
         })
         .await
         .unwrap();
@@ -270,10 +267,7 @@ async fn cli_act_can_transfer_its_owned_lease_to_a_connected_controller_client()
     let query = target
         .request(&ClientMessage::Query {
             request_id: RequestId::new(2),
-            request: QueryRequest {
-                include_windows: false,
-                desktop: Some(waldo_protocol::DesktopSelector::Live {}),
-            },
+            request: QueryRequest::new(Some(waldo_protocol::DesktopSelector::Live {})),
         })
         .await
         .unwrap();

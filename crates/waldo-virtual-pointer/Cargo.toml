@@ -18,4 +18,5 @@ wayland-client.workspace = true
 wayland-protocols-wlr.workspace = true
 
 [dev-dependencies]
+waldo-controller = { path = "../waldo-controller", features = ["test-batch"] }
 waldo-endpoints = { path = "../waldo-endpoints", features = ["scripted-compositor"] }

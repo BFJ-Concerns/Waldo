@@ -26,4 +26,5 @@ wayland-scanner.workspace = true
 xkbcommon.workspace = true
 
 [dev-dependencies]
+waldo-controller = { path = "../waldo-controller", features = ["test-batch"] }
 waldo-endpoints = { path = "../waldo-endpoints", features = ["scripted-compositor"] }

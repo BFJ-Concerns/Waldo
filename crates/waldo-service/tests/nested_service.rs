@@ -108,7 +108,7 @@ async fn query(client: &mut ControllerClient, desktop: Option<DesktopSelector>) 
             request_id: RequestId::new(2),
             request: QueryRequest {
                 include_windows: true,
-                desktop,
+                ..QueryRequest::new(desktop)
             },
         },
     )
@@ -159,15 +159,16 @@ fn observe_output(desktop: &QueryResult, window: Option<&WindowId>) -> ClientMes
     ClientMessage::Observe {
         request_id: RequestId::new(3),
         request: ObserveRequest {
-            source: SourceSelector::Output {
-                output_id: desktop.outputs[0].id.clone(),
-            },
-            continue_from: None,
             include_accessibility: true,
             accessibility_window: window.cloned(),
-            desktop: Some(DesktopSelector::Existing {
-                desktop_id: desktop.desktop_id,
-            }),
+            ..ObserveRequest::new(
+                SourceSelector::Output {
+                    output_id: desktop.outputs[0].id.clone(),
+                },
+                Some(DesktopSelector::Existing {
+                    desktop_id: desktop.desktop_id,
+                }),
+            )
         },
     }
 }
@@ -192,11 +193,7 @@ async fn send_act(
         client,
         ClientMessage::Act {
             request_id: RequestId::new(4),
-            request: ActRequest {
-                observation_id: before.id,
-                actions,
-                verification: vec![],
-            },
+            request: ActRequest::new(before.id, actions),
         },
     )
     .await;
@@ -596,10 +593,7 @@ async fn missing_programs_are_explained_and_prevent_private_startup() {
             &mut client,
             &ClientMessage::Query {
                 request_id: RequestId::new(2),
-                request: QueryRequest {
-                    include_windows: false,
-                    desktop: Some(DesktopSelector::Private {}),
-                },
+                request: QueryRequest::new(Some(DesktopSelector::Private {})),
             },
         )
         .await
@@ -858,14 +852,13 @@ async fn paste_keeps_serving_after_a_clipboard_watcher_reads_it() {
             &mut client,
             ClientMessage::Act {
                 request_id: RequestId::new(4),
-                request: ActRequest {
-                    observation_id: observation.id,
-                    actions: vec![Action::Text {
+                request: ActRequest::new(
+                    observation.id,
+                    vec![Action::Text {
                         text: payload.into(),
                         route: waldo_protocol::TextRoutePreference::ClipboardPaste,
                     }],
-                    verification: vec![],
-                },
+                ),
             },
         )
         .await;
@@ -1063,11 +1056,7 @@ async fn text_typed_into_a_field_settles_while_its_caret_blinks() {
             let acting = driver
                 .send(ClientMessage::Act {
                     request_id: RequestId::new(4),
-                    request: ActRequest {
-                        observation_id: observation.id,
-                        actions: vec![corner.clone()],
-                        verification: vec![],
-                    },
+                    request: ActRequest::new(observation.id, vec![corner.clone()]),
                 })
                 .await;
             tokio::time::sleep(before_stop).await;
@@ -1155,9 +1144,8 @@ async fn act_verified(
         ClientMessage::Act {
             request_id: RequestId::new(4),
             request: ActRequest {
-                observation_id: before.id,
-                actions,
                 verification: vec![Predicate::FrameChanged { from: before.id }],
+                ..ActRequest::new(before.id, actions)
             },
         },
     )
@@ -1226,13 +1214,12 @@ async fn a_read_receipt_names_the_type_read_and_a_refusal_its_code() {
         &mut client,
         ClientMessage::Act {
             request_id: RequestId::new(5),
-            request: ActRequest {
-                observation_id: observation.id,
-                actions: vec![Action::ClipboardRead {
+            request: ActRequest::new(
+                observation.id,
+                vec![Action::ClipboardRead {
                     mime_type: "text/html".into(),
                 }],
-                verification: vec![],
-            },
+            ),
         },
     )
     .await;
@@ -2088,11 +2075,7 @@ async fn refused(
         client,
         ClientMessage::Act {
             request_id: RequestId::new(20),
-            request: ActRequest {
-                observation_id: before.id,
-                actions: vec![action],
-                verification: vec![],
-            },
+            request: ActRequest::new(before.id, vec![action]),
         },
     )
     .await;
@@ -2239,17 +2222,19 @@ async fn an_element_action_reaches_a_window_beside_the_focused_one_and_leaves_fo
         ClientMessage::Act {
             request_id: RequestId::new(21),
             request: ActRequest {
-                observation_id: beside.id,
-                actions: vec![
-                    set_text(&first_field, "beside"),
-                    Action::Accessibility {
-                        element: button.handle.clone(),
-                        operation: AccessibilityOperation::Invoke {
-                            action: button.actions[0].clone(),
-                        },
-                    },
-                ],
                 verification: vec![Predicate::FrameChanged { from: beside.id }],
+                ..ActRequest::new(
+                    beside.id,
+                    vec![
+                        set_text(&first_field, "beside"),
+                        Action::Accessibility {
+                            element: button.handle.clone(),
+                            operation: AccessibilityOperation::Invoke {
+                                action: button.actions[0].clone(),
+                            },
+                        },
+                    ],
+                )
             },
         },
     )
@@ -2730,24 +2715,20 @@ async fn an_application_that_stopped_answering_holds_no_call_and_no_stop() {
     };
     let act_request = |request_id: u64, actions: Vec<Action>| ClientMessage::Act {
         request_id: RequestId::new(request_id),
-        request: ActRequest {
-            observation_id: ready.id,
-            actions,
-            verification: vec![],
-        },
+        request: ActRequest::new(ready.id, actions),
     };
     let observe_request = |request_id: u64| ClientMessage::Observe {
         request_id: RequestId::new(request_id),
         request: ObserveRequest {
-            source: SourceSelector::Output {
-                output_id: desktop.outputs[0].id.clone(),
-            },
-            continue_from: None,
             include_accessibility: true,
-            accessibility_window: None,
-            desktop: Some(DesktopSelector::Existing {
-                desktop_id: desktop.desktop_id,
-            }),
+            ..ObserveRequest::new(
+                SourceSelector::Output {
+                    output_id: desktop.outputs[0].id.clone(),
+                },
+                Some(DesktopSelector::Existing {
+                    desktop_id: desktop.desktop_id,
+                }),
+            )
         },
     };
     let timed = async |client: &mut ControllerClient, message: ClientMessage| {
@@ -2835,11 +2816,7 @@ async fn an_application_that_stopped_answering_holds_no_call_and_no_stop() {
         let blocked = driver
             .send(ClientMessage::Act {
                 request_id: RequestId::new(round * 10 + 1),
-                request: ActRequest {
-                    observation_id: observation.id,
-                    actions: vec![focus_field()],
-                    verification: vec![],
-                },
+                request: ActRequest::new(observation.id, vec![focus_field()]),
             })
             .await;
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -3483,14 +3460,13 @@ async fn a_clipboard_reader_that_stops_reading_holds_neither_the_paste_nor_the_s
         &mut client,
         ClientMessage::Act {
             request_id: RequestId::new(30),
-            request: ActRequest {
-                observation_id: frame.id,
-                actions: vec![Action::Text {
+            request: ActRequest::new(
+                frame.id,
+                vec![Action::Text {
                     text: payload.clone(),
                     route: waldo_protocol::TextRoutePreference::ClipboardPaste,
                 }],
-                verification: vec![],
-            },
+            ),
         },
     )
     .await;

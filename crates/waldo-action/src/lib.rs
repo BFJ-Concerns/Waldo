@@ -532,6 +532,7 @@ fn actions_require_stable_focus(actions: &[Action], recorded: &ObservationGround
 
 #[cfg(test)]
 mod tests {
+    use waldo_controller::test_batch::token;
     use waldo_protocol::{
         LogicalDelta, LogicalPoint, LogicalRect, OutputId, OutputTransform, SourceSelector,
         WindowState,
@@ -951,7 +952,7 @@ mod tests {
         let failing = Action::Scroll {
             delta: LogicalDelta { x: 0.0, y: 1.0 },
         };
-        let cancellation = test_token();
+        let cancellation = token();
         let execution = execute_batch(
             &SequencedExecutor,
             &[capture.clone(), failing, capture],
@@ -972,11 +973,7 @@ mod tests {
             window_id: WindowId("17".into()),
             operation: WindowOperation::Focus {},
         };
-        let execution = execute_batch(
-            &IndeterminateExecutor,
-            &[action.clone(), action],
-            &test_token(),
-        );
+        let execution = execute_batch(&IndeterminateExecutor, &[action.clone(), action], &token());
 
         assert_eq!(execution.stop_reason, StopReason::ExecutionFailed);
         assert_eq!(execution.first_not_executed, Some(1));
@@ -991,11 +988,7 @@ mod tests {
             window_id: WindowId("17".into()),
             operation: WindowOperation::Focus {},
         };
-        let execution = execute_batch(
-            &SuccessfulAfterCancellationExecutor,
-            &[action],
-            &test_token(),
-        );
+        let execution = execute_batch(&SuccessfulAfterCancellationExecutor, &[action], &token());
 
         assert_eq!(execution.stop_reason, StopReason::Completed);
         assert_eq!(execution.first_not_executed, None);
@@ -1004,25 +997,11 @@ mod tests {
 
     #[test]
     fn empty_batches_complete_without_invented_receipts() {
-        let execution = execute_batch(&SequencedExecutor, &[], &test_token());
+        let execution = execute_batch(&SequencedExecutor, &[], &token());
 
         assert!(execution.receipts.is_empty());
         assert_eq!(execution.first_not_executed, None);
         assert_eq!(execution.stop_reason, StopReason::Completed);
-    }
-
-    fn test_token() -> ExecutionToken {
-        let mut controller = waldo_controller::Controller::new(std::time::Duration::from_secs(30));
-        let connection = controller.connect();
-        controller
-            .begin_execution(
-                controller.live_desktop(),
-                connection,
-                std::time::Duration::ZERO,
-            )
-            .unwrap()
-            .cancellation()
-            .clone()
     }
 
     #[test]
@@ -1121,7 +1100,7 @@ mod tests {
 
     #[test]
     fn cancellation_marks_the_entire_unattempted_batch() {
-        let token = test_token();
+        let token = token();
         token.cancel();
         let action = Action::Capture {
             source: grounding().source,

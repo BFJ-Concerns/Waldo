@@ -623,17 +623,7 @@ mod tests {
         ] {
             let mut model = model(&keymap, 0);
             model.announced_group = Some(0);
-            let mut controller =
-                waldo_controller::Controller::new(std::time::Duration::from_secs(30));
-            let connection = controller.connect();
-            let authority = controller
-                .begin_execution(
-                    controller.live_desktop(),
-                    connection,
-                    std::time::Duration::ZERO,
-                )
-                .unwrap();
-            let stop = authority.cancellation();
+            let stop = &waldo_controller::test_batch::token();
             let mut checked = 0;
             let refused = model
                 .plan(prepared, || {

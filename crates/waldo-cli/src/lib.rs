@@ -332,10 +332,7 @@ pub async fn execute(arguments: Arguments) -> Result<Value, CliError> {
             let handed_over = client
                 .request(ClientMessage::Handover {
                     request_id: RequestId::new(4),
-                    request: HandoverRequest {
-                        target: ConnectionId::new(connection),
-                        desktop: None,
-                    },
+                    request: HandoverRequest::new(ConnectionId::new(connection)),
                 })
                 .await;
             return json_envelope("act_handover", Ok(acted), "handover", handed_over);
@@ -372,7 +369,7 @@ pub async fn execute(arguments: Arguments) -> Result<Value, CliError> {
                 request_id,
                 request: QueryRequest {
                     include_windows,
-                    desktop,
+                    ..QueryRequest::new(desktop)
                 },
             }
         }
@@ -513,10 +510,7 @@ async fn save_screenshot(
             let queried = client
                 .request(ClientMessage::Query {
                     request_id: RequestId::new(2),
-                    request: QueryRequest {
-                        include_windows: false,
-                        desktop: Some(desktop),
-                    },
+                    request: QueryRequest::new(Some(desktop)),
                 })
                 .await?;
             let ServerMessage::Queried { result, .. } = queried else {
@@ -534,13 +528,7 @@ async fn save_screenshot(
     let observed = client
         .request(ClientMessage::Observe {
             request_id: RequestId::new(3),
-            request: ObserveRequest {
-                source: SourceSelector::Output { output_id },
-                continue_from: None,
-                include_accessibility: false,
-                accessibility_window: None,
-                desktop: Some(desktop),
-            },
+            request: ObserveRequest::new(SourceSelector::Output { output_id }, Some(desktop)),
         })
         .await?;
     let ServerMessage::Observed { observation, .. } = observed else {

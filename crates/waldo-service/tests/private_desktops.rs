@@ -340,15 +340,12 @@ async fn observe(
     let response = client
         .request(&ClientMessage::Observe {
             request_id: RequestId::new(10),
-            request: ObserveRequest {
-                source: SourceSelector::Output {
+            request: ObserveRequest::new(
+                SourceSelector::Output {
                     output_id: OutputId(output.into()),
                 },
-                continue_from: None,
-                include_accessibility: false,
-                accessibility_window: None,
                 desktop,
-            },
+            ),
         })
         .await
         .unwrap();
@@ -391,10 +388,7 @@ async fn try_query(
     let response = client
         .request(&ClientMessage::Query {
             request_id: RequestId::new(11),
-            request: QueryRequest {
-                include_windows: false,
-                desktop,
-            },
+            request: QueryRequest::new(desktop),
         })
         .await
         .unwrap();
@@ -424,11 +418,7 @@ async fn chord_on(
     client
         .request(&ClientMessage::Act {
             request_id: RequestId::new(12),
-            request: ActRequest {
-                observation_id: observation.id,
-                actions: vec![chord(key)],
-                verification: Vec::new(),
-            },
+            request: ActRequest::new(observation.id, vec![chord(key)]),
         })
         .await
         .unwrap()
@@ -993,10 +983,7 @@ async fn an_unqualified_handover_transfers_only_a_sole_lease() {
 
     let handover = |target| ClientMessage::Handover {
         request_id: RequestId::new(15),
-        request: HandoverRequest {
-            target,
-            desktop: None,
-        },
+        request: HandoverRequest::new(target),
     };
     let response = owner.request(&handover(target_id)).await.unwrap();
     let ServerMessage::HandedOver { result, .. } = response else {

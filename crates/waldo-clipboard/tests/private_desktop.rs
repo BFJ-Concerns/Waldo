@@ -1,17 +1,15 @@
 //! Clipboard read proofs on a disposable Niri desktop.
 #[path = "support/desktop_directory.rs"]
 mod desktop_directory;
-#[path = "support/execution_token.rs"]
-mod execution_token;
 #[path = "support/owner.rs"]
 mod owner;
 
 use std::{sync::mpsc, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use execution_token::token;
 use waldo_action::ActionExecutor;
 use waldo_clipboard::{ClipboardExecutor, regular_clipboard_is_empty, regular_clipboard_seat};
+use waldo_controller::test_batch::token;
 use waldo_private_desktop::{DesktopSpec, PrivateDesktop};
 use waldo_protocol::{Action, ActionOutput};
 

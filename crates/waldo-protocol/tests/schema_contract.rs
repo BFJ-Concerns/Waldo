@@ -8,15 +8,14 @@ use waldo_protocol::{
 fn action_documents_round_trip_through_the_shared_wire_types() {
     let message = ClientMessage::Act {
         request_id: RequestId::new(7),
-        request: ActRequest {
-            observation_id: ObservationId::new(12),
-            actions: vec![Action::PointerClick {
+        request: ActRequest::new(
+            ObservationId::new(12),
+            vec![Action::PointerClick {
                 position: LogicalPoint { x: 120.5, y: 42.0 },
                 button: PointerButton::Primary,
                 count: 1,
             }],
-            verification: Vec::new(),
-        },
+        ),
     };
 
     let json = serde_json::to_string(&message).unwrap();

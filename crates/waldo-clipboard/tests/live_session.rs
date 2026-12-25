@@ -1,10 +1,6 @@
 //! Clipboard read proofs using real Wayland data-control owners.
-#[path = "support/execution_token.rs"]
-mod execution_token;
 #[path = "support/owner.rs"]
 mod owner;
-
-use execution_token::token;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use std::{
@@ -14,6 +10,7 @@ use std::{
 };
 use waldo_action::ActionExecutor;
 use waldo_clipboard::{ClipboardExecutor, ClipboardSnapshot};
+use waldo_controller::test_batch::token;
 use waldo_endpoints::DesktopEndpoints;
 use waldo_protocol::{Action, ActionOutput, ErrorCode};
 use wayland_client::Connection;

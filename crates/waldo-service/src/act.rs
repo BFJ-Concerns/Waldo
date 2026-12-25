@@ -621,16 +621,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_comparison_a_stop_interrupts_is_not_taken_for_a_change() {
-        let mut controller = waldo_controller::Controller::new(std::time::Duration::from_secs(30));
-        let connection = controller.connect();
-        let authority = controller
-            .begin_execution(
-                controller.live_desktop(),
-                connection,
-                std::time::Duration::ZERO,
-            )
-            .unwrap();
-        let token = authority.cancellation();
+        let token = &waldo_controller::test_batch::token();
         let frames = || (b"before".as_slice().into(), b"after".as_slice().into());
 
         let (before, after) = frames();

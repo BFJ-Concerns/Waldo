@@ -114,7 +114,7 @@ fn private_query() -> ClientMessage {
         request_id: RequestId::new(2),
         request: QueryRequest {
             include_windows: true,
-            desktop: Some(DesktopSelector::Private {}),
+            ..QueryRequest::new(Some(DesktopSelector::Private {}))
         },
     }
 }
@@ -228,15 +228,12 @@ async fn a_desktop_whose_compositor_died_is_closed_and_its_owner_given_a_new_one
         &mut owner,
         &ClientMessage::Observe {
             request_id: RequestId::new(5),
-            request: ObserveRequest {
-                source: SourceSelector::Output {
+            request: ObserveRequest::new(
+                SourceSelector::Output {
                     output_id: desktop.outputs[0].id.clone(),
                 },
-                continue_from: None,
-                include_accessibility: false,
-                accessibility_window: None,
-                desktop: Some(DesktopSelector::Private {}),
-            },
+                Some(DesktopSelector::Private {}),
+            ),
         },
     )
     .await;
@@ -246,11 +243,7 @@ async fn a_desktop_whose_compositor_died_is_closed_and_its_owner_given_a_new_one
     let acted = owner
         .request(&ClientMessage::Act {
             request_id: RequestId::new(6),
-            request: ActRequest {
-                observation_id: observation.id,
-                actions: vec![],
-                verification: vec![],
-            },
+            request: ActRequest::new(observation.id, vec![]),
         })
         .await
         .unwrap();
@@ -326,11 +319,7 @@ async fn a_desktop_whose_compositor_died_is_closed_and_its_owner_given_a_new_one
     let stale = owner
         .request(&ClientMessage::Act {
             request_id: RequestId::new(7),
-            request: ActRequest {
-                observation_id: observation.id,
-                actions: vec![],
-                verification: vec![],
-            },
+            request: ActRequest::new(observation.id, vec![]),
         })
         .await
         .unwrap();
