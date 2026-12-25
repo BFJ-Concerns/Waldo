@@ -774,8 +774,8 @@ executed.
 An error has a `code`, a `message` that gives the cause, and `retryable`, which
 says that another try may succeed. Go by the message as well: some requests that
 have to be changed first are marked retryable, such as a click outside the cited
-picture, and `lease_held` is not while a batch is running. Where an error stands
-says what ran:
+picture, and `lease_held` is not while a batch of the caller's own is running.
+Where an error stands says what ran:
 
 - An error with no receipts means the whole request was refused and nothing
   ran, with two exceptions after an `act`: a `backend_failure` whose message
