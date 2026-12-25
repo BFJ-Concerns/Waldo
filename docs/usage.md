@@ -249,8 +249,11 @@ that `act` is never answered. The next tool result says what became of it
 instead, once, in `cancelled_acts`: a list with a `message` for each such
 `act`, and with its `receipts`, its `completion_error`, the `error` it was
 refused with, its `previous_lease_limitation` and the `cleanup_limitation` of the stop where
-there are any. A cancelled `stop` that had been sent takes effect all the same
-and is told of in the same way, in `cancelled_stops`. One naming an `act`
+there are any. The receipts leave out what a `clipboard_read` returned, and of
+one that failed they give the error's code but not what the clipboard offered,
+since whoever interrupts an `act` may be taking back their permission. A
+cancelled `stop` that had been sent takes effect all the same and is told of in
+the same way, in `cancelled_stops`. One naming an `act`
 still waiting its turn withdraws it unsent, and the running one carries on. A cancelled `observe`
 or `query` is not answered either, and a private desktop started for it is
 ended, or left to its idle timeout where the controller will not end it.
@@ -522,7 +525,9 @@ runs in the desktop's environment:
   draw in software, as the private desktop itself does, whatever graphics
   card the computer has. `LIBGL_ALWAYS_SOFTWARE` and `GBM_ALWAYS_SOFTWARE`
   are set for this, and `__EGL_VENDOR_LIBRARY_FILENAMES` where the file that
-  names Mesa's EGL driver is found. `GBM_BACKEND`,
+  names Mesa's EGL driver is found. Chrome, Brave and other programs built on
+  Chromium, Electron's included, have no WebGL then, so a page that draws with
+  it shows an empty space or an error there. Firefox has it. `GBM_BACKEND`,
   `GALLIUM_DRIVER`, `MESA_LOADER_DRIVER_OVERRIDE` and
   `__GLX_VENDOR_LIBRARY_NAME` are removed.
 - The variables that would lead the program to the live desktop are
@@ -864,9 +869,10 @@ Where neither is seen within a second it is `indeterminate`, as with a list a
 page draws itself without marking what is chosen.
 
 In a browser or an Electron application, `select` does what a click on the
-element would, so a page that opens a row when it is clicked opens it. An
-element the browser does not list as one that can be selected, such as a button,
-is refused with `unsupported_capability` and nothing is sent.
+element would, so a page that opens a row when it is clicked opens it. A row
+that is already selected is sent nothing, so it does not open. An element the
+browser does not list as one that can be selected, such as a button, is refused
+with `unsupported_capability` and nothing is sent.
 
 Outside a browser, `select` works in lists, trees and tabs. In a drop-down or a
 menu, Qt and GTK applications only highlight what is selected that way and keep

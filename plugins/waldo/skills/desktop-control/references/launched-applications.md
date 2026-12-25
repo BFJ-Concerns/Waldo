@@ -1,4 +1,4 @@
-# Applications you launch: windows, home, X11 and shared instances
+# Applications you launch: windows, home, X11, WebGL and shared instances
 
 ## The program's window
 
@@ -110,6 +110,12 @@ printenv HOME` prints the home's path. In applying the rules `SKILL.md` gives:
   logins in an application that cannot be given them this way is one your
   private desktop cannot serve, which
   `references/private-desktop-cannot-serve.md` covers.
+- **Google Chrome's terms of service.** Chrome shows them before its first
+  page on every private desktop, unless the operator has already been through
+  them in their own Chrome. Accepting them is the operator's to do. Use
+  another browser where there is one and the task does not call for Chrome.
+  Otherwise ask them in the conversation whether you may accept the terms for
+  them, and accept only once they have said so.
 
 ## X11 programs
 
@@ -132,6 +138,24 @@ launched program exits at once because it cannot open a display:
   exit at start saying so; it never opens on the live desktop. A task that needs such a program is one your private
   desktop cannot serve, which
   `references/private-desktop-cannot-serve.md` covers.
+
+## Pages and applications that draw with WebGL
+
+On a private desktop Chrome, Brave and every other program built on Chromium,
+Electron applications included, have no WebGL. What is drawn with it, as many
+maps, charts and design tools are, shows as an empty space or an error saying
+that WebGL is missing. Waiting or reloading does not fill it, and it is no
+sign that the page itself is broken.
+
+Firefox has WebGL there, so open the page in Firefox where the task allows.
+Where it does not, as in an Electron application, tell the operator what does
+not show and why. If the task cannot be done without it, it is one your
+private desktop cannot serve, which
+`references/private-desktop-cannot-serve.md` covers.
+
+Do not start the browser or application with a flag that turns WebGL on in
+software, such as `--enable-unsafe-swiftshader`: it loosens the program's
+protection against the pages it opens.
 
 ## Applications that keep one instance per profile
 

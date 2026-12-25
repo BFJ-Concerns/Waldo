@@ -71,8 +71,11 @@ says which of the others it was.
   cannot tell, so say that the answer was no and not that the operator
   refused.
 - `dismissed`: the question was closed without an answer, as happens with
-  nobody there. Do as after a no: sending the same thing again would put the
-  question again, so do that only if they bring it up.
+  nobody there. Do as after a no, for everything the call was about that no
+  yes stands for. Ask about it again, in the app or in the conversation, only
+  if they bring it up. Waldo keeps no note of a closed question: what it was
+  about goes on reading `ask`, and naming it again would put the question
+  again. So keep in mind yourself what they have closed.
 - `ask_in_conversation`: the app cannot put the question, or has just failed
   to. Ask there yourself, as below. Where you were reporting what they had
   already told you there, send that again instead: it is now recorded.
@@ -81,8 +84,10 @@ The result's `live_desktop` and `accounts` say what stands for each: `once`
 or `always` for a yes, `ask` for none, and `declined` where the answer for
 that one was no. Whatever the `outcome`, what reads `once` or `always` is
 allowed: one can be where the other is not, and a no to always leaves standing
-a `once` they gave before. What reads `ask` beside a `declined` was not asked
-about: name it in `needed` in another call where the task needs it.
+a `once` they gave before. What reads `ask` may be something they were never
+asked about, or something whose question they closed. Where the task needs the
+first, name it in `needed` in another call, even after a no to the other.
+Leave the second alone.
 
 After a no or no answer, leave alone what is not allowed and do what you can
 without it. End with a message to the operator that says what you could not do
@@ -108,8 +113,9 @@ it, so there is no Waldo app for them to quit.
 
 Only where the app cannot put the question, ask in your own conversation with
 the operator, once, for everything the task still needs that reads `ask`.
-Leave alone what reads `declined`. Where the task needs both their live
-desktop and their accounts, one question covers both. They need to know:
+Leave alone what reads `declined`, and what a question they closed was about.
+Where you are to ask for both their live desktop and their accounts, one
+question covers both. They need to know:
 
 - what you want it for, and what Waldo reported where that is the reason;
 - for the live desktop, that the yes is for the whole of it, everything open

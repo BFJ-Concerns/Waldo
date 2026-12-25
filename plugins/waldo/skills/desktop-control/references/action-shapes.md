@@ -73,9 +73,9 @@ The other operations are
 `{"type":"accessibility","element":"element-9","operation":{"type":"select"}}`.
 `set_text` sets the whole of a field: `references/text-entry.md` says what its
 receipts mean, under *Replacing what a field holds*. `select` chooses an
-option, a tab or a row, but not everywhere, and in a browser it is a click:
-read *Choosing an option* in `references/accessibility-elements.md` before you
-send one.
+option, a tab or a row, but not everywhere, and in a browser it can open what
+it chooses: read *Choosing an option* in
+`references/accessibility-elements.md` before you send one.
 
 ## Clipboard
 

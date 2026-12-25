@@ -273,9 +273,10 @@ are `{"type":"window_exists","window_id":"16"}`,
 
 Launch an application for the task from the shell, so you hold its process
 identity. Read `references/launched-applications.md` before a task's first
-launch, and when a window is too narrow for its task: it covers finding the
-program's window and when to act on it, the operator's files and profiles,
-X11-only programs and a launch that exits at once.
+launch, and when a window is too narrow for its task or a map, chart or
+drawing in it stays empty: it covers finding the program's window and when to
+act on it, the operator's files and profiles, terms of service, X11-only
+programs and a launch that exits at once.
 
 - **Into a private desktop**, run
   `waldo launch <desktop_id> -- <program> [arguments]`. The command becomes
