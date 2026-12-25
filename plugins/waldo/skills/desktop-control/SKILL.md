@@ -20,7 +20,8 @@ unless the task needs a window the user has open, or they want it done on
 their own screen.
 
 A `query` with `{"include_windows":true,"desktop":{"type":"private"}}` starts
-one, empty. After that, name it by the `desktop_id` it returned, as in
+one, or returns the one you have already, with what is open there. After that,
+name it by the `desktop_id` it returned, as in
 `{"include_windows":true,"desktop":{"type":"existing","desktop_id":"rampant-badger"}}`:
 `private` can start another. Waldo ends a private desktop that has gone two hours unused, with
 everything open in it.
@@ -31,10 +32,11 @@ at it.
 
 ## Permission
 
-Call `permission` before you first touch the live desktop, and before you use
-the user's passwords, logins or browser profile on either kind of desktop. Its
-description says what counts as a yes. Waldo cannot see what you start from the
-shell or which login you use, so for those the call is the only check there is.
+Call `permission` before you first touch the live desktop, and before you use a
+password, login or browser profile of the user's, on either kind of desktop,
+that they did not tell you to use. Its description says what counts as a yes.
+Waldo cannot see what you start from the shell or which login you use, so for
+those the call is the only check there is.
 
 Without a yes, do what you can, and finish by telling the user what you could
 not do and why.
@@ -57,13 +59,16 @@ without `waldo launch` opens on the live desktop, in front of the user.
   moment after it appears. Check that a query shows the new window `focused`
   before you observe it and type.
 - **`~` is not the user's home.** Programs there have a home directory of their
-  own, with none of the user's settings, and it is deleted with the desktop.
-  Open the user's files by full path, and save by full path what is to last.
+  own, which is deleted with the desktop. Open the user's files by full path,
+  and save by full path what is to last.
+- **Programs inherit your shell's variables.** Unset for the launch any that
+  hold a token, lead to the user's SSH agent or name a profile, unless you may
+  use that login.
 - **A program that is already running can take over the launch.** A browser
   started on the user's own profile opens in their running copy, on the live
   desktop, even through `waldo launch`. So before you launch on a profile of
   theirs, find out from the shell whether it is in use. If it is, or you cannot
-  tell, you need `live_desktop` as well as `accounts`.
+  tell, you need `live_desktop` as well.
 - **Chromium browsers and Electron programs have no WebGL on a private
   desktop**, so maps, charts and 3D views stay blank. Firefox has it. Leave
   alone the flags that turn it on in software, as they weaken the browser's
@@ -80,7 +85,7 @@ list also holds elements that are scrolled away or covered, so go by the
 picture for what is on the screen.
 
 Where the text you need is too small to read, observe a region around it. A
-region comes at full size, where a whole screen may be scaled down.
+small region comes at full size, where a whole screen may be scaled down.
 
 Input that may open a window or dialog ends its act. Look at what opened before
 you type into it.
@@ -102,7 +107,7 @@ turning it on lets you work without taking their focus:
 When the task is done or given up, check that anything worth keeping is saved
 outside the private desktop's home. Then run `waldo end-desktop <desktop_id>`,
 which closes the desktop and every program in it. Leave it open if the user
-wants to go on with it.
+wants to go on with anything there.
 
 On the live desktop, close what you opened and nothing of the user's, then
 `stop`. Close windows by their own `close`: the `pid` of an X11 window is
