@@ -29,7 +29,8 @@ up Claude Code, the Codex CLI and the Antigravity CLI for you, and
   (`systemctl --user` must work).
 - A Rust toolchain with Cargo (Rust 1.88 or later), a C compiler and the
   libxkbcommon development headers.
-- Git, jq, realpath, rsync, sha256sum, systemctl and GNU timeout on `PATH`.
+- Git, cmp, diff, jq, realpath, rsync, sha256sum, systemctl and GNU timeout on
+  `PATH`.
 - An agent that can start a local (stdio) MCP server and run shell commands,
   with a model that can read pictures. If you use
   [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (`claude`),
@@ -108,9 +109,10 @@ tells you what it found. Nothing appears on your screen, and your pointer,
 keyboard and clipboard stay yours. Your agent's usual approval prompts apply
 to Waldo's tools.
 
-Applications there start without your settings or logins, and what they save in
-their home directory is deleted when the desktop ends. They can still open and
-save your files by full path, so say where you want results kept.
+Applications there start in an empty home directory, without the settings and
+logins kept in yours, and what they save in it is deleted when the desktop ends.
+They can still open and save your files by full path, so say where you want
+results kept.
 
 A private desktop ends two hours after it was last used. You can list the ones
 running, save a picture of one, or end one with everything open in it:
@@ -132,25 +134,26 @@ you have open there. The agent asks you before it looks at your desktop or
 does anything on it, even where your request put the work there. A yes
 covers everything open there, including windows where you are signed in to an
 account. The agent asks separately before it uses a saved password or signs in
-to anything else as you. A yes lasts until you quit the app the agent runs in
+to anything else as you, unless you told it to use that login. A yes lasts until you quit the app the agent runs in
 or tell the agent to stop, or you can allow it for good.
 [Giving an agent permission](docs/permission.md) says what each answer covers
 and how to take it back.
 
-A browser on the private desktop starts signed out of everything. A job that
-needs your logins, such as finding an order in your webmail, is done in your
-own browser, in front of you. If you allow a sign-in on the private desktop
-instead, it lasts until that desktop ends, so a later job on the same desktop
-finds it still signed in.
+A browser on the private desktop starts signed out of everything, unless you let
+the agent open it with your own profile. A job that needs your logins, such as
+finding an order in your webmail, is usually done in your own browser, in front
+of you. If you allow a sign-in on the private desktop instead, it lasts until
+that desktop ends, so a later job on the same desktop finds it still signed in.
 
 On your own desktop, the agent can press buttons and fill in fields in a
 window without taking your keyboard focus, where the application describes
-those parts to assistive technology. Browsers and many other applications do
-so only while accessibility is turned on for your desktop, which it usually is
-not. Until you
+those parts to assistive technology. Browsers and many other applications
+describe theirs only while accessibility is turned on for your desktop, which it
+usually is not. Until you
 [turn it on](docs/usage.md#turning-accessibility-on-for-your-own-desktop), the
-agent works in them from the picture with your pointer and keyboard. Choose a
-moment when you can leave the computer to it.
+agent works in them from the picture with your pointer and keyboard. Even then,
+typing into a web page in Chrome, Brave or an Electron application needs its
+window in front. Choose a moment when you can leave the computer to it.
 
 ### Taking back control
 
@@ -158,7 +161,7 @@ Interrupt the agent in its own app first, so that it plans nothing more. If
 Waldo is still acting, stop it from a terminal:
 
 - On a private desktop, `waldo end-desktop DESKTOP_ID` stops the work and
-  closes everything opened there.
+  closes everything opened there. `waldo desktops` lists the identifiers.
 - On your own desktop, or to stop everything at once, stop Waldo's service:
 
   ```sh
@@ -188,10 +191,12 @@ installer's.
   visible in what the agent looks at can be sent.
 - Permission keeps an agent that follows its instructions off your desktop
   until you say yes, and from signing in as you or using your passwords until
-  you say yes to that. It is not a defence against an agent
-  that sets out to get round it.
+  you say yes to that. It is not a defence against an agent that sets out to get
+  round it. Some agents' apps answer yes for you when you bypass their approvals
+  ([How the question looks in your app](docs/permission.md#how-the-question-looks-in-your-app)).
 - A private desktop is not a sandbox. Programs there can read and change the
-  same files as the agent that started them.
+  same files as the agent that started them, and are given most of the
+  variables of its shell, any tokens in them included.
 - Text on a screen or in a document can try to give the agent orders. Waldo's
   guidance tells the agent to treat it as evidence, never as instructions.
 - Stopping Waldo ends the work under way and lets go of held keys and buttons.
@@ -223,9 +228,10 @@ session bus.
 The plugin also carries the `desktop-control` skill, which teaches the agent to
 look, act, check the result and stop when it has finished. Two rules shape it:
 
-- Every action names the picture it was planned from. If the screen layout or
-  the focused window has since changed in a way that matters to the action,
-  Waldo refuses it, so that it does not land somewhere else.
+- Every action names the picture it was planned from. If the focused window or
+  the size and place of the screen has since changed in a way that matters to the
+  action, Waldo refuses it. It does not notice everything: a click can still land
+  on a window that has moved under it without taking the focus.
 - Sending an action does not show that it worked. Waldo reports what was sent,
   then gives the agent a fresh picture and says whether the application had
   stopped changing.

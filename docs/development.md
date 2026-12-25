@@ -95,26 +95,34 @@ before publishing.
 ## Private desktop tests
 
 The gate runs the private desktop tests that use fakes with the workspace
-suite. It also runs tests that Cargo ignores by default. The configuration
-test needs Niri. The accessibility check needs D-Bus, AT-SPI and a running
-systemd user manager. The remaining tests, save the two supervisor recovery
-tests, need those services plus Niri and Xvfb. The GTK fixture tests,
-including the clipboard snapshot, also need Python 3 with PyGObject and
-GTK 4. The six tests that work a page in a browser also need Firefox, for three
-of them, and one of Chrome, Chromium and Brave for the others. The test that
-browsers open on their page by their plain command runs each of those three
-that is installed, and Electron where it is on `PATH`. It leaves out, by name, a
-browser that the computer refuses a sandbox, which runs on no desktop there. A
-browser that draws with the graphics card dies there only on a computer with an
-NVIDIA card, so on any other the gate says that the test ran in part. The
-keyring test needs GNOME Keyring. The tests of Qt applications' elements need
-PySide6 and Qt's Wayland platform plugin. The test for a removed GTK element
-needs the `fr_FR.UTF-8` locale and French GLib message catalogue.
-The stalled clipboard reader test in `nested_service` also needs
-`wl-paste` from the `wl-clipboard` package.
-The X11 window tests need Xwayland and xwayland-satellite with on-demand
-activation support. The test of how the accessibility snapshot learns from
-an X server which process owns an X11 window needs only Xvfb.
+suite. It also runs tests that Cargo ignores by default. A few of these need
+only part of what a private desktop does:
+
+| Test | Needs |
+| --- | --- |
+| The configuration test | Niri |
+| The accessibility check | D-Bus, AT-SPI and a running systemd user manager |
+| The two supervisor recovery tests | A running systemd user manager on cgroup v2 |
+| Which process owns an X11 window, as the accessibility snapshot learns it from an X server | Xvfb |
+
+Every other one needs Niri, Xvfb, D-Bus, AT-SPI and a running systemd user
+manager. Some need more besides:
+
+| Test | Also needs |
+| --- | --- |
+| The GTK fixture tests, the clipboard snapshot included | Python 3 with PyGObject and GTK 4 |
+| A removed GTK element | What the GTK fixture tests do, the `fr_FR.UTF-8` locale and the French GLib message catalogue |
+| The six that work a page in a browser | Firefox for three of them, and one of Chrome, Chromium and Brave for the other three. The two that work a page beside the focused window also need what the GTK fixture tests do |
+| Browsers open on their page by their plain command | Any one of Chrome, Chromium, Brave and Electron. It runs each that is on `PATH` |
+| A program keeps a password | GNOME Keyring |
+| Qt applications' elements | Python 3 with PySide6, and Qt's Wayland platform plugin |
+| The stalled clipboard reader in `nested_service` | What the GTK fixture tests do, and `wl-paste`, from the `wl-clipboard` package |
+| The X11 window tests | What the GTK fixture tests do, and Xwayland and xwayland-satellite with on-demand activation support |
+
+The plain-command test leaves out, by name, a browser that the computer refuses
+a sandbox, which runs on no desktop there. It can show a browser dying for
+drawing with the graphics card only on a computer with an NVIDIA card, so on any
+other the gate says that the test ran in part.
 
 Run `scripts/gate --private-desktops --all` from the repository root to
 run this stage on its own. It names each omitted test and a missing
@@ -130,7 +138,7 @@ has open as its own leak, including one another test opened.
 ```sh
 cargo test -p waldo-private-desktop --lib -- --ignored --test-threads=1
 cargo test -p waldo-private-desktop --test nested -- --ignored
-cargo test -p waldo-clipboard --lib snapshot_reads_a_gtk_offer -- --ignored
+cargo test -p waldo-clipboard --lib -- --ignored --skip live_
 cargo test -p waldo-clipboard --test private_desktop -- --ignored
 cargo test -p waldo-service --test nested_service -- --ignored
 cargo test -p waldo-service --test private_desktop_failure -- --ignored
@@ -138,6 +146,7 @@ cargo test -p waldo-service --lib idle_reaper_ends -- --ignored
 cargo test -p waldo-service --lib executor::tests -- --ignored
 cargo test -p waldo-accessibility --lib x11_owner -- --ignored
 cargo test -p waldo-accessibility --lib a_removed_gtk_element -- --ignored
+cargo test -p waldo-verification --test clipboard_holder -- --ignored
 ```
 
 The two supervisor recovery tests need neither Niri nor Xvfb. They need a
@@ -168,7 +177,8 @@ that must not exist yet:
 scripts/conformance-container/conformance-container /path/to/evidence
 ```
 
-It passes only where the command exits 0.
+It passes only where the command exits 0. An application whose runtime is missing
+does not fail it, so read which cells the verdict counts as unavailable.
 [Conformance fixtures on a headless builder](headless-conformance.md) gives
 what the command needs, how to read the verdict it prints, how to run the same
 checks without a container, and the separate check of a transformed output.
