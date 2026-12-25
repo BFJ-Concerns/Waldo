@@ -102,13 +102,14 @@ printenv HOME` prints the home's path. In applying the rules `SKILL.md` gives:
   an option on its command line, is a way to give them, though an application
   that keeps one instance per profile may already be running on theirs (*At a
   profile of the operator's*). Pointing it at a profile of theirs, or at
-  anything that holds a login, uses their accounts: call `permission` with
-  `{"needed":["accounts"]}` first, unless their request itself hands you that
-  browser, profile or login. Where the task does not need them, or you have no
-  yes, launch with the variable removed, as in `waldo launch <desktop_id> --
-  env -u <variable> <program>`. A task that needs the operator's settings or
-  logins in an application that cannot be given them this way is one your
-  private desktop cannot serve, which
+  anything that holds a login, uses their accounts. Unless their request
+  itself hands you that browser, profile or login, report to `permission`
+  first what they have said that allows it or, where they have said nothing
+  that does, call it with `{"needed":["accounts"]}`. Where the task does not
+  need them, or you have no yes, launch with the variable removed, as in
+  `waldo launch <desktop_id> -- env -u <variable> <program>`. A task that needs
+  the operator's settings or logins in an application that cannot be given them
+  this way is one your private desktop cannot serve, which
   `references/private-desktop-cannot-serve.md` covers.
 - **Google Chrome's terms of service.** Chrome shows them before its first
   page on every private desktop, unless the operator has already been through
@@ -198,9 +199,10 @@ is a script, read which program and profile it opens, then look for a process
 of that program using that profile. A lock left in the profile directory does
 not settle it, since it can outlive the program that made it.
 
-- **It is running, or you cannot tell**: call `permission` with
-  `{"needed":["live_desktop"]}`, and launch only once a yes stands. Then work
-  where it opened. A tab you opened in their running browser is yours to close,
-  and the browser stays theirs.
+- **It is running, or you cannot tell**: report to `permission` what they have
+  said that allows you their live desktop or, where they have said nothing that
+  does, call it with `{"needed":["live_desktop"]}`. Launch only once a yes
+  stands. Then work where it opened. A tab you opened in their running browser
+  is yours to close, and the browser stays theirs.
 - **It is not running**: launch it with `waldo launch` in a way that names the
   profile, as above, and it runs on your private desktop with their profile.
