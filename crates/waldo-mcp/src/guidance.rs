@@ -341,7 +341,7 @@ mod tests {
             // A private desktop is started once and named by its identifier.
             r#"then {"type":"existing","desktop_id":"ID"} with the `desktop_id` returned"#,
             "`private` again can start another, empty one",
-            "`HOME` there is empty, deleted with the desktop, without the operator's settings or logins: reach their files by full path; save what must last outside it.",
+            "`HOME` there is the desktop's own, deleted with it, without the operator's settings or logins: reach their files by full path; save what must last outside it.",
             // The live desktop is the exception, and why.
             "only where yours cannot do the task or the operator wants it there, as input takes over their pointer, focus and clipboard",
             // What is the operator's to allow, and how a yes is had.
