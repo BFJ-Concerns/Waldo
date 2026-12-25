@@ -3735,6 +3735,41 @@ impl OrderPage {
     }
 }
 
+/// Reads the words of the page and chooses what it lets go or refuses, after the page has been told
+/// `told`: a disabled option, an item whose menu closes on it, and an option
+/// that the page takes out of a list that stays. Returns what the page has been
+/// told by then.
+async fn choose_what_leaves_or_is_disabled(page: &mut OrderPage, told: &str) -> String {
+    let select = || waldo_protocol::AccessibilityOperation::Select {};
+    let (frame, disabled) = page.element("list item", "Damson").await;
+    let words = |node: &AccessibilityNode| node.text.as_deref() == Some("Orders leave on Monday.");
+    assert!(
+        frame.accessibility.iter().any(words),
+        "{:?}",
+        frame.accessibility
+    );
+    let action = Action::Accessibility {
+        element: disabled.handle,
+        operation: select(),
+    };
+    let error = refused(&mut page.client, &frame, action).await;
+    assert_eq!(error.code, ErrorCode::UnsupportedCapability, "{error:?}");
+    assert!(error.message.contains("disabled"), "{error:?}");
+
+    let told = format!("{told}, wrap Ribbon");
+    page.work("menu item", "Ribbon", select(), &told).await;
+
+    let (frame, removed) = page.element("list item", "Voucher").await;
+    let action = Action::Accessibility {
+        element: removed.handle,
+        operation: select(),
+    };
+    let result = send_act(&mut page.client, &frame, vec![action]).await;
+    let receipt = &result.receipts[0];
+    assert_eq!(receipt.status, ReceiptStatus::Indeterminate, "{receipt:?}");
+    format!("{told}, without Voucher")
+}
+
 /// Chooses a tab, a tree item and a row that a page draws itself, after the
 /// page has been told `told`.
 async fn choose_what_the_page_draws(page: &mut OrderPage, told: &str) {
@@ -3784,7 +3819,9 @@ async fn a_chromium_page_is_read_and_worked_beside_the_focused_window() {
     )
     .await;
 
-    choose_what_the_page_draws(&mut page, "placed, fruit Banana, size Medium").await;
+    let told = "placed, fruit Banana, size Medium";
+    let told = choose_what_leaves_or_is_disabled(&mut page, told).await;
+    choose_what_the_page_draws(&mut page, &told).await;
 
     let (frame, field) = page.element("entry", "Name").await;
     let error = refused(&mut page.client, &frame, set_text(&field.handle, "Ada")).await;
@@ -3814,7 +3851,9 @@ async fn a_firefox_page_is_read_and_worked_beside_the_focused_window() {
         "placed, fruit Banana, name Ada",
     )
     .await;
-    choose_what_the_page_draws(&mut page, "placed, fruit Banana, name Ada").await;
+    let told = "placed, fruit Banana, name Ada";
+    let told = choose_what_leaves_or_is_disabled(&mut page, told).await;
+    choose_what_the_page_draws(&mut page, &told).await;
 }
 
 /// Fills in the login page `browser` opens, and works its address bar, each

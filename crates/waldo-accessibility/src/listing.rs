@@ -5,7 +5,10 @@
 //! the root than the page being read. So what an application marks as
 //! showing is read first, and is listed before the rest.
 
-use std::{collections::VecDeque, ops::ControlFlow};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    ops::ControlFlow,
+};
 
 use waldo_protocol::ProtocolError;
 
@@ -16,6 +19,15 @@ use crate::{ObjectKey, RawNode};
 pub(crate) const MAX_NODES: usize = 256;
 /// How many elements a walk reads where the window shows that many.
 pub(crate) const MAX_READS: usize = 1024;
+
+/// What applications name the action that does what a click on an element
+/// does, where the element takes the click itself. It is all that tells an
+/// element of a page that only listens for a click from plain text. Browsers
+/// also list `clickAncestor` on whatever lies within such an element, and
+/// Chromium `doDefault` and `showContextMenu` on nearly everything.
+const CLICKS: [&str; 10] = [
+    "activate", "check", "click", "jump", "open", "press", "select", "switch", "toggle", "uncheck",
+];
 
 /// How soon a walk reads the children of a node, soonest first.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -83,24 +95,31 @@ impl LeftOut {
     }
 }
 
-/// Visits a tree from its prefetched root, reading each later node with
+/// A node waiting in a walk, by its key, with what reading it gave once it has
+/// been read.
+type Waiting<K, N> = (K, Option<Option<N>>);
+
+/// Visits a tree from its prefetched root, reading the later nodes with
 /// `read`: breadth-first through what is showing, then through what is not.
 /// `children` gives a node's children and how soon they are read. Neither
 /// the visits nor the nodes waiting to be read grow past [`MAX_READS`], and
 /// nothing hidden is read once [`MAX_NODES`] have been, save the choices of a
 /// drop-down that has focus. Returns what was left
 /// out, or, where `visit` breaks the walk off, what had been by then.
+/// `read` is given up to `at_once` nodes that are next in one queue, and
+/// answers for each in turn. The visits are the same however many that is.
 /// A node `read` reports gone is skipped: an element that vanished mid-walk
 /// is simply no longer there. Any other read failure ends the walk as an
 /// error.
 pub(crate) fn walk<K: Clone, N>(
     root: K,
     root_node: N,
-    mut read: impl FnMut(&K) -> Result<Option<N>, ProtocolError>,
+    mut at_once: usize,
+    mut read: impl FnMut(&[K]) -> Result<Vec<Option<N>>, ProtocolError>,
     children: impl Fn(&N) -> (Reach, &[K]),
     mut visit: impl FnMut(K, N, Reach) -> ControlFlow<()>,
 ) -> Result<LeftOut, ProtocolError> {
-    let mut waiting: [VecDeque<K>; 4] = Default::default();
+    let mut waiting: [VecDeque<Waiting<K, N>>; 4] = Default::default();
     let mut left_out = LeftOut::default();
     let mut admitted = 1;
     let mut next = Some((root, root_node, Reach::Showing));
@@ -117,7 +136,7 @@ pub(crate) fn walk<K: Clone, N>(
             if found.len() > room {
                 left_out.note(below);
             }
-            queue.extend(found.iter().take(room).cloned());
+            queue.extend(found.iter().take(room).map(|key| (key.clone(), None)));
             if visit(key, node, reach).is_break() {
                 return Ok(left_out);
             }
@@ -133,28 +152,52 @@ pub(crate) fn walk<K: Clone, N>(
             waiting[reach as usize].clear();
             continue;
         }
-        let key = waiting[reach as usize]
-            .pop_front()
-            .expect("a queue found to hold a node");
+        let queue = &mut waiting[reach as usize];
+        if let Some((_, None)) = queue.front() {
+            let many = at_once.min(reach.limit() - admitted).min(queue.len());
+            let keys: Vec<K> = queue
+                .iter()
+                .take(many)
+                .map(|(key, _)| key.clone())
+                .collect();
+            let nodes = match read(&keys) {
+                // What shows beneath one hidden node can use up the room for
+                // those after it, so one that cannot be read fails the walk
+                // only where the walk comes to it.
+                Err(_) if reach == Reach::Hidden && many > 1 => {
+                    at_once = 1;
+                    read(&keys[..1])?
+                }
+                nodes => nodes?,
+            };
+            for ((_, read), node) in queue.iter_mut().zip(nodes) {
+                *read = Some(node);
+            }
+        }
+        let (key, node) = queue.pop_front().expect("a queue found to hold a node");
         admitted += 1;
-        next = read(&key)?.map(|node| (key, node, reach));
+        next = node.flatten().map(|node| (key, node, reach));
     }
 }
 
 /// The nodes of a walk that a snapshot lists, in the order they were read:
 /// all of them up to [`MAX_NODES`], and otherwise first the choices of a
-/// drop-down that has focus, then the rest an agent can act on, then those that
-/// tell it something. Returns with them whether
-/// any was dropped.
+/// drop-down that has focus, then the rest an agent can act on, then the words
+/// that say what those are, then the rest that tell it something. Returns with
+/// them whether any was dropped.
 pub(crate) fn most_useful(
     mut visited: Vec<(ObjectKey, RawNode, Reach)>,
 ) -> (Vec<(ObjectKey, RawNode)>, bool) {
     let dropped = visited.len() > MAX_NODES;
     if dropped {
+        let labels = labels(&visited);
         let mut ranked: Vec<_> = visited
             .iter()
             .enumerate()
-            .map(|(place, (_, node, reach))| (use_to_an_agent(place, node, *reach), place))
+            .map(|(place, (key, node, reach))| {
+                let label = labels.contains(key);
+                (use_to_an_agent(place, node, *reach, label), place)
+            })
             .collect();
         ranked.sort_unstable();
         let mut kept = vec![false; visited.len()];
@@ -171,8 +214,37 @@ pub(crate) fn most_useful(
     (listed, dropped)
 }
 
-/// How a node ranks for listing, the most useful lowest.
-fn use_to_an_agent(place: usize, node: &RawNode, reach: Reach) -> u8 {
+/// What lies within the elements that take a click and have no words of their
+/// own, down to the first words: a page often puts those in an element beneath
+/// the one that listens, and without them an agent cannot tell what it would
+/// click. What lies between the two is one of them, since without it the words
+/// would not be listed as within the element. `visited` holds an element
+/// before its children.
+fn labels(visited: &[(ObjectKey, RawNode, Reach)]) -> BTreeSet<&ObjectKey> {
+    let mut labels = BTreeSet::new();
+    for (key, node, _) in visited {
+        if !has_words(node) && (takes_click(node) || labels.contains(key)) {
+            labels.extend(&node.children);
+        }
+    }
+    labels
+}
+
+fn has_words(node: &RawNode) -> bool {
+    node.name.is_some() || node.text.is_some()
+}
+
+fn takes_click(node: &RawNode) -> bool {
+    node.actions.iter().any(|action| {
+        CLICKS
+            .iter()
+            .any(|click| click.eq_ignore_ascii_case(action))
+    })
+}
+
+/// How a node ranks for listing, the most useful lowest. `label` says that it
+/// is one of the [`labels`].
+fn use_to_an_agent(place: usize, node: &RawNode, reach: Reach, label: bool) -> u8 {
     let is = |state| node.is(state);
     let takes_actions = [
         "focusable",
@@ -182,17 +254,20 @@ fn use_to_an_agent(place: usize, node: &RawNode, reach: Reach) -> u8 {
         "expandable",
     ]
     .into_iter()
-    .any(is);
+    .any(is)
+        || takes_click(node);
     if place == 0 || node.focused {
         0
     } else if takes_actions && reach == Reach::FocusedChoices {
         1
     } else if takes_actions && is("showing") {
         2
-    } else if is("showing") && (node.name.is_some() || node.text.is_some()) {
+    } else if label && is("showing") {
         3
-    } else {
+    } else if is("showing") && has_words(node) {
         4
+    } else {
+        5
     }
 }
 
@@ -200,20 +275,37 @@ fn use_to_an_agent(place: usize, node: &RawNode, reach: Reach) -> u8 {
 mod tests {
     use std::ops::ControlFlow;
 
+    use waldo_protocol::ProtocolError;
+
     use super::{LeftOut, MAX_NODES, MAX_READS, Reach, most_useful, walk};
     use crate::{ObjectKey, RawNode};
 
     /// A tree given as each node's reach and children, and what a walk of it
     /// visited, read and left out.
     fn walked(tree: &[(Reach, Vec<usize>)]) -> (Vec<usize>, usize, LeftOut) {
+        let one_by_one = walked_reading(tree, 1);
+        for at_once in [2, 7, MAX_READS] {
+            let (visited, reads, left_out) = walked_reading(tree, at_once);
+            assert_eq!((&visited, left_out), (&one_by_one.0, one_by_one.2));
+            assert_eq!(reads, one_by_one.1, "{at_once} at once");
+        }
+        one_by_one
+    }
+
+    fn walked_reading(
+        tree: &[(Reach, Vec<usize>)],
+        at_once: usize,
+    ) -> (Vec<usize>, usize, LeftOut) {
         let mut visited = Vec::new();
         let mut reads = 0;
         let left_out = walk(
             0_usize,
             tree[0].clone(),
-            |key| {
-                reads += 1;
-                Ok(Some(tree[*key].clone()))
+            at_once,
+            |keys| {
+                assert!(keys.len() <= at_once);
+                reads += keys.len();
+                Ok(keys.iter().map(|key| Some(tree[*key].clone())).collect())
             },
             |node: &(Reach, Vec<usize>)| (node.0, node.1.as_slice()),
             |key, _, _| {
@@ -316,9 +408,10 @@ mod tests {
         let left_out = walk(
             0_usize,
             (1..=10).collect::<Vec<_>>(),
+            1,
             |_| {
                 reads += 1;
-                Ok(Some(Vec::new()))
+                Ok(vec![Some(Vec::new())])
             },
             |children: &Vec<usize>| (Reach::Showing, children.as_slice()),
             |key, _, _| {
@@ -332,6 +425,57 @@ mod tests {
         .unwrap();
         assert!(left_out.nothing());
         assert_eq!(reads, 3);
+    }
+
+    #[test]
+    fn what_is_showing_beneath_a_hidden_element_is_visited_at_once_however_many_are_read_together()
+    {
+        let tree = [
+            (Reach::Showing, vec![1, 2, 3]),
+            (Reach::Hidden, vec![4, 5]),
+            (Reach::Showing, Vec::new()),
+            (Reach::Showing, Vec::new()),
+            (Reach::Showing, vec![6]),
+            (Reach::Showing, Vec::new()),
+            (Reach::Showing, Vec::new()),
+        ];
+        assert_eq!(walked(&tree).0, [0, 1, 2, 3, 4, 6, 5]);
+    }
+
+    #[test]
+    fn a_hidden_element_that_cannot_be_read_fails_only_a_walk_that_comes_to_it() {
+        let mut tree = vec![
+            (Reach::Hidden, vec![1, 2]),
+            (Reach::Showing, Vec::new()),
+            (Reach::Showing, Vec::new()),
+        ];
+        for (showing, comes_to_it) in [(MAX_NODES, false), (3, true)] {
+            tree.truncate(3);
+            tree[1].1 = leaves(&mut tree, showing);
+            let visits = |at_once| {
+                let mut visited = 0;
+                walk(
+                    0_usize,
+                    tree[0].clone(),
+                    at_once,
+                    |keys| {
+                        if keys.contains(&2) {
+                            return Err(ProtocolError::backend_failure("unanswered", true));
+                        }
+                        Ok(keys.iter().map(|key| Some(tree[*key].clone())).collect())
+                    },
+                    |node: &(Reach, Vec<usize>)| (node.0, node.1.as_slice()),
+                    |_, _, _| {
+                        visited += 1;
+                        ControlFlow::Continue(())
+                    },
+                )
+                .ok()
+                .map(|_| visited)
+            };
+            let expected = (!comes_to_it).then_some(showing + 2);
+            assert_eq!([visits(1), visits(128)], [expected; 2]);
+        }
     }
 
     #[test]
@@ -400,6 +544,43 @@ mod tests {
             .map(|place| format!("/{place}"))
             .collect();
         assert_eq!(listed[MAX_NODES - 4..], expected);
+
+        // What only lists a click is kept, and not what lies within it or lists
+        // what Chromium does of everything.
+        let listing = |place, action: &str| {
+            let (key, mut raw, reach) = node(place, Some("words"), &["showing"]);
+            raw.actions = vec![action.to_owned(), "showContextMenu".to_owned()];
+            (key, raw, reach)
+        };
+        let mut visited = vec![node(0, None, &[])];
+        for place in 1..=MAX_NODES {
+            let action = ["clickAncestor", "doDefault"][place % 2];
+            visited.push(listing(place, action));
+        }
+        visited.push(listing(MAX_NODES + 1, "click"));
+        visited.push(listing(MAX_NODES + 2, "Press"));
+        let (listed, _) = most_useful(visited);
+        let last: Vec<_> = listed[MAX_NODES - 2..]
+            .iter()
+            .map(|(key, _)| key.path.clone())
+            .collect();
+        assert_eq!(last, [257, 258].map(|place| format!("/{place}")));
+
+        // The words within one that has none are kept before other words.
+        let (key, mut card, reach) = listing(MAX_NODES + 1, "click");
+        card.name = None;
+        let (inner, mut wrapper, _) = node(MAX_NODES + 2, None, &["showing"]);
+        let (words, label, _) = node(MAX_NODES + 3, Some("Buy"), &["showing"]);
+        card.children = vec![inner.clone()];
+        wrapper.children = vec![words.clone()];
+        let mut visited = vec![node(0, None, &[])];
+        visited.extend((1..=MAX_NODES).map(|place| node(place, Some("words"), &["showing"])));
+        visited.push((key.clone(), card, reach));
+        visited.push((inner.clone(), wrapper, reach));
+        visited.push((words.clone(), label, reach));
+        let (listed, _) = most_useful(visited);
+        let last: Vec<_> = listed[MAX_NODES - 3..].iter().map(|(key, _)| key).collect();
+        assert_eq!(last, [&key, &inner, &words]);
 
         // The choices of the drop-down being used outlast a page of links.
         let mut visited = vec![node(0, None, &[])];

@@ -20,9 +20,20 @@ function tell(what) {
 </label>
 <label>Fruit
   <select size="3" onchange="tell('fruit ' + this.value)">
-    <option>Apple<option>Banana<option>Cherry
+    <option>Apple<option>Banana<option disabled>Damson
   </select>
 </label>
+<p>Orders leave on Monday.</p>
+<!-- A menu that closes on its choice with what is around it, and a list that stays and drops its. -->
+<div role="group" aria-label="Wrapping" id="wrap">
+  <div role="menu">
+    <div role="menuitem" tabindex="-1" onclick="wrap.hidden = true; tell('wrap ' + this.textContent)">Ribbon</div>
+  </div>
+</div>
+<div role="listbox">
+  <div role="option" tabindex="-1" aria-selected="false" onclick="this.remove(); tell('without Voucher')">Voucher</div>
+  <div role="option" tabindex="-1" aria-selected="false">Receipt</div>
+</div>
 <!-- Tabs, a tree and rows the page draws itself. The tabs' list listens for
      them, and the others listen for themselves. -->
 <div role="tablist" onclick="choose(event.target)">

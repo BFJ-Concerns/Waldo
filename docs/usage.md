@@ -809,9 +809,9 @@ the `accessibility` route, then says depends on how far the action had got:
   and the application was asked to do nothing.
 - Where the request had been sent, or Waldo was reading its effect, it is
   `indeterminate` with `cancelled`. The application may still carry it out.
-- `set_text` and `select` look at the element until it shows the result. Where
-  Waldo first sees the Stop just after a look that did not show it, the receipt
-  is `indeterminate` with `verification_failed`.
+- `set_text` looks at the element until it shows the result. Where Waldo first
+  sees the Stop just after a look that did not show it, the receipt is
+  `indeterminate` with `verification_failed`.
 - `invoke` and `set_value` read nothing back, so a Stop that comes after the
   application's answer leaves them `executed`.
 - Text that replaces a selection is two requests, one to remove the selection and
@@ -881,13 +881,16 @@ and lists up to 256 of them, with up to 512 characters of a text. Those the
 application marks as showing are read before hidden ones, such as background
 tabs and closed menus, up to 1,024 of them, from the window inwards. Where more
 than 256 were read, Waldo fills the list in this order, where a usable element
-is one marked as taking the focus, a selection, a tick, text or unfolding:
+is one marked as taking the focus, a selection, a tick, text or unfolding, or one
+that lists an action that does what a click on it does:
 
 1. the window itself and the element that has the focus;
 2. the usable choices of a drop-down list that has the focus, shown or not;
 3. other usable elements that are showing;
-4. elements that are showing and have a name or text; and
-5. the rest.
+4. the first words that are showing within a usable element that takes a click
+   and has no words of its own, with the elements between the two;
+5. other elements that are showing and have a name or text; and
+6. the rest.
 
 In a window with more than 1,024 elements showing, a button deep inside it can
 be missing. Where an application publishes nothing, no elements are listed, and
@@ -966,9 +969,10 @@ and closed drop-down lists differ between browsers:
 
 `select` chooses an option, tab, tree item or row. It is `executed` once the
 option shows as chosen, or has left the screen with the menu it was in. It leaves
-an option that is already chosen as it is. Where neither is seen within a second
-it is `indeterminate`, as with a list a page draws itself without marking what is
-chosen.
+an option that is already chosen as it is, and refuses a disabled one with
+`unsupported_capability`, sending nothing. Where neither is seen within a
+second it is `indeterminate`, as with a list a page draws itself without marking
+what is chosen.
 
 In a browser or an Electron application, `select` does what a click on the
 element would, so a page that opens a row when it is clicked opens it. A row

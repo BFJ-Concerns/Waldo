@@ -18,7 +18,10 @@ pub use paste::{FocusedPaste, PasteReadback};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     ops::ControlFlow,
-    sync::{Mutex, MutexGuard},
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -53,6 +56,11 @@ const MAX_APPLICATIONS: usize = 128;
 /// How many top-level windows of the window's applications a snapshot reads.
 const MAX_TOP_LEVELS: usize = 64;
 const MAX_TEXT_CHARACTERS: usize = 512;
+/// How many elements a snapshot has asked for at a time, and how many of them
+/// at once. Reading one takes some twelve calls, each needing the answer of the
+/// one before, and most of the time goes in passing them back and forth.
+const READ_AHEAD: usize = 128;
+const READERS: usize = 8;
 /// How long a field set through `SetTextContents` has to show its text.
 const SET_TEXT_READBACK_DEADLINE: Duration = Duration::from_secs(1);
 const SET_TEXT_READBACK_POLL: Duration = Duration::from_millis(20);
@@ -654,6 +662,11 @@ trait AccessibilitySource {
     /// application has left the bus.
     fn application_process(&self, application: &ObjectKey) -> Result<Option<u32>, ProtocolError>;
     fn read(&self, key: &ObjectKey) -> Result<RawNode, ReadError>;
+    /// Reads each of `keys`, answering in their order with `None` for one
+    /// that has gone. Any other failure ends the reading.
+    fn read_each(&self, keys: &[ObjectKey]) -> Result<Vec<Option<RawNode>>, ProtocolError> {
+        keys.iter().map(|key| self.read(key).or_gone()).collect()
+    }
     /// What a search for the focused element needs of an object: whether it
     /// has focus, its identity where it does, and its children.
     fn read_focus(&self, key: &ObjectKey) -> Result<FocusNode, ReadError>;
@@ -691,6 +704,10 @@ impl AccessibilitySource for BusSource<'_> {
 
     fn read(&self, key: &ObjectKey) -> Result<RawNode, ReadError> {
         read_node(&self.bus, key)
+    }
+
+    fn read_each(&self, keys: &[ObjectKey]) -> Result<Vec<Option<RawNode>>, ProtocolError> {
+        read_nodes(&self.bus, keys)
     }
 
     fn read_focus(&self, key: &ObjectKey) -> Result<FocusNode, ReadError> {
@@ -879,6 +896,10 @@ fn read_tree(
         check()?;
         source.read(key).or_gone()
     };
+    let read_each = |keys: &[ObjectKey]| {
+        check()?;
+        source.read_each(keys)
+    };
     check()?;
     let lists_when_asked = source.ask_for_page(root)?;
     let deadline = Instant::now() + PAGE_DEADLINE;
@@ -896,7 +917,8 @@ fn read_tree(
         let left_out = walk(
             root.clone(),
             root_node.clone(),
-            read,
+            READ_AHEAD,
+            read_each,
             |node: &RawNode| (node.reach_of_children(), &node.children),
             |key, node, reach| {
                 visited.push((key, node, reach));
@@ -1141,9 +1163,10 @@ fn find_focus_until(
     let walked = walk(
         root.clone(),
         FocusNode::from(root_node),
-        |key| {
+        1,
+        |keys| {
             check()?;
-            let read = source.read_focus(key);
+            let read = source.read_focus(&keys[0]);
             // An application that did not answer is reported as such, not
             // as a search that ran out of time waiting for it.
             if let Err(ReadError::Unanswered(error)) = read {
@@ -1151,7 +1174,7 @@ fn find_focus_until(
                 return Err(error);
             }
             check()?;
-            read.or_gone()
+            Ok(vec![read.or_gone()?])
         },
         |node: &FocusNode| (node.reach_of_children, &node.children),
         |key, node, _| {
@@ -1526,10 +1549,32 @@ fn select_window_root(
             windows.push(other);
         }
     }
+    set_popups_aside(&mut candidates, windows.len());
     let nodes: Vec<_> = candidates.iter().map(|(_, node)| node).collect();
     let sole = nodes.len() == 1 && others.is_empty();
     let picked = pick_window_root(&nodes, &windows, sole);
     Ok(picked.map(|picked| candidates.swap_remove(picked)))
+}
+
+/// The roles that applications give a popup, such as a menu, which Niri does
+/// not list. GTK 3 calls its windows `frame`, `dialog` and the like, and its
+/// menus, drop-down lists and popups `window`.
+const POPUP_ROLES: [&str; 3] = ["window", "popup menu", "tool tip"];
+
+/// Takes what its application calls a popup out of `candidates`, where the
+/// rest that are showing are enough for the process to have one for each of
+/// the `windows` Niri lists. Where they are too few, one of those windows may
+/// be what is called a popup, as a GTK 3 splash screen can be, so all are left
+/// to be told apart by name and size.
+fn set_popups_aside(candidates: &mut Vec<(ObjectKey, RawNode)>, windows: usize) {
+    let is_popup = |node: &RawNode| POPUP_ROLES.contains(&node.role.as_str());
+    let shown = candidates
+        .iter()
+        .filter(|(_, node)| !is_popup(node) && node.is("showing"))
+        .count();
+    if shown >= windows {
+        candidates.retain(|(_, node)| !is_popup(node));
+    }
 }
 
 /// The index in `nodes` of the accessible window that is the first of
@@ -1549,8 +1594,8 @@ fn select_window_root(
 /// exactly. An application's extents are all larger than its windows or all
 /// smaller, so were any of those pairs wrong, some window would have none.
 ///
-/// An accessible window left over then is a popup, such as a menu, which
-/// Niri does not list, where it has no name and is not near the size of any
+/// An accessible window left over then is a popup that its application does not
+/// call one, as Qt's and Chromium's do not, where it has no name and is not near the size of any
 /// of those windows. One that is near may be that window with its shadow, and
 /// one that is named may be a window the application has hidden, so that the
 /// exact size is another's by chance: neither leaves the pairs certain.
@@ -1881,6 +1926,48 @@ pub fn require_known_state(name: &str) -> Result<(), ProtocolError> {
     }
 }
 
+/// Reads each of `keys`, [`READERS`] of them at once, as
+/// [`AccessibilitySource::read_each`] says.
+fn read_nodes(bus: &Bus<'_>, keys: &[ObjectKey]) -> Result<Vec<Option<RawNode>>, ProtocolError> {
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    // Reads the next element nobody has taken until none is left or a read
+    // has failed: an application that does not answer is waited for once.
+    let read = || {
+        let mut nodes = Vec::new();
+        while !failed.load(Ordering::Relaxed) {
+            let place = next.fetch_add(1, Ordering::Relaxed);
+            let Some(key) = keys.get(place) else { break };
+            match read_node(bus, key).or_gone() {
+                Ok(node) => nodes.push((place, node)),
+                Err(error) => {
+                    failed.store(true, Ordering::Relaxed);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(nodes)
+    };
+    let mut nodes = vec![None; keys.len()];
+    let read_by_each = thread::scope(|scope| {
+        let readers: Vec<_> = (0..READERS.min(keys.len()))
+            .map(|_| scope.spawn(read))
+            .collect();
+        readers
+            .into_iter()
+            .map(|reader| {
+                reader
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect::<Result<Vec<_>, _>>()
+    })?;
+    for (place, node) in read_by_each.into_iter().flatten() {
+        nodes[place] = node;
+    }
+    Ok(nodes)
+}
+
 fn read_node(bus: &Bus<'_>, key: &ObjectKey) -> Result<RawNode, ReadError> {
     let accessible = proxy(bus, key, ACCESSIBLE)?;
     let interfaces: InterfaceSet = required(
@@ -1925,19 +2012,20 @@ fn read_node(bus: &Bus<'_>, key: &ObjectKey) -> Result<RawNode, ReadError> {
         None
     };
     let text = if interfaces.contains(Interface::Text) {
-        optional(
-            &accessible,
-            proxy(bus, key, TEXT)?
-                .call::<_, _, String>("GetText", &(0_i32, MAX_TEXT_CHARACTERS as i32)),
-            "read accessibility text",
-        )?
+        read_text(bus, key)?
     } else {
         None
     }
     .and_then(non_empty)
     // Browsers put this character where an element holds another, so a text
-    // of nothing else says only what the element's children do.
-    .filter(|text| text.chars().any(|character| character != '\u{fffc}'))
+    // of nothing else but the spaces between them says only what the element's
+    // children do.
+    .filter(|text| {
+        !text.contains('\u{fffc}')
+            || text
+                .chars()
+                .any(|character| character != '\u{fffc}' && !character.is_whitespace())
+    })
     // Only the opening characters are asked for, but an application that
     // answers with more is cut to the same limit.
     .map(|text| text.chars().take(MAX_TEXT_CHARACTERS).collect());
@@ -1972,6 +2060,25 @@ fn read_node(bus: &Bus<'_>, key: &ObjectKey) -> Result<RawNode, ReadError> {
         children,
         focused,
     })
+}
+
+/// The opening characters of an object that offers `Text`.
+fn read_text(bus: &Bus<'_>, key: &ObjectKey) -> Result<Option<String>, ReadError> {
+    let element = proxy(bus, key, TEXT)?;
+    let up_to = |end: i32| {
+        optional(
+            &element,
+            element.call::<_, _, String>("GetText", &(0_i32, end)),
+            "read accessibility text",
+        )
+    };
+    let text = up_to(MAX_TEXT_CHARACTERS as i32)?;
+    // Firefox answers with nothing where it is asked for more than there is,
+    // so the whole of such a text is shorter than what was asked for.
+    if text.as_deref() == Some("") {
+        return up_to(-1);
+    }
+    Ok(text)
 }
 
 /// The extents of an object that offers `Component`, relative to its window;
@@ -3896,6 +4003,85 @@ mod tests {
             &[(None, 300.0, 150.0), palette],
             &[(Some("Hint"), 340.0, 170.0)],
             &[None, None],
+        );
+    }
+
+    #[test]
+    fn what_an_application_calls_a_popup_is_no_window_where_the_rest_account_for_them() {
+        // Each tree's role, name, size and whether it is showing.
+        type Tree<'a> = (&'a str, Option<&'a str>, f64, f64, bool);
+        let taken = |windows: &[Sized<'_>], trees: &[Tree<'_>]| -> Vec<Option<usize>> {
+            let listed: Vec<_> = windows
+                .iter()
+                .enumerate()
+                .map(|(id, (title, width, height))| {
+                    another(&id.to_string(), *title, rect(0.0, 0.0, *width, *height))
+                })
+                .collect();
+            listed
+                .iter()
+                .map(|window| {
+                    let others: Vec<_> = listed
+                        .iter()
+                        .filter(|other| other.id != window.id)
+                        .collect();
+                    let candidates = trees.iter().enumerate();
+                    let candidates =
+                        candidates.map(|(index, (role, name, width, height, showing))| {
+                            let mut tree = node(*name, Some(rect(0.0, 0.0, *width, *height)));
+                            tree.role = (*role).to_owned();
+                            tree.states =
+                                showing.then(|| "showing".to_owned()).into_iter().collect();
+                            (FakeDesktop::window_key(":1.1", index), tree)
+                        });
+                    super::select_window_root(candidates.collect(), window, &others, &|_| Ok(false))
+                        .unwrap()
+                        .ok()
+                        .map(|(key, _)| {
+                            (0..trees.len())
+                                .find(|index| key == FakeDesktop::window_key(":1.1", *index))
+                                .unwrap()
+                        })
+                })
+                .collect()
+        };
+        // GTK 3 tiled, with a header bar: no name, and a shadow in the size.
+        let window = (Some("editor"), 1920.0, 1080.0);
+        let frame = ("frame", None, 1968.0, 1128.0, true);
+        let menu = ("window", None, 1932.0, 86.0, true);
+        assert_eq!(taken(&[window], &[frame, menu]), [Some(0)]);
+        assert_eq!(taken(&[window], &[menu, frame]), [Some(1)]);
+        // A popup of just the window's size, or of its title, is not it.
+        for name in [None, Some("editor")] {
+            for role in ["window", "popup menu", "tool tip"] {
+                let popup = (role, name, 1920.0, 1080.0, true);
+                assert_eq!(taken(&[window], &[popup, frame]), [Some(1)]);
+            }
+        }
+        // What the application does not call a popup may be a window.
+        let unsaid = ("filler", None, 1932.0, 86.0, true);
+        assert_eq!(taken(&[window], &[frame, unsaid]), [None]);
+        // Beside a dialog the shadows leave the two in doubt, menu or none.
+        let dialog = (Some("Find"), 300.0, 150.0);
+        let its_tree = ("dialog", Some("Find"), 352.0, 202.0, true);
+        assert_eq!(
+            taken(&[window, dialog], &[frame, its_tree, menu]),
+            taken(&[window, dialog], &[frame, its_tree]),
+        );
+        assert_eq!(
+            taken(&[window, dialog], &[frame, its_tree, menu])[1],
+            Some(1)
+        );
+        // Niri lists a popup that GTK 3 opens with no window to belong to.
+        let splash = (None, 400.0, 300.0);
+        let its_tree = ("window", None, 400.0, 300.0, true);
+        assert_eq!(taken(&[splash], &[its_tree]), [Some(0)]);
+        let hidden = ("frame", None, 1920.0, 1080.0, false);
+        assert_eq!(taken(&[splash], &[hidden, its_tree]), [Some(1)]);
+        let named = ("frame", Some("editor"), 1968.0, 1128.0, true);
+        assert_eq!(
+            taken(&[window, splash], &[named, its_tree]),
+            [Some(0), Some(1)]
         );
     }
 
