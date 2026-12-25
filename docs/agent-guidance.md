@@ -69,6 +69,13 @@ agent needs it.
   before launching it again. On the live desktop the agent gives such an
   application a profile directory created for the task, so the launch does not
   land in the operator's running instance.
+- **Launching at the operator's own profile.** The agent does this only where
+  the task needs that profile. The command that opens the operator's browser is
+  such a launch. A browser already running on the profile takes it, from
+  `waldo launch` too, and opens a tab in front of the operator on the live
+  desktop. So the agent first finds out from the shell whether one is running
+  there, which needs no permission. If it is, or the agent cannot tell, it calls
+  `permission` with `{"needed":["live_desktop"]}` and launches only on a yes.
 - **The home of a launched program.** A program launched onto a private
   desktop has a `HOME` made for that desktop: empty when the desktop
   starts, and removed with everything in it when the desktop ends. The
@@ -176,44 +183,52 @@ needs to know this:
   question is put, the agent tells the operator in its conversation what it
   covers: the whole of their desktop with everything open there, or all their
   saved passwords and accounts.
-- **A yes that is already given.** A request that puts the work on the
-  operator's desktop has given permission for this once, and the agent records
-  it with `{"live_desktop":"once"}` before its first request there. The
-  operator is told that a yes for this once ends when they quit the app, and
-  it ends with the server. So where one the agent had earlier in the
-  conversation, a request it had recorded included, no longer stands, the
-  agent has the operator asked again and does not record it again itself. A
-  new request that puts work on the live desktop is a new yes; being told to
-  carry on, as in a resumed conversation, is not. A server that restarted
-  within the app costs one more question. A yes for good survives a restart,
-  so one that no longer stands has been taken back.
+- **A request is no yes to the desktop.** Nothing the operator asks the agent
+  to do is itself a yes to their live desktop, even where it plainly puts the
+  work there, and nor is a standing instruction. The agent has them asked.
+- **Reporting what the operator says.** The agent tells `permission` only what
+  the operator has said in the conversation about permission: that it may, where
+  it had to ask there, `{"live_desktop":"always"}` whenever they say always, or
+  that it may after all, after a no. Where the app can ask, it then asks them to
+  confirm, and that answer counts. Declining always leaves standing a `once`
+  they gave before. Where they take a yes back, as by telling the agent to stop,
+  it sends `ask`, which counts at once: until it does, the yes stands.
+- **A yes that is over.** A yes for this once ends with the server, usually when
+  the operator quits the app the agent runs in, and the agent calls that app by
+  its own name when it tells them so. A yes for good survives a restart, so one
+  that no longer stands has been taken back. Either way the agent has the
+  operator asked again and does not report the earlier yes. Being told to carry
+  on, as in a resumed conversation, does not renew it.
+- **A yes just given.** `asked_now` in a `permission` result, or
+  `permission_asked_now` in another tool's, is true where the operator was asked
+  during that call. The agent never tells them that such a yes was there already.
 - **When permission is refused.** `permission_needed` means that nothing was
-  looked at or done, and its message says which case it is. Where the operator
-  said no, or the question was closed unanswered, the agent leaves the live
-  desktop alone, says what it could not do, and does not ask again itself.
-  After an unanswered question it first checks that the operator's request had
-  not already given a yes which it never recorded, since any further request
-  there puts the question again. Where the app cannot put the question, the
-  agent asks in its conversation, for this once or always, leaving out
-  whatever the result of `permission` shows as `declined`, and records the
-  answer with `{"live_desktop":"once"}` or `{"live_desktop":"always"}`.
-  Whenever the operator says always in the conversation, the agent records
-  that, and where they take a yes back, as by telling it to stop, it records
-  `ask`: until it does, the yes stands.
+  looked at or done, and its message says which case it is. Where the answer
+  was no, or the question was closed unanswered, the agent leaves the live
+  desktop alone, does what it can without it, does not ask again itself, and
+  ends with a message that says what it could not do and why. Some apps answer
+  no by themselves with nobody there, so it says that the answer was no, not
+  that the operator refused. It may add that they can allow the desktop before
+  an unattended run with `waldo permission live-desktop always`. Where the app
+  cannot put the question, the agent asks in its conversation, for this once or
+  always, leaving out whatever the result of `permission` shows as `declined`,
+  and what it reports with `{"live_desktop":"once"}` or
+  `{"live_desktop":"always"}` is recorded as sent.
 - **Permission for passwords and accounts.** The agent also has permission
-  before it uses the operator's saved passwords or an account they are signed
-  in to, on a private desktop as on the live one: launching an application at
+  before it uses the operator's saved passwords, profiles or logins, on a
+  private desktop as on the live one: launching an application at
   the operator's own profile, letting a password manager fill in a login, or
   signing in as them. Waldo cannot tell when an agent does this and refuses
   nothing, so the agent calls `permission` with `{"needed":["accounts"]}` first
   and goes by the `outcome`. A task that needs the live desktop too names both,
-  so that one question covers them. A request that itself tells the agent to
-  use a password, profile or login has already given permission for what it
-  names, for this once. The agent goes ahead without asking and records
-  nothing, because a recorded `once` would cover every account until the
-  server ends. The same holds where the agent asks in its conversation: a yes
-  to one login is for that login and is not recorded, and `accounts` is
-  recorded only for a yes that was plainly to all of them. Waldo keeps no
+  so that one question covers them. A request that hands the agent the
+  operator's own browser, or names a password, profile or login, has already
+  given permission for that one, for this once. The agent goes ahead without
+  asking and reports nothing, because a `once` would cover every account until
+  the server ends. The same holds where the agent asks in its conversation: a
+  yes to one login is for that login and is not reported, and `accounts` is
+  reported only for a yes that was plainly to all of them. A browser, password,
+  profile or login that the request did not mention still needs a yes. Waldo keeps no
   yes for good for a single login. A task that merely turns out to need a
   login has not given it. A yes for the live desktop covers the windows
   already open on it, signed in or not. It does not cover a saved password or
@@ -535,7 +550,9 @@ the cause can pass. Where it stands says what ran:
   the batch ran: the agent observes before sending anything again. An Act sent
   again with the answer to a permission question that Waldo has already taken
   is refused `cancelled`: none of that copy ran, but an earlier copy may have,
-  so the agent goes by that copy's result or observes.
+  so the agent goes by that copy's result or observes. An Act that a Stop
+  withdrew while the operator was being asked is `cancelled` too. None of it
+  ran, and a yes that came after the Stop was not kept.
 - **A `failed` receipt** means that action was not carried out, and **an
   `indeterminate` one** that it may have been. The actions before it ran, and
   those after it are `not_executed`. MCP marks such a result as an error, and

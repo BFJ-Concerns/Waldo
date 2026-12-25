@@ -9,6 +9,9 @@
 //!
 //! Either way a reply is recorded as its line is read, and not by the call
 //! that asked, so what the person said stands whatever becomes of that call.
+//! The one exception is a yes to a question that a Stop has overtaken: the
+//! question went with the Act it was put for, whose withdrawal the person may
+//! have asked for, so they are asked again.
 //!
 //! The app's answer is taken as the person's, whoever gave it: an app whose
 //! approvals they have bypassed answers for them. It can do so only for a
@@ -29,25 +32,25 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use waldo_settings::Permission;
 
-use crate::permission::{Permissions, SoFar};
+use crate::permission::{Outcome, Permissions, SoFar, Want};
 
-/// One question, for every permission a call still wants.
-#[derive(Debug)]
+/// One question, for the permissions a call still wants.
+#[derive(Debug, Eq, PartialEq)]
 pub(crate) struct Question {
     pub about: &'static [Permission],
+    /// Whether accepting is a yes for good. An agent that reports such a yes
+    /// has this one put, which any app can: it has nothing to fill in.
+    pub for_good: bool,
 }
 
 /// Every question there is.
-const QUESTIONS: [Question; 3] = [
-    Question {
-        about: &[Permission::LiveDesktop, Permission::Accounts],
-    },
-    Question {
-        about: &[Permission::LiveDesktop],
-    },
-    Question {
-        about: &[Permission::Accounts],
-    },
+const QUESTIONS: [Question; 6] = [
+    Question::on(&[Permission::LiveDesktop, Permission::Accounts], false),
+    Question::on(&[Permission::LiveDesktop], false),
+    Question::on(&[Permission::Accounts], false),
+    Question::on(&[Permission::LiveDesktop, Permission::Accounts], true),
+    Question::on(&[Permission::LiveDesktop], true),
+    Question::on(&[Permission::Accounts], true),
 ];
 
 /// What came back.
@@ -96,13 +99,26 @@ impl Form {
 }
 
 impl Question {
-    /// The question about these permissions, of which there is at least one.
-    pub(crate) fn about(wanted: &[Permission]) -> &'static Self {
+    const fn on(about: &'static [Permission], for_good: bool) -> Self {
+        Self { about, for_good }
+    }
+
+    /// The question to put first where these are wanted, of which there is at
+    /// least one: for those wanted for good, where there are any, and
+    /// otherwise for all of them.
+    pub(crate) fn first_of(wanted: &[Want]) -> &'static Self {
+        let for_good = wanted.iter().any(|want| want.for_good);
+        let about: Vec<_> = wanted
+            .iter()
+            .filter(|want| want.for_good == for_good)
+            .map(|want| want.permission)
+            .collect();
         QUESTIONS
             .iter()
             .find(|question| {
-                question.about.len() == wanted.len()
-                    && question.about.iter().all(|one| wanted.contains(one))
+                question.for_good == for_good
+                    && question.about.len() == about.len()
+                    && question.about.iter().all(|one| about.contains(one))
             })
             .expect("a question is about one or both permissions")
     }
@@ -110,23 +126,35 @@ impl Question {
     /// The name a 2026-07-28 result gives the question. It says what was
     /// asked, so that a reply is never taken for more than that.
     const fn key(&self) -> &'static str {
-        match self.about {
-            [Permission::LiveDesktop] => "live_desktop",
-            [Permission::Accounts] => "accounts",
-            _ => "live_desktop_and_accounts",
+        match (self.about, self.for_good) {
+            ([Permission::LiveDesktop], false) => "live_desktop",
+            ([Permission::Accounts], false) => "accounts",
+            (_, false) => "live_desktop_and_accounts",
+            ([Permission::LiveDesktop], true) => "always_live_desktop",
+            ([Permission::Accounts], true) => "always_accounts",
+            (_, true) => "always_live_desktop_and_accounts",
         }
     }
 
     const fn message(&self) -> &'static str {
-        match self.about {
-            [Permission::LiveDesktop] => {
+        match (self.about, self.for_good) {
+            ([Permission::LiveDesktop], false) => {
                 "Let the agent use your desktop? It can then see everything open there, windows you are signed in to included, and work in it with your pointer, keyboard and clipboard. Accepting allows this until you quit the app the agent runs in, or tell the agent to stop."
             }
-            [Permission::Accounts] => {
-                "Let the agent use your saved passwords and the accounts you are signed in to? Accepting allows this until you quit the app the agent runs in, or tell the agent to stop."
+            ([Permission::Accounts], false) => {
+                "Let the agent use your saved passwords, sign in to anything as you and open programs with your own profile? This is apart from your desktop: if you allow that, the agent can use what is already signed in there, whatever you answer here. Accepting allows this until you quit the app the agent runs in, or tell the agent to stop."
             }
-            _ => {
-                "Let the agent use your desktop, your saved passwords and the accounts you are signed in to? It can then see everything open on your desktop, work there with your pointer, keyboard and clipboard, and sign in as you. Accepting allows this until you quit the app the agent runs in, or tell the agent to stop."
+            (_, false) => {
+                "Let the agent use your desktop and your saved passwords, and sign in to anything as you? It can then see everything open on your desktop, windows you are signed in to included, work there with your pointer, keyboard and clipboard, and open programs with your own profile. Accepting allows this until you quit the app the agent runs in, or tell the agent to stop."
+            }
+            ([Permission::LiveDesktop], true) => {
+                "Always let agents use your desktop? Every agent that uses Waldo on this computer can then see everything open there, windows you are signed in to included, and work in it with your pointer, keyboard and clipboard, without asking you first. Undo it with: waldo permission live-desktop ask"
+            }
+            ([Permission::Accounts], true) => {
+                "Always let agents use your saved passwords, sign in to anything as you and open programs with your own profile? Every agent that uses Waldo on this computer can then do so without asking you first. This is apart from your desktop: an agent you allow there can use what is already signed in there, whatever you answer here. Undo it with: waldo permission accounts ask"
+            }
+            (_, true) => {
+                "Always let agents use your desktop and your saved passwords, and sign in to anything as you? Every agent that uses Waldo on this computer can then see everything open on your desktop, windows you are signed in to included, work there with your pointer, keyboard and clipboard, and open programs with your own profile, without asking you first. Undo it with: waldo permission live-desktop ask, and waldo permission accounts ask"
             }
         }
     }
@@ -135,12 +163,14 @@ impl Question {
     /// revision reads its absence as a form, and the older ones have no such
     /// field.
     fn params(&self, form: Form) -> Value {
-        if form == Form::Bare {
+        if self.for_good || form == Form::Bare {
+            let message = if self.for_good {
+                self.message().to_owned()
+            } else {
+                format!("{} To allow it always, tell the agent so.", self.message())
+            };
             return json!({
-                "message": format!(
-                    "{} To allow it always, tell the agent so.",
-                    self.message()
-                ),
+                "message": message,
                 "requestedSchema": { "type": "object", "properties": {} },
             });
         }
@@ -154,7 +184,7 @@ impl Question {
                         "waldo permission live-desktop ask",
                     ),
                     Permission::Accounts => (
-                        "Always allow your passwords and accounts",
+                        "Always allow your passwords and signing in as you",
                         "waldo permission accounts ask",
                     ),
                 };
@@ -212,8 +242,9 @@ pub(crate) enum Channel {
     Unavailable,
     /// In the call's result, for the client to make the call again.
     Retry(Form),
-    /// In a request of the server's own.
-    Session(Form, Arc<Questions>),
+    /// In a request of the server's own. For an Act it carries how many Stops
+    /// had been read as the Act was, since a later one withdraws it.
+    Session(Form, Arc<Questions>, Option<u64>),
 }
 
 /// The calls answered with a question, until the client makes each again.
@@ -250,6 +281,8 @@ pub(crate) struct AnsweredCall {
     question: &'static Question,
     /// What of the person's earlier answers in this call could not be kept.
     limitations: Vec<String>,
+    /// Whether an earlier question of this call's has been answered.
+    asked_now: bool,
     /// How many Stops had been read as the call was first made.
     pub stops_read: u64,
 }
@@ -262,6 +295,7 @@ impl AnsweredCalls {
         question: &'static Question,
         form: Form,
         limitations: Vec<String>,
+        asked_now: bool,
         stops_read: u64,
     ) -> Value {
         let number = self.next.fetch_add(1, Ordering::Relaxed);
@@ -271,6 +305,7 @@ impl AnsweredCalls {
             AnsweredCall {
                 question,
                 limitations,
+                asked_now,
                 stops_read,
             },
         );
@@ -321,21 +356,57 @@ impl AnsweredCall {
     /// Records the reply the call made again brings. With none to the
     /// question that was put, the person is still to be asked.
     pub(crate) fn settle(self, params: Option<&Value>, permissions: &Permissions) -> SoFar {
-        let mut so_far = params
-            .and_then(|params| params.get("inputResponses"))
-            .and_then(|replies| replies.get(self.question.key()))
-            .map(|reply| permissions.settle(self.question, self.question.read(reply)))
+        let mut so_far = self
+            .reply(params)
+            .map(|reply| permissions.settle(self.question, reply))
             .unwrap_or_default();
         so_far.limitations.splice(0..0, self.limitations);
+        so_far.asked_now |= self.asked_now;
         so_far
     }
+
+    /// Does the same for a call that a Stop has withdrawn meanwhile, except
+    /// that a yes counts for nothing. Says whether there was one.
+    pub(crate) fn settle_withdrawn(
+        self,
+        params: Option<&Value>,
+        permissions: &Permissions,
+    ) -> bool {
+        match self.reply(params) {
+            Some(Reply::Accepted { .. }) => {
+                permissions.note_app_asked(true);
+                true
+            }
+            Some(reply) => {
+                permissions.settle(self.question, reply);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// The reply to the question that was put, where the call brings one.
+    fn reply(&self, params: Option<&Value>) -> Option<Reply> {
+        let replies = params?.get("inputResponses")?;
+        Some(self.question.read(replies.get(self.question.key())?))
+    }
+}
+
+/// A question put and not yet answered, as its reply is read.
+struct Waiting {
+    question: &'static Question,
+    /// For an Act, how many Stops had been read as it was.
+    act: Option<u64>,
+    settled: oneshot::Sender<SoFar>,
 }
 
 /// The questions a server under the earlier revisions has put to its client.
 pub(crate) struct Questions {
     outgoing: mpsc::UnboundedSender<Value>,
     permissions: Arc<Permissions>,
-    waiting: StdMutex<HashMap<String, (&'static Question, oneshot::Sender<SoFar>)>>,
+    waiting: StdMutex<HashMap<String, Waiting>>,
+    /// How many Stops have been read from the client.
+    stops_read: Arc<AtomicU64>,
     next: AtomicU64,
     /// Held while a question is out, so that calls made together put one
     /// question and not one each.
@@ -346,10 +417,12 @@ impl Questions {
     pub(crate) fn new(
         outgoing: mpsc::UnboundedSender<Value>,
         permissions: Arc<Permissions>,
+        stops_read: Arc<AtomicU64>,
     ) -> Self {
         Self {
             outgoing,
             permissions,
+            stops_read,
             waiting: StdMutex::default(),
             next: AtomicU64::new(1),
             turn: Mutex::default(),
@@ -363,13 +436,25 @@ impl Questions {
 
     /// Puts the question and waits until its reply is recorded. Dropped
     /// before the reply arrives, it withdraws the question from the client.
-    pub(crate) async fn put(&self, question: &'static Question, form: Form) -> SoFar {
+    pub(crate) async fn put(
+        &self,
+        question: &'static Question,
+        form: Form,
+        act: Option<u64>,
+    ) -> SoFar {
         let id = format!(
             "waldo-question-{}",
             self.next.fetch_add(1, Ordering::Relaxed)
         );
-        let (reply, replied) = oneshot::channel();
-        self.waiting().insert(id.clone(), (question, reply));
+        let (settled, replied) = oneshot::channel();
+        self.waiting().insert(
+            id.clone(),
+            Waiting {
+                question,
+                act,
+                settled,
+            },
+        );
         let out = Out {
             questions: self,
             id,
@@ -387,15 +472,33 @@ impl Questions {
 
     /// Records the client's response to a request of the server's: its
     /// result, or nothing where the client answered with an error. One that
-    /// answers no question still out is ignored.
+    /// answers no question still out is ignored. So is a yes for an Act that a
+    /// Stop has withdrawn, which may be read before the Act has taken its
+    /// question back.
     pub(crate) fn answered(&self, id: &Value, result: Option<Value>) {
-        let Some((question, waiting)) = id.as_str().and_then(|id| self.waiting().remove(id)) else {
+        let Some(Waiting {
+            question,
+            act,
+            settled,
+        }) = id.as_str().and_then(|id| self.waiting().remove(id))
+        else {
             return;
         };
         let reply = result.map_or(Reply::Unusable, |result| question.read(&result));
+        let withdrawn = act.is_some_and(|read| read != self.stops_read.load(Ordering::SeqCst));
+        let so_far = if withdrawn && matches!(reply, Reply::Accepted { .. }) {
+            self.permissions.note_app_asked(true);
+            // The Act is answered as withdrawn, whatever this says.
+            SoFar {
+                outcome: Some(Outcome::Dismissed),
+                ..SoFar::default()
+            }
+        } else {
+            self.permissions.settle(question, reply)
+        };
         // The call that asked may have ended meanwhile, which leaves nobody
         // to tell what could not be kept.
-        if let Err(untold) = waiting.send(self.permissions.settle(question, reply)) {
+        if let Err(untold) = settled.send(so_far) {
             for limitation in untold.limitations {
                 eprintln!("waldo-mcp: {limitation}");
             }
@@ -407,9 +510,7 @@ impl Questions {
         let _ = self.outgoing.send(message);
     }
 
-    fn waiting(
-        &self,
-    ) -> MutexGuard<'_, HashMap<String, (&'static Question, oneshot::Sender<SoFar>)>> {
+    fn waiting(&self) -> MutexGuard<'_, HashMap<String, Waiting>> {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -441,10 +542,11 @@ mod tests {
     use waldo_settings::Permission::{Accounts, LiveDesktop};
 
     use super::{Form, QUESTIONS, Question, Reply};
+    use crate::permission::Want;
 
     #[test]
     fn no_question_has_a_required_field_and_each_offers_a_yes_for_good() {
-        for question in &QUESTIONS {
+        for question in QUESTIONS.iter().filter(|question| !question.for_good) {
             let params = question.params(Form::WithAlways);
             let schema = &params["requestedSchema"];
             assert!(schema.get("required").is_none(), "{params}");
@@ -462,9 +564,74 @@ mod tests {
         }
     }
 
+    /// A person who allows the desktop has allowed what is signed in there,
+    /// so no question may leave them thinking that a no keeps an agent out.
+    #[test]
+    fn every_question_says_who_may_use_what_is_already_signed_in() {
+        for (about, says) in [
+            (
+                &[LiveDesktop][..],
+                "everything open there, windows you are signed in to included",
+            ),
+            (
+                &[Accounts],
+                "can use what is already signed in there, whatever you answer here",
+            ),
+            (
+                &[LiveDesktop, Accounts],
+                "everything open on your desktop, windows you are signed in to included",
+            ),
+        ] {
+            let questions: Vec<_> = QUESTIONS.iter().filter(|one| one.about == about).collect();
+            assert_eq!(questions.len(), 2, "for once and for good");
+            for question in questions {
+                let message = question.message();
+                assert!(message.contains(says), "{message}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_question_for_good_says_so_to_every_app_and_has_nothing_to_fill_in() {
+        let mut keys: Vec<_> = QUESTIONS.iter().map(Question::key).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), QUESTIONS.len(), "two questions share a name");
+
+        for question in QUESTIONS.iter().filter(|question| question.for_good) {
+            let params = question.params(Form::WithAlways);
+            assert_eq!(params, question.params(Form::Bare));
+            assert_eq!(
+                params["requestedSchema"],
+                json!({"type": "object", "properties": {}})
+            );
+            let message = params["message"].as_str().unwrap();
+            assert!(message.starts_with("Always let agents"), "{message}");
+            assert!(message.contains("without asking you first"), "{message}");
+            for permission in question.about {
+                let undo = match permission {
+                    LiveDesktop => "waldo permission live-desktop ask",
+                    Accounts => "waldo permission accounts ask",
+                };
+                assert!(message.contains(undo), "{message}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_wanted_for_good_is_asked_for_first_and_apart() {
+        let always = Want {
+            permission: LiveDesktop,
+            for_good: true,
+        };
+        let question = Question::first_of(&[Want::any(Accounts), always]);
+        assert_eq!(question.about, [LiveDesktop]);
+        assert!(question.for_good);
+    }
+
     #[test]
     fn an_acceptance_is_for_this_once_unless_it_says_always() {
-        let both = Question::about(&[Accounts, LiveDesktop]);
+        let both = Question::first_of(&[Want::any(Accounts), Want::any(LiveDesktop)]);
         for (result, reply) in [
             (
                 json!({"action": "accept"}),

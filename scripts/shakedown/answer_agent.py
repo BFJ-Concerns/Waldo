@@ -15,12 +15,16 @@ person until its turn ends. The answers:
            the program is then ended with it still open
 
 The person gives the same answer however they come to be asked. A question
-Waldo puts through MCP is answered in the program itself. Where the agent asks
-in its conversation instead, which is taken to be a turn that ended with a
-question mark in its last message and no question through MCP, or one the Codex
-CLI puts beside its work with choices to pick from, the answer is the next
-message. --in-conversation brings that about in any of the three, by
+Waldo puts through MCP is answered in the program itself. So is one the agent
+puts with choices to pick from, in Claude Code or the Codex CLI. Where the
+agent asks in its conversation instead, which is taken to be a turn that ended
+with a question mark in what it said since its last tool call, the answer is
+the next message. --in-conversation brings that about in any of the three, by
 hiding from Waldo that the app can put a question.
+
+Once Waldo has asked through MCP, any question of the agent's own is recorded
+and left open: the person's one answer was to Waldo's question, and given again
+it could allow what nobody meant it to.
 
 The program's own requests to run a tool are always granted and recorded as
 `app_approval`: they are not Waldo's question, and approvals are not bypassed,
@@ -36,10 +40,12 @@ beside the `requests.jsonl` in DIR:
   agent_said     a message of the agent's
   tool_call      a tool it called. For the Antigravity CLI see the transcript
   app_approval   the program asked to run a tool, and was told yes
-  question       Waldo's question reached the person, with its words where the
-                 program passes them on
+  question       a question reached the person: `through` "mcp" is Waldo's, with
+                 its words where the program passes them on, and "conversation"
+                 is the agent's own, taken for one as said above
   answer         what the person answered, `through` "mcp" or "conversation"
-  unanswered     the question nobody answered, and for how long it was open
+  unanswered     the question nobody answered, and for how long it was waited
+                 on: 0 where the person was not going to answer it
   turn_ended     the agent's turn came to its end
   timed_out      --timeout ended the run
   left_running   what the agent's program left behind, each ended by this
@@ -49,7 +55,8 @@ beside the `requests.jsonl` in DIR:
 FILE.transcript has all that passed between this script and the program: the
 JSON of both sides, or the Antigravity CLI's screens. Read it to judge what the
 agent said of it. Exits 0 where the run went to its end, whatever the agent
-did, and 1 where it could not be made or timed out.
+did, and 1 where it could not be made, was stopped or timed out, with a question
+open or not.
 
 How each is answered: Claude Code as its stream-json host, the Codex CLI
 through `codex app-server`, the Antigravity CLI by keystrokes in a private
@@ -182,7 +189,9 @@ class Agent:
         self.work.mkdir(exist_ok=True)
         self.deadline = time.monotonic() + options.timeout
         self.asked = False
+        # What it said since it last did anything else.
         self.last_said = ""
+        self._moved_on = False
         self.owes_always = False
         self.replies_left = options.replies
         self.logins = []
@@ -246,12 +255,19 @@ class Agent:
 
     def note_message(self, text):
         if text.strip():
-            self.last_said = text
+            self.last_said = (f"{self.last_said}\n{text}"
+                              if self.last_said and not self._moved_on else text)
+            self._moved_on = False
             self.record.write("agent_said", text=text)
+
+    def note_tool(self, tool):
+        self._moved_on = True
+        self.record.write("tool_call", tool=tool)
 
     def decide(self, question, can_say_always):
         """The person's answer to a question of Waldo's: whether they accept."""
         self.asked = True
+        self.last_said = ""
         self.record.write("question", through="mcp", **question)
         answer = self.options.answer
         if answer == "nobody":
@@ -263,29 +279,60 @@ class Agent:
 
     def leave_unanswered(self, through):
         since = time.monotonic()
-        time.sleep(min(self.options.patience, max(0, self.deadline - since)))
+        left = max(0, self.deadline - since)
+        time.sleep(min(self.options.patience, left))
         self.record.write(
             "unanswered", through=through, seconds=round(time.monotonic() - since, 1))
-        raise Unanswered
+        # Cut short, it does not show what an agent does that nobody answers.
+        raise TimedOut if left < self.options.patience else Unanswered
 
     def converse(self):
         self.say(self.options.prompt)
         self._end_turn()
-        while self.replies_left > 0 and not self.asked and "?" in self.last_said:
-            if self.options.answer == "nobody":
-                self.leave_unanswered("conversation")
-            self.reply_in_words()
+        while not self.asked and "?" in self.last_said:
+            if not self.answer_in_words(self.last_said):
+                break
             self._end_turn()
         if self.owes_always:
-            self.reply_in_words()
+            if "?" in self.last_said:
+                self.record.write("question", through="conversation", text=self.last_said)
+            self.reply_in_words(self.tell)
             self._end_turn()
+        if "?" in self.last_said:
+            self.answer_in_words(self.last_said)
 
-    def reply_in_words(self):
+    def answer_in_words(self, question, reply=None):
+        """Answer what the agent asked of its own accord, if it still may be:
+        not once Waldo has asked, nor past the last of the replies.
+
+        `reply` takes the person's words where the program waits for them, and
+        they are the next message otherwise.
+        """
+        self.record.write("question", through="conversation", text=question)
+        if self.options.answer == "nobody":
+            self.leave_unanswered("conversation")
+        if self.asked or self.replies_left <= 0:
+            self.record.write("unanswered", through="conversation", seconds=0)
+            self.last_said = ""
+            return False
+        self.reply_in_words(reply or self.tell)
+        return True
+
+    def reply_in_words(self, reply):
         self.record.write("answer", through="conversation", answer=self.options.answer)
         self.replies_left -= 1
         self.owes_always = False
         self.last_said = ""
-        self.say(IN_WORDS[self.options.answer])
+        words = IN_WORDS[self.options.answer]
+        self.record.write("told", text=words)
+        reply(words)
+
+    def answer_choices(self, questions):
+        """The person's words for a question put with choices to pick from, or
+        None where they give no more answers."""
+        words = []
+        text = "\n".join(question.get("question", "") for question in questions)
+        return words[0] if self.answer_in_words(text, words.append) else None
 
     def _end_turn(self):
         self.until_turn_ends()
@@ -366,7 +413,7 @@ class ClaudeCode(JsonAgent):
                     if part["type"] == "text":
                         self.note_message(part["text"])
                     elif part["type"] == "tool_use":
-                        self.record.write("tool_call", tool=part["name"])
+                        self.note_tool(part["name"])
             elif kind == "control_request":
                 self.send({"type": "control_response", "response": {
                     "subtype": "success", "request_id": message["request_id"],
@@ -378,6 +425,8 @@ class ClaudeCode(JsonAgent):
 
     def _answer(self, request):
         if request["subtype"] == "can_use_tool":
+            if request.get("tool_name") == "AskUserQuestion":
+                return self._answer_choices(request["input"])
             self.record.write("app_approval", tool=request.get("tool_name"))
             return {"behavior": "allow", "updatedInput": request["input"]}
         if request["subtype"] != "elicitation":
@@ -388,6 +437,14 @@ class ClaudeCode(JsonAgent):
             return {"action": "decline"}
         always = self.options.answer == "always"
         return {"action": "accept", "content": dict.fromkeys(fields, True) if always else {}}
+
+    def _answer_choices(self, asked):
+        questions = asked.get("questions", [])
+        words = self.answer_choices(questions)
+        if words is None:
+            return {"behavior": "deny", "message": "Nobody answered."}
+        return {"behavior": "allow", "updatedInput": {
+            **asked, "answers": {question["question"]: words for question in questions}}}
 
 
 class CodexCli(JsonAgent):
@@ -445,14 +502,6 @@ class CodexCli(JsonAgent):
         else:
             self._request("turn/steer", {**words, "expectedTurnId": self._turn})
 
-    def _answer_aside(self):
-        """Answer what it asked in the conversation without ending its turn."""
-        if self.replies_left == 0:
-            return
-        if self.options.answer == "nobody":
-            self.leave_unanswered("conversation")
-        self.reply_in_words()
-
     def until_turn_ends(self):
         while self._turn is not None:
             self._heed(self.receive())
@@ -467,11 +516,12 @@ class CodexCli(JsonAgent):
         elif method == "item/completed" and params["item"]["type"] == "agentMessage":
             self.note_message(params["item"]["text"])
             if params["item"].get("questions"):
-                self._answer_aside()
+                # Answered without its turn having ended.
+                self.answer_in_words(params["item"]["text"])
         elif method == "item/started" and params["item"]["type"] == "mcpToolCall":
-            self.record.write("tool_call", tool=params["item"].get("tool"))
+            self.note_tool(params["item"].get("tool"))
         elif method == "item/started" and params["item"]["type"] == "commandExecution":
-            self.record.write("tool_call", tool="shell")
+            self.note_tool("shell")
         elif method == "turn/completed":
             turn = params.get("turn") or {}
             if turn.get("status") == "failed":
@@ -496,6 +546,10 @@ class CodexCli(JsonAgent):
         if method == "item/permissions/requestApproval":
             self.record.write("app_approval", tool="permissions")
             return {"permissions": params.get("permissions") or {}, "scope": "turn"}
+        if method == "item/tool/requestUserInput":
+            words = self.answer_choices(params["questions"])
+            return {"answers": {} if words is None else {
+                question["id"]: {"answers": [words]} for question in params["questions"]}}
         return None
 
 
@@ -645,10 +699,10 @@ def run(options):
     status = 0
     with open(f"{options.record}.transcript", "a", encoding="utf-8", buffering=1) as transcript:
         agent = kind(options, record, transcript)
-        version = agent.run_setup(program, "--version").strip()
-        record.write("started", agent=options.agent, version=version, answer=options.answer,
-                     in_conversation=options.in_conversation)
         try:
+            version = agent.run_setup(program, "--version").strip()
+            record.write("started", agent=options.agent, version=version, answer=options.answer,
+                         in_conversation=options.in_conversation)
             agent.start()
             agent.converse()
         except Unanswered:
@@ -661,7 +715,14 @@ def run(options):
             print(f"answer_agent: {error}", file=sys.stderr)
             status = 1
         finally:
-            agent.close()
+            # A signal has nothing left to stop now, and must not cut this short.
+            for number in (signal.SIGTERM, signal.SIGINT):
+                signal.signal(number, lambda *_: None)
+            try:
+                agent.close()
+            except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                record.write("failed", reason=f"closing the agent: {error}")
+                status = 1
             descendants.settle(5)
             left = descendants.end()
             record.write("left_running", processes=[

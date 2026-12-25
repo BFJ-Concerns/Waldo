@@ -20,7 +20,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         settings.socket_path()?,
         ImagePresentation::from_settings(&settings)?,
     )
-    .with_standing_permissions(StandingPermissions::from_environment());
+    .with_standing_permissions(StandingPermissions::load()?);
     server.run(tokio::io::stdin(), tokio::io::stdout()).await?;
     Ok(())
 }

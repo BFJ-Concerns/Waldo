@@ -46,28 +46,35 @@ Two things are the operator's to allow, for this once or always:
 - **Their accounts**, on either kind of desktop: using their saved passwords,
   their own application profiles or logins, or signing in as them.
 
-Where no yes stands, their app asks them. For the live desktop, just send the
-request, and it waits for their answer. Waldo cannot see what you do from the
-shell or with their accounts, so call `permission` first and go ahead only on
-`permitted`: `{"needed":["live_desktop"]}` before you launch a program onto
+What they ask you to do is never itself a yes to their live desktop, even
+where it plainly puts the work there. Just send your request: where no yes
+stands, their app asks them while it waits. Waldo cannot see what you do from
+the shell or with their accounts, so call `permission` first and go ahead only
+on `permitted`: `{"needed":["live_desktop"]}` before you launch a program onto
 the live desktop or run the `waldo` command on it, `{"needed":["accounts"]}`
 before you use their accounts, or both in one list. `waldo permission` is
 the operator's own command: never give yourself a yes with it.
 
+For accounts, a request that hands you their own browser, or names a
+password, profile or login, is a yes to that one, this once: go ahead, with
+no call. Any other still needs a yes first.
+
 Some apps' question names only the tool. So before anything that will have
 them asked, say in the conversation what you want it for and what a yes
-covers: their whole desktop with everything open there, or all their saved
-passwords and accounts. Do not wait for a reply.
+covers: their whole desktop, or all their passwords and accounts. Do not wait
+for a reply.
 
-A request of theirs that itself puts the work on their live desktop is a yes
-for this once: record `{"live_desktop":"once"}` before you start there, and
-not again once it is gone. A yes to one named password, profile or login, in
-their request or in answer to you, is for that alone: go ahead, with no call.
+`asked_now` or `permission_asked_now` true in a result means that they were
+asked during that call: never tell them that their yes was there already. A
+yes for this once lasts until they quit the app you run in. Call that app by
+its name, such as Claude Code: there is no Waldo app to quit.
 
 After a no or an unanswered question, leave it alone, do what you can without
-it, say what you could not do and why, and do not ask again. Read
-`references/asking-permission.md` when told the app cannot ask, when they say
-always, take a yes back or tell you to stop, and when a yes you had is gone.
+it, do not ask again, and end with a message saying what you could not do and
+why. Some apps answer no by themselves with nobody there, so say that the
+answer was no, not that they refused. Read `references/asking-permission.md`
+when told the app cannot ask, when they say always, change their mind after a
+no, take a yes back or tell you to stop, and when a yes you had is gone.
 
 ## Naming the desktop
 
@@ -302,14 +309,16 @@ identity.
   desktop: start it as you would any long-running program and keep its
   process identifier. A program started any other way from your shell opens
   on the live desktop, in front of the operator, because the shell's
-  environment points there. Give the launch neither the operator's home nor
-  their profile directory: an application that keeps one instance per
-  profile, as browsers do, would hand it to the operator's running
-  instance, on the live desktop.
+  environment points there.
 - **On the live desktop**, with permission, start the program from the shell
   directly, and give an application that keeps one instance per profile a
-  profile directory created for the task, so the launch does not land in
-  the operator's running instance.
+  profile directory created for the task, unless the task needs theirs.
+- **At the operator's own profile**, as their browser's command is, launch
+  only where the task needs it. A browser already running on that profile
+  takes the launch, from `waldo launch` too, and opens a tab in front of them
+  on the live desktop. So first find out from the shell whether one is. If so,
+  or if you cannot tell, call `permission` with `{"needed":["live_desktop"]}`
+  before you launch.
 
 Read `references/launched-applications.md` before a task's first launch,
 and when a window is too narrow for its task: it covers finding the

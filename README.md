@@ -63,10 +63,29 @@ With none of the three on `PATH`, the installer checks Waldo's own server
 instead and sends nothing to anyone. On a machine that cannot run private
 desktops, no agent is tried, and the installer says so.
 
-To upgrade, pull the new changes, run `./install-local` again and start a new
-session in your agent. [Installing Waldo](docs/installation.md) describes each
-step, what to do when one fails, and rehearsal installs into a disposable
-directory.
+[Installing Waldo](docs/installation.md) describes each step, what to do when
+one fails, and rehearsal installs into a disposable directory.
+
+### Upgrading and removing Waldo
+
+`waldo --version` says which Waldo you have.
+
+To upgrade, pull the new changes and run `./install-local` again. It finds the
+Waldo you have, wherever you put it, and keeps the settings you installed it
+with. Then quit each app you use an agent in and open it again. A new session
+is not always enough, because many apps keep Waldo's server running from one
+session to the next.
+
+To remove Waldo, run this in the same checkout:
+
+```sh
+./uninstall-local
+```
+
+It takes Waldo out of each agent the installer put it in, stops the service,
+deletes the programs, and tells you what it left. Your settings and the
+permissions you gave for good stay.
+[Removing Waldo](docs/installation.md#removing-waldo) has the details.
 
 ### Connecting another agent
 
@@ -110,10 +129,11 @@ tools.
 
 Some work can only be done on your own desktop, such as finishing a document
 you have open there. The agent asks you before it looks at your desktop or
-does anything on it, unless your request already put the work there. It also
-asks before it uses your saved passwords or the accounts you are signed in to.
-A yes lasts until you quit the app the agent runs in or tell the agent to
-stop, or you can allow it for good.
+does anything on it, even where your request put the work there. A yes
+covers everything open there, including windows where you are signed in to an
+account. The agent asks separately before it uses a saved password or signs in
+to anything else as you. A yes lasts until you quit the app the agent runs in
+or tell the agent to stop, or you can allow it for good.
 [Giving an agent permission](docs/permission.md) says what each answer covers
 and how to take it back.
 
@@ -166,8 +186,9 @@ installer's.
 - The pictures, on-screen text and clipboard contents Waldo gives the agent go
   to the service that runs its model. Waldo hides nothing in them: anything
   visible in what the agent looks at can be sent.
-- Permission keeps an agent that follows its instructions off your desktop and
-  out of your accounts until you say yes. It is not a defence against an agent
+- Permission keeps an agent that follows its instructions off your desktop
+  until you say yes, and from signing in as you or using your passwords until
+  you say yes to that. It is not a defence against an agent
   that sets out to get round it.
 - A private desktop is not a sandbox. Programs there can read and change the
   same files as the agent that started them.
@@ -226,10 +247,10 @@ covers trying Waldo against GTK, Qt, Electron and X11 applications.
 
 ## Reporting problems
 
-Report bugs and other problems on the
-[issue tracker](https://github.com/BFJ-Concerns/Waldo/issues). Include what
-you or the agent attempted, what Waldo returned, and the output of
-`waldo --desktop live query`. That output includes your workspace names, so
+Report bugs and other problems on the [issue
+tracker](https://github.com/BFJ-Concerns/Waldo/issues). Include what you or
+the agent attempted, what Waldo returned, and the output of `waldo --version`
+and `waldo --desktop live query`. The second includes your workspace names, so
 review it and redact anything private before posting.
 
 ## Licence
