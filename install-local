@@ -1912,6 +1912,7 @@ export WALDO_SOURCE_REVISION
 for package in waldo-service waldo-cli waldo-mcp; do
     cargo "${cargo_install[@]}" --path "$repo_root/crates/$package"
 done
+printf 'Built Waldo. Starting its service.\n'
 
 failure_stage="controller service installation"
 if [[ "$install_mode" == redirected ]]; then
@@ -2004,6 +2005,12 @@ for agent in "${supported_agents[@]}"; do
         continue
     fi
     failure_stage="${agent_names[$agent]} plugin installation and proof"
+    if [[ -n "$proof_desktop_id" ]]; then
+        printf 'Adding Waldo to %s and having it take one picture of an empty private desktop. This can take a few minutes.\n' \
+            "${agent_names[$agent]}"
+    else
+        printf 'Adding Waldo to %s.\n' "${agent_names[$agent]}"
+    fi
     if "${agent}_registration_and_proof"; then
         agent_records="$(jq --arg agent "$agent" --arg version "$agent_version" \
             --argjson proof "$agent_summary" --argjson detail "$agent_detail" \
@@ -2024,6 +2031,7 @@ fi
 
 if ((${#present_agents[@]} == 0)); then
     failure_stage="proof of the MCP server"
+    printf "Checking that Waldo's MCP server works. This can take a minute.\n"
     if ! prove_server "$proof_desktop_id"; then
         failure_reason="$server_diagnostic"
         printf "Waldo's MCP server did not pass its check: %s\n" "$server_diagnostic" >&2

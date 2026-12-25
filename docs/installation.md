@@ -60,6 +60,9 @@ proofs, naming it in both requests. The installer requires the transcript to
 show exactly one Observe call with an image of that desktop, no Act or Stop
 call, and the completion marker `MCP_IMAGE_PROOF_OK`.
 
+The installer says which agent it has turned to before each turn, since the turn
+can take a few minutes and prints little or nothing.
+
 If an agent's proof is still running after five minutes, the installer
 terminates the turn, allowing up to five seconds for it to shut down.
 The installer names the agent that timed out and continues with the

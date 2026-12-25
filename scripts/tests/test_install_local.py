@@ -824,7 +824,9 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("No agent has tried it yet", result.stdout)
         self.assertIn("Xvfb is not on PATH", result.stdout)
+        self.assertIn("\nAdding Waldo to Codex CLI.\n", result.stdout)
         self.assertNotIn("proved", result.stdout)
+        self.assertNotIn("having it take", result.stdout)
         installation = profile["installation"]
         self.assertTrue(installation["available"])
         self.assertFalse(installation["plugin_loaded"] or installation["mcp_image_delivery"])
@@ -930,6 +932,7 @@ class InstallerTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 130, result.stderr)
                 self.assertIn("interrupted during Claude Code plugin installation and proof. Nothing needs correcting",
                               result.stderr)
+                self.assertIn("\nAdding Waldo to Claude Code and having it take one picture", result.stdout)
                 for untrue in ("not ended cleanly", "failed", "Correct what"):
                     self.assertNotIn(untrue, result.stderr)
                 diagnostic = profile["installation"]["diagnostic"]
@@ -973,6 +976,7 @@ class InstallerTests(unittest.TestCase):
         result, profile, install_root = self.rehearsal_entry(agents=())
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls(), ["waldo start", "mcp query", "mcp observe", "waldo end"])
+        self.assertIn("\nChecking that Waldo's MCP server works.", result.stdout)
         self.assertIn("returned a picture of a private desktop", result.stdout)
         self.assertIn("No agent has tried it yet", result.stdout)
         # The rehearsal's controller has gone, so there is nothing to connect to.
