@@ -10,6 +10,12 @@ field on an action.
 
 ## Pointer
 
+`pointer_move_relative` and `pointer_button` act from where the pointer is,
+as `scroll` does, and Waldo takes that only from a pointer action earlier in
+the same batch. No observation or earlier Act supplies it, and without it
+the batch is refused. So in every batch that uses one of them, first put an
+absolute movement to a point over the target.
+
 - relative movement is
   `{"type":"pointer_move_relative","delta":{"x":40,"y":-10}}`;
 - holding a button is a pair of
@@ -116,7 +122,10 @@ position.
   the guard leaving the new contents in place. One guard exists per
   driving session: a second `clipboard_preserve` while one is active is
   refused, and a batch that preserved without restoring or keeping
-  leaves the guard for the next batch to restore or keep. A guard still
+  leaves the guard for the next batch to restore or keep. A number other
+  than your guard's is refused with `invalid_request`, and the message gives
+  the right one; `not_lease_owner` means that the guard on this desktop is
+  another driving session's. A guard still
   held when the lease ends, as at a Stop, is restored then: Waldo puts its
   snapshot back over whatever the clipboard holds, without checking whose
   it is, so contents another program put there since are replaced. Send

@@ -611,16 +611,6 @@ fn resolve_capture_source(
                     }),
                 ));
             }
-            if !window.focused {
-                return Err(ProtocolError {
-                    code: ErrorCode::FocusChanged,
-                    message: format!(
-                        "Niri window {} is not foreground; focus it before direct window observation",
-                        window_id.0
-                    ),
-                    retryable: true,
-                });
-            }
             let output_id = window.output_id.clone().ok_or_else(|| {
                 target_error(format!(
                     "Niri has not assigned window {} to an output",
@@ -629,9 +619,19 @@ fn resolve_capture_source(
             })?;
             if !snapshot.shows(window, &output_id) {
                 return Err(target_error(format!(
-                    "Niri window {} is not visible on an active workspace",
+                    "Niri window {} is on a workspace that its output does not show, so there is no picture of it, and observing it again gives none. A window action that focuses it shows its workspace; then observe it",
                     window_id.0
                 )));
+            }
+            if !window.focused {
+                return Err(ProtocolError {
+                    code: ErrorCode::FocusChanged,
+                    message: format!(
+                        "Niri window {} is not foreground; focus it before direct window observation, or observe its output instead",
+                        window_id.0
+                    ),
+                    retryable: true,
+                });
             }
             let bounds = window.logical_bounds.ok_or_else(|| {
                 ProtocolError::unsupported_capability(format!(
@@ -990,16 +990,28 @@ mod tests {
             waldo_protocol::CaptureRoute::VisibleWindowCrop
         );
 
-        snapshot.windows[0].focused = false;
-        assert!(
+        let refusal = |snapshot: &NiriSnapshot| {
             resolve_capture_source(
                 &SourceSelector::Window {
                     window_id: WindowId("10".into()),
                 },
-                &snapshot,
+                snapshot,
             )
-            .is_err()
+            .unwrap_err()
+        };
+        snapshot.windows[0].focused = false;
+        assert_eq!(
+            refusal(&snapshot).code,
+            waldo_protocol::ErrorCode::FocusChanged
         );
+
+        // A window on a hidden workspace has no focus either, and being told
+        // only of the focus would leave out why there is no picture of it.
+        snapshot.workspaces[0].active = false;
+        let hidden = refusal(&snapshot);
+        assert_eq!(hidden.code, waldo_protocol::ErrorCode::TargetLost);
+        assert!(hidden.message.contains("workspace"), "{}", hidden.message);
+        snapshot.workspaces[0].active = true;
 
         snapshot.windows[0].focused = true;
         snapshot.windows[0].logical_bounds = None;

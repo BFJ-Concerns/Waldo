@@ -45,6 +45,8 @@ pub struct Field {
     pub focused: bool,
     /// Whether the window is the active one.
     pub active: bool,
+    /// The toolkit the application says it is built with.
+    pub toolkit: &'static str,
     /// Whether the field offers `EditableText`.
     pub editable_text: bool,
     pub password: bool,
@@ -102,6 +104,7 @@ impl ScriptedBus {
                 selection,
                 focused: true,
                 active: true,
+                toolkit: "Scripted",
                 editable_text: true,
                 password: false,
             }),
@@ -343,6 +346,9 @@ async fn reply(
         ("Accessible", "Name") => {
             let name = if path == WINDOW { TITLE } else { "" };
             connection.reply(&header, &Value::from(name)).await
+        }
+        ("Application", "ToolkitName") => {
+            connection.reply(&header, &Value::from(field.toolkit)).await
         }
         ("Accessible", "AccessibleId") => connection.reply(&header, &Value::from("")).await,
         ("Component", "GetExtents") => {

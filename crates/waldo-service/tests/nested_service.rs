@@ -1308,9 +1308,8 @@ async fn text_entry_finds_the_focus_input_gave_without_observing_it() {
         })
     };
 
-    // The text action looks for the focus as it runs, which can be before
-    // the application has handled the key that moves it. So each text here
-    // waits for the element the key leads to, as an agent is told to.
+    // Text goes to an element that takes none, as the key sink is, only
+    // where the batch waited for that element to have the focus.
     let handle = |what: &str, is_it: fn(&AccessibilityNode) -> bool| {
         let found = ready.accessibility.iter().find(|node| is_it(node));
         let node = found.unwrap_or_else(|| panic!("no {what} in {:?}", ready.accessibility));
@@ -1331,8 +1330,9 @@ async fn text_entry_finds_the_focus_input_gave_without_observing_it() {
         },
         timeout_ms: MAX_ACTION_DURATION_MS,
     };
-    // A caret or a selection has no such wait, so the text that depends on
-    // one goes in the next batch, once the application has recorded it.
+    // Text that is to go by the accessibility route is the first action of
+    // its batch, sent once the application has recorded the caret or the
+    // selection that the keys before it made.
     let selected = async |start: usize, end: usize| {
         eventually("the caret or selection the keys gave field B", || {
             (recorded()["b_selection"] == serde_json::json!([start, end])).then_some(())
@@ -1343,7 +1343,6 @@ async fn text_entry_finds_the_focus_input_gave_without_observing_it() {
     // Tab moves focus to field B, which no observation has seen focused,
     // and the text lands there and nowhere else.
     let mut actions = press("Tab").to_vec();
-    actions.push(wait_for_focus(&field_b));
     actions.push(Action::Text {
         text: "Waldo 42!".into(),
         route: waldo_protocol::TextRoutePreference::Automatic,
@@ -1351,10 +1350,10 @@ async fn text_entry_finds_the_focus_input_gave_without_observing_it() {
     actions.extend(press("Return"));
     let entered = act(&mut client, &ready, actions).await;
     assert_eq!(
-        entered.receipts[3].route,
-        Some(waldo_protocol::ActionRoute::Accessibility),
+        entered.receipts[2].route,
+        Some(waldo_protocol::ActionRoute::VirtualKeyboard),
         "{:?}",
-        entered.receipts[3]
+        entered.receipts[2]
     );
     let after = eventually("field B activated", || {
         let after = recorded();
@@ -1542,10 +1541,13 @@ async fn long_text_goes_in_whole_and_its_receipt_says_so() {
 
     // Field A has the focus as the window opens. GTK takes many seconds over
     // each key in an entry of thousands of characters, so the paste that
-    // moves the caret first comes while the field is shorter.
+    // moves the caret first comes while the field is shorter. Its text is
+    // already selected then, so Home gives ctrl+a something to change, which
+    // text behind it waits to see.
     let steps = [
         (
             vec![
+                chord(&["Home"]),
                 chord(&["ctrl", "a"]),
                 enter(&pasted, waldo_protocol::TextRoutePreference::ClipboardPaste),
             ],
@@ -1673,6 +1675,7 @@ async fn typing_stops_where_its_window_loses_the_focus() {
             }
         };
         // The key sink, two Tabs on, takes keys in faster than a field does.
+        // It is no text field, so text goes there in an Act of its own.
         let tab = Action::KeyChord {
             keys: vec!["Tab".into()],
         };
@@ -1680,10 +1683,12 @@ async fn typing_stops_where_its_window_loses_the_focus() {
             text: text.clone(),
             route: waldo_protocol::TextRoutePreference::VirtualKeyboard,
         };
-        let typing = vec![tab.clone(), tab, long_text];
-        let (result, typed_in) = tokio::join!(send_act(&mut client, &frame, typing), person);
+        let result = send_act(&mut client, &frame, vec![tab.clone(), tab]).await;
+        assert_executed(&result, 2);
+        let typing = send_act(&mut client, &frame, vec![long_text]);
+        let (result, typed_in) = tokio::join!(typing, person);
 
-        let receipt = &result.receipts[2];
+        let receipt = &result.receipts[0];
         assert_eq!(
             receipt.status,
             ReceiptStatus::Indeterminate,
@@ -1854,6 +1859,177 @@ fn launch_gtk(ambient: &PrivateDesktop, fixture: &str, arguments: &[&OsStr]) -> 
     }
     command.envs(environment.set).env("GTK_A11Y", "atspi");
     Process(command.spawn().unwrap())
+}
+
+/// The login form that handles each key and button late, and in order,
+/// answering questions about its elements at once meanwhile. It is alone on a
+/// desktop, as an agent first sees it: the empty name field has the focus. The daemon and the application go before
+/// the desktop they are on, and that before its directory.
+struct SlowForm {
+    client: ControllerClient,
+    ready: Observation,
+    record: PathBuf,
+    _app: Process,
+    _daemon: Process,
+    _ambient: PrivateDesktop,
+    _root: TestDirectory,
+}
+
+impl SlowForm {
+    async fn open(test: &str, delay: Duration) -> Self {
+        let root = TestDirectory::new(test);
+        let ambient =
+            PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+        let socket = root.0.join("controller.sock");
+        let daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
+        let mut client = connect_daemon(&socket, test).await;
+        let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
+        let record = root.0.join("slow-form.json");
+        let delay = delay.as_millis().to_string();
+        let mut app = launch_gtk(
+            &ambient,
+            "slow_form.py",
+            &[record.as_os_str(), OsStr::new(&delay)],
+        );
+        let probe = test_probe(&root, "Waldo slow form");
+        wait_for_window(&mut client, &desktop, &probe, &mut app).await;
+        let deadline = Instant::now() + FIXTURE_DEADLINE;
+        let ready = loop {
+            let frame = observe(&mut client, &desktop).await;
+            if frame.focus.element.is_some() {
+                break frame;
+            }
+            assert!(Instant::now() < deadline, "the form never had focus");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        };
+        Self {
+            client,
+            ready,
+            record,
+            _app: app,
+            _daemon: daemon,
+            _ambient: ambient,
+            _root: root,
+        }
+    }
+
+    /// Checks that the last of `actions`, a text, was refused, that the form
+    /// was sent the `events` events of the actions before it and no more, and
+    /// that no field holds anything once it handled the first of those.
+    async fn refuses_the_last(mut self, actions: Vec<Action>, events: u64, codes: &[ErrorCode]) {
+        let last = actions.len() - 1;
+        let result = send_act(&mut self.client, &self.ready, actions).await;
+        let receipt = &result.receipts[last];
+        assert_eq!(receipt.status, ReceiptStatus::Failed, "{result:?}");
+        let error = receipt.error.as_ref().unwrap();
+        assert!(codes.contains(&error.code), "{error:?}");
+        let after = eventually("the form to handle its input", || {
+            let recorded = recorded_fields(&self.record);
+            (recorded["handled"].as_u64() >= Some(2)).then_some(recorded)
+        })
+        .await;
+        assert_eq!(after["arrived"], events, "{after}");
+        for field in ["name", "password", "note"] {
+            assert_eq!(after[field], "", "{after}");
+        }
+    }
+}
+
+fn typed(text: &str, route: waldo_protocol::TextRoutePreference) -> Action {
+    Action::Text {
+        text: text.into(),
+        route,
+    }
+}
+
+fn pressed(keys: &[&str]) -> Action {
+    Action::KeyChord {
+        keys: keys.iter().map(|key| (*key).to_owned()).collect(),
+    }
+}
+
+/// A click in the slow form, whose window fills its output, this far down it.
+fn clicked(y: f64) -> Action {
+    Action::PointerClick {
+        position: LogicalPoint { x: 300.0, y },
+        button: PointerButton::Primary,
+        count: 1,
+    }
+}
+
+const NAME_FIELD: f64 = 65.0;
+const OPEN_BUTTON: f64 = 185.0;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
+async fn a_login_filled_in_by_one_act_reaches_its_fields_however_late_they_take_the_focus() {
+    let mut form = SlowForm::open("wdlogin", Duration::from_millis(100)).await;
+    let automatic = waldo_protocol::TextRoutePreference::Automatic;
+    let actions = vec![
+        clicked(NAME_FIELD),
+        typed("alice", automatic),
+        pressed(&["Tab"]),
+        typed("secret", automatic),
+        pressed(&["Return"]),
+    ];
+    act(&mut form.client, &form.ready, actions).await;
+    let after = eventually("the form submitted", || {
+        let recorded = recorded_fields(&form.record);
+        (recorded["submitted"] == 1).then_some(recorded)
+    })
+    .await;
+    assert_eq!(after["name"], "alice", "{after}");
+    assert_eq!(after["password"], "secret", "{after}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
+async fn text_sent_after_a_late_tab_never_enters_the_field_being_left() {
+    use waldo_protocol::TextRoutePreference::{Accessibility, ClipboardPaste, VirtualKeyboard};
+    let delay = Duration::from_millis(300);
+    for (route, taken) in [
+        (
+            VirtualKeyboard,
+            waldo_protocol::ActionRoute::VirtualKeyboard,
+        ),
+        (ClipboardPaste, waldo_protocol::ActionRoute::ClipboardPaste),
+    ] {
+        let mut form = SlowForm::open("wdtab", delay).await;
+        let actions = vec![pressed(&["Tab"]), typed("secret", route)];
+        // A password field gives no text to confirm a paste by.
+        let result = send_act(&mut form.client, &form.ready, actions).await;
+        assert_ne!(result.receipts[1].status, ReceiptStatus::Failed);
+        assert_eq!(result.receipts[1].route, Some(taken));
+        let after = eventually("the password entered", || {
+            let recorded = recorded_fields(&form.record);
+            (recorded["password"] == "secret").then_some(recorded)
+        })
+        .await;
+        assert_eq!(after["name"], "", "{after}");
+    }
+    // This route would reach the application ahead of the Tab.
+    let form = SlowForm::open("wdtab", delay).await;
+    let actions = vec![pressed(&["Tab"]), typed("secret", Accessibility)];
+    form.refuses_the_last(actions, 2, &[ErrorCode::UnsupportedCapability])
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
+async fn text_is_refused_while_the_input_before_it_may_yet_open_a_window() {
+    use waldo_protocol::TextRoutePreference::{Automatic, ClipboardPaste, VirtualKeyboard};
+    // The window opens while the text waits, or long after it was refused.
+    let soon = (Duration::from_millis(300), ErrorCode::FocusChanged);
+    let late = (Duration::from_secs(4), ErrorCode::WaitFailed);
+    for (input, events, route, (delay, code)) in [
+        (clicked(OPEN_BUTTON), 2, Automatic, soon),
+        (pressed(&["ctrl", "n"]), 4, VirtualKeyboard, late),
+        (pressed(&["ctrl", "n"]), 4, ClipboardPaste, soon),
+    ] {
+        let form = SlowForm::open("wdopen", delay).await;
+        form.refuses_the_last(vec![input, typed("note", route)], events, &[code])
+            .await;
+    }
 }
 
 /// What the fields of the window opened with `record` hold.
@@ -3433,6 +3609,65 @@ async fn a_list_takes_a_choice_and_a_drop_down_that_would_only_highlight_it_refu
     assert_eq!(titles, [Some("Waldo choices: Banana, Small")]);
 }
 
+/// A Chromium browser with a profile of its own in `root`.
+fn chromium(root: &TestDirectory) -> Command {
+    let mut browser = Command::new(installed(&[
+        "google-chrome-stable",
+        "google-chrome",
+        "chromium",
+        "chromium-browser",
+        "brave",
+        "brave-browser",
+    ]));
+    browser
+        .args(["--no-first-run", "--no-default-browser-check"])
+        .arg(format!(
+            "--user-data-dir={}",
+            root.0.join("profile").display()
+        ));
+    browser
+}
+
+/// Firefox with a profile of its own in `root`.
+fn firefox(root: &TestDirectory) -> Command {
+    let profile = root.0.join("profile");
+    fs::create_dir(&profile).unwrap();
+    let mut browser = Command::new(installed(&["firefox"]));
+    browser
+        .args(["--no-remote", "--profile"])
+        .arg(&profile)
+        .env("MOZ_ENABLE_WAYLAND", "1");
+    browser
+}
+
+/// Opens the page `fixture` in `browser` on `ambient`, its address ending in
+/// `query`.
+fn open_page(
+    ambient: &PrivateDesktop,
+    mut browser: Command,
+    fixture: &str,
+    query: &str,
+) -> Process {
+    let environment = ambient.launch_environment();
+    for name in environment.unset {
+        browser.env_remove(name);
+    }
+    browser
+        .arg(page_address(fixture, query))
+        .envs(environment.set)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    Process(browser.spawn().unwrap())
+}
+
+fn page_address(fixture: &str, query: &str) -> String {
+    let page = Path::new("tests/fixtures")
+        .join(fixture)
+        .canonicalize()
+        .unwrap();
+    format!("file://{}{query}", page.display())
+}
+
 /// A browser showing `order.html` beside a window that has focus, and what
 /// the page was told.
 struct OrderPage {
@@ -3449,24 +3684,9 @@ impl OrderPage {
         root: &TestDirectory,
         ambient: &PrivateDesktop,
         mut client: ControllerClient,
-        mut browser: Command,
+        browser: Command,
     ) -> (Self, [Process; 2]) {
-        let environment = ambient.launch_environment();
-        for name in environment.unset {
-            browser.env_remove(name);
-        }
-        let page = Path::new("tests/fixtures/order.html")
-            .canonicalize()
-            .unwrap();
-        let browser = Process(
-            browser
-                .arg(format!("file://{}", page.display()))
-                .envs(environment.set)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap(),
-        );
+        let browser = open_page(ambient, browser, "order.html", "");
         let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
         let deadline = Instant::now() + FIXTURE_DEADLINE;
         let window = loop {
@@ -3592,20 +3812,7 @@ async fn a_chromium_page_is_read_and_worked_beside_the_focused_window() {
     let socket = root.0.join("controller.sock");
     let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
     let client = connect_daemon(&socket, "chromium-page").await;
-    let mut browser = Command::new(installed(&[
-        "google-chrome-stable",
-        "google-chrome",
-        "chromium",
-        "chromium-browser",
-        "brave",
-        "brave-browser",
-    ]));
-    browser
-        .args(["--no-first-run", "--no-default-browser-check"])
-        .arg(format!(
-            "--user-data-dir={}",
-            root.0.join("profile").display()
-        ));
+    let browser = chromium(&root);
     let (mut page, _windows) = OrderPage::open(&root, &ambient, client, browser).await;
 
     let select = || waldo_protocol::AccessibilityOperation::Select {};
@@ -3640,13 +3847,7 @@ async fn a_firefox_page_is_read_and_worked_beside_the_focused_window() {
     let socket = root.0.join("controller.sock");
     let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
     let client = connect_daemon(&socket, "firefox-page").await;
-    let profile = root.0.join("profile");
-    fs::create_dir(&profile).unwrap();
-    let mut browser = Command::new(installed(&["firefox"]));
-    browser
-        .args(["--no-remote", "--profile"])
-        .arg(&profile)
-        .env("MOZ_ENABLE_WAYLAND", "1");
+    let browser = firefox(&root);
     let (mut page, _windows) = OrderPage::open(&root, &ambient, client, browser).await;
 
     let select = || waldo_protocol::AccessibilityOperation::Select {};
@@ -3661,4 +3862,231 @@ async fn a_firefox_page_is_read_and_worked_beside_the_focused_window() {
     )
     .await;
     choose_what_the_page_draws(&mut page, "placed, fruit Banana, name Ada").await;
+}
+
+/// Fills in the login page `browser` opens, and works its address bar, each
+/// in one Act: first on a page as quick as it comes, with nothing read of its
+/// elements yet, and then on one whose script is busy with every key.
+async fn a_login_page_is_filled_in(name: &str, browser: fn(&TestDirectory) -> Command) {
+    use waldo_protocol::TextRoutePreference::Automatic;
+    let mut page = LoginPage::open(name, browser, "").await;
+
+    // The window fills the output, and the page nearly all of the window.
+    let screen = page.desktop.outputs[0].logical_bounds;
+    let click = |down: f64| Action::PointerClick {
+        position: LogicalPoint {
+            x: screen.width / 2.0,
+            y: screen.height * down,
+        },
+        button: PointerButton::Primary,
+        count: 1,
+    };
+    let (name_field, password_field) = (0.35, 0.75);
+    let text = |text: &str| typed(text, Automatic);
+    let slow = page_address("login.html", "?slow=150&arrived");
+    let acts = [
+        (
+            vec![
+                click(name_field),
+                text("alice"),
+                pressed(&["Tab"]),
+                text("secret"),
+                pressed(&["Return"]),
+            ],
+            "Waldo login: alice secret.",
+        ),
+        // The page goes on showing the focus in its password field while the
+        // address bar has the keyboard.
+        (
+            vec![pressed(&["ctrl", "l"]), text(&slow), pressed(&["Return"])],
+            "Waldo login: arrived",
+        ),
+        // The page may show nothing of the name before it was given all of it.
+        (
+            vec![
+                click(name_field),
+                text("someone@example.org"),
+                pressed(&["Tab"]),
+                text("hidden"),
+                pressed(&["Return"]),
+            ],
+            "Waldo login: someone@example.org hidden.",
+        ),
+        // The password field has the focus, so the click shows nothing.
+        (
+            vec![
+                click(password_field),
+                pressed(&["ctrl", "a"]),
+                text("changed"),
+                pressed(&["shift", "Tab"]),
+                text("carol"),
+                pressed(&["Return"]),
+            ],
+            "Waldo login: carol changed.",
+        ),
+    ];
+    for (actions, title) in acts {
+        page.act(actions).await;
+        page.titled(title).await;
+    }
+}
+
+/// Works the browser that `browser` starts from its first Act, with the
+/// focus already in a field of the page and later already in the address bar.
+async fn a_browser_is_worked_from_its_first_act(
+    name: &str,
+    browser: fn(&TestDirectory) -> Command,
+) {
+    use waldo_protocol::TextRoutePreference::Automatic;
+    let text = |text: &str| typed(text, Automatic);
+    let mut page = LoginPage::open(name, browser, "?focused").await;
+
+    // The key does nothing, and the page is listed only once Waldo has asked.
+    let first = page.send(vec![pressed(&["F8"]), text("stray")]).await;
+    assert_eq!(first.receipts[0].status, ReceiptStatus::Executed);
+    let refused = &first.receipts[1];
+    assert_eq!(refused.status, ReceiptStatus::Failed, "{refused:?}");
+    let code = refused.error.as_ref().map(|error| error.code);
+    assert_eq!(code, Some(ErrorCode::WaitFailed), "{refused:?}");
+
+    // What a refusal asks for next: the text as the first action. No route but
+    // the clipboard's and the keyboard's takes these letters.
+    page.act(vec![text("Zoë"), pressed(&["Return"])]).await;
+    page.titled("Waldo login: Zoë .").await;
+    // Where the keyboard has no such letter the text is pasted, which only a
+    // field that gives its text can confirm, so the password goes without.
+    page.act(vec![
+        pressed(&["Tab"]),
+        text("secret"),
+        pressed(&["shift", "Tab"]),
+        text("Çelik"),
+        pressed(&["Return"]),
+    ])
+    .await;
+    page.titled("Waldo login: Çelik secret.").await;
+
+    // A new tab opens with the focus in its address bar, which the second of
+    // these finds empty, and the third holding the address just entered.
+    let arrived = page_address("login.html", "?arrived");
+    page.act(vec![pressed(&["ctrl", "t"])]).await;
+    page.act(vec![
+        pressed(&["ctrl", "l"]),
+        text(&arrived),
+        pressed(&["Return"]),
+    ])
+    .await;
+    page.titled("Waldo login: arrived").await;
+    page.act(vec![pressed(&["ctrl", "l"])]).await;
+    // The address bar would complete one that begins an address it was given.
+    let login = page_address("login.html", "?slow=1");
+    page.act(vec![
+        pressed(&["ctrl", "l"]),
+        text(&login),
+        pressed(&["Return"]),
+    ])
+    .await;
+    page.titled("Waldo login").await;
+}
+
+/// `login.html` open in a browser, alone on a private desktop.
+struct LoginPage {
+    client: ControllerClient,
+    desktop: QueryResult,
+    _browser: Process,
+    _daemon: Process,
+    _ambient: PrivateDesktop,
+    _root: TestDirectory,
+}
+
+impl LoginPage {
+    async fn open(name: &str, browser: fn(&TestDirectory) -> Command, query_part: &str) -> Self {
+        let root = TestDirectory::new(name);
+        let ambient =
+            PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+        let socket = root.0.join("controller.sock");
+        let daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
+        let mut client = connect_daemon(&socket, name).await;
+        let browser = open_page(&ambient, browser(&root), "login.html", query_part);
+        page_titled(&mut client, "Waldo login").await;
+        let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
+        Self {
+            client,
+            desktop,
+            _browser: browser,
+            _daemon: daemon,
+            _ambient: ambient,
+            _root: root,
+        }
+    }
+
+    /// Sends `actions` in one Act, with no element of the window observed.
+    async fn send(&mut self, actions: Vec<Action>) -> ActResult {
+        let mut look = observe_output(&self.desktop, None);
+        if let ClientMessage::Observe { request, .. } = &mut look {
+            request.include_accessibility = false;
+        }
+        let reply = request_patiently(&mut self.client, look).await;
+        let ServerMessage::Observed { observation, .. } = reply else {
+            panic!("Observe failed: {reply:?}");
+        };
+        send_act(&mut self.client, &observation, actions).await
+    }
+
+    async fn act(&mut self, actions: Vec<Action>) {
+        let action_count = actions.len();
+        let result = self.send(actions).await;
+        assert_executed(&result, action_count);
+    }
+
+    async fn titled(&mut self, title: &str) {
+        page_titled(&mut self.client, title).await;
+    }
+}
+
+/// Waits for a browser to show the page titled `title`, whose window's title
+/// puts the browser's own name after it.
+async fn page_titled(client: &mut ControllerClient, title: &str) {
+    let deadline = Instant::now() + FIXTURE_DEADLINE;
+    loop {
+        let current = query(client, Some(DesktopSelector::Live {})).await;
+        let shown = current.windows.iter().any(|window| {
+            let window = window.title.as_deref().unwrap_or_default();
+            window
+                .strip_prefix(title)
+                .is_some_and(|rest| rest.starts_with([' ', '-', '—']))
+        });
+        if shown {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "awaiting {title:?}: {:?}",
+            current.windows
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Niri, Xvfb, AT-SPI, a Chromium browser and a systemd user manager"]
+async fn a_login_page_in_chromium_and_its_address_bar_are_each_filled_in_by_one_act() {
+    a_login_page_is_filled_in("wdchromelogin", chromium).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Niri, Xvfb, AT-SPI, Firefox and a systemd user manager"]
+async fn a_login_page_in_firefox_and_its_address_bar_are_each_filled_in_by_one_act() {
+    a_login_page_is_filled_in("wdfoxlogin", firefox).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Niri, Xvfb, AT-SPI, a Chromium browser and a systemd user manager"]
+async fn a_chromium_window_is_worked_from_its_first_act() {
+    a_browser_is_worked_from_its_first_act("wdchromefirst", chromium).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Niri, Xvfb, AT-SPI, Firefox and a systemd user manager"]
+async fn a_firefox_window_is_worked_from_its_first_act() {
+    a_browser_is_worked_from_its_first_act("wdfoxfirst", firefox).await;
 }

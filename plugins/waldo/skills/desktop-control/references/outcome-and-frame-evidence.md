@@ -76,8 +76,8 @@ is longer, and always long enough for two more captures after the first
 change, so the change can be seen to hold still however slow capturing
 is. `frames_compared` is how many frames it compared so.
 It does this after a batch that ran to its end and after one that stopped
-at a `wait` whose timeout passed, and not after one that any other action
-stopped (*A batch that an action stopped*).
+with `wait_failed`, and not after one that stopped with any other code
+(*A batch that an action stopped*).
 
 - `settled`: the application's pixels changed and then held still.
 - `changing`: they were still changing when Waldo stopped sampling, so the
@@ -125,9 +125,9 @@ What `unchanged` tells you depends on what was compared:
 
 - **`frames_compared` is 0.** This is the count after a batch holding no
   action that can change the screen, only waits, clipboard actions and
-  captures, for which Waldo takes one frame; after a batch that an action
-  other than a timed-out `wait` stopped, for which it also takes one, or
-  none where a Stop cut the batch short; and
+  captures, for which Waldo takes one frame; after a batch that stopped
+  with any code but `wait_failed`, for which it also takes one, or none
+  where a Stop cut the batch short; and
   in a result whose first capture failed, so that it carries no
   observation. A capture that fails later also leaves the result with
   no observation, but keeps the count and the `frame_state` of the frames
@@ -155,12 +155,13 @@ What `unchanged` tells you depends on what was compared:
 ## A batch that an action stopped
 
 A batch stops at the first action whose receipt is `failed` or
-`indeterminate`. What Waldo does next depends on that action.
+`indeterminate`. What Waldo does next depends on that receipt's code.
 
-- **A `wait` whose timeout passed**, which is `failed` with `wait_failed`.
-  The actions before it were sent, so Waldo watches the screen as it does
-  after a batch that ran to its end, and the frame state reports on them.
-- **Any other action.** Waldo does not watch the screen. It takes one frame
+- **`wait_failed`**, from a `wait` whose timeout passed or from text refused
+  because the input before it was not seen to be handled. The actions before
+  it were sent, so Waldo watches the screen as it does after a batch that ran
+  to its end, and the frame state reports on them.
+- **Any other code.** Waldo does not watch the screen. It takes one frame
   at once and returns it with the receipts, so `frames_compared` is 0,
   `frame_state` is `unchanged` and `settle_deadline_reached` is false
   whatever the screen was doing. Where that frame cannot be taken, the

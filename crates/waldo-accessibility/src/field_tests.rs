@@ -146,6 +146,19 @@ fn focus_that_leaves_while_the_selection_is_read_refuses_the_text() {
 }
 
 #[test]
+fn a_chromium_window_that_does_not_say_it_is_active_takes_a_paste_where_its_field_has_the_focus() {
+    let bus = ScriptedBus::start("before", (6, 6), |_, _| Answer::AsUsual);
+    bus.change(|field| (field.active, field.toolkit) = (false, crate::CHROMIUM));
+    let (backend, field) = focused_field(&bus);
+    assert_eq!(block_on(backend.focused_element_held(&field)), Some(true));
+    let Ok(PasteReadback::Expected(_)) = block_on(backend.prepare_paste(&field, "XY")) else {
+        panic!("the field has the focus");
+    };
+    bus.change(|field| field.focused = false);
+    assert_eq!(block_on(backend.focused_element_held(&field)), Some(false));
+}
+
+#[test]
 fn focus_that_cannot_be_read_refuses_the_text_and_the_paste() {
     // The field's place is read, and then not whether it has focus.
     for never in [false, true] {

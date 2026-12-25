@@ -53,6 +53,20 @@ pub trait ActionExecutor: Send + Sync {
         self.execute(action, cancellation)
     }
 
+    /// Enters text, `action`, that follows input the batch sent earlier, in
+    /// `window` as `execute_with_focus` does. The text is sent as keyboard
+    /// input itself, so that the application comes to it after that input
+    /// and it goes wherever that input moved the focus. The default forwards
+    /// to `execute_with_focus`.
+    fn execute_behind_input(
+        &self,
+        action: &Action,
+        window: Option<&WindowId>,
+        cancellation: &ExecutionToken,
+    ) -> Result<ActionExecution, ActionExecutionFailure> {
+        self.execute_with_focus(action, window, cancellation)
+    }
+
     /// Executes an accessibility action on an element of one of `windows`,
     /// those the cited observation grounds it in, and refuses an element of
     /// any other. The executor calls `window_held` with the element's window
@@ -217,7 +231,9 @@ pub fn execute_batch(
                     index,
                     status,
                     route,
-                    predicate_result: (error.code == ErrorCode::WaitFailed).then_some(false),
+                    predicate_result: (matches!(action, Action::Wait { .. })
+                        && error.code == ErrorCode::WaitFailed)
+                        .then_some(false),
                     error: Some(error),
                     output: None,
                 });
@@ -290,7 +306,7 @@ impl GroundingFailure {
                 "cross-output drag is unsupported and was refused before pointer movement or button press"
             }
             Self::MissingCursorGrounding => {
-                "the action requires a cursor position, but the cited observation and preceding executed actions provide none"
+                "this action acts where the pointer is, and nothing earlier in its batch puts the pointer anywhere: neither an observation nor an Act's result says where it is. Put a pointer_move_absolute before it in the same batch, to a point in the cited observation's picture"
             }
             Self::TargetOutsideObservation => {
                 "a pointer position the action requires lies outside the pixels in the cited observation"

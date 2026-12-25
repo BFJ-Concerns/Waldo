@@ -39,9 +39,10 @@ request is right.
   the message says what. Sent again unchanged it is refused again. Three
   cases that the shape of a batch brings on: a pointer action after a
   `wait`; a pointer position outside the pixels the cited observation
-  shows; and a scroll, a button press or a relative movement where nothing
-  places the pointer, neither the cited observation nor a pointer action
-  earlier in the batch. Put an absolute pointer movement before it.
+  shows; and a scroll, a button press or a relative movement with no pointer
+  action earlier in its batch to place the pointer, which neither an
+  observation nor an earlier Act does. Put an absolute pointer movement
+  before it.
 - `permission_needed`: the request is about the operator's live desktop,
   and no yes of theirs for it stands. Nothing was looked at or done. The
   message says why: the answer to Waldo's question was no, the question was
@@ -63,7 +64,10 @@ request is right.
   a window, workspace or output the batch names has gone. On an
   accessibility action `target_lost` means that the window named in
   `accessibility_window` has closed or left the workspace the output shows,
-  and nothing was sent. Observe again and plan the batch from that
+  and nothing was sent. From an Observe of a single window, `focus_changed`
+  and `target_lost` say why it cannot be shown, and
+  `references/observation-sources.md` says what to do under *A single
+  window*. After an Act, observe again and plan the batch from that
   observation, with coordinates taken from it. Where the focus moved and the
   batch does nothing but act on elements, by any operation but `focus`, name
   their window in `accessibility_window` as you observe, instead of focusing
@@ -116,8 +120,11 @@ request is right.
   so does the desktop ending, which a `completion_error` with the code
   `unknown_desktop` then says. *A batch
   cut short while it ran* says what its receipts then show.
-- `wait_failed`: `references/long-gestures-and-waits.md` says what it
-  means and how the wait is repeated.
+- `wait_failed`: from a `wait`, `references/long-gestures-and-waits.md` says
+  what it means and how the wait is repeated. From a text action, the window
+  did not show that it had handled the input before the text, and none of
+  the text was entered: `references/text-entry.md` says what to do under
+  *Text after other input in its batch*.
 - `verification_failed` in a receipt: Waldo asked something of the
   application through accessibility and did not then see it done. Mostly
   the application had accepted the request, as with an element given focus
@@ -131,7 +138,9 @@ request is right.
   predicates were false, which `references/outcome-and-frame-evidence.md`
   covers.
 - `backend_failure`: something Waldo drives the desktop through failed.
-  `retryable` says whether the same request can succeed if sent again.
+  `retryable` says whether what failed can succeed if sent again. Where any
+  action of an Act ran or may have run, do not send the whole Act again,
+  which would repeat it: observe, and send only what is still to do.
 
 For any other code the message says what happened.
 
@@ -215,10 +224,12 @@ anything reached the application:
 - **In an `indeterminate` receipt of an accessibility action.** The
   request to act was sent, and no answer to it, or to a read after it,
   came back. An application that answers again may still carry it out.
-- **In the receipt of a text action.** `automatic` and `clipboard_paste`
-  look for the focused field through accessibility, and the search ends
-  at the first call that goes unanswered. `automatic` then types with the
-  virtual keyboard, its receipt naming that route, and `executed` means
+- **In the receipt of a text action.** Text after other input in its batch
+  is refused by every route, having entered nothing, since nothing shows
+  where that input led. With no input before it, `automatic` and
+  `clipboard_paste` look for the field through accessibility, and the
+  search ends at the first call that goes unanswered. `automatic` then
+  types with the virtual keyboard, its receipt naming that route, and `executed` means
   the keys were sent. Where the keyboard refuses before it sends anything,
   as for a character the layout cannot type, `automatic` pastes instead,
   except after the three codes `references/text-entry.md` names under
@@ -227,7 +238,7 @@ anything reached the application:
   `accessibility` route, named in the action, is `failed` with
   `unsupported_capability`, having entered nothing.
 
-Pointer, keyboard and window actions do not use the accessibility bus, so
+Pointer, keyboard and window actions do not depend on the accessibility bus, so
 Waldo still sends them, and an `executed` receipt still shows no more than
 that. An application that is not answering may not be handling input
 either, and may handle everything it was sent once it answers again. So

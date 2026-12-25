@@ -125,7 +125,7 @@ exact fields of each.
 | `pointer_click` | Clicks at a position, once or several times |
 | `pointer_drag` | Drags from one position to another, moving steadily |
 | `pointer_path` | Sends the pointer to each of a list of points in turn |
-| `scroll` | Scrolls where the pointer is |
+| `scroll` | Scrolls where the pointer is, which a pointer action earlier in the same batch has to have set |
 | `key` | Presses one key, which stays held until released, or releases it |
 | `key_chord` | Presses several keys together and releases them |
 | `text` | Enters text in the field that has focus ([Text entry](#text-entry)) |
@@ -682,13 +682,13 @@ same one again can repeat it. Observe, and send only what is still to do.
 | `permission_needed` | The request is about the live desktop and the person has not said yes ([Permission](#permission)) |
 | `unknown_desktop` | The controller serves no desktop by that identifier, or served one that has ended, and then the message says how: closed with `waldo end-desktop`, closed by Waldo after a long time unused or as it shuts down, or stopped with its compositor |
 | `stale_observation` | Waldo does not hold an observation the request names, for this connection on that desktop, or no longer keeps the pixels a comparison needs |
-| `focus_changed` | The focused window is not the one the cited observation recorded, or focus left the field or the window text was going to. From an `observe`, the window named as its source does not have focus |
+| `focus_changed` | The focused window is not the one the cited observation recorded, input earlier in the batch gave another window the focus, or focus left the field or the window text was going to. From an `observe`, the window named as its source is shown and does not have focus |
 | `geometry_changed` | The observed window or its output has moved, changed size or been transformed since |
-| `target_lost` | A window, workspace or output the request needs has gone, a window to be observed is on no workspace an output shows, or, for an action on an element, the window the observation named in `accessibility_window` is no longer on the workspace the output shows |
+| `target_lost` | A window, workspace or output the request needs has gone, a window to be observed is on a workspace its output does not show, or, for an action on an element, the window the observation named in `accessibility_window` is no longer on the workspace the output shows |
 | `stale_accessibility_target` | The element is no longer as the observation had it, or is in a window the batch may not act on ([Reading a window beside the focused one](#reading-a-window-beside-the-focused-one)) |
 | `lease_held` | Another connection drives the desktop, a lease on it is still being released, or a batch of the caller's own is still running |
 | `not_lease_owner` | A handover came from a connection that does not hold the lease, or a clipboard guard belongs to another driving session |
-| `wait_failed` | A `wait` reached its timeout before its predicate held |
+| `wait_failed` | A `wait` reached its timeout before its predicate held, or the window did not show that it had handled the input before a `text` action ([Text after other input](#text-after-other-input)) |
 | `verification_failed` | In a receipt, Waldo asked the application for something and did not then see it done. In `completion_error`, a `verification` predicate was false |
 | `cancelled` | A Stop, a cancellation or the controller's shutdown ended it or withdrew it, or it repeats an `act` already answered |
 | `backend_failure` | Something Waldo drives the desktop through failed |
@@ -927,9 +927,11 @@ answer its accessibility bus within 2000 ms", as a retryable
   pastes with nothing to read back where the keyboard refuses before
   sending anything, as for a character the layout cannot type. The
   clipboard-paste route pastes with nothing to read back, and the
-  accessibility route refuses with `unsupported_capability`.
+  accessibility route refuses with `unsupported_capability`. Text that
+  follows other input in its batch is refused by every route instead, since
+  nothing shows where that input led.
 
-Pointer, keyboard and window actions do not use the accessibility bus and
+Pointer, keyboard and window actions do not depend on the accessibility bus and
 are still sent; their receipts confirm dispatch only, and an application
 that is not answering may handle what it was sent once it answers again.
 
@@ -971,14 +973,14 @@ string's contents would exceed 16 MiB after escaping.
 
 Text entry finds the element that has focus when the action runs, in the
 window Niri has focused, so it needs no earlier accessibility observation.
-Focus moved by a click or a key earlier in the same batch counts once the
-application has acted on it; a click it has not yet handled leaves the
-earlier field found.
+Text that follows a click or a key in the same batch goes where that input
+moves the focus, or is refused
+([Text after other input](#text-after-other-input)).
 
 A text action names its route in `route`, which is required:
 `automatic`, `accessibility`, `clipboard_paste` or `virtual_keyboard`. A
-text action without it is refused as an invalid request. The automatic route
-tries the accessibility route first. Where that is unavailable, it pastes
+text action without it is refused as an invalid request. Except after other
+input, the automatic route tries the accessibility route first. Where that is unavailable, it pastes
 where it could read the focused field, and so can check the paste
 afterwards, and otherwise types with the virtual keyboard, trying the
 other of the two only where the first refused before sending anything. It
@@ -1002,6 +1004,76 @@ Setting a whole field is the accessibility action's `set_text` operation
 instead. It too reads the field back, and receipts the operation
 `indeterminate` where the field gives no text to read, or does not hold the
 text and nothing else before the deadline.
+
+### Text after other input
+
+An application handles a click or a key when it comes to it, and until then
+shows the focus where it was. So text that follows such input in one batch is
+held back until the window shows that it has handled the input, and is then
+sent as keyboard input itself, typed or pasted, which the application comes
+to after what was sent before it. One batch can fill in a form this way: click
+the first field, enter text, press Tab, enter text, press Return.
+
+The window shows that it handled an input when the focus moves to another
+element, or the focused element's length, caret or selection changes. Pointer
+movement, scrolling, releases and modifier keys on their own are not waited
+for. An accessibility action that sets the focus or a field's text is confirmed
+by its own receipt.
+
+Some input can leave everything as it was, and there are two kinds that text
+may follow with nothing shown, at once where the field is empty and after half
+a second where it holds text.
+
+The first is a click in the field that already has the focus. This holds only
+for the primary button with no key held in the same batch, only for a
+single click where the field holds text, and only where Waldo can tell that the
+field is under the click, which it cannot in a tiled window smaller than its
+output. Any other click with nothing to show has the text after it refused, as
+it may open a menu or another window.
+
+The second is `ctrl+l` or `alt+d` in Chromium or Firefox while the address bar,
+or another text field of the browser's own, already has the focus, as the
+address bar has in a new window. `ctrl+t` counts too where that field is empty.
+So `ctrl+l`, an address and Return in one batch open a page from wherever the
+focus was.
+
+The text is refused, and nothing of it entered, where:
+
+- **the window shows nothing in time**, or the focus ends on something that
+  takes no text, or on nothing: `wait_failed`. The input may still be about to
+  move the focus. It may also have had nothing to change, as `ctrl+a` has in an
+  empty field. The time is two seconds. Behind typed text it is half a second
+  more for each character, for up to 60 of them, so a page that takes longer
+  than that over a key has the text after it refused;
+- **a browser does not show where its focus was** before the input: also
+  `wait_failed`. Its page may still be loading, or two of its windows may have
+  the same title and size, which leaves Waldo unable to tell them apart. An
+  empty page, such as `about:blank`, looks the same as one still loading;
+- **another window has the focus**, as where the input opened a dialog:
+  `focus_changed`;
+- **the application does not answer** its accessibility bus:
+  `backend_failure`;
+- **the action names the `accessibility` route**, which does not go through
+  the keyboard and could overtake the input: `unsupported_capability`.
+
+After a refusal, look at the returned picture and send the text as the first
+action of the next batch. Where an input is known to change nothing, or the
+text goes to something that is not a text field, such as a canvas, put a
+`wait` for that element's `focused` state between the input and the text.
+
+By `automatic`, text after other input is typed where it is all ASCII, and
+pasted where the keyboard refuses before sending anything. Other text is
+pasted where the field can be read, and otherwise typed.
+
+A window that does not show its focus for another reason, because it has no
+accessibility tree or lists too many elements to reach the focused one, gives
+Waldo nothing to wait for. Text is then sent straight after the input. It still
+reaches the field the input moved to, since the application handles both in
+order. If the input opens a window that takes the focus only after the text was
+sent, the text goes to the first window. Send such input in a batch of its own.
+An input that both changes the focused field and later opens a window, as
+Return can, counts as handled at the first of the two, so send that one alone
+as well.
 
 ### Clipboard paste
 
@@ -1088,19 +1160,21 @@ again. Send the text by itself: the actions before it in the batch have run.
 
 | Code | Comes from | Means | Next |
 | --- | --- | --- | --- |
-| `focus_changed` | Every route | The focused window is not the one the cited observation recorded or, by a route that checks the field, focus left the field after the action found it | Observe, put focus where the text belongs and send it again |
+| `focus_changed` | Every route | The focused window is not the one the cited observation recorded, input earlier in the batch gave another window the focus or, by a route that checks the field, focus left the field after the action found it | Observe, put focus where the text belongs and send it again |
 | `focus_changed`, `indeterminate` | `virtual_keyboard`, `automatic` | The window lost the focus while the text was being typed: a person turned to another, or one closed or opened. The typing stopped. The message says how many characters were sent, and how many of the last of those may have gone to another window | Observe, and read what the field holds before typing the rest |
 | `stale_accessibility_target` | `accessibility`, `clipboard_paste`, `automatic` | Waldo could no longer read whether the field had focus | The same |
-| `unsupported_capability` | Every route | The route cannot enter this text here: no editable field for `accessibility`, text beyond ASCII by that route, or a [keyboard refusal](#keyboard-refusals). With `retryable` true, the `accessibility` route could not find the focused field | Use another route, or release the key the message names. Where `retryable` is true, the same route can work later |
+| `wait_failed` | Every route, after other input in the batch | The window did not show that it had handled that input, or the focus is on something that takes no text ([Text after other input](#text-after-other-input)) | Look at the returned picture, then send the text as the first action of the next batch |
+| `unsupported_capability` | Every route | The route cannot enter this text here: no editable field for `accessibility`, text beyond ASCII or after other input by that route, or a [keyboard refusal](#keyboard-refusals). With `retryable` true, the `accessibility` route could not find the focused field | Use another route, or release the key the message names. Where `retryable` is true, the same route can work later |
 | `backend_failure`, `failed` | Every route | Something Waldo works through failed, or another program took the clipboard before the paste chord. `retryable` says whether the same request can succeed | Send it again where `retryable` is true |
 | `backend_failure`, `indeterminate` | `clipboard_paste`, `virtual_keyboard`, `automatic` | The paste could not be confirmed in the field, the clipboard could not be put back, or the connection to the compositor failed after the keys were queued | Read the field first |
 | `verification_failed`, `indeterminate` | `accessibility`, `automatic` | The text was sent and not seen in the field | Read the field first |
 | `cancelled` | Every route | A Stop ended the action. `failed` where nothing had been sent, `indeterminate` where something may have been | Observe before sending anything again |
 
 The `accessibility` and `clipboard_paste` routes check the field they found as
-well as its window, and so does `automatic`, whichever route it takes.
-`virtual_keyboard`, named in the action, checks the window alone and types
-into whatever has focus there.
+well as its window, and so does `automatic`, whichever route it takes, except
+where it types text after other input in the batch. That typing, and
+`virtual_keyboard` named in the action, checks the window alone and goes into
+whatever has focus there.
 
 A paste can be refused after its text was on offer, and a clipboard watcher
 may then have a copy. Waldo puts the earlier clipboard back where the

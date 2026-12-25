@@ -693,6 +693,12 @@ test_private_desktops() {
         "$gtk_runtime" -p waldo-service --test nested_service
     test_with_prerequisites text_typed_into_a_field_settles_while_its_caret_blinks \
         "$gtk_runtime" -p waldo-service --test nested_service
+    test_with_prerequisites a_login_filled_in_by_one_act_reaches_its_fields_however_late_they_take_the_focus \
+        "$gtk_runtime" -p waldo-service --test nested_service
+    test_with_prerequisites text_sent_after_a_late_tab_never_enters_the_field_being_left \
+        "$gtk_runtime" -p waldo-service --test nested_service
+    test_with_prerequisites text_is_refused_while_the_input_before_it_may_yet_open_a_window \
+        "$gtk_runtime" -p waldo-service --test nested_service
     test_with_prerequisites an_accessibility_action_reaches_only_the_window_its_observation_had_focused \
         "$gtk_runtime" -p waldo-service --test nested_service
     test_with_prerequisites an_element_action_reaches_a_window_beside_the_focused_one_and_leaves_focus_alone \
@@ -703,6 +709,14 @@ test_private_desktops() {
         "${gtk_runtime:-$(missing_chromium)}" -p waldo-service --test nested_service
     test_with_prerequisites a_firefox_page_is_read_and_worked_beside_the_focused_window \
         "${gtk_runtime:-$(missing_programs firefox)}" -p waldo-service --test nested_service
+    test_with_prerequisites a_login_page_in_chromium_and_its_address_bar_are_each_filled_in_by_one_act \
+        "${runtime:-$(missing_chromium)}" -p waldo-service --test nested_service
+    test_with_prerequisites a_login_page_in_firefox_and_its_address_bar_are_each_filled_in_by_one_act \
+        "${runtime:-$(missing_programs firefox)}" -p waldo-service --test nested_service
+    test_with_prerequisites a_chromium_window_is_worked_from_its_first_act \
+        "${runtime:-$(missing_chromium)}" -p waldo-service --test nested_service
+    test_with_prerequisites a_firefox_window_is_worked_from_its_first_act \
+        "${runtime:-$(missing_programs firefox)}" -p waldo-service --test nested_service
     test_with_prerequisites a_qt_applications_elements_are_named_and_worked_in_the_window_they_were_read_in \
         "${runtime:-$qt}" -p waldo-service --test nested_service
     test_with_prerequisites qt_windows_of_one_title_are_given_their_own_elements_or_none \
