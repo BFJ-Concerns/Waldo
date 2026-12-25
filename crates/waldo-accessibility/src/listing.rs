@@ -114,7 +114,7 @@ type Waiting<K, N> = (K, Option<Option<N>>);
 pub(crate) fn walk<K: Clone, N>(
     root: K,
     root_node: N,
-    at_once: usize,
+    mut at_once: usize,
     mut read: impl FnMut(&[K]) -> Result<Vec<Option<N>>, ProtocolError>,
     children: impl Fn(&N) -> (Reach, &[K]),
     mut visit: impl FnMut(K, N, Reach) -> ControlFlow<()>,
@@ -160,7 +160,17 @@ pub(crate) fn walk<K: Clone, N>(
                 .take(many)
                 .map(|(key, _)| key.clone())
                 .collect();
-            for ((_, read), node) in queue.iter_mut().zip(read(&keys)?) {
+            let nodes = match read(&keys) {
+                // What shows beneath one hidden node can use up the room for
+                // those after it, so one that cannot be read fails the walk
+                // only where the walk comes to it.
+                Err(_) if reach == Reach::Hidden && many > 1 => {
+                    at_once = 1;
+                    read(&keys[..1])?
+                }
+                nodes => nodes?,
+            };
+            for ((_, read), node) in queue.iter_mut().zip(nodes) {
                 *read = Some(node);
             }
         }
@@ -264,6 +274,8 @@ fn use_to_an_agent(place: usize, node: &RawNode, reach: Reach, label: bool) -> u
 #[cfg(test)]
 mod tests {
     use std::ops::ControlFlow;
+
+    use waldo_protocol::ProtocolError;
 
     use super::{LeftOut, MAX_NODES, MAX_READS, Reach, most_useful, walk};
     use crate::{ObjectKey, RawNode};
@@ -428,6 +440,42 @@ mod tests {
             (Reach::Showing, Vec::new()),
         ];
         assert_eq!(walked(&tree).0, [0, 1, 2, 3, 4, 6, 5]);
+    }
+
+    #[test]
+    fn a_hidden_element_that_cannot_be_read_fails_only_a_walk_that_comes_to_it() {
+        let mut tree = vec![
+            (Reach::Hidden, vec![1, 2]),
+            (Reach::Showing, Vec::new()),
+            (Reach::Showing, Vec::new()),
+        ];
+        for (showing, comes_to_it) in [(MAX_NODES, false), (3, true)] {
+            tree.truncate(3);
+            tree[1].1 = leaves(&mut tree, showing);
+            let visits = |at_once| {
+                let mut visited = 0;
+                walk(
+                    0_usize,
+                    tree[0].clone(),
+                    at_once,
+                    |keys| {
+                        if keys.contains(&2) {
+                            return Err(ProtocolError::backend_failure("unanswered", true));
+                        }
+                        Ok(keys.iter().map(|key| Some(tree[*key].clone())).collect())
+                    },
+                    |node: &(Reach, Vec<usize>)| (node.0, node.1.as_slice()),
+                    |_, _, _| {
+                        visited += 1;
+                        ControlFlow::Continue(())
+                    },
+                )
+                .ok()
+                .map(|_| visited)
+            };
+            let expected = (!comes_to_it).then_some(showing + 2);
+            assert_eq!([visits(1), visits(128)], [expected; 2]);
+        }
     }
 
     #[test]
