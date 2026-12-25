@@ -56,15 +56,24 @@ use, with no question first.
 
 ## How the question looks in your app
 
-- **Claude Code** shows Waldo's question, with an optional box for always.
-- **The Codex CLI** shows Waldo's question with no such box. To allow it
-  always, tell the agent so.
+- **Claude Code** shows Waldo's question, with an optional box to tick for
+  always. Where the question is about your desktop and your accounts together,
+  each has a box of its own.
+- **The Codex CLI** shows Waldo's question, with "Always allow" among the
+  answers. Where the question is about your desktop and your accounts together,
+  that covers both.
 - **The Antigravity CLI** asks "Do you want to proceed?" and names Waldo's
   tool, without saying how much a yes covers. It covers as much as it does
-  elsewhere: your whole desktop, or all your passwords and accounts. To allow
-  it always, tell the agent so.
+  elsewhere: your whole desktop, or all your passwords and accounts. Its two
+  choices that say "always allow" don't last: the app doesn't tell Waldo that you
+  picked one, so you are asked again once you have quit it. To allow it always,
+  tell the agent "always". Waldo has the agent remind you of this after you say
+  yes.
 - **Other apps** may show the question, or leave the agent to ask you in the
   conversation.
+
+In any app you can also tell the agent "always" in the conversation, before it
+asks or after.
 
 > [!WARNING]
 > The Codex CLI and the Antigravity CLI answer yes for you when you run them

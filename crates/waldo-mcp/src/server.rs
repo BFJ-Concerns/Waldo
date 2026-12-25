@@ -605,7 +605,7 @@ impl McpServer {
                     arguments,
                 }) => match self.permissions.tell(arguments, made) {
                     Ok(told) if told.wanted.is_empty() => Answer::Now(Ok(
-                        era.complete(self.permissions.report(told.limitations, None))
+                        era.complete(self.permissions.report(told.limitations, None, None))
                     )),
                     Ok(told) => Answer::Ask(told),
                     Err(failure) => Answer::Now(Ok(era.complete(failure))),
@@ -637,9 +637,13 @@ impl McpServer {
                 outcome,
                 limitations,
                 asked_now,
-            } => self
-                .permissions
-                .report(limitations, Some((outcome, asked_now))),
+            } => {
+                let to_pass_on = asked_now
+                    .then(|| self.permissions.to_pass_on(&told.wanted, channel))
+                    .flatten();
+                self.permissions
+                    .report(limitations, Some((outcome, asked_now)), to_pass_on)
+            }
         }
     }
 
@@ -907,7 +911,13 @@ impl McpServer {
             started => started,
         };
         if asked_now || !permission_limitations.is_empty() {
-            note_permission_asked(&mut result, &permission_limitations);
+            let to_pass_on = asked_now
+                .then(|| {
+                    self.permissions
+                        .to_pass_on(&[Permission::LiveDesktop], channel)
+                })
+                .flatten();
+            note_permission_asked(&mut result, &permission_limitations, to_pass_on);
         }
         Some(ToolOutcome {
             result,

@@ -333,7 +333,7 @@ whatever gave it:
 
 | Answer | What follows |
 | --- | --- |
-| Accepted | A yes for this once, or for good where the optional "always" is set. The request is served |
+| Accepted | A yes for this once, or for good where the person picked "always" and the client says so. The request is served |
 | Declined | The request is refused, and so is every later one while this `waldo-mcp` process runs, without another question, until the agent reports with `permission` that the person has said it may, or sends it with `taken_back`, which forgets the no, or the person gives a yes for good, here or in another session |
 | Cancelled | The request is refused. The next one puts the question again |
 
@@ -369,16 +369,21 @@ The question never has a required field. Clients differ in what they do with
 it, as tried with Claude Code 2.1.358, Codex CLI 0.180.0 and Antigravity CLI
 1.6.4:
 
-- Claude Code shows it with the "always" field. With nobody there it cancels,
-  with its permission checks skipped too.
+- Claude Code shows it with an "always" field for each permission. With nobody
+  there it cancels, with its permission checks skipped too.
 - The Codex CLI shows it. With approvals bypassed it accepts by itself, but
-  only a question with no fields at all, so it is sent one without "always",
-  which says to tell the agent instead. `codex exec` without the bypass
-  cancels.
+  only a question with no fields at all. So it is sent one with none, and
+  `"_meta":{"persist":"always"}` beside the message, for which it offers "Always
+  allow". Where the person picks that, the reply carries the same `_meta`, and
+  the yes is for good for everything the question names. The CLI keeps nothing
+  itself, and sends no `persist` where it accepts by itself. `codex exec`
+  without the bypass cancels.
 - The Antigravity CLI shows its own "Do you want to proceed?" in place of the
   question, with the tool's name, so the person does not see there that a yes
-  covers the whole desktop, or all their accounts. With its permissions
-  skipped it accepts by itself.
+  covers the whole desktop, or all their accounts. The two choices there called
+  "always allow" reach Waldo as a plain yes. So after a yes for this once the
+  result has the agent tell the person that an always is given by telling the
+  agent. With its permissions skipped it accepts by itself.
 
 A client that does not declare form elicitation, or fails to put the question,
 leaves it to the agent: the request is refused, and the message tells the agent
@@ -444,8 +449,11 @@ Where no yes stands for some of it, the person is asked, in one question:
 
 The result gives what stands. Where the call wanted a yes, it also gives the
 `outcome`: `permitted`, `declined`, `dismissed`, or `ask_in_conversation` where
-the client cannot put the question. It is `declined` too where the person took
-back something the call wants after it was sent. `asked_now` then says whether
+the client cannot put the question. It is `declined` too where the person ended
+their yes to something the call wants after it was sent. Where it is not
+`permitted`, a `message` tells the agent what to do, in the words of the refusal a
+request for the live desktop gets. Beside `permitted` there is one only after a
+yes in the Antigravity CLI, as above. `asked_now` says whether
 the person was asked during this call, or the outcome comes from what they had
 said before. Each permission reads `once` or `always` where such a yes stands,
 `ask` where none does, and `declined` where the person has said no to it since
@@ -457,7 +465,8 @@ not ask for that one again.
 ```
 
 Another tool's result carries `permission_asked_now`, always `true`, where the
-person was asked for that request and it was then served.
+person was asked for that request and it was then served, and
+`permission_message` where the agent is to pass something on.
 
 Where a yes for good could not be kept, or one could not be taken back, the
 result carries `isError` and a `limitation` that says why. A yes that could

@@ -114,6 +114,14 @@ pub(crate) const PERMISSION_DISMISSED: &str = concat!(
     "Another request for it would put the question to them again, so make none unless they bring it up.",
 );
 
+/// What an agent is told to pass on where the person has just said yes in an app
+/// that shows a prompt of its own in place of Waldo's question. That prompt
+/// offers to allow always, and Waldo gets the same plain yes for it.
+pub(crate) const PERMISSION_ONLY_FOR_ONCE: &str = concat!(
+    "Go ahead, and tell the user: this yes ends when they quit the app, even if they picked one of its choices to always allow, since the app does not pass that on to Waldo. ",
+    "To be asked no more on this computer, whichever agent they use, they can tell you \"always\".",
+);
+
 /// The room the instructions are kept within, in characters. The limit is
 /// the project's own: a client that truncates long instructions is unlikely
 /// to cut text of this length short.
@@ -211,7 +219,8 @@ mod tests {
 
     use super::{
         PERMISSION_ASK_IN_CONVERSATION, PERMISSION_DECLINED, PERMISSION_DISMISSED,
-        SERVER_INSTRUCTIONS, SKILL, SKILL_URI, read_resource, skill_parts, skill_resource,
+        PERMISSION_ONLY_FOR_ONCE, SERVER_INSTRUCTIONS, SKILL, SKILL_URI, read_resource,
+        skill_parts, skill_resource,
     };
     use crate::{permission::PermissionRequest, tools::tools};
 
@@ -310,6 +319,7 @@ mod tests {
             ("the refusal to ask by", PERMISSION_ASK_IN_CONVERSATION),
             ("the refusal after a no", PERMISSION_DECLINED),
             ("the refusal after no answer", PERMISSION_DISMISSED),
+            ("the message after a yes", PERMISSION_ONLY_FOR_ONCE),
         ]
         .map(|(place, text)| (place.to_owned(), text.to_owned()))
         .into();

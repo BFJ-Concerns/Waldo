@@ -16,9 +16,8 @@
 //! The app's answer is taken as the person's, whoever gave it: an app whose
 //! approvals they have bypassed answers for them. It can do so only for a
 //! question that needs nothing filled in, so an acceptance with nothing filled
-//! in is a yes for this once, and "always" is an optional field. The Codex CLI
-//! declines by itself any question with a field in it, required or not, and is
-//! sent one with none ([`Form::Bare`]).
+//! in is a yes for this once, and "always" is optional. How a person can pick it
+//! differs from app to app, and [`Form`] says how.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -69,13 +68,21 @@ pub(crate) enum Reply {
     Unusable,
 }
 
-/// What a client's question may hold.
+/// How a client's question offers an "always" beside the yes and the no.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Form {
-    /// A yes or a no, and an optional "always" for each permission.
-    WithAlways,
-    /// A yes or a no.
-    Bare,
+    /// As an optional field for each permission.
+    Fields,
+    /// As a choice of the app's own for the whole question, "Always allow",
+    /// which the Codex CLI shows where the question's `_meta` asks for it. The
+    /// app keeps nothing itself. The question has no field, because with
+    /// approvals bypassed the app declines one that has, and it then accepts
+    /// without the choice.
+    AppsChoice,
+    /// Not at all: the Antigravity CLI puts a prompt of its own in place of the
+    /// question. What that calls "always allow" comes back as a plain yes. The
+    /// question has the fields all the same, for a version that shows them.
+    Unseen,
 }
 
 impl Form {
@@ -90,10 +97,10 @@ impl Form {
         let name = info
             .and_then(|info| info.get("name"))
             .and_then(Value::as_str);
-        Some(if name.is_some_and(|name| name.starts_with("codex")) {
-            Self::Bare
-        } else {
-            Self::WithAlways
+        Some(match name {
+            Some(name) if name.starts_with("codex") => Self::AppsChoice,
+            Some(name) if name.starts_with("antigravity") => Self::Unseen,
+            _ => Self::Fields,
         })
     }
 }
@@ -135,30 +142,46 @@ impl Question {
         }
     }
 
+    /// What a question says of the app's one choice for good, which has no words
+    /// of Waldo's beside it. It is there to be told to the agent as well, since a
+    /// version of the app may not show the choice.
+    fn what_always_covers(&self) -> String {
+        let commands: Vec<_> = self
+            .about
+            .iter()
+            .map(|&permission| command_to_take_back(permission))
+            .collect();
+        format!(
+            "Always allow, picked here or told to the agent, is for {}every agent that uses Waldo on this computer. Undo it with: {}",
+            if self.about.len() > 1 {
+                "both, and for "
+            } else {
+                ""
+            },
+            commands.join(" and "),
+        )
+    }
+
     /// The `elicitation/create` parameters. `mode` is left out: every
     /// revision reads its absence as a form, and the older ones have no such
     /// field.
     fn params(&self, form: Form) -> Value {
-        if form == Form::Bare {
+        if form == Form::AppsChoice {
             return json!({
-                "message": format!("{} To allow it always, tell the agent so.", self.message()),
+                "message": format!("{} {}", self.message(), self.what_always_covers()),
                 "requestedSchema": { "type": "object", "properties": {} },
+                "_meta": { PERSIST: ALWAYS },
             });
         }
         let properties: Map<String, Value> = self
             .about
             .iter()
             .map(|&permission| {
-                let (title, take_back) = match permission {
-                    Permission::LiveDesktop => (
-                        "Always allow your desktop",
-                        "waldo permission live-desktop ask",
-                    ),
-                    Permission::Accounts => (
-                        "Always allow your passwords and signing in as you",
-                        "waldo permission accounts ask",
-                    ),
+                let title = match permission {
+                    Permission::LiveDesktop => "Always allow your desktop",
+                    Permission::Accounts => "Always allow your passwords and signing in as you",
                 };
+                let take_back = command_to_take_back(permission);
                 (
                     always_field(permission).to_owned(),
                     json!({
@@ -180,23 +203,35 @@ impl Question {
     /// Reads the client's `elicitation/create` result.
     fn read(&self, result: &Value) -> Reply {
         match result.get("action").and_then(Value::as_str) {
-            Some("accept") => Reply::Accepted {
-                always: self
-                    .about
-                    .iter()
-                    .copied()
-                    .filter(|&permission| {
-                        result
-                            .get("content")
-                            .and_then(|content| content.get(always_field(permission)))
-                            == Some(&Value::Bool(true))
-                    })
-                    .collect(),
-            },
+            Some("accept") => {
+                let for_all = result["_meta"][PERSIST] == ALWAYS;
+                Reply::Accepted {
+                    always: self
+                        .about
+                        .iter()
+                        .copied()
+                        .filter(|&permission| {
+                            for_all || result["content"][always_field(permission)] == true
+                        })
+                        .collect(),
+                }
+            }
             Some("decline") => Reply::Declined,
             Some("cancel") => Reply::Dismissed,
             _ => Reply::Unusable,
         }
+    }
+}
+
+/// The key in a question's `_meta` that has the Codex CLI offer to keep the
+/// answer, and in a reply's that says the person took the offer.
+const PERSIST: &str = "persist";
+const ALWAYS: &str = "always";
+
+const fn command_to_take_back(permission: Permission) -> &'static str {
+    match permission {
+        Permission::LiveDesktop => "waldo permission live-desktop ask",
+        Permission::Accounts => "waldo permission accounts ask",
     }
 }
 
@@ -216,6 +251,17 @@ pub(crate) enum Channel {
     /// In a request of the server's own. For an Act it carries how many Stops
     /// had been read as the Act was, since a later one withdraws it.
     Session(Form, Arc<Questions>, Option<u64>),
+}
+
+impl Channel {
+    /// Whether the app puts a prompt of its own in place of Waldo's question,
+    /// and passes no "always" on.
+    pub(crate) const fn hides_always(&self) -> bool {
+        matches!(
+            self,
+            Self::Retry(Form::Unseen) | Self::Session(Form::Unseen, ..)
+        )
+    }
 }
 
 /// The calls answered with a question, until the client makes each again.
@@ -510,20 +556,28 @@ mod tests {
     #[test]
     fn no_question_has_a_required_field_and_each_offers_a_yes_for_good() {
         for question in &QUESTIONS {
-            let params = question.params(Form::WithAlways);
+            let params = question.params(Form::Fields);
+            assert!(params.get("_meta").is_none(), "{params}");
             let schema = &params["requestedSchema"];
             assert!(schema.get("required").is_none(), "{params}");
             let fields = schema["properties"].as_object().unwrap();
             assert_eq!(fields.len(), question.about.len());
             assert!(fields.values().all(|field| field["type"] == "boolean"));
 
-            // The Codex CLI passes a bypass through only for one with none.
-            let bare = question.params(Form::Bare);
+            // The Codex CLI passes a bypass through only for one with none, and
+            // offers its one choice for good where the question asks for it.
+            let params = question.params(Form::AppsChoice);
             assert_eq!(
-                bare["requestedSchema"],
+                params["requestedSchema"],
                 json!({"type": "object", "properties": {}})
             );
-            assert!(bare["message"].as_str().unwrap().contains("always"));
+            assert_eq!(params["_meta"], json!({"persist": "always"}));
+            let message = params["message"].as_str().unwrap();
+            for &permission in question.about {
+                let undone = super::command_to_take_back(permission);
+                assert!(message.contains(undone), "{message}");
+            }
+            assert_eq!(message.contains("both"), question.about.len() > 1);
         }
     }
 
@@ -579,6 +633,21 @@ mod tests {
                     always: vec![Accounts],
                 },
             ),
+            // As the Codex CLI says that the person picked its "Always allow".
+            (
+                json!({"action": "accept", "content": {}, "_meta": {"persist": "always"}}),
+                Reply::Accepted {
+                    always: vec![LiveDesktop, Accounts],
+                },
+            ),
+            (
+                json!({"action": "accept", "content": null, "_meta": {"persist": "session"}}),
+                Reply::Accepted { always: vec![] },
+            ),
+            (
+                json!({"action": "decline", "_meta": {"persist": "always"}}),
+                Reply::Declined,
+            ),
             (json!({"action": "decline"}), Reply::Declined),
             (json!({"action": "cancel"}), Reply::Dismissed),
             (json!({"action": "yes"}), Reply::Unusable),
@@ -592,10 +661,10 @@ mod tests {
     fn only_a_client_that_says_it_can_show_a_form_is_sent_one() {
         let other = json!({"name": "claude-code", "version": "1"});
         for (capabilities, form) in [
-            (json!({"elicitation": {}}), Some(Form::WithAlways)),
+            (json!({"elicitation": {}}), Some(Form::Fields)),
             (
                 json!({"elicitation": {"form": {}, "url": {}}}),
-                Some(Form::WithAlways),
+                Some(Form::Fields),
             ),
             (json!({"elicitation": {"url": {}}}), None),
             (json!({"roots": {}}), None),
@@ -609,10 +678,17 @@ mod tests {
             }
         }
         assert_eq!(Form::for_client(None, None), None);
-        let codex = json!({"name": "codex-mcp-client", "version": "0.180.0"});
-        assert_eq!(
-            Form::for_client(Some(&json!({"elicitation": {}})), Some(&codex)),
-            Some(Form::Bare)
-        );
+        for (name, form) in [
+            ("codex-mcp-client", Form::AppsChoice),
+            ("antigravity-client", Form::Unseen),
+        ] {
+            assert_eq!(
+                Form::for_client(
+                    Some(&json!({"elicitation": {}})),
+                    Some(&json!({"name": name, "version": "1"}))
+                ),
+                Some(form)
+            );
+        }
     }
 }

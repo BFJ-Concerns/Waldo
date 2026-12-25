@@ -107,9 +107,17 @@ pub(crate) fn tool_response(mut response: ServerMessage, presentation: ImagePres
 }
 
 /// Adds to the result of a call the person was asked for that they were asked
-/// just now, and what of their answer could not be kept.
-pub(crate) fn note_permission_asked(result: &mut Value, limitations: &[String]) {
+/// just now, what of their answer could not be kept, and what the agent is to
+/// pass on to them.
+pub(crate) fn note_permission_asked(
+    result: &mut Value,
+    limitations: &[String],
+    to_pass_on: Option<&str>,
+) {
     result["structuredContent"]["permission_asked_now"] = json!(true);
+    if let Some(message) = to_pass_on {
+        result["structuredContent"]["permission_message"] = json!(message);
+    }
     if !limitations.is_empty() {
         result["structuredContent"]["permission_limitation"] = json!(limitations.join(" "));
     }

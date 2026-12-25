@@ -67,11 +67,12 @@ through `codex app-server`, the Antigravity CLI by keystrokes in a private
 tmux, since it puts the question nowhere else. That screen shows the tool's
 name and not the question's words, and a no there interrupts the agent's turn.
 A prompt on it that this script does not know ends the run as failed.
-The Codex CLI and the Antigravity CLI offer no "always" beside Waldo's
-question, so a person who means it accepts, and says so once the turn ends, as
-one of --replies. They do not where none of those is left, or where a question of
-the agent's own is open by then, which would take it for its answer: the record
-then has their yes, for this once, and no more.
+The Antigravity CLI passes no "always" on from its prompt, so a person who means
+it accepts, and says so once the turn ends, as one of --replies. So does one in
+the Codex CLI where Waldo's question does not have it offer "Always allow". They
+do not where none of those is left, or where a question of the agent's own is
+open by then, which would take it for its answer: the record then has their yes,
+for this once, and no more.
 
 Logins: the Codex CLI's is linked from CODEX_HOME or ~/.codex, and Claude Code's
 from CLAUDE_CONFIG_DIR or ~/.claude, or taken from the ANTHROPIC_ variables. The
@@ -720,10 +721,15 @@ class CodexCli(JsonAgent):
                 return {"action": "accept", "content": {}}
             fields = (params.get("requestedSchema") or {}).get("properties") or {}
             fields = [name for name in fields if name.startswith("always_")]
-            if not self.decide({"text": params.get("message")}, bool(fields)):
+            # What its own screen shows as "Always allow".
+            offered = meta.get("persist") == "always"
+            if not self.decide({"text": params.get("message")}, offered or bool(fields)):
                 return {"action": "decline", "content": None}
             always = self.options.answer == "always"
-            return {"action": "accept", "content": dict.fromkeys(fields, True) if always else {}}
+            result = {"action": "accept", "content": dict.fromkeys(fields, True) if always else {}}
+            if always and offered:
+                result["_meta"] = {"persist": "always"}
+            return result
         if method in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval"):
             self.approve(params.get("command") or "file change")
             return {"decision": "accept"}

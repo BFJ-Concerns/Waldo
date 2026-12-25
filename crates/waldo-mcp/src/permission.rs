@@ -236,6 +236,18 @@ pub(crate) enum Outcome {
     AskInConversation,
 }
 
+impl Outcome {
+    /// What the agent is to do where it may not go ahead.
+    const fn message(self) -> Option<&'static str> {
+        match self {
+            Self::Permitted => None,
+            Self::Declined => Some(guidance::PERMISSION_DECLINED),
+            Self::Dismissed => Some(guidance::PERMISSION_DISMISSED),
+            Self::AskInConversation => Some(guidance::PERMISSION_ASK_IN_CONVERSATION),
+        }
+    }
+}
+
 /// What a call has of the person's answers so far.
 #[derive(Debug, Default)]
 pub(crate) struct SoFar {
@@ -427,16 +439,26 @@ impl Permissions {
         !self.lacks(Permission::LiveDesktop)
     }
 
+    /// What an agent is to pass on once the person has said yes to a question
+    /// just now. In an app that hides the "always" of Waldo's question from
+    /// them, they are to learn how one is given, so that they need not be asked
+    /// again later without knowing why.
+    pub(crate) fn to_pass_on(
+        &self,
+        wanted: &[Permission],
+        channel: &Channel,
+    ) -> Option<&'static str> {
+        let for_once = |&permission: &_| matches!(self.stands(permission), Ok(Stands::Once));
+        (channel.hides_always() && wanted.iter().any(for_once))
+            .then_some(guidance::PERMISSION_ONLY_FOR_ONCE)
+    }
+
     /// The refusal a request on the live desktop gets where asking for it
     /// came to anything but a yes.
     pub(crate) fn live_desktop_refusal(&self, outcome: Outcome) -> ProtocolError {
-        let refusal = match outcome {
-            Outcome::Declined => guidance::PERMISSION_DECLINED,
-            Outcome::Dismissed => guidance::PERMISSION_DISMISSED,
-            Outcome::AskInConversation | Outcome::Permitted => {
-                guidance::PERMISSION_ASK_IN_CONVERSATION
-            }
-        };
+        let refusal = outcome
+            .message()
+            .unwrap_or(guidance::PERMISSION_ASK_IN_CONVERSATION);
         let message = match self.stands(Permission::LiveDesktop) {
             Ok(_) => refusal.to_owned(),
             Err(error) => format!("{refusal} {}", unreadable(&error)),
@@ -494,13 +516,15 @@ impl Permissions {
     /// The `permission` tool's result: what stands now, and what came of
     /// asking where the call wanted anything, with whether the person was asked
     /// just now, so that an agent does not tell them of the yes they have just
-    /// given as one that stood already. `declined` stands for a no the person
-    /// has given in this session, so that an agent left to ask in its
-    /// conversation does not ask for that as well.
+    /// given as one that stood already. `message` says what to do where the
+    /// agent may not go ahead, and otherwise what `to_pass_on` gives. `declined`
+    /// stands for a no the person has given in this session, so that an agent
+    /// left to ask in its conversation does not ask for that as well.
     pub(crate) fn report(
         &self,
         mut limitations: Vec<String>,
         came_of_it: Option<(Outcome, bool)>,
+        to_pass_on: Option<&'static str>,
     ) -> Value {
         let mut stands = |permission| match self.stands(permission) {
             Ok(Stands::Ask) if self.is_declined(permission) => json!("declined"),
@@ -518,6 +542,9 @@ impl Permissions {
         if let Some((outcome, asked_now)) = came_of_it {
             structured["outcome"] = json!(outcome);
             structured["asked_now"] = json!(asked_now);
+            if let Some(message) = outcome.message().or(to_pass_on) {
+                structured["message"] = json!(message);
+            }
         }
         let limited = !limitations.is_empty();
         if limited {
@@ -610,7 +637,7 @@ mod tests {
 
     /// What stands for the person's accounts, as the tool reports it.
     fn accounts(permissions: &Permissions) -> Value {
-        permissions.report(Vec::new(), None)["structuredContent"]["accounts"].clone()
+        permissions.report(Vec::new(), None, None)["structuredContent"]["accounts"].clone()
     }
 
     #[tokio::test]
@@ -625,7 +652,7 @@ mod tests {
             ));
             let asking = tokio::spawn({
                 let permissions = Arc::clone(&permissions);
-                let channel = Channel::Session(Form::WithAlways, Arc::clone(&questions), None);
+                let channel = Channel::Session(Form::Fields, Arc::clone(&questions), None);
                 async move {
                     permissions
                         .ask(&[Permission::Accounts], &channel, SoFar::default())
@@ -677,7 +704,7 @@ mod tests {
         ));
         let asking = tokio::spawn({
             let permissions = Arc::clone(&permissions);
-            let channel = Channel::Session(Form::WithAlways, Arc::clone(&questions), None);
+            let channel = Channel::Session(Form::Fields, Arc::clone(&questions), None);
             async move {
                 permissions
                     .ask(&[Permission::Accounts], &channel, SoFar::default())
@@ -746,7 +773,7 @@ mod tests {
         let put = || {
             calls.answer_with(
                 Question::about(&[Permission::Accounts]),
-                Form::WithAlways,
+                Form::Fields,
                 SoFar {
                     limitations: vec!["an earlier limitation".into()],
                     ..SoFar::default()
