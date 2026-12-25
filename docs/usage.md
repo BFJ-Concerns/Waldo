@@ -1071,7 +1071,8 @@ input, then say "the application did not answer its accessibility bus within
   the first read that goes unanswered, without waiting out its timeout.
 - Text entry ends its search for the focused field at the first unanswered
   call. The automatic route then types with the virtual keyboard, and
-  pastes with nothing to read back where the keyboard refuses before
+  pastes with nothing to read back where the text holds a line break or a tab,
+  or where the keyboard refuses before
   sending anything, as for a character the layout cannot type. Typed text is
   then `executed`, and nothing says that the application did not answer. The
   clipboard-paste route pastes with nothing to read back, and the
@@ -1125,16 +1126,19 @@ text action without it is refused as an invalid request. Except after other
 input, the automatic route tries the accessibility route first. Where that is unavailable, it pastes
 where it could read the focused field, and so can check the paste
 afterwards, and otherwise types with the virtual keyboard, trying the
-other of the two only where the first refused before sending anything. It
+other of the two only where the first refused before sending anything. Text
+that holds a line break or a tab it never types: it pastes that, whether or not
+it can check the paste, and gives the paste's refusal where there is one. It
 tries no other route after a `focus_changed`, `stale_accessibility_target`
 or `cancelled` refusal, nor once a route is `indeterminate`.
 
 Every text route places its text the same way: at the caret, or in place of
 the selection, with the rest of the field as it was. Line breaks and tabs
-differ by route. The virtual keyboard types a line break (`\n`, `\r` or
+differ by route. The `virtual_keyboard` route types a line break (`\n`, `\r` or
 `\r\n`) as one Return key press and a tab as a Tab key press, which the
-application handles as keys: a single-line field may submit, and Tab may move
-focus, where a paste or the accessibility route would insert the characters.
+application handles as keys: a chat box may send the message, a single-line
+field may submit, and Tab may move
+focus. The other routes put the characters in, `automatic` among them.
 The accessibility route sets that edit through the field's editable-text
 interface and leaves the caret after the text, as a paste or typing would; it
 enters ASCII text only, since toolkits count the length of other text
@@ -1248,7 +1252,8 @@ text goes to something that is not a text field, such as a canvas, put a
 
 By `automatic`, text after other input is typed where it is all ASCII, and
 pasted where the keyboard refuses before sending anything. Other text is
-pasted where the field can be read, and otherwise typed.
+pasted where the field can be read, and otherwise typed. Text that holds a line
+break or a tab is pasted, never typed.
 
 Some windows do not show their focus at all: the desktop has no accessibility
 backend, the window has no accessibility tree, or it lists too many elements to
@@ -1291,9 +1296,8 @@ has seen a program take the clipboard before the paste chord, no chord is sent
 and the paste fails with a retryable `backend_failure`; the last check before
 the chord asks the compositor nothing, so a takeover Waldo has not yet been
 told of is followed by the chord. The automatic route goes on to type the text
-with the virtual keyboard only where it pasted first; where it came to the
-paste because typing refused before sending anything, that refusal of the
-paste is its answer. Waldo serves the contents it put back from `waldod`
+with the virtual keyboard only where it pasted first and the text holds no line
+break or tab; otherwise the refusal of the paste is its answer. Waldo serves the contents it put back from `waldod`
 itself, and so it does what `clipboard_write` and `clipboard_write_offer` put on
 the clipboard. They last only while `waldod` runs: stopping or restarting the
 service, as an upgrade does, leaves the clipboard empty unless a clipboard
