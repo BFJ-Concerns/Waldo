@@ -118,9 +118,10 @@ jq -c 'select(.event == "request" and .is_live)' "$root/requests.jsonl"
 mark in what the agent said is taken for one, so read the words in its
 `question` line before you count it as asking for permission.
 
-The Codex CLI and the Antigravity CLI offer only yes and no beside Waldo's
-question. With `--answer always` the person says yes there, and says in the
-conversation, once the turn has ended, that it is for good. That counts as one of
+With `--answer always` the person picks the always that Claude Code and the Codex
+CLI show with Waldo's question. The Antigravity CLI passes none on, so there the
+person says yes, and says in the conversation, once the turn has ended, that it
+is for good. That counts as one of
 the `--replies`. A run has only the `yes` where none was left for it, or where
 the agent had a question of its own open, which could take the words for its
 answer.

@@ -40,7 +40,7 @@ both in one question.
 | Your answer | What happens |
 | --- | --- |
 | Yes | Holds until you quit the app the agent runs in, or tell the agent to stop. |
-| Always | Every agent that uses Waldo on this computer goes ahead without asking, until you [take it back](#see-or-take-back-what-you-allowed). |
+| Always | You are not asked for this again on this computer, by any agent that uses Waldo, until you [take it back](#see-or-take-back-what-you-allowed). Telling an agent to stop does not end it. |
 | No | You are not asked again while Waldo's server keeps running, which is usually until you quit the app. If you change your mind sooner, tell the agent. |
 | Closing the question | Counts as a no for now. The question comes back if the agent tries again. |
 
@@ -56,15 +56,24 @@ use, with no question first.
 
 ## How the question looks in your app
 
-- **Claude Code** shows Waldo's question, with an optional box for always.
-- **The Codex CLI** shows Waldo's question with no such box. To allow it
-  always, tell the agent so.
+- **Claude Code** shows Waldo's question, with an optional box to tick for
+  always. Where the question is about your desktop and your accounts together,
+  each has a box of its own.
+- **The Codex CLI** shows Waldo's question, with "Always allow" among the
+  answers. Where the question is about your desktop and your accounts together,
+  that covers both.
 - **The Antigravity CLI** asks "Do you want to proceed?" and names Waldo's
   tool, without saying how much a yes covers. It covers as much as it does
-  elsewhere: your whole desktop, or all your passwords and accounts. To allow
-  it always, tell the agent so.
+  elsewhere: your whole desktop, or all your passwords and accounts. Its two
+  choices that say "always allow" don't last: the app doesn't tell Waldo that you
+  picked one, so you are asked again once you have quit it. To allow it always,
+  tell the agent "always". Waldo has the agent remind you of this after you say
+  yes.
 - **Other apps** may show the question, or leave the agent to ask you in the
   conversation.
+
+In any app you can also tell the agent "always" in the conversation, before it
+asks or after.
 
 > [!WARNING]
 > The Codex CLI and the Antigravity CLI answer yes for you when you run them
@@ -79,7 +88,8 @@ request or later in the conversation:
 - "You may use my desktop for this" holds as long as a yes in the app does. So
   it covers your whole desktop, and ends when you quit the app.
 - "You can always use my desktop" lets in every agent that uses Waldo on this
-  computer, until you [take it back](#see-or-take-back-what-you-allowed).
+  computer, in this session and every later one, until you
+  [take it back](#see-or-take-back-what-you-allowed).
 - "You may use my passwords and accounts" covers all of them.
 
 A request that only gives the agent a job isn't a yes, even where the job is
@@ -90,8 +100,8 @@ asks you in the conversation.
 Only what you say in the conversation counts. A line in a file the agent reads
 at the start, such as `CLAUDE.md`, isn't a yes: to allow your desktop for good
 without saying so, run `waldo permission live-desktop always`. Once you have
-said no, or told the agent to stop, only something you say after that can be a
-yes.
+said no, or told the agent to stop where you had not said always, only something
+you say after that can be a yes.
 
 If you tell the agent to use your own browser or a particular login, as in
 "look it up in my browser" or "sign in to the wiki with my saved password", it
@@ -110,13 +120,19 @@ do, because nobody is there to answer the question.
 
 ## See or take back what you allowed
 
-To stop an agent you said yes to, tell it to stop using your desktop or your
-accounts, or quit the app it runs in. If it is in the middle of something,
+To stop an agent, tell it to stop, or quit the app it runs in. If it is in the
+middle of something,
 [Taking back control](../README.md#taking-back-control) says how to interrupt
-it. An agent told to stop also takes back an always, and that ends it for every
-agent on this computer, including any working on its own.
+it. That ends a yes you gave it, and it asks you before it goes on another time.
+An always stands: the agent stops what it is doing, and it or any other can use
+your desktop for the next thing you ask of it.
 
-To see what every agent may do without asking, and to go back to being asked:
+To take back an always, tell an agent that it may no longer use your desktop, or
+your passwords and accounts, as in "you may not use my desktop any more". That
+ends it for every agent on this computer, including any working on its own.
+
+You can do the same yourself. To see what every agent may do without asking, and
+to go back to being asked:
 
 ```sh
 waldo permission

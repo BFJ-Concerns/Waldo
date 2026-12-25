@@ -605,7 +605,7 @@ impl McpServer {
                     arguments,
                 }) => match self.permissions.tell(arguments, made) {
                     Ok(told) if told.wanted.is_empty() => Answer::Now(Ok(
-                        era.complete(self.permissions.report(told.limitations, None))
+                        era.complete(self.permissions.report(told.limitations, None, None))
                     )),
                     Ok(told) => Answer::Ask(told),
                     Err(failure) => Answer::Now(Ok(era.complete(failure))),
@@ -637,9 +637,13 @@ impl McpServer {
                 outcome,
                 limitations,
                 asked_now,
-            } => self
-                .permissions
-                .report(limitations, Some((outcome, asked_now))),
+            } => {
+                let to_pass_on = asked_now
+                    .then(|| self.permissions.to_pass_on(&told.wanted, channel))
+                    .flatten();
+                self.permissions
+                    .report(limitations, Some((outcome, asked_now)), to_pass_on)
+            }
         }
     }
 
@@ -907,7 +911,13 @@ impl McpServer {
             started => started,
         };
         if asked_now || !permission_limitations.is_empty() {
-            note_permission_asked(&mut result, &permission_limitations);
+            let to_pass_on = asked_now
+                .then(|| {
+                    self.permissions
+                        .to_pass_on(&[Permission::LiveDesktop], channel)
+                })
+                .flatten();
+            note_permission_asked(&mut result, &permission_limitations, to_pass_on);
         }
         Some(ToolOutcome {
             result,
@@ -1272,7 +1282,7 @@ fn cancelled_act_report(act: CallEnd, stop: StopEnd) -> Value {
     };
     let mut report = json!({
         "message": format!(
-            "An act sent earlier was cancelled before it was answered, as when the operator interrupts the agent. {released} {ran}"
+            "An act sent earlier was cancelled before it was answered, as when the user interrupts you. {released} {ran} Observe before you send any of it again."
         ),
     });
     match act {
@@ -1381,7 +1391,7 @@ fn withdrawn_before_a_yes() -> ProtocolError {
     let withdrawn = withdrawn_by_stop();
     ProtocolError {
         message: format!(
-            "{}. The operator's yes to Waldo's question came after the stop and was not kept, so they are asked again before anything uses their live desktop",
+            "{}. The user's yes to Waldo's question came after the stop and was not kept, so they are asked again before anything uses their live desktop",
             withdrawn.message
         ),
         ..withdrawn
@@ -1392,7 +1402,7 @@ fn withdrawn_before_a_yes() -> ProtocolError {
 fn repeated_act() -> ProtocolError {
     ProtocolError {
         code: waldo_protocol::ErrorCode::Cancelled,
-        message: "Waldo has already taken the operator's answer that came with this act, or is no longer waiting for it, as after a restart. None of the actions in this copy ran, but an earlier copy of the act may have run: go by that copy's result or, without one, observe the desktop before you decide whether anything is still to be sent".into(),
+        message: "Waldo has already taken the user's answer that came with this act, or is no longer waiting for it, as after a restart. None of the actions in this copy ran, but an earlier copy of the act may have run: go by that copy's result or, without one, observe the desktop before you decide whether anything is still to be sent".into(),
         retryable: false,
     }
 }

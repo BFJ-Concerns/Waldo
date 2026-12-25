@@ -282,12 +282,12 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
                 || self.paste_readback(&focus, text),
                 |readback| matches!(readback, PasteReadback::Expected(_)),
                 |_| self.clipboard_paste(text, &focus, cancellation),
-                || {
+                (!presses_a_key_of_its_own(text)).then_some(|| {
                     self.virtual_keyboard_text(text, cancellation, || {
                         self.require_element_held(&focus)?;
                         self.require_window_held(focus.window.as_ref())
                     })
-                },
+                }),
             ),
             TextRoutePreference::VirtualKeyboard => unreachable!("handled above"),
         }
@@ -310,6 +310,12 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
                     "text sent after other input in the same batch is entered as keyboard input, which the accessibility route is not; no text was entered. Send it by the automatic route, or as the first action of the next batch",
                 ),
             )),
+            TextRoutePreference::Automatic if presses_a_key_of_its_own(text) => self.execute_text(
+                text,
+                TextRoutePreference::ClipboardPaste,
+                Some(window),
+                cancellation,
+            ),
             TextRoutePreference::Automatic if text.is_ascii() => {
                 let typed = self.execute_text(
                     text,
@@ -675,23 +681,35 @@ async fn stopped(cancellation: &ExecutionToken) {
     }
 }
 
+/// Whether typing this text would press Return or Tab. An application takes
+/// those as keys and not as part of the text: Return sends a chat message or
+/// submits a form, and Tab leaves the field. So only an agent that names the
+/// keyboard has them pressed.
+fn presses_a_key_of_its_own(text: &str) -> bool {
+    text.contains(['\n', '\r', '\t'])
+}
+
 /// Enters text by the semantic route where the focused element takes it.
 /// Otherwise it pastes where reading the field back can show the paste
 /// arriving, and types with the keyboard where it cannot, each falling back
 /// to the other only on a refusal that lets it. A paste refused while its
-/// readback is prepared ends the action there.
+/// readback is prepared ends the action there. With no `virtual_keyboard`, as
+/// for text that is not to be typed, it pastes whatever can be read back.
 fn automatic_text<R>(
     accessibility: impl FnOnce() -> Result<ActionExecution, ActionExecutionFailure>,
     paste_readback: impl FnOnce() -> Result<R, ActionExecutionFailure>,
     confirmable: impl FnOnce(&R) -> bool,
     clipboard: impl FnOnce(R) -> Result<ActionExecution, ActionExecutionFailure>,
-    virtual_keyboard: impl FnOnce() -> Result<ActionExecution, ActionExecutionFailure>,
+    virtual_keyboard: Option<impl FnOnce() -> Result<ActionExecution, ActionExecutionFailure>>,
 ) -> Result<ActionExecution, ActionExecutionFailure> {
     match accessibility() {
         Err(failure) if may_fall_through(&failure) => {}
         result => return result,
     }
     let readback = paste_readback()?;
+    let Some(virtual_keyboard) = virtual_keyboard else {
+        return clipboard(readback);
+    };
     if confirmable(&readback) {
         match clipboard(readback) {
             Err(failure) if may_fall_through(&failure) => virtual_keyboard(),
@@ -2152,7 +2170,7 @@ mod tests {
                 pasted.set(true);
                 executed(ActionRoute::ClipboardPaste)
             },
-            || executed(ActionRoute::VirtualKeyboard),
+            Some(|| executed(ActionRoute::VirtualKeyboard)),
         )
         .unwrap();
 
@@ -2165,7 +2183,7 @@ mod tests {
             || Ok(false),
             |confirmable| *confirmable,
             |_| executed(ActionRoute::ClipboardPaste),
-            not_executed,
+            Some(not_executed),
         )
         .unwrap();
         assert_eq!(result.route, ActionRoute::ClipboardPaste);
@@ -2179,10 +2197,10 @@ mod tests {
             || Ok(true),
             |confirmable| *confirmable,
             |_| executed(ActionRoute::ClipboardPaste),
-            || {
+            Some(|| {
                 typed.set(true);
                 executed(ActionRoute::VirtualKeyboard)
-            },
+            }),
         )
         .unwrap();
 
@@ -2194,10 +2212,38 @@ mod tests {
             || Ok(true),
             |confirmable| *confirmable,
             |_| not_executed(),
-            || executed(ActionRoute::VirtualKeyboard),
+            Some(|| executed(ActionRoute::VirtualKeyboard)),
         )
         .unwrap();
         assert_eq!(result.route, ActionRoute::VirtualKeyboard);
+    }
+
+    #[test]
+    fn automatic_pastes_what_is_not_to_be_typed_or_gives_the_refusal() {
+        type Typed = fn() -> Result<ActionExecution, ActionExecutionFailure>;
+        for confirmable in [true, false] {
+            let pasted = automatic_text(
+                not_executed,
+                || Ok(confirmable),
+                |confirmable| *confirmable,
+                |_| executed(ActionRoute::ClipboardPaste),
+                None::<Typed>,
+            )
+            .unwrap();
+            assert_eq!(pasted.route, ActionRoute::ClipboardPaste);
+
+            let refused = automatic_text(
+                not_executed,
+                || Ok(confirmable),
+                |confirmable| *confirmable,
+                |_| not_executed(),
+                None::<Typed>,
+            );
+            assert!(matches!(
+                refused,
+                Err(ActionExecutionFailure::NotExecuted { .. })
+            ));
+        }
     }
 
     #[test]
@@ -2212,10 +2258,10 @@ mod tests {
                     later_route_attempted.set(true);
                     executed(ActionRoute::ClipboardPaste)
                 },
-                || {
+                Some(|| {
                     later_route_attempted.set(true);
                     executed(ActionRoute::VirtualKeyboard)
-                },
+                }),
             );
             assert!(matches!(
                 result,
@@ -2233,10 +2279,10 @@ mod tests {
             || Ok(true),
             |confirmable| *confirmable,
             |_| indeterminate(ActionRoute::ClipboardPaste),
-            || {
+            Some(|| {
                 keyboard_attempted.set(true);
                 executed(ActionRoute::VirtualKeyboard)
-            },
+            }),
         );
         assert!(matches!(
             result,
@@ -2256,7 +2302,7 @@ mod tests {
                 pasted.set(true);
                 executed(ActionRoute::ClipboardPaste)
             },
-            || indeterminate(ActionRoute::VirtualKeyboard),
+            Some(|| indeterminate(ActionRoute::VirtualKeyboard)),
         );
         assert!(matches!(
             result,
@@ -2279,10 +2325,10 @@ mod tests {
                 later_route_attempted.set(true);
                 executed(ActionRoute::ClipboardPaste)
             },
-            || {
+            Some(|| {
                 later_route_attempted.set(true);
                 executed(ActionRoute::VirtualKeyboard)
-            },
+            }),
         );
         assert_eq!(result.unwrap_err().error().code, ErrorCode::FocusChanged);
         assert!(!later_route_attempted.get());
@@ -2293,10 +2339,10 @@ mod tests {
             || Ok(true),
             |confirmable| *confirmable,
             |_| focus_changed(),
-            || {
+            Some(|| {
                 typed.set(true);
                 executed(ActionRoute::VirtualKeyboard)
-            },
+            }),
         );
         assert_eq!(result.unwrap_err().error().code, ErrorCode::FocusChanged);
         assert!(!typed.get());
@@ -2310,7 +2356,7 @@ mod tests {
                 || Ok(confirmable),
                 |confirmable| *confirmable,
                 |_| not_executed(),
-                not_executed,
+                Some(not_executed),
             );
             assert!(matches!(
                 result,
@@ -2339,10 +2385,10 @@ mod tests {
                     later_route_attempted.set(true);
                     executed(ActionRoute::ClipboardPaste)
                 },
-                || {
+                Some(|| {
                     later_route_attempted.set(true);
                     executed(ActionRoute::VirtualKeyboard)
-                },
+                }),
             );
             assert_eq!(result.unwrap_err().error().code, code);
             assert!(!later_route_attempted.get());
@@ -2355,10 +2401,10 @@ mod tests {
             || focus_changed().map(|_| true),
             |confirmable| *confirmable,
             |_| executed(ActionRoute::ClipboardPaste),
-            || {
+            Some(|| {
                 typed.set(true);
                 executed(ActionRoute::VirtualKeyboard)
-            },
+            }),
         );
         assert_eq!(result.unwrap_err().error().code, ErrorCode::FocusChanged);
         assert!(!typed.get());

@@ -5,25 +5,24 @@ use serde::{Deserialize, Serialize};
 
 use crate::{ConnectionId, DesktopId, DrivingSessionId};
 
-/// Names the desktop a request is about.
-///
-/// Observe, Query and Handover carry one as an optional `desktop` field. Act
-/// carries none: a batch runs on the desktop its cited observation was taken
-/// on, so the two cannot disagree.
+/// Which desktop.
+// Observe, Query and Handover carry one as an optional `desktop` field. Act
+// carries none: a batch runs on the desktop its cited observation was taken
+// on, so the two cannot disagree.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DesktopSelector {
-    /// A private desktop of the caller's own, stood up by the first request
-    /// that selects it. Where the caller is one connection, later requests
-    /// that select it find it as it was left; where each request is a caller
-    /// of its own, as under MCP 2026-07-28, each starts a new desktop. Either
-    /// way, `existing` with the `desktop_id` a result carries names it again.
+    /// Start a private desktop of your own. Send it once, and name the desktop
+    /// as `existing` afterwards: sent again, it can start another, empty one.
+    // Where the caller is one connection, later requests that select it find
+    // it as it was left; where each request is a caller of its own, as under
+    // MCP 2026-07-28, each starts a new desktop.
     Private {},
-    /// The operator's live desktop.
+    /// The user's own screen, which needs their permission.
     Live {},
-    /// A desktop Query listed, by the identifier it was listed under. Never
-    /// stands a desktop up: an identifier the controller no longer serves
-    /// is refused as `unknown_desktop`.
+    /// A desktop that is running, by the `desktop_id` a result gave.
+    // Never stands a desktop up: an identifier the controller no longer serves
+    // is refused as `unknown_desktop`.
     Existing { desktop_id: DesktopId },
 }
 

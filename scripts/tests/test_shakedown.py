@@ -392,6 +392,19 @@ class AnswerAgentTest(unittest.TestCase):
             [("question", "May I use your account?"), ("unanswered", 0),
              ("question", "One more.\nWhich desktop?"), ("answer", "yes")])
 
+    def test_a_yes_for_good_is_picked_in_the_codex_clis_prompt_where_it_offers_one(self):
+        elicitation = {"id": 1, "method": "mcpServer/elicitation/request", "params": {
+            "message": "Let the agent?", "_meta": {"persist": "always"}}}
+        for answer, result in (
+                ("always", {"action": "accept", "content": {}, "_meta": {"persist": "always"}}),
+                ("yes", {"action": "accept", "content": {}}),
+                ("no", {"action": "decline", "content": None})):
+            with self.subTest(answer):
+                codex, record = self.codex(answer, [[elicitation]])
+                self.assertEqual(codex.sent, [{"id": 1, "result": result}])
+                self.assertEqual([(line["through"], line["answer"]) for line in record
+                                  if line["event"] == "answer"], [("mcp", answer)])
+
     def test_a_yes_for_good_is_one_of_the_replies(self):
         elicitation = {"id": 1, "method": "mcpServer/elicitation/request",
                        "params": {"message": "Let the agent?"}}

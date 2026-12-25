@@ -106,7 +106,11 @@ live desktop's profile, capabilities, outputs and keyboard layout.
   put the question and goes by its answer, and where the client cannot put it,
   the agent asks in its conversation. The
   question has no required field, and for the Codex CLI no field at all, because
-  with approvals bypassed that is all it accepts by itself. An answer is
+  with approvals bypassed that is all it accepts by itself. How a person picks an
+  always in the app's own prompt differs for each, and `Form` in `question.rs`
+  says how. An always lasts until the person says that agents may no longer use
+  the thing: telling an agent to stop ends a yes for once and leaves an always.
+  An answer is
   recorded as its line is read, before the call that asked for it goes on, save
   a yes that comes after a Stop has withdrawn that call. The controller and the
   `waldo` CLI ask nothing. `waldo-settings` keeps the permissions given for
@@ -142,46 +146,42 @@ or as a setting declared in `waldo-settings` and documented in `docs/configurati
 tuning internals (poll intervals, quiet periods, deadlines, resource caps)
 stay internal.
 
-## The desktop-control skill
+## What agents read
 
-`plugins/waldo/skills/desktop-control/` is the driving guidance the plugin
-ships and the MCP server's instructions tell the model to load. The skill is
-that whole directory, in two kinds of file:
+Waldo tells an agent how to use it in four places, and says each thing in one of
+them:
 
-- `SKILL.md` is the body an agent loads whole, and holds what bears on every
-  session: the two desktops, untrusted content, the control loop, the
-  everyday action shapes, what an Act's outcome means, the grounding rules,
-  and how a program is launched, owned and cleaned up.
-  Keep the text after its front matter within 20,000 bytes. The Antigravity
-  CLI loads no more of a skill's body than 24,000, and the room between lets
-  a fact be added without the body being rearranged to fit it.
-- `references/<subject>.md` holds what an agent needs only at one moment: a
-  refusal to recover from, a rarer action, a kind of program. The body names
-  the file where the agent needs it, in backticks, by its path from the
-  skill's directory (`references/action-shapes.md`), and says when to read
-  it. The body keeps the rule an agent would otherwise break without
-  noticing, and the file carries the rest.
+- `plugins/waldo/skills/desktop-control/SKILL.md`, the skill the plugin ships,
+  says how to work with the tools: which desktop, permission, opening programs,
+  staying out of the person's way, and finishing. It is one file. The MCP server
+  serves it as a resource too, and a test fails on any other file beside it. The
+  Antigravity CLI loads no more than 24,000 bytes of its body.
+- The tools' descriptions, in `crates/waldo-mcp/src/guidance.rs`, say what each
+  tool does and how its result reads. Claude Code gives the model no more than
+  4,096 characters of one. The `permission` tool's is the whole of what counts as
+  a yes.
+- The doc comments on the request types, in `waldo-protocol` and in
+  `crates/waldo-mcp/src/permission.rs`, are the descriptions in the tools' input
+  schemas. They explain single actions, fields and predicates. What only a reader
+  of the code needs goes in a `//` comment there.
+- A refusal, an error or a limitation says what to do next, where it is worded.
 
-New guidance goes in a reference file unless every session needs it, and a
-fact is stated in one file only. `docs/usage.md` says what Waldo does, for a
-person looking it up; what an agent is to do is said in the skill and on no
-page. `docs/agent-guidance.md` tells the reader whose agent can neither load a
-skill nor read an MCP resource how to give it the skill's files. It names
-sections of `SKILL.md`, and changes when one of those is renamed. A file
-refers to another by the same path from the skill's directory, wherever the
-reference is written, since that path is also what resolves against the
-skill's URI when the skill is read as an MCP resource. The MCP server serves
-each file from a table in `crates/waldo-mcp/src/guidance.rs`, and its tests
-fail until a file added to or removed from the skill's directory is added to
-or removed from that table.
+The server's instructions, in `guidance.rs` as well, are for a client with no
+plugin. They repeat what a model must know before its first call, within 2,048
+characters.
 
-The skill's literal examples and stated facts change with the runtime, in the
-same change: a new action variant, a changed result field, a new way to name a
-desktop, a grounding rule learnt from an agent going wrong. The protocol tests
-decode every JSON example in the skill's directory through the protocol
-crate's wire types and require every action, predicate and desktop selector
-variant to have one, so a runtime change that outgrows the skill fails the
-gate until the skill catches up.
+The text is short on purpose. A sentence earns its place where the code bears it
+out and a capable agent could neither work it out nor see it in a schema or a
+result. What an agent needs only when something happens is said by the result it
+then gets. Text that is needed because a tool is awkward is a reason to mend the
+tool. A sentence is not added or reworded because one agent went wrong.
+
+The text changes with the runtime, in the same change, wherever that makes a
+sentence untrue. A test in `guidance.rs` decodes every JSON example in it as a
+request the tools take. `docs/usage.md` says what Waldo does, for a person looking
+it up. `docs/agent-guidance.md` tells the reader whose agent can neither load a
+skill nor read an MCP resource how to give it the skill. It names sections of
+`SKILL.md`, and changes when one of those is renamed.
 
 Defects in Waldo are reported on the public issue tracker named in the
 README.

@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use waldo_protocol::{ActRequest, ObserveRequest, QueryRequest, StopRequest};
 
 use crate::{
-    guidance::{ACT_TOOL, PERMISSION_TOOL},
+    guidance::{ACT_TOOL, OBSERVE_TOOL, PERMISSION_TOOL, QUERY_TOOL, STOP_TOOL},
     jsonrpc::RpcFailure,
     permission::PermissionRequest,
 };
@@ -92,28 +92,10 @@ fn is_false(value: &bool) -> bool {
 
 pub(crate) fn tools() -> Vec<Value> {
     vec![
-        tool::<ObserveRequest>(
-            "observe",
-            "Observe desktop",
-            r#"Capture an output, supported visible foreground window, or region of one desktop and return its screenshot with source and delivered-image coordinate mappings. desktop names the desktop: {"type":"existing","desktop_id":"ID"} for a desktop already started, by the desktop_id its results carry, which is how to name your private desktop after the request that started it; {"type":"private"} to start a private desktop, which fails with the reason where this installation cannot run one or the desktop does not start; or {"type":"live"} for the operator's live desktop, which needs their permission. Where they have said in the conversation that you may use it, report that with the permission tool first, and nobody is asked. Otherwise just send the request: where no yes stands, one about that desktop, by whatever name, has the operator's app ask them while it waits. Without a yes it is refused permission_needed, with nothing done and a message that says what to do. continue_from must cite a retained observation of the same source and returns explicit continuity metadata. include_accessibility true adds the elements of the window that has focus, with the handles act takes. To read or work in a window that does not have focus, name it in accessibility_window instead of focusing it, above all on the operator's live desktop, where taking the focus interrupts them. The image comes back even where the elements could not be read, and accessibility_limitation then says why."#,
-            true,
-            false,
-        ),
+        tool::<ObserveRequest>("observe", "Observe desktop", OBSERVE_TOOL, true, false),
         tool::<ActRequest>("act", "Act on desktop", ACT_TOOL, false, true),
-        tool::<QueryRequest>(
-            "query",
-            "Query desktop state",
-            r#"Inspect one desktop's outputs, workspaces, focus, capabilities, and optionally windows, and list every desktop Waldo serves, without changing anything on a desktop. desktop names the desktop as it does for observe, and a query of the live desktop needs the operator's permission just as observing it does: where they have said in the conversation that you may use it, report that with the permission tool first; otherwise just send the query, and their app asks them. {"type":"private"} starts a private desktop and the result carries its desktop_id: send it once, and name that desktop as existing in every later request, because private again can start another, empty desktop. capabilities.private_desktop says whether this installation can run a private desktop and, when it cannot, why."#,
-            true,
-            false,
-        ),
-        tool::<StopRequest>(
-            "stop",
-            "Stop desktop control",
-            "Cancel the active Waldo batch, withdraw every act sent before this stop that has not begun, release held input state, and release the driving lease on every desktop this server is driving. A withdrawn act is answered with the error cancelled, marked not retryable, in a message that names the stop, and none of its actions runs; do not send it again as a retry. An act sent after the stop starts afresh: it takes the lease again, or is refused lease_held where another connection drives the desktop, another connection's batch is still running there, or a lease on it is still being released. Closes no application and ends no private desktop.",
-            false,
-            false,
-        ),
+        tool::<QueryRequest>("query", "Query desktop state", QUERY_TOOL, true, false),
+        tool::<StopRequest>("stop", "Stop desktop control", STOP_TOOL, false, false),
         tool::<PermissionRequest>(
             "permission",
             "What you may use",
@@ -170,12 +152,6 @@ mod tests {
         assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
         assert_eq!(tools[1]["annotations"]["readOnlyHint"], false);
         assert_eq!(tools[1]["annotations"]["destructiveHint"], true);
-        assert!(
-            tools[1]["description"]
-                .as_str()
-                .unwrap()
-                .contains("desktop-control skill")
-        );
         assert_eq!(tools[2]["annotations"]["readOnlyHint"], true);
         assert_eq!(tools[3]["annotations"]["readOnlyHint"], false);
         assert_eq!(tools[3]["annotations"]["destructiveHint"], false);

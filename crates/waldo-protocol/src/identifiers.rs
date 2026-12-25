@@ -100,17 +100,15 @@ numeric_identifier!(
     DrivingSessionId
 );
 numeric_identifier!(
-    /// Session-local identity for one captured desktop observation, assigned
-    /// by the controller.
+    /// The `id` of an observation.
     ObservationId
 );
 numeric_identifier!(
-    /// Opaque identity for one driving-session clipboard preservation guard,
-    /// assigned by the controller.
+    /// The `preservation_id` that `clipboard_preserve` gave.
     ClipboardPreservationId
 );
 numeric_identifier!(
-    /// Stable Niri identity for one workspace during the compositor session.
+    /// The `id` of a workspace, from a query.
     WorkspaceId
 );
 
@@ -289,15 +287,15 @@ macro_rules! text_identifier {
 }
 
 text_identifier!(
-    /// Stable identifier for a compositor output within the active session.
+    /// The `id` of an output, from a query.
     OutputId
 );
 text_identifier!(
-    /// Stable identifier for a positively identified Niri window.
+    /// The `id` of a window, from a query with `include_windows` true.
     WindowId
 );
 text_identifier!(
-    /// Session-local opaque handle for an accessibility element.
+    /// The `handle` of an element, from an observation that listed it.
     ElementHandle
 );
 

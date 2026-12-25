@@ -82,15 +82,50 @@ impl Desktop {
         route: TextRoutePreference,
         cancellation: &ExecutionToken,
     ) -> Result<ActionExecution, ActionExecutionFailure> {
+        self.enter("XY", route, cancellation)
+    }
+
+    fn enter(
+        &self,
+        text: &str,
+        route: TextRoutePreference,
+        cancellation: &ExecutionToken,
+    ) -> Result<ActionExecution, ActionExecutionFailure> {
         let _runtime = self.runtime.enter();
         self.executor.execute_with_focus(
             &Action::Text {
-                text: "XY".into(),
+                text: text.into(),
                 route,
             },
             Some(&WindowId("17".into())),
             cancellation,
         )
+    }
+
+    /// Enters text that follows other input in its batch.
+    fn enter_behind_input(
+        &self,
+        text: &str,
+        route: TextRoutePreference,
+    ) -> Result<ActionExecution, ActionExecutionFailure> {
+        let _runtime = self.runtime.enter();
+        self.executor.execute_behind_input(
+            &Action::Text {
+                text: text.into(),
+                route,
+            },
+            Some(&WindowId("17".into())),
+            &token(),
+        )
+    }
+
+    /// Whether the keyboard was given text to type, and not only a chord.
+    fn typed(&self) -> bool {
+        self.keys
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|action| matches!(action, Action::Text { .. }))
     }
 
     fn clipboard(&self) -> &TestClipboard {
@@ -273,25 +308,17 @@ fn text_never_goes_into_a_field_that_may_be_in_another_window() {
 
 #[test]
 fn text_behind_other_input_is_keyboard_input_and_never_set_on_the_field() {
-    let behind = |desktop: &Desktop, text: &str, route| {
-        let _runtime = desktop.runtime.enter();
-        desktop.executor.execute_behind_input(
-            &Action::Text {
-                text: text.into(),
-                route,
-            },
-            Some(&WindowId("17".into())),
-            &token(),
-        )
-    };
-
     let desktop = Desktop::new(|_, _| Answer::AsUsual, |_| vec![]);
-    let typed = behind(&desktop, "XY", TextRoutePreference::Automatic).unwrap();
+    let typed = desktop
+        .enter_behind_input("XY", TextRoutePreference::Automatic)
+        .unwrap();
     assert_eq!(typed.route, ActionRoute::VirtualKeyboard);
     assert_eq!(desktop.sent_keys(), 1);
     assert_eq!(desktop.bus.field().text, "before");
 
-    let failure = behind(&desktop, "XY", TextRoutePreference::Accessibility).unwrap_err();
+    let failure = desktop
+        .enter_behind_input("XY", TextRoutePreference::Accessibility)
+        .unwrap_err();
     assert!(
         matches!(failure, ActionExecutionFailure::NotExecuted { .. }),
         "{failure:?}"
@@ -299,4 +326,69 @@ fn text_behind_other_input_is_keyboard_input_and_never_set_on_the_field() {
     assert_eq!(failure.error().code, ErrorCode::UnsupportedCapability);
     assert_eq!(desktop.sent_keys(), 1);
     assert_eq!(desktop.bus.field().text, "before");
+}
+
+/// The clipboard here says that a paste was taken and the field never shows
+/// it, so a paste that was sent ends indeterminate.
+#[test]
+fn automatic_never_presses_a_line_break_or_a_tab() {
+    for text in [
+        "one\ntwo",
+        "one\rtwo",
+        "one\r\ntwo",
+        "one\ttwo",
+        "drie\u{eb}n\n",
+    ] {
+        // The field takes text by accessibility, all of it as characters.
+        if text.is_ascii() {
+            let desktop = Desktop::new(|_, _| Answer::AsUsual, |_| vec![]);
+            let set = desktop
+                .enter(text, TextRoutePreference::Automatic, &token())
+                .unwrap();
+            assert_eq!(set.route, ActionRoute::Accessibility, "{text:?}");
+            assert_eq!(desktop.bus.field().text, format!("before{text}"));
+            assert_eq!(desktop.sent_keys(), 0);
+        }
+
+        // It cannot be read, where text without them is typed.
+        let unread = Desktop::new(
+            |call, _| {
+                if call == "Accessible.GetInterfaces" {
+                    Answer::Never
+                } else {
+                    Answer::AsUsual
+                }
+            },
+            |_| vec![],
+        );
+        // It can, and the text comes behind other input.
+        let behind = Desktop::new(|_, _| Answer::AsUsual, |_| vec![]);
+        for (desktop, sent) in [
+            (
+                &unread,
+                unread.enter(text, TextRoutePreference::Automatic, &token()),
+            ),
+            (
+                &behind,
+                behind.enter_behind_input(text, TextRoutePreference::Automatic),
+            ),
+        ] {
+            let Err(ActionExecutionFailure::Indeterminate { route, .. }) = sent else {
+                panic!("{text:?} was not pasted: {sent:?}")
+            };
+            assert_eq!(route, ActionRoute::ClipboardPaste, "{text:?}");
+            let sent = desktop.keys.lock().unwrap();
+            assert!(
+                matches!(sent[..], [Action::KeyChord { .. }]),
+                "{text:?} was not sent by the paste chord alone: {sent:?}"
+            );
+        }
+
+        // An agent that names the keyboard has the keys pressed.
+        let named = Desktop::new(|_, _| Answer::AsUsual, |_| vec![]);
+        named
+            .enter(text, TextRoutePreference::VirtualKeyboard, &token())
+            .unwrap();
+        assert!(named.typed());
+    }
 }

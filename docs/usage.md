@@ -68,8 +68,8 @@ where it can, a clipboard it had saved.
 | `act` | `observation_id`, ordered [`actions`](#actions), [`verification`](#verification) predicates | A receipt for each action, the application outcome and, when available, a resulting observation |
 | `stop` | Empty object | Cancels the client's batch, withdraws each `act` sent before it that has not begun, answered `cancelled`, and releases its driving lease and any held input on every desktop it drives, and touches no desktop the client does not drive; `released_sessions` lists each driving session it ended with its `desktop_id`, and `cleanup_limitation` says what cleanup could not restore, such as a preserved clipboard |
 
-A fifth tool, `permission`, takes optional `said`, `taken_back` and
-`needed` and returns what stands for both ([Permission](#permission)).
+A fifth tool, `permission`, takes optional `said`, `taken_back`, `told_to_stop`
+and `needed` and returns what stands for both ([Permission](#permission)).
 
 A tool result carries `isError` when the controller or the MCP server refuses
 the request, an `act` ends with a `stop_reason` other than `completed`, a `stop`
@@ -275,15 +275,14 @@ connection, and `stop` releases it on every desktop the server drives.
 
 The instructions are the driving guidance a client without the plugin gets
 before its first tool call: which desktop to work on, how to launch
-programs onto a private desktop and what to do when one ends. They name the
-`desktop-control` skill, which carries the rest, and the server serves every
-file of the skill as a resource at its path under `skill://desktop-control/`:
-the body at `skill://desktop-control/SKILL.md` and each file it names, such as
-`skill://desktop-control/references/action-shapes.md` (`resources/list` and
-`resources/read`, under both revisions), so a client without the plugin can
-read the whole of it.
-[Guidance for driving agents](agent-guidance.md) says how to give the skill's
-files to an agent that cannot read a server's resources either.
+programs onto a private desktop and end it, and what needs the person's
+permission. They name the
+`desktop-control` skill, which says how to work with the tools, and the server
+serves that as the resource `skill://desktop-control/SKILL.md` (`resources/list`
+and `resources/read`, under both revisions), so a client without the plugin can
+read it.
+[Guidance for driving agents](agent-guidance.md) says how to give the skill
+to an agent that cannot read a server's resources either.
 
 The server sends the controller one `act` at a time, in the order their
 lines arrive, each after every `stop` that arrived before it. A `stop`
@@ -334,7 +333,7 @@ whatever gave it:
 
 | Answer | What follows |
 | --- | --- |
-| Accepted | A yes for this once, or for good where the optional "always" is set. The request is served |
+| Accepted | A yes for this once, or for good where the person picked "always" and the client says so. The request is served |
 | Declined | The request is refused, and so is every later one while this `waldo-mcp` process runs, without another question, until the agent reports with `permission` that the person has said it may, or sends it with `taken_back`, which forgets the no, or the person gives a yes for good, here or in another session |
 | Cancelled | The request is refused. The next one puts the question again |
 
@@ -346,7 +345,7 @@ server does not hold, as after a restart, is answered `cancelled`, not
 retryable, and none of the actions in that copy runs. An earlier copy of the
 same `act` may have run. A `query`, `observe` or `permission` call that brings
 such a value is served as a new call. The answer that came with it is ignored,
-and so is any `taken_back` that a `permission` call reports. A yes it reports is
+and so is any `taken_back` or `told_to_stop` that a `permission` call reports. A yes it reports is
 not recorded again: where that yes no longer stands, the person is asked, unless
 they have taken it back since this process started. They are asked too where a
 `query` or `observe`, or what `needed` lists, still lacks a yes. Under the
@@ -370,16 +369,21 @@ The question never has a required field. Clients differ in what they do with
 it, as tried with Claude Code 2.1.358, Codex CLI 0.180.0 and Antigravity CLI
 1.6.4:
 
-- Claude Code shows it with the "always" field. With nobody there it cancels,
-  with its permission checks skipped too.
+- Claude Code shows it with an "always" field for each permission. With nobody
+  there it cancels, with its permission checks skipped too.
 - The Codex CLI shows it. With approvals bypassed it accepts by itself, but
-  only a question with no fields at all, so it is sent one without "always",
-  which says to tell the agent instead. `codex exec` without the bypass
-  cancels.
+  only a question with no fields at all. So it is sent one with none, and
+  `"_meta":{"persist":"always"}` beside the message, for which it offers "Always
+  allow". Where the person picks that, the reply carries the same `_meta`, and
+  the yes is for good for everything the question names. The CLI keeps nothing
+  itself, and sends no `persist` where it accepts by itself. `codex exec`
+  without the bypass cancels.
 - The Antigravity CLI shows its own "Do you want to proceed?" in place of the
   question, with the tool's name, so the person does not see there that a yes
-  covers the whole desktop, or all their accounts. With its permissions
-  skipped it accepts by itself.
+  covers the whole desktop, or all their accounts. The two choices there called
+  "always allow" reach Waldo as a plain yes. So after a yes for this once the
+  result has the agent tell the person that an always is given by telling the
+  agent. With its permissions skipped it accepts by itself.
 
 A client that does not declare form elicitation, or fails to put the question,
 leaves it to the agent: the request is refused, and the message tells the agent
@@ -421,19 +425,26 @@ it needs them.
 
 | `term` | Means |
 | --- | --- |
-| `once`, or left out | Until this `waldo-mcp` process ends. The client decides when that is: many keep the process until the person quits the app, through more than one session. It is not carried over: once the process has ended, the person is asked again, in a resumed conversation too. Where a yes for good already stands, it changes nothing |
+| `once`, or left out | Until the agent reports that it was told to stop, or this `waldo-mcp` process ends. The client decides when that is: many keep the process until the person quits the app, through more than one session. It is not carried over: once the process has ended, the person is asked again, in a resumed conversation too. Where a yes for good already stands, it changes nothing |
 | `always` | For good, for every agent that uses this configuration home |
 
 `taken_back` lists what the person no longer allows, as in
 `{"taken_back":["live_desktop"]}`. Any yes to it is over at once, a yes for good
-included, which is then gone for every agent, and so is a no. In one call
-`taken_back` is dealt with first, then `said`, then `needed`.
+included, which is then gone for every agent, and so is a no.
 
-It also holds for calls sent before it that still wait, as behind another
-question. They do not have the person asked for what was taken back: a request
+`told_to_stop` lists what the agent was using when the person told it to stop,
+where they did not say that it may no longer use it, as in
+`{"told_to_stop":["live_desktop"]}`. A yes for this once is over, a yes for good
+stands, for this agent as for every other, and so does a no.
+
+In one call these two are dealt with first, then `said`, then `needed`.
+
+Both also hold for calls sent before them that still wait, as behind another
+question. They do not have the person asked for what was ended so: a request
 for the live desktop is refused, and a `permission` call answers `declined`.
 Only a yes given after it lets them go on, such as the person's answer to a
-question that was already on their screen. A request sent after it has the
+question that was already on their screen, or one for good that a stop left
+standing. A request sent after it has the
 person asked as usual.
 
 `needed` lists what the agent's task needs, `live_desktop`, `accounts` or both.
@@ -445,8 +456,11 @@ Where no yes stands for some of it, the person is asked, in one question:
 
 The result gives what stands. Where the call wanted a yes, it also gives the
 `outcome`: `permitted`, `declined`, `dismissed`, or `ask_in_conversation` where
-the client cannot put the question. It is `declined` too where the person took
-back something the call wants after it was sent. `asked_now` then says whether
+the client cannot put the question. It is `declined` too where the person ended
+their yes to something the call wants after it was sent. Where it is not
+`permitted`, a `message` tells the agent what to do, in the words of the refusal a
+request for the live desktop gets. Beside `permitted` there is one only after a
+yes in the Antigravity CLI, as above. `asked_now` says whether
 the person was asked during this call, or the outcome comes from what they had
 said before. Each permission reads `once` or `always` where such a yes stands,
 `ask` where none does, and `declined` where the person has said no to it since
@@ -458,7 +472,8 @@ not ask for that one again.
 ```
 
 Another tool's result carries `permission_asked_now`, always `true`, where the
-person was asked for that request and it was then served.
+person was asked for that request and it was then served, and
+`permission_message` where the agent is to pass something on.
 
 Where a yes for good could not be kept, or one could not be taken back, the
 result carries `isError` and a `limitation` that says why. A yes that could
@@ -1071,7 +1086,8 @@ input, then say "the application did not answer its accessibility bus within
   the first read that goes unanswered, without waiting out its timeout.
 - Text entry ends its search for the focused field at the first unanswered
   call. The automatic route then types with the virtual keyboard, and
-  pastes with nothing to read back where the keyboard refuses before
+  pastes with nothing to read back where the text holds a line break or a tab,
+  or where the keyboard refuses before
   sending anything, as for a character the layout cannot type. Typed text is
   then `executed`, and nothing says that the application did not answer. The
   clipboard-paste route pastes with nothing to read back, and the
@@ -1125,16 +1141,19 @@ text action without it is refused as an invalid request. Except after other
 input, the automatic route tries the accessibility route first. Where that is unavailable, it pastes
 where it could read the focused field, and so can check the paste
 afterwards, and otherwise types with the virtual keyboard, trying the
-other of the two only where the first refused before sending anything. It
+other of the two only where the first refused before sending anything. Text
+that holds a line break or a tab it never types: it pastes that, whether or not
+it can check the paste, and gives the paste's refusal where there is one. It
 tries no other route after a `focus_changed`, `stale_accessibility_target`
 or `cancelled` refusal, nor once a route is `indeterminate`.
 
 Every text route places its text the same way: at the caret, or in place of
 the selection, with the rest of the field as it was. Line breaks and tabs
-differ by route. The virtual keyboard types a line break (`\n`, `\r` or
+differ by route. The `virtual_keyboard` route types a line break (`\n`, `\r` or
 `\r\n`) as one Return key press and a tab as a Tab key press, which the
-application handles as keys: a single-line field may submit, and Tab may move
-focus, where a paste or the accessibility route would insert the characters.
+application handles as keys: a chat box may send the message, a single-line
+field may submit, and Tab may move
+focus. The other routes put the characters in, `automatic` among them.
 The accessibility route sets that edit through the field's editable-text
 interface and leaves the caret after the text, as a paste or typing would; it
 enters ASCII text only, since toolkits count the length of other text
@@ -1248,7 +1267,8 @@ text goes to something that is not a text field, such as a canvas, put a
 
 By `automatic`, text after other input is typed where it is all ASCII, and
 pasted where the keyboard refuses before sending anything. Other text is
-pasted where the field can be read, and otherwise typed.
+pasted where the field can be read, and otherwise typed. Text that holds a line
+break or a tab is pasted, never typed.
 
 Some windows do not show their focus at all: the desktop has no accessibility
 backend, the window has no accessibility tree, or it lists too many elements to
@@ -1291,9 +1311,8 @@ has seen a program take the clipboard before the paste chord, no chord is sent
 and the paste fails with a retryable `backend_failure`; the last check before
 the chord asks the compositor nothing, so a takeover Waldo has not yet been
 told of is followed by the chord. The automatic route goes on to type the text
-with the virtual keyboard only where it pasted first; where it came to the
-paste because typing refused before sending anything, that refusal of the
-paste is its answer. Waldo serves the contents it put back from `waldod`
+with the virtual keyboard only where it pasted first and the text holds no line
+break or tab; otherwise the refusal of the paste is its answer. Waldo serves the contents it put back from `waldod`
 itself, and so it does what `clipboard_write` and `clipboard_write_offer` put on
 the clipboard. They last only while `waldod` runs: stopping or restarting the
 service, as an upgrade does, leaves the clipboard empty unless a clipboard

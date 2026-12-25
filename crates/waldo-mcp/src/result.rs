@@ -84,7 +84,7 @@ pub(crate) fn tool_response(mut response: ServerMessage, presentation: ImagePres
         // resulting image can be shown, and repeating them is not safe.
         response["presentation_error"] = serde_json::to_value(ProtocolError {
             code: ErrorCode::Internal,
-            message: format!("image presentation failed: {error}"),
+            message: format!("the picture could not be prepared: {error}. An act this came from has still run as its receipts say, so observe again and do not repeat it"),
             retryable: false,
         })
         .expect("protocol errors serialise");
@@ -107,9 +107,17 @@ pub(crate) fn tool_response(mut response: ServerMessage, presentation: ImagePres
 }
 
 /// Adds to the result of a call the person was asked for that they were asked
-/// just now, and what of their answer could not be kept.
-pub(crate) fn note_permission_asked(result: &mut Value, limitations: &[String]) {
+/// just now, what of their answer could not be kept, and what the agent is to
+/// pass on to them.
+pub(crate) fn note_permission_asked(
+    result: &mut Value,
+    limitations: &[String],
+    to_pass_on: Option<&str>,
+) {
     result["structuredContent"]["permission_asked_now"] = json!(true);
+    if let Some(message) = to_pass_on {
+        result["structuredContent"]["permission_message"] = json!(message);
+    }
     if !limitations.is_empty() {
         result["structuredContent"]["permission_limitation"] = json!(limitations.join(" "));
     }
@@ -318,11 +326,16 @@ pub(crate) fn transport_failure(error: TransportError) -> Value {
     let (message, retryable) = match error {
         TransportError::OutcomeUnknown { reason } => (
             format!(
-                "the action may have executed; a fresh Observe is required before deciding what to do next: {reason}"
+                "the request may have run, but its answer was lost: {reason}. Observe before you decide whether to send it again"
             ),
             false,
         ),
-        error => (error.to_string(), true),
+        error => (
+            format!(
+                "Waldo's service gave no usable answer: {error}. Try once more and, if that fails too, tell the user. Leave restarting `waldod` to them, since it ends every private desktop"
+            ),
+            true,
+        ),
     };
     tool_failure(ProtocolError::backend_failure(message, retryable))
 }

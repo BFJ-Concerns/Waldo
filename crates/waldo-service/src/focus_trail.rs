@@ -541,7 +541,7 @@ fn not_shown(message: &str) -> ActionExecutionFailure {
     })
 }
 
-const NOT_SHOWN: &str = "the window did not show in time that it had handled the input before this text: the focus did not move, and what the focused element holds, its caret and its selection did not change. The text was not entered, since that input may still move the focus. It may also have had nothing to change, as a click in a field that had the focus already. See in the picture where the focus is, then send the text as the first action of the next batch";
+const NOT_SHOWN: &str = "the window did not show in time that it had handled the input before this text: either the focus did not move, and what the focused element holds, its caret and its selection did not change, or the window no longer shows where its focus is. The text was not entered, since that input may still move the focus. It may also have had nothing to change, as a click in a field that had the focus already. See in the picture where the focus is, then send the text as the first action of the next batch";
 const NOT_LISTED: &str = "the window did not show where its focus was when the input before this text was sent, as a page that is still loading may not, so nothing shows whether it has handled that input. The text was not entered. See in the picture where the focus is, then send the text as the first action of the next batch";
 const TAKES_NO_TEXT: &str = "the input before this text left the focus on something that takes no text, or on nothing, so the text was not entered. That input may still open a window or move the focus. See in the picture where the focus is, then send the text as the first action of the next batch";
 

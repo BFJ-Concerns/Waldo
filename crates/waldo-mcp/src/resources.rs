@@ -1,11 +1,10 @@
-//! The MCP resources the server serves: every file of the desktop-control
-//! skill, so that a client without the plugin can read the whole of the
-//! driving guidance.
+//! The MCP resource the server serves: the desktop-control skill, so that a
+//! client without the plugin can read the driving guidance.
 
 use serde_json::{Value, json};
 
 use crate::{
-    guidance::{SKILL_URI, SKILL_URI_PREFIX, read_resource, skill_resources},
+    guidance::{SKILL_URI, read_resource, skill_resource},
     jsonrpc::RpcFailure,
     revision::Era,
 };
@@ -16,7 +15,7 @@ const RESOURCE_NOT_FOUND: i32 = -32002;
 
 /// The `resources/list` result.
 pub(crate) fn list(era: Era) -> Value {
-    era.complete(era.cacheable(json!({ "resources": skill_resources() })))
+    era.complete(era.cacheable(json!({ "resources": [skill_resource()] })))
 }
 
 /// The `resources/templates/list` result: the server serves no templated
@@ -40,8 +39,7 @@ pub(crate) fn read(era: Era, params: Option<&Value>) -> Result<Value, RpcFailure
     };
     let contents = read_resource(uri).ok_or_else(|| {
         let message = format!(
-            "no resource at {uri}: this server serves the desktop-control skill, \
-             {SKILL_URI} and the files it names under {SKILL_URI_PREFIX}"
+            "no resource at {uri}: this server serves the desktop-control skill, at {SKILL_URI}"
         );
         match era {
             Era::Modern => RpcFailure::invalid_params(message),
