@@ -6,7 +6,7 @@ use waldo_protocol::{
 };
 
 use crate::{
-    act::act,
+    act::{LAPSED_LEASE_LEFT, act},
     desktop::DesktopEnd,
     observe::{observe, validate_observe_shape},
     server::{ServiceState, enable_capture_capability},
@@ -15,7 +15,7 @@ use crate::{
 /// A request's answer, as it is to be written.
 pub(crate) struct Reply {
     pub message: ServerMessage,
-    /// What the message says each desktop's clean-up left undone, for telling
+    /// What the message says a clean-up left undone on each desktop, for telling
     /// it elsewhere where the message cannot be written.
     pub unrestored: Vec<(DesktopId, String)>,
 }
@@ -50,8 +50,24 @@ pub(crate) async fn answer(
     if let ClientMessage::Stop { request_id, .. } = message {
         return stop(request_id, state, connection_id).await;
     }
+    let act_desktop = match &message {
+        ClientMessage::Act { request, .. } => state
+            .controller
+            .lock()
+            .await
+            .observation_desktop(connection_id, request.observation_id),
+        _ => None,
+    };
     let message = dispatch(message, state, connection_id, peer_process, act_ready).await;
     let unrestored = match &message {
+        // An earlier lease's, which this reply was the only one to carry.
+        ServerMessage::Acted { result, .. } => act_desktop.zip(
+            result
+                .previous_lease_limitation
+                .as_deref()
+                .and_then(|told| told.strip_prefix(LAPSED_LEASE_LEFT))
+                .map(str::to_owned),
+        ),
         ServerMessage::HandedOver { result, .. } => {
             let states = state.controller.lock().await.desktop_states();
             states

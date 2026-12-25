@@ -676,9 +676,11 @@ async fn serve_connection(
                         Some(ready_tx),
                     )
                     .await;
-                    write_unless_shutdown(
-                        &mut *request_writer.lock().await,
-                        &reply.message,
+                    write_reply(
+                        &request_writer,
+                        Vec::new(),
+                        reply,
+                        &request_state,
                         &mut request_shutdown,
                     )
                     .await
