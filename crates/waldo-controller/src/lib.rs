@@ -94,9 +94,10 @@ pub struct ObservationGrounding {
     /// focus.
     pub accessibility_window: Option<WindowId>,
     pub cursor_position: Option<waldo_protocol::LogicalPoint>,
-    /// Cursor-inclusive fingerprint used for continuation and cursor-only evidence.
+    /// Cursor-inclusive fingerprint used for cursor-only evidence.
     pub frame_fingerprint: u64,
-    /// Cursor-free fingerprint used for application-state change predicates.
+    /// Cursor-free fingerprint used for continuation and application-state
+    /// change predicates.
     pub application_frame_fingerprint: u64,
     /// The cursor-free frame's pixels, which tell a text caret's blink from a
     /// change. Only a connection's [`OBSERVATIONS_WITH_PIXELS`] newest

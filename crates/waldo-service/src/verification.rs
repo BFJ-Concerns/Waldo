@@ -9,12 +9,7 @@ use waldo_protocol::{
     Predicate, ProtocolError, SourceSelector, WindowId,
 };
 
-use crate::{
-    caret::{Watched, changed_beyond_caret},
-    desktop::Desktop,
-    observe::{CapturedObservation, capture_frame},
-    server::ServiceState,
-};
+use crate::{caret::Watched, desktop::Desktop, observe::CapturedObservation, server::ServiceState};
 
 /// Predicates validated before mutation with any retained frame evidence attached.
 pub(crate) struct VerificationPlan {
@@ -149,46 +144,16 @@ impl VerificationPlan {
         let mut frames_changed = BTreeMap::new();
         let mut unplaced_blink = false;
         for (from, prior) in &self.prior_frames {
-            let changed =
-                if prior.application_frame_fingerprint == captured.application_frame_fingerprint {
-                    false
-                } else {
-                    let (earlier, later, scale, token) = (
-                        prior.application_pixels.png(),
-                        Arc::clone(&captured.application_png),
-                        captured.observation.coordinates.scale,
-                        cancellation.clone(),
-                    );
-                    let source = captured.observation.source.clone();
-                    let inspector = Arc::clone(&desktop.inspector);
-                    let capturer = Arc::clone(&desktop.capturer);
-                    let watched = tokio::task::spawn_blocking(move || {
-                        changed_beyond_caret(
-                            &earlier,
-                            &later,
-                            scale,
-                            || token.is_cancelled(),
-                            || {
-                                capture_frame(
-                                    &source,
-                                    inspector.as_ref(),
-                                    capturer.as_ref(),
-                                    false,
-                                    Some(&token),
-                                )
-                                .map(|frame| frame.application_png)
-                            },
-                        )
-                    })
-                    .await
-                    .map_err(|error| verification_backend(error.to_string()))??
-                    .ok_or_else(|| {
-                        ProtocolError::cancelled("a Stop interrupted the frame comparison")
-                    })?;
-                    unplaced_blink |= watched == Watched::UnplacedBlink;
-                    watched == Watched::Change
-                };
-            frames_changed.insert(*from, changed);
+            let watched = captured
+                .compared_with(
+                    prior.application_frame_fingerprint,
+                    &prior.application_pixels,
+                    desktop,
+                    Some(cancellation),
+                )
+                .await?;
+            unplaced_blink |= watched == Watched::UnplacedBlink;
+            frames_changed.insert(*from, watched == Watched::Change);
         }
 
         let results = self
