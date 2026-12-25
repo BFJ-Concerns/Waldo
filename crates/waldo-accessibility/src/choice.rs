@@ -11,8 +11,8 @@ use waldo_controller::ExecutionToken;
 use waldo_protocol::{ActionRoute, ErrorCode, ProtocolError};
 
 use crate::{
-    ACCESSIBLE, ACTION, CHROMIUM, GECKO, ObjectKey, ReadError, SELECTION, action_names,
-    after_dispatch,
+    ACCESSIBLE, ACTION, CHROMIUM, GECKO, ObjectKey, OrGone as _, PAGE_ROLE, ReadError, SELECTION,
+    action_names, after_dispatch,
     bus::{Bus, Object},
     confirm_resolved, object_key, proxy, read_before_action, read_states, require_interface,
     require_true, required, stale_target, toolkit,
@@ -35,13 +35,19 @@ const CLICKS: [&str; 6] = [
     "clickAncestor",
     "doDefault",
 ];
-/// The roles of an option that a menu or a list can take off the screen as it
-/// is chosen. A tab or a row that leaves may have been closed or opened instead.
-const OPTIONS: [&str; 2] = ["list item", MENU_ITEM];
+/// The roles of what holds options and can close as one of them is chosen.
+const MENUS: [&str; 4] = ["menu", "popup menu", "menu bar", "list box"];
+/// How far above an option its menu and its page are looked for.
+const MENU_DEPTH: usize = 128;
+/// The role of what holds an application's windows.
+const APPLICATION_ROLE: &str = "application";
 const MENU_ITEM: &str = "menu item";
 const TAB: &str = "page tab";
 /// Refuses what a browser does not list as something to choose.
 const NOT_SELECTABLE: &str = "the browser does not list the element as one that can be selected; nothing was sent. An action the element lists may do what is wanted";
+/// Refuses what a browser lists as disabled, which it may tell the page of all
+/// the same.
+const DISABLED: &str = "the browser lists the element as disabled, so it cannot be chosen as things stand; nothing was sent";
 /// The roles of what holds options that their parent can only highlight.
 const HIGHLIGHTING: [&str; 3] = ["combo box", "menu", "popup menu"];
 /// How far above an option its drop-down is looked for. GTK 4 puts five
@@ -60,7 +66,8 @@ const ONLY_HIGHLIGHTED: &str = "the element is in a drop-down or a menu whose ap
 /// is chosen through its parent, save in a drop-down or a menu: GTK and Qt then
 /// move the highlight, show the option as selected and keep the value they had,
 /// so it is refused, whether or not it shows as selected already. `window_held`
-/// is called before the last read, of the place in a list that names the target.
+/// is called before the last read, of the place in a list that names the target,
+/// and before an element already selected is left.
 pub(crate) fn select(
     bus: &Bus<'_>,
     key: &ObjectKey,
@@ -73,7 +80,7 @@ pub(crate) fn select(
     let already = states.contains(State::Selected);
     if let Some(CHROMIUM | GECKO) = read_before_action(toolkit(bus, key))?.as_deref() {
         if already {
-            return Ok(());
+            return window_held();
         }
         return click(
             bus,
@@ -95,7 +102,7 @@ pub(crate) fn select(
         ));
     }
     if already {
-        return Ok(());
+        return window_held();
     }
     // An element with no parent has nothing to select it, and a
     // fresh handle for it would have no parent either.
@@ -183,12 +190,20 @@ fn click(
     if !interfaces.contains(Interface::Action) {
         return Err(not_selectable());
     }
+    if !states.contains(State::Enabled) {
+        return Err(ActionExecutionFailure::not_executed(
+            ProtocolError::unsupported_capability(DISABLED),
+        ));
+    }
     let role = read_before_action(role_of(accessible))?;
     // Chrome does not mark the tabs of its own window as selectable, nor
     // Firefox the items of a menu that a page draws.
-    let selectable = states.contains(State::Selectable)
-        || role == MENU_ITEM
-        || role == TAB && states.contains(State::Enabled);
+    let selectable = states.contains(State::Selectable) || role == MENU_ITEM || role == TAB;
+    let menu = if shows(states) {
+        read_before_action(OpenMenu::around(bus, accessible))?
+    } else {
+        None
+    };
     let actions = proxy(bus, key, ACTION).map_err(ActionExecutionFailure::not_executed)?;
     // The browser is told the action by its place in its list, which it may
     // change at any time, so the names are the last thing read.
@@ -204,9 +219,75 @@ fn click(
         actions.call("DoAction", &(index as i32)),
         "select accessibility element",
     )?;
-    let can_leave =
-        states.contains(State::Showing) && (select.is_some() || OPTIONS.contains(&role.as_str()));
-    confirm_selected(cancellation, || chosen(accessible, can_leave))
+    confirm_selected(cancellation, || chosen(bus, accessible, menu.as_ref()))
+}
+
+/// Whether an element in `states` is there and on the screen. Firefox goes on
+/// answering for one that has gone, as defunct.
+fn shows(states: StateSet) -> bool {
+    states.contains(State::Showing) && !states.contains(State::Defunct)
+}
+
+/// A menu or a list that was on the screen before one of its options was
+/// chosen.
+struct OpenMenu {
+    menu: ObjectKey,
+    /// The page the menu is in, or the window where it is the browser's own.
+    page: ObjectKey,
+}
+
+impl OpenMenu {
+    /// The menu that shows `option`; `None` where nothing that can close
+    /// does.
+    fn around(bus: &Bus<'_>, option: &Object<'_>) -> Result<Option<Self>, ReadError> {
+        let mut menu = None;
+        let mut below = None;
+        let mut above = parent_of(option)?;
+        for _ in 0..MENU_DEPTH {
+            let Some(key) = above else { break };
+            let holder = proxy(bus, &key, ACCESSIBLE)?;
+            let role = role_of(&holder)?;
+            if role == APPLICATION_ROLE {
+                break;
+            }
+            if menu.is_none() && MENUS.contains(&role.as_str()) {
+                if !shows(read_states(&holder)?) {
+                    return Ok(None);
+                }
+                menu = Some(key.clone());
+            }
+            above = parent_of(&holder)?;
+            below = Some(key.clone());
+            if role == PAGE_ROLE {
+                break;
+            }
+        }
+        Ok(menu.zip(below).map(|(menu, page)| Self { menu, page }))
+    }
+
+    /// Whether the menu has closed. It is a failure where what it was in is no
+    /// longer on the screen either, since the menu then went for that reason.
+    fn closed(&self, bus: &Bus<'_>) -> Result<bool, ActionExecutionFailure> {
+        let shown = |key| {
+            let states = proxy(bus, key, ACCESSIBLE)
+                .map_err(ReadError::from)
+                .and_then(|element| read_states(&element))
+                .or_gone()
+                .map_err(|error| {
+                    ActionExecutionFailure::indeterminate(ActionRoute::Accessibility, error)
+                })?;
+            Ok(states.is_some_and(shows))
+        };
+        if shown(&self.menu)? {
+            return Ok(false);
+        }
+        if shown(&self.page)? {
+            return Ok(true);
+        }
+        Err(not_seen_selected(
+            "the application accepted the selection, but the page or the window the element was in went away before the element showed as selected",
+        ))
+    }
 }
 
 pub(crate) fn parent_of(accessible: &Object<'_>) -> Result<Option<ObjectKey>, ReadError> {
@@ -242,26 +323,33 @@ fn only_highlights(bus: &Bus<'_>, parent: &ObjectKey) -> Result<bool, ReadError>
     Ok(false)
 }
 
-/// Whether an option asked to be chosen now shows as selected, or has left
-/// the screen that showed it, as an option does when its choice closes the
-/// menu it was in. `can_leave` says that it was on the screen and that leaving
-/// is a sign of that. Firefox goes on answering for such an option, as defunct.
-fn chosen(accessible: &Object<'_>, can_leave: bool) -> Result<bool, ActionExecutionFailure> {
-    match read_states(accessible) {
-        Ok(states) => {
-            let left = !states.contains(State::Showing) || states.contains(State::Defunct);
-            Ok(states.contains(State::Selected) || can_leave && left)
-        }
-        Err(ReadError::Gone) if can_leave => Ok(true),
-        read => confirm_resolved(read).map(|_| false).map_err(|error| {
+/// Whether an option asked to be chosen now shows as selected, or has left the
+/// screen with the `menu` that showed it, as it does when its choice closes the
+/// menu. An option that leaves a menu still open may have been removed instead.
+fn chosen(
+    bus: &Bus<'_>,
+    accessible: &Object<'_>,
+    menu: Option<&OpenMenu>,
+) -> Result<bool, ActionExecutionFailure> {
+    let read = match read_states(accessible) {
+        Err(ReadError::Gone) if menu.is_some() => Ok(None),
+        read => confirm_resolved(read).map(Some).map_err(|error| {
             ActionExecutionFailure::indeterminate(ActionRoute::Accessibility, error)
         }),
+    };
+    let states = read?;
+    if states.is_some_and(|states| states.contains(State::Selected)) {
+        return Ok(true);
+    }
+    match menu {
+        Some(menu) if !states.is_some_and(shows) => menu.closed(bus),
+        _ => Ok(false),
     }
 }
 
 /// Asks `selected` until it says so. An element that is not seen to be
 /// selected by the deadline leaves the action indeterminate.
-fn confirm_selected(
+pub(crate) fn confirm_selected(
     cancellation: &ExecutionToken,
     selected: impl Fn() -> Result<bool, ActionExecutionFailure>,
 ) -> Result<(), ActionExecutionFailure> {
@@ -270,16 +358,21 @@ fn confirm_selected(
         if selected()? {
             return Ok(());
         }
+        if cancellation.is_cancelled() {
+            return Err(ActionExecutionFailure::indeterminate(
+                ActionRoute::Accessibility,
+                ProtocolError::cancelled(
+                    "the application accepted the selection, but the batch was stopped before the element showed as selected",
+                ),
+            ));
+        }
         let now = Instant::now();
-        let message = if cancellation.is_cancelled() {
-            "the application accepted the selection, but the batch was stopped before the element showed as selected"
-        } else if now >= deadline {
-            "the application accepted the selection, but the element did not show as selected before the deadline"
-        } else {
-            thread::sleep(SELECTION_POLL.min(deadline - now));
-            continue;
-        };
-        return Err(not_seen_selected(message));
+        if now >= deadline {
+            return Err(not_seen_selected(
+                "the application accepted the selection, but the element did not show as selected before the deadline",
+            ));
+        }
+        thread::sleep(SELECTION_POLL.min(deadline - now));
     }
 }
 

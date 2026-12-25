@@ -862,7 +862,8 @@ choose options, tabs, tree items and rows while another window has focus. These 
   and replaces it in Firefox.
 
 `select` is `executed` once the option shows as chosen, or has left the screen
-with the menu it was in. It leaves an option that is already chosen as it is.
+with the menu it was in. It leaves an option that is already chosen as it is,
+and refuses a disabled one with `unsupported_capability`, sending nothing.
 Where neither is seen within a second it is `indeterminate`, as with a list a
 page draws itself without marking what is chosen.
 

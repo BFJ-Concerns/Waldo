@@ -659,8 +659,13 @@ fn set_text_script(
     ]
 }
 
+/// What a browser lists on whatever is not disabled.
+const ENABLED: atspi_common::State = atspi_common::State::Enabled;
+
+/// One call a peer expects, with its answer.
+type Expected = (&'static str, &'static str, Reply);
 /// The calls a peer expects, in order, each with its answer.
-type Script = Vec<(&'static str, &'static str, Reply)>;
+type Script = Vec<Expected>;
 
 /// The reads that find an option, in `states`, that takes actions.
 fn option_script(states: StateSet) -> Script {
@@ -797,7 +802,7 @@ fn dispatches() -> Vec<Dispatch> {
         },
         Dispatch {
             operation: AccessibilityOperation::Select {},
-            reads: browser_reads(StateSet::empty(), "Chromium", "list item"),
+            reads: browser_reads(ENABLED.into(), "Chromium", "list item"),
             place: select_action_reads(),
             change: (ACTION, "DoAction"),
         },
@@ -1177,7 +1182,7 @@ fn select(
 #[test]
 fn an_option_is_chosen_by_its_own_action_and_waited_for() {
     let selected = StateSet::new(atspi_common::State::Selected);
-    let mut script = page_option(StateSet::empty());
+    let mut script = page_option(ENABLED.into());
     script.extend([
         (ACTION, "DoAction", Reply::Bool(true)),
         (ACCESSIBLE, "GetState", Reply::States(StateSet::empty())),
@@ -1201,7 +1206,7 @@ fn an_option_already_chosen_is_left_alone() {
 
 #[test]
 fn an_option_that_never_shows_as_chosen_is_indeterminate_at_the_deadline() {
-    let mut script = page_option(StateSet::empty());
+    let mut script = page_option(ENABLED.into());
     script.extend([
         (ACTION, "DoAction", Reply::Bool(true)),
         (
@@ -1309,7 +1314,7 @@ fn chromium_alone_is_asked_for_its_page() {
 #[test]
 fn a_browser_chooses_what_it_lists_as_selectable_by_its_click() {
     use atspi_common::State;
-    let selectable = StateSet::new(State::Selectable);
+    let selectable = StateSet::new(State::Selectable | ENABLED);
     let chosen: [(&'static str, &'static [_], StateSet, _); 5] = [
         ("Gecko", &[("press", "", ";;")], selectable, "page tab"),
         ("Gecko", &[("activate", "", ";;")], selectable, "tree item"),
@@ -1320,17 +1325,12 @@ fn a_browser_chooses_what_it_lists_as_selectable_by_its_click() {
             "table row",
         ),
         // An item of a menu the page draws.
-        (
-            "Gecko",
-            &[("click", "", ";;")],
-            StateSet::empty(),
-            "menu item",
-        ),
+        ("Gecko", &[("click", "", ";;")], ENABLED.into(), "menu item"),
         // A tab of the browser's own window.
         (
             "Chromium",
             &[("doDefault", "", ";;")],
-            StateSet::new(State::Enabled),
+            ENABLED.into(),
             "page tab",
         ),
     ];
@@ -1353,7 +1353,7 @@ fn a_browser_chooses_what_it_lists_as_selectable_by_its_click() {
 
 #[test]
 fn a_browser_is_not_asked_to_choose_what_it_does_not_list_as_selectable() {
-    let mut script = browser_reads(StateSet::empty(), "Gecko", "button");
+    let mut script = browser_reads(ENABLED.into(), "Gecko", "button");
     script.push((ACTION, "GetActions", Reply::Actions(&[("press", "", ";;")])));
     with_script(script, |connection| {
         let error = select(connection, &token()).unwrap_err();
@@ -1365,8 +1365,9 @@ fn a_browser_is_not_asked_to_choose_what_it_does_not_list_as_selectable() {
 #[test]
 fn a_row_that_leaves_the_screen_when_clicked_was_not_seen_chosen() {
     use atspi_common::State;
-    let states = StateSet::new(State::Selectable | State::Showing);
+    let states = StateSet::new(State::Selectable | State::Showing | ENABLED);
     let mut script = browser_reads(states, "Chromium", "table row");
+    script.extend(held_in(&[("table", None), ("document web", None)]));
     script.extend([
         (ACTION, "GetActions", Reply::Actions(&[("click", "", ";;")])),
         (ACTION, "DoAction", Reply::Bool(true)),
@@ -1385,54 +1386,183 @@ fn a_row_that_leaves_the_screen_when_clicked_was_not_seen_chosen() {
     });
 }
 
+/// The reads that go up from an option, or from what holds it, through the
+/// elements above it, each in a role and, where its states are read, in those.
+fn held_in(above: &[(&'static str, Option<StateSet>)]) -> Script {
+    let mut script = vec![(PROPERTIES, "Get", Reply::ItselfAsProperty)];
+    for (role, states) in above {
+        script.push((ACCESSIBLE, "GetRoleName", Reply::Text(role)));
+        if let Some(states) = states {
+            script.push((ACCESSIBLE, "GetState", Reply::States(*states)));
+        }
+        if *role != "application" {
+            script.push((PROPERTIES, "Get", Reply::ItselfAsProperty));
+        }
+    }
+    script
+}
+
+/// The calls that choose an option showing in `above`, up to its choice.
+fn option_chosen_in(above: &[(&'static str, Option<StateSet>)]) -> Script {
+    let mut script = browser_reads(
+        StateSet::new(atspi_common::State::Showing | ENABLED),
+        "Chromium",
+        "menu item",
+    );
+    script.extend(held_in(above));
+    script.extend(select_action_reads());
+    script.push((ACTION, "DoAction", Reply::Bool(true)));
+    script
+}
+
+fn states_read(states: StateSet) -> Expected {
+    (ACCESSIBLE, "GetState", Reply::States(states))
+}
+
+fn gone() -> Expected {
+    let gone = fdo::Error::UnknownObject("closed".into());
+    (ACCESSIBLE, "GetState", Reply::Error(gone))
+}
+
 #[test]
 fn an_option_that_leaves_the_screen_with_its_menu_was_chosen() {
-    let showing = StateSet::new(atspi_common::State::Showing);
-    let left: [fn() -> Script; 3] = [
-        || {
-            let defunct = atspi_common::State::Showing | atspi_common::State::Defunct;
-            vec![(
-                ACCESSIBLE,
-                "GetState",
-                Reply::States(StateSet::new(defunct)),
-            )]
-        },
-        || vec![(ACCESSIBLE, "GetState", Reply::States(StateSet::empty()))],
-        || {
-            vec![(
-                ACCESSIBLE,
-                "GetState",
-                Reply::Error(fdo::Error::UnknownObject("closed".into())),
-            )]
-        },
+    use atspi_common::State;
+    let showing = StateSet::new(State::Showing);
+    let left: [fn() -> Expected; 3] = [
+        || states_read(StateSet::new(State::Showing | State::Defunct)),
+        || states_read(StateSet::empty()),
+        gone,
     ];
-    for left in left {
-        let mut script = page_option(showing);
-        script.extend([
-            (ACTION, "DoAction", Reply::Bool(true)),
-            (ACCESSIBLE, "GetState", Reply::States(showing)),
-        ]);
-        script.extend(left());
-        with_script(script, |connection| {
-            select(connection, &token()).unwrap();
-        });
+    // A menu of a page, and one of the browser's own.
+    let page: &[_] = &[
+        ("section", None),
+        ("menu", Some(showing)),
+        ("section", None),
+        ("document web", None),
+    ];
+    let browser: &[_] = &[
+        ("menu bar", Some(showing)),
+        ("frame", None),
+        ("application", None),
+    ];
+    for above in [page, browser] {
+        for left in left {
+            let mut script = option_chosen_in(above);
+            // The option goes before its menu does.
+            script.extend([states_read(showing), left(), states_read(showing)]);
+            script.extend([left(), left(), states_read(showing)]);
+            with_script(script, |connection| {
+                select(connection, &token()).unwrap();
+            });
+        }
     }
+}
+
+#[test]
+fn an_option_that_leaves_for_another_reason_was_not_seen_chosen() {
+    use atspi_common::State;
+    let showing = StateSet::new(State::Showing);
+    let in_a_list = [("list box", Some(showing)), ("document web", None)];
+    let not_seen = |script: Script, reason: &str| {
+        with_script(script, |connection| {
+            let error = select(connection, &token()).unwrap_err();
+            let ActionExecutionFailure::Indeterminate { .. } = error else {
+                panic!("{error:?}");
+            };
+            assert_eq!(error.error().code, ErrorCode::VerificationFailed);
+            assert!(error.error().message.contains(reason), "{error:?}");
+        });
+    };
+
+    // The page removes it from a list that stays, which is looked at until
+    // the deadline.
+    let mut removed = option_chosen_in(&in_a_list);
+    removed.push((ACCESSIBLE, "GetState", Reply::States(StateSet::empty())));
+    removed.push((ACCESSIBLE, "GetState", Reply::RepeatedStates(showing)));
+    not_seen(removed, "before the deadline");
+
+    // The page it was in goes, or the browser does.
+    let mut away = option_chosen_in(&in_a_list);
+    away.extend([gone(), gone(), gone()]);
+    not_seen(away, "went away");
 
     // One that was off the screen to begin with has not left it.
-    let mut script = page_option(StateSet::empty());
-    script.push((ACTION, "DoAction", Reply::Bool(true)));
-    script.push((
-        ACCESSIBLE,
-        "GetState",
-        Reply::Error(fdo::Error::UnknownObject("closed".into())),
-    ));
-    with_script(script, |connection| {
+    let mut hidden = page_option(ENABLED.into());
+    hidden.push((ACTION, "DoAction", Reply::Bool(true)));
+    hidden.push(gone());
+    with_script(hidden, |connection| {
         let error = select(connection, &token()).unwrap_err();
         assert!(matches!(
             error,
             ActionExecutionFailure::Indeterminate { .. }
         ));
     });
+}
+
+#[test]
+fn a_disabled_option_is_refused_and_nothing_sent() {
+    use atspi_common::State;
+    // As Chromium lists one of a closed drop-down, and either browser one
+    // of a list.
+    for states in [StateSet::empty(), StateSet::new(State::Showing)] {
+        for toolkit in ["Chromium", "Gecko"] {
+            let mut script = option_script(states);
+            script.push((PROPERTIES, "Get", Reply::Property(toolkit)));
+            with_script(script, |connection| {
+                let error = select(connection, &token()).unwrap_err();
+                assert!(matches!(error, ActionExecutionFailure::NotExecuted { .. }));
+                assert_eq!(error.error().code, ErrorCode::UnsupportedCapability);
+                assert!(error.error().message.contains("disabled"), "{error:?}");
+            });
+        }
+    }
+}
+
+#[test]
+fn an_option_already_chosen_in_a_window_out_of_sight_is_refused() {
+    let selected = StateSet::new(atspi_common::State::Selected);
+    let mut in_a_browser = option_script(selected);
+    in_a_browser.push((PROPERTIES, "Get", Reply::Property("Chromium")));
+    let mut elsewhere = option_script(selected);
+    elsewhere.push((PROPERTIES, "Get", Reply::Property("gtk")));
+    elsewhere.push((PROPERTIES, "Get", Reply::ItselfAsProperty));
+    elsewhere.push((ACCESSIBLE, "GetRoleName", Reply::Text("list")));
+    elsewhere.push((PROPERTIES, "Get", Reply::NoneAsProperty));
+    for script in [in_a_browser, elsewhere] {
+        with_script(script, |connection| {
+            let (backend, handle) = backend(connection);
+            let error = backend
+                .execute_accessibility(
+                    &handle,
+                    &AccessibilityOperation::Select {},
+                    &[&window()],
+                    &|_| {
+                        Err(ActionExecutionFailure::not_executed(
+                            ProtocolError::focus_changed("the window is out of sight"),
+                        ))
+                    },
+                    &token(),
+                )
+                .unwrap_err();
+            assert!(matches!(error, ActionExecutionFailure::NotExecuted { .. }));
+            assert_eq!(error.error().code, ErrorCode::FocusChanged);
+        });
+    }
+}
+
+#[test]
+fn a_stop_while_a_choice_is_waited_for_is_reported_as_one() {
+    let cancellation = token();
+    let error = crate::choice::confirm_selected(&cancellation, || {
+        cancellation.cancel();
+        Ok(false)
+    })
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        ActionExecutionFailure::Indeterminate { .. }
+    ));
+    assert_eq!(error.error().code, ErrorCode::Cancelled);
 }
 
 #[test]
