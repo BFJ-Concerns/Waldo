@@ -217,9 +217,15 @@ runtime_settings=(WALDO_SOCKET_PATH WALDO_LEASE_IDLE_TIMEOUT_SECONDS
     WALDO_CLIPBOARD_PASTE_CHORD WALDO_MODEL_IMAGE_MAX_EDGE
     WALDO_MODEL_IMAGE_FORMAT WALDO_MODEL_IMAGE_MAX_BYTES)
 # GNU timeout signals the proof's process group, including its MCP server.
+#
+# timeout keeps the proof in a process group of its own, which Ctrl+C in the
+# terminal does not reach, and Bash runs a trap only once a command in the
+# foreground has ended. So the proof runs in the background, where an
+# interruption ends the wait at once and cleanup ends the proof.
 proof_deadline=300
+proof_pid=""
 run_proof() {
-    local transcript="$1" launcher="$2" command="$3 $4" status
+    local transcript="$1" launcher="$2" command="$3 $4" status words said_pid
     local timeout_log="$1.timeout"
     local -a agent_environment=(env -u LC_ALL)
     if [[ -v LC_ALL ]]; then
@@ -228,15 +234,29 @@ run_proof() {
     shift 2
     # Keep timeout's own messages separate from the agent's stderr. Exit
     # codes 124 and 137 can also come from an agent that met the deadline.
-    if (
+    : >"$transcript.stderr"
+    (
         cd "$proof_dir/cwd" || exit 1
         unset "${runtime_settings[@]}"
+        # The launcher becomes timeout, so that a signal sent here reaches it.
+        launch_with="exec"
         "$launcher" env LC_ALL=C timeout --verbose --kill-after=5s "$proof_deadline" \
             /bin/sh -c 'exec "$@" 2>&3 3>&-' _ "${agent_environment[@]}" "$@"
-    ) </dev/null >"$transcript" 3>&2 2>"$timeout_log"; then
-        return 0
+    ) </dev/null >"$transcript" 3>"$transcript.stderr" 2>"$timeout_log" &
+    proof_pid=$!
+    # What the agent prints is shown as it comes and kept. tail ends with the
+    # proof, whatever the agent left running with its output still open.
+    tail -n +1 -s 0.1 --pid="$proof_pid" -f -- "$transcript.stderr" >&2 &
+    said_pid=$!
+    if wait "$proof_pid" 2>/dev/null; then
+        status=0
     else
         status=$?
+    fi
+    proof_pid=""
+    wait "$said_pid" || true
+    if ((status == 0)); then
+        return 0
     fi
     local timeout_diagnostic
     timeout_diagnostic=$(<"$timeout_log")
@@ -248,7 +268,44 @@ run_proof() {
     else
         agent_diagnostic="$command failed (exit $status)"
     fi
+    words="$(agent_words "$command" "$transcript")"
+    # Some agents say why on stderr alone.
+    if [[ -z "$words" ]]; then
+        words="$(printable <"$transcript.stderr" | grep -v '^[[:space:]]*$' | tail -n 1)" || words=""
+    fi
+    agent_diagnostic+="${words:+. It said: $words}"
     return 1
+}
+
+# Text from an agent, without what could drive a terminal and no longer than a
+# person would read.
+printable() {
+    tr -d '\000-\010\013-\037\177' | cut -c 1-600
+}
+
+# What an agent said last in its proof turn, as one line: its error where it
+# gives one, or its reply. Where it was not signed in, this is where it says so.
+agent_words() {
+    local filter
+    case "$1" in
+        claude*) filter='select(.type == "result") | .result // (.errors? | arrays | map(strings) | join(" "))' ;;
+        codex*) filter='if .type == "error" then .message
+            elif .type == "turn.failed" then .error.message
+            else select(.type == "item.completed" and .item.type == "agent_message") | .item.text end' ;;
+        agy*) filter='select(.event == "result") | .result | if (.error // "") != "" then .error else .response end' ;;
+    esac
+    jq -Rrn "[inputs | fromjson? | objects | ($filter) | strings | select(. != \"\")] | last // empty
+        | gsub(\"\\\\s+\"; \" \")" "$2" 2>/dev/null | printable || true
+}
+
+# The end of a diagnostic that gives an agent's own account of a turn that ran
+# to its end and proved nothing. The prompt has it name what was missing.
+agent_account() {
+    local words
+    words="$(agent_words "$1" "$2")"
+    if [[ -n "$words" && "$words" != MCP_IMAGE_PROOF_OK ]]; then
+        printf '. It said: %s' "$words"
+    fi
 }
 
 # The configuration home and every override this installation was given, as a
@@ -494,25 +551,27 @@ write_claude_marketplace() {
 # operator's login linked in, and installs the plugin there. Claude Code's
 # login is never copied: both modes run it as the operator, and the rehearsal
 # loads the candidate plugin for one session with --plugin-dir instead of
-# registering it.
+# registering it. launch_with holds exec where the agent is to take the place
+# of the shell that starts it.
+launch_with=""
 run_codex() {
     if [[ "$install_mode" == redirected ]]; then
-        env HOME="$install_home" CODEX_HOME="$codex_home" PATH="$bin_dir:$PATH" "$@"
+        $launch_with env HOME="$install_home" CODEX_HOME="$codex_home" PATH="$bin_dir:$PATH" "$@"
     else
-        env PATH="$bin_dir:$PATH" "$@"
+        $launch_with env PATH="$bin_dir:$PATH" "$@"
     fi
 }
 
 run_agy() {
     if [[ "$install_mode" == redirected ]]; then
-        env HOME="$install_home" PATH="$bin_dir:$PATH" "$@"
+        $launch_with env HOME="$install_home" PATH="$bin_dir:$PATH" "$@"
     else
-        env PATH="$bin_dir:$PATH" "$@"
+        $launch_with env PATH="$bin_dir:$PATH" "$@"
     fi
 }
 
 run_claude() {
-    env PATH="$bin_dir:$PATH" "$@"
+    $launch_with env PATH="$bin_dir:$PATH" "$@"
 }
 
 # Link the operator's existing login for one agent into a rehearsal's
@@ -555,6 +614,17 @@ wait_for_controller() {
     return 1
 }
 
+# Why a waldo command failed: what the controller answered, or else the last
+# thing the command printed.
+command_reason() {
+    local reason
+    reason="$(jq -r '.error.message // .result.cleanup_limitation // empty | strings' "$1" 2>/dev/null)" || reason=""
+    if [[ -z "$reason" ]]; then
+        reason="$(grep -v '^[[:space:]]*$' "$1.stderr" 2>/dev/null | tail -n 1)" || reason=""
+    fi
+    printf '%s\n' "${reason:-the controller did not answer in time}"
+}
+
 # The desktop the proofs look at: a private one, started for them and ended
 # after them. An agent needs the person's permission before it looks at their
 # own desktop, and a proof has nobody in it to ask.
@@ -573,34 +643,34 @@ start_proof_desktop() {
     if [[ -n "$proof_desktop_missing" ]]; then
         return 0
     fi
-    timeout 120 "$waldo_bin" send - <<<'{"type":"start_desktop","request_id":2}' >"$reply" || true
+    timeout 120 "$waldo_bin" send - <<<'{"type":"start_desktop","request_id":2}' >"$reply" 2>"$reply.stderr" || true
     # Kept before anything is asked of the desktop, so that one which starts
     # and then fails is ended too.
     proof_desktop_id="$(jq -er 'select(.type == "desktop_started") | .result.desktop_id | strings' "$reply")" || {
         printf 'The private desktop to prove Waldo on did not start: %s\n' \
-            "$(jq -r '.error.message // empty' "$reply" 2>/dev/null)" >&2
+            "$(command_reason "$reply")" >&2
         return 1
     }
-    timeout 60 "$waldo_bin" --desktop "$proof_desktop_id" query >"$reply" || true
+    timeout 60 "$waldo_bin" --desktop "$proof_desktop_id" query >"$reply" 2>"$reply.stderr" || true
     jq -e --arg id "$proof_desktop_id" '
         .type == "queried" and .result.desktop_id == $id
         and any(.result.desktops[]?; .id == $id and .kind == "private")
     ' "$reply" >/dev/null || {
         printf 'The private desktop %s to prove Waldo on did not answer a query: %s\n' "$proof_desktop_id" \
-            "$(jq -r '.error.message // empty' "$reply" 2>/dev/null)" >&2
+            "$(command_reason "$reply")" >&2
         return 1
     }
 }
 
 end_proof_desktop() {
-    local id="$proof_desktop_id" reply
+    local id="$proof_desktop_id" reply="$proof_dir/ended-desktop.json"
     proof_desktop_id=""
     if [[ -z "$id" ]]; then
         return 0
     fi
-    reply="$(timeout 60 "$waldo_bin" end-desktop "$id")" || {
+    timeout 60 "$waldo_bin" end-desktop "$id" >"$reply" 2>"$reply.stderr" || {
         printf 'The private desktop %s used for the proofs was not ended cleanly: %s\n' "$id" \
-            "$(jq -r '.error.message // .result.cleanup_limitation // empty' <<<"$reply" 2>/dev/null)" >&2
+            "$(command_reason "$reply")" >&2
         return 1
     }
 }
@@ -1096,7 +1166,7 @@ claude_registration_and_proof() {
         return 1
     }
     claude_turn_proves "$agent_summary" || {
-        agent_diagnostic="Claude Code did not prove plugin loading and one MCP image from the private desktop: $(jq -c . <<<"$agent_summary")"
+        agent_diagnostic="Claude Code did not prove plugin loading and one MCP image from the private desktop: $(jq -c . <<<"$agent_summary")$(agent_account claude "$transcript")"
         return 1
     }
 }
@@ -1167,7 +1237,7 @@ codex_registration_and_proof() {
         return 1
     }
     codex_turn_proves "$agent_summary" || {
-        agent_diagnostic="Codex did not prove plugin loading and one MCP image from the private desktop: $(jq -c . <<<"$agent_summary")"
+        agent_diagnostic="Codex did not prove plugin loading and one MCP image from the private desktop: $(jq -c . <<<"$agent_summary")$(agent_account codex "$transcript")"
         return 1
     }
 }
@@ -1238,7 +1308,7 @@ agy_registration_and_proof() {
         return 1
     }
     agy_turn_proves "$agent_summary" || {
-        agent_diagnostic="the Antigravity CLI did not prove plugin loading and one MCP image from the private desktop: $(jq -c . <<<"$agent_summary")"
+        agent_diagnostic="the Antigravity CLI did not prove plugin loading and one MCP image from the private desktop: $(jq -c . <<<"$agent_summary")$(agent_account agy "$transcript")"
         return 1
     }
 }
@@ -1327,6 +1397,8 @@ auth_links=()
 proof_dir=""
 query_output=""
 failure_stage="initialisation"
+failure_reason=""
+interrupted=false
 installation_succeeded=false
 created_runtime_directories=()
 
@@ -1363,6 +1435,11 @@ record_unavailable() {
 
 cleanup() {
     local failed=false
+    if [[ -n "$proof_pid" ]]; then
+        kill "$proof_pid" 2>/dev/null || true
+        wait "$proof_pid" 2>/dev/null || true
+        proof_pid=""
+    fi
     # Before the controller goes: a canonical one stays, and so would this.
     if ! end_proof_desktop; then
         failed=true
@@ -1437,20 +1514,45 @@ cleanup() {
 }
 
 finish() {
-    local status=$?
-    local failed_stage="$failure_stage"
+    local status=$? failed_stage="$failure_stage" cleaned=true diagnostic
     trap - EXIT
+    # The terminal may have gone, and what follows is still to be done.
+    set +e
+    # Pressed again, Ctrl+C would leave what cleanup is there to take away.
+    trap '' INT TERM HUP
+    if [[ "$interrupted" == true ]]; then
+        printf '\nInterrupted. Tidying up.\n' >&2
+    fi
     if ! cleanup; then
         status=1
         installation_succeeded=false
-        failure_stage="redirected runtime cleanup after $failed_stage"
+        cleaned=false
+        failure_stage="clean-up after $failed_stage"
+        failure_reason=""
     fi
     if [[ "$installation_succeeded" != true ]]; then
-        record_unavailable "install-local failed during $failure_stage; inspect the preceding diagnostic and rerun after correcting it" || true
+        if [[ "$interrupted" == true && "$cleaned" == true ]]; then
+            diagnostic="install-local was interrupted during $failed_stage. Nothing needs correcting. Run it again to finish installing Waldo."
+            printf 'Waldo is not fully installed: this was interrupted during %s. Nothing needs correcting. Run it again to finish.\n' \
+                "$failed_stage" >&2
+        else
+            if [[ -n "$failure_reason" ]]; then
+                diagnostic="install-local failed during $failure_stage: ${failure_reason%.}. Correct that and run it again."
+            else
+                diagnostic="install-local failed during $failure_stage. What it printed says why. Correct that and run it again."
+            fi
+            printf 'Waldo is not fully installed: this stopped during %s. Correct what is named above and run it again.\n' \
+                "$failure_stage" >&2
+        fi
+        record_unavailable "$diagnostic" || true
     fi
     exit "$status"
 }
 trap finish EXIT
+trap 'interrupted=true; exit 130' INT
+trap 'interrupted=true; exit 129' HUP
+trap 'interrupted=true; exit 143' TERM
+
 
 record_installation
 record_unavailable "installation and installed-binding verification have not completed"
@@ -1491,8 +1593,12 @@ if [[ "$install_mode" == redirected ]]; then
     service_log="$install_root/waldod.log"
     : >"$service_log"
     chmod 0600 "$service_log"
+    # In a process group of its own, so that Ctrl+C leaves it to cleanup, which
+    # needs it to end the private desktop.
+    set -m
     "$waldod_bin" >"$service_log" 2>&1 &
     controller_pid=$!
+    set +m
 else
     systemctl --user import-environment \
         XDG_RUNTIME_DIR WAYLAND_DISPLAY NIRI_SOCKET DBUS_SESSION_BUS_ADDRESS
@@ -1547,6 +1653,7 @@ start_proof_desktop "$query_output"
 agent_records='{}'
 proved_agents=()
 failed_agents=()
+failure_reasons=()
 for agent in "${supported_agents[@]}"; do
     if [[ " ${present_agents[*]} " != *" $agent "* ]]; then
         agent_records="$(jq --arg agent "$agent" '.[$agent] = {present: false}' <<<"$agent_records")"
@@ -1561,16 +1668,20 @@ for agent in "${supported_agents[@]}"; do
     else
         printf '%s: %s\n' "${agent_names[$agent]}" "$agent_diagnostic" >&2
         failed_agents+=("${agent_names[$agent]}")
+        failure_reasons+=("${agent_names[$agent]}: $agent_diagnostic")
     fi
 done
 if ((${#failed_agents[@]} > 0)); then
     failure_stage="plugin installation and proof in $(joined_names "${failed_agents[@]}")"
+    printf -v failure_reason '%s; ' "${failure_reasons[@]}"
+    failure_reason="${failure_reason%; }"
     exit 1
 fi
 
 if ((${#present_agents[@]} == 0)); then
     failure_stage="proof of the MCP server"
     if ! prove_server "$proof_desktop_id"; then
+        failure_reason="$server_diagnostic"
         printf "Waldo's MCP server did not pass its check: %s\n" "$server_diagnostic" >&2
         exit 1
     fi

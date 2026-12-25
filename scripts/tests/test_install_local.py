@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -189,6 +190,10 @@ elif args[0] == "-p":
             or not {"mcp(waldo_waldo/query)", "mcp(waldo_waldo/observe)"} <= set(settings.get("allow", []))
             or not {"mcp(waldo_waldo/act)", "mcp(waldo_waldo/stop)"} <= set(settings.get("deny", []))):
         sys.exit(65)
+    if probe == "signed-out":
+        print(json.dumps({"event": "result", "result": {
+            "status": "ERROR", "response": "", "error": "authentication failed or timed out"}}))
+        sys.exit(1)
     media = home / "antigravity-cli/brain/c/media_0.webp"
     media.parent.mkdir(parents=True, exist_ok=True)
     media.write_bytes(bytes.fromhex("WEBP_HEX"))
@@ -253,6 +258,9 @@ elif args[0] == "exec":
     if probe in ("codex-timeout", "codex-path-timeout"):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         signal.pause()
+    if probe == "signed-out":
+        print("Reading additional input from stdin.\\nError: Not logged in. Run `codex login`.", file=sys.stderr)
+        sys.exit(1)
     if probe == "codex-exit-124":
         print("timeout: sending signal TERM to command fixture", file=sys.stderr)
         sys.exit(124)
@@ -389,13 +397,16 @@ class InstallerTests(unittest.TestCase):
         return result.stdout
 
     def rehearsal_entry(self, failure="", runtime=None, socket_parent=None, service_file=None, profile_file=None,
-                        agents=("claude",), arguments=(), canonical=False, settings=None, managed_unit=None):
+                        agents=("claude",), arguments=(), canonical=False, settings=None, managed_unit=None,
+                        interrupt=False):
         """Run the real entry point; external builds and agent turns are isolated.
 
         No rehearsal step reaches the desktop session, so the entry point's
         session check is given stand-in paths and the cases run without one.
         Only the named agents' commands are on PATH; FAIL_PROBE names a
-        probe to fail, an agent's own included.
+        probe to fail, an agent's own included. A setting of None is taken
+        out of the environment. With interrupt, Ctrl+C is pressed once Claude
+        Code's turn has begun, where the probe claude-waits has it stay.
         """
         root = self.root / "entry"
         if root.exists():
@@ -408,7 +419,7 @@ class InstallerTests(unittest.TestCase):
         for name in ("bash", "python3", "jq", "realpath", "rsync", "id",
                      "dirname", "basename", "mktemp", "chmod", "rm", "rmdir",
                      "stat", "cut", "date", "cmp", "diff", "ls", "env", "sleep", "ln", "od", "head", "tr", "mv",
-                     "grep", "sort", "find", "cat"):
+                     "grep", "sort", "find", "cat", "tail"):
             (commands / name).symlink_to(shutil.which(name))
         daemon = root / "daemon"
         # It leaves the directory of its private desktops behind, as waldod does.
@@ -451,6 +462,7 @@ class InstallerTests(unittest.TestCase):
             f'    if [[ "$FAIL_PROBE" == private-query ]]; then echo {shlex.quote(json.dumps(refused))}; exit 1; fi\n'
             f'    echo {shlex.quote(json.dumps(answered))};;\n'
             f'  "end-desktop {PROOF_DESKTOP_ID}") echo "waldo end" >> "$ENTRY/calls"\n'
+            '    if [[ "$FAIL_PROBE" == private-gone ]]; then echo "controller socket I/O failed" >&2; exit 1; fi\n'
             f'    if [[ "$FAIL_PROBE" == private-end ]]; then echo {shlex.quote(json.dumps(unclean))}; exit 1; fi;;\n'
             '  *) exit 64;;\n'
             'esac\n')
@@ -521,6 +533,9 @@ class InstallerTests(unittest.TestCase):
                       'if [[ "$1" == --version ]]; then [[ "$FAIL_PROBE" != claude ]] || exit 41; echo fixture-version; exit; fi\n'
                       'if [[ "$1" == plugin ]]; then exec python3 "$ENTRY/claude_plugin.py" "$@"; fi\n'
                       '[[ "$FAIL_PROBE" != claude-turn ]] || exit 1\n'
+                      'if [[ "$FAIL_PROBE" == claude-waits ]]; then echo "$$" > "$ENTRY/turn"; exec sleep 50; fi\n'
+                      'if [[ "$FAIL_PROBE" == signed-out ]]; then\n'
+                      '  echo \'{"type":"result","subtype":"success","is_error":true,"result":"Not logged in · Please run /login"}\'; exit 1; fi\n'
                       'prompt="$2"\n'
                       'while (($#)); do if [[ "$1" == --plugin-dir ]]; then plugin="$2"; fi; shift; done\n'
                       'python3 "$ENTRY/emit.py" "$plugin" "$prompt"\n',
@@ -581,13 +596,35 @@ class InstallerTests(unittest.TestCase):
                 del invocation["WALDO_SERVICE_FILE"]
             invocation["CODEX_HOME"] = str(root / "operator-codex")
             Path(invocation["CODEX_HOME"]).mkdir()
-        self.invocation = invocation | (settings or {})
-        result = subprocess.run([BASH, str(REPO / "install-local"), *arguments], text=True,
-                                capture_output=True, timeout=60, env=self.invocation)
+        invocation |= settings or {}
+        self.invocation = {name: value for name, value in invocation.items() if value is not None}
+        command = [BASH, str(REPO / "install-local"), *arguments]
+        if interrupt:
+            result = self.interrupted(command, root / "turn")
+        else:
+            result = subprocess.run(command, text=True, capture_output=True, timeout=60, env=self.invocation)
         if not profile_file.is_file():
             return result, None, install_root
         profile = json.loads(profile_file.read_text())
         return result, profile, install_root
+
+    def interrupted(self, command, begun):
+        """Run a command and press Ctrl+C once a file is there: the terminal
+        signals every process of the foreground group."""
+        running = subprocess.Popen(
+            command, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.invocation, start_new_session=True,
+            # Bash cannot trap a signal that was ignored where it started.
+            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+        try:
+            deadline = time.monotonic() + 40
+            while not (begun.exists() and begun.read_text()) and running.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            os.killpg(running.pid, signal.SIGINT)
+            stdout, stderr = running.communicate(timeout=30)
+        finally:
+            if running.poll() is None:
+                os.killpg(running.pid, signal.SIGKILL)
+        return subprocess.CompletedProcess(command, running.returncode, stdout, stderr)
 
     def test_rehearsal_refuses_unsuitable_directories_without_installing_service(self):
         for target in ("runtime", "socket", "profile"):
@@ -758,7 +795,7 @@ class InstallerTests(unittest.TestCase):
     def test_the_proofs_look_at_a_private_desktop_that_ends_with_them(self):
         agents = ("claude", "codex", "agy")
         turns = {"claude -p", "codex exec", "agy -p"}
-        for probe, status in (("", 0), ("codex-turn", 1), ("private-end", 1)):
+        for probe, status in (("", 0), ("codex-turn", 1), ("private-end", 1), ("private-gone", 1)):
             with self.subTest(probe=probe):
                 result, profile, _ = self.rehearsal_entry(failure=probe, agents=agents)
                 self.assertEqual(result.returncode, status, result.stderr)
@@ -770,6 +807,8 @@ class InstallerTests(unittest.TestCase):
                 self.assertEqual(profile["installation"]["available"], status == 0)
                 if probe == "private-end":
                     self.assertIn("a process is left", result.stderr)
+                if probe == "private-gone":
+                    self.assertIn("not ended cleanly: controller socket I/O failed", result.stderr)
                 shutil.rmtree(self.root / "entry")
 
     def test_without_a_private_desktop_no_agent_looks_at_anything(self):
@@ -873,9 +912,45 @@ class InstallerTests(unittest.TestCase):
                     self.assertNotIn(f"{names[other]}: ", result.stderr)
                     self.assertIn(turns[other], self.calls())
                 self.assertFalse(profile["installation"]["available"])
-                self.assertIn(f"plugin installation and proof in {names[failed]};",
+                self.assertIn(f"plugin installation and proof in {names[failed]}: {names[failed]}: ",
                               profile["installation"]["diagnostic"])
                 shutil.rmtree(self.root / "entry")
+
+    def test_an_interrupted_proof_is_no_fault_and_leaves_nothing_running(self):
+        for canonical in (False, True):
+            with self.subTest(canonical=canonical):
+                result, profile, _ = self.rehearsal_entry(
+                    failure="claude-waits", canonical=canonical, interrupt=True)
+                self.assertEqual(result.returncode, 130, result.stderr)
+                self.assertIn("interrupted during Claude Code plugin installation and proof. Nothing needs correcting",
+                              result.stderr)
+                for untrue in ("not ended cleanly", "failed", "Correct what"):
+                    self.assertNotIn(untrue, result.stderr)
+                diagnostic = profile["installation"]["diagnostic"]
+                self.assertIn("was interrupted during Claude Code", diagnostic)
+                self.assertIn("Nothing needs correcting", diagnostic)
+                self.assertFalse(profile["installation"]["available"])
+                self.assertEqual(self.calls().count("waldo end"), 1)
+                turn = int((self.root / "entry/turn").read_text())
+                self.assertFalse(Path(f"/proc/{turn}").exists(), "the agent's turn is still running")
+                shutil.rmtree(self.root / "entry")
+
+    def test_a_failed_proof_gives_the_agents_own_words(self):
+        result, profile, _ = self.rehearsal_entry(failure="signed-out", agents=("claude", "codex", "agy"))
+        self.assertNotEqual(result.returncode, 0)
+        for said in ("Claude Code: claude -p failed (exit 1). It said: Not logged in · Please run /login",
+                     "Codex CLI: codex exec failed (exit 1). It said: Error: Not logged in. Run `codex login`.",
+                     "Antigravity CLI: agy -p failed (exit 1). It said: authentication failed or timed out"):
+            self.assertIn(said, result.stderr)
+            self.assertIn(said.removesuffix("."), profile["installation"]["diagnostic"])
+
+        # A turn that ran to its end and proved nothing says what it lacked,
+        # with nothing in it that could drive the person's terminal.
+        transcript = self.write_transcript("reply", [result_event("\x1b[31mThe Waldo tools\nare missing.")])
+        self.assertEqual(self.successful_steps(f"agent_account claude {shlex.quote(str(transcript))}"),
+                         ". It said: [31mThe Waldo tools are missing.")
+        transcript = self.write_transcript("proved", [result_event("MCP_IMAGE_PROOF_OK")])
+        self.assertEqual(self.successful_steps(f"agent_account claude {shlex.quote(str(transcript))}"), "")
 
     def test_an_argument_prints_usage_and_stops_before_anything_is_built(self):
         for arguments, status, stream in ((("--help",), 0, "stdout"), (("-h",), 0, "stdout"),
@@ -1130,7 +1205,7 @@ class InstallerTests(unittest.TestCase):
             (directory / "state/environment.json").write_text('{"installation":{"mode":"canonical"}}')
         commands = self.root / "no-agents"
         commands.mkdir()
-        for name in ("bash", "jq", "realpath", "dirname", "basename", "id", "grep", "sort", "rm", "rmdir", "ls", "find", "cat"):
+        for name in ("bash", "jq", "realpath", "dirname", "basename", "id", "grep", "sort", "rm", "rmdir", "ls", "find", "cat", "tail"):
             (commands / name).symlink_to(shutil.which(name))
         (commands / "systemctl").write_text(f"#!{BASH}\n")
         (commands / "systemctl").chmod(0o755)

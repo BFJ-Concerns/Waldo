@@ -50,8 +50,8 @@ whether or not a supported one is present.
 Where the machine lacks something a private desktop needs, such as Xvfb, the
 installer still installs Waldo and the plugin, but no agent is asked to try
 it. It says so and names what is missing, and the environment file has
-`plugin_loaded` and `mcp_image_delivery` false, with the reason in
-`proof_limitation`. Where the controller says it can run a private desktop
+`installation.plugin_loaded` and `installation.mcp_image_delivery` false, with
+the reason in `installation.proof_limitation`. Where the controller says it can run a private desktop
 and the one for the proofs does not start, the installation fails with the
 controller's reason.
 
@@ -62,8 +62,10 @@ the summary of its proof turn. It also requires the binary checksum, the
 source revision and working-tree status to have been obtained. Once
 building has begun, a failure at any later step, a failed proof or a failed
 metadata probe included, replaces the file with one that records the
-installation as unavailable and names the step that failed; that file holds
-no agent records. A refusal before building leaves the file as it was, as for
+installation as unavailable and has the step that failed, and the reason where
+the installer knows it, in `installation.diagnostic`; that file holds
+no agent records. An interruption is recorded there as one, with nothing to
+correct. A refusal before building leaves the file as it was, as for
 an argument, a missing command, no Niri session, an unsuitable setting or an
 unreadable marketplace manifest.
 
@@ -79,7 +81,8 @@ If an agent's proof is still running after five minutes, the installer
 terminates the turn, allowing up to five seconds for it to shut down.
 The installer names the agent that timed out and continues with the
 remaining agents. If an agent command fails before the deadline, the
-installer reports its exit status.
+installer reports its exit status. Either way it passes on what the agent said
+last, such as that you are not signed in.
 
 The environment file records the live desktop's outputs and keyboard layout,
 from the installer's own `waldo query`, which takes no picture. It marks as
@@ -97,6 +100,17 @@ see what the controller currently offers.
 A normal installation ends by printing a command that queries the controller
 from a shell. Add `--include-windows` to include the live desktop's window
 list.
+
+To see what the installer proved, with the environment file in its usual place:
+
+```sh
+jq '.installation | {available, plugin_loaded, mcp_image_delivery, proof_limitation}' \
+    ~/.local/state/waldo/environment.json
+```
+
+The first three are `true` and the last is `null` where the agents on `PATH`
+loaded the plugin and were given a picture. With none on `PATH`, the second and third are
+`false` and `installation.server_proof` has the result instead.
 
 The installer records what it was given and where it put things in
 `share/waldo/installation.json`, beside the `bin` directory the programs are
@@ -163,9 +177,10 @@ stays then, since nothing shows who made it.
 
 ## If the installation fails
 
-The installer prints what went wrong and does not undo the steps already done.
-Put the cause right and run `./install-local` again: it starts from the first
-step. What you are left with until then depends on where it stopped:
+The installer prints what went wrong and at which step, and does not undo the
+steps already done. Put the cause right and run `./install-local` again: it
+starts from the first step. If you interrupted it with Ctrl+C there is nothing
+to put right, and it says so. What you are left with until then depends on where it stopped:
 
 - **Before building**, as for a missing command or no Niri session: nothing has
   changed.
@@ -202,11 +217,12 @@ the server reaches the controller, and names what is missing. Where the
 controller says it can run a private desktop and it does not start, the
 installation fails with the controller's reason.
 
-The environment file then has `plugin_loaded` and `mcp_image_delivery` false,
-since no agent has loaded the plugin or been given a picture. It holds the
-result of the check under `installation.server_proof`, and what was missing,
-if anything, in `proof_limitation`. Where a supported agent is present,
-`server_proof` is null.
+The environment file then has `installation.plugin_loaded` and
+`installation.mcp_image_delivery` false, since no agent has loaded the plugin or
+been given a picture. It holds the result of the check under
+`installation.server_proof`, and what was missing, if anything, in
+`installation.proof_limitation`. Where a supported agent is present,
+`installation.server_proof` is null.
 
 No check shows that your agent passes a tool's pictures to its model. If the
 agent says in your first session that it cannot see a picture,
