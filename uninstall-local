@@ -506,7 +506,7 @@ note_what_is_the_persons() {
         left+=("your settings, in $kept/settings.")
     fi
     [[ ! -e "$kept/permissions/live-desktop" ]] || allowed+=("use your desktop, windows you are signed in to included,")
-    [[ ! -e "$kept/permissions/accounts" ]] || allowed+=("use your saved passwords, sign in as you and open programs with your own profile")
+    [[ ! -e "$kept/permissions/accounts" ]] || allowed+=("use your saved passwords, sign in as you, open programs with your own profile and use accounts of yours already signed in on a private desktop")
     if ((${#allowed[@]} > 0)); then
         left+=("your permission for agents to $(joined_names "${allowed[@]}") without asking, in $kept/permissions. It holds again if you install Waldo again. Delete that directory to be asked.")
     fi

@@ -45,8 +45,9 @@ resolves a setting, however it was launched. Restart `waldod` after changing a v
 
 Beside the settings file, `waldo/permissions` holds what you have allowed
 agents for good: a file named `live-desktop` for your desktop, and one named
-`accounts` for using your saved passwords, signing in as you and opening
-programs with your own profile. What is already signed in on your desktop comes
+`accounts` for using your saved passwords, signing in as you, opening
+programs with your own profile and using accounts of yours already signed in on
+a private desktop. What is already signed in on your desktop comes
 under `live-desktop`.
 Neither is there until you say yes for good. The file being there is the
 permission, and deleting it takes the permission back. `waldo permission`

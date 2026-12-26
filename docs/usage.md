@@ -432,7 +432,8 @@ Waldo cannot check the words against the conversation.
 
 `subjects` names one or both of `live_desktop` and `accounts`. `accounts` is
 for using the person's saved passwords, signing in as them and opening a program
-with their own profile, on any desktop. What is already signed in on their live
+with their own profile, on any desktop, and for using an account of theirs that is
+already signed in on a private desktop. What is already signed in on their live
 desktop comes under `live_desktop`. Waldo cannot tell when an agent does one of
 those, so it refuses nothing on that account and relies on the agent to say when
 it needs them.

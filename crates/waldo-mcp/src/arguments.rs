@@ -17,6 +17,29 @@ impl Faults {
     pub(crate) fn extend(&mut self, others: Self) {
         self.0.extend(others.0);
     }
+
+    /// Adds that each of `places` holds something other than an object with one
+    /// property, where the property's name says which of `T`'s alternatives it
+    /// is. The names are told once for all the places, as there can be many of
+    /// both. Serde would say only that it wants a map with a single key.
+    pub(crate) fn add_unnamed<T: JsonSchema>(&mut self, places: &[String]) {
+        if places.is_empty() {
+            return;
+        }
+        let schema = schema::<T>();
+        let names: Vec<_> = schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(Map::keys)
+            .map(|name| format!("`{name}`"))
+            .collect();
+        self.0.push(format!(
+            "`{}`: expected an object with one property, whose name is one of {}",
+            places.join("`, `"),
+            names.join(", ")
+        ));
+    }
 }
 
 impl From<Faults> for ProtocolError {
@@ -30,6 +53,12 @@ impl From<Faults> for ProtocolError {
             retryable: false,
         }
     }
+}
+
+/// Whether `value` is an object with one property, as each alternative of an
+/// enum is sent.
+pub(crate) fn has_one_property(value: &Value) -> bool {
+    value.as_object().is_some_and(|object| object.len() == 1)
 }
 
 /// Reads one value an agent sent, which stands at `place` in its arguments, or

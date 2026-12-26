@@ -23,7 +23,7 @@ use waldo_protocol::{
     WindowOperation, WorkspaceId, WorkspaceOperation,
 };
 
-use crate::arguments::{Faults, decode};
+use crate::arguments::{Faults, decode, has_one_property};
 
 /// How long the pointer takes over a drag or a path where the agent does not say.
 const POINTER_TRAVEL_MS: u32 = 500;
@@ -239,16 +239,32 @@ impl ActArguments {
 
 /// Those of `items` that are what `field` holds, and in `faults` what is wrong
 /// with the others.
-fn read_each<T: DeserializeOwned>(items: Vec<Value>, field: &str, faults: &mut Faults) -> Vec<T> {
-    items
-        .into_iter()
-        .enumerate()
-        .filter_map(|(index, item)| {
-            decode(item, &format!("{field}[{index}]"))
-                .map_err(|found| faults.extend(found))
-                .ok()
-        })
-        .collect()
+fn read_each<T: DeserializeOwned + JsonSchema>(
+    items: Vec<Value>,
+    field: &str,
+    faults: &mut Faults,
+) -> Vec<T> {
+    let mut unnamed = Vec::new();
+    let mut unnamed_waits = Vec::new();
+    let mut read = Vec::new();
+    for (index, item) in items.into_iter().enumerate() {
+        let place = format!("{field}[{index}]");
+        if !has_one_property(&item) {
+            unnamed.push(place);
+        } else if let Some(until) = item.pointer("/wait/until")
+            && !has_one_property(until)
+        {
+            unnamed_waits.push(format!("{place}.wait.until"));
+        } else {
+            match decode(item, &place) {
+                Ok(item) => read.push(item),
+                Err(found) => faults.extend(found),
+            }
+        }
+    }
+    faults.add_unnamed::<T>(&unnamed);
+    faults.add_unnamed::<Condition>(&unnamed_waits);
+    read
 }
 
 impl From<Step> for Action {
@@ -717,13 +733,62 @@ mod tests {
         assert!(!message.contains("actions[1]"), "{message}");
     }
 
+    /// The shape `waldo act` takes is one an agent may have met in the docs. What
+    /// it is told has to be enough to send the right one next.
     #[test]
-    fn a_step_of_two_actions_is_refused() {
+    fn a_step_in_the_wires_shape_is_answered_with_the_steps_there_are() {
+        let (steps, actions): (Vec<_>, Vec<_>) = steps().into_iter().unzip();
+        let (conditions, predicates): (Vec<_>, Vec<_>) = conditions().into_iter().unzip();
+        let names = |sent: &[Value]| -> Vec<String> {
+            sent.iter()
+                .flat_map(|sent| sent.as_object().unwrap().keys().cloned())
+                .collect()
+        };
+        let message = refusal(json!({
+            "observation_id": 5, "actions": [actions[0], actions[1]],
+            "verification": [predicates[0]]
+        }));
+        assert!(
+            message.contains("`actions[0]`, `actions[1]`: expected an object with one property"),
+            "{message}"
+        );
+        assert!(message.contains("`verification[0]`: expected"), "{message}");
+        for name in names(&steps).iter().chain(&names(&conditions)) {
+            assert!(message.contains(&format!("`{name}`")), "{name}: {message}");
+        }
+        assert_eq!(message.matches("`move_pointer_along`").count(), 1);
+
         let message = refusal(json!({
             "observation_id": 5,
-            "actions": [{"click": {"x": 1, "y": 2}, "press_keys": ["Return"]}]
+            "actions": [{"wait": {"until": predicates[3], "timeout_ms": 900}}]
         }));
-        assert!(message.contains("`actions[0]`"), "{message}");
-        assert!(message.contains("map with a single key"), "{message}");
+        assert!(
+            message.contains("`actions[0].wait.until`: expected an object with one property"),
+            "{message}"
+        );
+        for name in names(&conditions) {
+            assert!(message.contains(&format!("`{name}`")), "{name}: {message}");
+        }
+    }
+
+    #[test]
+    fn a_step_that_is_not_one_named_action_is_refused() {
+        for step in [
+            json!({"click": {"x": 1, "y": 2}, "press_keys": ["Return"]}),
+            json!({}),
+            json!("hunter2"),
+            json!(null),
+        ] {
+            let message = refusal(json!({
+                "observation_id": 5,
+                "actions": [{"press_keys": ["Return"]}, step]
+            }));
+            assert!(
+                message.contains("`actions[1]`: expected an object with one property"),
+                "{message}"
+            );
+            assert!(!message.contains("actions[0]"), "{message}");
+            assert!(!message.contains("hunter2"), "{message}");
+        }
     }
 }

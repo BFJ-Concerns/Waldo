@@ -26,8 +26,9 @@ pub enum Permission {
     /// Looking at and working on the live desktop, everything open there
     /// included.
     LiveDesktop,
-    /// Using the person's saved passwords and profiles, and signing in as
-    /// them. What is signed in on the live desktop comes under that.
+    /// Using the person's saved passwords and profiles, signing in as them, and
+    /// using what is signed in as them on a private desktop. What is signed in
+    /// on the live desktop comes under that.
     Accounts,
 }
 
@@ -46,7 +47,7 @@ impl Permission {
                 "While this file exists, agents using Waldo may look at and work on your\ndesktop without asking you. Delete it, or run\n`waldo permission live-desktop ask`, to be asked again.\n"
             }
             Self::Accounts => {
-                "While this file exists, agents using Waldo may use your saved passwords, sign\nin to anything as you and open programs with your own profile, on any desktop,\nwithout asking you. Delete it, or run\n`waldo permission accounts ask`, to be asked again.\n"
+                "While this file exists, agents using Waldo may use your saved passwords, sign\nin to anything as you and open programs with your own profile, on any desktop,\nand use accounts of yours already signed in on a private desktop, without\nasking you. Delete it, or run\n`waldo permission accounts ask`, to be asked again.\n"
             }
         }
     }
