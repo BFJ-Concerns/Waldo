@@ -4,13 +4,12 @@ without installing.
 
 The installer's steps are sourced into a private environment and run one at
 a time; nothing here registers a plugin, starts the user service or runs an
-agent. The readiness cases build the real daemon and CLI with Cargo when needed.
+agent. The readiness cases build the real programs with Cargo when needed.
 Use --binaries to supply an explicit debug binary directory. The successful
 readiness case needs a live Niri session.
 """
 
 import argparse
-from functools import cache
 import json
 import os
 from pathlib import Path
@@ -23,6 +22,8 @@ import time
 import unittest
 import zlib
 
+from built_programs import built_programs
+
 REPO = Path(__file__).resolve().parents[2]
 BINARIES = None
 # Resolved once so a case may hand the installer a PATH of stub commands.
@@ -33,22 +34,10 @@ OBSERVE_TOOL = "mcp__plugin_waldo_waldo__observe"
 QUERY_TOOL = "mcp__plugin_waldo_waldo__query"
 
 
-@cache
 def readiness_binaries():
     if BINARIES is not None:
         return {name: BINARIES / name for name in ("waldo", "waldod")}
-    # Cargo reports the paths after resolving the workspace's target settings.
-    build = subprocess.run(
-        ["cargo", "build", "-p", "waldo-cli", "--bin", "waldo",
-         "-p", "waldo-service", "--bin", "waldod", "--message-format=json-render-diagnostics"],
-        cwd=REPO, check=True, stdout=subprocess.PIPE, text=True,
-    )
-    binaries = {}
-    for line in build.stdout.splitlines():
-        message = json.loads(line)
-        if message["reason"] == "compiler-artifact" and message["executable"]:
-            binaries[message["target"]["name"]] = Path(message["executable"])
-    return binaries
+    return built_programs()
 
 
 def init_event(plugin_source, plugin_path, server_status="connected", version="0.1.0"):

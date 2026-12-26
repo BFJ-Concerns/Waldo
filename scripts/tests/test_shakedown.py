@@ -19,6 +19,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from built_programs import built_programs
+
 REPOSITORY = Path(__file__).resolve().parents[2]
 TOOLS = REPOSITORY / "scripts/shakedown"
 sys.path.insert(0, str(TOOLS))
@@ -1029,12 +1031,8 @@ class DisposableDesktopTest(unittest.TestCase):
     """The built controllers, a disposable desktop and a person working on it."""
 
     def missing(self):
-        target = Path(os.environ.get("CARGO_TARGET_DIR", REPOSITORY / "target")) / "debug"
-        self.binaries = target
-        missing = [name for name in ("niri", "Xvfb", "dbus-daemon", "systemd-run", "busctl")
-                   if shutil.which(name) is None]
-        missing += [str(target / name) for name in ("waldo", "waldod", "waldo-mcp")
-                    if not (target / name).exists()]
+        missing = [name for name in ("cargo", "niri", "Xvfb", "dbus-daemon", "systemd-run",
+                                     "busctl") if shutil.which(name) is None]
         if subprocess.run(["systemctl", "--user", "show-environment"],
                           capture_output=True).returncode != 0:
             missing.append("a running systemd user manager")
@@ -1050,6 +1048,7 @@ class DisposableDesktopTest(unittest.TestCase):
             if os.environ.get("WALDO_GATE_REQUIRE_PRIVATE_DESKTOPS") == "1":
                 self.fail(f"missing: {missing}")
             self.skipTest(f"missing: {missing}")
+        self.binaries = built_programs()["waldod"].parent
         parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="wd")))
         self.root = parent / "d"
         self.log = open(parent / "log", "w+")
