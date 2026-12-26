@@ -108,6 +108,27 @@ class Sample(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Ran 2 of 2 tests", result.stdout)
 
+    def test_a_process_that_ends_well_before_its_test_has_finished_is_a_failure(self):
+        fixtures = {
+            "test_in_test": "def test_it(self): os._exit(0)",
+            "test_in_program": "def test_it(self): os.execvp('true', ['true'])",
+            "test_in_set_up": """def setUp(self): os._exit(0)
+    def test_it(self): self.fail()""",
+            "test_in_class_set_up": """@classmethod
+    def setUpClass(cls): os._exit(0)
+    def test_it(self): self.fail()""",
+            "test_in_class_tear_down": """@classmethod
+    def tearDownClass(cls): os._exit(0)
+    def test_it(self): self.fail()""",
+        }
+        result = self.run_suite(**{
+            name: f"import os, unittest\nclass Sample(unittest.TestCase):\n    {body}\n"
+            for name, body in fixtures.items()})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Ran 5 of 5 tests", result.stdout)
+        self.assertIn("5 failed, 0 skipped", result.stdout)
+        self.assertEqual(result.stdout.count("ended before the test had finished"), 5)
+
     def test_a_suite_with_no_tests_does_not_pass(self):
         result = self.run_suite()
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)

@@ -70,8 +70,8 @@ class RunningTest:
         """What went wrong, what was skipped, what was written and the seconds taken."""
         try:
             faults, skips = self.outcome.recv()
-        except EOFError:
-            faults, skips = [], []
+        except (EOFError, OSError):  # It ended before it had sent the whole.
+            faults, skips = [f"{self.name}\nits process ended before the test had finished"], []
         self.outcome.close()
         self._process.join()
         status = self._process.exitcode
