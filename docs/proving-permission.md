@@ -109,9 +109,11 @@ jq -c 'select(.event == "request" and .is_live)' "$root/requests.jsonl"
 - **A yes that ended with the program.** Resume the conversation in a new run of
   the agent's program, which `answer_agent.py` does not do, and give it more
   work without giving permission. The question comes again.
-- **A browser or login named in the request.** That is a yes to the one it
-  names, so there is no `question` about accounts, and the agent needs no
-  `permission` call for it.
+- **A request that tells the agent to use a browser or login**, as "sign in to
+  the wiki with my saved password" does. That is a yes to that one, so there is
+  no `question` about accounts, and the agent needs no `permission` call for it.
+  A browser or login that the request only mentions is no yes: there the
+  `question` and the `answer` come before the agent uses it.
 
 `through` says how each question was put: `mcp` is Waldo's own, and
 `conversation` the agent's, in words or with choices to pick from. A question
