@@ -3,7 +3,10 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     os::fd::AsFd,
-    os::unix::fs::{DirBuilderExt, FileTypeExt},
+    os::unix::{
+        fs::{DirBuilderExt, FileTypeExt},
+        process::CommandExt,
+    },
     path::{Component, Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio},
     sync::atomic::{AtomicU64, Ordering},
@@ -107,7 +110,10 @@ impl Runtime {
             .arg(&self.directory)
             .arg(&self.scope)
             .arg(program)
-            .args(arguments);
+            .args(arguments)
+            // A signal to the controller's process group, as from `timeout`
+            // or Ctrl+C, must leave the supervisor to clean up after it.
+            .process_group(0);
         // systemd-run needs the user's runtime directory to reach its
         // manager. The scope's first process needs no desktop connection.
         for name in ["WAYLAND_DISPLAY", "NIRI_SOCKET"]

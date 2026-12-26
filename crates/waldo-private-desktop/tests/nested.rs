@@ -2,7 +2,7 @@ use std::{
     collections::BTreeSet,
     env, fs,
     io::Write,
-    os::unix::fs::DirBuilderExt,
+    os::unix::{fs::DirBuilderExt, process::CommandExt},
     path::Path,
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
@@ -10,6 +10,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use nix::{
+    sys::signal::{Signal, killpg},
+    unistd::Pid,
+};
 use waldo_niri::{NiriInspector, NiriSnapshot};
 use waldo_private_desktop::{DesktopSpec, PrivateDesktop};
 use zbus::{
@@ -112,6 +116,51 @@ fn failed_start_removes_its_runtime_directory() {
         })
     ));
     assert!(!directory.exists());
+}
+
+/// As `timeout` and Ctrl+C end a program: with the processes it started.
+#[test]
+#[ignore = "requires Niri, Xvfb, AT-SPI and a systemd user manager"]
+fn a_program_ended_with_its_process_group_leaves_nothing_of_its_desktop() {
+    const DIRECTORY: &str = "WALDO_TEST_DESKTOP_TO_ABANDON";
+    if let Some(directory) = env::var_os(DIRECTORY) {
+        let desktop = PrivateDesktop::start(&DesktopSpec::in_directory(&directory)).unwrap();
+        let (_application, pid) = launch_application(&desktop);
+        let started = Path::new(&directory).with_extension("started");
+        fs::write(started, pid.to_string()).unwrap();
+        thread::sleep(Duration::from_secs(60));
+        panic!("nobody ended this program");
+    }
+
+    let root = test_directory();
+    let directory = root.0.join("desktop");
+    // This test again, as the program that is ended.
+    let mut program = Command::new(env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "a_program_ended_with_its_process_group_leaves_nothing_of_its_desktop",
+        ])
+        .env(DIRECTORY, &directory)
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let mut application = None;
+    wait_until("the program to have its desktop", || {
+        assert_eq!(program.try_wait().unwrap(), None, "the program ended");
+        application = fs::read_to_string(directory.with_extension("started"))
+            .ok()
+            .and_then(|pid| pid.parse().ok());
+        application.is_some()
+    });
+    killpg(
+        Pid::from_raw(program.id().try_into().unwrap()),
+        Signal::SIGTERM,
+    )
+    .unwrap();
+    program.wait().unwrap();
+    wait_until("the desktop to go", || !directory.exists());
+    assert!(process_has_ended(application.unwrap()));
 }
 
 /// Where the machine has a card whose buffers the compositor cannot map, as
