@@ -17,11 +17,14 @@ import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 import zlib
 
+# The files beside this one, however unittest was given it.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from built_programs import built_programs
 
 REPO = Path(__file__).resolve().parents[2]

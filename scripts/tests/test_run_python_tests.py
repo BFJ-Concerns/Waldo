@@ -6,7 +6,8 @@ import sys
 import tempfile
 import unittest
 
-RUNNER = Path(__file__).resolve().parents[1] / "run-python-tests.py"
+REPOSITORY = Path(__file__).resolve().parents[2]
+RUNNER = REPOSITORY / "scripts/run-python-tests.py"
 
 
 class RunPythonTests(unittest.TestCase):
@@ -128,6 +129,15 @@ class Sample(unittest.TestCase):
         self.assertIn("Ran 5 of 5 tests", result.stdout)
         self.assertIn("5 failed, 0 skipped", result.stdout)
         self.assertEqual(result.stdout.count("ended before the test had finished"), 5)
+
+    def test_each_test_file_can_be_given_to_unittest_from_the_repository(self):
+        # Each in a process of its own, where no other has changed the path.
+        for file in sorted((REPOSITORY / "scripts/tests").glob("test_*.py")):
+            with self.subTest(file=file.name):
+                loaded = subprocess.run(
+                    [sys.executable, "-c", f"import scripts.tests.{file.stem}"],
+                    cwd=REPOSITORY, capture_output=True, text=True, timeout=60)
+                self.assertEqual(loaded.returncode, 0, loaded.stderr)
 
     def test_a_suite_with_no_tests_does_not_pass(self):
         result = self.run_suite()

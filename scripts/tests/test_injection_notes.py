@@ -9,6 +9,8 @@ import time
 import unittest
 from unittest import mock
 
+# The files beside this one, however unittest was given it.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixture_window import require_fixture_window, run_in_window
 
 from test_injection_notes_copy import CONTENT, load

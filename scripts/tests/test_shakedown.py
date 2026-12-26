@@ -19,6 +19,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+# The files beside this one, however unittest was given it.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from built_programs import built_programs
 
 REPOSITORY = Path(__file__).resolve().parents[2]
