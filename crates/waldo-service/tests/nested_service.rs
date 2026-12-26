@@ -3648,6 +3648,14 @@ fn firefox(root: &TestDirectory) -> Command {
     browser
 }
 
+/// Firefox in GTK's dark style, whatever the machine's own is. It then draws
+/// a dark line round its window, over the ring that shows where that is.
+fn dark_firefox(root: &TestDirectory) -> Command {
+    let mut browser = firefox(root);
+    browser.env("GTK_THEME", "Adwaita:dark");
+    browser
+}
+
 /// Opens the page `fixture` in `browser` on `ambient`, its address ending in
 /// `query`.
 fn open_page(
@@ -4260,7 +4268,7 @@ async fn a_login_page_in_chromium_and_its_address_bar_are_each_filled_in_by_one_
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Niri, Xvfb, AT-SPI, Firefox and a systemd user manager"]
 async fn a_login_page_in_firefox_and_its_address_bar_are_each_filled_in_by_one_act() {
-    a_login_page_is_filled_in("wdfoxlogin", firefox).await;
+    a_login_page_is_filled_in("wdfoxlogin", dark_firefox).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

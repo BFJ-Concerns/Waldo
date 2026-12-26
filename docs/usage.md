@@ -1188,7 +1188,8 @@ second request. The route reads
 the field back and receipts the entry `indeterminate` when it cannot: in a
 password field, when the field does not show the text before the deadline, or
 when it does not answer the edit within two seconds and so may not have taken
-it. It is given two seconds to show the text, too.
+it. It is given two seconds to show the text, too, and longer where the
+application is slow to answer ([Slow applications](#slow-applications)).
 Setting a whole field is the accessibility action's `set_text` operation
 instead. It too reads the field back, and receipts the operation
 `indeterminate` where the field gives no text to read, or does not hold the
@@ -1223,8 +1224,8 @@ field's text to read, and Waldo must be able to tell that the field is under the
 click, for which it has to know where the window is. Niri says that of a
 floating window, and a tiled window as large as its output leaves no doubt. Any
 other tiled window Waldo looks for in a picture of the output, by what surrounds
-it: a focus ring, a border or a gap, of one plain colour on every side. It does
-not find a window that has a wallpaper or most gradients straight round it, that
+it: a focus ring, a border or a gap, of one plain colour on every side, past any
+thin outline the application draws round its own window. It does not find a window that has a wallpaper or most gradients straight round it, that
 touches another of the same colour, or that lies partly outside the output. Nor
 does it find one that reaches the edge of the output and shows only one of its
 sides, as a window of full height in a layout without gaps, since a line inside
@@ -1267,7 +1268,8 @@ The text is refused, and nothing of it entered, where:
   move the focus. It may also have had nothing to change, as a click has in
   an empty field that already had the focus, where Waldo cannot tell that the
   field is under it. The time is two seconds in which nothing new shows, and
-  after typed text half a second more for each character, for up to 60 of them. A window that keeps changing is watched for up to ten
+  after typed text half a second more for each character, for up to 60 of them. A window that keeps changing, or whose
+  application is [slow to answer](#slow-applications), is watched for up to ten
   seconds longer. A field that gives no text to read never shows what was typed
   into it, so a later text in the batch is refused;
 - **a browser does not show where its focus was** before the input: also
@@ -1306,6 +1308,21 @@ does not show its focus, and also after an input that changes the focused field
 before the window opens, as Return can, or a click followed by `ctrl+a`: it
 counts as handled at the first change. Send such input in a batch of its own.
 
+### Slow applications
+
+On a computer short of memory or of processor time, an application can take a
+good part of a second to answer each question Waldo asks it. Text entry waits
+for such an application:
+
+- Before text goes into a field, Waldo asks whether the field still has the
+  focus. It waits up to ten seconds for all of the answer, and up to two for
+  each question. Where one goes unanswered, no text is entered.
+- Where Waldo waits for a window to show something, as the focus moving or the
+  text arriving, an application that is slow to answer has up to ten seconds
+  more than one that answers promptly.
+
+A Stop ends each of these waits.
+
 ### Clipboard paste
 
 The clipboard-paste route first saves what the clipboard holds, in every type
@@ -1315,8 +1332,10 @@ has the same limits. The text itself is offered as up to five types, which
 together may not pass 16 MiB, so the longest paste is between 3 and 4 MiB of
 text.
 
-The route offers the text until the paste is confirmed or its deadline expires,
-about a second for a short field. Other clipboard readers can take a copy during
+The route offers the text until the paste is confirmed or its deadline expires.
+The application has five seconds to ask for the text. A short field then has
+about a second to show it, and longer where the application is
+[slow to answer](#slow-applications). Other clipboard readers can take a copy during
 that time. Waldo stops writing to a reader that has taken nothing for a second,
 as it does for every clipboard offer it serves, so a reader that stalls can
 end up with only part of the text. Where the driving lease ends before Waldo

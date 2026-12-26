@@ -16,10 +16,10 @@ use super::{
     stale_target,
 };
 
-/// How long one read of what is embedded in the field may take before a paste.
-/// The caller refuses the paste where preparing it takes too long, and much
-/// being embedded is no reason to refuse one.
-const EMBEDDED_TIMEOUT: Duration = Duration::from_millis(60);
+/// How long one read of what is embedded in the field may take before a paste,
+/// which goes ahead without it: much being embedded is no reason to keep the
+/// text waiting.
+const EMBEDDED_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Readback for one paste into the element that had focus before dispatch.
 pub struct FocusedPaste {

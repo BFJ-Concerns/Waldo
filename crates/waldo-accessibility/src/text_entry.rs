@@ -19,13 +19,13 @@ use super::{
         FieldPlace, MASKED, PlaceUnread, UNREADABLE, edited_value, holds_at, read_as_it_is,
         read_offsets, read_place, text_proxy,
     },
+    patience::{Patience, SLOW_LIMIT},
     stale_target,
 };
 
-/// How long the field may take to answer the reads that place the entry.
-const PLACE_TIMEOUT: Duration = Duration::from_millis(500);
 /// How long the field may take to show the entered text, with the caret after
-/// it: as long as an application is given to answer one call.
+/// it: as long as an application is given to answer one call, and longer where
+/// it is slow to answer.
 const READBACK_DEADLINE: Duration = CALL_LIMIT;
 const READBACK_POLL: Duration = Duration::from_millis(20);
 /// How often a Stop is looked for while the application has yet to answer.
@@ -95,7 +95,7 @@ impl AccessibilityBackend {
         dispatch(&editable, &place, text, cancellation).await?;
         // A Stop gives up the wait, and with it a caret not yet moved.
         let shown = tokio::time::timeout(
-            READBACK_DEADLINE,
+            READBACK_DEADLINE + SLOW_LIMIT,
             unless_stopped(
                 async { Ok(read_back(&connection, &element, &place, text).await) },
                 cancellation,
@@ -115,11 +115,11 @@ impl AccessibilityBackend {
                 "the text was entered but could not be read back: {}",
                 MASKED
             ))),
-            Ok(Ok(Ok(()))) => Ok(ActionRoute::Accessibility.into()),
+            Ok(Ok(Ok(true))) => Ok(ActionRoute::Accessibility.into()),
             Ok(Ok(Err(reason))) => Err(indeterminate(&format!(
                 "the text was entered but could not be read back: {reason}"
             ))),
-            Err(_) => Err(indeterminate(
+            Ok(Ok(Ok(false))) | Err(_) => Err(indeterminate(
                 "the text was entered but the field did not show it, with the caret after it, before the deadline",
             )),
         }
@@ -134,15 +134,41 @@ async fn prepare_edit<T, P>(
     check_window: impl FnOnce() -> Result<(), ActionExecutionFailure>,
     read_place: impl AsyncFnOnce() -> Result<P, ActionExecutionFailure>,
 ) -> Result<(T, P), ActionExecutionFailure> {
-    let timed_out = |_| ActionExecutionFailure::not_executed(refusal(PlaceUnread::FocusUnknown));
-    let prepared = tokio::time::timeout(PLACE_TIMEOUT, preparing).await;
-    refuse_cancelled(cancellation)?;
-    let prepared = prepared.map_err(timed_out)??;
+    let prepared = in_time(preparing, cancellation).await?;
     check_window()?;
     refuse_cancelled(cancellation)?;
-    let place = tokio::time::timeout(PLACE_TIMEOUT, read_place()).await;
+    let place = in_time(read_place(), cancellation).await?;
+    Ok((prepared, place))
+}
+
+/// What `reading` finds, unless the batch is stopped or the application is
+/// too slow over it.
+async fn in_time<T>(
+    reading: impl Future<Output = Result<T, ActionExecutionFailure>>,
+    cancellation: &ExecutionToken,
+) -> Result<T, ActionExecutionFailure> {
+    let read = tokio::time::timeout(
+        SLOW_LIMIT,
+        future::or(async { Some(reading.await) }, async {
+            stopped(cancellation).await;
+            None
+        }),
+    )
+    .await;
     refuse_cancelled(cancellation)?;
-    Ok((prepared, place.map_err(timed_out)??))
+    match read {
+        Ok(Some(read)) => read,
+        Ok(None) | Err(_) => Err(ActionExecutionFailure::not_executed(refusal(
+            PlaceUnread::FocusUnknown,
+        ))),
+    }
+}
+
+/// Resolves once the batch is stopped.
+async fn stopped(cancellation: &ExecutionToken) {
+    while !cancellation.is_cancelled() {
+        tokio::time::sleep(CANCELLATION_POLL).await;
+    }
 }
 
 fn refuse_cancelled(cancellation: &ExecutionToken) -> Result<(), ActionExecutionFailure> {
@@ -252,11 +278,7 @@ async fn unless_stopped<T>(
         return Err(bus::abandoned(false));
     }
     let mut call = std::pin::pin!(call);
-    let mut stopped = std::pin::pin!(async {
-        while !cancellation.is_cancelled() {
-            tokio::time::sleep(CANCELLATION_POLL).await;
-        }
-    });
+    let mut stopped = std::pin::pin!(stopped(cancellation));
     future::poll_fn(|context| {
         // Each time the call can go on, and not only as the poll comes round.
         if cancellation.is_cancelled() || stopped.as_mut().poll(context).is_ready() {
@@ -321,7 +343,8 @@ fn too_long() -> ProtocolError {
 }
 
 /// Waits until the field holds what the edit leaves, with the caret after
-/// the text, where the next entry goes; otherwise says why it cannot be read.
+/// the text, where the next entry goes, and says whether it came to; otherwise
+/// says why it cannot be read.
 ///
 /// Toolkits differ on whether an insertion moves the caret, so a caret that
 /// is elsewhere once the field shows the text is moved. It is not asked to
@@ -333,13 +356,14 @@ async fn read_back(
     element: &ObservedElement,
     place: &FieldPlace,
     text: &str,
-) -> Result<(), &'static str> {
+) -> Result<bool, &'static str> {
     let field = text_proxy(connection, &element.key, TEXT)
         .await
         .ok_or(UNREADABLE)?;
     let after = place.start + text.chars().count() as i32;
     let mut moved = false;
-    loop {
+    let mut patience = Patience::new(READBACK_DEADLINE);
+    while !patience.is_spent() {
         if holds_edit(&field, place, text).await? {
             // The field may have come to hold less since it was last asked,
             // so the place is not held to its length.
@@ -347,7 +371,7 @@ async fn read_back(
                 .await
                 .map_err(|_| "the field's caret could not be read")?;
             if shown == (after, after) {
-                return Ok(());
+                return Ok(true);
             }
             // Text equal to the selection it replaces leaves the field as it
             // was but for the selection. While that stands, the edit has yet
@@ -361,8 +385,10 @@ async fn read_back(
                     .unwrap_or(false);
             }
         }
+        patience.answered();
         tokio::time::sleep(READBACK_POLL).await;
     }
+    Ok(false)
 }
 
 /// Whether the field now holds the edit: the whole value where it was read
