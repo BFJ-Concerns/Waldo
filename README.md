@@ -123,6 +123,16 @@ waldo screenshot DESKTOP_ID picture.png
 waldo end-desktop DESKTOP_ID
 ```
 
+`waldo screenshot` can save a picture of your own screen too. `waldo desktops`
+does not list your desktop, so ask for its identifier with a query:
+
+```sh
+waldo screenshot "$(waldo --desktop live query | jq -r .result.desktop_id)" picture.png
+```
+
+With several screens it takes the one that has the focus, and `--output` names
+another.
+
 The `waldo` command is in `~/.cargo/bin` by default.
 [Using Waldo](docs/usage.md) is the full reference for it and for the agent's
 tools.
