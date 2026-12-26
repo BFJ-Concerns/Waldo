@@ -80,7 +80,7 @@ fn paste_leaves_a_new_clipboard_owner_in_place() {
     let cancellation = token();
     let mut empty = executor.snapshot_for_paste(&cancellation).unwrap();
     executor
-        .offer_paste_text("temporary", &mut empty, &cancellation)
+        .offer_paste_text("temporary", None, &mut empty, &cancellation)
         .unwrap();
     executor.restore_paste(empty, &cancellation).unwrap();
     assert!(
@@ -93,7 +93,7 @@ fn paste_leaves_a_new_clipboard_owner_in_place() {
 
     let mut empty = executor.snapshot_for_paste(&cancellation).unwrap();
     executor
-        .offer_paste_text("temporary", &mut empty, &cancellation)
+        .offer_paste_text("temporary", None, &mut empty, &cancellation)
         .unwrap();
     {
         let replacement = start_owner(b"replacement for empty clipboard");
@@ -121,6 +121,7 @@ fn paste_leaves_a_new_clipboard_owner_in_place() {
     let failure = executor
         .offer_paste_text(
             &"x".repeat(16 * 1024 * 1024),
+            None,
             &mut oversized_snapshot,
             &cancellation,
         )
@@ -145,7 +146,7 @@ fn paste_leaves_a_new_clipboard_owner_in_place() {
     let replacement = start_owner(b"replacement");
 
     let failure = executor
-        .offer_paste_text("temporary", &mut snapshot, &cancellation)
+        .offer_paste_text("temporary", None, &mut snapshot, &cancellation)
         .unwrap_err();
     assert!(matches!(
         failure,
@@ -180,7 +181,7 @@ fn paste_leaves_a_new_clipboard_owner_in_place() {
         .expect("the new owner still served the read");
     let mut snapshot = executor.snapshot_for_paste(&cancellation).unwrap();
     executor
-        .offer_paste_text("temporary", &mut snapshot, &cancellation)
+        .offer_paste_text("temporary", None, &mut snapshot, &cancellation)
         .unwrap();
     executor
         .confirm_paste_offer(&snapshot, &cancellation)
@@ -188,7 +189,7 @@ fn paste_leaves_a_new_clipboard_owner_in_place() {
     let late_owner = start_owner(b"late replacement");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
-        if let Err(error) = executor.check_paste_offer(&snapshot) {
+        if let Err(error) = executor.expect_paste(&snapshot) {
             assert!(error.message.contains("clipboard ownership changed"));
             break;
         }

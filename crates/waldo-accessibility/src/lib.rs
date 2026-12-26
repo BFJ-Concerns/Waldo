@@ -18,6 +18,7 @@ mod text_entry;
 pub use focus_view::{FocusView, FocusedElement, TextPlace};
 pub use paste::{FocusedPaste, PasteReadback};
 pub use patience::{Patience, SLOW_LIMIT};
+pub use x11_owner::is_x11_bridge;
 
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
