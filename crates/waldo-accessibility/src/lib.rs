@@ -8,6 +8,7 @@ mod handles;
 mod introspection;
 mod listing;
 mod paste;
+mod patience;
 mod presses;
 mod rich_text;
 #[cfg(any(test, feature = "scripted-bus"))]
@@ -16,6 +17,7 @@ mod text_entry;
 
 pub use focus_view::{FocusView, FocusedElement, TextPlace};
 pub use paste::{FocusedPaste, PasteReadback};
+pub use patience::{Patience, SLOW_LIMIT};
 
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},

@@ -15,6 +15,11 @@
 //! its sidebar, can be as far from that edge as the window is wide. The frame
 //! tells the two apart: it turns the window's corner and goes on to the edge of
 //! the output, in the one colour. A line at one side alone is taken for none.
+//!
+//! An application may draw a thin outline of its own round its window, over
+//! the frame, as Firefox does in GTK's dark style. That line follows the
+//! window's rounded corners and so stops short of the output's edge, and the
+//! frame is then looked for just outside it.
 
 use std::{collections::BTreeMap, ops::Range};
 
@@ -34,6 +39,9 @@ const SEEN_PERCENT: usize = 90;
 /// How much of each end of a side is passed over, in logical pixels, as the
 /// window's corners may be rounded.
 const CORNER: f64 = 24.0;
+/// How thick an outline that an application draws round its window is, in
+/// logical pixels.
+const OUTLINE: f64 = 1.0;
 
 /// Where on the screen the window of `size` round `at` is, as `frame`, a
 /// picture of the whole output at `output`, shows it.
@@ -114,7 +122,21 @@ pub(crate) fn window_place(
     };
     let at_the_edge = |sides: &Sides| sides.before.is_none() || sides.after.is_none();
     if window.iter().any(|(sides, _)| at_the_edge(sides)) && !framed(&window, pixel_of) {
-        return None;
+        let outline = (OUTLINE * scale).ceil() as usize;
+        let [(at_sides, along_sides), (at_ends, along_ends)] = &window;
+        let beyond = [
+            (
+                at_sides.further_out(outline, across.extent)?,
+                along_sides.clone(),
+            ),
+            (
+                at_ends.further_out(outline, down.extent)?,
+                along_ends.clone(),
+            ),
+        ];
+        if colour_outside(&window, pixel_of).is_none() || !framed(&beyond, pixel_of) {
+            return None;
+        }
     }
     Some(LogicalRect {
         origin: LogicalPoint {
@@ -131,6 +153,39 @@ pub(crate) fn window_place(
 /// as large as the output needs none. `pixel` reads a pixel of the pair given,
 /// by its place across the sides and its place along them.
 fn framed(window: &[(Sides, Along); 2], pixel: impl Fn(usize, usize, usize) -> [u8; 3]) -> bool {
+    if window
+        .iter()
+        .all(|(sides, _)| sides.before.is_none() && sides.after.is_none())
+    {
+        return true;
+    }
+    let Some(colour) = colour_outside(window, &pixel) else {
+        return false;
+    };
+    window.iter().enumerate().all(|(axis, (sides, along))| {
+        let is_frame = |across, place| is_shade(pixel(axis, across, place), colour);
+        [(sides.before, sides.first), (sides.after, sides.last)]
+            .into_iter()
+            .all(|(side, edge)| match side {
+                Some((outside, _)) => along
+                    .to_the_edge
+                    .iter()
+                    .cloned()
+                    .flatten()
+                    .all(|place| is_frame(outside, place)),
+                // It is the window that lies at the edge.
+                None => along.mostly_between_corners(|place| !is_frame(edge, place)),
+            })
+    })
+}
+
+/// The one colour, in whatever shades, seen just outside every side of the
+/// window that shows, between its corners. A line at one side alone has none:
+/// what tells a frame from a line is that it turns a corner.
+fn colour_outside(
+    window: &[(Sides, Along); 2],
+    pixel: impl Fn(usize, usize, usize) -> [u8; 3],
+) -> Option<[u8; 3]> {
     let mut colours = BTreeMap::new();
     let mut seen = 0;
     for (axis, (sides, along)) in window.iter().enumerate() {
@@ -141,36 +196,18 @@ fn framed(window: &[(Sides, Along); 2], pixel: impl Fn(usize, usize, usize) -> [
             }
         }
     }
-    let Some((colour, _)) = colours
+    let (colour, _) = colours
         .into_iter()
-        .max_by_key(|(_, count): &(_, usize)| *count)
-    else {
-        return true;
-    };
-    // What tells a frame from a line is that it turns a corner.
-    seen > 1
-        && window.iter().enumerate().all(|(axis, (sides, along))| {
-            let is_frame = |across, place| is_shade(pixel(axis, across, place), colour);
-            let most = |shown: &dyn Fn(usize) -> bool| {
-                let count = along.between_corners.clone().filter(|at| shown(*at));
-                mostly(count.count(), along.between_corners.len())
-            };
-            [(sides.before, sides.first), (sides.after, sides.last)]
-                .into_iter()
-                .all(|(side, edge)| match side {
-                    Some((outside, _)) => {
-                        most(&|place| is_frame(outside, place))
-                            && along
-                                .to_the_edge
-                                .iter()
-                                .cloned()
-                                .flatten()
-                                .all(|place| is_frame(outside, place))
-                    }
-                    // It is the window that lies at the edge.
-                    None => most(&|place| !is_frame(edge, place)),
-                })
-        })
+        .max_by_key(|(_, count): &(_, usize)| *count)?;
+    let of_one_colour = window.iter().enumerate().all(|(axis, (sides, along))| {
+        [sides.before, sides.after]
+            .into_iter()
+            .flatten()
+            .all(|(outside, _)| {
+                along.mostly_between_corners(|place| is_shade(pixel(axis, outside, place), colour))
+            })
+    });
+    (seen > 1 && of_one_colour).then_some(colour)
 }
 
 /// Whether `one` is `other`, or another shade of it where both are coloured
@@ -245,10 +282,18 @@ impl Span {
 }
 
 /// How two opposite sides of the window run, by the pixels along them.
+#[derive(Clone)]
 struct Along {
     between_corners: Range<usize>,
     /// From either corner that is at the edge of the output to that edge.
     to_the_edge: [Range<usize>; 2],
+}
+
+impl Along {
+    fn mostly_between_corners(&self, shown: impl Fn(usize) -> bool) -> bool {
+        let count = self.between_corners.clone().filter(|at| shown(*at)).count();
+        mostly(count, self.between_corners.len())
+    }
 }
 
 /// The pixels just outside and just inside the two opposite sides of a
@@ -262,6 +307,25 @@ struct Sides {
 }
 
 impl Sides {
+    /// The same sides with what is outside them read `by` pixels further out,
+    /// `None` where that is off the output, which is `extent` long.
+    fn further_out(&self, by: usize, extent: usize) -> Option<Self> {
+        let before = match self.before {
+            Some((outside, inside)) => Some((outside.checked_sub(by)?, inside)),
+            None => None,
+        };
+        let after = match self.after {
+            Some((outside, inside)) if outside + by < extent => Some((outside + by, inside)),
+            Some(_) => return None,
+            None => None,
+        };
+        Some(Self {
+            before,
+            after,
+            ..*self
+        })
+    }
+
     /// Whether both sides part the window from its frame along the line that
     /// `pixel` reads.
     fn part(&self, pixel: impl Fn(usize) -> [u8; 3]) -> bool {
@@ -453,6 +517,35 @@ mod tests {
     }
 
     #[test]
+    fn an_outline_that_an_application_draws_over_the_ring_is_looked_past() {
+        const OUTLINE: [u8; 3] = [58, 58, 60];
+        // As Firefox draws it in GTK's dark style, in the corner of a private
+        // desktop: over the ring, but for the window's rounded corners.
+        let outlined = |thick: u32| {
+            Screen::new(800, 400)
+                .fill([107, 169, 215], 0, 0, 308, 308)
+                .fill([113, 177, 226], 300, 0, 8, 300)
+                .fill(OUTLINE, 300, 12, thick, 276)
+                .fill(OUTLINE, 12, 300, 276, thick)
+                .fill(PAGE, 0, 0, 300, 300)
+        };
+        let at = (150.0, 150.0);
+        assert_eq!(outlined(1).place((300.0, 300.0), at), Some((0.0, 0.0)));
+        assert_eq!(
+            outlined(2).place_at_scale(2.0, (150.0, 150.0), (75.0, 75.0)),
+            Some((0.0, 0.0))
+        );
+        // A thicker line is no outline, nor is one with no ring beyond it.
+        assert_eq!(outlined(3).place((300.0, 300.0), at), None);
+        let bare = Screen::new(800, 400)
+            .fill([20; 3], 300, 12, 1, 276)
+            .fill([20; 3], 12, 300, 276, 1)
+            .fill(PAGE, 0, 0, 300, 300)
+            .fill(SIDEBAR, 301, 0, 499, 400);
+        assert_eq!(bare.place((300.0, 300.0), at), None);
+    }
+
+    #[test]
     fn a_line_inside_a_window_is_not_taken_for_its_side() {
         let screen = || Screen::new(800, 400);
         for (inside, screen, size) in [
@@ -478,6 +571,15 @@ mod tests {
                 screen()
                     .fill(PAGE, 0, 50, 300, 300)
                     .fill(SIDEBAR, 300, 50, 500, 300),
+                (300.0, 300.0),
+            ),
+            // The same, where a line parts the sidebar from content that has
+            // the colour of the wall.
+            (
+                "a line beside a sidebar with the window's top and bottom",
+                screen()
+                    .fill(PAGE, 0, 50, 300, 300)
+                    .fill(SIDEBAR, 300, 50, 1, 300),
                 (300.0, 300.0),
             ),
             // The window is at 16, 16, before a wall of its own colour.

@@ -37,7 +37,10 @@ everything open there, with whatever the user is signed in to.
 
 On either kind of desktop, call it for `accounts` before you use a saved
 password of the user's, sign in to anything else as them or open a program on
-their own profile, unless they told you to use that one.
+their own profile. On a private desktop, call it too before you use an account of
+theirs that is already signed in there: a sign-in outlasts the yes it was made
+with, which may have been given to another agent. You need no call for a
+password, login, profile or signed-in account that they told you to use.
 
 The tool's description says what counts as a yes. Waldo cannot see what you
 start from the shell or which login you use, so for those the call is the only

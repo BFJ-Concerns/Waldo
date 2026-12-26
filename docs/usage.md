@@ -432,7 +432,8 @@ Waldo cannot check the words against the conversation.
 
 `subjects` names one or both of `live_desktop` and `accounts`. `accounts` is
 for using the person's saved passwords, signing in as them and opening a program
-with their own profile, on any desktop. What is already signed in on their live
+with their own profile, on any desktop, and for using an account of theirs that is
+already signed in on a private desktop. What is already signed in on their live
 desktop comes under `live_desktop`. Waldo cannot tell when an agent does one of
 those, so it refuses nothing on that account and relies on the agent to say when
 it needs them.
@@ -1121,7 +1122,8 @@ Pointer, keyboard and window actions do not depend on the accessibility bus and
 are still sent; their receipts confirm dispatch only, and an application
 that is not answering may handle what it was sent once it answers again.
 
-A Stop does not wait for the application. It gives up a call that is still
+A Stop does not wait for the application, except for one that may yet ask for
+[the text of a paste](#clipboard-paste). It gives up a call that is still
 unanswered and releases the lease; [A batch a Stop
 interrupts](#a-batch-a-stop-interrupts) says what the receipts then hold.
 Waldo does not end the application.
@@ -1188,7 +1190,8 @@ second request. The route reads
 the field back and receipts the entry `indeterminate` when it cannot: in a
 password field, when the field does not show the text before the deadline, or
 when it does not answer the edit within two seconds and so may not have taken
-it. It is given two seconds to show the text, too.
+it. It is given two seconds to show the text, too, and longer where the
+application is slow to answer ([Slow applications](#slow-applications)).
 Setting a whole field is the accessibility action's `set_text` operation
 instead. It too reads the field back, and receipts the operation
 `indeterminate` where the field gives no text to read, or does not hold the
@@ -1223,8 +1226,8 @@ field's text to read, and Waldo must be able to tell that the field is under the
 click, for which it has to know where the window is. Niri says that of a
 floating window, and a tiled window as large as its output leaves no doubt. Any
 other tiled window Waldo looks for in a picture of the output, by what surrounds
-it: a focus ring, a border or a gap, of one plain colour on every side. It does
-not find a window that has a wallpaper or most gradients straight round it, that
+it: a focus ring, a border or a gap, of one plain colour on every side, past any
+thin outline the application draws round its own window. It does not find a window that has a wallpaper or most gradients straight round it, that
 touches another of the same colour, or that lies partly outside the output. Nor
 does it find one that reaches the edge of the output and shows only one of its
 sides, as a window of full height in a layout without gaps, since a line inside
@@ -1267,7 +1270,8 @@ The text is refused, and nothing of it entered, where:
   move the focus. It may also have had nothing to change, as a click has in
   an empty field that already had the focus, where Waldo cannot tell that the
   field is under it. The time is two seconds in which nothing new shows, and
-  after typed text half a second more for each character, for up to 60 of them. A window that keeps changing is watched for up to ten
+  after typed text half a second more for each character, for up to 60 of them. A window that keeps changing, or whose
+  application is [slow to answer](#slow-applications), is watched for up to ten
   seconds longer. A field that gives no text to read never shows what was typed
   into it, so a later text in the batch is refused;
 - **a browser does not show where its focus was** before the input: also
@@ -1306,6 +1310,22 @@ does not show its focus, and also after an input that changes the focused field
 before the window opens, as Return can, or a click followed by `ctrl+a`: it
 counts as handled at the first change. Send such input in a batch of its own.
 
+### Slow applications
+
+On a computer short of memory or of processor time, an application can take a
+good part of a second to answer each question Waldo asks it. Text entry waits
+for such an application:
+
+- Before text goes into a field, Waldo asks whether the field still has the
+  focus. It waits up to ten seconds for all of the answer, and up to two for
+  each question. Where one goes unanswered, no text is entered.
+- Where Waldo waits for a window to show something, as the focus moving or the
+  text arriving, an application that is slow to answer has up to ten seconds
+  more than one that answers promptly.
+
+A Stop ends each of these waits. Where it interrupts a paste, the application
+may still be given time to ask for the text ([Clipboard paste](#clipboard-paste)).
+
 ### Clipboard paste
 
 The clipboard-paste route first saves what the clipboard holds, in every type
@@ -1315,15 +1335,34 @@ has the same limits. The text itself is offered as up to five types, which
 together may not pass 16 MiB, so the longest paste is between 3 and 4 MiB of
 text.
 
-The route offers the text until the paste is confirmed or its deadline expires,
-about a second for a short field. Other clipboard readers can take a copy during
-that time. Waldo stops writing to a reader that has taken nothing for a second,
-as it does for every clipboard offer it serves, so a reader that stalls can
-end up with only part of the text. Where the driving lease ends before Waldo
-has put the clipboard back, as after a Stop during the paste, Waldo waits for
-no reader at all: one still reading keeps what it has so far.
+The route offers the text until the paste is seen in the field, or for five
+seconds from the paste chord. An application that asks for the text after the
+earlier clipboard is back is given that instead, so it has those five seconds to
+ask. That some program has read the text ends nothing: a clipboard history reads
+each new clipboard at once, and an application can keep one of its own.
 
-When the paste ends, failed or not, Waldo puts back what the clipboard held
+The action itself often ends sooner:
+
+- Where the field can be read, it ends as soon as the text shows. Where the text
+  does not show, a short field has about a second for it once the five are up,
+  and longer where the application is [slow to answer](#slow-applications).
+- Where the field can't be read, as in a terminal or a password field, it ends
+  about a second after the first program has read the text. The text then stays
+  on the clipboard for the rest of the five seconds, while the agent goes on.
+  `Ctrl+V` pressed in that time, by the agent or by you, pastes it again.
+
+Whatever uses the clipboard next waits until the earlier contents are back:
+another paste, and each `clipboard_read`, `clipboard_write`,
+`clipboard_write_offer`, `clipboard_preserve`, `clipboard_restore` and
+`clipboard_keep`. So does the end of the driving lease, and a Stop is answered
+after that. Held keys and buttons are released first.
+
+Waldo stops writing to a reader that has taken nothing for a second, as it does
+for every clipboard offer it serves, so a reader that stalls can end up with
+only part of the text. As the lease ends, once the five seconds are up, Waldo
+waits for no reader at all: one still reading keeps what it has so far.
+
+When that time is over, whether or not the paste failed, Waldo puts back what the clipboard held
 before, while the clipboard still holds the paste's own offer; a program that
 took the clipboard in the meantime keeps it, and the receipt does not change
 for that. That holds for the paste's own restoration. Where the lease also
@@ -1342,7 +1381,8 @@ service, as an upgrade does, leaves the clipboard empty unless a clipboard
 manager kept a copy.
 
 Waldo reports the paste indeterminate when it cannot read the expected value
-back from the focused field, or when restoring the clipboard fails. After a
+back from the focused field, or when restoring the clipboard fails before the
+action ends. A later failure is reported as the lease ends. After a
 restoration that failed, clipboard writes, `clipboard_preserve`,
 `clipboard_keep` and pastes are refused, and what follows depends on how it
 failed:

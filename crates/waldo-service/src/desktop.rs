@@ -408,7 +408,13 @@ impl Desktop {
                 ..BackendCleanup::default()
             };
         }
-        self.executor.release_for_lease_end()
+        let release = || self.executor.release_for_lease_end();
+        // A paste that a Stop interrupted can hold this up for seconds, so the
+        // runtime is told of it where it has other threads to go on with.
+        match tokio::runtime::Handle::try_current().map(|runtime| runtime.runtime_flavor()) {
+            Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(release),
+            _ => release(),
+        }
     }
 
     /// Drops what [`Desktop::release_held_input`] could not restore and kept

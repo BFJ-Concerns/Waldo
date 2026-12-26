@@ -1,8 +1,12 @@
 //! Text sent into a window whose one field answers as the test decides.
 
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+    time::Duration,
 };
 
 use waldo_accessibility::{
@@ -208,6 +212,135 @@ fn a_paste_is_refused_where_the_field_does_not_show_it_still_has_focus() {
         assert!(desktop.clipboard().restored.load(Ordering::Relaxed));
         assert_eq!(desktop.sent_keys(), 0);
     }
+}
+
+/// A script under which the application is slow to say whether the field has
+/// focus, once the search for the field is over.
+fn slow_to_show_focus() -> impl Fn(&str) + Send + Sync + 'static {
+    let searched = AtomicUsize::new(0);
+    move |call| match call {
+        "Accessible.AccessibleId" => {
+            searched.fetch_add(1, Ordering::Relaxed);
+        }
+        "Accessible.GetState" if searched.load(Ordering::Relaxed) >= 3 => {
+            thread::sleep(Duration::from_millis(120));
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn text_goes_into_a_field_whose_application_is_slow_to_answer() {
+    let slow = slow_to_show_focus();
+    let reads = AtomicUsize::new(0);
+    // The field shows the paste more than a second after it was taken.
+    let desktop = Desktop::new(
+        move |call, field| {
+            slow(call);
+            if call == "Text.CharacterCount" && reads.fetch_add(1, Ordering::Relaxed) == 7 {
+                field.text = "beforeXY".into();
+                field.selection = (8, 8);
+            }
+            Answer::AsUsual
+        },
+        |_| vec![],
+    );
+    let pasted = desktop
+        .text(TextRoutePreference::ClipboardPaste, &token())
+        .unwrap();
+    assert_eq!(pasted.route, ActionRoute::ClipboardPaste);
+    assert!(desktop.clipboard().restored.load(Ordering::Relaxed));
+
+    // A password field gives no text to confirm a paste by.
+    let slow = slow_to_show_focus();
+    let desktop = Desktop::new(
+        move |call, _| {
+            slow(call);
+            Answer::AsUsual
+        },
+        |_| vec![],
+    );
+    desktop.bus.change(|field| {
+        field.editable_text = false;
+        field.password = true;
+    });
+    let typed = desktop
+        .text(TextRoutePreference::Automatic, &token())
+        .unwrap();
+    assert_eq!(typed.route, ActionRoute::VirtualKeyboard);
+}
+
+#[test]
+fn a_field_is_watched_for_as_long_as_its_application_may_yet_ask_for_the_paste() {
+    // The text was read, perhaps by a clipboard history program.
+    let desktop = Desktop::new(|_, _| Answer::AsUsual, |_| vec![]);
+    let clipboard = desktop.clipboard();
+    clipboard.owed.store(200, Ordering::Relaxed);
+    let failure = desktop
+        .text(TextRoutePreference::ClipboardPaste, &token())
+        .unwrap_err();
+    let message = &failure.error().message;
+    assert!(message.contains("could not confirm"), "{failure:?}");
+    assert_eq!(clipboard.owed.load(Ordering::Relaxed), 0);
+    assert!(!clipboard.arrived.load(Ordering::Relaxed));
+
+    // A field that shows the paste needs no more time.
+    let reads = AtomicUsize::new(0);
+    let desktop = Desktop::new(
+        move |call, field| {
+            if call == "Text.CharacterCount" && reads.fetch_add(1, Ordering::Relaxed) == 7 {
+                field.text = "beforeXY".into();
+                field.selection = (8, 8);
+            }
+            Answer::AsUsual
+        },
+        |_| vec![],
+    );
+    let clipboard = desktop.clipboard();
+    clipboard.owed.store(usize::MAX, Ordering::Relaxed);
+    desktop
+        .text(TextRoutePreference::ClipboardPaste, &token())
+        .unwrap();
+    assert!(clipboard.arrived.load(Ordering::Relaxed));
+
+    // A password field shows nothing, so there is nothing to wait for. The
+    // clipboard is told that the paste was not seen, and keeps the text.
+    let desktop = Desktop::new(|_, _| Answer::AsUsual, |_| vec![]);
+    desktop.bus.change(|field| field.password = true);
+    let clipboard = desktop.clipboard();
+    clipboard.owed.store(usize::MAX, Ordering::Relaxed);
+    desktop
+        .text(TextRoutePreference::ClipboardPaste, &token())
+        .unwrap_err();
+    assert!(clipboard.restored.load(Ordering::Relaxed));
+    assert!(!clipboard.arrived.load(Ordering::Relaxed));
+}
+
+#[test]
+fn a_stop_ends_the_wait_for_the_field_to_show_its_focus() {
+    let cancellation = token();
+    let stop = cancellation.clone();
+    let unread = focus_unread_after("Accessible.AccessibleId", 3, true);
+    let desktop = Desktop::new(
+        move |call, field| {
+            let answer = unread(call, field);
+            if matches!(answer, Answer::Never) {
+                stop.cancel();
+            }
+            answer
+        },
+        |_| vec![],
+    );
+    let failure = desktop
+        .text(TextRoutePreference::ClipboardPaste, &cancellation)
+        .unwrap_err();
+    assert!(matches!(
+        failure,
+        ActionExecutionFailure::NotExecuted { .. }
+    ));
+    assert_eq!(failure.error().code, ErrorCode::Cancelled, "{failure:?}");
+    assert!(!desktop.clipboard().offered.load(Ordering::Relaxed));
+    assert_eq!(desktop.sent_keys(), 0);
 }
 
 #[test]

@@ -9,7 +9,7 @@ use zbus::{
 
 use super::{
     ACCESSIBLE, APPLICATION, APPLICATION_ROOT, CHROMIUM, MAX_TEXT_CHARACTERS, ObjectKey,
-    ObservedElement, TEXT,
+    ObservedElement, TEXT, bus,
 };
 
 pub(crate) const UNREADABLE: &str = "the focused field could not be read";
@@ -132,8 +132,12 @@ async fn require_focus(
     Ok(())
 }
 
-fn unread(_: zbus::Error) -> PlaceUnread {
-    PlaceUnread::NoPlace(UNREADABLE)
+fn unread(error: zbus::Error) -> PlaceUnread {
+    match bus::unfinished(&error) {
+        // Nor would it say in time whether the field still has the focus.
+        Some(_) => PlaceUnread::FocusUnknown,
+        None => PlaceUnread::NoPlace(UNREADABLE),
+    }
 }
 
 pub(crate) async fn read_offsets(

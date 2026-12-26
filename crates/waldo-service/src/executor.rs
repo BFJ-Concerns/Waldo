@@ -1,12 +1,12 @@
 use std::{
     sync::{Arc, Mutex},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-use waldo_accessibility::{AccessibilityBackend, PasteReadback};
+use waldo_accessibility::{AccessibilityBackend, PasteReadback, Patience, SLOW_LIMIT};
 use waldo_action::{ActionExecution, ActionExecutionFailure, ActionExecutor};
-use waldo_clipboard::ClipboardExecutor;
+use waldo_clipboard::{ClipboardExecutor, PasteProgress};
 use waldo_controller::{BackendCleanup, ExecutionToken};
 use waldo_endpoints::DesktopEndpoints;
 use waldo_niri::{NiriActionExecutor, SessionInspector};
@@ -31,8 +31,10 @@ pub(crate) trait PasteClipboard: ActionExecutor {
         snapshot: &Self::Snapshot,
         cancellation: &ExecutionToken,
     ) -> Result<(), ProtocolError>;
-    fn check_paste_offer(&self, snapshot: &Self::Snapshot) -> Result<(), ProtocolError>;
-    fn temporary_paste_transferred(&self) -> Result<bool, ProtocolError>;
+    fn expect_paste(&self, snapshot: &Self::Snapshot) -> Result<(), ProtocolError>;
+    fn paste_sent(&self, snapshot: &Self::Snapshot);
+    fn paste_progress(&self) -> Result<PasteProgress, ProtocolError>;
+    fn paste_arrived(&self, snapshot: &Self::Snapshot);
     fn restore_paste(
         &self,
         snapshot: Self::Snapshot,
@@ -64,11 +66,17 @@ impl PasteClipboard for ClipboardExecutor {
     ) -> Result<(), ProtocolError> {
         self.confirm_paste_offer(snapshot, cancellation)
     }
-    fn check_paste_offer(&self, snapshot: &Self::Snapshot) -> Result<(), ProtocolError> {
-        self.check_paste_offer(snapshot)
+    fn expect_paste(&self, snapshot: &Self::Snapshot) -> Result<(), ProtocolError> {
+        self.expect_paste(snapshot)
     }
-    fn temporary_paste_transferred(&self) -> Result<bool, ProtocolError> {
-        self.temporary_paste_transferred()
+    fn paste_sent(&self, snapshot: &Self::Snapshot) {
+        self.paste_sent(snapshot);
+    }
+    fn paste_progress(&self) -> Result<PasteProgress, ProtocolError> {
+        self.paste_progress()
+    }
+    fn paste_arrived(&self, snapshot: &Self::Snapshot) {
+        self.paste_arrived(snapshot);
     }
     fn restore_paste(
         &self,
@@ -279,12 +287,12 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
             TextRoutePreference::ClipboardPaste => self.clipboard_paste(text, &focus, cancellation),
             TextRoutePreference::Automatic => automatic_text(
                 || self.accessibility_text(&focus, text, cancellation),
-                || self.paste_readback(&focus, text),
+                || self.paste_readback(&focus, text, cancellation),
                 |readback| matches!(readback, PasteReadback::Expected(_)),
                 |_| self.clipboard_paste(text, &focus, cancellation),
                 (!presses_a_key_of_its_own(text)).then_some(|| {
                     self.virtual_keyboard_text(text, cancellation, || {
-                        self.require_element_held(&focus)?;
+                        self.require_element_held(&focus, cancellation)?;
                         self.require_window_held(focus.window.as_ref())
                     })
                 }),
@@ -431,6 +439,7 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
         &self,
         focus: &TextFocus,
         text: &str,
+        cancellation: &ExecutionToken,
     ) -> Result<PasteReadback, ActionExecutionFailure> {
         let (Some(accessibility), Ok(element)) = (&self.accessibility, &focus.element) else {
             let reason = focus.element.as_ref().err().cloned();
@@ -438,15 +447,8 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
                 "this desktop has no accessibility backend".to_owned()
             })));
         };
-        tokio::runtime::Handle::current()
-            .block_on(async {
-                tokio::time::timeout(
-                    PASTE_READBACK_TIMEOUT,
-                    accessibility.prepare_paste(element, text),
-                )
-                .await
-            })
-            .unwrap_or_else(|_| {
+        field_answer(accessibility.prepare_paste(element, text), cancellation)?
+            .unwrap_or_else(|| {
                 Err(ProtocolError {
                     code: ErrorCode::StaleAccessibilityTarget,
                     message: "the focused field did not answer in time to show it still had focus; nothing was pasted".to_owned(),
@@ -470,18 +472,14 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
     }
 
     /// Checks the field independently of whether its text can be read back.
-    fn require_element_held(&self, focus: &TextFocus) -> Result<(), ActionExecutionFailure> {
+    fn require_element_held(
+        &self,
+        focus: &TextFocus,
+        cancellation: &ExecutionToken,
+    ) -> Result<(), ActionExecutionFailure> {
         if let (Some(accessibility), Ok(element)) = (&self.accessibility, &focus.element) {
-            let held = tokio::runtime::Handle::current().block_on(async {
-                tokio::time::timeout(
-                    PASTE_READBACK_TIMEOUT,
-                    accessibility.focused_element_held(element),
-                )
-                .await
-                .ok()
-                .flatten()
-            });
-            match held {
+            let held = field_answer(accessibility.focused_element_held(element), cancellation)?;
+            match held.flatten() {
                 Some(true) => {}
                 Some(false) => {
                     return Err(ActionExecutionFailure::not_executed(
@@ -517,7 +515,7 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
         let mut snapshot = clipboard
             .snapshot(cancellation)
             .map_err(ActionExecutionFailure::not_executed)?;
-        self.require_element_held(focus)?;
+        self.require_element_held(focus, cancellation)?;
         self.require_window_held(focus.window.as_ref())?;
         // Checked after the focus check, which can take a while, so a Stop
         // during it leaves the clipboard as it was.
@@ -542,29 +540,31 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
             &chord,
             cancellation,
             || {
-                readback = Some(self.paste_readback(focus, text)?);
+                readback = Some(self.paste_readback(focus, text, cancellation)?);
                 clipboard
                     .confirm_paste_offer(&snapshot, cancellation)
                     .map_err(ActionExecutionFailure::not_executed)
             },
             || {
-                self.require_element_held(focus)?;
+                self.require_element_held(focus, cancellation)?;
                 self.require_window_held(focus.window.as_ref())
             },
             || {
                 clipboard
-                    .check_paste_offer(&snapshot)
+                    .expect_paste(&snapshot)
                     .map_err(ActionExecutionFailure::not_executed)
             },
         ) {
             return restore_after_failure(clipboard, snapshot, failure, cancellation);
         }
 
+        clipboard.paste_sent(&snapshot);
         let readback = readback.expect("the keyboard checked the paste target before dispatch");
         if let Err(error) = wait_for_paste(clipboard, &readback, cancellation) {
             let failure = ActionExecutionFailure::indeterminate(ActionRoute::ClipboardPaste, error);
             return restore_after_failure(clipboard, snapshot, failure, cancellation);
         }
+        clipboard.paste_arrived(&snapshot);
         clipboard
             .restore_paste(snapshot, cancellation)
             .map_err(|restoration| {
@@ -604,49 +604,87 @@ pub(crate) fn require_same_window(
     Ok(())
 }
 
+/// What the application answers when asked about the focused field, or `None`
+/// where it is too slow. The answer says how the field is when the application
+/// gives it, so one that comes late is as good. A Stop ends the wait.
+fn field_answer<T>(
+    asked: impl Future<Output = T>,
+    cancellation: &ExecutionToken,
+) -> Result<Option<T>, ActionExecutionFailure> {
+    tokio::runtime::Handle::current().block_on(async {
+        tokio::select! {
+            answer = tokio::time::timeout(SLOW_LIMIT, asked) => Ok(answer.ok()),
+            () = stopped(cancellation) => Err(ActionExecutionFailure::not_executed(
+                ProtocolError::cancelled(
+                    "text entry was cancelled before the application had answered whether the field still had focus; no text was entered",
+                ),
+            )),
+        }
+    })
+}
+
+/// How long a paste may take to be seen in the field once it was asked for, and
+/// longer where the application is slow to answer.
 const PASTE_DEADLINE: Duration = Duration::from_secs(1);
 /// How much longer each character the field will hold gives a paste, since an
 /// application can lay all of a long field out for each key it takes in.
 const PASTE_TIME_PER_CHARACTER: Duration = Duration::from_micros(100);
-const PASTE_READBACK_TIMEOUT: Duration = Duration::from_millis(200);
 const PASTE_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-/// How long after its chord a paste may take to be seen in a field that will
+/// How long a paste that was taken may take to be seen in a field that will
 /// then hold `characters`.
 fn paste_deadline(characters: usize) -> Duration {
     let characters = u32::try_from(characters).unwrap_or(u32::MAX);
     PASTE_DEADLINE + PASTE_TIME_PER_CHARACTER.saturating_mul(characters)
 }
 
+/// Waits for the paste to show in the field, from the first read of its text
+/// by any program. That read may not be the application's, so the field is
+/// watched until the application has had its time to ask, and then its time to
+/// show the text. Where the field can't be read there is nothing to watch for,
+/// and the wait ends soon after the first read. The text stays on offer for
+/// the application all the same.
 fn wait_for_paste(
     clipboard: &impl PasteClipboard,
     readback: &PasteReadback,
     cancellation: &ExecutionToken,
 ) -> Result<(), ProtocolError> {
-    let allowed = match readback {
-        PasteReadback::Expected(evidence) => paste_deadline(evidence.characters_expected()),
-        PasteReadback::Unavailable(_) => PASTE_DEADLINE,
-    };
-    let deadline = Instant::now() + allowed;
+    let mut patience: Option<Patience> = None;
     loop {
         if cancellation.is_cancelled() {
             return Err(ProtocolError::cancelled(
                 "clipboard paste was cancelled after key dispatch, so the text may be in the field",
             ));
         }
-        let transferred = clipboard.temporary_paste_transferred()?;
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(unconfirmed_paste(transferred, readback));
+        if patience.as_ref().is_some_and(Patience::is_spent) {
+            return Err(unconfirmed_paste(true, readback));
         }
-        if transferred && let PasteReadback::Expected(evidence) = readback {
+        let paste = clipboard.paste_progress()?;
+        if paste.over && !paste.read {
+            return Err(unconfirmed_paste(false, readback));
+        }
+        let unreadable = matches!(readback, PasteReadback::Unavailable(_));
+        if patience.is_none() && (paste.over || unreadable && paste.read) {
+            patience = Some(Patience::new(match readback {
+                PasteReadback::Expected(evidence) => paste_deadline(evidence.characters_expected()),
+                PasteReadback::Unavailable(_) => PASTE_DEADLINE,
+            }));
+        }
+        if paste.read
+            && let PasteReadback::Expected(evidence) = readback
+        {
             // A read is given all the time left, as one of a long text needs
             // more than a short one, and a Stop ends it.
             let verified = tokio::runtime::Handle::current().block_on(async {
-                tokio::select! {
-                    read = tokio::time::timeout(remaining, evidence.confirmed()) => {
-                        read.unwrap_or(false)
+                let ended = async {
+                    match &patience {
+                        Some(patience) => tokio::time::sleep(patience.left()).await,
+                        None => paste_over(clipboard).await,
                     }
+                };
+                tokio::select! {
+                    verified = evidence.confirmed() => verified,
+                    () = ended => false,
                     () = stopped(cancellation) => false,
                 }
             });
@@ -654,7 +692,17 @@ fn wait_for_paste(
                 return Ok(());
             }
         }
+        if let Some(patience) = &mut patience {
+            patience.answered();
+        }
         thread::sleep(PASTE_POLL_INTERVAL);
+    }
+}
+
+/// Resolves once the paste owes its application nothing more.
+async fn paste_over(clipboard: &impl PasteClipboard) {
+    while clipboard.paste_progress().is_ok_and(|paste| !paste.over) {
+        tokio::time::sleep(PASTE_POLL_INTERVAL).await;
     }
 }
 
@@ -1001,7 +1049,7 @@ mod tests {
         cell::Cell,
         sync::{
             Arc,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
     };
 
@@ -1022,6 +1070,10 @@ mod tests {
         confirmed: AtomicBool,
         restored: AtomicBool,
         forgotten: AtomicBool,
+        /// How many more looks find that the application may yet ask for the
+        /// paste's text.
+        owed: AtomicUsize,
+        arrived: AtomicBool,
     }
 
     impl waldo_action::ActionExecutor for TestClipboard {
@@ -1072,7 +1124,7 @@ mod tests {
             self.confirmed.store(true, Ordering::Relaxed);
             Ok(())
         }
-        fn check_paste_offer(&self, _: &()) -> Result<(), ProtocolError> {
+        fn expect_paste(&self, _: &()) -> Result<(), ProtocolError> {
             if self.late_offer_loss {
                 assert!(self.confirmed.load(Ordering::Relaxed));
                 return Err(ProtocolError::backend_failure(
@@ -1082,8 +1134,17 @@ mod tests {
             }
             Ok(())
         }
-        fn temporary_paste_transferred(&self) -> Result<bool, ProtocolError> {
-            Ok(true)
+        fn paste_sent(&self, _: &()) {}
+        fn paste_progress(&self) -> Result<waldo_clipboard::PasteProgress, ProtocolError> {
+            let owed = self.owed.load(Ordering::Relaxed);
+            self.owed.store(owed.saturating_sub(1), Ordering::Relaxed);
+            Ok(waldo_clipboard::PasteProgress {
+                read: true,
+                over: owed == 0,
+            })
+        }
+        fn paste_arrived(&self, _: &()) {
+            self.arrived.store(true, Ordering::Relaxed);
         }
         fn restore_paste(
             &self,
